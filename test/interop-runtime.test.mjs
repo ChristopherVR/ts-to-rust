@@ -207,6 +207,182 @@ export function zzExitEvents(): string {
 `, undefined, { atExit: true });
 });
 
+test('optional record fields preserve own undefined across interop in both directions', async t => {
+  const kit = {
+    'package.json': JSON.stringify({ name: 'options-kit', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export interface Options { count?: number | undefined }
+      export function make(i: number): Options;
+      export function show(value: Options): string;
+    `,
+    'index.js': `
+      exports.make = i => i === 0 ? {} : { count: i === 1 ? undefined : i };
+      exports.show = value => Object.keys(value).join() + ':' + String(value.count);
+    `,
+  };
+  await matchesNode(t, [{ 'options-kit': kit }], ['options-kit'], `
+import { make, show, type Options } from 'options-kit';
+function showLocal(value: Options): string {
+  const base: Options = { count: 10 };
+  return [String(Object.hasOwn(value, 'count')), show(value), show({ ...base, ...value })].join('/');
+}
+export function options(): string {
+  return [showLocal(make(0)), showLocal(make(1)), showLocal(make(2)), show({}), show({ count: undefined })].join('|');
+}
+`);
+});
+
+test('data reasons retain identity and mutations across package calls, callbacks and promise jobs', async t => {
+  const kit = {
+    'package.json': JSON.stringify({ name: 'data-errors', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export function fail(): number;
+      export function change(): number;
+      export function cycle(): number;
+      export function inspectCycle(): string;
+      export function invoke(callback: (n: number) => number): string;
+      export function rejected(): Promise<number>;
+      export function observe(job: Promise<number>): Promise<string>;
+    `,
+    'index.js': `
+      const item = { count: 1 };
+      const reason = { message: 42, name: false, item, alias: item, list: [, 'two'] };
+      exports.fail = () => { throw reason; };
+      exports.change = () => ++reason.item.count;
+      const graph = { rows: Array.from({ length: 512 }, (_, i) => ({ i })) };
+      exports.cycle = () => { graph.self = graph; throw graph; };
+      exports.inspectCycle = () => {
+        const result = [graph === graph.self, graph.rows[511].i, graph.self.rows[0].i].join('/');
+        delete graph.self;
+        return result;
+      };
+      exports.invoke = callback => {
+        try { callback(7); } catch (e) {
+          e[0].code++;
+          return [Array.isArray(e), e instanceof Error, JSON.stringify(e)].join(':');
+        }
+        return 'ok';
+      };
+      exports.rejected = () => Promise.reject(reason);
+      exports.observe = job => job.catch(e => {
+        const same = e === reason;
+        const result = [same, e.item === e.alias, 0 in e.list, JSON.stringify(e)].join('/');
+        e.item.count = 21;
+        return result;
+      });
+    `,
+  };
+  await matchesNode(t, [{ 'data-errors': kit }], ['data-errors'], `
+import { fail, change, invoke, rejected, observe, cycle, inspectCycle } from 'data-errors';
+
+export function graphData(): string {
+  try { cycle(); } catch (e: any) {
+    e.self.rows[511].i = 99;
+    e.rows[0].i = 42;
+    const result = inspectCycle();
+    return result + '/' + typeof e.self;
+  }
+  return 'ok';
+}
+
+export function syncData(): string {
+  try { fail(); } catch (e: any) {
+    e.item.count = 5;
+    const changed = change();
+    try { fail(); } catch (again: any) {
+      return [String(e === again), String(e instanceof Error), typeof e.message, String(e.name),
+        String(changed), String(e.alias.count), JSON.stringify(again.list)].join('/');
+    }
+  }
+  return 'ok';
+}
+
+export function callbackData(): string {
+  const payload = [{ code: 7 }, 3];
+  const result = invoke(n => { throw payload; });
+  return result + '/' + JSON.stringify(payload);
+}
+
+export async function asyncData(): Promise<string> {
+  try { await rejected(); } catch (e: any) {
+    e.item.count = 9;
+    const result = await observe(Promise.reject<number>(e));
+    return result + '/' + String(e.alias.count);
+  }
+  return 'ok';
+}
+`);
+});
+
+test('primitive throws and promise rejections cross the JavaScript boundary in both directions', async t => {
+  const kit = {
+    'package.json': JSON.stringify({ name: 'reasons', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export function fail(index: number): number;
+      export function check(s: symbol): string;
+      export function fromPackage(index: number): symbol;
+      export function reject(index: number): Promise<number>;
+      export function invoke(callback: (n: number) => number): string;
+      export function observe(job: Promise<number>): Promise<string>;
+    `,
+    'index.js': `
+      const reasons = ['42', 42, false, null, undefined, -0, 1e21, '\\ud800', -123456789012345678901234567890n, Symbol('tag'), Symbol.for('key'), Symbol.iterator];
+      function describe(e) {
+        const detail = typeof e === 'string' ? e.charCodeAt(0) : typeof e === 'number' ? 1 / e : String(e);
+        return typeof e + ':' + String(e) + ':' + detail + ':' + (e instanceof Error);
+      }
+      exports.fail = index => { throw reasons[index]; };
+      exports.check = s => [String(s), Symbol.keyFor(s), s === Symbol.iterator, s === Symbol.for('key'), s === reasons[9]].join('/');
+      exports.fromPackage = index => reasons[index];
+      exports.reject = index => Promise.reject(reasons[index]);
+      exports.invoke = callback => {
+        try { callback(42); return 'ok'; } catch (e) { return describe(e); }
+      };
+      exports.observe = job => job.then(() => 'ok', describe);
+    `,
+  };
+  await matchesNode(t, [{ reasons: kit }], ['reasons'], `
+import { fail, reject, invoke, observe, check, fromPackage } from 'reasons';
+
+export function identities(): string {
+  const local = Symbol('tag');
+  const remote = fromPackage(9);
+  return [check(local), check(Symbol.for('key')), check(Symbol.iterator), check(remote),
+    String(remote === local), String(remote === fromPackage(9)), String(remote.description),
+    String(Symbol.keyFor(fromPackage(10))), String(fromPackage(11) === Symbol.iterator)].join('|');
+}
+
+export function syncReasons(): string {
+  let trace = '';
+  for (let i = 0; i < 12; i++) {
+    try { fail(i); } catch (e) {
+      trace += typeof e + ':' + String(e) + ':' + (e instanceof Error) + ';';
+      if (typeof e === 'number') trace += String(1 / e);
+      if (typeof e === 'symbol') trace += String(e.description) + (e === Symbol.for('key')) + (e === Symbol.iterator);
+      if (typeof e === 'bigint') trace += String(e - 1n);
+      if (typeof e === 'string') trace += String(e.charCodeAt(0));
+    }
+  }
+  return trace + invoke((n: number) => { if (n > 0) throw n; return 0; })
+    + invoke((n: number) => { if (n > 0) throw Symbol('out'); return 0; })
+    + invoke((n: number) => { if (n > 0) throw 123456789012345678901234567890n; return 0; })
+    + invoke((n: number) => { if (n > 0) throw undefined; return 0; })
+    + invoke((n: number) => { if (n > 0) throw '42'; return 0; });
+}
+
+export async function asyncReasons(): Promise<string> {
+  let trace = '';
+  for (let i = 0; i < 12; i++) {
+    try { await reject(i); } catch (e) {
+      trace += typeof e + ':' + String(e) + ':' + (e instanceof Error) + ';';
+      trace += await observe(Promise.reject<number>(e));
+    }
+  }
+  return trace;
+}
+`);
+});
+
 // The order of next ticks, promise jobs of the package and of the program, immediates and
 // timers is Node's; promises cross both ways while pending; callbacks the package keeps
 // (EventEmitter listeners) and async callbacks run later; Buffer, util and events are shims.

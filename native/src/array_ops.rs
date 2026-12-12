@@ -95,47 +95,49 @@ mod __tsr_array_ops {
 
     // @end-helper
     // @helper array_search
+    // Forward searches use the first index to visit. Reverse searches use an
+    // exclusive end, so that an index below -length yields an empty range.
+    fn search_bound(len: usize, start: f64, last: bool) -> usize {
+        let index = if start.is_nan() { 0.0 } else { start.trunc() };
+        let index = if index < 0.0 { len as f64 + index } else { index };
+        ((index + if last { 1.0 } else { 0.0 }) as usize).min(len)
+    }
+
     /// `items.includes(needle)` (SameValueZero: NaN finds NaN; `same_nan` is false for
     /// values that are never NaN) and `items.indexOf(needle)` / `lastIndexOf` (strict
     /// equality), over numbers, strings and booleans.
     pub(super) fn includes<T: PartialEq<N>, N>(
         items: &[T],
         needle: N,
+        start: f64,
         same_nan: impl Fn(&T, &N) -> bool,
     ) -> bool {
-        items
+        items[search_bound(items.len(), start, false)..]
             .iter()
             .any(|item| *item == needle || same_nan(item, &needle))
     }
 
-    pub(super) fn index_of<T: PartialEq<N>, N>(items: &[T], needle: N, last: bool) -> f64 {
+    pub(super) fn index_of<T: PartialEq<N>, N>(items: &[T], needle: N, start: f64, last: bool) -> f64 {
+        let bound = search_bound(items.len(), start, last);
         let found = if last {
-            items.iter().rposition(|item| *item == needle)
+            items[..bound].iter().rposition(|item| *item == needle)
         } else {
-            items.iter().position(|item| *item == needle)
+            items[bound..].iter().position(|item| *item == needle).map(|i| i + bound)
         };
         found.map_or(-1.0, |index| index as f64)
     }
 
     // @end-helper
-    // @helper array_fill
-    /// `new Array(length).fill(value)`: the length must be a valid array length.
-    pub(super) fn filled<T: Clone>(length: f64, value: T) -> ::std::vec::Vec<T> {
-        if !(0.0..4_294_967_296.0).contains(&length) || length.fract() != 0.0 {
-            panic!("RangeError: Invalid array length");
+    // @helper array_length
+    /// Array.from applies ToLength first. The single-number Array constructor
+    /// requires an integer length directly.
+    pub(super) fn array_length(value: f64, from: bool) -> ::core::result::Result<usize, ()> {
+        let length = if from { value.max(0.0).trunc() } else { value };
+        if (0.0..4_294_967_296.0).contains(&length) && length.fract() == 0.0 {
+            Ok(length as usize)
+        } else {
+            Err(())
         }
-        ::std::vec![value; length as usize]
-    }
-
-    // @end-helper
-    // @helper array_range
-    /// The indexes of `Array.from({ length })`: ToLength, then a valid array length.
-    pub(super) fn range(length: f64) -> ::std::vec::Vec<f64> {
-        let length = if length.is_nan() || length <= 0.0 { 0.0 } else { length.trunc() };
-        if length >= 4_294_967_296.0 {
-            panic!("RangeError: Invalid array length");
-        }
-        (0..length as u32).map(f64::from).collect()
     }
 
     // @end-helper

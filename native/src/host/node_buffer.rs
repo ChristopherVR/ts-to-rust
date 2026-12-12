@@ -1,0 +1,454 @@
+/// Node.js Buffer values. Each view has its own identity and shares its bytes
+/// with the buffer it was sliced from. Buffer.from and bytes copy their input.
+pub mod __tsr_host_node_buffer {
+    #![allow(dead_code)]
+
+    use super::__tsr_error::Error;
+    use ::std::string::String;
+    use ::std::sync::{Arc, Mutex, MutexGuard};
+    use ::std::vec::Vec;
+
+    #[derive(Clone, Debug)]
+    pub struct Buffer(Arc<View>);
+
+    #[derive(Debug)]
+    struct View {
+        data: Arc<Mutex<Vec<u8>>>,
+        start: usize,
+        end: usize,
+    }
+
+    impl PartialEq for Buffer {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    fn valid_size(size: f64) -> bool {
+        (0.0..=9_007_199_254_740_991.0).contains(&size)
+    }
+
+    // Node formats large, integral sizes with underscores and shows nonfinite
+    // values and exponents using JavaScript's spellings.
+    fn received_size(size: f64) -> String {
+        if size.is_infinite() {
+            return if size.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            }
+            .into();
+        }
+        let mut text = if size.abs() >= 1e21 {
+            ::std::format!("{size:e}").replace('e', "e+")
+        } else if size.abs() < 1e-6 {
+            ::std::format!("{size:e}")
+        } else {
+            size.to_string()
+        };
+        if size.abs() > 4_294_967_296.0 && size.fract() == 0.0 {
+            let start = usize::from(size.is_sign_negative());
+            let mut i = text.len();
+            while i > start + 3 {
+                i -= 3;
+                text.insert(i, '_');
+            }
+        }
+        text
+    }
+
+    fn range_error(name: &str, value: f64, requirement: &str) -> Error {
+        let message = ::std::format!(
+            "The value of \"{name}\" is out of range. It must be {requirement}. Received {}",
+            received_size(value)
+        );
+        Error::new("RangeError", message.encode_utf16().collect())
+    }
+
+    const SIZE_RANGE: &str = ">= 0 && <= 9007199254740991";
+
+    fn allocate(len: usize, byte: u8, failure: &str) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| Error::new("RangeError", failure.encode_utf16().collect()))?;
+        bytes.resize(len, byte);
+        Ok(bytes)
+    }
+
+    pub fn alloc(size: f64) -> Result<Buffer, Error> {
+        alloc_number(size, 0.0)
+    }
+
+    fn byte(value: f64) -> u8 {
+        value.trunc().rem_euclid(256.0) as u8
+    }
+
+    pub fn alloc_number(size: f64, fill: f64) -> Result<Buffer, Error> {
+        if !valid_size(size) {
+            return Err(range_error("size", size, SIZE_RANGE));
+        }
+        allocate(size as usize, byte(fill), "Array buffer allocation failed").map(from_bytes)
+    }
+
+    fn fill_pattern(target: &mut [u8], pattern: &[u8]) {
+        for part in target.chunks_mut(pattern.len()) {
+            part.copy_from_slice(&pattern[..part.len()]);
+        }
+    }
+
+    pub fn alloc_buffer(size: f64, fill: Buffer) -> Result<Buffer, Error> {
+        let buffer = alloc(size)?;
+        if buffer.0.end != 0 {
+            let view = &fill.0;
+            if view.start == view.end {
+                return Err(invalid_fill("<Buffer >".encode_utf16().collect()));
+            }
+            fill_pattern(&mut data(&buffer.0), &data(view)[view.start..view.end]);
+        }
+        Ok(buffer)
+    }
+
+    pub fn alloc_text(size: f64, fill: &[u16], name: &[u16]) -> Result<Buffer, Error> {
+        let buffer = alloc(size)?;
+        // Node skips encoding validation for an exact size of zero.
+        if size != 0.0 {
+            let format = input_encoding(name)?;
+            if buffer.0.end != 0 && !fill.is_empty() {
+                let pattern = encode(fill, format);
+                if pattern.is_empty() {
+                    return Err(invalid_fill(inspect_fill(fill)));
+                }
+                fill_pattern(&mut data(&buffer.0), &pattern);
+            }
+        }
+        Ok(buffer)
+    }
+
+    fn invalid_fill(value: Vec<u16>) -> Error {
+        let mut message: Vec<_> = "The argument 'value' is invalid. Received "
+            .encode_utf16()
+            .collect();
+        message.extend(value);
+        Error::new("TypeError", message)
+    }
+
+    // Node uses util.inspect for the offending string, capped at 128 code units.
+    fn inspect_fill(fill: &[u16]) -> Vec<u16> {
+        use ::std::fmt::Write;
+        let text = String::from_utf16_lossy(fill);
+        let quote = if !text.contains('\'') {
+            '\''
+        } else if !text.contains('"') {
+            '"'
+        } else if !text.contains('`') && !text.contains("${") {
+            '`'
+        } else {
+            '\''
+        };
+        let mut result = String::from(quote);
+        for unit in char::decode_utf16(fill.iter().copied()) {
+            match unit {
+                Err(err) => write!(result, "\\u{:04x}", err.unpaired_surrogate()).unwrap(),
+                Ok('\x08') => result.push_str("\\b"),
+                Ok('\t') => result.push_str("\\t"),
+                Ok('\n') => result.push_str("\\n"),
+                Ok('\x0c') => result.push_str("\\f"),
+                Ok('\r') => result.push_str("\\r"),
+                Ok(c) if c.is_control() => write!(result, "\\x{:02X}", c as u32).unwrap(),
+                Ok(c) => {
+                    if c == quote || c == '\\' {
+                        result.push('\\');
+                    }
+                    result.push(c);
+                }
+            }
+        }
+        result.push(quote);
+        let mut units: Vec<_> = result.encode_utf16().collect();
+        if units.len() > 128 {
+            units.truncate(128);
+            units.extend("...".encode_utf16());
+        }
+        units
+    }
+
+    fn copy_parts(parts: &[Buffer], output: &mut [u8]) {
+        let mut offset = 0;
+        for Buffer(view) in parts {
+            if offset == output.len() {
+                break;
+            }
+            let count = (view.end - view.start).min(output.len() - offset);
+            output[offset..offset + count]
+                .copy_from_slice(&data(view)[view.start..view.start + count]);
+            offset += count;
+        }
+    }
+
+    pub fn concat(parts: Vec<Buffer>) -> Buffer {
+        let len = parts.iter().map(|Buffer(view)| view.end - view.start).sum();
+        let mut output = ::std::vec![0; len];
+        copy_parts(&parts, &mut output);
+        from_bytes(output)
+    }
+
+    pub fn concat_length(parts: Vec<Buffer>, length: f64) -> Result<Buffer, Error> {
+        if parts.is_empty() {
+            return Ok(from_bytes(Vec::new()));
+        }
+        if length.fract() != 0.0 {
+            return Err(range_error("length", length, "an integer"));
+        }
+        if !valid_size(length) {
+            return Err(range_error("length", length, SIZE_RANGE));
+        }
+        let mut output = allocate(length as usize, 0, "Failed to allocate memory")?;
+        copy_parts(&parts, &mut output);
+        Ok(from_bytes(output))
+    }
+
+    fn data(view: &View) -> MutexGuard<'_, Vec<u8>> {
+        view.data
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    pub fn is_buffer(_: Buffer) -> bool {
+        true
+    }
+
+    pub fn is_bytes(_: Vec<u8>) -> bool {
+        false
+    }
+
+    pub fn from_bytes_with_encoding(bytes: Vec<u8>, _: &[u16]) -> Buffer {
+        from_bytes(bytes)
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Buffer {
+        Buffer(Arc::new(View {
+            start: 0,
+            end: bytes.len(),
+            data: Arc::new(Mutex::new(bytes)),
+        }))
+    }
+
+    pub fn bytes(buffer: Buffer) -> Vec<u8> {
+        let view = &buffer.0;
+        data(view)[view.start..view.end].to_vec()
+    }
+
+    pub fn length(buffer: Buffer) -> f64 {
+        (buffer.0.end - buffer.0.start) as f64
+    }
+
+    fn index(view: &View, i: f64) -> Option<usize> {
+        (i.fract() == 0.0 && i >= 0.0 && i < (view.end - view.start) as f64)
+            .then(|| view.start + i as usize)
+    }
+
+    pub fn optional_get(buffer: Buffer, i: f64) -> Option<f64> {
+        index(&buffer.0, i).map(|at| f64::from(data(&buffer.0)[at]))
+    }
+
+    /// Indexed assignment returns its right-hand side, even for ignored writes.
+    pub fn set(buffer: Buffer, i: f64, value: f64) -> f64 {
+        if let Some(at) = index(&buffer.0, i) {
+            data(&buffer.0)[at] = byte(value);
+        }
+        value
+    }
+
+    pub fn slice(buffer: Buffer, start: f64, end: f64) -> Buffer {
+        let view = &buffer.0;
+        let position = |value: f64| {
+            let offset = value.trunc();
+            if offset < 0.0 {
+                view.end.saturating_sub((-offset) as usize).max(view.start)
+            } else {
+                view.start.saturating_add(offset as usize).min(view.end)
+            }
+        };
+        let start = position(start);
+        Buffer(Arc::new(View {
+            data: Arc::clone(&view.data),
+            start,
+            end: position(end).max(start),
+        }))
+    }
+
+    enum Encoding {
+        Utf8,
+        Utf16Le,
+        Latin1,
+        Ascii,
+        Hex,
+        Base64(bool),
+    }
+
+    fn encoding(name: &[u16]) -> Option<Encoding> {
+        Some(
+            match String::from_utf16_lossy(name).to_ascii_lowercase().as_str() {
+                "utf8" | "utf-8" => Encoding::Utf8,
+                "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => Encoding::Utf16Le,
+                "latin1" | "binary" => Encoding::Latin1,
+                "ascii" => Encoding::Ascii,
+                "hex" => Encoding::Hex,
+                "base64" => Encoding::Base64(false),
+                "base64url" => Encoding::Base64(true),
+                _ => return None,
+            },
+        )
+    }
+
+    pub fn valid_encoding(name: &[u16]) -> bool {
+        encoding(name).is_some()
+    }
+
+    fn checked_encoding(name: &[u16]) -> Result<Encoding, Error> {
+        encoding(name).ok_or_else(|| {
+            let mut message: Vec<_> = "Unknown encoding: ".encode_utf16().collect();
+            message.extend_from_slice(name);
+            Error::new("TypeError", message)
+        })
+    }
+
+    fn input_encoding(name: &[u16]) -> Result<Encoding, Error> {
+        if name.is_empty() {
+            Ok(Encoding::Utf8)
+        } else {
+            checked_encoding(name)
+        }
+    }
+
+    /// Hex and base64 lengths assume valid input, even where decoding would
+    /// skip characters or stop early. Unknown encodings fall back to UTF-8.
+    pub fn byte_length(text: &[u16], name: &[u16]) -> f64 {
+        let length = match encoding(name).unwrap_or(Encoding::Utf8) {
+            Encoding::Utf8 => char::decode_utf16(text.iter().copied())
+                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8())
+                .sum(),
+            Encoding::Utf16Le => text.len() * 2,
+            Encoding::Latin1 | Encoding::Ascii => text.len(),
+            Encoding::Hex => text.len() / 2,
+            Encoding::Base64(_) => {
+                let padding = text.iter().rev().take(2).take_while(|&&u| u == 61).count();
+                (text.len() - padding) * 3 / 4
+            }
+        };
+        length as f64
+    }
+
+    pub fn from_text(text: &[u16], name: &[u16]) -> Result<Buffer, Error> {
+        Ok(from_bytes(encode(text, input_encoding(name)?)))
+    }
+
+    fn encode(text: &[u16], format: Encoding) -> Vec<u8> {
+        match format {
+            Encoding::Utf8 => String::from_utf16_lossy(text).into_bytes(),
+            Encoding::Utf16Le => text.iter().copied().flat_map(u16::to_le_bytes).collect(),
+            Encoding::Ascii | Encoding::Latin1 => text.iter().map(|&u| u as u8).collect(),
+            // Only complete pairs up to the first invalid digit are decoded.
+            Encoding::Hex => text
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map_while(|pair| {
+                    let high = char::from(pair[0] as u8).to_digit(16)?;
+                    let low = char::from(pair[1] as u8).to_digit(16)?;
+                    Some((high * 16 + low) as u8)
+                })
+                .collect(),
+            Encoding::Base64(_) => decode_base64(text),
+        }
+    }
+
+    /// Unlike atob, both Buffer decoders accept both alphabets, skip invalid
+    /// characters and stop at the first padding byte.
+    fn decode_base64(text: &[u16]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+        let mut bits = 0_u16;
+        let mut count = 0;
+        for &unit in text {
+            let byte = unit as u8;
+            let digit = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                b'=' => break,
+                _ => continue,
+            };
+            bits = (bits << 6) | u16::from(digit);
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                bytes.push((bits >> count) as u8);
+            }
+        }
+        bytes
+    }
+
+    fn encode_base64(bytes: &[u8], url: bool) -> Vec<u16> {
+        let alphabet = if url {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        } else {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        };
+        let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let mut word = 0_u32;
+            for &byte in chunk {
+                word = (word << 8) | u32::from(byte);
+            }
+            word <<= 8 * (3 - chunk.len());
+            for i in 0..=chunk.len() {
+                out.push(u16::from(alphabet[((word >> (18 - i * 6)) & 63) as usize]));
+            }
+            if !url {
+                out.resize(out.len() + 3 - chunk.len(), u16::from(b'='));
+            }
+        }
+        out
+    }
+
+    pub fn string(buffer: Buffer, name: &[u16], start: f64, end: f64) -> Result<Vec<u16>, Error> {
+        // toString clamps negative offsets to zero. Only slice counts from the end.
+        let view = &buffer.0;
+        let len = view.end - view.start;
+        let start = (start as usize).min(len);
+        let end = (end as usize).min(len);
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let data = data(view);
+        let bytes = &data[view.start + start..view.start + end];
+        Ok(match checked_encoding(name)? {
+            Encoding::Utf8 => String::from_utf8_lossy(bytes).encode_utf16().collect(),
+            Encoding::Utf16Le => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect(),
+            Encoding::Latin1 => bytes.iter().copied().map(u16::from).collect(),
+            Encoding::Ascii => bytes.iter().map(|b| u16::from(b & 127)).collect(),
+            Encoding::Hex => {
+                let hex = b"0123456789abcdef";
+                bytes
+                    .iter()
+                    .flat_map(|&b| {
+                        [
+                            u16::from(hex[(b >> 4) as usize]),
+                            u16::from(hex[(b & 15) as usize]),
+                        ]
+                    })
+                    .collect()
+            }
+            Encoding::Base64(url) => encode_base64(bytes, url),
+        })
+    }
+}

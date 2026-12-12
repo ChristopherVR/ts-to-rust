@@ -331,9 +331,34 @@ impl<'m> Emitter<'m> {
                                 holders.join(" | ")
                             )
                         };
+                        let mark = if prefix == "mut"
+                            && let Some(flag) = &field.presence
+                        {
+                            let mut next = "0.0_f64".to_owned();
+                            let mut rank = None;
+                            for key in info.chain.iter().filter_map(|(f, _)| f.presence.as_ref()) {
+                                let Some((_, slot)) = info.chain.iter().find(|(f, _)| {
+                                    f.name == *key && f.ty == Scalar::F64 && f.presence.is_none()
+                                }) else {
+                                    return invalid(format!("invalid insertion rank {key}"));
+                                };
+                                if key == flag {
+                                    rank = Some(slot);
+                                } else {
+                                    write!(next, ".max(*self.ref_{slot}())")
+                                        .expect("writing to a String");
+                                }
+                            }
+                            let slot = rank.expect("field has a rank");
+                            format!(
+                                "if *self.ref_{slot}() < 0.0 {{ *self.mut_{slot}() = {next} + 1.0; }}\n        "
+                            )
+                        } else {
+                            String::new()
+                        };
                         writeln!(
                             accessors,
-                            "    pub fn {prefix}_{emitted}({receiver}) -> {reference}{} {{\n        {body}\n    }}",
+                            "    pub fn {prefix}_{emitted}({receiver}) -> {reference}{} {{\n        {mark}{body}\n    }}",
                             field.ty
                         )
                         .expect("writing to a String");
@@ -484,7 +509,7 @@ impl<'m> Emitter<'m> {
         if let Some(members) = ty.union_members() {
             // The array or object member (the last): traced when the union holds it.
             let last = *members.last()?;
-            let variant = Scalar::union_variant(last)?;
+            let variant = ty.union_variant(last)?;
             let body = self.trace_value(last, &binding, group, records, depth + 1)?;
             return Some(block(
                 format!(
@@ -897,6 +922,32 @@ impl<'m> Emitter<'m> {
             name
         };
         let (result, call) = match (op, args) {
+            (Mutation::Assign, [value])
+                if matches!(ty, Scalar::F64 | Scalar::Text | Scalar::Bool) =>
+            {
+                // Compute the new value before taking the write lock. The RHS may
+                // call back into this same object or throw without storing.
+                let Some(field) = place.accessor.clone() else {
+                    return invalid("expected a field");
+                };
+                let rendered = self
+                    .owned_value(value, scope)?
+                    .expect(ty, "assigned value")?;
+                let result = temp(rendered, &mut place);
+                let stored = if ty == Scalar::Text {
+                    format!("{result}.clone()")
+                } else {
+                    result.clone()
+                };
+                let write = format!("*o.mut_{field}() = {stored}");
+                let write = if held {
+                    write
+                } else {
+                    format!("{}.with_mut(|o| {write})", place.receiver)
+                };
+                place.prelude.push(format!("{write};"));
+                return Ok((ty, wrap_prelude(&place.prelude, result)));
+            }
             (Mutation::Push, [_, ..]) => {
                 // Every value is evaluated before any is pushed, as JavaScript does.
                 let Some(element) = ty.element() else {
@@ -1103,10 +1154,10 @@ impl<'m> Emitter<'m> {
                     Scalar::Void,
                     wrap_prelude(
                         &place.prelude,
-                        format!(
+                        self.typed_copy_result(format!(
                             "{}.with_mut(|{binding}| self::{module}::copy({target}.as_mut_slice(), &{source}, {offset}))",
                             place.receiver
-                        ),
+                        ))?,
                     ),
                 ));
             }
@@ -1193,12 +1244,17 @@ impl<'m> Emitter<'m> {
                     .expect(expected, "array change argument")?;
                     values.push(temp(value, &mut place));
                 }
-                let flatten = if ty.flattens_element() {
+                let nullable = matches!(op, Mutation::PopNullable | Mutation::ShiftNullable);
+                let flatten = if !nullable && ty.flattens_element() {
                     ".flatten()"
                 } else {
                     ""
                 };
-                let optional = ty.optional_element();
+                let optional = if nullable {
+                    Scalar::optional(element)
+                } else {
+                    ty.optional_element()
+                };
                 self.require_helpers(&["relative_index"]);
                 let module = self.int_module().to_owned();
                 let relative =
@@ -1208,11 +1264,11 @@ impl<'m> Emitter<'m> {
                         Scalar::F64,
                         format!("v.extend([{}]); v.len() as f64", values.join(", ")),
                     ),
-                    (Mutation::Pop, []) => (
+                    (Mutation::Pop | Mutation::PopNullable, []) => (
                         optional.expect("an array has optional elements"),
                         format!("v.pop(){flatten}"),
                     ),
-                    (Mutation::Shift, []) => (
+                    (Mutation::Shift | Mutation::ShiftNullable, []) => (
                         optional.expect("an array has optional elements"),
                         format!("(!v.is_empty()).then(|| v.remove(0)){flatten}"),
                     ),
@@ -1287,7 +1343,9 @@ impl<'m> Emitter<'m> {
             op,
             Mutation::PushLength
                 | Mutation::Pop
+                | Mutation::PopNullable
                 | Mutation::Shift
+                | Mutation::ShiftNullable
                 | Mutation::Unshift
                 | Mutation::Splice
                 | Mutation::Fill
@@ -1437,11 +1495,8 @@ impl<'m> Emitter<'m> {
         ))
     }
 
-    /// `Err(Error::object(name, message, object))` for `throw object`.
-    pub(super) fn thrown_object(&self, value: &Expr, scope: &Scopes) -> Result<String> {
-        if !(self.current_fallible.get() || self.catching()) || !self.throws {
-            return invalid("throw outside a fallible function");
-        }
+    /// Preserve object identity for thrown and rejected error instances.
+    pub(super) fn error_object(&self, value: &Expr, scope: &Scopes) -> Result<String> {
         let ty = self.expression_type(value, scope)?;
         let Some(root) = ty.class_name() else {
             return invalid("only objects of classes extending Error can be thrown");
@@ -1458,7 +1513,7 @@ impl<'m> Emitter<'m> {
         let value = self.expression(value, scope)?.rust;
         let temp = self.fresh_local_name("__tsr_thrown", scope);
         Ok(format!(
-            "::core::result::Result::Err({{ let {temp} = {value}; self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}) }})"
+            "{{ let {temp} = {value}; self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}) }}"
         ))
     }
 }

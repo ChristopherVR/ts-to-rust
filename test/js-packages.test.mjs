@@ -62,16 +62,122 @@ function success({ status, stdout, stderr }) {
   return stdout.trim();
 }
 
+const wideCodec = {
+  codec: {
+    'package.json': JSON.stringify({ name: 'codec', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      type Input = string | number[] | Uint8Array;
+      export function size(data: Input): number;
+      export function width(this: void, data: Input): number;
+      export function bytes(data: Uint8Array | Uint16Array): number;
+    `,
+    'index.js': `
+      function size(data) { return data.length; }
+      function width(data) { return data.length; }
+      function bytes(data) { return data.byteLength; }
+      exports.bytes = bytes;
+      exports.size = size;
+      exports.width = width;
+    `,
+  },
+};
+
+test('package input unions specialize independently from checked callers', async t => {
+  await matchesNode(t, [wideCodec], `
+    import { size as count, width, bytes as byteCount } from 'codec';
+    export function bytes(): number { return count(new Uint8Array([1, 2, 3])); }
+    export function text(): number { return width('test'); }
+    export function words(): number { return byteCount(new Uint16Array([1, 2])); }
+  `, ['--compile-package', 'codec']);
+});
+
+test('package methods use later overload parameters and allow shorter calls', async t => {
+  await matchesNode(t, [{ counter: {
+    'package.json': JSON.stringify({ name: 'counter', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export class Counter {
+        count(): number;
+        count(step: number): number;
+        static scale(): number;
+        static scale(by: number): number;
+      }
+    `,
+    'index.js': `
+      function Counter() { this.total = 0; }
+      Counter.prototype.count = function (step) {
+        if (step !== undefined) this.total += step;
+        return this.total;
+      };
+      Counter.scale = function (by) { return by === undefined ? 1 : by * 2; };
+      exports.Counter = Counter;
+    `,
+  } }], `
+    import { Counter } from 'counter';
+    export function read(): number {
+      const c = new Counter();
+      c.count(Counter.scale(4));
+      return c.count() + Counter.scale();
+    }
+  `, ['--compile-package', 'counter']);
+});
+
+test('default-imported CommonJS constructors take input evidence from new expressions', async t => {
+  await matchesNode(t, [{ counter: {
+    'package.json': JSON.stringify({ name: 'counter', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      declare class Counter {
+        constructor(data: string | number[] | Uint8Array);
+        read(): number;
+      }
+      export = Counter;
+    `,
+    'index.js': `
+      function Counter(data) { this.total = data.length; }
+      Counter.prototype.read = function () { return this.total; };
+      module.exports = Counter;
+    `,
+  } }], `
+    import Counter from 'counter';
+    export function read(): number {
+      const data: number[] = [10, 20, 30];
+      return new Counter(data).read();
+    }
+  `, ['--compile-package', 'counter']);
+});
+
+test('consumer input evidence preserves specialized calls inside the package', async t => {
+  await matchesNode(t, [{ codec: {
+    ...wideCodec.codec,
+    'index.d.ts': wideCodec.codec['index.d.ts'] + 'export function internal(): number;',
+    'index.js': wideCodec.codec['index.js'] + "function internal() { return size('x'); } exports.internal = internal;",
+  } }], `
+    import { size, internal } from 'codec';
+    export function read(): number { return size([1, 2]) + internal(); }
+  `, ['--compile-package', 'codec']);
+});
+
+test('package input unions preserve length across consumer modules', async t => {
+  await matchesNode(t, [wideCodec], `
+    import { size, width } from 'codec';
+    import { helper } from './helper';
+    export function value(): number { return helper() + size(new Uint8Array(2)) + width('x'); }
+  `, ['--compile-package', 'codec'], {
+    'helper.ts': "import { size } from 'codec'; export function helper(): number { return size('test'); }",
+  });
+});
+
 // Run every exported zero-argument function in Node (bundled with the real package) and in
 // Rust (compiled from the same package source), and compare the printed results.
-async function matchesNode(t, packages, source, flags) {
+async function matchesNode(t, packages, source, flags, modules = {}) {
   const { root, run, write, compile } = workspace(t, packages);
+  for (const [path, text] of Object.entries(modules)) write(path, text);
   write('entry.ts', source);
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
   const names = Object.keys(js);
-  const lines = names.map(name => String(js[name]()));
+  const lines = [];
+  for (const name of names) lines.push(String(await js[name]()));
   success(compile(...flags));
   // A program that needs host crates (local time, for one) builds with Cargo.
   const deps = join(root, 'generated.deps.toml');
@@ -95,9 +201,182 @@ async function matchesNode(t, packages, source, flags) {
   ].join('\n'));
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
-  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
+  // A result can contain its own newlines (serialized XML). Compare the
+  // complete stream, including the newline printed after every result.
+  const output = run(executable, []);
+  success(output);
+  assert.equal(output.stdout, lines.map(line => line + '\n').join(''));
   return readFileSync(join(root, 'generated.rs'), 'utf8');
 }
+
+test('package locals can change between instances and primitives and update missing counters', async t => {
+  await matchesNode(t, [{ values: {
+    'package.json': JSON.stringify({ name: 'values', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(useText: boolean): string;',
+    'index.js': `
+      function Box(n) { this.n = n; }
+      function describe(data) {
+        if (data instanceof Box) return 'box' + data.n;
+        return data.toUpperCase();
+      }
+      exports.run = function(useText) {
+        var value = new Box(7), i, count;
+        if (useText) { value = 'word'; count = 4; }
+        count++;
+        --count;
+        for (i = 0; i < 3; i++) count++;
+        return describe(value) + ':' + count + ':' + i;
+      };`,
+  } }], `import { run } from 'values'; export function main(): string { return run(true) + '/' + run(false); }`,
+  ['--compile-package', 'values']);
+});
+
+test('variadic defaults keep the first defined field and independent call shapes', async t => {
+  await matchesNode(t, [{ options: {
+    'package.json': JSON.stringify({ name: 'options', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'codec.js': "exports.decode = function decode(value) { return value.toUpperCase(); };",
+    'settings.js': "exports.enabled = false; exports.size = 7; exports.tag = 'default';",
+    'defaults.js': `
+      exports.fill = function() {
+        var out = {}, i, k;
+        for (i = 0; i < arguments.length; i++) {
+          for (k in arguments[i]) {
+            if (Object.prototype.hasOwnProperty.call(arguments[i], k) && typeof out[k] === 'undefined') {
+              out[k] = arguments[i][k];
+            }
+          }
+        }
+        return out;
+      };`,
+    'index.js': `
+      var util = require('./defaults');
+      var codec = require('./codec');
+      var settings = require('./settings');
+      function make(n) { return { count: n, enabled: false, label: '' }; }
+      function pick(flag) {
+        var patch = flag ? { count: 0 } : {};
+        return util.fill(patch, { count: 5 }).count;
+      }
+      exports.run = function() {
+        var a = util.fill(make(0), { count: 3, enabled: true, label: 'fallback' });
+        var b = util.fill({ count: 'x', payload: null }, { payload: 'fallback', width: 4 });
+        var c = util.fill({ width: undefined }, { width: 6 }, { width: 8 });
+        var handlers = util.fill({ enabled: true }, { decode: codec.decode });
+        var config = util.fill({ enabled: true }, settings);
+        return a.count + ':' + a.enabled + ':' + a.label + ':' + b.count + ':' + b.payload + ':' + b.width + ':' + c.width
+          + ':' + pick(true) + ':' + pick(false) + ':' + handlers.decode('ok')
+          + ':' + config.enabled + ':' + (config.size + 1) + ':' + config.tag.toUpperCase();
+      };`,
+  } }], `import { run } from 'options'; export function main(): string { return run(); }`,
+  ['--compile-package', 'options']);
+});
+
+test('absent browser globals throw at the first read and respect typeof and shadowing', async t => {
+  await matchesNode(t, [{ browser: {
+    'package.json': JSON.stringify({ name: 'browser', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `export function fallback(): string;
+      export function local(self: number): number;
+      export function detect(): string;`,
+    'index.js': `
+      exports.fallback = function() {
+        var trace = 'enter';
+        try {
+          try {
+            trace += ':probe';
+            var Builder = self.BlobBuilder || self.WebKitBlobBuilder;
+            var builder = new Builder();
+            return builder.finish();
+          } finally {
+            trace += ':finally';
+          }
+        } catch (error) {
+          return trace + ':' + (error instanceof ReferenceError) + ':' + error.message;
+        }
+      };
+      exports.local = function(self) { return self + 1; };
+      exports.detect = function() {
+        if (typeof window !== 'undefined') return window.location.href;
+        return typeof document;
+      };`,
+  } }], `import { fallback, local, detect } from 'browser';
+    export function main(): string { return fallback() + '/' + local(4) + '/' + detect(); }`,
+  ['--compile-package', 'browser']);
+});
+
+test('declared dictionary interfaces can hold instances of a private class', async t => {
+  await matchesNode(t, [{ store: {
+    'package.json': JSON.stringify({ name: 'store', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `interface Item { value: number; read(): number; }
+      export declare class Store { items: { [name: string]: Item }; get(name: string): number; }`,
+    'index.js': `'use strict';
+      function Entry(n) { this.value = n; }
+      Entry.prototype.read = function() { return this.value; };
+      function Store() { this.items = Object.create(null); this.items['abc'] = new Entry(7); }
+      Store.prototype.get = function(name) { var item = this.items[name]; return item ? item.read() : -1; };
+      exports.Store = Store;`,
+  } }], `import { Store } from 'store';
+    export function main(): string {
+      const store = new Store();
+      return store.get('abc') + ':' + store.get('missing');
+    }`, ['--compile-package', 'store']);
+});
+
+test('a directly exported anonymous function receives default import declaration evidence', async t => {
+  await matchesNode(t, [{ decorate: {
+    'package.json': JSON.stringify({ name: 'decorate', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'declare function decorate(n: number): string; export = decorate;',
+    'index.js': "var prefix = 'value'; module.exports = function(n) { return prefix + (n + 1); };",
+  } }], `import decorate from 'decorate'; export function trace(): string { return decorate(6); }`,
+  ['--compile-package', 'decorate']);
+});
+
+test('directly required CommonJS functions preserve lexical scope, aliases and call shapes', async t => {
+  await matchesNode(t, [{ loaders: {
+    'package.json': JSON.stringify({ name: 'loaders', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'codec.js': `
+      var tsrDefault = 3;
+      module.exports = function(value) {
+        if (typeof value === 'string') return value.toUpperCase();
+        return value + tsrDefault;
+      };`,
+    'label.js': "var prefix = 'id'; module.exports = n => prefix + n;",
+    'step.js': 'function advance(n) { return n + 1; } module.exports = advance;',
+    'index.js': `
+      var decode = require('./codec');
+      var label = require('./label');
+      var next = require('./step');
+      var tsrDefault = 100;
+      exports.run = function() {
+        return label(next(decode(4))) + ':' + decode('abc') + ':' + tsrDefault;
+      };`,
+  } }], `import { run } from 'loaders'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'loaders']);
+});
+
+test('prototype methods from another module keep their receiver and lexical bindings', async t => {
+  await matchesNode(t, [{ counter: {
+    'package.json': JSON.stringify({ name: 'counter', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare class Counter { constructor(n: number); add(n: number): number; }',
+    'index.js': `'use strict';
+      var factor = 100;
+      var tsrPrototypeMethod0 = 1;
+      function Counter(n) { this.n = n + factor; }
+      Counter.external = { Promise: Promise };
+      Counter.prototype.add = require('./add');
+      exports.Counter = Counter;`,
+    'add.js': `'use strict';
+      var factor = 2;
+      var tsrPrototypeMethod0 = 5;
+      function step(n) { return n * factor + tsrPrototypeMethod0; }
+      module.exports = function(n) { this.n += step(n); return this.n; };`,
+  } }], `import { Counter } from 'counter';
+    export function main(): string {
+      const c = new Counter(1);
+      return c.add(2) + ':' + c.add(3);
+    }`, ['--compile-package', 'counter']);
+});
 
 test('constructor functions, prototypes and CommonJS modules compile from package source', async t => {
   const generated = await matchesNode(t, ['shapes'], `
@@ -188,11 +467,33 @@ export function stack(): string {
 `, ['--compile-package', 'kit']);
 });
 
+test('package locals reassigned from numbers to arrays retain their array values', async t => {
+  await matchesNode(t, [{ reassigned: {
+    'package.json': JSON.stringify({ name: 'reassigned', main: 'index.js' }),
+    'index.js': 'function h() { var x = 1; x = [1]; return x; }\nexports.h = h;\n',
+  } }], `
+    import { h } from 'reassigned';
+    export function run(): string { const x = h(); return Array.isArray(x) ? x.join(',') : String(x); }
+  `, ['--compile-package', 'reassigned']);
+});
+
+test('a package local can switch from a number to a returned record', async t => {
+  await matchesNode(t, [{ changing: {
+    'package.json': JSON.stringify({ name: 'changing', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function h(): number | { n: number };',
+    'index.js': 'function h() { var x = 1; x = { n: 1 }; return x; }\nexports.h = h;\n',
+  } }], `import { h } from 'changing';
+    export function trace(): string {
+      const x = h();
+      return typeof x === 'number' ? 'number' : 'record:' + x.n;
+    }`, ['--compile-package', 'changing']);
+});
+
 test('JavaScript packages fail closed at their JavaScript source position', t => {
   const cases = [
-    [{ 'index.js': 'function h() { var x = 1; x = [1]; return x; }\nexports.h = h;\n' }, 'h',
+    [{ 'index.js': 'function h() { var x = [1]; x = { n: 1 }; return x; }\nexports.h = h;\n' }, 'h',
       /index\.js:1:1: cannot infer the type of the result: conflicting types: /u],
-    [{ 'index.js': 'function f() { return arguments.length; }\nexports.f = f;\n' }, 'f', /index\.js:1:23: `arguments` is unsupported/u],
+    [{ 'index.js': 'function f() { return arguments[0] ? 1 : 2; }\nexports.f = f;\n' }, 'f', /index\.js:1:23: `arguments` is unsupported/u],
     [{ 'index.js': 'var x = 1;\nconsole.log(x);\nexports.x = x;\n' }, 'x',
       /index\.js:2:1: unsupported top-level statement in a JavaScript module/u],
     [{ 'index.js': "var other = require('other');\nexports.x = other.x;\n" }, 'x',
@@ -596,7 +897,7 @@ const flow = name => ({ [name]: {
     '\treturn this.v;',
     '};',
     'Box.prototype.spread = function () {',
-    '\treturn arguments.length;',
+    '\treturn arguments[0];',
     '};',
     'function run() {',
     "\treturn join(null, 'x') + ' ' + join('y', 'z') + ' ' + join('w', null) + ' ' + pick(null, 'b') + ' ' + pick('a', 'b')",
@@ -818,17 +1119,13 @@ test('evaluated xmldom initialization matches Node', async () => {
   assert.ok(compared > 5000);
 });
 
-// xmldom does not compile yet. Its whole initialization is evaluated; what blocks it is
-// reported by the coverage report and at the JavaScript position of the first failure.
-test('xmldom fails closed and reports coverage', t => {
+test('xmldom compiles a DOMParser entry and reports coverage', t => {
   const { root, run, write, compile } = workspace(t, []);
   const installed = fileURLToPath(new URL('../node_modules/@xmldom/xmldom', import.meta.url));
   cpSync(installed, join(root, 'node_modules', '@xmldom', 'xmldom'), { recursive: true });
   write('entry.ts', "import { DOMParser } from '@xmldom/xmldom';\n"
     + "export function f(): string { return new DOMParser().parseFromString('<a/>', 'text/xml').documentElement?.nodeName ?? ''; }\n");
-  const result = compile('--compile-package', '@xmldom/xmldom');
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /xmldom[\\/]lib[\\/][a-z-]+\.js:\d+:\d+: /u);
+  success(compile('--compile-package', '@xmldom/xmldom'));
   const report = JSON.parse(success(frontEnd(root, ['infer', '--package', '@xmldom/xmldom', '--from', root])));
   assert.equal(report.modules, 8);
   assert.deepEqual(report.unsupportedTopLevel, []);
@@ -1935,6 +2232,920 @@ test('string match with a non-global regular expression matches JavaScript', asy
   } }], "import { run } from 'matching';\nexport function main(): string { return run('x<?xml 10-20 here') + ',' + run('Hello') + ',' + run('42'); }\n", ['--compile-package', 'matching']);
 });
 
+test('constructor-assigned receiver methods preserve per-instance state', async t => {
+  await matchesNode(t, [{ counter: {
+    'package.json': JSON.stringify({ name: 'counter', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(n: number): string;',
+    'index.js': `
+      function Counter() {
+        if (arguments.length) throw new Error('no arguments');
+        this.total = 0;
+        this.advance = function (step) {
+          this.total += step;
+          return this.total;
+        };
+      }
+      Counter.prototype.read = function () { return this.total; };
+      function run(n) {
+        var a = new Counter(), b = new Counter();
+        a.advance(n); b.advance(1);
+        return a.advance(2) + ':' + b.advance(3) + ':' + a.advance(4) + ':' + b.read();
+      }
+      exports.run = run;
+    `,
+  } }], "import { run } from 'counter'; export function trace(): string { return run(5); }", ['--compile-package', 'counter']);
+});
+
+test('constructor method lowering rejects captures and early reads', t => {
+  for (const [prefix, body] of [
+    ['var initial = 1;', 'return this.n + initial;'],
+    ['this.seen = typeof this.next;', 'return this.n;'],
+  ]) {
+    const { write, compile } = workspace(t, [{ counter: {
+      'package.json': JSON.stringify({ name: 'counter', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(): number;',
+      'index.js': [
+        'function Counter() {', prefix, 'this.n = 1;',
+        'this.next = function () {', body, '}; }',
+        'function run() { return new Counter().next(); }',
+        'exports.run = run;',
+      ].join('\n'),
+    } }]);
+    write('entry.ts', "import { run } from 'counter'; export function read(): number { return run(); }");
+    const result = compile('--compile-package', 'counter');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /function value using|unsupported|cannot infer/u);
+  }
+});
+
+test('Node Buffer feature checks in CommonJS select the modern allocation and conversion paths', async t => {
+  await matchesNode(t, [{ binary: {
+    'package.json': JSON.stringify({ name: 'binary', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function convert(text: string): string;',
+    'utils.js': `
+      module.exports = {
+        alloc: function(size) {
+          if (Buffer.alloc) return Buffer.alloc(size);
+          var legacy = new Buffer(size);
+          legacy.fill(0);
+          return legacy;
+        },
+        from: function(data, encoding) {
+          if (Buffer.from && Buffer.from !== Uint8Array.from) return Buffer.from(data, encoding);
+          return new Buffer(data, encoding);
+        }
+      };
+    `,
+    'index.js': `
+      var utils = require('./utils');
+      exports.convert = function(text) {
+        var bytes = utils.alloc(3);
+        var encoded = utils.from(text, 'utf-8');
+        var copied = utils.from(new Uint8Array([65, 66]));
+        bytes[1] = 255;
+        if (!Buffer.isBuffer(bytes)) return 'wrong type';
+        return encoded.toString('hex') + '/' + bytes.slice(1).toString('hex') + '/' + copied.toString();
+      };
+    `,
+  } }], `
+    import { convert } from 'binary';
+    export function run(): string { return convert('aΩ🙂'); }
+  `, ['--compile-package', 'binary']);
+});
+
+test('CommonJS function assignments specialize by argument at internal calls', async t => {
+  await matchesNode(t, [{ poly: {
+    'package.json': JSON.stringify({ name: 'poly', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function read(value: number): string;',
+    'ops.js': 'module.exports = { identity: function(value) { return value; } };',
+    'index.js': `
+      var ops = require('./ops');
+      exports.read = function(value) {
+        return ops.identity("item") + (ops.identity(value) + 1);
+      };
+    `,
+  } }], `
+    import { read } from 'poly';
+    export function trace(): string { return read(6); }
+  `, ['--compile-package', 'poly']);
+});
+
+test('CommonJS function assignments propagate through imports and promise callbacks', async t => {
+  await matchesNode(t, [{ flow: {
+    'package.json': JSON.stringify({ name: 'flow', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function read(value: number): Promise<number>;',
+    'ops.js': 'var offset = 10; module.exports = { bump: function(n) { return n + offset; } };',
+    'utils.js': `
+      var ops = require('./ops');
+      exports.prepare = function(value) {
+        return Promise.resolve(value).then(function(n) { return ops.bump(n); });
+      };
+    `,
+    'index.js': `
+      var utils = require('./utils');
+      exports.read = value => utils.prepare(value).then(function(data) { return data * 2; });
+    `,
+  } }], `
+    import { read } from 'flow';
+    export async function trace(): Promise<number> { return await read(6); }
+  `, ['--compile-package', 'flow']);
+});
+
+test('JavaScript package promises preserve string, byte and array alternatives', async t => {
+  await matchesNode(t, [{ chunks: {
+    'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function read(kind: number): Promise<string | Buffer | Uint8Array | number[]>;',
+    'index.js': `
+      exports.read = async function(kind) {
+        if (kind === 0) return 'abc';
+        if (kind === 1) return Buffer.from('AZ');
+        if (kind === 2) return new Uint8Array([1, 2, 3]);
+        return [4, 5];
+      };
+    `,
+  } }], `
+    import { read } from 'chunks';
+    async function show(kind: number): Promise<string> {
+      const value = await read(kind);
+      if (typeof value === 'string') return value;
+      if (Array.isArray(value)) return value.join(',');
+      if (Buffer.isBuffer(value)) return value.toString('hex');
+      return String(value.length);
+    }
+    export async function trace(): Promise<string> {
+      return [await show(0), await show(1), await show(2), await show(3)].join('/');
+    }
+  `, ['--compile-package', 'chunks']);
+});
+
+test('JavaScript arrays infer their elements from fills and full writes', async t => {
+  await matchesNode(t, [{ allocate: {
+    'package.json': JSON.stringify({ name: 'allocate', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(text: string): string;',
+    'index.js': `
+      function run(text) {
+        var letters = new Array(text.length).fill('x');
+        var output = new Array(text.length);
+        for (var i = 0; i < text.length; i++) output[i] = text.charCodeAt(i);
+        return letters.join('') + ':' + output.join('/');
+      }
+      exports.run = run;
+    `,
+  } }], `
+    import { run } from 'allocate';
+    export function trace(): string { return run('A🙂') + ';' + run(''); }
+  `, ['--compile-package', 'allocate']);
+});
+
+test('local handler tables reject runtime writes through a row alias', t => {
+  const { write, compile } = workspace(t, [{ matrix: {
+    'package.json': JSON.stringify({ name: 'matrix', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(key: string, n: number): number;',
+    'index.js': `
+      var handlers = {};
+      handlers["row"] = { inc: function(x) { return x + 1; } };
+      exports.run = function(key, n) {
+        var row = handlers[key];
+        if (!row) return -1;
+        row.inc = function(x) { return x + 10; };
+        return row.inc(n);
+      };
+    `,
+  } }]);
+  write('entry.ts', "import { run } from 'matrix'; export function read(): number { return run('row', 2); }");
+  const result = compile('--compile-package', 'matrix');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /table through an alias/u);
+});
+
+test('local handler tables support direct nested calls and literal lookups', async t => {
+  await matchesNode(t, [{ matrix: {
+    'package.json': JSON.stringify({ name: 'matrix', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function convert(row: string, column: string, input: number): number;',
+    'index.js': `
+      var transform = {};
+      transform["first"] = {
+        inc: function(n) { return n + 1; },
+        twice: function(n) { return transform["first"]["inc"](n) * 2; }
+      };
+      transform["second"] = {
+        inc: function(n) { return n - 1; },
+        twice: function(n) { return n * 2; }
+      };
+      exports.convert = function(row, column, input) {
+        return transform[row][column](input);
+      };
+    `,
+  } }], `
+    import { convert } from 'matrix';
+    export function run(): string {
+      return [convert('first','twice',3), convert('second','inc',3)].join('/');
+    }
+    function missing(row: string, column: string): string {
+      try { return String(convert(row, column, 4)); }
+      catch (e) { return e instanceof TypeError ? e.message : 'unexpected'; }
+    }
+    export function errors(): string { return missing('first','absent') + '/' + missing('absent','inc'); }
+  `, ['--compile-package', 'matrix']);
+});
+
+test('local handler tables built at load time dispatch by two runtime keys', async t => {
+  await matchesNode(t, [{ matrix: {
+    'package.json': JSON.stringify({ name: 'matrix', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function convert(row: string, column: string, input: number): number;',
+    'index.js': `
+      var delta = 4;
+      function identity(x) { return x; }
+      var transform = {};
+      transform['a'] = { one: identity, two: function(x) { return x + delta; } };
+      transform['b'] = { one: function(x) { return x * x; }, two: identity };
+      function convert(row, column, input) {
+        var choices = transform[row];
+        if (!choices) return -1;
+        var handler = choices[column];
+        if (!handler) return -2;
+        return handler(input);
+      }
+      exports.convert = convert;
+    `,
+  } }], `
+    import { convert } from 'matrix';
+    export function run(): string {
+      return [convert('a','one',3), convert('a','two',3), convert('b','one',3), convert('b','two',3),
+        convert('bad','one',3), convert('b','bad',3)].join('/');
+    }
+  `, ['--compile-package', 'matrix']);
+});
+
+test('CommonJS export tables preserve key order, own checks and missing entries', async t => {
+  await matchesNode(t, [{ lookup: {
+    'package.json': JSON.stringify({ name: 'lookup', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function read(key: string): string;',
+    'values.js': "module.exports = { first: 'one', '12': 'twelve', '3': 'three', last: 'end' };",
+    'index.js': `
+      var values = require('./values');
+      function read(key) {
+        var result = "";
+        for (var k in values) {
+          if (!Object.prototype.hasOwnProperty.call(values, k)) continue;
+          result += k + values[k];
+        }
+        return result + '/' + Object.keys(values).join(',') + '/' + (values[key] || 'missing');
+      }
+      exports.read = read;
+    `,
+  } }], `
+    import { read } from 'lookup';
+    export function trace(): string { return read("last") + "/" + read("unknown"); }
+  `, ['--compile-package', 'lookup']);
+});
+
+test('CommonJS export tables reject writes and mutable aliases', t => {
+  for (const mutation of ['values[key] = "new";', 'delete (values[key]);', 'var alias = values; alias.first = "new";']) {
+    const { write, compile } = workspace(t, [{ lookup: {
+      'package.json': JSON.stringify({ name: 'lookup', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function read(key: string): string;',
+      'values.js': "exports.first = 'old';",
+      'index.js': `
+        var values = require('./values');
+        function read(key) { ${mutation} return values[key] || 'missing'; }
+        exports.read = read;
+      `,
+    } }]);
+    write('entry.ts', "import { read } from 'lookup'; export function run(): string { return read('first'); }");
+    const result = compile('--compile-package', 'lookup');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /CommonJS export table/u);
+  }
+});
+
+test('CommonJS export tables dispatch record handlers with their defining imports', async t => {
+  await matchesNode(t, [{ lookup: {
+    'package.json': JSON.stringify({ name: 'lookup', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function read(key: string, value: number): number;',
+    'offset.js': 'exports.offset = 10;',
+    'other.js': `
+      var options = require('./offset');
+      exports.magic = 'b';
+      exports.run = value => value + options.offset;
+    `,
+    'values.js': `
+      exports.FIRST = { magic: 'a', run: function(value) { return value * 2; } };
+      exports.SECOND = require('./other');
+    `,
+    'index.js': `
+      var values = require('./values');
+      function find(key) {
+        for (var k in values) {
+          if (!Object.prototype.hasOwnProperty.call(values, k)) continue;
+          if (values[k].magic === key) return values[k];
+        }
+        return null;
+      }
+      function read(key, value) {
+        var handler = find(key);
+        if (!handler) return -1;
+        return handler.run(value);
+      }
+      exports.read = read;
+    `,
+  } }], `
+    import { read } from 'lookup';
+    export function trace(): string { return read('a', 4) + "/" + read('b', 2) + "/" + read('x', 5); }
+  `, ['--compile-package', 'lookup']);
+});
+
+test('package promises preserve settlement, adoption and reaction order', async t => {
+  await matchesNode(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function start(n: number): Promise<number>;',
+    'index.js': `
+      function start(n) {
+        return new Promise(function(resolve, reject) {
+          if (n < 0) { reject('negative'); return; }
+          resolve(n + 1);
+          reject('late');
+        }).then(function(x) { return Promise.resolve(x * 2); });
+      }
+      exports.start = start;
+    `,
+  } }], `
+    import { start } from 'jobs';
+    class Log { text = ""; }
+    export async function trace(): Promise<string> {
+      const log = new Log();
+      const result = start(4).then(n => { log.text += "done" + n; });
+      queueMicrotask(() => { log.text += "tick"; });
+      try { await start(-1); } catch (e) { log.text += String(e); }
+      await result;
+      return log.text;
+    }
+  `, ['--compile-package', 'jobs']);
+});
+
+test('package promises follow a built-in constructor selected in a required module', async t => {
+  await matchesNode(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function later(n: number): Promise<number>;',
+    'external.js': `
+      var Chosen = null;
+      if (typeof Promise !== 'undefined') Chosen = Promise;
+      module.exports = { Promise: Chosen };
+    `,
+    'index.js': `
+      var external = require('./external');
+      function later(n) {
+        return new external.Promise(function(resolve) {
+          resolve(external.Promise.resolve(n));
+        });
+      }
+      exports.later = later;
+    `,
+  } }], `
+    import { later } from 'jobs';
+    export async function trace(): Promise<number> { return await later(12); }
+  `, ['--compile-package', 'jobs']);
+});
+
+test('package promises do not rewrite a mutable constructor binding', t => {
+  const { write, compile } = workspace(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function start(n: number): Promise<number>;',
+    'external.js': 'module.exports = { Promise: Promise };',
+    'index.js': `
+      var external = require('./external');
+      function start(n) {
+        external.Promise = function Fake() {};
+        return new external.Promise(function(resolve) { resolve(n); });
+      }
+      exports.start = start;
+    `,
+  } }]);
+  write('entry.ts', "import { start } from 'jobs'; export async function run(): Promise<number> { return await start(2); }");
+  const result = compile('--compile-package', 'jobs');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /can change its Promise constructor/u);
+});
+
+test('package promises preserve async function and method suspension and rejection', async t => {
+  await matchesNode(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export class Counter { value: number; run(n: number): Promise<number>; }
+      export function fetchValue(n: number): Promise<number>;
+    `,
+    'index.js': `
+      async function fetchValue(n) {
+        if (n < 0) throw 'negative';
+        var x = await Promise.resolve(n);
+        return x * 2;
+      }
+      function Counter() { this.value = 0; }
+      Counter.prototype.run = async function(n) {
+        this.value += 1;
+        var result = await fetchValue(n);
+        this.value += result;
+        return this.value;
+      };
+      exports.Counter = Counter;
+      exports.fetchValue = fetchValue;
+    `,
+  } }], `
+    import { Counter, fetchValue } from 'jobs';
+    export async function trace(): Promise<string> {
+      const c = new Counter();
+      const pending = c.run(5);
+      const before = c.value;
+      const after = await pending;
+      try { await fetchValue(-1); } catch (e) { return before + "/" + after + "/" + String(e); }
+      return 'missed';
+    }
+  `, ['--compile-package', 'jobs']);
+});
+
+test('package promises handle deferred resolution, executor throws and void fulfillment', async t => {
+  await matchesNode(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(n: number): Promise<void>; export function choose(n: number): Promise<number>;',
+    'index.js': `
+      function run(n) {
+        return new Promise((resolve, reject) => {
+          if (n === 0) throw 'early';
+          queueMicrotask(function() {
+            if (n < 0) reject('later');
+            else resolve();
+          });
+        });
+      }
+      function choose(n) {
+        return Promise.any([Promise.reject('skip'), Promise.resolve(n)]);
+      }
+      exports.run = run;
+      exports.choose = choose;
+    `,
+  } }], `
+    import { run, choose } from 'jobs';
+    export async function trace(): Promise<string> {
+      let value = "";
+      try { await run(0); } catch (e) { value += String(e); }
+      try { await run(-3); } catch (e) { value += String(e); }
+      await run(1);
+      return value + String(await choose(7));
+    }
+  `, ['--compile-package', 'jobs']);
+});
+
+test('package promises settle through all, race, catch and finally', async t => {
+  await matchesNode(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(n: number): Promise<number>;',
+    'index.js': `
+      function run(n) {
+        var recovered = Promise.reject("bad").catch(function() { return n; });
+        var first = Promise.race([Promise.resolve(2), Promise.resolve(3)]);
+        return Promise.all([recovered, first]).then(function(values) {
+          return values[0] + values[1];
+        }).finally(function() { return 99; });
+      }
+      exports.run = run;
+    `,
+  } }], `
+    import { run } from 'jobs';
+    export async function trace(): Promise<number> { return await run(8); }
+  `, ['--compile-package', 'jobs']);
+});
+
+test('arity overloads separate collection and receiver results inside and outside a package', async t => {
+  await matchesNode(t, [{ shelf: {
+    'package.json': JSON.stringify({ name: 'shelf', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export class Shelf {
+        item(name: string): number[];
+        item(name: string, value: number): this;
+        read(): number;
+      }
+    `,
+    'index.js': `
+      function Shelf() { this.value = 0; }
+      Shelf.prototype.item = function(name, value) {
+        if (arguments.length === 1) return [this.value, name.length];
+        this.value = value;
+        return this;
+      };
+      Shelf.prototype.read = function() { return this.item("key").length; };
+      exports.Shelf = Shelf;
+    `,
+  } }], `
+    import { Shelf } from 'shelf';
+    export function trace(): string {
+      const shelf = new Shelf();
+      return shelf.item("a", 7).item("long").join(",") + "/" + shelf.read();
+    }
+  `, ['--compile-package', 'shelf']);
+});
+
+test('arity overloads across modules preserve receiver identity and primitive tag tests', async t => {
+  await matchesNode(t, [{ book: {
+    'package.json': JSON.stringify({ name: 'book', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      interface Entry { read(): number }
+      export class Book {
+        lookup(key: string): Entry | null;
+        lookup(key: RegExp): Entry[];
+        lookup(key: string, value: number, extra?: number): this;
+      }
+    `,
+    'index.js': `
+      function Book() { this.value = 0; }
+      Book.prototype = require('./methods');
+      exports.Book = Book;
+    `,
+    'methods.js': `
+      function Entry(n) { this.n = n; }
+      Entry.prototype.read = function() { return this.n; };
+      function pattern(x) { return Object.prototype.toString.call(x) === '[object RegExp]'; }
+      module.exports = {
+        lookup: function(key, value, extra) {
+          if (arguments.length === 1) {
+            if (pattern(key)) return [new Entry(99)];
+            if (!key) return null;
+            return new Entry(this.value);
+          } else {
+            this.value = value + (extra === undefined ? 0 : extra);
+          }
+          return this;
+        }
+      };
+    `,
+  } }], `
+    import { Book } from 'book';
+    export function trace(): string {
+      const b = new Book();
+      const first = b.lookup("a", 4).lookup("a")!;
+      b.lookup("b", 5, 3);
+      return first.read() + "/" + b.lookup("b")!.read() + "/" + String(b.lookup("") === null);
+    }
+  `, ['--compile-package', 'book']);
+});
+
+test('arity overloads keep static declarations distinct despite name collisions', async t => {
+  await matchesNode(t, [{ convert: {
+    'package.json': JSON.stringify({ name: 'convert', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      interface Convert { read(): number; }
+      declare const Convert: {
+        new (n: number): Convert;
+        make(): number[];
+        make(n: number): Convert;
+        makeAtArity0(): number;
+      };
+      export = Convert;
+    `,
+    'index.js': `
+      function Convert(n) { this.n = n; }
+      Convert.prototype.read = function() { return this.n; };
+      Convert.makeAtArity0 = function() { return 42; };
+      Convert.make = function(n) {
+        if (arguments.length > 0) return new Convert(n);
+        return [7, 8];
+      };
+      module.exports = Convert;
+    `,
+  } }], `
+    import Convert from 'convert';
+    class Other { make(): number { return 17; } }
+    export function trace(): string {
+      return Convert.make().join(",") + "/" + Convert.make(11).read() + "/" +
+        Convert.makeAtArity0() + "/" + new Other().make();
+    }
+  `, ['--compile-package', 'convert']);
+});
+
+test('arity overloads keep conflicting results at the same count visible', t => {
+  const { write, compile } = workspace(t, [{ indexer: {
+    'package.json': JSON.stringify({ name: 'indexer', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export class Indexer {
+        find(): number;
+        find(key: string): this;
+        find(key: number): number[];
+      }
+    `,
+    'index.js': `
+      function Indexer() { this.value = 1; }
+      Indexer.prototype.find = function(key) {
+        if (arguments.length === 0) return this.value;
+        if (typeof key === 'string') return this;
+        return [key];
+      };
+      exports.Indexer = Indexer;
+    `,
+  } }]);
+  write('entry.ts', `
+    import { Indexer } from 'indexer';
+    export function trace(): number {
+      const store = new Indexer();
+      return store.find('name').find() + store.find(1).length;
+    }
+  `);
+  const result = compile('--compile-package', 'indexer');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /result: conflicting types: array \| class/u);
+});
+
+test('hoisted counters carry element types through class array loops', async t => {
+  await matchesNode(t, [{ rows: {
+    'package.json': JSON.stringify({ name: 'rows', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Row(n) { this.n = n; }
+      Row.prototype.format = function(prefix) { return prefix + this.n; };
+      function Rows() { this.items = []; }
+      Rows.prototype.show = function() {
+        var i, row;
+        var result = '';
+        for (i = 0; i < this.items.length; i++) {
+          row = this.items[i];
+          result += row.format('row');
+        }
+        return result + ':' + i;
+      };
+      exports.run = function() {
+        var rows = new Rows();
+        var empty = rows.show();
+        rows.items.push(new Row(1), new Row(2));
+        return empty + '/' + rows.show();
+      };`,
+  } }], `import { run } from 'rows'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'rows']);
+});
+
+test('numeric package dictionary keys use the same property names as Node', async t => {
+  await matchesNode(t, [{ metadata: {
+    'package.json': JSON.stringify({ name: 'metadata', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Fields() { this.values = {}; }
+      Fields.prototype.put = function(id, text) { this.values[id] = { id: id, text: text }; };
+      Fields.prototype.read = function(id) {
+        var entry = this.values[id];
+        if (!entry) return '-';
+        return entry.text;
+      };
+      exports.run = function() {
+        var table = new Fields();
+        table.put(-0, 'zero');
+        table.put(2.5, 'fraction');
+        table.put(NaN, 'nan');
+        var keys = Object.create(null);
+        var i = 1;
+        keys[i++] = 'one';
+        keys[true] = 'yes';
+        return table.read(0) + ':' + table.read(2.5) + ':' + table.read(NaN) + ':' + table.read(42)
+          + ':' + keys['1'] + ':' + keys['true'] + ':' + i + ':' + Object.prototype.hasOwnProperty.call(keys, 1);
+      };`,
+  } }], `import { run } from 'metadata'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'metadata']);
+});
+
+test('event dictionaries reset to fresh empty arrays and retain their array tag', async t => {
+  await matchesNode(t, [{ emitter: {
+    'package.json': JSON.stringify({ name: 'emitter', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Events() { this.handlers = { data: 0, end: 2 }; }
+      Events.prototype.read = function(name) { return this.handlers[name]; };
+      Events.prototype.clear = function() { this.handlers = []; };
+      Events.prototype.restore = function() { this.handlers = { data: 3, end: 4 }; };
+      Events.prototype.snapshot = function() {
+        return Array.isArray(this.handlers) + ':' + this.read('data') + ':' + this.read('end');
+      };
+      exports.run = function() {
+        var a = new Events(), b = new Events();
+        var first = a.snapshot();
+        a.clear();
+        var second = a.snapshot() + '/' + b.snapshot();
+        a.restore();
+        return first + '/' + second + '/' + a.snapshot();
+      };`,
+  } }], `import { run } from 'emitter'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'emitter']);
+});
+
+test('array resets reject observable inherited keys, unknown keys and escaping containers', t => {
+  for (const read of ["this.handlers['push']", "this.handlers['length']", 'this.handlers[key]', 'this.handlers']) {
+    const { write, compile } = workspace(t, [{ reset: {
+      'package.json': JSON.stringify({ name: 'reset', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(key: string): string;',
+      'index.js': `
+        function Events() { this.handlers = { data: 1 }; }
+        Events.prototype.clear = function() { this.handlers = []; };
+        Events.prototype.get = function(key) { return ${read}; };
+        exports.run = function(key) {
+          var e = new Events();
+          e.clear();
+          return typeof e.get(key);
+        };`,
+    } }]);
+    write('entry.ts', "import { run } from 'reset'; export function trace(): string { return run('push'); }");
+    const result = compile('--compile-package', 'reset');
+    assert.notEqual(result.status, 0, read);
+    assert.match(result.stderr, /conflicting types: array \| record/u);
+  }
+});
+
+test('package dictionaries can store numbers and record references together', async t => {
+  await matchesNode(t, [{ fields: {
+    'package.json': JSON.stringify({ name: 'fields', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(key: string): string;',
+    'index.js': `
+      function put(info, key, value) { info[key] = value; }
+      function show(value) {
+        if (typeof value === 'number') return 'n' + value;
+        if (!value) return '-';
+        value.size += 2;
+        return 'f' + value.size;
+      }
+      exports.run = function(key) {
+        var info = Object.create(null);
+        var file = { size: 4 };
+        put(info, 'count', 0);
+        put(info, 'file', file);
+        return show(info[key]) + ':' + file.size;
+      };`,
+  } }], `import { run } from 'fields';
+    export function trace(): string { return run('count') + ',' + run('file') + ',' + run('missing'); }`,
+  ['--compile-package', 'fields']);
+});
+
+test('listeners sharing a signature can read unnamed arguments in either order', async t => {
+  await matchesNode(t, [{ listeners: {
+    'package.json': JSON.stringify({ name: 'listeners', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(reverse: boolean): string;',
+    'index.js': `
+      'use strict';
+      function relay(cb, args, self) { return cb.apply(self || null, args || []); }
+      exports.run = function(reverse) {
+        function send(listener, n) { return listener(n, 'event'); }
+        function dispatch(listener, n) { return listener('evt', n); }
+        var a = send(function(n, tag) { return tag + n; }, 1);
+        var b = send(function() { return arguments[1] + arguments[0] + ':' + arguments.length; }, 2);
+        var c = dispatch(function() { return arguments[0] + arguments[1]; }, 3);
+        var d = dispatch(function(tag, n) { return tag + n; }, 4);
+        var e = send(function() {
+          return relay(function(value, name) { return name.toUpperCase() + (value + 1); }, arguments, null);
+        }, 5);
+        var f = dispatch(function() { return String(arguments.length); }, 6);
+        return (reverse ? d + c + b + a : a + b + c + d) + e + f;
+      };`,
+  } }], `import { run } from 'listeners';
+    export function trace(): string { return run(false) + ',' + run(true); }`,
+  ['--compile-package', 'listeners']);
+});
+
+test('deferred listeners forward arguments after the current microtasks', async t => {
+  await matchesNode(t, [{ 'deferred-listeners': {
+    'package.json': JSON.stringify({ name: 'deferred-listeners', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(n: number): Promise<string>;',
+    'index.js': `
+      function dispatch(listener, n) { listener(n); }
+      function delay(callback, args) {
+        setImmediate(function() { callback.apply(null, args); });
+      }
+      exports.run = function(n) {
+        return new Promise(function(resolve) {
+          var log = 'start';
+          dispatch(function() {
+            delay(function(value) { resolve(log + ':' + value); }, arguments);
+          }, n);
+          queueMicrotask(function() { log += ':micro'; });
+          log += ':sync';
+        });
+      };`,
+  } }], `import { run } from 'deferred-listeners';
+    export async function trace(): Promise<string> { return await run(7); }`,
+  ['--compile-package', 'deferred-listeners']);
+});
+
+test('apply relays preserve the receiver and dispatch overrides', async t => {
+  await matchesNode(t, [{ relay: {
+    'package.json': JSON.stringify({ name: 'relay', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Base() { this.n = 2; }
+      Base.prototype.step = function() { this.n++; return this.n; };
+      function Child() { Base.call(this); }
+      Child.prototype = Object.create(Base.prototype);
+      Child.prototype.step = function() { this.n += 4; return this.n; };
+      function invoke(callback, args, self) { return callback.apply(self || null, args || []); }
+      function runStep(obj) { return invoke(obj.step, [], obj); }
+      function maybe(obj) {
+        try { return String(invoke(obj.step, [], obj)); }
+        catch (e) { return (e instanceof TypeError) + ':' + e.message; }
+      }
+      exports.run = function() {
+        var a = new Base(), b = new Child();
+        return runStep(a) + ':' + runStep(b) + ':' + a.n + ':' + b.n
+          + ':' + maybe(a) + ':' + maybe(null) + ':' + maybe(undefined);
+      };`,
+  } }], `import { run } from 'relay'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'relay']);
+});
+
+test('fixed arguments positions preserve parameter types and omitted values', async t => {
+  await matchesNode(t, [{ positions: {
+    'package.json': JSON.stringify({ name: 'positions', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function read(a: string, b?: number): string;',
+    'index.js': `
+      'use strict';
+      function read(a, b) {
+        var first = arguments[0];
+        var second = arguments[1];
+        return first.toUpperCase() + ':' + second + ':' + arguments.length;
+      }
+      exports.read = read;`,
+  } }], `import { read } from 'positions';
+    export function trace(): string { return [read('a'), read('b', undefined), read('c', 0)].join(','); }`,
+  ['--compile-package', 'positions']);
+});
+
+test('listener argument forwarding rejects mutation and observable arguments identity', t => {
+  for (const body of [
+    'args[0] = 7; return args[0];',
+    'return Array.isArray(args) ? 1 : 0;',
+    'return args === other ? 1 : 0;',
+  ]) {
+    const { write, compile } = workspace(t, [{ inspectargs: {
+      'package.json': JSON.stringify({ name: 'inspectargs', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(): number;',
+      'index.js': `
+        function inspect(args, other) { ${body} }
+        function dispatch(listener) { return listener(2); }
+        exports.run = function() {
+          return dispatch(function() { return inspect(arguments, arguments); });
+        };`,
+    } }]);
+    write('entry.ts', "import { run } from 'inspectargs'; export function trace(): number { return run(); }");
+    const result = compile('--compile-package', 'inspectargs');
+    assert.notEqual(result.status, 0, body);
+    assert.match(result.stderr, /`arguments` is unsupported|cannot infer the type of parameter (args|other): no evidence/u);
+  }
+});
+
+test('fixed arguments reads reject unsafe parameter substitutions', t => {
+  for (const body of [
+    'a = 7; return arguments[0];',
+    'arguments[0] = 7; return a;',
+    '{ let a = 7; return arguments[0]; }',
+  ]) {
+    const { write, compile } = workspace(t, [{ unsafe: {
+      'package.json': JSON.stringify({ name: 'unsafe', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function read(a: number): number;',
+      'index.js': `'use strict'; function read(a) { ${body} } exports.read = read;`,
+    } }]);
+    write('entry.ts', "import { read } from 'unsafe'; export function run(): number { return read(2); }");
+    const result = compile('--compile-package', 'unsafe');
+    assert.notEqual(result.status, 0, body);
+    assert.match(result.stderr, /arguments|unsupported|cannot infer/u);
+  }
+});
+
+test('arguments.length survives package overloads and explicit undefined', async t => {
+  await matchesNode(t, [{ arities: {
+    'package.json': JSON.stringify({ name: 'arities', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function size(a?: number): number; export class Box { read(): number; read(x: number): number; }',
+    'index.js': `
+      function size(a) { return arguments.length; }
+      function Box() {}
+      Box.prototype.read = function (x) { return arguments.length; };
+      exports.Box = Box;
+      exports.size = size;
+    `,
+  } }], `
+    import { size, Box } from 'arities';
+    export function trace(): string {
+      const b = new Box();
+      return [size(), size(undefined), size(4), b.read(), b.read(3)].join(',');
+    }
+  `, ['--compile-package', 'arities']);
+});
+
+test('zero-parameter constructor arguments.length cannot silently discard extra arguments', t => {
+  const { write, compile } = workspace(t, [{ noargs: {
+    'package.json': JSON.stringify({ name: 'noargs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): number;',
+    'index.js': [
+      'function Check() { this.count = arguments.length; }',
+      'function run() { return new Check(1).count; }',
+      'exports.run = run;',
+    ].join('\n'),
+  } }]);
+  write('entry.ts', "import { run } from 'noargs'; export function read(): number { return run(); }");
+  const result = compile('--compile-package', 'noargs');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /arguments|unsupported|cannot infer/u);
+});
+
 // A catch binding narrowed by `instanceof` to a class extending Error is an instance of it:
 // passed on (as xmldom passes it to `fatalError` as the cause) and read through its fields.
 test('caught errors narrowed by instanceof and passed on match JavaScript', async t => {
@@ -2408,21 +3619,9 @@ test('properties telling classes apart and calls of function values match JavaSc
   } }], "import { run } from 'kinds';\nexport function main(): string { return run('ab cd ef') + ' ' + run('ab c'); }\n", ['--compile-package', 'kinds']);
 });
 
-// The goal: a program building a DOM with @xmldom/xmldom, compiled together with the
-// unmodified package source as installed, prints what Node prints with the real package.
-// The goal: DOMParser, compiled from xmldom's own source, parses OOXML parts exactly like Node.
-// Until every construct it needs compiles, it fails closed (now where the SAX parser passes
-// its entity replacer to a function whose nested function captures it); once it compiles, the
-// Rust must print what Node prints.
+// Compile the installed package from source and compare both successful parses and a malformed document.
 test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => {
   const source = readFileSync(join(fixtures, '..', 'xmldom-parts', 'entry.ts'), 'utf8');
-  const { write, compile } = workspace(t, [{ installed: '@xmldom/xmldom' }]);
-  write('entry.ts', source);
-  const result = compile('--compile-package', '@xmldom/xmldom');
-  if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:221:\d+: only an arrow function, a function expression or a module function can be stored as a function value/u);
-    return;
-  }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);
 });
 

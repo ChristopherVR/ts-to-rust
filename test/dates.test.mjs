@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
-import { dependencies, matchesNodeIn, runRust, success, workspace } from './support/host.mjs';
+import { dependencies, matchesNodeIn, runRust } from './support/host.mjs';
 
 // Date objects are shared handles to a mutable time value: identity, copies, records holding
 // them, UTC fields and setters, Date.UTC, Date.parse of the ISO format and toISOString, as V8
@@ -18,7 +18,6 @@ export function formatted(): string {
   const out: string[] = [];
   for (const time of [NaN, 0, -1, 8.64e15, -8.64e15, Date.UTC(-1, 0), Date.UTC(10000, 0)]) {
     const d = new Date(time);
-    // @ts-expect-error TypeScript omits the legacy alias.
     const gmt: string = d.toGMTString();
     out.push(d ? d.toUTCString() + '/' + gmt : 'false');
   }
@@ -28,23 +27,214 @@ export function formatted(): string {
 }`, ['formatted']);
 });
 
-test('Date operations that name the time zone or depend on the locale fail at conversion', async t => {
+test('Date.toJSON returns an ISO string or null, including in nested JSON', async t => {
+  await compareStrings(t, `
+function serialize(date: Date): string | null {
+  return date.toJSON();
+}
+export function json(): string {
+  const out: string[] = [];
+  for (const time of [NaN, 0, -1, 8.64e15, -8.64e15, Date.UTC(-1, 0), Date.UTC(10000, 0)]) {
+    const d = new Date(time);
+    const value = d.toJSON('key');
+    out.push(serialize(d) ?? 'null', JSON.stringify(d.toJSON()), JSON.stringify({ value, dates: [d] }));
+    out.push(d.toJSON(d.setTime(123)) ?? 'null');
+  }
+  return out.join('|');
+}`, ['json']);
+});
+
+test('Date formatting with an explicit UTC zone needs no host dependencies', async t => {
+  await compareStrings(t, `
+export function utc(): string {
+  const out: string[] = [];
+  for (const t of [0, 43200000, -1, Date.UTC(-1, 0), -8.64e15, 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(d.toLocaleString('en-US', { timeZone: 'UTC' }), d.toLocaleString('en-GB', { timeZone: 'UTC' }),
+      d.toLocaleDateString('en-gb', { timeZone: 'UTC' }), d.toLocaleTimeString('en-us', { timeZone: 'utc' }));
+  }
+  return out.join('|');
+}`, ['utc']);
+});
+
+test('English Date styles, component widths and clock cycles match Node in UTC', async t => {
+  const cases = [
+    ['Date', { dateStyle: 'full' }],
+    ['Date', { dateStyle: 'short' }],
+    ['Date', { weekday: 'short', month: 'short', day: '2-digit', year: '2-digit', era: 'long' }],
+    ['Date', { weekday: 'narrow', month: 'narrow', hour: '2-digit' }],
+    ['Date', { hour: 'numeric' }],
+    ['Time', { timeStyle: 'full' }],
+    ['Time', { timeStyle: 'short', hour12: true }],
+    ['Time', { timeStyle: 'medium', hour12: false }],
+    ['Time', { hour: '2-digit', minute: 'numeric', hourCycle: 'h11' }],
+    ['Time', { hour: 'numeric', minute: '2-digit', hourCycle: 'h24' }],
+    ['Time', { day: 'numeric' }],
+    ['', { dateStyle: 'medium', timeStyle: 'long' }],
+    ['', { dateStyle: 'long', timeStyle: 'short' }],
+    ['', { era: 'short', timeZoneName: 'long' }],
+    ['', { second: 'numeric', fractionalSecondDigits: 1 }],
+    ['', { fractionalSecondDigits: 2 }],
+    ['', { hour: 'numeric', minute: 'numeric', second: 'numeric', fractionalSecondDigits: 3 }],
+  ];
+  const calls = ['en-US', 'en-GB'].flatMap(locale => cases.map(([method, options]) =>
+    `d.toLocale${method}String('${locale}', ${JSON.stringify({ ...options, timeZone: 'UTC' })})`));
+  await compareStrings(t, `
+export function styles(): string {
+  const out: string[] = [];
+  for (const t of [0, 43200007, -1, Date.UTC(2024, 8, 3, 15, 4, 5, 678), Date.UTC(-1, 0), -62167219200000, -8.64e15, 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(${calls.join(',\n      ')});
+  }
+  return out.join('|');
+}`, ['styles']);
+});
+
+test('module Dates use the runtime zone for local calendar inputs and preserve explicit offsets', async t => {
+  await matchesNodeIn(t, `
+const local = new Date(2024, 2, 10, 2, 30);
+const iso = new Date('2024-03-10T02:30:00');
+const fixed = new Date('2024-03-10T02:30:00-05:00');
+const times = [Date.parse('2024-03-10T02:30:00'), Date.UTC(2024, 2, 10, 7, 30)];
+export function calendar(): string {
+  return [local.toISOString(), iso.toISOString(), fixed.toISOString(), times.join('/')].join('|');
+}
+`, [{ TZ: 'America/New_York' }, { TZ: 'Asia/Kolkata' }, { TZ: 'UTC' }]);
+});
+
+test('Date offset literals normalize signs and minutes without host dependencies', async t => {
+  await compareStrings(t, `
+export function offsets(): string {
+  const out: string[] = [];
+  for (const t of [0, -1, 86399999, Date.UTC(2024, 1, 29, 20), -8.64e15, 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(d.toLocaleString('en-GB', { timeZone: '+0545' }),
+      d.toLocaleDateString('en-US', { timeZone: '-03:30', dateStyle: 'full' }),
+      d.toLocaleTimeString('en-US', { timeZone: '+09', timeStyle: 'short' }),
+      d.toLocaleString('en-US', { timeZone: '-00:00' }),
+      d.toLocaleString('en-GB', { timeZone: 'Etc/GMT+5' }),
+      d.toLocaleString('en-GB', { timeZone: 'Etc/GMT-14' }),
+      d.toLocaleString('en-GB', { timeZone: 'GMT' }),
+      d.toLocaleString('en-US', { timeZone: '-23:59' }),
+      d.toLocaleString('en-US', { timeZone: '+23:59' }));
+  }
+  return out.join('|');
+}`, ['offsets']);
+});
+
+test('explicit Date zones match Node through DST gaps and folds independently of host TZ', async t => {
+  await matchesNodeIn(t, `
+export function zoned(): string {
+  const out: string[] = [];
+  const spring = Date.UTC(2024, 2, 10, 7);
+  const fall = Date.UTC(2024, 10, 3, 6);
+  const lordHowe = Date.UTC(2024, 9, 5, 15, 30);
+  for (const t of [spring - 1, spring, fall - 1, fall, lordHowe - 1, lordHowe, Date.UTC(1900, 0),
+    Date.UTC(2011, 11, 30, 10), -1, 0, -8.64e15, 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(d.toLocaleString('en-GB', { timeZone: 'america/new_york', dateStyle: 'full', timeStyle: 'medium' }),
+      d.toLocaleTimeString('en-US', { timeZone: 'US/Eastern', hour: 'numeric', minute: 'numeric', fractionalSecondDigits: 3 }),
+      d.toLocaleString('en-GB', { timeZone: 'Australia/Lord_Howe' }),
+      d.toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }),
+      d.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }),
+      d.toLocaleDateString('en-US', { timeZone: 'Pacific/Apia', dateStyle: 'long' }),
+      d.toLocaleTimeString('en-US', { timeZone: 'Asia/Tokyo' }));
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }, { TZ: 'America/Los_Angeles' }]);
+});
+
+test('English Date component formats use local time across a DST jump', async t => {
+  await matchesNodeIn(t, `
+export function local(): string {
+  const out: string[] = [];
+  for (const t of [Date.UTC(2024, 2, 10, 6, 59, 59, 999), Date.UTC(2024, 2, 10, 7)]) {
+    const d = new Date(t);
+    out.push(d.toLocaleString('en-GB', { dateStyle: 'full', timeStyle: 'medium' }),
+      d.toLocaleTimeString('en-US', { hour: 'numeric', minute: 'numeric', fractionalSecondDigits: 3 }));
+  }
+  return out.join('|');
+}`, [{ TZ: 'America/New_York' }, { TZ: 'Asia/Kolkata' }]);
+});
+
+test('Date strings and implicit conversions match Node across zones and equivalent years', async t => {
+  const source = `
+function optional(d: Date | null): string { return String(d); }
+export function strings(): string {
+  const out: string[] = [optional(null)];
+  for (const time of [NaN, 0, 1, -1, -8.64e15, 8.64e15, Date.UTC(-1, 0), Date.UTC(1880, 6), Date.UTC(1900, 0),
+    Date.UTC(2024, 2, 10, 6, 59, 59), Date.UTC(2024, 2, 10, 7), Date.UTC(2024, 6, 1), Date.UTC(2024, 10, 3, 6),
+    2147483647000, 2147483647001, Date.UTC(2400, 1), Date.UTC(2500, 6)]) {
+    const d = new Date(time);
+    out.push(d.toString(), d.toTimeString(), String(d), \`[\${d}]\`, 'x' + d, d + 'y', optional(d), [d, d].join('/'));
+  }
+  return out.join('|');
+}
+export function current(): boolean {
+  const now = Date();
+  return now.includes(' GMT') && now.endsWith(')');
+}`;
+  const zones = ['UTC', 'GMT', 'America/New_York', 'US/Eastern', 'Europe/London', 'Europe/Dublin', 'Asia/Kolkata',
+    'Australia/Lord_Howe', 'Australia/Brisbane', 'Pacific/Chatham', 'Africa/Casablanca', 'Etc/GMT+5'];
+  if (process.platform === 'win32') zones.push('PST', 'IST', 'GMT+05:30', 'GMT-0130', 'GMT+04:00:30', 'Invalid/Zone');
+  const space = await matchesNodeIn(t, source, zones.map(TZ => ({ TZ, LC_ALL: 'en_US.UTF-8' })));
+  if (process.platform !== 'win32') {
+    const [result] = runRust(space.read('generated.rs'), dependencies(space), ['strings'], space.root,
+      [{ TZ: 'UTC', LC_ALL: 'fr_FR.UTF-8' }]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /time zone names are unavailable for locale/u);
+  }
+});
+
+test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
-    ['toString', 'export function f(d: Date): string { return d.toString(); }', /the time zone.s name, the locale/u],
-    ['locale formatting', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /the time zone.s name, the locale/u],
-    ['Date()', 'export function f(): string { return Date(); }', /returns the local time as a string/u],
+    ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
+    ['other locale', 'export function f(d: Date): string { return d.toLocaleTimeString("de-DE"); }', /literal locale/u],
+    ['unknown zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Unknown" }); }', /Invalid Date locale options/u],
+    ['invalid offset', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+24:00" }); }', /Invalid Date locale options/u],
+    ['SystemV zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "SystemV/PST8" }); }', /SystemV|Invalid Date locale options/u],
+    ['regional name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Tokyo", timeZoneName: "long" }); }', /time zone names require/u],
+    ['fixed name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+00:00", timeStyle: "full" }); }', /time zone names require/u],
+    ['dynamic hour', 'export function f(d: Date, b: boolean): string { return d.toLocaleString("en-GB", { hour12: b }); }', /literal values/u],
+    ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
+    ['invalid month', 'export function f(d: Date): string { return d.toLocaleString("en-US", { month: "bad" as "long" }); }', /Invalid Date locale options/u],
+    ['invalid precision', 'export function f(d: Date): string { return d.toLocaleString("en-US", { fractionalSecondDigits: 4 as 3 }); }', /Invalid Date locale options/u],
+    ['mixed style', 'export function f(d: Date): string { return d.toLocaleString("en-US", { dateStyle: "full", year: "numeric" }); }', /Invalid Date locale options/u],
+    ['unexpected time style', 'export function f(d: Date): string { return d.toLocaleDateString("en-US", { timeStyle: "short" }); }', /Invalid Date locale options/u],
+    ['unexpected date style', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { dateStyle: "short" }); }', /Invalid Date locale options/u],
+    ['a concatenation that may change its left side', 'function g(d: Date): string { d.setTime(0); return ""; }\n'
+      + 'export function f(d: Date): string { return d + g(d); }', /pure right operand/u],
     ['a comparison that may change its left side', 'function g(d: Date): Date { d.setTime(0); return d; }\n'
       + 'export function f(d: Date): boolean { return d < g(d); }', /right operand without side effects/u],
   ]);
 });
 
-test('Date.parse panics on strings outside the supported ISO format', t => {
-  const space = workspace(t);
-  space.write('entry.ts', "export function parse(): number { return Date.parse(process.env['DATE_TEXT'] ?? ''); }");
-  success(space.compile());
-  const envs = [{ DATE_TEXT: 'Jan 2 2020' }, { DATE_TEXT: '2020-13-01' }];
-  for (const result of runRust(space.read('generated.rs'), dependencies(space), ['parse'], space.root, envs)) {
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /only the ISO date-time format/u);
+test('legacy date strings, ISO fallbacks and invalid inputs match Node', async t => {
+  const cases = [
+    '', ' ', 'not a date', '12:34', '2 January 2020', 'Jan 2 2020', 'Jan-02-20', 'jan2,2020', '2020 January 2',
+    'Thu, 01 Jan 1970 00:00:00 GMT', 'Thu Jan 01 1970 10:00:00 GMT+1000 (Australian Eastern Standard Time)',
+    'Sunday, 06-Nov-94 08:49:37 GMT', 'Sun Nov  6 08:49:37 1994', '04 DecFoo 1995', '04 De 1995', 'March 2024',
+    '1/2/03', '31/12/2020', '2019/02/29', '1-2-49', '1-2-50', '1970,01,01', '2020.2.3', '2020-13-01',
+    '2020-', '2020-01-', '-000000-01-02', '-000001-01-02 00:00', '0001-01-02 ', '2020-01-01Z',
+    ' 2020-01-01T00:00Z', '2020-01-01T00:00Z ', '2020-01-01 24:00', '2020-01-01 24:00:00.001',
+    '03/10/2024 02:30', '11/03/2024 1:30 AM', 'Oct 6 2024 02:15', 'Apr 7 2024 1:45',
+    '2020-01-01\x00ignored', 'Jan\u00a02\u00a02020', 'Jan 2 2020 (a (nested) comment)', 'Jan 2 2020 (open',
+    'Jan 2 2020)', 'Jan 2 2020 trailing', 'Jan 2 2020 12:34PM', '12::30 Jan 2 2020', 'Dec 1 1995 12:30.5',
+    '1970-1-1 0:0:0.12345Z', 'Jan 2 2020 00:15 pm', 'Jan 2 2020 13:00 PM', 'Jan 2 2020 12:01 AM',
+    'Jan 2 2020 12:01 PM', 'Jan 2 2020 1:02:03.004', 'Dec 31 1999 23:59:60', 'Nov 31 2000', 'Feb 32 2000',
+    '2000-01-01 01:00 +400000:00', '2000-01-01 01:00 +700000:00', '99999999999999999999999999999999',
+    ...['UT', 'UTC', 'GMT', 'Z', 'CDT', 'CST', 'EDT', 'EST', 'MDT', 'MST', 'PDT', 'PST', 'JST', 'GMT-5',
+      '+0530', '-330', '-05:30', '+5:45', '+24:30', '+9999', '+12345', '+', '-'].map(zone => 'Jan 2 2020 03:04 ' + zone),
+  ];
+  for (const year of ['0', '1', '12', '13', '31', '32', '49', '50', '99', '100', '0001', '0000', '2024']) {
+    cases.push(year, year + '/02/03', '02/03/' + year, 'Jan ' + year, year + '-02-03', year + '-02-03 ');
   }
+  await matchesNodeIn(t, `
+export function parsed(): string {
+  const out: string[] = [];
+  for (const text of ${JSON.stringify(cases)}) {
+    out.push(String(Date.parse(text)) + '/' + new Date(text).getTime());
+  }
+  return out.join('|');
+}`, ['UTC', 'America/New_York', 'Australia/Lord_Howe', 'Asia/Kolkata'].map(TZ => ({ TZ })));
 });

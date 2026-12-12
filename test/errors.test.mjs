@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -102,10 +103,42 @@ test('thrown errors become Err values with JavaScript names and messages', async
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
 });
 
-test('throwing anything but a built-in error fails closed', t => {
+test('object and array throws keep identity through rethrow, mutations and conversion', async t => {
+  await compareStrings(t, `
+function fail(): number { throw { detail: 'oops', code: 7, data: [1, 2] }; }
+export function thrown(): string {
+  try { fail(); } catch (e: any) {
+    try { throw e; } catch (again: any) {
+      return [typeof e, String(e instanceof Error), String(again === e), String(e.detail),
+        String(e.data[1]), String(e), JSON.stringify(again)].join('/');
+    }
+  }
+  return 'none';
+}
+export function array(): string {
+  const values = [1, 2];
+  try { throw values; } catch (e) {
+    if (Array.isArray(e)) {
+      e.push(3);
+      return String(e) + '/' + values.join(',') + '/' + String(e === values);
+    }
+  }
+  return 'none';
+}
+export function conversion(): string {
+  try { throw { toString: 4 }; }
+  catch (reason) {
+    try { return String(reason); }
+    catch (err) { return String(err); }
+  }
+}
+`, ['thrown', 'array', 'conversion']);
+});
+
+test('unsupported thrown values and error options fail closed', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['export function f(): number { throw "oops"; }', /built-in error/u],
+    ['export function f(): number { throw () => 1; }', /thrown value must be/u],
     ['export function f(): number { throw new Error("a", { cause: 1 }); }', /cause/u],
   ]) {
     write('entry.ts', source);

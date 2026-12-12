@@ -3,7 +3,7 @@
 //! The IR spells a type as a string: the scalar names (`f64`, `bool`, `text`, `bytes`,
 //! `dataview`), the historical shorthands (`optionalnumber`, `optionaltext`, `array:f64`,
 //! `array:bool`, `array:text`), and the generic forms `array<T>`, `optional<T>`,
-//! `record<Name>`, `dict<T>`, `map<K,V>` and `set<K>` (keys are `f64`, `bool` or `text`),
+//! `record<Name>`, `dict<T>`, `map<K,V>` and `set<K>` (keys are `f64`, `bool`, `text` or `symbol`),
 //! function types `fn<R;P1;P2>` (result first, then the parameters), and `class<Root>`: a
 //! shared handle to an object of any class in the hierarchy rooted at `Root`; `typed<K>` (an
 //! owned `Uint8Array`, `Uint32Array` or `Int32Array` for `K` = `u8`, `u32`, `i32`, or the bytes
@@ -116,6 +116,7 @@ pub(crate) enum Host {
     Subtle,
     CryptoKey,
     TextDecoder,
+    Buffer,
     AbortController,
     AbortSignal,
     Url,
@@ -123,7 +124,7 @@ pub(crate) enum Host {
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 8] = [
+    const ALL: [(Self, &'static str, &'static str); 9] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -135,6 +136,11 @@ impl Host {
             Self::TextDecoder,
             "textdecoder",
             "self::__tsr_host_encoding::TextDecoder",
+        ),
+        (
+            Self::Buffer,
+            "buffer",
+            "self::__tsr_host_node_buffer::Buffer",
         ),
         (
             Self::AbortController,
@@ -179,6 +185,8 @@ pub(crate) enum Typed {
     I16,
     U32,
     I32,
+    /// `Float16Array`: binary16 values are exactly representable in f32.
+    F16,
     /// `Float32Array`: numbers rounded to single precision.
     F32,
     /// `Float64Array`: numbers as they are.
@@ -197,7 +205,7 @@ impl Typed {
             Self::I16 => "i16",
             Self::U32 => "u32",
             Self::I32 => "i32",
-            Self::F32 => "f32",
+            Self::F16 | Self::F32 => "f32",
             Self::F64 => "f64",
         }
     }
@@ -447,44 +455,34 @@ impl Scalar {
         }
     }
 
-    /// A union of two or more of `f64`, `bool`, `text`, and either `date` or one array type or
-    /// one class handle type (last).
+    /// Primitives can be combined with a Date, a typed array, or any combination of
+    /// Buffer, Uint8Array and one ordinary array or class. Keep the traceable member last.
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
-        let arrays: Vec<Self> = members
-            .iter()
-            .copied()
-            .filter(|member| member.union_object_element().is_some() || member.is_class())
-            .collect();
         let date = Self::date();
-        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, date]
+        let buffer = Self::host(Host::Buffer);
+        let bytes = Self::typed_of(Typed::U8);
+        let has_bytes = members.contains(&buffer) || members.contains(&bytes);
+        if members.contains(&date) && has_bytes {
+            return None;
+        }
+        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, date, buffer, bytes]
             .into_iter()
             .filter(|member| members.contains(member))
             .collect();
-        ordered.extend(arrays.first().copied());
-        // A Date member (`Date | string | number`) goes with primitives only.
-        (ordered.len() >= 2
-            && arrays.len() <= 1
-            && !(members.contains(&date) && !arrays.is_empty())
-            && arrays.iter().all(|array| {
-                array.is_class()
-                    || array.typed().is_some()
-                    || array.element().is_some_and(|element| {
-                        !matches!(element.def(), Def::Fn(..) | Def::Func(..))
-                    })
-            })
-            && members.iter().all(|member| {
-                matches!(*member, Self::F64 | Self::Bool | Self::Text)
-                    || *member == date
-                    || arrays.contains(member)
-            }))
-        .then(|| Self::intern(Def::Union(ordered)))
-    }
-
-    /// The array member of a union, if it has one.
-    pub(crate) fn union_array(self) -> Option<Self> {
-        self.union_members()?
-            .into_iter()
-            .find(|member| member.union_object_element().is_some())
+        let mut rest = members.iter().filter(|member| !ordered.contains(member));
+        if let Some(&last) = rest.next() {
+            if rest.next().is_some() || members.contains(&date) {
+                return None;
+            }
+            match last.def() {
+                Def::Array(element) if !matches!(element.def(), Def::Fn(..) | Def::Func(..)) => {}
+                Def::Class(_) => {}
+                Def::Typed(kind) if !has_bytes && kind != Typed::View => {}
+                _ => return None,
+            }
+            ordered.push(last);
+        }
+        (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)))
     }
 
     /// The element type of a union's object member: an array's element, or a numeric typed
@@ -520,13 +518,29 @@ impl Scalar {
         }
     }
 
-    /// The enum variant holding a member of a primitive union.
-    pub(crate) fn union_variant(member: Self) -> Option<&'static str> {
+    /// In a mixed byte union, Array holds the Uint8Array and List the ordinary array.
+    /// A lone array keeps its original Array variant.
+    pub(crate) fn union_variant(self, member: Self) -> Option<&'static str> {
+        let members = self.union_members()?;
+        if !members.contains(&member) {
+            return None;
+        }
+        Self::variant_in(&members, member)
+    }
+
+    fn variant_in(members: &[Self], member: Self) -> Option<&'static str> {
         match member {
             Self::F64 => Some("Number"),
             Self::Bool => Some("Boolean"),
             Self::Text => Some("String"),
             _ if member == Self::date() => Some("Date"),
+            _ if member == Self::host(Host::Buffer) => Some("Buffer"),
+            _ if member.element().is_some()
+                && (members.contains(&Self::host(Host::Buffer))
+                    || members.contains(&Self::typed_of(Typed::U8))) =>
+            {
+                Some("List")
+            }
             _ if member.union_object_element().is_some() => Some("Array"),
             _ if member.is_class() => Some("Object"),
             _ => None,
@@ -652,9 +666,13 @@ impl Scalar {
         }
     }
 
-    /// A `Map`: the key must be a number, string or boolean (compared with SameValueZero).
+    fn is_map_key(self) -> bool {
+        matches!(self, Self::F64 | Self::Bool | Self::Text) || matches!(self.def(), Def::Symbol)
+    }
+
+    /// A `Map` with keys compared using SameValueZero.
     pub(crate) fn map(key: Self, value: Self) -> Option<Self> {
-        if !matches!(key, Self::F64 | Self::Bool | Self::Text) {
+        if !key.is_map_key() {
             return None;
         }
         match value.def() {
@@ -663,9 +681,9 @@ impl Scalar {
         }
     }
 
-    /// A `Set` of numbers, strings or booleans.
+    /// A `Set` of numbers, strings, booleans or symbols.
     pub(crate) fn set(key: Self) -> Option<Self> {
-        matches!(key, Self::F64 | Self::Bool | Self::Text).then(|| Self::intern(Def::Set(key)))
+        key.is_map_key().then(|| Self::intern(Def::Set(key)))
     }
 
     /// The key type of a `Map`, or the value type of a `Set`.
@@ -923,7 +941,9 @@ impl Scalar {
                 Some(Self::F64 | Self::Bool)
             )
             && !self.defined().is_some_and(|inner| {
-                inner == Self::symbol() || inner.defined() == Some(Self::symbol())
+                [Self::symbol(), Self::unit()]
+                    .into_iter()
+                    .any(|ty| inner == ty || inner.defined() == Some(ty))
             })
     }
 
@@ -964,6 +984,7 @@ impl Scalar {
             "typed<i16>" => Self::typed_of(Typed::I16),
             "typed<u32>" => Self::typed_of(Typed::U32),
             "typed<i32>" => Self::typed_of(Typed::I32),
+            "typed<f16>" => Self::typed_of(Typed::F16),
             "typed<f32>" => Self::typed_of(Typed::F32),
             "typed<f64>" => Self::typed_of(Typed::F64),
             "typed<view>" => Self::typed_of(Typed::View),
@@ -1120,18 +1141,29 @@ impl fmt::Display for Scalar {
             Def::Union(members) => {
                 let names: Vec<&str> = members
                     .iter()
-                    .filter_map(|member| Self::union_variant(*member))
+                    .filter_map(|member| Self::variant_in(&members, *member))
                     .collect();
                 write!(f, "self::__tsr_union::{}", names.join("Or"))?;
-                match members.last() {
-                    // The array member's element type (or a typed array's) is the enum's type
-                    // parameter, as is the handle type of an object member.
-                    Some(last) if last.union_object_element().is_some() => {
-                        write!(f, "<{}>", last.union_object_element().expect("an array"))
-                    }
-                    Some(last) if last.is_class() => write!(f, "<{last}>"),
-                    _ => Ok(()),
+                let buffer = Self::host(Host::Buffer);
+                let mut params = Vec::new();
+                if members.contains(&buffer) {
+                    params.push(buffer.to_string());
                 }
+                // Uint8Array in a mixed union always holds Vec<u8>. Only a standalone
+                // array member needs a generic element type for a typed array.
+                if let Some(last) = members.last() {
+                    if last.is_class() {
+                        params.push(last.to_string());
+                    } else if (last.element().is_some() || params.is_empty())
+                        && let Some(element) = last.union_object_element()
+                    {
+                        params.push(element);
+                    }
+                }
+                if !params.is_empty() {
+                    write!(f, "<{}>", params.join(", "))?;
+                }
+                Ok(())
             }
             Def::JsObject => f.write_str("self::__tsr_js::Object"),
             Def::Func(..) => write!(f, "self::__TsrFn{}", self.0),

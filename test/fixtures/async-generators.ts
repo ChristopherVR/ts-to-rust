@@ -437,3 +437,93 @@ export async function handWrittenAsync(): Promise<string> {
   for await (const s of new Plain()) log.write(s);
   return log.lines.join('|');
 }
+
+function literalFeed(log: Log, fail: boolean): AsyncIterableIterator<number> {
+  let at = 0;
+  return {
+    async next(): Promise<IteratorResult<number>> {
+      log.write('next ' + at);
+      await 0;
+      if (at >= 2) return { done: true, value: undefined };
+      return { done: false, value: at++ };
+    },
+    async return(): Promise<IteratorResult<number>> {
+      log.write('closing ' + at);
+      await 0;
+      if (fail) throw new Error('close');
+      log.write('closed');
+      return { done: true, value: undefined };
+    },
+    [Symbol.asyncIterator]() { return this; },
+  };
+}
+
+export async function literalAsync(): Promise<string> {
+  const log = new Log();
+  tick(log, 'other', 30);
+  const iter = literalFeed(log, false);
+  for await (const x of iter) { log.write('break ' + x); break; }
+  for await (const x of iter) log.write('more ' + x);
+  try {
+    for await (const x of literalFeed(log, true)) throw new Error('body ' + x);
+  } catch (e) {
+    log.write('caught ' + (e as Error).message);
+  }
+  const once: AsyncIterableIterator<string> = {
+    next: async () => ({ done: false, value: 'once' }),
+    [Symbol.asyncIterator]() { return this; },
+  };
+  for await (const x of once) { log.write(x); break; }
+  let n = 0;
+  const counter: AsyncIterableIterator<number> = {
+    next: async (): Promise<IteratorResult<number>> => ({ value: n++, done: n > 2 }),
+    [Symbol.asyncIterator]() { return this; },
+  };
+  for await (const x of counter) log.write('count ' + x);
+  log.write('after ' + n);
+  log.write('end');
+  return log.lines.join('|');
+}
+
+function* voidSync(log: Log): Generator<number> {
+  try { yield 1; } finally { log.write('sync cleanup'); }
+}
+
+async function* voidAsync(log: Log, mode: number): AsyncGenerator<number, void> {
+  try { yield 2; }
+  finally {
+    await 0;
+    log.write('async cleanup');
+    if (mode === 2) return;
+    if (mode === 3) yield 3;
+  }
+}
+
+async function* valuedOuter(log: Log, mode: number): AsyncGenerator<number, string | undefined> {
+  try {
+    if (mode === 0) yield* voidSync(log);
+    else yield* voidAsync(log, mode);
+    return 'end';
+  } finally { log.write('outer cleanup'); }
+}
+
+export async function delegateVoid(): Promise<string> {
+  const log = new Log();
+  tick(log, 'other', 60);
+  for (const mode of [0, 1, 2, 3, 4]) {
+    const it = valuedOuter(log, mode);
+    await it.next();
+    const r = mode === 4 ? await it.next() : await it.return('stop');
+    log.write(r.done ? 'done ' + r.value : 'yield ' + r.value);
+    if (!r.done) {
+      const next = await it.next();
+      if (next.done) log.write('after ' + next.value);
+    }
+  }
+  for (const mode of [0, 1]) {
+    const it = valuedOuter(log, mode);
+    await it.next();
+    try { await it.throw(new Error('boom')); } catch (e) { log.write((e as Error).message); }
+  }
+  return log.lines.join('|');
+}

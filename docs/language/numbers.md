@@ -24,7 +24,7 @@ TypeScript `number` maps to `f64`, including signed zero, infinities and NaN fro
 
 Rounding is exact: the digits come from the double's exact decimal expansion, and a value exactly halfway between two results takes the larger magnitude (`(2.5).toFixed(0)` is `"3"`, `(1.005).toFixed(2)` is `"1.00"` because 1.005 is slightly below it), as the specification and V8 require. Negative zero formats without a sign; a negative value that rounds to zero keeps it (`(-1e-7).toFixed(2)` is `"-0.00"`). The digits argument goes through ToIntegerOrInfinity (`NaN` is 0, fractions truncate).
 
-Digits outside the allowed range (and a computed radix outside 2 to 36) are a `RangeError`, which panics. Inside a `try` block with a `catch` clause, a call whose digits are not a literal in range (or whose radix is computed) fails at conversion.
+Out-of-range digits or a radix outside 2 through 36 raise a catchable `RangeError`. With a non-finite receiver, `toPrecision` and `toExponential` return its text before checking the digit range. `toFixed` and `toString` still check their arguments.
 
 ## Integer operators
 
@@ -86,8 +86,8 @@ The other `Math` functions do not use the C library: they are ports of V8's own 
 |---|---|---|
 | Constants | `Math.PI`, `Math.E` and the other `Math` constants | Literals. |
 | Exact | `abs`, `ceil`, `floor`, `sqrt`, `trunc`, `round`, `sign` | JavaScript-compatible `round`; `sign` keeps the sign of zero. |
-| Extrema | `min`, `max` (variadic) | JavaScript NaN and signed-zero behaviour, also over a spread number array (`Math.min(...xs)`, `Infinity` when it is empty). |
-| Transcendental | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `expm1`, `log`, `log1p`, `log2`, `log10`, `cbrt`, `hypot` (variadic or a single spread number array, `Math.hypot(...xs)`) | V8's results bit for bit (see below). |
+| Extrema | `min`, `max` (variadic) | JavaScript NaN and signed-zero behaviour, including mixed arguments and numeric iterables (`Math.min(0, ...xs, ...ys)`). With no elements, `min` returns `Infinity` and `max` returns `-Infinity`. |
+| Transcendental | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `expm1`, `log`, `log1p`, `log2`, `log10`, `cbrt`, `hypot` (variadic, including mixed numeric spreads such as `Math.hypot(3, ...xs, ...terms())`) | V8's results bit for bit (see below). |
 | Integer and floating-point conversions | `imul`, `clz32`, `fround`, `f16round` | `imul` and `clz32` use ToUint32 operands. `imul` multiplies modulo 2^32 and returns a signed 32-bit integer. `fround` and `f16round` round to binary32 and binary16 respectively, ties to even. TypeScript must include the `esnext.float16` library for `f16round`. |
 | Random | `random` | V8's xorshift128+ generator (see below). |
 
@@ -99,7 +99,7 @@ A `Math` function of one number can also be a function-typed parameter's default
 
 ## Comparisons
 
-Numbers compare as in JavaScript (NaN compares false). Strings compare with `<`, `<=`, `>` and `>=` by UTF-16 code units. `Object.is(a, b)` of two numbers is SameValue (NaN is itself, `0` is not `-0`); of two strings or booleans it is `===`; other operands fail at conversion.
+Numbers compare as in JavaScript (NaN compares false). Strings compare with `<`, `<=`, `>` and `>=` by UTF-16 code units. `Object.is(a, b)` of two numbers is SameValue (NaN is itself, `0` differs from `-0`). Strings, booleans, bigints, symbols, `null` and `undefined` compare by strict equality. Different primitive types compare unequal after both operands run. Classes, dates and collections with shared handles compare by identity.
 
 ## `bigint`
 
@@ -113,8 +113,6 @@ Numbers compare as in JavaScript (NaN compares false). Strings compare with `<`,
 - `BigInt.asUintN(bits, b)` and `BigInt.asIntN(bits, b)`.
 
 Division or remainder by zero, a negative exponent, a result beyond V8's maximum size (2^30 bits, for `**`, `<<` and `asUintN`), `BigInt` of a non-integer, `BigInt` of text that is not an integer (a SyntaxError), a `toString` radix outside 2..36 and an `asUintN`/`asIntN` bit count that is not a safe index throw with JavaScript's names and messages: in a module with a `try` statement they are errors a `catch` observes (see [Built-in RangeErrors](errors.md#built-in-rangeerrors)), elsewhere uncaught errors (panics). Operands that are literals proved in range never fail. Mixing a `bigint` and a `number` in arithmetic is a TypeScript error, as is `>>>` of `bigint`s, except on values of a generic type `T extends bigint`, where TypeScript types it a number: there it throws V8's TypeError ("BigInts have no unsigned right shift, use >> instead") once both operands are evaluated, catchable like the errors above. `DataView` 64-bit writes are covered under [Bytes](bytes.md#dataview).
-
-Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 
 ## Branded numbers
 

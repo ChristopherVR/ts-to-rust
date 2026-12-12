@@ -156,7 +156,7 @@ test('inline and cached fatal/replacement decoders preserve JS results and error
 
 test('unsupported decoder behavior fails without replacing valid native source', async t => {
   for (const [label, setup, expression, expected] of [
-    ['streaming', '', "new TextDecoder('utf-8').decode(bytes, {stream: true})", /one-shot/u],
+    ['decode options object', 'const options = { stream: true };', "new TextDecoder('utf-8').decode(bytes, options)", /options must be an object literal/u],
     ['ICU label', '', "new TextDecoder('shift_jis').decode(bytes)", /shift_jis encoding is not supported by the host layer/u],
     ['unknown label', '', "new TextDecoder('utf-7').decode(bytes)", /"utf-7" encoding is not supported/u],
     ['options object', 'const options = { fatal: true };', "new TextDecoder('utf-8', options).decode(bytes)", /options must be an object literal/u],
@@ -268,4 +268,80 @@ export function main(): string {
     String(new TextDecoder('utf-16be').ignoreBOM), String(new TextDecoder('utf8', { fatal: true }).fatal), LATIN.encoding].join(',');
   return parts.join(' ') + '|' + String(same) + String(fresh) + '|' + (decoderFor(1251)?.encoding ?? '') + '|' + String(decoders.size) + '|' + known;
 }`, ['main']);
+});
+
+test('a shorthand field shares a private TextDecoder with subsequent one-shot calls', async t => {
+  await compareStrings(t, `
+const decoder = new TextDecoder();
+const annotated: TextDecoder = new TextDecoder(undefined, { ignoreBOM: true as const } as const);
+const little: TextDecoder = new TextDecoder(\`utf-16le\`, undefined);
+export function shorthand(): string {
+  const obj = { decoder };
+  const prefix = obj.decoder.decode(Uint8Array.of(0xe2), { stream: true });
+  const suffix = decoder.decode(Uint8Array.of(0x82, 0xac));
+  const bytes = Uint8Array.of(0xef, 0xbb, 0xbf, 65);
+  return [prefix, suffix, String(annotated.decode(bytes).charCodeAt(0)), little.decode(Uint8Array.of(66, 0)),
+    (new TextDecoder('utf-8' as const)).decode(bytes)].join('/');
+}`, ['shorthand']);
+});
+
+test('TextDecoder streaming preserves aliases, chunk boundaries, BOM handling and fatal recovery', async t => {
+  const sequences = [
+    ['ef', '', 'bb', 'bf', 'efbbbf41'], ['efbb', 'bf41'], ['41', 'efbbbf42'], ['efbb', ''],
+    ['f0', '9f', '98', '80'], ['e2', '82', 'ac'], ['41ff', 'efbbbf41'], ['ff', 'efbbbf41'],
+    ['e2', '41', 'efbbbf41'], ['41', 'ff', 'efbbbf41'], ['efbbbfff', 'efbbbf41'],
+    ['80c2', 'a2'], ['eda0', '80'], ['f490', '80'], ['f080', '8080'], ['f09f98'],
+    ['ff', 'fe41', '00fffe'], ['fe', 'ff0041', 'feff'], ['00d8', '00', 'dc'], ['d8', '00dc', '00'],
+    ['00d8', '41', '00'], ['00d800'], ['00d8', '00d8', '00dc'], ['00dcff', 'fe41'],
+    ['00', 'd84142', '1234'], ['d800', '4142', '1234'], ['d80041', '42', '1234'],
+    ['4100', '00dc', 'fffe4100'], ['00dc', 'fffe41'], ['80', '81', '82'], ['a5', '41', 'ff'],
+  ].map(seq => seq.map(hex => [...Buffer.from(hex, 'hex')]));
+  await compareStrings(t, `
+const CHUNKS: readonly (readonly (readonly number[])[])[] = ${JSON.stringify(sequences)};
+const shared = new TextDecoder();
+const strict = new TextDecoder('utf-8', { fatal: true });
+function codes(text: string): string {
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i));
+  return out.join('.');
+}
+export function chunks(): string {
+  const out: string[] = [];
+  for (const name of ['utf-8', 'utf-16le', 'utf-16be', 'windows-1252', 'iso-8859-3']) {
+    for (const fatal of [false, true]) {
+      for (const ignoreBOM of [false, true]) {
+        const decoder = new TextDecoder(name, { fatal, ignoreBOM });
+        for (const sequence of CHUNKS) {
+          for (const input of sequence) {
+            try {
+              out.push(codes(decoder.decode(new Uint8Array(input), { stream: true })));
+            } catch (e) { out.push((e as Error).message); }
+          }
+          try { out.push(codes(decoder.decode())); }
+          catch (e) { out.push((e as Error).message); }
+        }
+      }
+    }
+  }
+  return out.join('|');
+}
+export function begin(): string {
+  const alias = shared;
+  const d = new TextDecoder();
+  return [alias.decode(Uint8Array.of(0xe2), { stream: true }), shared.decode(undefined, { stream: true }),
+    d.decode(Uint8Array.of(65)), new TextDecoder().decode(), new TextDecoder().decode(Uint8Array.of(0xc2), { stream: true })].join('/');
+}
+export function finish(): string {
+  const local = new TextDecoder('utf-8');
+  const out: string[] = [shared.decode(Uint8Array.of(0x82, 0xac)), shared.decode()];
+  for (const stream of [true, false]) {
+    out.push(local.decode(Uint8Array.of(0xf0, 0x9f), { stream }));
+  }
+  out.push(local.decode(Uint8Array.of(0xef, 0xbb, 0xbf, 65)), local.decode(undefined));
+  strict.decode(Uint8Array.of(65, 0xe2), { stream: true });
+  try { strict.decode(); } catch (e) { out.push(String(e instanceof TypeError)); }
+  out.push(strict.decode(Uint8Array.of(0xef, 0xbb, 0xbf, 66)));
+  return out.join('/');
+}
+`, ['chunks', 'begin', 'finish']);
 });

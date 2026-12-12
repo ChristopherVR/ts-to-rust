@@ -73,7 +73,7 @@ export function createDynamic(ctx) {
         || ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)) node = node.expression;
     return ts.isIdentifier(node) && Boolean(locals?.get(checker.getSymbolAtLocation(node))?.caught);
   }
-  const dynamicIn = (node, locals) => isDynamicNode(node) && !caught(node, locals);
+  const dynamicIn = (node, locals) => ctx.reasonView(node, locals) || isDynamicNode(node) && !caught(node, locals);
 
   // Whether an expression is dynamic: by its checked type, or `any` of a dynamic value.
   function isDynamicNode(node) {
@@ -207,7 +207,16 @@ export function createDynamic(ctx) {
     }
   }
 
-  function objectLiteral(node, locals) {
+  // A fresh nested literal of a thrown value belongs to the same dynamic
+  // graph, even if its inferred array element type includes a record union.
+  function dataReason(node, locals) {
+    node = ctx.stripParens(node);
+    if (ts.isObjectLiteralExpression(node)) return objectLiteral(node, locals, true);
+    if (ts.isArrayLiteralExpression(node)) return arrayLiteral(node, locals, true);
+    return dynamicOf(node, locals);
+  }
+
+  function objectLiteral(node, locals, reason = false) {
     const args = [];
     for (const property of node.properties) {
       if (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) {
@@ -226,7 +235,7 @@ export function createDynamic(ctx) {
         }
         const valueNode = ts.isShorthandPropertyAssignment(property) ? property.name : property.initializer;
         const value = ts.isShorthandPropertyAssignment(property)
-          ? ctx.shorthandValue(property, locals) : lower(valueNode, locals);
+          ? ctx.shorthandValue(property, locals) : reason ? dataReason(valueNode, locals) : lower(valueNode, locals);
         args.push(key, box(value, valueNode).ir);
       } else {
         fail(property, 'a dynamically typed object literal supports only plain properties (no spreads, methods or accessors)');
@@ -235,12 +244,12 @@ export function createDynamic(ctx) {
     return { type: DYN, ir: dyn('object', args) };
   }
 
-  function arrayLiteral(node, locals) {
+  function arrayLiteral(node, locals, reason = false) {
     const items = node.elements.map(item => {
       if (ts.isSpreadElement(item) || ts.isOmittedExpression(item)) {
         fail(item, 'a dynamically typed array literal supports only plain elements (no spreads or holes)');
       }
-      return dynamicOf(item, locals).ir;
+      return (reason ? dataReason(item, locals) : dynamicOf(item, locals)).ir;
     });
     return { type: DYN, ir: dyn('array', items) };
   }
@@ -586,6 +595,7 @@ export function createDynamic(ctx) {
   }
 
   return { viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
+    dataReason,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
     text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };
 }

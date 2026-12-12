@@ -103,6 +103,675 @@ async function delayed(log: Log, n: number): Promise<number> {
 }
 `;
 
+test('thenable assimilation queues a fresh job per use and honors the first settlement', async t => {
+  await compare(t, LOG + `
+async function returning(log: Log): Promise<number> {
+  try {
+    return { then(resolve: (n: number) => void) { log.put('returned'); resolve(4); } };
+  } finally {
+    queueMicrotask(() => log.put('cleanup'));
+  }
+}
+export async function assimilation(): Promise<string> {
+  const log = new Log();
+  const item = { then(resolve: (n: number) => void, reject: (s: string) => void) {
+    log.put('called');
+    resolve(3);
+    reject('late');
+    throw new Error('ignored');
+  } };
+  const p = Promise.resolve(item).then(n => log.put('resolved' + n));
+  queueMicrotask(() => log.put('tick'));
+  log.put('sync');
+  const a = await item;
+  log.put('await' + a);
+  await p;
+  const b = returning(log).then(n => log.put('end' + n));
+  queueMicrotask(() => queueMicrotask(() => log.put('nested')));
+  await b;
+  const pair = await Promise.all([item, { then: (ok: (n: number) => void) => queueMicrotask(() => ok(5)) }]);
+  return log.text + pair.join(',');
+}
+export async function failures(): Promise<string> {
+  const log = new Log();
+  try {
+    await { then(ok: (n: number) => void) { throw new Error('first'); } };
+  } catch (err) { log.put(String(err)); }
+  try {
+    await Promise.resolve({ then(ok: (n: number) => void, bad: (s: string) => void) { bad('reason'); ok(3); } });
+  } catch (err) { log.put(String(err)); }
+  const record = await Promise.resolve({ then: 42 });
+  return log.text + record.then;
+}
+`, ['assimilation', 'failures']);
+});
+
+test('field assignment values preserve evaluation order across calls, throws and await', async t => {
+  await compare(t, `
+class State {
+  n = 3;
+  trace = '';
+  done = false;
+  receiver(): State { this.trace += 'L'; return this; }
+  change(): number { this.trace += 'R'; this.n = 100; return 7; }
+  fail(): number { this.trace += 'X'; throw new Error('failed'); }
+}
+function show(n: number): string { return String(n); }
+export async function assignments(): Promise<string> {
+  const state = new State();
+  const first = show(state.receiver().n += state.change());
+  const second = show(state.receiver().n *= await Promise.resolve(2));
+  try { show(state.receiver().n = state.fail()); } catch { state.trace += 'C'; }
+  const text = String(state.trace += '!');
+  const done = String(state.done = true);
+  return first + '/' + second + '/' + state.n + '/' + text + state.trace + done + state.done;
+}
+`, ['assignments']);
+});
+
+test('stateful thenable literals initialize once and share the receiver across jobs', async t => {
+  await compare(t, LOG + `
+function mark(log: Log, n: number): number { log.put('init' + n); return n; }
+export async function literal(): Promise<string> {
+  const log = new Log();
+  const item = {
+    n: mark(log, 1),
+    then(ok: (value: number) => void, bad: (why: string) => void) {
+      log.put('read' + this.n);
+      if (this.n < 0) bad('negative');
+      ok(this.n += this.step);
+    },
+    step: mark(log, 2)
+  };
+  const pending = Promise.resolve(item);
+  item.n = 10;
+  queueMicrotask(() => log.put('micro'));
+  const a = await pending;
+  const b = await item;
+  const both = await Promise.all([item, item]);
+  item.n = -3;
+  const error = await Promise.resolve(item).then(n => String(n), err => String(err));
+  const direct = await { n: mark(log, 5), then(ok: (v: number) => void) { ok(this.n); } };
+  return log.text + [a, b, item.n, direct].join(',') + both.join('/') + error;
+}
+`, ['literal']);
+});
+
+test('stateful thenable spreads snapshot once and computed keys run in source order', async t => {
+  await compare(t, LOG + `
+type State = { n: number; step: number };
+function state(log: Log, base: State): State { log.put('spread'); return base; }
+function key(log: Log): 'step' { log.put('key'); return 'step'; }
+function update(log: Log, base: State): number { log.put('value'); base.n = 100; return 3; }
+function method(log: Log): 'then' { log.put('method'); return 'then'; }
+export async function copied(): Promise<string> {
+  const log = new Log();
+  const base = { n: 4, step: 1 };
+  const item = {
+    ...state(log, base),
+    [key(log)]: update(log, base),
+    [method(log)](ok: (value: number) => void) { ok(this.n += this.step); }
+  };
+  const pending = Promise.resolve(item);
+  item.step = 5;
+  const a = await pending;
+  const b = await item;
+  return log.text + [a, b, base.n, item.n].join('/');
+}
+export async function more(): Promise<string> {
+  const base = { n: 1, step: 2 };
+  const item = { ...base, ...{ step: 4 }, ['then'](ok: (n: number) => void) { ok(this.n + this.step); } };
+  base.n = 7;
+  return String(await item);
+}
+function stop(log: Log): 'step' { log.put('stop'); throw new TypeError('key'); }
+export async function failedKey(): Promise<string> {
+  const log = new Log();
+  const base = { n: 4, step: 1 };
+  try {
+    await {
+      ...state(log, base),
+      [stop(log)]: update(log, base),
+      [method(log)](ok: (value: number) => void) { ok(this.n); }
+    };
+  } catch (e) { return log.text + String(e) + '/' + base.n; }
+  return 'unexpected';
+}
+`, ['copied', 'more', 'failedKey']);
+});
+
+test('optional spreads on thenables distinguish absence from an explicit undefined', async t => {
+  await compare(t, `
+interface Patch { n?: number | undefined }
+async function read(patch: Patch): Promise<string> {
+  const item = { n: 5, ...patch, then(ok:(v:string)=>void) { ok(String(this.n)); } };
+  return await item;
+}
+export async function main(): Promise<string> {
+  return [await read({}), await read({n: undefined}), await read({n:8})].join('/');
+}
+`, ['main']);
+});
+
+test('stateful thenable function properties keep captured values and delayed receiver reads', async t => {
+  await compare(t, LOG + `
+export async function delayedLiteral(): Promise<string> {
+  const log = new Log();
+  const seed = 3;
+  const item = {
+    seed,
+    read() { return this.seed * 2; },
+    then: function(ok: (value: number) => void) {
+      queueMicrotask(() => ok(this.read()));
+    }
+  };
+  const pending = Promise.resolve(item);
+  queueMicrotask(() => { item.seed = 9; });
+  const a = await pending;
+  const b = await {
+    value: mark(log),
+    then: (ok: (n: number) => void) => ok(seed)
+  };
+  const c = await {
+    n: 7,
+    async then(ok: (n: number) => void) { await 0; ok(this.n); }
+  };
+  return log.text + [a,b,c].join(',');
+}
+function mark(log: Log): number { log.put('init'); return 4; }
+`, ['delayedLiteral']);
+});
+
+test('structural thenable interfaces preserve method receivers and job order', async t => {
+  await compare(t, LOG + `
+interface Task { then(ok: (n: number) => void, bad: (s: string) => void): void }
+class Counter {
+  constructor(public value: number, readonly log: Log) {}
+  then(ok: (n: number) => void, bad: (s: string) => void): void {
+    this.log.put('read' + this.value);
+    if (this.value < 0) bad('negative');
+    ok(++this.value);
+  }
+}
+async function read(task: Task): Promise<number> { return await task; }
+async function adopt(task: Task): Promise<number> { return task; }
+export async function run(): Promise<string> {
+  const log = new Log();
+  const counter = new Counter(1, log);
+  const pending = read(counter);
+  counter.value = 10;
+  log.put('sync');
+  queueMicrotask(() => log.put('tick'));
+  const a = await pending;
+  const b = await adopt({ then(ok, bad) { log.put('literal'); ok(4); bad('late'); } });
+  const tasks: Task[] = [counter, new Counter(8, log)];
+  const values = await Promise.all(tasks);
+  const c = await read(new Counter(-1, log)).then(n => String(n), err => String(err));
+  return log.text + a + '/' + b + '/' + values.join(',') + '/' + c;
+}
+`, ['run']);
+});
+
+test('structural thenable locals pass through calls, aliases, and delayed callbacks', async t => {
+  await compare(t, LOG + `
+interface Task { then(ok: (n: number) => void): void }
+async function read(task: Task): Promise<number> { return Promise.resolve(task); }
+export async function run(): Promise<string> {
+  const log = new Log();
+  const first: Task = { then(ok) { log.put('first'); queueMicrotask(() => ok(1)); } };
+  const second = { then(ok: (n: number) => void) { log.put('second'); ok(2); } };
+  const alias = first;
+  const a = read(alias);
+  const b = read(second);
+  const c = await first;
+  return [await a, await b, c].join(',') + log.text;
+}
+`, ['run']);
+});
+
+test('thenable interfaces defer getters and field selection across suspension', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void) => void;
+interface Task { then: Handler }
+class Dynamic {
+  constructor(public log: Log, public n: number) {}
+  get then(): Handler {
+    this.log.put('get' + this.n);
+    if (this.n < 0) throw new Error('lookup');
+    const saved = this.n;
+    return ok => { this.log.put('run' + this.n); ok(saved); };
+  }
+}
+class Mutable { then: Handler = ok => ok(1); }
+class Method { then(ok: (n: number) => void): void { ok(5); } }
+async function read(t: Task): Promise<number> { await 0; return t; }
+function direct(t: Task, log: Log): void { t.then(n => log.put('direct' + n)); }
+export async function run(): Promise<string> {
+  const log = new Log();
+  const source = new Dynamic(log, 1);
+  const field = new Mutable();
+  const a = read(source);
+  const b = read(field);
+  source.n = 3;
+  field.then = ok => ok(7);
+  log.put('sync');
+  queueMicrotask(() => { source.n = 9; field.then = ok => ok(8); });
+  const values = await Promise.all([a, b, read({ then: ok => ok(4) }), read(new Method())]);
+  direct(source, log);
+  try { await read(new Dynamic(log, -1)); } catch (e) { log.put(String(e)); }
+  return log.text + values.join(',');
+}
+`, ['run']);
+});
+
+test('generic thenable interfaces accept async methods with fewer parameters', async t => {
+  await compare(t, LOG + `
+interface Task<T> { then(ok: (value: T) => void, bad: (e: string) => void): void }
+class Delayed {
+  constructor(readonly log: Log, public value: number) {}
+  async then(ok: (value: number) => void): Promise<void> {
+    this.log.put('before');
+    await 0;
+    this.log.put('after');
+    ok(this.value);
+  }
+}
+async function read(input: Task<number>): Promise<number> { return input; }
+export async function run(): Promise<string> {
+  const log = new Log();
+  const item = new Delayed(log, 7);
+  const result = read(item);
+  queueMicrotask(() => { item.value = 9; log.put('tick'); });
+  const value = await result;
+  return log.text + value;
+}
+`, ['run']);
+});
+
+test('nested thenable resolution defers getter lookup until the first accepted value', async t => {
+  await compare(t, LOG + `
+class Leaf {
+  constructor(readonly log: Log, readonly value: number) {}
+  get then(): (ok: (n: number) => void) => void {
+    this.log.put('get' + this.value);
+    if (this.value < 0) throw new Error('nested');
+    return ok => { this.log.put('leaf' + this.value); ok(this.value); };
+  }
+}
+class Middle {
+  constructor(readonly log: Log, readonly n: number) {}
+  then(ok: (value: Leaf) => void): void {
+    this.log.put('middle');
+    ok(new Leaf(this.log, this.n));
+    ok(new Leaf(this.log, 999));
+    this.log.put('after');
+  }
+}
+interface Outer { then(ok: (value: Middle) => void): void }
+async function take(input: Outer): Promise<number> { return input; }
+export async function run(): Promise<string> {
+  const log = new Log();
+  const task: Outer = { then(ok) { log.put('outer'); ok(new Middle(log, 5)); } };
+  const pending = take(task);
+  queueMicrotask(() => log.put('tick'));
+  log.put('result' + await pending);
+  try { await new Middle(log, -1); } catch (e) { log.put(String(e)); }
+  const inputs = [new Middle(log, 3), new Middle(log, 4)];
+  const results = await Promise.all(inputs);
+  return log.text + results.join('/');
+}
+`, ['run']);
+});
+
+test('dynamic then getters run synchronously and their returned functions run in jobs', async t => {
+  await compare(t, LOG + `
+class Source {
+  constructor(readonly log: Log, public n: number) {}
+  get then(): (ok: (n: number) => void, bad: (s: string) => void) => void {
+    const n = this.n;
+    this.log.put('get' + n);
+    if (n < 0) throw new Error('lookup');
+    return (ok, bad) => {
+      this.log.put('call' + n + '/' + this.n);
+      if (n === 0) bad('zero');
+      ok(n);
+    };
+  }
+}
+async function returning(item: Source): Promise<number> {
+  try { return item; }
+  finally { item.log.put('finally'); item.n = 4; }
+}
+export async function getters(): Promise<string> {
+  const log = new Log();
+  const item = new Source(log, 1);
+  const p = Promise.resolve(item);
+  log.put('sync');
+  item.n = 2;
+  queueMicrotask(() => log.put('tick'));
+  log.put('value' + await p);
+  log.put('again' + await item);
+  log.put('return' + await returning(item));
+  item.n = -1;
+  const failed = Promise.resolve(item).then(n => String(n), e => String(e));
+  log.put('after');
+  queueMicrotask(() => log.put('later'));
+  log.put(await failed);
+  item.n = 0;
+  log.put(await Promise.resolve(item).then(n => String(n), e => String(e)));
+  return log.text;
+}
+`, ['getters']);
+});
+
+test('dynamic then getter lookup respects combinator order, ignored resolutions and failures', async t => {
+  await compare(t, LOG + `
+class Item {
+  constructor(public n: number, readonly log: Log) { log.put('make' + n); }
+  get then(): (ok: (n: number) => void) => void {
+    this.log.put('get' + this.n);
+    if (this.n < 0) throw new Error('bad' + this.n);
+    return ok => { this.log.put('run' + this.n); ok(this.n); };
+  }
+}
+export async function combine(): Promise<string> {
+  const log = new Log();
+  const bad = new Item(-1, log);
+  const a = Promise.all([new Item(1, log), bad, new Item(2, log)]);
+  log.put('after');
+  try { await a; } catch (e) { log.put(String(e)); }
+  const items = [new Item(3, log), new Item(4, log)];
+  const b = Promise.race(items);
+  log.put('race');
+  log.put('won' + await b);
+  const c = new Promise<number>(resolve => {
+    resolve(new Item(5, log) as unknown as PromiseLike<number>);
+    resolve(bad as unknown as PromiseLike<number>);
+    log.put('resolved');
+  });
+  log.put('value' + await c);
+  return log.text;
+}
+export async function literalGetter(): Promise<string> {
+  const log = new Log();
+  const item = {
+    count: 0,
+    get then() {
+      const seen = ++this.count;
+      log.put('get' + seen);
+      return (ok: (v: number) => void) => { log.put('job' + seen); ok(seen); };
+    }
+  };
+  const pending = Promise.all([item, item]);
+  log.put('sync');
+  return (await pending).join(',') + log.text;
+}
+`, ['combine', 'literalGetter']);
+});
+
+test('then fields retain the selected function across replacement and delayed settlement', async t => {
+  await compare(t, LOG + `
+type Handler = (resolve: (n: number) => void) => void;
+class Slot {
+  then: Handler = resolve => resolve(1);
+}
+function later(log: Log, value: number): Handler {
+  return resolve => {
+    log.put('later' + value);
+    queueMicrotask(() => resolve(value));
+  };
+}
+export async function replace(): Promise<string> {
+  const log = new Log();
+  const slot = new Slot();
+  const first = Promise.resolve(slot);
+  slot.then = later(log, 2);
+  const second = Promise.resolve(slot);
+  slot.then = resolve => { throw new Error('changed'); };
+  log.put('sync');
+  const a = await first;
+  const b = await second;
+  const c = await Promise.resolve(slot).then(n => String(n), err => String(err));
+  return log.text + a + b + c;
+}
+`, ['replace']);
+});
+
+test('class thenables preserve the receiver, dispatch and deferred settlement', async t => {
+  await compare(t, LOG + `
+class Source {
+  constructor(public n: number) {}
+  then(ok: (n: number) => void, bad: (s: string) => void): void {
+    if (this.n < 0) bad('negative');
+    ok(++this.n);
+  }
+}
+class DoubleSource extends Source {
+  override then(ok: (n: number) => void, bad: (s: string) => void): void { ok(2 * this.n); }
+}
+class Later {
+  constructor(public n: number) {}
+  then(ok: (n: number) => void): void { queueMicrotask(() => ok(this.n)); }
+}
+class Suspended {
+  async then(ok: (n: number) => void): Promise<void> { await 0; ok(22); }
+}
+async function read(source: Source): Promise<number> { return source; }
+export async function receivers(): Promise<string> {
+  const source = new Source(1);
+  const p = Promise.resolve(source);
+  source.n = 10;
+  const a = await p;
+  const b = await source;
+  const c = await read(new DoubleSource(7));
+  const d = await Promise.resolve(new Source(-2)).then(n => String(n), err => String(err));
+  const sources: Source[] = [source, new DoubleSource(3)];
+  const values = await Promise.all(sources);
+  const late = await new Later(33);
+  const suspended = await new Suspended();
+  const log = new Log();
+  source.then(n => log.put(String(n)), s => log.put(s));
+  return [a,b,c].join(',') + d + values.join(',') + late + suspended + log.text;
+}
+`, ['receivers']);
+});
+
+test('thenable adoption in chains, nested resolution and combinators matches Node', async t => {
+  await compare(t, LOG + `
+export async function chains(): Promise<string> {
+  const log = new Log();
+  const item = { then(ok: (n: number) => void) { log.put('inner'); ok(6); } };
+  const outer = { then(ok: (v: typeof item) => void) { log.put('outer'); ok(item); ok(item); } };
+  const bad = { then(ok: (n: number) => void, reject: (s: string) => void) { log.put('error'); reject('bad'); } };
+  const pending = Promise.resolve(1).then<typeof outer>(() => outer).finally(() => item);
+  queueMicrotask(() => queueMicrotask(() => log.put('tick')));
+  const x = await pending;
+  await Promise.all([item, new Promise<number>(resolve => {
+    queueMicrotask(() => log.put('during evaluation'));
+    resolve(8);
+  })]);
+  const later = { async then(ok: (n: number) => void) {
+    log.put('before');
+    await 0;
+    log.put('after');
+    ok(7);
+  } };
+  const one = new Promise<typeof later>((resolve, reject) => {
+    resolve(later);
+    resolve(later);
+    reject('late');
+  });
+  queueMicrotask(() => log.put('between'));
+  log.put(String(await one));
+  const y = await Promise.any([bad, item]);
+  const z = await Promise.race([item, Promise.resolve(9)]);
+  const settled = await Promise.allSettled([bad, item]);
+  try { await Promise.resolve(2).finally(() => bad); } catch (e) { log.put(String(e)); }
+  return log.text + x + y + z + settled[0].status + settled[1].status;
+}
+`, ['chains']);
+});
+
+test('symbol and bigint rejections survive callbacks, timers and allSettled', async t => {
+  await compare(t, `
+export async function primitives(): Promise<string> {
+  const marker = Symbol('local');
+  const value = -9999999999999999999999999n;
+  const results = await Promise.allSettled([
+    Promise.reject<number>(marker),
+    new Promise<number>((ok, reject) => setTimeout(reject, 1, value)),
+  ]);
+  let trace = '';
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      trace += typeof result.reason + String(result.reason) + (result.reason === marker) + (result.reason === value);
+    }
+  }
+  return trace + await Promise.reject<string>(marker).catch(e => String(e === marker));
+}
+`, ['primitives']);
+});
+
+test('async iterator results expose mixed yield and return types', async t => {
+  await compare(t, `
+async function* values(): AsyncGenerator<number, string> { yield 4; return 'ok'; }
+export async function reading(): Promise<string> {
+  const it = values();
+  return String((await it.next()).value) + String((await it.next()).value) + String((await it.next()).value);
+}
+`, ['reading']);
+});
+
+test('arguments.length survives suspension and interleaved async generator calls', async t => {
+  await compare(t, `
+async function count(n?: number): Promise<number> {
+  await 0;
+  return arguments.length;
+}
+async function* values(n?: number): AsyncGenerator<number> {
+  yield arguments.length;
+  await 0;
+  yield arguments.length + 10;
+}
+export async function trace(): Promise<string> {
+  const a = values(), b = values(undefined);
+  let text = String(await count()) + String(await count(undefined));
+  text += String((await b.next()).value);
+  text += String((await a.next()).value);
+  text += String((await a.next()).value);
+  return text + String((await b.next()).value);
+}
+`, ['trace']);
+});
+
+test('async generator expressions capture call arguments before suspension', async t => {
+  await compare(t, LOG + `
+export async function immediate(): Promise<string> {
+  const log = new Log();
+  const it = (async function* (n: number, label: string) {
+    log.put(label);
+    await 0;
+    yield n * 2;
+  })(6, 'run');
+  log.put('made');
+  for await (const n of it) log.put(String(n));
+  return log.text;
+}
+`, ['immediate']);
+});
+
+test('resolution preserves void argument effects, throws and thenable self-resolution', async t => {
+  await compare(t, `/// <reference lib="esnext.promise" />
+/// <reference lib="es2024.promise" />
+` + LOG + `
+function broken(): void { throw new Error('broken'); }
+class SelfSource {
+  target = Promise.resolve(0);
+  then(ok: (p: Promise<number>) => void): void { ok(this.target); }
+}
+export async function resolution(): Promise<string> {
+  const log = new Log();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  resolve(log.put('first'));
+  resolve(log.put('again'));
+  await promise;
+  await Promise.resolve(log.put('inline'));
+  try { await new Promise<void>(finish => finish(broken())); } catch (err) { log.put(String(err)); }
+  try { await Promise.resolve(broken()); } catch (err) { log.put(String(err)); }
+  const source = new SelfSource();
+  const loop = Promise.try<SelfSource, []>(() => source);
+  source.target = loop;
+  const result = await Promise.race([loop.then(n => String(n), e => String(e)),
+    new Promise<string>(done => setTimeout(done, 10, 'pending'))]);
+  return log.text + result;
+}
+`, ['resolution']);
+});
+
+test('Promise.try runs inline, rejects throws and adopts returned promises', async t => {
+  await compare(t, `/// <reference lib="esnext.promise" />
+` + LOG + `
+export async function trying(): Promise<string> {
+  const log = new Log();
+  const a = Promise.try((x: number, y: string) => { log.put(y); return x + 2; }, 7, 'called');
+  const b = Promise.try(async () => { log.put('async'); await 0; return 5; });
+  const c = Promise.try(() => Promise.resolve(8));
+  const d = Promise.try((): number => { throw new Error('failed'); }).catch(e => { log.put(String(e)); return -1; });
+  log.put('sync');
+  queueMicrotask(() => log.put('tick'));
+  const result = await Promise.all([a, b, c, d]);
+  return log.text + result.join(',');
+}
+`, ['trying']);
+});
+
+test('Promise.withResolvers shares settlement across aliases and delayed callbacks', async t => {
+  await compare(t, `/// <reference lib="es2024.promise" />
+export async function capabilities(): Promise<string> {
+  const { promise: p, resolve: done, reject } = Promise.withResolvers<number>();
+  const task = Promise.withResolvers<string>();
+  const first = p.then(n => 'result' + n);
+  done(Promise.resolve(7));
+  reject('late');
+  queueMicrotask(() => task.resolve('ok'));
+  const { promise, resolve } = Promise.withResolvers<number>();
+  setTimeout(resolve, 1, 8);
+  const cycle = Promise.withResolvers<number>();
+  cycle.resolve(cycle.promise);
+  const message = await cycle.promise.then(n => String(n), e => String(e));
+  return message + ':' + (await first) + (await task.promise) + (await promise);
+}
+`, ['capabilities']);
+});
+
+test('async executors start synchronously and settle independently of their return promises', async t => {
+  await compare(t, LOG + `
+export async function executing(): Promise<string> {
+  const log = new Log();
+  const first = new Promise<number>(async (resolve, reject) => {
+    log.put('start');
+    await 0;
+    log.put('resume');
+    resolve(12);
+    await 0;
+    reject('late');
+    log.put('finish');
+    return 0;
+  });
+  const second = new Promise<number>(async (resolve, reject) => {
+    await 0;
+    reject('bad');
+    resolve(8);
+  }).catch(e => { log.put(String(e)); return -1; });
+  log.put('sync');
+  const x = await first;
+  log.put('first' + x);
+  const y = await second;
+  return log.text + y;
+}
+`, ['executing']);
+});
+
 test('await, then, queueMicrotask and setTimeout interleave as in Node', async t => {
   await compare(t, LOG + `
 async function inner(log: Log): Promise<void> {
@@ -156,6 +825,11 @@ export async function sleeping(): Promise<string> {
   await new Promise(resolve => setTimeout(resolve, 1));
   log.put('unknown');
   await new Promise(resolve => { setTimeout(resolve); });
+  try {
+    await new Promise<void>((resolve, reject) => setTimeout(reject, 1));
+  } catch (reason) {
+    log.put('timer rejected ' + typeof reason);
+  }
   await late;
   await micro;
   return log.text;
@@ -165,11 +839,51 @@ export async function sleeping(): Promise<string> {
   return new Promise<number>(resolve => setTimeout(resolve, 1));
 }`, /needs a Promise<void>/u);
   rejects(t, `export async function f(): Promise<void> {
-  return new Promise<void>((resolve, reject) => setTimeout(reject, 1));
-}`, /rejects with undefined/u);
-  rejects(t, `export async function f(): Promise<void> {
   return new Promise<void>(resolve => { const r = resolve; r(); });
 }`, /can only be called, or passed as a timer/u);
+});
+
+test('timer callback arguments are evaluated once and delivered on every invocation', async t => {
+  await compare(t, LOG + `
+class State {
+  count = 0;
+  id = 0;
+  constructor(readonly log: Log) {}
+  delay(): number { this.log.put('delay'); return 1; }
+  mark(s: string): string { this.log.put(s); return s; }
+  pair(): [string, number] { this.log.put('pair'); return ['value', 7]; }
+  save(id: number): void { this.id = id; }
+  twice(): boolean { this.count++; return this.count === 2; }
+}
+export async function argumentsTrace(): Promise<string> {
+  const log = new Log();
+  const state = new State(log);
+  let n = 3;
+  await new Promise<void>(resolve => {
+    setTimeout((a, b, c, d) => { log.put(a + b + c + d); resolve(); },
+      state.delay(), state.mark('first'), ...state.pair(), n);
+    n = 8;
+    log.put('queued' + n);
+  });
+  await new Promise<void>(resolve => {
+    state.save(setInterval((tag, value) => {
+      log.put(tag + value);
+      if (state.twice()) { clearInterval(state.id); resolve(); }
+    }, 1, state.mark('interval'), n));
+  });
+  const result = await new Promise<number>(resolve => setTimeout(resolve, 1, 9));
+  await new Promise<void>(resolve => {
+    setTimeout((a: number, b: number) => { log.put('sum' + (a + b)); resolve(); }, undefined, ...[2, 3]);
+  });
+  const tag = await new Promise<string>(resolve => setImmediate(resolve, 'done'));
+  await new Promise<void>(resolve => {
+    const items: number[] = [2, 3];
+    setImmediate((name: string, ...xs: number[]) => { log.put(name + xs.join(',')); resolve(); }, tag, 1, ...items);
+  });
+  return log.text + result;
+}
+`, ['argumentsTrace']);
+  rejects(t, 'export function f(): void { setTimeout((x: number) => {}, 1, "bad"); }', /parameter has type|TS2345/u);
 });
 
 test('adoption takes as many ticks as the specification says', async t => {
@@ -252,6 +966,25 @@ export async function rejected(): Promise<string> {
   return 'unreachable';
 }
 `, ['allValues', 'allFailure', 'tuple', 'raceAny', 'rejected']);
+});
+
+test('finally discards plain values and preserves reaction order and failures', async t => {
+  await compare(t, LOG + `
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const first = Promise.resolve(7).finally(() => { log.put('first'); return 99; });
+  const second = Promise.reject('bad').finally(() => { log.put('second'); return 'ignored'; });
+  const recovered = Promise.reject('fail').catch(e => { log.put(String(e)); return 8; });
+  queueMicrotask(() => log.put('tick'));
+  log.put(String(await first));
+  try { await second; } catch (e) { log.put(String(e)); }
+  log.put(String(await recovered));
+  try {
+    await Promise.resolve(5).finally(() => { throw 'override'; });
+  } catch (e) { log.put(String(e)); }
+  return log.text;
+}
+`, ['trace']);
 });
 
 test('try, catch and finally across await; then, catch and finally callbacks', async t => {
@@ -471,15 +1204,19 @@ test('async generators and for await match Node', async t => {
   const source = readFileSync(new URL('./fixtures/async-generators.ts', import.meta.url), 'utf8');
   await compare(t, source, ['forAwaitGenerator', 'forAwaitBreak', 'forAwaitArrays', 'manualAsyncNext', 'awaitInside',
     'errorsPropagate', 'rejectedElement', 'syncIteratorOfPromises', 'sendAndReturn', 'returnBeforeStart', 'localAsyncGenerators', 'delegation', 'delegatedReturn', 'delegatedForAwait', 'throwInLoopBody', 'syncDelegation', 'syncDelegationThrow',
-    'forAwaitReturningGenerator', 'handWrittenAsync', 'forAwaitStrings', 'forAwaitEntries']);
+    'forAwaitReturningGenerator', 'handWrittenAsync', 'literalAsync', 'forAwaitStrings', 'forAwaitEntries', 'delegateVoid']);
 });
 
 test('unsupported async forms fail closed', t => {
   rejects(t, `function feed(): AsyncIterableIterator<number> {
-  let n = 0;
-  return { next: async (): Promise<IteratorResult<number>> => ({ value: n++, done: n > 2 }), [Symbol.asyncIterator]() { return this; } };
+  return { async next(): Promise<IteratorResult<number>> { return { value: 1, done: false }; },
+    [Symbol.asyncIterator]() { console.log('side effect'); return this; } };
 }
-export async function f(): Promise<number> { let t = 0; for await (const x of feed()) t += x; return t; }`, /async iterators written by hand are unsupported/u);
+export async function f(): Promise<number> { let t = 0; for await (const x of feed()) t += x; return t; }`, /asyncIterator.*must return this/u);
+  rejects(t, `export function feed(): AsyncIterableIterator<number> {
+  return { next(): Promise<IteratorResult<number>> { throw new Error('synchronous'); },
+    [Symbol.asyncIterator]() { return this; } };
+}`, /next\(\) must be async/u);
   rejects(t, `export async function f(): Promise<number> {
   const xs = [1];
   let total = 0;
@@ -491,10 +1228,6 @@ export async function f(): Promise<number> { let t = 0; for await (const x of fe
   return response.status;
 }`, /host platform layer/u);
   rejects(t, `export function f(): void { requestIdleCallback(() => {}); }`, /requestIdleCallback is unsupported/u);
-  rejects(t, `export async function f(): Promise<number> {
-  const results = await Promise.allSettled([Promise.resolve(1)]);
-  return results.length;
-}`, /allSettled is unsupported/u);
   rejects(t, `class Log { text = ''; }
 export async function f(): Promise<string> {
   const log = new Log();

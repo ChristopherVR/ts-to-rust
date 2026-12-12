@@ -10,6 +10,18 @@ import { evaluatePackage, JsFunction, JsObject, materialize, ownKeys } from './j
 
 const K = ts.SyntaxKind;
 
+// Whether a non-arrow function reads its own `this`.
+export function usesThis(fn, includeLexical = false) {
+  if (!includeLexical && ts.isArrowFunction(fn)) return false;
+  let found = false;
+  (function visit(node) {
+    if (found) return;
+    if (node.kind === ts.SyntaxKind.ThisKeyword) found = true;
+    else if (node === fn || ts.isArrowFunction(node) || !ts.isFunctionLike(node)) ts.forEachChild(node, visit);
+  })(fn);
+  return found;
+}
+
 export class JsError extends Error {}
 
 // The checker can hand out a merged symbol for a JavaScript constructor function once it has
@@ -120,11 +132,13 @@ export function buildModel(program, pkg, { errors } = {}) {
   const functions = new SymbolMap();
   const variables = new SymbolMap();
   const namedImports = new Set();
+  const callableImports = new SymbolMap();
 
   // Follow import aliases, `exports.x = y` and `var a = ns.a` to the declaration they name.
   function resolve(symbol, seen = new Set()) {
     while (symbol && !seen.has(symbol)) {
       seen.add(symbol);
+      if (callableImports.has(symbol)) return callableImports.get(symbol);
       if (symbol.flags & ts.SymbolFlags.Alias) {
         const next = checker.getAliasedSymbol(symbol);
         if (!next || next === symbol || next.flags & ts.SymbolFlags.ValueModule && !(next.flags & ts.SymbolFlags.Function)) {
@@ -510,12 +524,15 @@ export function buildModel(program, pkg, { errors } = {}) {
     return found;
   }
   // A heap value as a member: a function (method), an accessor pair, or a constant.
-  function heapMember(key, prop, owner) {
+  function heapMember(key, prop, owner, prototype = false) {
     const name = typeof key === 'symbol' ? `[${key.description}]` : key;
     const functionNode = (value, what) => {
       if (!(value instanceof JsFunction)) return { error: `${what} ${name} is not a function of the package` };
       const fn = value.node;
-      if (fn.getSourceFile() !== owner.getSourceFile()) return { error: `${what} ${name} is a function of another module` };
+      if (fn.getSourceFile() !== owner.getSourceFile()
+          && !(prototype && what === 'member' && fileOf.has(fn.getSourceFile()))) {
+        return { error: `${what} ${name} is a function of another module` };
+      }
       const local = capturedLocal(fn);
       if (local) return { error: `${what} ${name} captures ${local}, a local of load-time code` };
       return { fn };
@@ -599,7 +616,7 @@ export function buildModel(program, pkg, { errors } = {}) {
           info.members.delete(key);
           continue;
         }
-        const found = heapMember(key, prop, info.decl);
+        const found = heapMember(key, prop, info.decl, true);
         if (found.error) {
           info.failures.push({ node: prop.site ?? info.decl, message: found.error });
           info.members.delete(key);
@@ -617,7 +634,8 @@ export function buildModel(program, pkg, { errors } = {}) {
       for (const key of statics) {
         const found = typeof key === 'symbol' ? { error: 'symbol-keyed statics are unsupported' } : heapMember(key, fn.props.get(key), info.decl);
         if (found.error) {
-          info.failures.push({ node: fn.props.get(key).site ?? info.decl, message: found.error });
+          info.failures.push({ node: fn.props.get(key).site ?? info.decl, message: found.error,
+            staticKey: typeof key === 'string' ? key : undefined });
           info.statics.delete(key);
           continue;
         }
@@ -705,6 +723,20 @@ export function buildModel(program, pkg, { errors } = {}) {
       if (exportsObject instanceof JsFunction) {
         if (declaredFunction(exportsObject) && !module.exports.size) {
           module.exports.set('default', { name: 'default', value: exportsObject.node.name, node: site, derived: true });
+        } else if (!module.exports.size && ts.isExpressionStatement(site)
+            && ts.isBinaryExpression(strip(site.expression)) && strip(strip(site.expression).right) === exportsObject.node
+            && (ts.isFunctionExpression(exportsObject.node) || ts.isArrowFunction(exportsObject.node))
+            && !usesThis(exportsObject.node, true)) {
+          // Keep a directly assigned callable in its defining module. Its
+          // require() callers supply evidence just like named function calls.
+          const fn = exportsObject.node;
+          let name = 'tsrDefault';
+          while (module.source.identifiers.has(name)) name += 'X';
+          const symbol = fn.name && checker.getSymbolAtLocation(fn.name) || { name, valueDeclaration: fn };
+          const info = { name, symbol, decl: fn, module };
+          functions.set(symbol, info);
+          module.declarations.push({ kind: 'function', info, node: fn });
+          module.exports.set('default', { name: 'default', symbol, value: fn, node: site, derived: true });
         }
         continue;
       }
@@ -725,13 +757,30 @@ export function buildModel(program, pkg, { errors } = {}) {
       const exportsObject = state.module.props.get('exports')?.value;
       for (const exported of module.exports.values()) {
         const value = exported.value;
-        if (ts.isIdentifier(value) || ts.isPropertyAccessExpression(value)) continue;
+        if (exported.symbol || ts.isIdentifier(value) || ts.isPropertyAccessExpression(value)) continue;
         const prop = exportsObject instanceof JsObject && exportsObject.props.get(exported.name);
         if (!prop || !('value' in prop)) continue;
         const left = ts.isBinaryExpression(exported.node) ? strip(exported.node.left) : undefined;
         const symbol = (left && ts.isPropertyAccessExpression(left) ? checker.getSymbolAtLocation(left.name) : undefined)
+          ?? (ts.isPropertyAssignment(exported.node) ? checker.getSymbolAtLocation(exported.node.name) : undefined)
           ?? { name: exported.name, valueDeclaration: exported.node };
-        exported.constant = { symbol };
+        exported.symbol = symbol;
+        // A directly exported function has its module's lexical scope. Register
+        // the actual function body so callers can supply argument evidence.
+        if ((ts.isFunctionExpression(value) || ts.isArrowFunction(value))
+            && prop.value instanceof JsFunction && prop.value.node === value && !usesThis(value, true)
+            && ts.isIdentifierText(exported.name, ts.ScriptTarget.Latest)) {
+          let name = exported.name;
+          if (checker.resolveName(name, module.source, ts.SymbolFlags.Value, false)
+              || ts.stringToToken(name) !== undefined) {
+            name = 'tsrExport_' + name;
+            while (module.source.identifiers.has(name)) name += 'X';
+          }
+          const info = { name, symbol, decl: value, module };
+          functions.set(symbol, info);
+          module.declarations.push({ kind: 'function', info, node: value });
+          continue;
+        }
         const constant = materialize(prop.value, heap);
         const info = { name: exported.name, symbol, declaration: exported.node, init: undefined, module, synthetic: true,
           ...(constant.error ? { failure: `the exported value ${exported.name} holds ${constant.error}` } : { constant: { value: prop.value, text: constant.text } }) };
@@ -739,6 +788,70 @@ export function buildModel(program, pkg, { errors } = {}) {
         module.declarations.push({ kind: 'variable', info, node: exported.node });
       }
     }
+  }
+
+  for (const module of modules.values()) {
+    for (const ns of module.namespaces.values()) {
+      const target = modules.get(ns.target);
+      const exported = target?.exports.get('default');
+      if (!exported?.derived) continue;
+      const symbol = exported.symbol ?? resolve(checker.getSymbolAtLocation(exported.value));
+      const info = functions.get(symbol);
+      if (!info || info.module !== target) continue;
+      callableImports.set(ns.symbol, symbol);
+      ns.callable = true;
+      module.named.set(ns.symbol, { ...ns, imported: info.name });
+    }
+  }
+
+  // A plain constructor may install a method as an own field. A class
+  // method can serve its calls if the receiver cannot observe it before
+  // installation, it does not close over constructor locals, and there is
+  // no inheritance or prototype member to shadow.
+  const methodInitializers = new Set();
+  const bases = new Set([...classes.values()].map(info => info.base));
+  function installedMethods(info) {
+    if (info.base || info.extendsError || bases.has(info)) return;
+    const fields = new Set();
+    const candidates = [];
+    for (const statement of info.decl.body.statements) {
+      if (statement === info.factoryGuard) continue;
+      const assignment = ts.isExpressionStatement(statement) && strip(statement.expression);
+      if (!assignment || !ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== K.EqualsToken
+          || !ts.isPropertyAccessExpression(assignment.left) || assignment.left.expression.kind !== K.ThisKeyword) {
+        // Guards and local declarations are harmless until the receiver is used.
+        if (ts.isFunctionDeclaration(statement)
+            || contains(statement, node => node.kind === K.ThisKeyword || ts.isReturnStatement(node))) return;
+        continue;
+      }
+      const key = assignment.left.name.text;
+      if (fields.has(key) || info.members.has(key) || key === '__proto__' || key === 'constructor') return;
+      fields.add(key);
+      const fn = strip(assignment.right);
+      if (!ts.isFunctionExpression(fn) || fn.name || fn.asteriskToken || fn.modifiers?.length) {
+        if (contains(fn, node => node.kind === K.ThisKeyword)) return;
+        continue;
+      }
+      if (!usesThis(fn)) continue;
+      // Moving a function out of the constructor would lose its environment.
+      if (contains(fn, node => {
+        if (!ts.isIdentifier(node)) return false;
+        if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) return false;
+        const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+        return decl && decl.getSourceFile() === info.decl.getSourceFile()
+          && info.decl.pos < decl.pos && decl.end <= info.decl.end
+          && !(fn.pos <= decl.pos && decl.end <= fn.end);
+      })) continue;
+      candidates.push({ key, statement, fn });
+    }
+    for (const { key, statement, fn } of candidates) {
+      info.members.set(key, { kind: 'method', fn, node: statement });
+      methodInitializers.add(statement);
+    }
+  }
+
+  function contains(node, test) {
+    return test(node) || ts.forEachChild(node, child => contains(child, test));
   }
 
   // Constructors: `Base.call(this, ...)` as a top-level statement of a derived constructor is
@@ -763,6 +876,7 @@ export function buildModel(program, pkg, { errors } = {}) {
     // without `new`): a construction of F or of a subclass never takes it, so it is left out.
     const [first] = body.statements;
     if (first && factoryGuard(first, info)) info.factoryGuard = first;
+    installedMethods(info);
     (function visit(node) {
       if (node === info.factoryGuard) return;
       if (node !== info.decl && isFunctionLike(node) && !ts.isArrowFunction(node)) return;
@@ -779,7 +893,7 @@ export function buildModel(program, pkg, { errors } = {}) {
     const origin = node ? where(node) : pkg.entry;
     return [name + '\0' + origin, { name, origin }];
   })).values()];
-  const model = { program, checker, pkg, modules, classes, functions, variables, resolve, valueAt, classOfIdentifier, findMember,
+  const model = { methodInitializers, program, checker, pkg, modules, classes, functions, variables, resolve, valueAt, classOfIdentifier, findMember,
     environment };
   model.inBounds = boundsProver(model);
   // A load-time call of a top-level function declaration (see heap.callFunction).
@@ -787,8 +901,114 @@ export function buildModel(program, pkg, { errors } = {}) {
   // A compile-time evaluation of an expression of run-time code (see heap.fold).
   model.fold = (node, bindings) => heap.fold(fileOf.get(node.getSourceFile()), node, bindings);
   model.exportsOf = file => heap.exportsOf(file);
+  model.functionNames = new Map([...functions.values()].map(info => [info.decl, info.name]));
+  model.lookupTables = isDefaultsCall => lookupTables(model, heap, fileOf, isDefaultsCall);
+  // A data property of a required module may be the original host
+  // constructor, even when initialization chose it using a feature test.
+  model.exportedGlobal = node => {
+    if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.expression)) return;
+    const module = modules.get(fileOf.get(node.getSourceFile()));
+    const target = module?.namespaces.get(checker.getSymbolAtLocation(node.expression))?.target;
+    if (!target) return;
+    const object = heap.exportsOf(target);
+    if (!(object instanceof JsObject)) return;
+    const prop = object.props.get(node.name.text);
+    const name = prop && 'value' in prop && heap.globalName(prop.value);
+    if (name) return { name, target };
+  };
   model.isBuiltin = object => heap.isBuiltin(object);
   return model;
+}
+
+// A computed read of require('./handlers') sees the final CommonJS
+// exports object. Preserve its own key order, including integer keys.
+// Keep handler bodies in their original modules so imports stay lexical.
+function lookupTables(model, heap, fileOf, isDefaultsCall) {
+  const { modules, checker } = model;
+  const tables = new Map();
+  const handlers = new Map();
+  const names = new Set();
+  function fresh(prefix) {
+    let name = prefix + names.size;
+    while (names.has(name) || [...modules.values()].some(unit => unit.source.identifiers.has(name))) name += 'X';
+    names.add(name);
+    return name;
+  }
+  function literal(value, table, seen) {
+    if (value instanceof JsFunction) {
+      const fn = value.node;
+      if (usesThis(fn, true) || fn.asteriskToken || ts.findAncestor(fn.parent, ts.isFunctionLike)
+          || !(ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn) || ts.isArrowFunction(fn))) return;
+      const module = modules.get(fileOf.get(fn.getSourceFile()));
+      if (!module) return;
+      if (!handlers.has(fn)) handlers.set(fn, { fn, module, name: fresh('tsrExportHandler') });
+      const handler = handlers.get(fn);
+      table.handlers.add(handler);
+      return handler.name;
+    }
+    if (!(value instanceof JsObject)) return materialize(value, heap).text;
+    if (seen.has(value) || value.builtin || value.proto !== null && value.proto !== heap.ObjectPrototype) return;
+    seen.add(value);
+    const parts = [];
+    for (const key of ownKeys(value)) {
+      const prop = value.props.get(key);
+      if (typeof key !== 'string' || key === '__proto__' || !prop.enumerable || !('value' in prop)) return;
+      const part = literal(prop.value, table, seen);
+      if (part === undefined) return;
+      parts.push(JSON.stringify(key) + ': ' + part);
+    }
+    seen.delete(value);
+    return '{ ' + parts.join(', ') + ' }';
+  }
+  for (const module of modules.values()) {
+    // A local dispatch table can also acquire its entries during module
+    // initialization. Only replace it when no runtime reference can rebind
+    // the table, write through it, or expose the table itself.
+    const locals = new SymbolMap();
+    for (const { kind, info } of module.declarations) {
+      if (kind !== 'variable' || !info.failure || info.mutableState || !info.init
+          || !ts.isObjectLiteralExpression(strip(info.init))) continue;
+      const state = heap.modules.get(module.file);
+      const object = state?.scope.vars.get(info.name)?.value;
+      if (object instanceof JsObject && object.origin === strip(info.init) && object.mutated) {
+        locals.set(info.symbol, { object, declaration: info.declaration });
+      }
+    }
+    if (!module.namespaces.size && !locals.size) continue;
+    const uses = new Map();
+    const defaults = new Map();
+    const escaped = new Set();
+    (function visit(node) {
+      if (ts.isIdentifier(node)) {
+        const symbol = checker.getSymbolAtLocation(node);
+        const ns = module.namespaces.get(symbol) ?? locals.get(symbol);
+        if (!ns || !ns.target && !ns.object || node === ns.declaration.name) return;
+        const parent = node.parent;
+        const index = ts.isElementAccessExpression(parent) && parent.expression === node;
+        const enumerate = ts.isForInStatement(parent) && parent.expression === node;
+        const builtin = ts.isCallExpression(parent) && parent.arguments[0] === node
+          && ['Object.keys', 'Object.values', 'Object.entries', 'Object.hasOwn', 'Object.prototype.hasOwnProperty.call']
+            .includes(parent.expression.getText());
+        if (ns.object && !index && !enumerate && !builtin) escaped.add(ns);
+        const record = ns.target && ts.isCallExpression(parent) && parent.arguments.includes(node) && isDefaultsCall(parent);
+        if ((index || enumerate || builtin || record) && ts.findAncestor(parent, ts.isFunctionLike)) {
+          const group = record ? defaults : uses;
+          if (!group.has(ns)) group.set(ns, []);
+          group.get(ns).push(node);
+        }
+      } else ts.forEachChild(node, visit);
+    })(module.source);
+    for (const [ns, reads] of [...uses, ...defaults]) {
+      if (escaped.has(ns)) continue;
+      const object = ns.object ?? heap.exportsOf(ns.target);
+      if (!(object instanceof JsObject) || object instanceof JsFunction || !object.props.size) continue;
+      const record = defaults.get(ns) === reads;
+      const table = { ns, module, object, record, name: fresh('tsrExportTable'), handlers: new Set() };
+      table.text = literal(object, table, new Set());
+      if (table.text !== undefined) for (const read of reads) tables.set(read, table);
+    }
+  }
+  return tables;
 }
 
 // `if (!(this instanceof F)) return new F(<F's parameters>);` (or the return in a block).

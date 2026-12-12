@@ -3,6 +3,41 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { compareStrings, rejects, success, workspace } from './support/compare.mjs';
 
+test('generator expressions evaluate arguments and defaults before lazy iteration', async t => {
+  await compareStrings(t, `
+class Log {
+  text = '';
+  put(n: number): number { this.text += String(n); return n; }
+}
+export function run(): string {
+  const log = new Log();
+  const it = (function* valuesOf(a: number, b: number = log.put(2)) {
+    yield log.put(a + b);
+    a++;
+    yield a;
+  })(log.put(1));
+  log.put(4);
+  const values = [...it];
+  const tail = [...(function* (a: number, ...rest: number[]) { yield a; for (const n of rest) yield n; })(9, 8, 7)];
+  return log.text + values.join(',') + tail.join(',');
+}
+`, ['run']);
+});
+
+test('mixed iterator result values evaluate the step exactly once', async t => {
+  await compareStrings(t, `
+function* values(): Generator<number, string> { yield 4; return 'done'; }
+function* optional(): Generator<string, number | undefined> { yield 'x'; return 8; }
+export function sequence(): string {
+  const it = values();
+  const a = String(it.next().value);
+  const b = it.next().value;
+  const other = optional();
+  return a + String(b) + String(it.next().value) + String(other.next().value) + String(other.next().value) + String(other.next().value);
+}
+`, ['sequence']);
+});
+
 // Generator bodies run lazily, one `yield` per `next()`; for...of calls `return()` when its body
 // leaves early and runs the generator's `finally` blocks in JavaScript's order (each case
 // returns a trace of the events).
@@ -20,7 +55,7 @@ test('the generator protocol matches Node', async t => {
   const source = readFileSync(new URL('./fixtures/generator-protocol.ts', import.meta.url), 'utf8');
   await compareStrings(t, source, ['sentValues', 'returnValues', 'throwIn', 'throwBeforeStart', 'explicitReturn',
     'returnIntoFinally', 'finallyOverrides', 'delegation', 'arrayDelegation', 'valueOfEither', 'spreadIgnoresReturn',
-    'optionalValues', 'localGenerator', 'generatorExpression', 'immediatelyCalled', 'sharedCounter']);
+    'optionalValues', 'localGenerator', 'generatorExpression', 'immediatelyCalled', 'sharedCounter', 'delegateVoid']);
 });
 
 // Iterator objects written by hand, and collection iterators used outside for...of.
@@ -28,7 +63,7 @@ test('hand-written iterators match Node', async t => {
   const source = readFileSync(new URL('./fixtures/iterators.ts', import.meta.url), 'utf8');
   await compareStrings(t, source, ['forOfHandWritten', 'spreadHandWritten', 'iterableObjects', 'manualNext', 'collectionIterators', 'arrayEntries',
     'mapEntries', 'homogeneousEntries', 'objectIterators', 'delegatedObject', 'parameterised',
-    'fieldIterators']);
+    'fieldIterators', 'resultOrder']);
 });
 
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
@@ -61,15 +96,10 @@ test('generator objects are Send and Sync', t => {
 test('generator features outside the supported subset fail at conversion', async t => {
   const gen = 'function* g(): Generator<number> { yield 1; }\n';
   await rejects(t, [
-    ['yield* of a generator returning nothing in an async generator returning a value', `function* g(): Generator<number> { yield 1; }
-async function* h(): AsyncGenerator<number, string> { yield* g(); return 'h'; }
-export async function f(): Promise<number> { let n = 0; for await (const x of h()) n += x; return n; }`, /yield\* of an iterator returning void in a generator returning/u],
     ['yield as a value where nothing is sent', 'function* g(): Generator<number, void, undefined> { const x = yield 1; }\n'
       + 'export function f(): number { return [...g()].length; }', /the value of yield is unsupported where the generator type sends nothing/u],
     ['next(value) where nothing is sent', gen + 'export function f(): boolean { return g().next(1).done === true; }',
       /next\(value\) of an iterator whose type sends nothing/u],
-    ['value of a yielded or returned result', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
-      + 'export function f(): string { return String(g().next().value); }', /may be either a yielded or a returned value/u],
     ['yield* returning another type', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
       + 'function* h(): Generator<number, number> { yield* g(); return 1; }\n'
       + 'export function f(): number { return [...h()].length; }', /yield\* of an iterator returning optionaltext in a generator returning optionalnumber/u],
@@ -101,14 +131,11 @@ export async function f(): Promise<number> { let n = 0; for await (const x of h(
     /an iterator object literal has only next\(\), return\(\) and \[Symbol.iterator\]\(\) methods/u],
     ['an object literal iterator using this', 'export function f(): Iterator<number> {\n'
       + 'return { next(): IteratorResult<number> { return this.next(); } }; }', /`this`/u],
-    ['an iterator result whose value has effects', 'let n = 0;\nclass It { next(): IteratorResult<number> { return { value: n++, done: n > 3 }; }\n'
-      + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { return [...new It()].length; }',
-    /an iterator result value must be a name or a literal/u],
     ['an iterator over an array changed later', 'export function f(): number { const xs = [1]; const it = xs.values(); xs.push(2); return [...it].length; }',
       /a values\(\) iterator keeps a copy of xs, which changes later/u],
     ['entries() of an array changed later', 'export function f(): number { const xs = [1]; const it = xs.entries(); xs.push(2); return [...it].length; }',
       /an entries\(\) iterator keeps a copy of xs, which changes later/u],
-    ['an immediately called generator with arguments', 'export function f(): number { return [...(function* (n: number) { yield n; })(1)].length; }',
-      /must be anonymous and take no arguments/u],
+    ['a recursive generator expression', 'export function f(): number { return [...(function* named(n: number): Generator<number> { yield n; if (n > 0) yield* named(n - 1); })(1)].length; }',
+      /referencing its own name/u],
   ]);
 });

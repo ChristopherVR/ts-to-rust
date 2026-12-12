@@ -1,6 +1,44 @@
 use crate::ir::{BigIntOp, Expr, Item, Module, RegExpOp, RegexOp, Stmt, Target, TextOp};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) fn format_throws(op: crate::ir::NumberFormat, digits: Option<&Expr>) -> bool {
+    let lower = if op == crate::ir::NumberFormat::Precision {
+        1.0
+    } else {
+        0.0
+    };
+    digits.is_some_and(|arg| {
+        !matches!(arg, Expr::Literal { value, .. }
+        if value.parse::<f64>().is_ok_and(|n| (lower..=100.0).contains(&n.trunc())))
+    })
+}
+
+pub(crate) fn typed_length_throws(length: &Expr) -> bool {
+    !matches!(length, Expr::Literal { value, .. } if value.parse::<f64>().is_ok_and(|n|
+        n.is_nan() || (0.0..=9_007_199_254_740_991.0).contains(&n.trunc())))
+}
+
+pub(crate) fn array_length_throws(length: &Expr, from: bool) -> bool {
+    match length {
+        Expr::ArrayLength { .. } => false,
+        Expr::Literal { value, .. } => !value.parse::<f64>().is_ok_and(|n| {
+            if from {
+                n.is_nan() || n < 4_294_967_296.0
+            } else {
+                n.fract() == 0.0 && (0.0..4_294_967_296.0).contains(&n)
+            }
+        }),
+        _ => true,
+    }
+}
+
+pub(crate) fn code_points_throw(args: &[Expr]) -> bool {
+    args.iter().any(|arg| {
+        !matches!(arg, Expr::Literal { value, .. }
+        if value.parse::<f64>().is_ok_and(|n| n.fract() == 0.0 && (0.0..=1_114_111.0).contains(&n)))
+    })
+}
+
 /// Which functions, function-typed parameters and closures can fail.
 pub(crate) struct Fallible<'a> {
     pub functions: HashSet<&'a str>,
@@ -429,7 +467,7 @@ impl<'a> Effects<'a> {
                     self.throws = true;
                     self.names.insert(iter);
                 }
-                Stmt::Throw { message: value, .. } | Stmt::ThrowObject { value } => {
+                Stmt::Throw { value } => {
                     self.fatal = true;
                     self.throws = true;
                     self.expression(value);
@@ -454,6 +492,7 @@ impl<'a> Effects<'a> {
                     source,
                     offset,
                 } => {
+                    self.fatal |= self.range_errors;
                     self.names.insert(name);
                     self.assigned.insert(name);
                     self.expression(source);
@@ -572,11 +611,11 @@ impl<'a> Effects<'a> {
     fn expression(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Closure { .. } => self.closure(None, expr),
-            Expr::Expect { value, message, .. } => {
+            Expr::Expect { value, error } => {
                 self.fatal = true;
                 self.throws = true;
                 self.expression(value);
-                self.expression(message);
+                self.expression(error);
             }
             Expr::Async { .. }
             | Expr::Detached { .. }
@@ -639,7 +678,8 @@ impl<'a> Effects<'a> {
             Expr::FnRef { name } => self.references.push(name),
             Expr::ObjNew { fields, .. } => self.expressions(fields),
             Expr::Load { target } => self.target(target),
-            Expr::Mutate { target, args, .. } => {
+            Expr::Mutate { target, args, op } => {
+                self.fatal |= self.range_errors && matches!(op, crate::ir::Mutation::TypedCopy);
                 self.target(target);
                 self.expressions(args);
             }
@@ -682,7 +722,7 @@ impl<'a> Effects<'a> {
                 self.callback(callback);
             }
             Expr::MapFromPairs { input, .. } => self.expression(input),
-            Expr::ArrayPop { name } => {
+            Expr::ArrayPop { name, .. } => {
                 self.names.insert(name);
                 self.assigned.insert(name);
             }
@@ -767,10 +807,12 @@ impl<'a> Effects<'a> {
             | Expr::DictGet {
                 input: left,
                 key: right,
+                ..
             }
             | Expr::MapGet {
                 input: left,
                 key: right,
+                ..
             }
             | Expr::MapHas {
                 input: left,
@@ -794,6 +836,7 @@ impl<'a> Effects<'a> {
                 length,
                 ..
             } => {
+                self.fatal |= self.range_errors;
                 self.expression(input);
                 self.expression(offset);
                 if let Some(length) = length {
@@ -933,15 +976,34 @@ impl<'a> Effects<'a> {
                 self.assigned.insert(name);
                 self.expressions(args);
             }
-            Expr::TextFromCodes { args, .. }
-            | Expr::Extremum { args, .. }
+            Expr::TextFromCodes { args, points } => {
+                self.fatal |= self.range_errors && *points && code_points_throw(args);
+                self.expressions(args);
+            }
+            Expr::Extremum { args, .. }
             | Expr::MathCall { args, .. }
             | Expr::DateCall { args, .. }
             | Expr::WeakCall { args, .. }
             | Expr::SymbolCall { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
-            | Expr::ArrayConcat { parts: args, .. }
             | Expr::RecordLiteral { fields: args, .. } => self.expressions(args),
+            Expr::ArrayConcat { parts, order, .. } => {
+                self.expressions(parts);
+                self.expressions(order);
+            }
+            Expr::ErrorPart { value, part } => {
+                if matches!(
+                    part,
+                    crate::ir::CaughtPart::MaybeName
+                        | crate::ir::CaughtPart::DataText
+                        | crate::ir::CaughtPart::MaybeMessage
+                        | crate::ir::CaughtPart::ImplicitText
+                ) {
+                    self.fatal = true;
+                    self.throws = true;
+                }
+                self.expression(value);
+            }
             Expr::Group { value }
             | Expr::Unary { value, .. }
             | Expr::Math { value, .. }
@@ -975,11 +1037,12 @@ impl<'a> Effects<'a> {
             | Expr::BigIntFrom { value }
             | Expr::BigIntNumber { value }
             | Expr::TextLength { input: value } => self.expression(value),
-            Expr::TypedAt { input, index, .. }
-            | Expr::NumberRadixValue {
-                value: input,
-                radix: index,
-            } => {
+            Expr::NumberRadixValue { value, radix } => {
+                self.fatal |= self.range_errors;
+                self.expression(value);
+                self.expression(radix);
+            }
+            Expr::TypedAt { input, index, .. } => {
                 self.expression(input);
                 self.expression(index);
             }
@@ -1031,7 +1094,8 @@ impl<'a> Effects<'a> {
                     self.expression(part);
                 }
             }
-            Expr::NumberFormat { value, digits, .. } => {
+            Expr::NumberFormat { value, digits, op } => {
+                self.fatal |= self.range_errors && format_throws(*op, digits.as_deref());
                 self.expression(value);
                 if let Some(digits) = digits {
                     self.expression(digits);
@@ -1042,7 +1106,7 @@ impl<'a> Effects<'a> {
                 self.throws = true;
                 self.expression(value);
             }
-            Expr::CallFunc { callee, args } => {
+            Expr::CallFunc { callee, args, .. } => {
                 self.fatal = true;
                 self.throws = true;
                 self.expression(callee);
@@ -1071,21 +1135,35 @@ impl<'a> Effects<'a> {
                 }
                 self.expressions(args);
             }
-            Expr::ArraySearch { input, needle, .. } => {
+            Expr::ArraySearch {
+                input,
+                needle,
+                start,
+                ..
+            } => {
                 self.expression(input);
                 self.expression(needle);
+                if let Some(start) = start {
+                    self.expression(start);
+                }
             }
             Expr::ArrayFill { length, value, .. } => {
+                self.fatal |= self.range_errors && array_length_throws(length, false);
                 self.expression(length);
                 self.expression(value);
             }
-            Expr::ArrayRange { length } => self.expression(length),
+            Expr::ArrayRange { length } => {
+                self.fatal |= self.range_errors && array_length_throws(length, true);
+                self.expression(length);
+            }
             Expr::TypedNew {
                 length,
                 source,
                 fill,
                 ..
             } => {
+                self.fatal |=
+                    self.range_errors && length.as_deref().is_some_and(typed_length_throws);
                 for value in [length, source, fill].into_iter().flatten() {
                     self.expression(value);
                 }
@@ -1124,13 +1202,16 @@ impl<'a> Effects<'a> {
             | Expr::SymbolNew => {}
             Expr::Await { .. }
             | Expr::PromiseValue { .. }
+            | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }
             | Expr::ErrorObject { .. }
+            | Expr::PrimitiveReason { .. }
             | Expr::Settle { .. }
+            | Expr::PromiseTry { .. }
             | Expr::PromiseThen { .. }
             | Expr::PromiseFinally { .. }
             | Expr::PromiseCombine { .. }
@@ -1152,8 +1233,10 @@ impl<'a> Effects<'a> {
                 self.expression(value);
             }
             Expr::PromiseValue { value }
+            | Expr::ResolverOf { value }
             | Expr::PromiseOf { value }
             | Expr::ErrorObject { value }
+            | Expr::PrimitiveReason { value, .. }
             | Expr::PromiseReject { error: value, .. }
             | Expr::NewError { message: value, .. }
             | Expr::PromiseCombine { input: value, .. } => self.expression(value),
@@ -1185,15 +1268,19 @@ impl<'a> Effects<'a> {
             Expr::DynamicImport {
                 value: Some(value), ..
             } => self.expression(value),
-            Expr::QueueMicrotask { callback, args, .. } => {
+            Expr::PromiseTry { callback, args } | Expr::QueueMicrotask { callback, args, .. } => {
                 self.expression(callback);
                 self.expressions(args);
             }
             Expr::SetTimeout {
-                callback, delay, ..
+                callback,
+                delay,
+                args,
+                ..
             } => {
                 self.expression(callback);
                 self.expression(delay);
+                self.expressions(args);
             }
             _ => {}
         }
@@ -1416,14 +1503,17 @@ pub(crate) fn is_promise_expression(expr: &Expr) -> bool {
         Expr::Async { .. }
             | Expr::Await { .. }
             | Expr::PromiseValue { .. }
+            | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }
             | Expr::ErrorObject { .. }
+            | Expr::PrimitiveReason { .. }
             | Expr::PromiseNew { .. }
             | Expr::Settle { .. }
+            | Expr::PromiseTry { .. }
             | Expr::PromiseThen { .. }
             | Expr::PromiseFinally { .. }
             | Expr::PromiseCombine { .. }

@@ -9,12 +9,14 @@
 // the checker verifies every inferred type and the normal TypeScript lowering compiles them.
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { builtinPackageMap, loadPackage } from './js-packages.mjs';
 import { buildModel, jsFail } from './js-model.mjs';
-import { coverage, inferTypes } from './infer.mjs';
+import { callerArguments, coverage, inferTypes } from './infer.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
 import { createCompilerHost } from './lib-cache.mjs';
+import { applyEdits } from './source-edits.mjs';
 
 // Typed module source file -> its JavaScript origin, for diagnostics.
 const origins = new WeakMap();
@@ -29,7 +31,9 @@ export function originOf(sourceFile, position) {
   const file = origins.get(sourceFile) ?? rewritten.get(sourceFile);
   if (!file) return undefined;
   const js = file.source;
-  const { line, character } = js.getLineAndCharacterOfPosition(mapPosition(file, position));
+  const mapped = mapPosition(file, position);
+  if (rewritten.has(js)) return originOf(js, mapped);
+  const { line, character } = js.getLineAndCharacterOfPosition(mapped);
   return { fileName: file.origin, line, character };
 }
 
@@ -37,10 +41,28 @@ export function isCompiledPackageFile(sourceFile) {
   return origins.has(sourceFile);
 }
 
+// A missing handler error names the original JavaScript expression, before
+// table renaming and TypeScript non-null assertions.
+export function originalCalleeText(call) {
+  const file = origins.get(call.getSourceFile());
+  if (file) {
+    const start = mapPosition(file, call.getStart());
+    const token = ts.getTokenAtPosition(file.source, start);
+    const original = ts.findAncestor(token, node => ts.isCallExpression(node) && node.getStart() === start);
+    if (original) return original.expression.getText();
+  }
+  return call.expression.getText().replace(/!(?=\[|$)/gu, '');
+}
+
 const inferenceOptions = {
   allowJs: true, checkJs: false, noEmit: true, strict: true, target: ts.ScriptTarget.ES2022,
   module: ts.ModuleKind.CommonJS, moduleResolution: ts.ModuleResolutionKind.Node10, types: [], noLib: false,
 };
+
+// Inference and coverage deliberately exclude ambient @types packages. Use the
+// compiler's Node declarations for packages that reference the Buffer global.
+const nodeDeclarations = fileURLToPath(new URL('./host-node.d.ts', import.meta.url));
+const bufferRoots = pkg => pkg.usesBuffer ? [nodeDeclarations] : [];
 
 // The names a TypeScript module imports from a package: named imports, or every export for a
 // namespace import.
@@ -98,8 +120,8 @@ function requireHost(pkg) {
 // Model and inferred types of one loaded package. With `errors`, unsupported top-level
 // statements are collected instead of failing (for coverage reports). `imported`: the export
 // names the program imports (undefined: any).
-function analyzePackage(pkg, errors, imported) {
-  const roots = [...pkg.modules.keys(), ...(pkg.types ? [pkg.types] : [])];
+function analyzePackage(pkg, errors, imported, argumentsAt) {
+  const roots = [...pkg.modules.keys(), ...(pkg.types ? [pkg.types] : []), ...bufferRoots(pkg)];
   const program = ts.createProgram({ rootNames: roots, options: inferenceOptions, host: requireHost(pkg) });
   const model = buildModel(program, pkg, { errors });
   const runtimeExports = name => {
@@ -107,7 +129,7 @@ function analyzePackage(pkg, errors, imported) {
     const exported = entry.exports.get(name);
     if (!exported) return undefined;
     const value = exported.value;
-    const symbol = model.resolve(ts.isPropertyAccessExpression(value)
+    const symbol = exported.symbol ?? model.resolve(ts.isPropertyAccessExpression(value)
       ? model.checker.getSymbolAtLocation(value.name) : model.checker.getSymbolAtLocation(value));
     if (model.classes.has(symbol)) return { kind: 'class', info: model.classes.get(symbol) };
     if (model.functions.has(symbol)) return { kind: 'function', decl: model.functions.get(symbol).decl };
@@ -119,19 +141,19 @@ function analyzePackage(pkg, errors, imported) {
     const entry = model.modules.get(pkg.entry);
     for (const exported of entry?.exports.values() ?? []) {
       if (imported && !imported.has(exported.name)) continue;
-      const failure = exported.constant && model.variables.get(exported.constant.symbol)?.failure;
+      const failure = exported.symbol && model.variables.get(exported.symbol)?.failure;
       if (failure) jsFail(exported.node, failure);
     }
   }
   const declarations = pkg.types && program.getSourceFile(pkg.types);
-  const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name }, imported });
+  const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name, argumentsAt }, imported });
   return { model, types };
 }
 
 // Analyze the packages and return the typed modules that replace their JavaScript. `sources`
 // are the program's TypeScript modules (the input and every module it reaches): a package
 // imported by a dependency of the input keeps what that dependency imports and names.
-export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [] } = {}) {
+export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers } = {}) {
   const builtins = builtinPackageMap(builtinPackages);
   const packages = names.map(name => loadPackage(name, dirname(input), projectRoot, { builtinPackages: builtins }));
   // Each package is analyzed with the packages it requires; one package's modules cannot be
@@ -147,16 +169,27 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
   const virtual = new Map();
   const environment = [];
   const memberNames = new Set(sources.flatMap(file => [...usedNames(file)]));
+  const argumentsAt = callers && callerArguments(callers, sources);
+  const edits = new Map();
   for (const pkg of packages) {
     const imported = sources.map(file => importedNames(file, pkg.name));
     const names = imported.includes(undefined) ? undefined : new Set(imported.flatMap(set => [...set]));
-    const { model, types } = analyzePackage(pkg, undefined, names);
+    const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt);
+    for (const [name, text] of types.consumerMethods) {
+      const source = name.getSourceFile();
+      if (!edits.has(source)) edits.set(source, []);
+      edits.get(source).push({ start: name.getStart(source), end: name.end, text });
+    }
     environment.push(...model.environment);
     const files = emitPackage(model, types, names, { memberNames });
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }
-  return { packages, virtual, environment };
+  const consumers = new Map();
+  for (const [source, changes] of edits) {
+    consumers.set(resolve(source.fileName), { ...applyEdits(source.text, changes), origin: source.fileName, source });
+  }
+  return { packages, virtual, environment, consumers };
 }
 
 // Inference coverage of a whole package: every binding, parameter, property and result of
@@ -180,7 +213,7 @@ export function packageCoverage(name, fromDirectory, { builtinPackages = [] } = 
   pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   const options = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
     strict: true, noEmit: true, types: [] };
-  const checked = ts.createProgram({ rootNames: [pkg.virtualEntry], options,
+  const checked = ts.createProgram({ rootNames: [pkg.virtualEntry, ...bufferRoots(pkg)], options,
     host: packageHost(options, { virtual, packages: [pkg] }) });
   const diagnostics = new Map();
   for (const diagnostic of ts.getPreEmitDiagnostics(checked)) {
@@ -222,11 +255,13 @@ export function packageHost(options, lowered) {
   const { sources } = lowered;
   const getSourceFile = host.getSourceFile.bind(host);
   host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
-    const file = virtual.get(resolve(fileName));
+    const consumer = lowered.consumers?.get(resolve(fileName));
+    const file = consumer ?? virtual.get(resolve(fileName));
     if (!file) return getSourceFile(fileName, languageVersion, onError, shouldCreate);
     if (!sources.has(file)) {
       const source = ts.createSourceFile(fileName, file.text, languageVersion, true, ts.ScriptKind.TS);
-      origins.set(source, file);
+      if (consumer) setRewrittenOrigin(source, file);
+      else origins.set(source, file);
       sources.set(file, source);
     }
     return sources.get(file);
@@ -234,7 +269,7 @@ export function packageHost(options, lowered) {
   const fileExists = host.fileExists.bind(host);
   host.fileExists = fileName => virtual.has(resolve(fileName)) || fileExists(fileName);
   const readFile = host.readFile.bind(host);
-  host.readFile = fileName => virtual.get(resolve(fileName))?.text ?? readFile(fileName);
+  host.readFile = fileName => lowered.consumers?.get(resolve(fileName))?.text ?? virtual.get(resolve(fileName))?.text ?? readFile(fileName);
   host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) => literals.map(literal => {
     const name = literal.text;
     const fromVirtual = virtual.get(resolve(containingFile));

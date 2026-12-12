@@ -178,10 +178,10 @@ test('rejects side effects on requested barrels, effects-only imports and value 
   let result = compile(dir, 'entry.ts');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /barrel\.ts:2:1: unsupported top-level syntax or module side effect/);
-  writeFileSync(join(dir, 'entry.ts'), "import './leaf';\nexport const FLAG = true;\n");
+  writeFileSync(join(dir, 'entry.ts'), "import './barrel';\nexport const FLAG = true;\n");
   result = compile(dir, 'entry.ts');
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /side-effect-only imports are unsupported/);
+  assert.match(result.stderr, /barrel\.ts:2:1: unsupported top-level syntax or module side effect/);
   // A cycle whose module reads another's binding while loading (a TDZ error in JavaScript).
   writeFileSync(join(dir, 'entry.ts'), "import { next } from './cycle';\nexport const BASE = 1;\nexport function origin(): number { return next(); }\n");
   writeFileSync(join(dir, 'cycle.ts'), "import { BASE } from './entry';\nconst START = BASE + 1;\nexport function next(): number { return START; }\n");

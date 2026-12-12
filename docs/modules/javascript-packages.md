@@ -43,11 +43,13 @@ A mapped package stands in for the built-in only where it behaves the same for w
 - The npm `buffer` package (`--builtin-package buffer=buffer`) tests at load time whether a `Uint8Array` can be given another prototype (its `Buffer` is a `Uint8Array` subclass made that way), which load-time evaluation does not model: its initialization fails closed. Node.js's `buffer` module, the default, is opaque: load-time feature tests see its members (`Buffer.from && Buffer.alloc` in `safe-buffer`).
 - `util` 0.10's `debuglog` reads `process.env.NODE_DEBUG`, state of the machine the program runs on: a package calling it at load time (`readable-stream`) is compiled with `NODE_DEBUG` unset, and the program checks that it is (see [Environment variables](#environment-variables-read-while-loading)).
 
-Dynamic `require`, ESM packages and JSON modules fail closed. An export the program imports whose value cannot be lowered (a function value assigned at load time, such as `exports.select = function () {...}`) fails right after the object model is read, before inference. It then
+Dynamic `require`, ESM packages and JSON modules fail closed. An imported value that cannot be lowered, such as a closure returned by a factory during initialization, fails before inference.
 
 The lane runs in four steps (`src/js-lane.mjs`), described below. Nothing in it is a hand-written port: the package's own source is the input.
 
 ## Step 1: object model
+
+A package can assign a function or arrow directly to an export, as in `exports.read = value => utils.prepare(value)` or `module.exports = { read: function(value) { return utils.prepare(value) } }`. These functions can use module bindings and imports. Their parameter types come from declarations and calls, and their results flow into callers, including promise callbacks. Internal calls can specialize the same exported function for different argument types, such as a string and a number. This form requires a function that does not use `this`.
 
 `src/js-model.mjs` reads each module's object model: `require()` bindings and `exports.x = ...` or `module.exports = { ... }`, functions, and constructor functions. A function becomes a class when its `prototype` is used or it is constructed with `new`: prototype members (`F.prototype = { ... }`, `F.prototype.m = function ...`, a method shared with `F.prototype.m = G.prototype.m`), `Object.defineProperty(F.prototype, 'x', { get, set })` accessors, static members (`F.x = ...`), inheritance through `F.prototype = Object.create(G.prototype)` or the classic surrogate-constructor helper (`function inherit(C, S) { function t() {} t.prototype = S.prototype; ... C.prototype = ... }`), and `G.call(this, ...)` as the base constructor call. `Object.freeze(x)` is `x` (compiled records are immutable). Module constants holding an object or regular expression literal keep the checker's type. A module variable that functions assign (mutable module state, such as a warn-once flag) is not supported yet; it fails only when code the program reaches uses it.
 
@@ -89,13 +91,17 @@ A function written onto a prototype by load-time code keeps its source text, so 
 
 Exports assembled at load time (`assign(pako, deflate, inflate, constants)` then `module.exports = pako`) are read from the evaluated heap: each own enumerable property of the module's final exports object that no static pattern names is an export, a top-level function declaration by its name and any other value as a constant computed at load time (which must be a literal when the program imports it).
 
-A module whose final `module.exports` is one function declaration of the package (`module.exports = JSZip`, TypeScript's `export =`) is that function: an ES module sees it as the module's default export, and its own properties are its statics. A declaration file's `export = Counter` seeds the default export (the constructor, the methods and the static methods). The program imports it as `import { default as Counter } from 'counter'` (or `import type Counter from 'counter'` for the type); the default import syntax `import Counter from 'counter'` is not supported by the TypeScript lane yet.
+A module whose final `module.exports` is one function declaration of the package (`module.exports = JSZip`, TypeScript's `export =`) is that function: an ES module sees it as the module's default export, and its own properties are its statics. A declaration file's `export = Counter` seeds the default export (the constructor, the methods and the static methods). Use `import Counter from 'counter'` or `import { default as Counter } from 'counter'`. Use `import type Counter from 'counter'` for the type alone.
+
+A module can also export a function expression or arrow directly with `module.exports = function (data) { ... }` or `module.exports = data => ...`. For functions that do not use `this`, a local `require()` binding calls the exported function under its local name. The function keeps access to its defining module’s bindings.
 
 A constructor function whose first statement is the guard for calls without `new` (`if (!(this instanceof F)) return new F(a, b);`, passing its own parameters) is a class: a construction of `F` or of a subclass never takes the guard, which is left out.
 
 A constructor function that returns a value other than through that guard, or calls the constructor of a class other than its base (readable-stream's `Duplex` runs both `Readable` and `Writable`), fails where the program reaches the class.
 
 Constant data properties given to a function at load time become module constants (`walkDOM.ENTER` reads `walkDOM_ENTER`; a symbol made by `walkDOM.STOP = Symbol('...')` is created once, as at load time); writing one from function code fails.
+
+Runtime package functions can use [Node Buffer operations](../language/host-apis.md#node-js-buffer). The compiler recognizes the built-in global and its module-level aliases, including tests for `Buffer.alloc` and `Buffer.from !== Uint8Array.from`. A local parameter named `Buffer` keeps its own meaning.
 
 ## Step 3: type inference
 
@@ -105,7 +111,28 @@ A slot holding both `null` and `undefined` is typed `T | null | undefined` (Java
 
 ### Records and dictionaries
 
-Plain object literals are records: records flowing into one slot merge, and a field some of them lack is optional (`{ name: string; prefix?: string }`); a record read or written with computed string keys is a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A key that may be `null` or `undefined` is the string JavaScript converts it to (`dict[String(key)]`), as is the argument of a regular expression's `test` or `exec`. `Object.create(null)` is a fresh record without a prototype (so no key reads an inherited member); it is kinded by where it is created, so two such dictionaries passed to one helper keep their own value types, and it lowers to an empty dictionary. A record whose fields hold records of its own kind (fflate's Huffman tree nodes, `{ s, f, l, r }`) is a named interface (`Record1`) declared by the module that creates the first of them; the Rust lane holds such records as shared objects. The comparator of `sort` takes two elements. `for (var k in a) o[k] = a[k];` over records (fflate's `mrg`, an object spread) copies the fields of `a` into `o` and lowers as `o = { ...o, ...a };`; a top-level function that copies a parameter this way gets one copy per record passed to it, so merging two records does not merge their types.
+A module can build a local lookup table during initialization and read it by two runtime keys. For example, each row below contains functions that take a number and return a number.
+
+```js
+var operations = {};
+operations["adjust"] = { up: n => n + 1, down: n => n - 1 };
+operations["scale"] = { up: n => n * 2, down: n => n / 2 };
+exports.convert = function(row, key, n) {
+  return operations[row][key](n);
+};
+```
+
+The compiler reads the final table after initialization. Runtime mutation, including assignment through a row alias, is unsupported. A guarded lookup can handle missing entries explicitly. In a direct call, a missing row throws before evaluating the call arguments. A missing handler throws after evaluating them.
+
+For arrays allocated with `new Array(length)`, inference uses the values written by `fill` or indexed assignments. Compiled code still needs a supported initialization pattern such as a full fill or an immediately following loop that writes each element in order.
+
+A read-only CommonJS export table such as `var handlers = require("./handlers")` can be indexed by a runtime string. The compiler uses the final own enumerable data properties in JavaScript key order, including integer keys. Entries must share a representable value type. For example, a loop can check `Object.prototype.hasOwnProperty.call(handlers, key)`, compare `handlers[key].magic` and return the matching record. Functions stored on these records keep imports from their defining module. Handlers that capture local variables or use `this`, getters and mutable export tables are outside this lowering.
+
+Plain object literals are records: records flowing into one slot merge, and a field some of them lack is optional (`{ name: string; prefix?: string }`); a record read or written with computed string keys is a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). Dictionary access and own-property checks convert number, boolean, `null` and `undefined` keys to strings. For example, `dict[-0]` and `dict['0']` name the same entry. A regular expression's `test` or `exec` also converts its argument to a string. `Object.create(null)` is a fresh record without a prototype (so no key reads an inherited member); it is kinded by where it is created, so two such dictionaries passed to one helper keep their own value types, and it lowers to an empty dictionary. A record whose fields hold records of its own kind (fflate's Huffman tree nodes, `{ s, f, l, r }`) is a named interface (`Record1`) declared by the module that creates the first of them; the Rust lane holds such records as shared objects. The comparator of `sort` takes two elements. `for (var k in a) o[k] = a[k];` over records (fflate's `mrg`, an object spread) copies the fields of `a` into `o` and lowers as `o = { ...o, ...a };`; a top-level function that copies a parameter this way gets one copy per record passed to it, so merging two records does not merge their types.
+
+An internal event dictionary can be reset with `this.listeners = []` when the compiler can trace the keys to known data properties. It preserves the result of `Array.isArray(this.listeners)`. Access to `length`, inherited names or an escaping alias prevents this representation.
+
+A loop such as `var i; for (i = 0; i < rows.length; i++)` keeps the element type of `rows[i]` when the compiler proves the index is in bounds, even though the counter was declared before the loop.
 
 ### Array-like classes
 
@@ -119,9 +146,21 @@ Top-level functions are analyzed once per tuple of argument kinds, like a generi
 
 ### Where facts come from
 
+The compiler considers every declared overload of functions, constructors and methods. Shorter signatures supply `undefined` for omitted parameters. For an overloaded method that branches on `arguments.length`, the compiler can infer a different result type for each argument count. For example, `shelf.item(name)` can return an array while `shelf.item(name, value)` returns the shelf for chaining. Calls in the package follow the inferred receiver. Direct calls in TypeScript use the declaration that the checker resolves, so another class can use the same method name independently.
+
+This specialization handles ordinary function expressions with plain parameters on classes outside inheritance chains, including static methods and prototype methods supplied by another module. It needs a known argument count. When several signatures at one count are used, their results must still fit one type. When a method returns an interface implemented by a private class, the compiler follows the actual return values to identify that class. A predicate comparing `Object.prototype.toString.call(x)` with a literal tag can rule out a branch for a known primitive parameter. An object may customize its tag.
+
+For a parameter such as `string | number[] | Uint8Array`, the compiler can use the consuming TypeScript program to select a single input type. Calls must agree on one unambiguous alternative for the same declaration. For example, a Node buffer and a byte array can both match `Uint8Array`. A spread at that position, an argument of type `any`, or conflicting calls leave the declaration broad. Package-internal calls still contribute evidence, and the compiler checks the consumer again against the generated module.
+
 Facts come from literals, operators, `new`, the checker's own non-`any` types (including JSDoc) and the package's declaration file, matched to the JavaScript by export name (a declared class, or an interface with a same-named constructor variable). A declared object type of data properties (`interface DeflateOptions { level?: ...; mem?: number }`) is a record with those fields, an optional field possibly missing; a field declared with values of several kinds (`mtime?: Date | string | number`) is a primitive union when its kinds are primitives with at most a `Date` or one typed array, and otherwise gets its facts from the code that writes it. A declared type of only a string index signature (`interface Counts { [name: string]: number }`, `Record<string, T>`) is a dictionary whose values the declaration seeds when they are of one kind; a recursive one (`interface Zippable { [path: string]: ... | Zippable }`) refers to itself. They flow through assignments, initializers, call arguments, returns, property writes and reads, and method calls resolved through the receiver's classes (overrides share one signature).
 
 A property not assigned by every run of the constructor chain, and an element read not proved to be in bounds by its `for (i = 0; i < a.length; i++)` loop (with no change to `i` or `a` in the body), include `undefined`, as in JavaScript.
+
+### Promises and async functions
+
+Compiled JavaScript can use `async` functions and methods, `await`, inline promise executors, and `then`, `catch` and `finally` callbacks. The compiler tracks a promise's fulfillment type separately from its rejection reason. Resolving with another promise adopts its outcome. Array inputs to `Promise.all`, `Promise.race` and `Promise.any` work when the compiler can infer a common element type. The generated code uses the [async runtime](../language/async.md), including its rules for captures, rejection reasons and job order.
+
+A required module may choose the built-in constructor during initialization and export it as a property. For example, `new external.Promise(resolve => resolve(42))` can compile when the evaluator proves that the property holds the original constructor. Reassigning the exported constructor in package code prevents this substitution. Calling promise APIs during package initialization remains unsupported.
 
 ### Fields used through base classes
 
@@ -149,7 +188,9 @@ The falsy value `a && b` keeps of a string `a` is `''`, as `false` is of a boole
 
 Inference is flow-sensitive where TypeScript's narrowing is: a read of a local, parameter or one-level property path (`x`, `this.x`, `o.x`) sees only the facts its guards allow (`typeof`, `==`/`===` against `null` and `undefined`, truthiness, `instanceof`, `!`, `&&`, `||`, conditionals, loop conditions and an earlier `if (guard) return;`, `throw`, `break` or `continue` in the same block), as long as nothing in the guarded region can assign it before the read (an assignment earlier in the region, or one in a loop inside the region that also contains the read; `while (x) { use(x); x = x.next; }` narrows `use(x)`) and no closure changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy `x && y` is a truthy `y`) or `b`, and only `a` when `a` is always truthy (an object or function). A `var` read outside its block before an initialized declaration has run includes `undefined`.
 
-A branch whose condition the facts of a reference it tests make impossible (`typeof options === 'function'` when no caller passes a function) is not walked and lowers to an empty block; a conditional expression with such a pure condition is its other arm. `a === b` (or `!==`) of pure operands whose values never share a type (a record and a symbol) is the constant `false` (`true`), and the branch it guards is not walked. A slot holding several primitive kinds (`number | string`, also with `undefined`) is a primitive union.
+For browser globals declared only by TypeScript’s DOM library and absent from the Node host, `typeof self` evaluates to `'undefined'`. A direct read such as `self.BlobBuilder` throws a catchable `ReferenceError` when it starts a block statement and the compiler can safely omit the unreachable code. A local binding named `self` takes precedence. Other expressions with earlier side effects can still fail compilation.
+
+A branch whose condition the facts of a reference it tests make impossible (`typeof options === 'function'` when no caller passes a function) is not walked and lowers to an empty block; a conditional expression with such a pure condition is its other arm. `a === b` (or `!==`) of pure operands whose values never share a type (a record and a symbol) is the constant `false` (`true`), and the branch it guards is not walked. A slot holding several primitive kinds (`number | string`, also with `undefined`) is a primitive union. A value can also alternate between primitives and a plain record or instances of a single class hierarchy. This includes dictionary entries that hold numbers under some keys and records under others.
 
 ### Constant-argument evidence and dead code
 
@@ -158,6 +199,18 @@ A call of a top-level function whose body is `return <test>` narrows its argumen
 A parameter no call passes, defaulted at the top of its function to an ECMAScript built-in (`if (ac === undefined) { ac = Array.prototype; }`), is that built-in: `typeof ac.find === 'function'` is a constant, `ac.find.call(list, f)` is `Array.prototype.find.call`, and the statements after an `if` that is always taken and always leaves its block are dead (they lower to nothing and make nothing reachable).
 
 `x || []` whose left side holds instances of one array-like class whose constructor does nothing (or `null` from the prototype, as `doc.childNodes || []` with `childNodes: null`) uses a fresh empty instance for `[]`, when every use of the value behaves alike on both: `length`, truthiness, class methods that forward to a non-mutating `Array.prototype` method, and passing it to a function whose parameter is used only that way or inside `for (var i = 0; i < p.length; ...)`. Nothing compares, stores or changes the value, so the substitution is unobservable.
+
+### Constructor-assigned methods
+
+A plain constructor can install a receiver method with an unconditional assignment such as `this.advance = function (n) { this.total += n; return this.total; }`. The compiler emits a class method for direct calls. Each instance supplies its own receiver. The constructor must initialize fields without observing the receiver early, and the method cannot close over constructor parameters or locals. Prototype conflicts, inheritance, method replacement and reflection on these fields are outside this support.
+
+Direct calls preserve `arguments.length` in functions, constructors and methods, including overloaded methods. For example, `box.read()` and `box.read(undefined)` have different counts. The compiler selects a version of the body for each count it needs before filling missing parameters. A read such as `arguments[0]` can use the corresponding named parameter when the parameter list is simple, the binding is visible and unchanged, and the arguments object is only read. Missing positions within that list read as `undefined`. Unmodelled extra arguments, parameter lists rewritten to split a record or pass an explicit receiver, and arbitrary reads of the `arguments` object remain unsupported.
+
+When callbacks share a signature and their calls supply a fixed number of arguments, a function expression can read unnamed positions such as `arguments[1]`. The compiler keeps each position’s type even if another listener declares more parameters. A callback with no named parameters can forward `arguments` to a helper that only reads fixed positions or length, or uses the list in `callback.apply(null, args)`. A deferred callback can keep those values after the helper returns. This requires a known list shape and a callback that ignores its receiver. Mutating the list or exposing its identity remains unsupported.
+
+A helper that invokes `callback.apply(self || null, args || [])` can also receive `obj.method, [], obj` when the method takes no parameters and the receiver is a stable read. The compiler preserves method overrides and checks for a missing receiver before scheduling a deferred call. Arbitrary unbound methods and computed receivers with side effects remain unsupported.
+
+The compiler also recognizes a variadic defaults loop over plain records. It visits `arguments` in order and copies each own field while `typeof result[key] === 'undefined'`. The first defined value wins, including `null`, zero, false and the empty string. Each call site gets its own result shape. A helper can receive a stable CommonJS exports object as a defaults source. Its fields keep their individual types, including a directly exported function passed as a callback. This requires identifier keys and a plain record for each input. Dynamic dictionaries and general loops over `arguments` remain unsupported.
 
 ### When inference fails
 
@@ -211,7 +264,9 @@ See [Configuration reference](../configuration.md#ts-to-rust-infer-inference-cov
 
 Its whole module initialization evaluates at compile time (a test compares the evaluated exports, prototypes, statics and property attributes with what Node builds). `DOMException`'s `number | string` argument is a primitive union narrowed by constant-argument evidence, and `childNodes || []` an empty `NodeList` (see [Constant-argument evidence and dead code](#constant-argument-evidence-and-dead-code)); the collections xmldom shares by reference (the serializer's `buf` captured by its callbacks, the namespace lists stored in walk contexts, `NamedNodeMap`'s nested buckets and an element's `_nsMap`) are handles.
 
-`DOMParser` does not compile yet. Inference now gets through its constructor: a function value stored in a property (`this.assign = options.assign || conventions.assign`) is called through it (`this.assign(...)` flows the arguments to the functions the property holds); a property that only ever holds one constructor (`this.domHandler = options.domHandler || DOMHandler`) is not stored, and `new this.domHandler(...)` names the class; `f.apply(this, arguments)` in a strict-mode function whose every call passes one argument per parameter, with no parameter assigned before it, is `f(a, b, c)`; and a shared dictionary kind created in several modules is declared once and imported by the others.
+A constructor can acquire a prototype method from another module, for example `Counter.prototype.add = require('./add')`. The compiled method passes the receiver to a helper in the defining module. The helper sees that module’s imports, constants and functions even when the constructor module declares the same names. A static property that no reachable code reads need not be representable as Rust data.
+
+The default `DOMParser` constructor compiles from the installed package. A function value stored in a property (`this.assign = options.assign || conventions.assign`) is called through it (`this.assign(...)` flows the arguments to the functions the property holds); a property that only ever holds one constructor (`this.domHandler = options.domHandler || DOMHandler`) is not stored, and `new this.domHandler(...)` names the class; `f.apply(this, arguments)` in a strict-mode function whose every call passes one argument per parameter, with no parameter assigned before it, is `f(a, b, c)`; and a shared dictionary kind created in several modules is declared once and imported by the others.
 
 For the SAX parser:
 
@@ -297,7 +352,7 @@ Class discriminants and calls (the DOM's `nodeType`):
   `undefined`. The keys a record lacks when records of different shapes meet in one
   dictionary (the XML and HTML entity maps) are absent, not stored `undefined`, so they do not
   count; a record that flows where another does (the same parameter) shares its stored values.
-- An update as a statement (`o.f++`, `--this.f`, a `for` incrementor) of a field holding a
+- An update as a statement (`o.f++`, `--this.f`, a `for` incrementor) of a local or field holding a
   number or `undefined` lowers to `o.f = (o.f ?? NaN) + 1`: JavaScript converts `undefined` to
   `NaN`, and the update's one Get and one Set are kept. The receiver must be a name no closure
   assigns or `this`.
@@ -364,12 +419,7 @@ Class discriminants and calls (the DOM's `nodeType`):
   the clause to see; an assertion the package lowering adds is a fact inference proved.
 - `switch` on an expression with effects (`source.charAt(tagStart + 1)`) evaluates it once.
 
-The SAX parser's locator (`linePattern.exec(source)` on a global regular expression) compiles
-through run-time `RegExp` values. The first remaining blocker is `sax.js:221`:
-`parseElementStartPart` receives the entity replacer and a nested function it only calls
-captures it, which is taken as storing the function value. After it come a `substring` end that
-may be `undefined`, `switch` clauses that fall through, chained keyed assignments, `for (x in d)`
-assigning a declared variable, and optional `T | null` fields.
+The SAX parser uses a global regular expression for locator updates. Nested helpers borrow the entity replacement callback. Its switch clauses fall through in source order, and namespace declarations write both the inherited and local dictionaries. The integration test compiles the installed package and compares parsing, navigation and serialization of four OOXML parts with Node. It also checks the error name and message for mismatched opening and closing tags.
 
 ## Constructs added for xmldom
 

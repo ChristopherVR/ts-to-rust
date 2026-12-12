@@ -244,14 +244,25 @@ impl Emitter<'_> {
                     ),
                 )
             }
+            Expr::ResolverOf { value } => {
+                let Some(inner) = self.expression_type(value, scope)?.promised() else {
+                    return invalid("expected a promise for its resolving functions");
+                };
+                let (receiver, _) = self.receiver(value, scope)?;
+                (Scalar::resolver(inner), format!("{receiver}.resolver()"))
+            }
             Expr::PromiseOf { value } => {
-                let ty = self.value_type(value, scope)?;
+                let ty = if matches!(**value, Expr::Void) {
+                    Scalar::Void
+                } else {
+                    self.expression_type(value, scope)?
+                };
                 if ty.promised().is_some() {
                     (ty, self.expression(value, scope)?.rust)
                 } else if ty == Scalar::Void {
                     (
                         self.promise_of(ty)?,
-                        format!("{ASYNC}::Promise::resolved(())"),
+                        self.after_void(value, scope, format!("{ASYNC}::Promise::resolved(())"))?,
                     )
                 } else {
                     let value = self.owned_result(value, scope, ty)?;
@@ -271,15 +282,11 @@ impl Emitter<'_> {
                     format!("{ASYNC}::Promise::<{value}>::rejected({error})"),
                 )
             }
-            Expr::NewError { .. } | Expr::CaughtError { .. } | Expr::ErrorObject { .. } => {
-                (Scalar::error(), self.error_value(expr, scope)?)
-            }
-            Expr::PromiseNew {
-                ty,
-                resolve,
-                reject,
-                body,
-            } => (*ty, self.promise_new(*ty, resolve, reject, body, scope)?),
+            Expr::NewError { .. }
+            | Expr::CaughtError { .. }
+            | Expr::ErrorObject { .. }
+            | Expr::PrimitiveReason { .. } => (Scalar::error(), self.error_value(expr, scope)?),
+            Expr::PromiseNew { ty, .. } => (*ty, self.promise_new(expr, scope)?),
             Expr::Settle {
                 name,
                 reject,
@@ -311,7 +318,7 @@ impl Emitter<'_> {
                         } else if ty != promised {
                             return invalid(format!("resolve of {promised} with {ty}"));
                         } else if ty == Scalar::Void {
-                            format!("{resolver}.resolve(())")
+                            self.after_void(value, scope, format!("{resolver}.resolve(())"))?
                         } else {
                             format!(
                                 "{resolver}.resolve({})",
@@ -321,6 +328,32 @@ impl Emitter<'_> {
                     }
                 };
                 (Scalar::Void, call)
+            }
+            Expr::PromiseTry { callback, args } => {
+                let Expr::Detached { result, .. } = &**callback else {
+                    return invalid("Promise.try needs a callback");
+                };
+                let mut types = Vec::new();
+                let mut values = Vec::new();
+                for arg in args {
+                    let ty = self.expression_type(arg, scope)?;
+                    types.push(ty);
+                    values.push(self.owned_result(arg, scope, ty)?);
+                }
+                let body = self.detached(callback, scope, &types, *result)?;
+                let call = self.fresh_local_name("__tsr_try", scope);
+                let (ty, method) = if result.promised().is_some() {
+                    (*result, "attempt_promise")
+                } else {
+                    (self.promise_of(*result)?, "attempt")
+                };
+                (
+                    ty,
+                    format!(
+                        "{{ let {call} = {body}; {ASYNC}::Promise::{method}({call}({})) }}",
+                        values.join(", ")
+                    ),
+                )
             }
             Expr::PromiseThen {
                 ty,
@@ -376,12 +409,10 @@ impl Emitter<'_> {
                 let Expr::Detached { result, .. } = &**callback else {
                     return invalid("finally needs a callback");
                 };
-                let method = if *result == Scalar::Void {
-                    "finally_value"
-                } else if result.promised().is_some() {
+                let method = if result.promised().is_some() {
                     "finally"
                 } else {
-                    return invalid("a finally callback returns nothing or a promise");
+                    "finally_value"
                 };
                 let callback = self.detached(callback, scope, &[], *result)?;
                 let (receiver, _) = self.receiver(input, scope)?;
@@ -393,13 +424,6 @@ impl Emitter<'_> {
                     return invalid("promise combinators take an array");
                 };
                 let value = element.promised().unwrap_or(element);
-                let expected = match op {
-                    Combinator::All => Scalar::array(value).and_then(Scalar::promise),
-                    Combinator::Race | Combinator::Any => Scalar::promise(value),
-                };
-                if expected != Some(*ty) {
-                    return invalid("promise combinator result type");
-                }
                 let fresh = super::is_fresh(input);
                 let items = if fresh {
                     self.expression(input, scope)?.rust
@@ -416,44 +440,49 @@ impl Emitter<'_> {
                         "{items}.iter().cloned().map({ASYNC}::Promise::resolved).collect::<::std::vec::Vec<_>>()"
                     ),
                 };
-                let name = match op {
-                    Combinator::All => "all",
-                    Combinator::Race => "race",
-                    Combinator::Any => "any",
+                let call = match op {
+                    // Promise<void> resolves to (). In an array that same Rust
+                    // value is a storable undefined (unit), never a void slot.
+                    Combinator::All
+                        if ty.promised().and_then(Scalar::element)
+                            == Some(if value == Scalar::Void {
+                                Scalar::unit()
+                            } else {
+                                value
+                            }) =>
+                    {
+                        format!("{ASYNC}::all({items})")
+                    }
+                    Combinator::AllSettled => {
+                        let Some(record) = ty.promised().and_then(Scalar::element) else {
+                            return invalid("Promise.allSettled needs an array result");
+                        };
+                        let map = self.settled_mapper(record, value)?;
+                        format!("{ASYNC}::all_settled({items}, {map})")
+                    }
+                    Combinator::Race if ty.promised() == Some(value) => {
+                        format!("{ASYNC}::race({items})")
+                    }
+                    Combinator::Any if ty.promised() == Some(value) => {
+                        format!("{ASYNC}::any({items})")
+                    }
+                    _ => return invalid("promise combinator result type"),
                 };
-                (*ty, format!("{ASYNC}::{name}({items})"))
+                (*ty, call)
             }
-            Expr::PromiseAllTuple { ty, items } => (*ty, self.all_tuple(*ty, items, scope)?),
+            Expr::PromiseAllTuple { ty, items, settled } => {
+                (*ty, self.all_tuple(*ty, items, *settled, scope)?)
+            }
             Expr::Detached { .. } => return invalid("a callback outside a promise operation"),
             Expr::QueueMicrotask {
                 callback,
                 tick,
                 args,
             } => {
-                let callback = if args.is_empty() {
-                    self.detached(callback, scope, &[], Scalar::Void)?
-                } else {
-                    if !tick {
-                        return invalid("queueMicrotask takes no callback arguments");
-                    }
-                    let mut types = Vec::new();
-                    let mut values = Vec::new();
-                    let mut passed = Vec::new();
-                    let tuple = self.fresh_local_name("__tsr_tick_args", scope);
-                    let call = self.fresh_local_name("__tsr_tick_callback", scope);
-                    for (index, arg) in args.iter().enumerate() {
-                        let ty = self.expression_type(arg, scope)?;
-                        types.push(ty);
-                        values.push(self.owned_result(arg, scope, ty)?);
-                        passed.push(format!("{tuple}.{index}"));
-                    }
-                    let callback = self.detached(callback, scope, &types, Scalar::Void)?;
-                    format!(
-                        "{{ let {call} = {callback}; let {tuple} = ({},); move || {call}({}) }}",
-                        values.join(", "),
-                        passed.join(", ")
-                    )
-                };
+                if !tick && !args.is_empty() {
+                    return invalid("queueMicrotask takes no callback arguments");
+                }
+                let callback = self.scheduled(callback, args, scope)?;
                 let name = if *tick {
                     "next_tick"
                 } else {
@@ -464,9 +493,10 @@ impl Emitter<'_> {
             Expr::SetTimeout {
                 callback,
                 immediate: true,
+                args,
                 ..
             } => {
-                let callback = self.detached(callback, scope, &[], Scalar::Void)?;
+                let callback = self.scheduled(callback, args, scope)?;
                 (
                     Scalar::F64,
                     format!("{ASYNC}::set_immediate_callback({callback})"),
@@ -476,12 +506,13 @@ impl Emitter<'_> {
                 callback,
                 delay,
                 repeat,
+                args,
                 ..
             } => {
                 let delay = self
                     .expression(delay, scope)?
                     .expect(Scalar::F64, "timer delay")?;
-                let callback = self.detached(callback, scope, &[], Scalar::Void)?;
+                let callback = self.scheduled(callback, args, scope)?;
                 let function = if *repeat {
                     "set_interval"
                 } else {
@@ -495,6 +526,39 @@ impl Emitter<'_> {
             _ => return invalid("expected a promise expression"),
         };
         Ok(Rendered { ty, rust })
+    }
+
+    /// Evaluate callback arguments once, in order, before scheduling. Each interval
+    /// invocation receives a clone of the closure with those same arguments.
+    fn scheduled(&self, callback: &Expr, args: &[Expr], scope: &Scopes) -> Result<String> {
+        if args.is_empty() {
+            return self.detached(callback, scope, &[], Scalar::Void);
+        }
+        let mut types = Vec::new();
+        let mut values = Vec::new();
+        let mut passed = Vec::new();
+        let tuple = self.fresh_local_name("__tsr_job_args", scope);
+        let call = self.fresh_local_name("__tsr_job_callback", scope);
+        for (index, arg) in args.iter().enumerate() {
+            let ty = self.expression_type(arg, scope)?;
+            types.push(ty);
+            values.push(self.owned_result(arg, scope, ty)?);
+            passed.push(format!("{tuple}.{index}"));
+        }
+        let callback = self.detached(callback, scope, &types, Scalar::Void)?;
+        Ok(format!(
+            "{{ let {call} = {callback}; let {tuple} = ({},); move || {call}({}) }}",
+            values.join(", "),
+            passed.join(", ")
+        ))
+    }
+
+    fn after_void(&self, value: &Expr, scope: &Scopes, call: String) -> Result<String> {
+        if matches!(value, Expr::Void) {
+            return Ok(call);
+        }
+        let effect = self.expression(value, scope)?.rust;
+        Ok(format!("{{ {effect}; {call} }}"))
     }
 
     /// The type of a value a promise operation takes: `Void` for the missing value.
@@ -518,9 +582,47 @@ impl Emitter<'_> {
         self.return_value(value, scope, ty)
     }
 
-    /// An error value: `new Error(message)`, a caught error or an error object.
+    /// A thrown value or promise rejection reason.
     pub(super) fn error_value(&self, expr: &Expr, scope: &Scopes) -> Result<String> {
         match expr {
+            Expr::PrimitiveReason { value, null } => {
+                let primitive = "self::__tsr_error::Primitive";
+                if matches!(**value, Expr::Void) {
+                    let (kind, text) = if *null {
+                        ("Null", "null")
+                    } else {
+                        ("Undefined", "undefined")
+                    };
+                    return Ok(format!(
+                        "{ERROR}::primitive({primitive}::{kind}, {text:?}.encode_utf16().collect())"
+                    ));
+                }
+                let Rendered { ty, rust } = self.expression(value, scope)?;
+                let name = self.fresh_local_name("__tsr_primitive", scope);
+                match ty {
+                    ty if ty == Scalar::dynamic() => {
+                        Ok(format!("self::__tsr_dyn::into_reason({rust})"))
+                    }
+                    Scalar::Text => Ok(format!("{ERROR}::primitive({primitive}::String, {rust})")),
+                    Scalar::F64 => {
+                        self.require_helpers(&["number_text"]);
+                        let module = self.int_module();
+                        Ok(format!(
+                            "{{ let {name} = {rust}; {ERROR}::primitive({primitive}::Number({name}), self::{module}::number_text({name})) }}"
+                        ))
+                    }
+                    Scalar::Bool => Ok(format!(
+                        "{{ let {name} = {rust}; {ERROR}::primitive({primitive}::Boolean({name}), (if {name} {{ \"true\" }} else {{ \"false\" }}).encode_utf16().collect()) }}"
+                    )),
+                    ty if ty == Scalar::symbol() => Ok(format!(
+                        "{{ let {name} = {rust}; {ERROR}::primitive({primitive}::Symbol({name}.id()), {name}.text()) }}"
+                    )),
+                    ty if ty == Scalar::bigint() => Ok(format!(
+                        "{ERROR}::primitive({primitive}::BigInt, self::__tsr_bigint::to_text(&({rust}), 10.0))"
+                    )),
+                    _ => invalid(format!("unsupported rejection reason {ty}")),
+                }
+            }
             Expr::NewError { name, message } => {
                 const ERRORS: [&str; 7] = [
                     "Error",
@@ -548,15 +650,10 @@ impl Emitter<'_> {
                 }
                 _ => invalid(format!("{name:?} is not a caught error")),
             },
-            Expr::ErrorObject { value } => {
-                let thrown = self.thrown_object(value, scope)?;
-                thrown
-                    .strip_prefix("::core::result::Result::Err(")
-                    .and_then(|rest| rest.strip_suffix(')'))
-                    .map(str::to_owned)
-                    .map_or_else(|| invalid("unexpected error object"), Ok)
-            }
-            _ => invalid("expected an error value"),
+            Expr::ErrorObject { value } => self.error_object(value, scope),
+            _ => self
+                .expression(expr, scope)?
+                .expect(Scalar::error(), "rejection reason"),
         }
     }
 
@@ -679,7 +776,11 @@ impl Emitter<'_> {
             if !leaves && fallthrough.is_none() {
                 return invalid("missing guaranteed return in an async function or callback");
             }
-            if leaves && returns_in_tail(body) && returns != Scalar::Void {
+            if leaves
+                && returns_in_tail(body)
+                && (returns != Scalar::Void
+                    || matches!(body.last(), Some(Stmt::Throw { .. } | Stmt::Rethrow { .. })))
+            {
                 self.tail(body, inner, returns, 1)?;
             } else {
                 self.statements(body, inner, returns, 1, Loop::Outside)?;
@@ -776,22 +877,72 @@ impl Emitter<'_> {
 
     /// `new Promise((resolve, reject) => { body })`: the executor runs at once; a throw in it
     /// rejects the promise (unless it was already resolved).
-    fn promise_new(
-        &self,
-        ty: Scalar,
-        resolve: &Option<String>,
-        reject: &Option<String>,
-        body: &[Stmt],
-        scope: &Scopes,
-    ) -> Result<String> {
+    fn promise_new(&self, expr: &Expr, scope: &Scopes) -> Result<String> {
+        let Expr::PromiseNew {
+            ty,
+            thenable,
+            getter,
+            resolve,
+            reject,
+            body,
+        } = expr
+        else {
+            unreachable!()
+        };
         let Some(value) = ty.promised() else {
             return invalid("new Promise needs a promise type");
         };
         let resolver_ty = Scalar::resolver(value);
         let used = crate::effects::used_names(body);
-        let mut inner = scope.clone();
-        inner.enter();
+        let (prelude, mut inner, opening) = if thenable.is_some() {
+            self.captures(body, scope, false, false)?
+        } else {
+            let mut inner = scope.clone();
+            inner.enter();
+            (Vec::new(), inner, Vec::new())
+        };
         let promise = self.fresh_local_name("__tsr_promise", scope);
+        let mut body = body.as_slice();
+        let mut lookup = String::new();
+        if *getter {
+            let [
+                Stmt::Let {
+                    name,
+                    ty,
+                    value,
+                    mutable: false,
+                    ..
+                },
+                rest @ ..,
+            ] = body
+            else {
+                return invalid("then getter needs a function binding");
+            };
+            if thenable.is_none() || ty.func_signature().is_none() {
+                return invalid("then getter must return an owned function");
+            }
+            // Getter failures reject the promise, even inside an enclosing
+            // try/catch. Its labels cannot be reached from the lookup closure.
+            let frames = self.frames.take();
+            let callbacks = self.callbacks.take();
+            let fallible = self.current_fallible.replace(true);
+            let read = self.owned_value(value, &inner);
+            self.current_fallible.set(fallible);
+            self.callbacks.replace(callbacks);
+            self.frames.replace(frames);
+            let read = read?.expect(*ty, "then getter")?;
+            self.bind_local(
+                &mut inner,
+                name,
+                Local {
+                    ty: *ty,
+                    mutable: false,
+                    borrowed: false,
+                },
+            )?;
+            lookup = format!("let {} = {read};", self.emitted_name(name, &inner));
+            body = rest;
+        }
         let fallback = self.fresh_local_name("__tsr_resolver", scope);
         let mut lines = Vec::new();
         let mut names = Vec::new();
@@ -809,13 +960,15 @@ impl Emitter<'_> {
                 names.push(self.emitted_name(name, &inner).to_owned());
             }
         }
-        lines.push(format!(
-            "let ({promise}, {fallback}) = {ASYNC}::Promise::<{value}>::with_resolvers();"
-        ));
+        if thenable.is_none() {
+            lines.push(format!(
+                "let ({promise}, {fallback}) = {ASYNC}::Promise::<{value}>::with_resolvers();"
+            ));
+        }
         for name in &names {
             lines.push(format!("let {name} = {fallback}.clone();"));
         }
-        let text = self.body_text(body, &mut inner, Scalar::Void, false, &[])?;
+        let text = self.body_text(body, &mut inner, Scalar::Void, false, &opening)?;
         let outcome = self.fresh_local_name("__tsr_executor", scope);
         lines.push(format!(
             "#[allow(clippy::redundant_closure_call)]\nlet {outcome}: ::core::result::Result<(), {ERROR}> = (|| -> ::core::result::Result<(), {ERROR}> {{\n{text}}})();"
@@ -823,11 +976,59 @@ impl Emitter<'_> {
         lines.push(format!(
             "if let ::core::result::Result::Err(__tsr_error) = {outcome} {{ {fallback}.reject(__tsr_error); }}"
         ));
+        if let Some(defer) = thenable {
+            if *getter {
+                return Ok(format!(
+                    "{{\n{}\n{ASYNC}::Promise::<{value}>::then_getter({defer}, move || {{ {lookup} ::core::result::Result::Ok(move |{fallback}: {ASYNC}::Resolver<{value}>| {{\n{}\n}}) }})\n}}",
+                    prelude.join("\n"),
+                    lines.join("\n")
+                ));
+            }
+            return Ok(format!(
+                "{{\n{}\n{ASYNC}::Promise::<{value}>::thenable({defer}, move |{fallback}| {{\n{}\n}})\n}}",
+                prelude.join("\n"),
+                lines.join("\n")
+            ));
+        }
         Ok(format!("{{\n{}\n{promise}\n}}", lines.join("\n")))
     }
 
-    /// `Promise.all([a, b])` over promises (or values) of different types: a tuple record.
-    fn all_tuple(&self, ty: Scalar, items: &[Expr], scope: &Scopes) -> Result<String> {
+    fn settled_mapper(&self, record: Scalar, value: Scalar) -> Result<String> {
+        let (status_ty, status) = self.field(record, "status")?;
+        let (value_ty, field) = self.field(record, "value")?;
+        let (reason_ty, reason) = self.field(record, "reason")?;
+        let value = if value == Scalar::Void {
+            Scalar::unit()
+        } else {
+            value
+        };
+        // A fulfillment that is itself optional already has a None representation.
+        // The status tag distinguishes that case from a rejected input.
+        let fulfilled = if value_ty == value && value.defined().is_some() {
+            "v"
+        } else if value_ty.defined() == Some(value) {
+            "::core::option::Option::Some(v)"
+        } else {
+            return invalid("invalid Promise.allSettled fulfillment type");
+        };
+        if status_ty != Scalar::Text || reason_ty.defined() != Some(Scalar::error()) {
+            return invalid("invalid Promise.allSettled result fields");
+        }
+        Ok(format!(
+            "|outcome| match outcome {{ \
+             ::core::result::Result::Ok(v) => {record} {{ {status}: \"fulfilled\".encode_utf16().collect(), {field}: {fulfilled}, {reason}: ::core::option::Option::None }}, \
+             ::core::result::Result::Err(e) => {record} {{ {status}: \"rejected\".encode_utf16().collect(), {field}: ::core::option::Option::None, {reason}: ::core::option::Option::Some(e) }} }}"
+        ))
+    }
+
+    /// Promise.all and Promise.allSettled over mixed input types produce a tuple record.
+    fn all_tuple(
+        &self,
+        ty: Scalar,
+        items: &[Expr],
+        settled: bool,
+        scope: &Scopes,
+    ) -> Result<String> {
         let Some(record) = ty.promised().and_then(Scalar::record_name) else {
             return invalid("Promise.all of a tuple makes a tuple record");
         };
@@ -840,16 +1041,22 @@ impl Emitter<'_> {
         let mut built = Vec::with_capacity(items.len());
         for (index, (item, (field, emitted))) in items.iter().zip(fields).enumerate() {
             let item_ty = self.expression_type(item, scope)?;
-            if item_ty.promised() == Some(field.ty) {
-                let (receiver, _) = self.receiver(item, scope)?;
-                erased.push(format!("{receiver}.erased()"));
-            } else if item_ty == field.ty {
-                erased.push(format!(
-                    "{ASYNC}::Promise::<{item_ty}>::resolved({}).erased()",
-                    self.owned_result(item, scope, item_ty)?
-                ));
+            let value = item_ty.promised().unwrap_or(item_ty);
+            let method = if settled {
+                format!("settled({})", self.settled_mapper(field.ty, value)?)
+            } else if value == field.ty {
+                "erased()".to_owned()
             } else {
                 return invalid("Promise.all tuple element type");
+            };
+            if item_ty.promised().is_some() {
+                let (receiver, _) = self.receiver(item, scope)?;
+                erased.push(format!("{receiver}.{method}"));
+            } else {
+                erased.push(format!(
+                    "{ASYNC}::Promise::<{item_ty}>::resolved({}).{method}",
+                    self.owned_result(item, scope, item_ty)?
+                ));
             }
             built.push(format!(
                 "{emitted}: {ASYNC}::take::<{}>(&mut {values}, {index})",

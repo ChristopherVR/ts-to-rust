@@ -170,6 +170,7 @@ export function loops(): string {
       if (x === 3) break;
       log += 'x' + risky(x - 2) + ' ';
     } catch (e) {
+      if (e === undefined) log += 'undefined ';
       if (e instanceof Error) {
         log += e.message + ' ';
         continue;
@@ -283,6 +284,41 @@ export function rethrows(n: number): string {
   return 'kept';
 }
 `;
+
+test('primitive throws preserve type and value across calls, rethrows and finally', async t => {
+  await compare(t, `
+function fail(n: number): string {
+  if (n === 0) throw 'value ' + n;
+  if (n === 1) throw n - 4;
+  if (n === 2) throw n > 2;
+  if (n === 3) throw null;
+  if (n === 4) throw undefined;
+  if (n === 7) throw -123456789012345678901234567890n;
+  if (n === 8) throw Symbol.for('stable');
+  if (n === 9) throw Symbol('stable');
+  if (n === 10) throw Symbol.iterator;
+  throw -0;
+}
+export function relay(n: number): string {
+  try { return fail(n); } catch (e) { throw e; }
+  finally { if (n === 6) throw 'override'; }
+}
+export function describe(n: number): string {
+  try { return relay(n); } catch (e) {
+    if (n === 10) {
+      try { return 'value:' + e; } catch (err) { return String(err); }
+    }
+    const prefix = typeof e + ':' + String(e) + ':' + (e instanceof Error);
+    if (typeof e === 'number') return prefix + ':' + (1 / e);
+    if (typeof e === 'string') return prefix + ':' + e.toUpperCase();
+    if (typeof e === 'bigint') return prefix + ':' + String(e + 1n) + ':' + (e === -123456789012345678901234567890n);
+    if (typeof e === 'symbol') return prefix + ':' + (e === Symbol.for('stable')) + ':' + String(e.description);
+    if (typeof e === 'boolean') return prefix + ':' + !e;
+    return prefix + ':' + (e === undefined) + ':' + (e === null);
+  }
+}
+`, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].flatMap(n => [['relay', n], ['describe', n]]), ['describe']);
+});
 
 test('try, catch and finally follow JavaScript completion semantics', async t => {
   await compare(t, CONTROL, [
@@ -577,7 +613,6 @@ test('uses of try/catch that cannot be compiled exactly fail closed', t => {
     ['function h(x: unknown): number { return 1; }\nexport function g(): number { try { return f(1); } catch (e) { return h(e); } }', /caught error can only be used/u],
     ['export function g(): number { try { return f(1); } catch (e) { throw new Error("wrapped", { cause: e }); } }', /cause/u],
     ['class E2 extends Error { toString(): string { return "custom"; } }\nexport function g(): string { try { f(1); throw new E2(); } catch (e) { return String(e); } }', /toString/u],
-    ['export function g(): boolean { try { f(1); return true; } catch (e) { return e === undefined; } }', /caught error can only be used/u],
     ['export function g(): string { try { f(1); } catch (e) { const copy = e; } return ""; }', /caught error can only be used/u],
   ]) {
     write('entry.ts', thrower + source);

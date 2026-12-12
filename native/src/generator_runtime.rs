@@ -115,12 +115,18 @@ pub mod __tsr_gen {
     struct Channel<T, R, N> {
         yielded: Option<T>,
         resume: Option<Resume<N, R>>,
+        forwarded: bool,
     }
 
     /// The body's end of its channel.
     pub struct Co<T, R = (), N = ()>(Arc<Mutex<Channel<T, R, N>>>);
 
     impl<T, R, N> Co<T, R, N> {
+        /// A void body propagated the caller's return through its finally blocks.
+        pub fn forward_return(&self) {
+            lock(&self.0).forwarded = true;
+        }
+
         /// `yield value`: suspends the body, and resolves to how it is resumed.
         pub fn suspend(&self, value: T) -> Suspend<T, R, N> {
             Suspend {
@@ -206,6 +212,7 @@ pub mod __tsr_gen {
             let channel = Arc::new(Mutex::new(Channel {
                 yielded: None,
                 resume: None,
+                forwarded: false,
             }));
             let body: Body<R> = Box::pin(start(Co(channel.clone())));
             Self(Arc::new(Mutex::new(Inner {
@@ -224,15 +231,25 @@ pub mod __tsr_gen {
                 channel: Arc::new(Mutex::new(Channel {
                     yielded: None,
                     resume: None,
+                    forwarded: false,
                 })),
                 methods: Some((next, ret)),
             })))
         }
 
+        pub fn forwarded_return(&self) -> bool {
+            let inner = lock(&self.0);
+            match &inner.methods {
+                Some((_, ret)) => ret.is_none(),
+                None => lock(&inner.channel).forwarded,
+            }
+        }
+
         /// `next()`: the next value, or `None` once the generator is done. A body that throws
         /// fails the call and completes the generator.
         pub fn next(&self) -> Result<Option<T>, Error> {
-            self.resume(Resume::Next(N::default())).map(Step::into_option)
+            self.resume(Resume::Next(N::default()))
+                .map(Step::into_option)
         }
 
         /// `next(value)`: the iterator result.
@@ -277,7 +294,10 @@ pub mod __tsr_gen {
                     step = match co.suspend(value).await {
                         Resume::Next(()) => inner.next()?,
                         Resume::Return(()) => match inner.finish()? {
-                            None => return Ok(()),
+                            None => {
+                                co.forward_return();
+                                return Ok(());
+                            }
                             left => left,
                         },
                         Resume::Throw(error) => inner.throw(error)?.into_option(),
@@ -326,6 +346,7 @@ pub mod __tsr_gen {
             let mut body = match (::core::mem::replace(&mut inner.state, State::Done), how) {
                 (State::Done | State::Start(_), Resume::Return(value)) => {
                     // `return()` before the body starts completes it without running it.
+                    lock(&inner.channel).forwarded = true;
                     return Ok(Step::Done(value));
                 }
                 (State::Done | State::Start(_), Resume::Throw(error)) => return Err(error),
@@ -359,7 +380,10 @@ pub mod __tsr_gen {
                 for item in items {
                     match co.suspend(item).await {
                         Resume::Next(_) => {}
-                        Resume::Return(value) => return Ok(value),
+                        Resume::Return(value) => {
+                            co.forward_return();
+                            return Ok(value);
+                        }
                         // An array iterator has no `throw()` (`yield*` over one fails so).
                         Resume::Throw(_) => {
                             return Err(Error::new(

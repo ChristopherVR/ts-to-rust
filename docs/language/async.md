@@ -18,6 +18,33 @@ A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a t
 - resolving a promise with another promise takes two more (NewPromiseResolveThenableJob, then the `then`);
 - `Promise.resolve(p)` returns `p`.
 
+### Custom thenables
+
+`await`, async returns, resolving functions, promise chains and combinators recognize a compiled class with a `then` method or an object literal with a `then` method or function. A literal can appear inline or in a local `const`. In a function block it can also have plain data fields, shorthand properties and helper methods. You can spread records with required or optional data fields and use computed keys whose types are single string literals naming valid identifiers, including `then`. A spread copies the fields before the next initializer runs. If evaluating a key throws, the remaining initializers are skipped. Initializers run once in source order when the literal is evaluated. A method or anonymous function sees the same receiver on every call, including writes made after `Promise.resolve` returns and before its queued job runs.
+
+```ts
+class Counter {
+  n = 0;
+  then(resolve: (value: number) => void): void {
+    resolve(++this.n);
+  }
+}
+
+export async function twice(): Promise<number> {
+  const counter = new Counter();
+  const first = await counter;
+  return first + await counter; // 1 + 2
+}
+```
+
+A structural interface such as `interface Task<T> { then(ok: (value: T) => void): void }` can describe a class instance or a local object literal. A class method sees the original instance, even after the value passes through a parameter or an alias. A callback can resolve with another thenable. Its getter runs only if the resolution is accepted.
+
+A class or local literal may expose a getter returning a callable `then`. A class may also hold the function in a field. Resolution reads the property synchronously and queues a call to the function it retrieved. Replacing the field later affects the next resolution. A getter that throws rejects the promise immediately. A second call to an already used resolving function skips lookup, and a return through `finally` waits for that block to finish before lookup.
+
+Each resolution queues a fresh call. Class methods see the receiver's current fields and dispatch to overrides. A method may suspend or schedule its callback. The first resolve or reject wins, even when resolving to another thenable. A synchronous throw before settlement rejects the promise. The method's own return value is ignored. A record with a non-callable `then` field passes through as data.
+
+Combinators evaluate the complete array before reading the getters in input order and scheduling calls. They accept literal inputs and homogeneous arrays of class instances or interface values. A package's thenables cross the [interop boundary](../modules/interop.md) as promises.
+
 ## Async functions
 
 Async functions are functions returning a promise whose body is a Rust `async` block. It is polled at once, so it runs synchronously up to its first `await`, as JavaScript does; each `await` resumes it from a reaction job of the awaited promise.
@@ -47,6 +74,20 @@ Then come the [host tasks](#host-tasks) that have finished, and the loop sleeps 
 
 **Virtual clock.** Converting with `--virtual-clock` (see [Configuration](../configuration.md)) runs timers on a virtual clock instead, for deterministic tests: when nothing but timers is left, the clock jumps to the next one rather than waiting, so a program never sleeps. The order is the one above with no time passing between timers, which is Node.js's order on an idle machine. `performance.now()` and `Date.now()` add the time the clock skipped. A host can also switch the clock for the runs on one thread with `__tsr_async::use_virtual_clock(true)`.
 
+### Callback arguments
+
+`setTimeout`, `setInterval`, `setImmediate` and `process.nextTick` evaluate extra arguments once, in order, when scheduling the callback. Intervals reuse the same values on each run. Pass the callback and any delay explicitly. The callback may be an inline arrow or anonymous function. A promise executor may pass `resolve` with one matching value or native promise, or `reject` with one string, number or boolean.
+
+```ts
+const pair: [string, number] = ["item", 3];
+process.nextTick((label, n) => log.put(label + n), ...pair);
+const values: number[] = [2, 3];
+setImmediate((...xs: number[]) => log.put(xs.join(",")), 1, ...values);
+const result = await new Promise<number>(resolve => setTimeout(resolve, 10, 42));
+```
+
+A spread into fixed parameters needs a fixed-length tuple of supported values. For a variable-length array, use a rest parameter of numbers, strings, booleans or bigints. Supply any parameters before that rest parameter individually. The usual [async argument restrictions](#captures) apply.
+
 ## Host tasks
 
 Host operations ([Host APIs](host-apis.md), such as `crypto.subtle.digest`) complete as host tasks, macrotasks of this loop: when no microtask is left, timers already due run first, then the host tasks whose operations have finished, in the order the operations started (one that runs on another thread is waited for, until the next timer is due). On the virtual clock, a host operation takes no time: the clock moves to the next timer only once every host operation has finished.
@@ -60,26 +101,64 @@ These end the process as Node.js's default (`--unhandled-rejections=throw`) does
 
 Node.js prints the throw site (file, line and a caret), a blank line, the error's `stack`, a blank line and its version (`Node.js v24.14.1`). Compiled code has no stack and no source positions, so it prints only the stack's first line, the error's `name: message` (`Error: negative -1`), to stderr. Pending timer warnings are written first, and stdout is flushed. In a test build of the generated code (`cfg(test)`, as under `cargo test`) it panics with that line instead, so a test harness reports it rather than exiting.
 
+For an unhandled primitive rejection, compiled code prints the reason as text. Node.js also prints an unhandled rejection diagnostic.
+
 A panic in async code (a failed non-null assertion and the like) also ends the program rather than rejecting.
 
 ## Built-ins
 
-- `new Promise((resolve, reject) => ..)`: the executor runs at once; a throw in it rejects. `resolve` and `reject` are called, or `resolve` is passed as the callback of `setTimeout` or `queueMicrotask` (`new Promise<void>(resolve => setTimeout(resolve, ms))`). JavaScript then calls it without an argument, so this needs a `Promise<void>`; `reject` passed that way (a rejection with `undefined`) fails at conversion. `await new Promise(resolve => setTimeout(resolve, ms));` as a statement, which the checker types `Promise<unknown>`, is a `Promise<void>` when the executor never passes `resolve` a value.
-- `Promise.resolve`/`Promise.reject`, `.then`/`.catch`/`.finally`.
+- `new Promise((resolve, reject) => ..)`: the executor runs at once. A synchronous executor rejects on a throw. An async executor starts synchronously and settles the constructed promise only through its resolving functions. Its own return promise is ignored, so a throw can cause an unhandled rejection even after the constructed promise has settled. `resolve` and `reject` are called, or either function is passed directly to a timer, `process.nextTick` or `queueMicrotask`. Resolving without a value needs a `Promise<void>` (for example, `new Promise<void>(resolve => setTimeout(resolve, ms))`). Rejecting without a reason gives `undefined`. `await new Promise(resolve => setTimeout(resolve, ms));` as a statement, which the checker types `Promise<unknown>`, is a `Promise<void>` when the executor never passes `resolve` a value.
+- `Promise.resolve`/`Promise.reject`, `.then`/`.catch`/`.finally`. A handler in `Promise.reject(reason).catch(handler)` can recover with a value of another type. A `finally` callback runs on either outcome. A plain return value is evaluated and discarded. A returned promise delays forwarding the original outcome, and a throw or rejection replaces it.
+- `Promise.withResolvers<T>()` in a local `const`. Read `.promise`, call `.resolve` and `.reject`, or destructure the result with optional binding aliases. Both functions share the same settlement state, including when passed to a timer or microtask. Resolving a promise with itself rejects with a `TypeError`.
+- `Promise.try(callback, ...args)` with an inline arrow or anonymous function and individual arguments. It calls the callback synchronously, rejects on a throw and adopts its return value. Argument evaluation happens before the call, so an error evaluating an argument still propagates to the caller.
+- `Promise.allSettled` waits for every input and preserves input order. It accepts arrays of promises or values and array literals with mixed types. Destructure a mixed tuple to read each result. Check `result.status` before reading `result.value` or `result.reason`. A fulfilled `Promise<number | null | undefined>` keeps `null`, `undefined` and zero distinct. A rejection with any of those reasons has status `'rejected'`. Check `result.reason instanceof Error` before reading its `name` and `message`.
 - `Promise.all` (over arrays, `map` results and tuples of different types), `Promise.race`, `Promise.any` (rejecting with `AggregateError: All promises were rejected`, an `Error` by `instanceof`; its `errors` list is not readable). Each subscribes to its inputs in order and settles in the same job as in Node, empty inputs included (`Promise.all([])` fulfills, `Promise.any([])` rejects, `Promise.race([])` stays pending); test/promise-combinators.test.mjs checks the interleaving with `then` chains and microtasks.
-- `process.nextTick(callback, ...args)` as a statement queues an inline arrow or anonymous function. Arguments are evaluated once, from left to right, before the callback is queued. Pass them individually, as in `process.nextTick((n: number) => log.put(String(n)), 3)`. Spread arguments are unsupported. A promise executor can also use `process.nextTick(resolve, value)` with a matching value or native promise. When a job ends (the program's start, a timer callback, a host task), queued ticks run first, then every microtask, and again while those queued more ticks (Node.js's `processTicksAndRejections`). The program's start follows the kind of module its entry is. A CommonJS entry (`.cts`, a file Node.js treats as CommonJS under `module: node16`/`nodenext`, or `module: commonjs`) runs as a task, so its ticks run before its promise jobs. An ES module entry (any other) is evaluated in a promise job, so Node.js runs every promise job it queued, and those they queue, before its ticks; an exported function the program runs is called as from the entry's top level.
-- `queueMicrotask(callback)` as a statement; `setTimeout(callback, delay)`, `setInterval(callback, delay)` and `setImmediate(callback)`, which return the timer's id, and `clearTimeout`/`clearInterval`/`clearImmediate` (see [Timers](host-apis.md#timers-and-performance-now)).
+- `process.nextTick(callback, ...args)` as a statement queues an inline arrow or anonymous function. Arguments are evaluated once, from left to right, before the callback is queued. Extra arguments follow the [timer callback rules](#callback-arguments). A promise executor can also use `process.nextTick(resolve, value)` with a matching value or native promise. When a job ends (the program's start, a timer callback, a host task), queued ticks run first, then every microtask, and again while those queued more ticks (Node.js's `processTicksAndRejections`). The program's start follows the kind of module its entry is. A CommonJS entry (`.cts`, a file Node.js treats as CommonJS under `module: node16`/`nodenext`, or `module: commonjs`) runs as a task, so its ticks run before its promise jobs. An ES module entry (any other) is evaluated in a promise job, so Node.js runs every promise job it queued, and those they queue, before its ticks; an exported function the program runs is called as from the entry's top level.
+- `queueMicrotask(callback)` as a statement; `setTimeout(callback, delay, ...args)`, `setInterval(callback, delay, ...args)` and `setImmediate(callback, ...args)`, which return the timer's id, and `clearTimeout`/`clearInterval`/`clearImmediate` (see [Timers](host-apis.md#timers-and-performance-now)).
 - `await import('./module.js')` of a literal specifier, settling after as many jobs as in Node 24 ([Dynamic import()](../modules/resolution.md#dynamic-import)).
 
-Rejection reasons are `new Error(..)` (and the other built-in errors), caught errors and objects of classes extending `Error`; a rejection callback's parameter is a caught error.
+### Rejection reasons
+
+`Promise.reject(reason)` and the executor’s `reject(reason)` retain strings, numbers, booleans, bigints, symbols, `null`, `undefined`, built-in errors and instances of classes extending `Error`. Omitting the reason gives `undefined`. Plain data objects and arrays also work as rejection reasons. Handlers can read and update fields, and a rethrow preserves the same object through `Promise.allSettled`. See [the catch binding](errors.md#the-catch-binding) for examples of supported operations and limits.
+
+Use `String(reason)`, `typeof reason`, `reason instanceof Error` or strict equality with a primitive in a rejection callback, a catch clause after `await`, or a rejected `Promise.allSettled` result. Narrow a reason with `typeof` before using it as a string, number, boolean, bigint or symbol. Rethrowing a catch binding or passing the reason to `Promise.reject` preserves its value.
+
+For an unguarded reason, `.message` and `.name` read as `undefined` on strings, numbers, booleans, bigints and symbols. Reading these properties on `null` or `undefined` throws a `TypeError`. Use `reason?.message` or `reason?.name` to skip the read on a nullish value.
+
+```ts
+try {
+  await Promise.reject(42);
+} catch (reason) {
+  if (typeof reason === "number") return reason + 1;
+  throw reason;
+}
+```
 
 ## Async generators and for await
 
 `async function*` functions, methods, local functions and expressions returning `AsyncGenerator<T, TReturn, TNext>`, `AsyncIterable<T>`, `AsyncIterableIterator<T>` or `AsyncIterator<T>` compile to an async generator object (`__tsr_agen`, `native/src/async_generator_runtime.rs`), which follows the specification's AsyncGenerator machinery: `next(value)`, `return(value)` and `throw(error)` queue requests and return promises of their results, which the body settles in order; `yield value` awaits the value first; `return value` awaits it; a return request awaits its value before the body carries it out through its `finally` blocks; and `await` inside the body runs on the event loop like any other. `yield*` delegates to another async iterator, forwarding each request and awaiting each result (as V8 does since ecma262 #2819, the inner returned value is not awaited again); of an array or sync iterator it goes through an async-from-sync iterator (below), which forwards `return(value)` and `throw(error)` to a generator (an array iterator has neither: `return(value)` is done at once and `throw(error)` rejects with a TypeError).
 
+An async generator that returns a value may use `yield* inner;` with a synchronous or async iterator returning nothing. An early `return(value)` carries the supplied value through the inner cleanup unless the inner iterator overrides it. See [Generators](generators.md) for details.
+
 `for await (const x of source)` awaits each `next()` result of an async iterator; of an array or sync iterator (of values or of promises) it goes through an async-from-sync iterator, which awaits each value. Leaving the loop early (`break`, `return`, a throw) calls `return()` and awaits it (on a throw, a failing `return()` is ignored); a sync iterator is closed as well when one of its promises rejects. An array is copied when the loop starts, exact only while nothing can change it.
 
 An instance of a class with `[Symbol.asyncIterator]() { return this; }` and its own `next()` (an async method, or one returning a promise of an `IteratorResult`) and, optionally, `return()` (whose parameters must be optional: the loop calls them without arguments) is an async iterator written by hand: `for await` awaits what each `next()` call returns, and awaits `return()` when it leaves early.
+
+An object literal in an `AsyncIterableIterator<T>` context can keep its state in captured locals. The loop calls `next()` on every step. If it leaves early, it awaits the optional `return()` method. Without that method the loop exits immediately.
+
+```ts
+function count(limit: number): AsyncIterableIterator<number> {
+  let n = 0;
+  return {
+    async next(): Promise<IteratorResult<number>> {
+      return { value: n++, done: n > limit };
+    },
+    [Symbol.asyncIterator]() { return this; },
+  };
+}
+```
+
+The literal supports only these methods and an optional `async return()`. The async methods can also be arrow properties. They take no parameters and cannot use `this`.
 
 `for await` can also destructure array entries (`for await (const [i, value] of xs.entries())`). Both `for await` and `yield*` iterate strings by Unicode code point, so a surrogate pair stays together.
 
@@ -96,4 +175,7 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 
 ## Not supported
 
-Failing at conversion: `yield*` of an iterator returning nothing in an async generator returning a value (as in generators); async iterators written by hand other than class instances iterated by `for await` (object literals, or used by `yield*` or as values); awaiting, returning or resolving with thenables that are not native promises; `Promise.allSettled`; async function values other than callbacks; and the host APIs the [host platform layer](host-apis.md) does not provide yet (`fetch`, workers, `DecompressionStream`/`CompressionStream`, streams and the like).
+- Class-based async iterators outside `for await` and iterator literals with additional properties.
+- A `then` getter that can alternate between callable and non-callable values, recursive literal definitions and ambient declarations with no implementation or interop binding. Stateful literals cannot spread methods or a `then` property, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol or no argument.
+- Async function values outside supported callback positions.
+- Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

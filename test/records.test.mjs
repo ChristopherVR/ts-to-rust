@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -231,12 +232,22 @@ test('records, optional fields and parameters, inferred results and moves match 
   }
 });
 
+test('record methods accept callbacks and preserve repeated calls', async t => {
+  await compareStrings(t, `
+interface M { run(f: () => number): number }
+export function f(m: M): number { return m.run(() => 1); }
+export function main(): string {
+  const m: M = { run(callback) { return callback() + callback(); } };
+  return String(f(m));
+}
+`, ['main']);
+});
+
 test('records fail closed where object identity or sharing would be observable', t => {
   const { write, compile } = workspace(t);
   write('shapes.ts', SHAPES);
   for (const [source, message] of [
     ['import type { Point } from "./shapes"; export function f(a: Point, b: Point): boolean { return a === b; }', /identity/u],
-    ['interface M { run(f: () => number): number } export function f(m: M): number { return m.run(() => 1); }', /unsupported parameter type/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

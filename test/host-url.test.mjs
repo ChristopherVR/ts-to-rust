@@ -255,9 +255,12 @@ import { fileURLToPath } from 'node:url';
 
 export function located(): string {
   const here = new URL('.', import.meta.url);
+  const asset = './data';
   writeFileSync(new URL('data.txt', here), 'from a URL');
-  return [import.meta.url, import.meta.dirname, import.meta.filename, String(fileURLToPath(import.meta.url) === import.meta.filename),
-    readFileSync(new URL('./data.txt', import.meta.url), 'utf8')].join('|');
+  return [(import.meta)['url'], import.meta.dirname, (import.meta).filename, String(fileURLToPath(import.meta.url) === import.meta.filename),
+    import.meta.resolve(asset + '.txt?version=1#part'), import.meta.resolve('fs'),
+    import.meta.resolve('node:path'), import.meta.resolve('https://example.org/a/../b'),
+    import.meta.resolve('./entry.ts'), readFileSync(new URL('./data.txt', import.meta.url), 'utf8')].join('|');
 }
 export function notFile(): string {
   try {

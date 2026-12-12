@@ -61,10 +61,34 @@ test('records whose fields change are shared objects', async t => {
   await compareStrings(t, SOURCE, ['names', 'groups', 'spreads']);
 });
 
+test('late optional fields retain insertion order through aliases and spread copies', async t => {
+  await compareStrings(t, `
+type Row = { n?: number | undefined; id: number; second?: number };
+function show(row: Row): string {
+  return [Object.keys(row).join(), JSON.stringify(Object.entries(row)),
+    JSON.stringify(Object.values(row)), String(Object.hasOwn(row, 'n'))].join(':');
+}
+function run(reverse: boolean): string {
+  const row: Row = { id: 3 };
+  const alias = row;
+  const old = show(row);
+  if (reverse) alias.second = 2;
+  alias.n = undefined;
+  if (!reverse) alias.second = 2;
+  const copy = { ...row };
+  const changed = show(row);
+  row.n = 3;
+  row.second = 4;
+  return [old, changed, show(copy), show(alias)].join('|');
+}
+export function main(): string { return run(false) + '/' + run(true); }
+`, ['main']);
+});
+
 test('sharing that compiled objects cannot reproduce fails closed', async t => {
   const prefix = 'interface G { name: string; titles: string[]; note?: string }\n';
   await rejects(t, [
-    ['a spread of optional fields',
+    ['a spread containing a collection',
       'export function f(g: G): string { g.name = "x"; const c = { ...g }; return c.name; }',
       /spreading an object whose fields change/u],
     ['a destructured collection',

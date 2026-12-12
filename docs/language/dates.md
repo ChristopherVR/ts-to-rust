@@ -16,15 +16,63 @@ title: Dates
 - `getTime()`/`valueOf()` and the `getUTC*` getters.
 - `setTime` and the `setUTC*` setters, with their optional arguments and NaN rules.
 - `toISOString()`: extended `±YYYYYY` years; an invalid date is a RangeError, a panic here.
+- `toJSON(key?)` and `JSON.stringify` of a Date produce the ISO representation for a valid date and `null` for an invalid one. This also applies to Dates inside arrays and records. The compiler declares `toJSON` as returning `string | null`, so a caller that needs a string must handle the invalid case, for example with `date.toJSON() ?? 'Invalid Date'`. The optional key is evaluated before reading the time.
 - `toUTCString()` and its legacy alias `toGMTString()` produce strings such as `Mon, 01 Jul 2024 00:00:00 GMT`, or `Invalid Date`.
 - A `Date` in a condition is always truthy, including an invalid date. The condition still evaluates its receiver.
 - `<`, `<=`, `>`, `>=` of Dates. The right operand must be free of side effects, since JavaScript reads both time values after evaluating both sides.
+
+## Strings with time zone names
+
+`date.toString()`, `date.toTimeString()` and `Date()` use the local time and include a time zone name. `Date()` reads the current clock. For example, with `TZ=America/New_York` and the US English locale, `new Date(0).toString()` gives `Wed Dec 31 1969 19:00:00 GMT-0500 (Eastern Standard Time)`. An invalid Date gives `Invalid Date`.
+
+`String(date)`, template substitutions, string concatenation and `Date[]` joins use the same representation. When a Date is the left operand of `+`, its right operand must be free of side effects, since JavaScript evaluates both operands before reading the time value. A Date array's join separator must also be free of side effects.
+
+The compiler embeds US English names from Node.js 24.14.1's ICU 78.2, with the Unicode license. On Windows, `current_locale = "=0.1.1"` reads the user locale. Unix checks `LC_ALL`, `LC_MESSAGES` and `LANG` in that order. Supported locales are `en-US`, `en`, `C` and `POSIX`, including forms such as `en_US.UTF-8`. A valid Date in any other locale, or a zone without a known name, gives a runtime error. Use `toUTCString()` or `toISOString()` for locale-independent output.
+
+The numeric offset uses the actual instant. For the name only, [V8 maps instants outside the nonnegative signed 32-bit seconds range](https://github.com/nodejs/node/blob/v24.14.1/deps/v8/src/date/date.h) to a year with the same calendar. The [ICU display name](https://github.com/nodejs/node/blob/v24.14.1/deps/v8/src/objects/intl-objects.cc) then depends on whether daylight saving time applies. `node scripts/date-zone-names.mjs` regenerates the table on Windows, checking the name at every transition in that range for each zone in the pinned database. The table and locale dependency are included only for operations using time zone names.
+
+## Locale formatting
+
+`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept the explicit string literals `'en-US'` and `'en-GB'` (case insensitive). They use the host time zone by default. A literal `timeZone` selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
+
+Pass an object literal with literal values to customize the output. The compiler uses its Node.js version of `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation. Generated Rust fills in those fields at run time. Recompiling with a different version of ICU can change the formatting.
+
+- Use `dateStyle` or `timeStyle` for a preset. Only `toLocaleString` accepts both styles.
+- For individual fields, use `weekday`, `era`, `year`, `month`, `day`, `hour`, `minute`, `second`, `fractionalSecondDigits` (1–3) and `timeZoneName`. You can also specify `hour12`, `hourCycle` and `formatMatcher`.
+- For a regional zone, use an IANA name such as `'America/New_York'`. Node validates the name and normalizes aliases at conversion. The generated code looks up the offset at the date's instant using the bundled [time zone database](#local-time), including daylight saving transitions. An unavailable identifier raises a runtime error.
+- Fixed offsets include `'+09'`, `'+0545'` and `'-03:30'`. The IANA identifier `'Etc/GMT+5'` means five hours **behind** UTC.
+- Formats that include a zone name, including `timeStyle: 'long'` or `'full'`, require `timeZone: 'UTC'`.
+
+Invalid settings, including a preset combined with individual fields, fail at conversion. This means a runtime `try` block cannot catch these errors.
+
+| Call on `const d = new Date(0)` | Result |
+| --- | --- |
+| `d.toLocaleString('en-US', { timeZone: 'UTC' })` | `1/1/1970, 12:00:00 AM` |
+| `d.toLocaleString('en-GB', { timeZone: 'UTC' })` | `01/01/1970, 00:00:00` |
+| `d.toLocaleDateString('en-GB', { timeZone: 'UTC' })` | `01/01/1970` |
+| `d.toLocaleTimeString('en-US', { timeZone: 'UTC' })` | `12:00:00 AM` |
+| `d.toLocaleDateString('en-GB', { timeZone: 'UTC', dateStyle: 'full' })` | `Thursday, 1 January 1970` |
+| `d.toLocaleTimeString('en-US', { timeZone: 'UTC', hour12: false, fractionalSecondDigits: 3, hour: 'numeric', minute: 'numeric', second: 'numeric' })` | `00:00:00.000` |
 
 ## Parsing
 
 `Date.parse` and `new Date(text)` read the ISO Date Time String Format exactly as V8's ES5 parser does: `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `±YYYYYY`, `T` or `t`, `HH:mm`, seconds, any number of fraction digits of which V8 keeps the first three significant ones, `24:00`, `Z`, `±HH:mm` and `±HHmm`. A malformed time or offset is NaN.
 
-Date-only strings such as `2024-03-10` refer to midnight UTC. A date-time without an offset, such as `2024-03-10T02:30`, uses the host time zone and the same daylight saving rules as the local constructor. A year like `0001` stays year 1. Parsing a string includes the time zone dependencies listed below in the generated Cargo dependencies. Inputs that would require V8's legacy parser still panic at run time.
+ISO date-only strings such as `2024-03-10` refer to midnight UTC. A date-time without an offset, such as `2024-03-10T02:30`, uses the host time zone and the same daylight saving rules as the local constructor. An ISO year like `0001` stays year 1. Parsing a string includes the time zone dependencies listed below in the generated Cargo dependencies.
+
+### Legacy formats
+
+When a string leaves the ISO grammar before the time separator, both operations continue with [Node 24's V8 legacy parsing rules](https://github.com/nodejs/node/blob/v24.14.1/deps/v8/src/date/dateparser-inl.h). A malformed time after an ISO `T` stays invalid. Failed parses give `NaN` from `Date.parse` and an invalid Date from `new Date(text)`.
+
+| Input | Interpretation |
+| --- | --- |
+| `Thu, 01 Jan 1970 00:00:00 GMT` | The Unix epoch |
+| `Jan 2 2020 1:30 PM PST` | 21:30 UTC on January 2 |
+| `2024-03-10 02:30` | Local time, including daylight saving adjustment |
+| `1/2/03` | January 2, 2003 at local midnight |
+| `31/12/2020` | Invalid because 31 is read as the month |
+
+The parser recognizes English month names by their first three letters, AM and PM, numeric offsets, `UT`, `UTC`, `GMT`, `Z` and the US time zone abbreviations from Eastern through Pacific. Parenthesized comments can nest. Legacy dates without a zone use local time. The [V8 field rules](https://github.com/nodejs/node/blob/v24.14.1/deps/v8/src/date/dateparser.cc) map years 0–49 to 2000–2049 and 50–99 to 1950–1999. Use ISO strings with an explicit offset for timestamps that must have the same meaning across engines and time zones.
 
 ## Arithmetic
 
@@ -38,7 +86,7 @@ The local-time operations read the host's time zone when the program runs, as No
 - the getters `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds` and `getTimezoneOffset` (whole minutes, truncated, as V8 gives them for offsets with seconds);
 - the setters `setFullYear`, `setMonth`, `setDate`, `setHours`, `setMinutes`, `setSeconds` and `setMilliseconds`, with their optional arguments and NaN rules;
 - `toDateString()` (`Mon Jul 01 2024`, or `Invalid Date`).
-- The legacy methods `getYear()` (local year minus 1900) and `setYear(year)` (years 0 through 99 mean 1900 through 1999). TypeScript's standard library omits these methods and `toGMTString()`, so typed callers need declarations for them.
+- The legacy methods `getYear()` (local year minus 1900) and `setYear(year)` (years 0 through 99 mean 1900 through 1999). The compiler supplies declarations for these methods and `toGMTString()` in `src/host-date.d.ts`.
 
 A UTC time becomes local time with the zone's offset at that instant. A local time becomes UTC with the offset in effect before a transition, as V8 asks ICU for: a time in a gap that daylight saving time skips moves forward (2:30 on the day New York springs forward is 3:30 EDT), and a time that repeats is the first of the two (1:30 on the day it falls back is EDT).
 
@@ -62,8 +110,14 @@ Remaining sources of difference, all in the data rather than the computation:
 - **ICU's data.** ICU builds its zones from the IANA data but keeps a few of its own aliases (above) and, for zones merged in the IANA data, may keep older history before 1970. The tests compare every operation with Node.js for UTC, America/New_York (through both transitions), Australia/Lord_Howe (half-hour daylight saving time), Asia/Kolkata, Pacific/Chatham, Europe/Dublin, aliases, custom zones, POSIX TZ strings and the system zone (on Windows here, on Linux in CI); run against every one of the 598 names of the database, the getters, constructor and setters gave Node.js 24.14.1's results for all of them (on Windows).
 - **The system zone on Windows.** ICU picks the IANA zone for a Windows zone by the user's region (Europe/Amsterdam rather than Europe/Berlin for "W. Europe Standard Time" in the Netherlands), `jiff` by CLDR's default territory; the two agree for today's rules but can differ in history.
 
+## Module constants
+
+A module can construct a Date from explicit arguments, including a timestamp or ISO string. Aliases share the same Date. A module-level `new Date(original)` copies its initial timestamp even if a setter runs before the copy is first read.
+
+Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse` with an ISO calendar date or an explicitly zoned ISO timestamp. This keeps a local time zone on the build machine from changing the result.
+
 ## Not supported yet
 
-`Date()`, `toString`, `toTimeString`, implicit string conversions and the locale methods rely on localized formatting or time zone names. These and direct `toJSON` calls fail at conversion.
+Locale methods reject omitted or dynamic locales, other locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional zone labels, alternate calendars and flexible day periods. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
-Dates as module constants are unsupported. Compile-time evaluation of module data and of [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) rejects `Date`, because it is not deterministic.
+Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.

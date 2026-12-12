@@ -15,7 +15,8 @@ const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIn
 
 export function workspace(t, prefix = 'ts-rust-') {
   const root = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // Windows can briefly retain an executable handle after the child exits.
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const run = (command, args) => {
     const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
     assert.ifError(result.error);

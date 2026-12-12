@@ -1,12 +1,31 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('nullable dictionary and Map entries distinguish null from absent keys', async t => {
+  await compareStrings(t, `
+export function lookups(): string {
+  const k = Symbol();
+  const missing = Symbol();
+  const symbols: Record<symbol, string | null> = { [k]: null };
+  const strings: Record<string, string | null> = { x: null, y: 'ok' };
+  const map = new Map<symbol, string | null>();
+  map.set(k, null);
+  return String(symbols[k] === null) + String(symbols[missing] === null)
+    + String(strings.x === undefined) + String(strings.z === undefined)
+    + String(strings['y']) + String(strings['z']) + String(strings['x'])
+    + String(map.get(k) === undefined) + String(map.get(missing) === null)
+    + String(map.get(k)) + String(map.get(missing));
+}
+`, ['lookups']);
+});
+
 // Symbol descriptions and conversions, the global registry (`Symbol.for`, `Symbol.keyFor`), and
 // symbols as values compared by identity.
 const SOURCE = `
 const EOF = Symbol('eof');
 const PLAIN = Symbol();
 const SHARED = Symbol.for('app.shared');
+const ITERATOR = Symbol.iterator;
 function tag(name: string): symbol {
   return Symbol(name);
 }
@@ -28,15 +47,41 @@ export function registry(): string {
   return [Symbol.keyFor(SHARED) ?? '-', Symbol.keyFor(EOF) ?? '-', String(Symbol.keyFor(Symbol.for(key)) === key),
     Symbol.for('app.shared').description ?? '-', Symbol.for('late').toString(), String(Symbol.keyFor(Symbol('late')))].join('|');
 }
+export function wellknown(): string {
+  const all: symbol[] = [Symbol.iterator, Symbol.asyncIterator, Symbol.hasInstance, Symbol.match, Symbol.matchAll,
+    Symbol.isConcatSpreadable, Symbol.replace, Symbol.search, Symbol.species, Symbol.split, Symbol.toPrimitive,
+    Symbol.toStringTag, Symbol.unscopables];
+  const other = Symbol.for('Symbol.iterator');
+  return [String(ITERATOR === Symbol.iterator), String(ITERATOR === other), String(ITERATOR === Symbol('Symbol.iterator')),
+    String(Object.is(ITERATOR, Symbol.iterator)), String(Object.is(ITERATOR, other)),
+    String(all.includes(ITERATOR)), String(all.indexOf(other)), String(all.lastIndexOf(Symbol.matchAll)),
+    String(Symbol.keyFor(ITERATOR)), Symbol.asyncIterator.description ?? '-', all.map(s => String(s)).join(',')].join('|');
+}
+export function collections(): string {
+  const one = Symbol('same');
+  const two = Symbol('same');
+  const ids = new Map<symbol, number>([[one, 1], [two, 2], [ITERATOR, 3], [SHARED, 4]]);
+  ids.set(Symbol.iterator, 5);
+  const unique = new Set<symbol>([one, two, one, Symbol.iterator, ITERATOR]);
+  unique.add(Symbol.for('app.shared'));
+  unique.delete(one);
+  const out = [String(ids.size), String(ids.get(Symbol.for('app.shared'))), String(ids.get(ITERATOR)),
+    String(ids.has(Symbol('same'))), String(unique.size), String(unique.has(one)), String(unique.has(two))];
+  for (const [key, value] of ids) out.push(String(key) + ':' + value);
+  for (const key of unique) out.push(String(key));
+  return out.join('|');
+}
 `;
 
 test('symbols match JavaScript', async t => {
-  await compareStrings(t, SOURCE, ['descriptions', 'identity', 'registry']);
+  await compareStrings(t, SOURCE, ['descriptions', 'identity', 'registry', 'wellknown', 'collections']);
 });
 
 const KEYS = `
-import { EDGE } from './keys';
+import { EDGE, SHARED } from './keys';
 const OTHER = Symbol('edge');
+const registryKey = 'edge';
+const AGAIN = Symbol.for(registryKey);
 type Tagged = { label: string } & { [EDGE]?: string, [OTHER]: number };
 export function records(): string {
   const a: Tagged = { label: 'a', [OTHER]: 7 };
@@ -62,10 +107,97 @@ export function classes(): string {
   box[EDGE]++;
   return String(box[OTHER](3)) + ':' + box[EDGE];
 }
+class Counter {
+  [SHARED] = 0;
+  bump(): void { this[SHARED]++; }
+}
+class Derived extends Counter {
+  read(): number { return this[SHARED]; }
+}
+export function registered(): string {
+  const local = Symbol.for('edge');
+  const obj = { [SHARED]: 1, [AGAIN]: 2, [local]: 3, [EDGE]: 10 };
+  obj[AGAIN]++;
+  const counter = new Derived();
+  counter.bump();
+  return [obj[SHARED], obj[AGAIN], obj[local], obj[EDGE], counter.read()].join(':');
+}
+function makePair(n: number): string {
+  const left = Symbol('edge');
+  const right = Symbol('edge');
+  const pair = { [left]: n, [right]: 2 };
+  pair[left] += pair[right];
+  return String(pair[left]) + ':' + pair[right];
+}
+export function fresh(): string {
+  return makePair(1) + '|' + makePair(3);
+}
 `;
 
 test('unique symbol properties match JavaScript', async t => {
-  await compareStrings(t, KEYS, ['records', 'updates', 'classes'], { 'keys.ts': "export const EDGE = Symbol('edge');" });
+  await compareStrings(t, KEYS, ['records', 'updates', 'classes', 'registered', 'fresh'], {
+    'keys.ts': "export const EDGE = Symbol('edge'); export const SHARED = Symbol.for('edge');",
+  });
+});
+
+const DYNAMIC = `
+type Table = Record<symbol, string>;
+function label(prefix: string, id: number): symbol {
+  return Symbol.for(prefix + '.' + id);
+}
+export function dynamic(): string {
+  const a = label('app', 1);
+  const b = Symbol('app.1');
+  const table: Table = { [a]: 'first', [b]: 'second', [Symbol.for('app.1')]: 'last' };
+  table[Symbol.iterator] = 'iterator';
+  table[label('app', 2)] = 'another';
+  const out = [table[a] ?? '-', table[b] ?? '-', table[Symbol('app.1')] ?? '-', table[Symbol.iterator] ?? '-',
+    String(a in table), String(Object.hasOwn(table, b)), String(Object.prototype.hasOwnProperty.call(table, Symbol.iterator)),
+    String(Object.keys(table).length),
+    Object.getOwnPropertySymbols(table).map(s => Symbol.keyFor(s) ?? String(s)).join(',')];
+  delete table[Symbol.for('app.1')];
+  return out.join('|') + ':' + String(a in table) + ':' + JSON.stringify(table);
+}
+class Cache {
+  items: { [key: symbol]: number } = {};
+  put(key: symbol, value: number): void { this.items[key] = value; }
+  get(key: symbol): number { return this.items[key] ?? 0; }
+}
+export function fields(): string {
+  const cache = new Cache();
+  cache.put(label('a', 1), 12);
+  return String(cache.get(Symbol.for('a.1')));
+}
+const store: Record<symbol, number> = {};
+function write(table: Table, key: symbol): void {
+  table[key] = 'changed';
+}
+export function aliases(): string {
+  const table: Table = {};
+  const other = table;
+  const key = label('x', 3);
+  other[key] = 'before';
+  const before = table[key] ?? '-';
+  write(other, key);
+  store[key] = 9;
+  return [before, table[key] ?? '-', String(key in other), String(store[key])].join('|');
+}
+export function inferred(): string {
+  const table = { [Symbol.for('x')]: 'hi', [Symbol('x')]: 'private' };
+  return table[Symbol.for('x')] ?? '-';
+}
+export function copies(): string {
+  const table: Record<symbol, boolean> = Object.create(null);
+  const key = label('flag', 1);
+  table[key] = true;
+  const copy = { ...table };
+  delete table[key];
+  return String(table[key]) + ':' + String(copy[key]);
+}
+`;
+
+test('dynamic symbol dictionaries match JavaScript', async t => {
+  await compareStrings(t, DYNAMIC, ['dynamic', 'fields', 'aliases', 'inferred', 'copies']);
 });
 
 // Well-known symbol members of classes: `[Symbol.toPrimitive]`, `[Symbol.toStringTag]` (a getter or
@@ -117,14 +249,59 @@ test('well-known symbol members of classes match JavaScript', async t => {
   await compareStrings(t, MEMBERS, ['conversions', 'instances']);
 });
 
+const PATTERNS = `
+class Pattern {
+  constructor(public prefix: string) {}
+  [Symbol.search](text: string): number { return text.indexOf(this.prefix); }
+  [Symbol.replace](text: string, replacement: string): string { return this.prefix + text + replacement; }
+  [Symbol.split](text: string, limit?: number): string[] { return [this.prefix, text, String(limit)]; }
+  [Symbol.match](text: string): RegExpMatchArray | null { return /[0-9]+/.exec(text); }
+}
+class Special extends Pattern {
+  [Symbol.search](text: string): number { return text.length; }
+}
+class Ignore {
+  [Symbol.replace](): string { return 'ignored'; }
+  [Symbol.split](text: string): string[] { return [text]; }
+}
+class Custom {
+  [Symbol.replace](text: string, callback: (s: string) => string): string { return callback('!' + text); }
+}
+function locate(p: Pattern): number { return 'abc'.search(p); }
+export function patterns(): string {
+  const p = new Pattern('b');
+  return [String(locate(p)), String(locate(new Special('b'))), 'abc'.replace(p, '$&'),
+    'abc'.split(p).join(','), 'abc'.split(p, 2).join(','), 'x123'.match(p)?.[0] ?? '-',
+    'x'.match(p)?.[0] ?? '-', String(p[Symbol.search]('zbx')), 'abc'.replace(new Custom(), s => s.toUpperCase())].join('|');
+}
+class Events {
+  log = '';
+  value(s: string): string { this.log += s; return s; }
+}
+export function order(): string {
+  const events = new Events();
+  const result = events.value('a').replace(new Pattern(events.value('b')), events.value('c'));
+  const ignored = events.value('d').replace(new Ignore(), events.value('e'));
+  return events.log + ':' + result + ':' + ignored + ':' + 'x'.split(new Ignore(), 2).join(',');
+}
+`;
+
+test('classes implement string pattern protocols in JavaScript evaluation order', async t => {
+  await compareStrings(t, PATTERNS, ['patterns', 'order']);
+});
+
 test('symbol features outside the supported subset fail at conversion', async t => {
   await rejects(t, [
-    ['a registry symbol as a computed key', "const KEY = Symbol.for('key'); class A { [KEY] = 1; } export function f(): number { return new A()[KEY]; }",
+    ['a dynamic registry key on a class', "function key(): string { return 'key'; } const KEY = Symbol.for(key()); class A { [KEY] = 1; } export function f(): number { return new A()[KEY]; }",
       /computed member names are unsupported/u],
-    ['a well-known symbol as a value', 'export function f(): string { return String(Symbol.asyncIterator); }',
-      /well-known symbol Symbol.asyncIterator is only supported as a class member name/u],
+    ['conflicting registry fields', "const A = Symbol.for('key'), B = Symbol.for('key'); class Box { [A] = 1; [B] = 2; } export function f(): number { return new Box()[A]; }",
+      /duplicate member/u],
+    ['incompatible registry aliases', "const A = Symbol.for('key'), B = Symbol.for('key'); export function f(): number { const o = { [A]: 1, [B]: 'b' }; return o[A]; }",
+      /aliases of one Symbol.for key need the same required field type/u],
     ['another well-known symbol as a member name', 'class A { static get [Symbol.species]() { return A; } }\nexport function f(): number { return 1; }',
       /the well-known symbol Symbol.species is unsupported as a member name/u],
+    ['a static string pattern', 'class A { static [Symbol.search](s: string): number { return s.length; } }\nexport function f(): number { return 1; }',
+      /\[Symbol.search\] must be an instance method/u],
     ['a toString only a subclass defines', 'class A { n = 1; }\nclass B extends A { toString(): string { return "b"; } }\n'
       + 'export function f(a: A): string { return String(a); }',
       /converting this A to a primitive needs toString\(\) on A or a base class/u],

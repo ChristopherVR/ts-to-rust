@@ -83,10 +83,17 @@ export function integers(): string {
 }
 
 function norm(xs: readonly number[]): number { return Math.hypot(...xs); }
+function* terms(): Generator<number> { yield 3; yield 4; }
+function pair(): readonly [number, number] { return [3, 4]; }
 export function spreads(): string {
   const xs = [3, 4];
+  const small = new Float64Array([1e-280, -0]);
+  const values = new Set([3, 4]);
   return show([norm([]), norm(xs), Math.hypot(...xs), norm(SPECIAL), norm([NaN]), norm([1e308, 1e308]),
-    norm([1e-320, 1e-320]), Math.hypot(...args())]);
+    norm([1e-320, 1e-320]), Math.hypot(...args()), Math.hypot(...terms()), Math.hypot(...values),
+    Math.hypot(5, ...small, ...xs, 12), Math.hypot(NaN, ...xs, Infinity),
+    Math.min(0, ...small, ...values), Math.max(...small, -2, ...terms()), Math.min(...small),
+    Math.hypot(...pair()), Math.max(...[], ...pair(), 2), Math.min(...[]), Math.hypot(...[])]);
 }
 
 export function defaults(): string {

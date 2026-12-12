@@ -58,7 +58,7 @@ pub mod __tsr_map {
         }
     }
 
-    /// A key JavaScript compares with SameValueZero: a number, string or boolean.
+    /// A key JavaScript compares with SameValueZero.
     pub trait Key: Clone {
         /// What lookups take: the key itself, or a string's UTF-16 code units.
         type Query: ?Sized;
@@ -104,22 +104,26 @@ pub mod __tsr_map {
         }
     }
 
-    impl Key for bool {
-        type Query = bool;
-        type Slot = bool;
-        fn slot(&self) -> bool {
+    /// Booleans and symbols are already their own hashed form.
+    pub trait IdentityKey: Copy + Eq + Hash {}
+    impl IdentityKey for bool {}
+
+    impl<T: IdentityKey> Key for T {
+        type Query = T;
+        type Slot = T;
+        fn slot(&self) -> T {
             *self
         }
-        fn query(&self) -> &bool {
+        fn query(&self) -> &T {
             self
         }
-        fn find(index: &Index<bool>, key: &bool) -> Option<usize> {
+        fn find(index: &Index<T>, key: &T) -> Option<usize> {
             index.get(key).copied()
         }
-        fn take(index: &mut Index<bool>, key: &bool) -> Option<usize> {
+        fn take(index: &mut Index<T>, key: &T) -> Option<usize> {
             index.remove(key)
         }
-        fn normalized(self) -> bool {
+        fn normalized(self) -> T {
             self
         }
     }

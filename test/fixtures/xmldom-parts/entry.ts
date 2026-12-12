@@ -17,3 +17,12 @@ export function main(): string {
   });
   return out.join('\n');
 }
+
+export function malformed(): string {
+  try {
+    const doc = new DOMParser().parseFromString('<a></b>', 'text/xml');
+    return doc.documentElement?.nodeName ?? 'no root';
+  } catch (error) {
+    return error instanceof Error ? error.name + ': ' + error.message : 'not an Error';
+  }
+}

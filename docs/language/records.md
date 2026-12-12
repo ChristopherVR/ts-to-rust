@@ -10,6 +10,7 @@ Interfaces, type aliases, inferred object types and intersections of them (`Entr
 
 - Records are immutable values; sharing that would make object identity observable fails at conversion.
 - A field named by a Rust keyword (`type`, `self`) is the struct field `type_`.
+- `Object.keys`, `Object.values` and `Object.entries` enumerate present named fields in JavaScript creation order. They skip [symbol keys](control-flow.md#symbols), including when the record has only symbol keys. The argument runs once, including any effects in symbol initializers. For example, given `const key = Symbol(); const row = { b: 2, [key]: 'hidden', a: 1 };`, `Object.entries(row)` returns `[['b', 2], ['a', 1]]`. Conversion fails if the program creates the same record shape in conflicting orders. Optional fields added to a shared record appear after its original keys, in the order of their first assignments. Values and entries also need a supported array element type and cannot copy collection fields.
 - `const { a, b: c, d = 1, e: { f } } = record` destructures fields, with defaults (taken when the field is `undefined`) and nested patterns; object rest (`...rest`) is a new record of the remaining fields (a shallow copy, as JavaScript makes), unless the object's fields change.
 - A `const` local bound to an array or typed array read from a record (`const xs = r.xs`, `const { xs } = r`) owns a copy: neither the record nor the local may change, so the copy cannot be told apart from the shared array, and changing the local (`push`, element writes, `sort`, `fill`, passing it to a function that changes it) fails at conversion; `let` destructuring of a collection field fails.
 - `record[key]` where the key's type is a union of the record's field names (`TABLE[key]` with `key: keyof typeof TABLE` over an `as const` object) reads the field the key names; the record and the key must be pure reads.
@@ -17,22 +18,26 @@ Interfaces, type aliases, inferred object types and intersections of them (`Entr
 
 ### Optional fields and spreads
 
-A record field that may be empty is one Rust `Option` for both a missing field and an explicit `undefined`. A spread copies an explicit `undefined` and skips a missing field, so every record the program creates (in any module or package unit, and module data computed at compile time) records which of the two each optional field may be. A spread of an optional property:
+A spread skips a missing field and copies an explicit `undefined`. The compiler checks how each field is initialized across modules, package units and module constants. If a program needs to distinguish the two states, the generated Rust record carries a boolean alongside the optional value. This also works across packages with different `exactOptionalPropertyTypes` settings.
 
-- keeps the earlier value when the field is never an explicit `undefined`;
-- copies it when it is never missing;
-- fails at conversion when it may be either.
+```ts
+type Options = { count?: number | undefined };
+function merge(patch: Options): Options {
+  const defaults: Options = { count: 4 };
+  return { ...defaults, ...patch };
+}
+merge({});                   // { count: 4 }
+merge({ count: undefined }); // { count: undefined }
+```
 
-A required property (`a: T | undefined`) is always present, and its spread copies it.
-
-With `exactOptionalPropertyTypes` off an optional field may hold an explicit `undefined`; the rule above still decides spreads from the whole program's records, so the lowering keeps JavaScript's semantics under either setting.
+`Object.hasOwn`, `Object.prototype.hasOwnProperty.call`, `in` and enumeration observe the difference. For example, `Object.keys({ count: undefined })` includes `"count"`. A required property such as `count: number | undefined` is always present. For a shared mutable record, the compiler tracks the insertion order of optional fields under the same lock as writes. Reassigning a field leaves its position unchanged.
 
 
 ## Records whose fields change
 
 Records whose fields code changes (`name.localSheet = itab - 1`, `group.count++`, `group.titles.push(t)`, `target.titles = [...]`, `ctx.map.set(k, v)`, anywhere in the program) are objects with identity instead of values: JavaScript shares an object with every reference to it, so a copy would show. Such a record lowers like a class without methods (a shared `Arc<RwLock<..>>` handle, see [Classes](./classes.md)): its object literals create objects, every reference (locals, parameters, array elements, Map values, fields of other records) aliases the object, `===` compares identity, and its fields are read, written, incremented and changed in place under the object's lock (also through a literal key, `info['name'] = s`, or a key typed as a union of field names of one type, `p[key] = v`), with the class field rules (a collection field read that the surrounding statement may change, or that is stored or returned, fails at conversion).
 
-Spreading such an object copies its fields when every field is required and none is a collection (JavaScript would share the collection and skip a missing field); destructuring reads its fields, and a `const` binding of a collection field is a copy when nothing in its scope can change that field (see [Shared collections](sharing.md#copies-that-need-no-handle)). Union records, tuples, module data and records converted from class instances cannot change; changing them fails at conversion. A field of an optional object changes in place once the checker proves it present (`if (previous) previous.items.push(x)`). `o.f ??= v` sets a missing field of such an object (or of a class instance) held by a name, also as a value (`const b = (o.f ??= {})`, `(o.f ??= {})[key] = x`); other logical assignments fail at conversion.
+Spreading such an object copies the fields present at that point when none is a collection. Destructuring reads its fields, and a `const` binding of a collection field is a copy when nothing in its scope can change that field (see [Shared collections](sharing.md#copies-that-need-no-handle)). Union records, tuples, module data and records converted from class instances cannot change; changing them fails at conversion. A field of an optional object changes in place once the checker proves it present (`if (previous) previous.items.push(x)`). `o.f ??= v` sets a missing field of such an object (or of a class instance) held by a name, also as a value (`const b = (o.f ??= {})`, `(o.f ??= {})[key] = x`); other logical assignments fail at conversion.
 
 A record whose fields hold records of its own type, directly or through other records (`interface Node { l?: Node; r?: Node }`), is such an object as well, since a Rust struct cannot contain itself.
 
@@ -45,11 +50,15 @@ A record whose fields hold records of its own type, directly or through other re
 
 ## Dictionaries
 
+For a dictionary or `Map` storing `T | null`, a missing key reads as `undefined`. A key set to `null` still exists and reads as `null`. Strict comparisons and string conversion distinguish these cases.
+
 `Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order). Array-index keys (`"0"` to `"4294967294"`) are kept apart, ordered by number, so writing or reading one by a number (`list[i] = node`) formats no string.
 
 - `Record<number, T>` (and `{ [key: number]: T }`) is the same dictionary, read and written with the number converted to a property name as JavaScript does (`d[-0]` is `d['0']`, `d[0.1 + 0.2]` is `d['0.30000000000000004']`, numeric literal keys such as `0x10` are `'16'`).
+- `Record<symbol, T>` and `{ [key: symbol]: T }` hold only [symbol](control-flow.md#symbols) properties. Use computed literals such as `{ [Symbol.for(name)]: value }`, indexed reads and assignments, `delete d[key]` as a statement, `key in d`, `Object.hasOwn(d, key)` or `Object.prototype.hasOwnProperty.call(d, key)`. Missing keys read as `undefined`. `Object.getOwnPropertySymbols(d)` lists the keys in insertion order. `Object.keys(d)` returns an empty array and `JSON.stringify(d)` returns `"{}"`.
 - Reading an inherited `Object.prototype` name panics.
 - `Object.create(null)` typed as a dictionary is an empty one.
+- A single spread `{ ...d }` copies a symbol dictionary when the value type stays the same and its values are not collections.
 - `Record<K, V>` (also `Readonly<...>`) keyed by a union of string literals whose keys or values a struct cannot hold (`'SHA-1'`, function values) is a dictionary in which every key of the union is present: reading it by a key of the union gives the value itself, and module data can hold such tables of `fn` pointers (`TABLE[name](data)`).
 - Module data may spread dictionaries (`{ ...CORE, ...EXTENDED }`); it is computed at compile time.
 - `Object.keys`, `Object.values` and `Object.entries` (`[key, value]` pairs) of a dictionary list its properties in that order.
@@ -60,7 +69,7 @@ A record whose fields hold records of its own type, directly or through other re
 
 ## `Map` and `Set`
 
-`Map<K, V>`, `ReadonlyMap`, `Set<K>` and `ReadonlySet` with number, string or boolean keys (any supported value type) use the embedded `__tsr_map` runtime: hashed, insertion-ordered, SameValueZero keys (NaN is one key, `-0` is stored as `+0`); re-setting a key keeps its position and delete-then-add moves it to the end.
+`Map<K, V>`, `ReadonlyMap`, `Set<K>` and `ReadonlySet` support number, string, boolean and symbol keys with any supported value type. The embedded `__tsr_map` runtime preserves insertion order and uses SameValueZero equality. NaN is one key, `-0` is stored as `+0`, and symbols compare by identity. Re-setting a key keeps its position and delete-then-add moves it to the end.
 
 Supported:
 

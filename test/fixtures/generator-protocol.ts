@@ -309,3 +309,41 @@ export function sharedCounter(): string {
   const head = first.done ? -1 : first.value;
   return head + ' ' + rest.join(',') + ' ' + count;
 }
+
+function* voidInner(log: Log, mode: number): Generator<number, void> {
+  try { yield 1; }
+  finally {
+    log.add('inner');
+    if (mode === 1) return;
+    if (mode === 2) yield 2;
+  }
+}
+
+function* voidMiddle(log: Log, mode: number): Generator<number, void> {
+  yield* voidInner(log, mode);
+}
+
+function* valuedOuter(log: Log, mode: number): Generator<number, string | undefined> {
+  try {
+    yield* voidMiddle(log, mode);
+    return 'end';
+  } finally { log.add('outer'); }
+}
+
+export function delegateVoid(): string {
+  const log = new Log();
+  for (const mode of [0, 1, 2, 3]) {
+    const it = valuedOuter(log, mode);
+    it.next();
+    const r = mode === 3 ? it.next() : it.return('stop');
+    log.add(r.done ? 'done ' + r.value : 'yield ' + r.value);
+    if (!r.done) {
+      const next = it.next();
+      if (next.done) log.add('after ' + next.value);
+    }
+  }
+  const thrown = valuedOuter(log, 0);
+  thrown.next();
+  try { thrown.throw(new Error('boom')); } catch (e) { log.add((e as Error).message); }
+  return log.lines.join('|');
+}

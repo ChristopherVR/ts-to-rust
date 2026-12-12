@@ -93,16 +93,16 @@ The checker always runs in strict mode; see [Configuration reference](configurat
 - A type error or an unsupported construct prints the source file and position with a reason, exits with status 1, and leaves any previous output file unchanged (the output is written to a temporary file and renamed only on success).
 - Successful output is UTF-8 with LF line endings, contains neither machine-specific paths nor timestamps, and does not depend on where the compiler is checked out.
 
-For example, compiled code can read the host time zone for [local Date operations](language/dates.md#local-time). Calling `Date()` as a function also needs a localized time zone name, so this fails:
+For example, [Date locale formatting](language/dates.md#locale-formatting) requires an explicit supported locale. Omitting it gives a diagnostic at the call site.
 
 ```ts
-export function currentTime(): string {
-  return Date();
+export function currentTime(d: Date): string {
+  return d.toLocaleTimeString();
 }
 ```
 
 ```text
-.../current-time.ts:2:10: Date() returns the local time as a string, which is unsupported
+.../current-time.ts:2:10: Date locale formatting requires the literal locale "en-US" or "en-GB"
 ```
 
 ## A slightly larger example

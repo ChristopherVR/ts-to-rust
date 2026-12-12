@@ -86,3 +86,26 @@ export function linear(): string { return [0, 1, 128, 255, 300, 0.5, -3].map(toL
 test('a Float64Array table in module state matches JavaScript', async t => {
   await compareStrings(t, COLOR, ['linear']);
 });
+
+test('Float16Array rounds each write directly to binary16 and sorts like Node', { skip: !globalThis.Float16Array }, async t => {
+  await compareStrings(t, `/// <reference lib="esnext.float16" />
+const table = new Float16Array([1.1, 65519, -65520, 2 ** -25, -0]);
+function show(values: Float16Array): string {
+  const out: string[] = [];
+  for (const n of values) out.push(Object.is(n, -0) ? '-0' : String(n));
+  return out.join(',') + '/' + values.byteLength;
+}
+export function halves(): string {
+  const a = Float16Array.from([0, -0, NaN, 1 + 2 ** -11 + 2 ** -52, 1 + 3 * 2 ** -11 - 2 ** -52, 65520]);
+  a[0] = 3 * 2 ** -25;
+  const b = new Float16Array(8).fill(-0.1);
+  b.set(a, 1);
+  const c = new Float16Array(new Float64Array([1.1, 1e30, -1e-30]));
+  const before = show(b);
+  b.sort();
+  c.fill(3.14159, 0, 1);
+  return show(table) + ':' + show(a) + ':' + before + ':' + show(b) + ':' + show(c)
+    + ':' + b.includes(NaN) + ':' + new Float64Array(c).join(',') + ':' + show(b.slice(1, 4));
+}
+`, ['halves']);
+});

@@ -4,6 +4,75 @@ import { compareStrings, rejects } from './support/compare.mjs';
 // Smaller library methods: Object.is, read-only callbacks over typed arrays, `fill` of a new
 // typed array, locale case mapping, `Array.prototype.at` and string-pattern `replace`.
 const SOURCE = `
+class Table {
+  items: Record<string, string> = {};
+  put(key: string): void { this.items[key] = key; }
+}
+function submit(table: Table, key: string): void {
+  if (key === 'a') return table.put(key);
+  return table.put('other');
+}
+function keys(table: Table): string {
+  let key: string | null = null;
+  let all = '';
+  for (key in table.items) all += key;
+  return all + ':' + key;
+}
+export function writes(): string {
+  const a = new Table();
+  const b = new Table();
+  const empty = keys(a);
+  submit(a, 'a');
+  submit(b, 'b');
+  const key = 'both';
+  a.items[key] = b.items[key] = 'saved';
+  return [empty, keys(a), keys(b), a.items[key]!, b.items[key]!].join('|');
+}
+function useLocation(location: { line?: number }): string { return String(location.line); }
+function locate(initial?: { line?: number }): string {
+  let location: { line?: number } | undefined;
+  function step(): void { location!.line = (location!.line ?? 0) + 1; }
+  location = initial;
+  if (location) {
+    step();
+    return useLocation(location);
+  }
+  return 'none';
+}
+export function locations(): string { return locate() + ':' + locate({ line: 3 }); }
+function range(text: string, end?: number): string {
+  return [text.substring(2, end), text.substr(-3, end), text.slice(undefined, end)].join('|');
+}
+export function ranges(): string {
+  return [String(range('a😀bc').charCodeAt(0)), range('😀abc'), range('abcd', 0), range('abcd', NaN), range('abcdef', -1),
+    range('abcdef', 3), 'abc'.substring(1, undefined)].join(',');
+}
+function parse(text: string, replace: (s: string) => string): string {
+  function part(s: string): string { return s.replace('a', replace); }
+  const again = (s: string): string => part(s);
+  return again(text) + part(text);
+}
+export function borrowed(): string {
+  const prefix = 'entity';
+  function entity(s: string): string { return prefix + s; }
+  return parse('ab', entity);
+}
+class Counter {
+  n = 0;
+  next(): number { return ++this.n; }
+  text(): string { this.n *= 10; return String(this.n); }
+}
+function sameArray(a: number[], b: number[]): boolean { return Object.is(a, b); }
+export function identity(): string {
+  const a = [1];
+  const b = [1];
+  const counter = new Counter();
+  const date = new Date(0);
+  return [Object.is(1n, 1n), Object.is(1n, 1), Object.is(null, undefined), Object.is(null, null),
+    Object.is(undefined, undefined), Object.is(counter.next(), counter.text()), counter.n === 10,
+    Object.is(counter, counter), Object.is(counter, new Counter()), Object.is(date, new Date(0)),
+    Object.is(date, date), sameArray(a, a), sameArray(a, b)].join(',');
+}
 export function same(): string {
   const values = [0, -0, NaN, 1, Infinity];
   const out: string[] = [];
@@ -49,7 +118,7 @@ export function replaced(): string {
 `;
 
 test('library gaps match JavaScript', async t => {
-  await compareStrings(t, SOURCE, ['same', 'typed', 'filled', 'locale', 'at', 'replaced']);
+  await compareStrings(t, SOURCE, ['writes', 'locations', 'ranges', 'borrowed', 'identity', 'same', 'typed', 'filled', 'locale', 'at', 'replaced']);
 });
 
 test('library gaps that cannot be exact fail closed', async t => {
@@ -57,6 +126,5 @@ test('library gaps that cannot be exact fail closed', async t => {
     ['a Turkish locale', 'export function f(s: string): string { return s.toLocaleLowerCase("tr"); }', /"tr" locale is unsupported/u],
     ['a locale that is not a literal', 'export function f(s: string, l: string): string { return s.toLocaleLowerCase(l); }', /string literal locale/u],
     ['a typed callback using its array', 'export function f(b: Uint8Array): boolean { return b.every((x, i) => b[i] === x); }', /cannot use the array it iterates/u],
-    ['Object.is of arrays', 'export function f(a: number[], b: number[]): boolean { return Object.is(a, b); }', /Object.is requires numbers, strings or booleans/u],
   ]);
 });

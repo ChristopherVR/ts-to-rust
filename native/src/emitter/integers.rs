@@ -1058,7 +1058,7 @@ impl Env for ScopeEnv<'_, '_> {
             },
             Some(Typed::I32) => INT32,
             // Float elements are never integer element reads (`element_read` skips them).
-            Some(Typed::U32 | Typed::F32 | Typed::F64) | None => UINT32,
+            Some(Typed::U32 | Typed::F16 | Typed::F32 | Typed::F64) | None => UINT32,
         }
     }
 }
@@ -1414,7 +1414,10 @@ impl Emitter<'_> {
             crate::types::Typed::I16 => "i16",
             crate::types::Typed::U32 => "u32",
             crate::types::Typed::I32 => "i32",
-            crate::types::Typed::View | crate::types::Typed::F32 | crate::types::Typed::F64 => {
+            crate::types::Typed::View
+            | crate::types::Typed::F16
+            | crate::types::Typed::F32
+            | crate::types::Typed::F64 => {
                 return Ok(None);
             }
         };

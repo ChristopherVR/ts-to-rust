@@ -216,6 +216,19 @@ class Stack extends Array<number> {
   }
   top(): number | undefined { this.hits++; return this[this.length - 1]; }
 }
+class PlainResults extends Array<number> {
+  static get [Symbol.species](): ArrayConstructor { return Array; }
+  constructor() { super(); made++; }
+}
+export function speciesResults(): string {
+  const before = made;
+  const source = new PlainResults();
+  source.push(2, 3, 4);
+  const mapped = source.map(n => n * 2);
+  const filtered = source.filter(n => n > 2);
+  const tail = source.slice(1);
+  return mapped.join(',') + ':' + filtered.join(',') + ':' + tail.join(',') + ':' + (made - before);
+}
 class Words extends Array<string> {
   tag = 'p';
   describe(): string { return this.tag + ':' + this.join(','); }
@@ -468,6 +481,7 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['class L extends Array<number> {}\nexport function f(): number { return new L(3).length; }', /with arguments is unsupported/u],
     ['let n = 0;\nclass L extends Array<number> { constructor() { super(); n++; } }\nexport function f(): number { const l = new L(); l.push(1); return l.map(x => x).length + n; }', /makes its result with the class's constructor \(Symbol.species\)/u],
     ['class L extends Array<number> { constructor() { super(2); } }\nexport function f(): number { return new L().length; }', /super\(...\) of a class extending Array with arguments is unsupported/u],
+    ['let hits = 0; class L extends Array<number> { static get [Symbol.species]() { hits++; return Array; } }\nexport function f(): number { return new L().slice().length + hits; }', /species getter must return the built-in Array without effects/u],
     ['class L extends Array<number> {}\nclass M extends L {}\nexport function f(): number { return new M().length; }', /extending a class that extends Array is unsupported/u],
     ['class L extends Array<number> {}\nfunction total(xs: number[]): number { return xs.length; }\nexport function f(): number { return total(new L()); }', /expected array<f64>, got class<L>/u],
     ['class P { next: P | undefined = undefined; static root: P | undefined; static { const p = new P(); p.next = p; P.root = p; } }\nexport function f(): boolean { return P.root?.next === P.root; }', /reaches itself/u],
@@ -481,7 +495,6 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['class C { static #v = 1; static get n(): number { return C.#v; } static set n(x: number) { C.#v = x; } }\nexport function f(): number { C.n += 2; return C.n; }', /compound assignment through an accessor is unsupported/u],
     ['type Bump = (xs: number[]) => void;\nclass B { bump: Bump | undefined; }\nexport function f(): number { const b = new B(); b.bump = xs => { xs.push(1); }; const a: number[] = []; b.bump?.(a); return a.length; }', /array parameters are borrowed read-only/u],
     ['class E { t = 1; }\ntype N = E | string;\nfunction g(n: N): string { return String(n); }\nexport function f(): string { return g(new E()); }', /converting a union with an object member to a string is unsupported/u],
-    ['class B { map: ((f: (n: number) => number) => number) | undefined; }\nexport function f(): number { return new B().map ? 1 : 0; }', /function values taking functions are unsupported/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

@@ -15,7 +15,7 @@ title: Module data and state
 
 Module data the compiled code cannot build exactly (for example `Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32))`, which needs V8's `sin`), and scalar constants computed by calls, are computed at compile time (`src/const-eval.mjs`):
 
-- The compiled modules load in a fresh, deterministic V8 context: only ECMAScript built-ins, without `Math.random`, `Date`, `Intl`, `Promise`, `console`, locale methods or `WebAssembly`, no I/O, and a time budget.
+- The compiled modules load in a fresh, deterministic V8 context: only ECMAScript built-ins, without `Math.random`, `Date`, `Intl`, `console`, locale methods or `WebAssembly`, no I/O, and a time budget. Only graphs with [top-level await](../modules/resolution.md#top-level-await) expose the `Promise` global and drain a private job queue.
 - The constant's final value becomes a literal: numbers, strings, booleans, `bigint`s of any size, arrays, tuples, records and typed arrays.
 - Top-level `for`, `for...of`, `while`, `if`, block and expression statements that fill module data (`const T = new Uint32Array(256); for (...) T[i] = ...;`) run there too, and every data constant then takes its value from that run.
 - A constant that is not plain data, or loading that fails, fails at conversion.

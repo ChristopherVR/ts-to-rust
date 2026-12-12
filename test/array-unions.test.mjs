@@ -2,6 +2,22 @@ import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 import { matchesNodeIn } from './support/host.mjs';
 
+test('nullable array reads and pop preserve null separately from missing elements', async t => {
+  await compareStrings(t, `
+class Queue {
+  values: (string | null)[] = [null, 'end'];
+  take(): string { return String(this.values.shift()) + String(this.values.pop()) + String(this.values.pop()); }
+}
+export function nullable(): string {
+  const items: (string | null)[] = ['ok', null];
+  const out = String(items[1] === null) + String(items[4] === null)
+    + String(items.at(-1)) + String(items.at(7)) + String(items[2] === undefined);
+  return out + new Queue().take() + String(items.find(x => x !== 'ok'))
+    + String(items.find(x => x === 'absent')) + String(items.pop()) + String(items.pop()) + String(items.pop());
+}
+`, ['nullable']);
+});
+
 // A union of primitives and one array type (`string | readonly string[]`) is an enum told
 // apart by `typeof` and `Array.isArray`, as JavaScript tells the values apart.
 const SOURCE = `

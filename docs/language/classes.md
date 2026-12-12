@@ -8,6 +8,8 @@ title: Classes
 
 Instances are objects with JavaScript identity. Every class of one hierarchy has the Rust type of its root, `Root = Handle<RootTsrObject>`, a shared `Arc<RwLock<..>>` handle that is `Send + Sync`, freed by reference counting and, for objects that can form cycles, by a [cycle collector](#reference-cycles). Copying a handle aliases the object (as in JavaScript), so instances can be locals, parameters, results, record fields, array elements and Map values, and `===` compares identity. The object is an enum with one variant per concrete class holding the fields of its whole chain. Methods are module functions taking `this: &Root`.
 
+Assignments to number, boolean and string instance fields can be used as values. For example, `resolve(this.count += step)` passes the new count to `resolve`. The receiver is evaluated once. A compound assignment reads the original value before evaluating its right-hand side, even if that expression changes the same field or suspends. If it throws, the assignment skips its final write.
+
 A lock is held only while a field is read, written or changed in place: arguments and values are evaluated into temporaries first, so no lock is held across a call and re-entrant methods cannot deadlock.
 
 ## Supported
@@ -76,7 +78,7 @@ Consecutive statements that write fields of one local object (`this.words++; thi
 - The class may have fields and its own constructor, which calls `super()` without arguments before using `this` (`this.push(...)` in the constructor works); `new Stack('s')` passes its arguments to that constructor. Without a constructor, `new AttrList()` is an empty list.
 - `list instanceof AttrList` and `list instanceof Array` are true.
 
-`map`, `filter`, `slice` and the other methods making a new array create it with the class's constructor in JavaScript (`Symbol.species`). Here their results are plain arrays: exact when that construction cannot be observed (TypeScript types the results as plain arrays, and `instanceof AttrList` of one fails at conversion since it requires an object of a compiled class). When the class has its own constructor or a field initializer with an effect, those methods fail at conversion (copy the elements first: `[...list].map(...)`). Also failing at conversion: index signatures in such a class, arguments to `new AttrList(...)` without a constructor of its own, `super(...)` with arguments, a class extending it, generic classes extending Array, `copyWithin`, `splice`, `fill`, `sort` and `reverse` used as values, compound element assignment (`list[i] += 1`), and passing a list where an array is expected (copy it with `[...list]`).
+`map`, `filter`, `slice` and the other methods making a new array create it with the class's constructor in JavaScript (`Symbol.species`). Here their results are plain arrays: exact when that construction cannot be observed (TypeScript types the results as plain arrays, and `instanceof AttrList` of one fails at conversion since it requires an object of a compiled class). A subclass can explicitly request plain results with `static get [Symbol.species]() { return Array; }`. In that case, methods like `map`, `filter` and `slice` skip the subclass constructor and its field initializers. Other species getters are unsupported. With the inherited species, an explicit constructor or an effectful field initializer prevents conversion of those methods. Copy the elements first with `[...list].map(...)`. Also failing at conversion: index signatures in such a class, arguments to `new AttrList(...)` without a constructor of its own, `super(...)` with arguments, a class extending it, generic classes extending Array, `copyWithin`, `splice`, `fill`, `sort` and `reverse` used as values, compound element assignment (`list[i] += 1`), and passing a list where an array is expected (copy it with `[...list]`).
 
 ## Objects made while the modules load
 
@@ -128,7 +130,20 @@ const StampedUser = Timestamped(User);
 
 Each call makes a new class in JavaScript, so each application in the program (in a class's `extends` clause, as a module-level `const`, or as the base of another application) becomes a class of its own: the class expression's members, with the base parameter replaced by the class passed, the mixin's other parameters by the arguments and its type parameter by the base's type. An argument other than a literal (a `const`, an object or array literal, or arithmetic of those) is evaluated once, where the call is, into a module-level constant the class reads. A mixin constructor `constructor(...args: any[]) { super(...args); ... }` takes the base constructor's parameters. The mixin's static fields belong to each application, as in JavaScript. `instanceof`, overriding, `super` calls and dispatch then work through the chain as for any hierarchy. A class expression may also be returned as `class Mixed extends Base { ... } return Mixed;`.
 
-Fail at conversion: applying a mixin anywhere else (inside a function, or `new (Mixin(Base))()`), arguments with calls or other effects, generic or decorated mixin classes, a base with overloaded or rest constructor parameters when the mixin has a constructor, and a mixin's use of locals of the function other than its parameters.
+Inside a function, a stateless mixin can be constructed directly or bound to a local `const` used only with `new` in that function.
+
+```ts
+function make(name: string) {
+  const Local = Timestamped(User);
+  const first = new Local(name);
+  const second = new (Timestamped(User))(name);
+  return first.stamp + second.stamp;
+}
+```
+
+The compiler generates one class per application site. Instance fields and constructors still run for each object. The base must name a module-level class or another supported mixin application, and other arguments must be literals. Local applications cannot use static members, computed names, `#private` names, decorators, or references to the mixin class itself. Passing the local constructor as a value or testing `instanceof Local` would expose the identity of a class created on each call, so these uses fail at conversion.
+
+Other unsupported cases include arguments with calls or other effects, generic or decorated mixin classes, a base with overloaded or rest constructor parameters when the mixin has a constructor, and a mixin's use of locals of the function other than its parameters.
 
 ## Classes in functions
 

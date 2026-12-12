@@ -7,10 +7,10 @@ title: Module resolution
 ## Imports in a program
 
 - Named and namespace imports of supported values, relative specifiers and project-selected tsconfig `paths` aliases, plus named and star re-exports. TypeScript resolves them; the compiler checks every direct dependency, including barrels, for unsupported runtime behavior.
-- Type-only declarations are erased normally; namespace objects are not runtime values. A module of types only compiles to an empty Rust module.
+- Type-only declarations are erased. A module of types only compiles to an empty Rust module.
 - Checked package subpaths and private imports support exact keys, wildcards, and conditional targets. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
 - Default exports and imports, below.
-- Namespace imports (`import * as ns`) are read by member (`ns.name`). A namespace object used as a value (passed, stored, indexed with `ns[key]`) fails at conversion: it is a live view of the module's bindings with its own identity, which a copied record would not be. Namespace re-exports (`export * as ns from`) fail too.
+- Namespace imports and namespace re-exports in dependencies (`export * as ns from './lib.js'`) support nested member reads, including `ns['count']`. A local `const alias = ns` preserves identity and live reads. Destructuring takes a snapshot. You can compare namespaces for equality and read `typeof ns`. Passing a namespace as an ordinary object, indexing it with a runtime key and exposing it as an entry-point Rust value remain unsupported.
 - `export *` re-exports every name of the module but `default`; a name the module declares or re-exports by name wins over a star, and one binding reached through several stars is one export. Where two stars export a name from different bindings, ECMAScript leaves the name out (importing it is an error), while TypeScript rejects the module (TS2308), so it fails at conversion.
 - `import type`, `export type` and inline `type` specifiers (`import { type T, value }`) are erased; a class imported as a type only still compiles its module (its instances' methods live there). A default-exported interface is a type like any other.
 
@@ -22,37 +22,37 @@ Every form of default export compiles, and `import x from`, `import x, { y } fro
 - `export default function ()` and `export default (...) => ...` are a function named `default`.
 - `export default name` exports that binding.
 - `export default <expression>` is a module constant named `default`, computed as any other module data (literally, or at compile time).
-- An anonymous `export default class {}` fails at conversion (class expressions are not supported); name the class.
+- An anonymous `export default class {}` can be imported and constructed through its default binding.
 
 ### Dynamic import()
 
-`import('./module.js')` with a string literal specifier compiles, and its promise settles when Node.js 24 settles it, counted in promise jobs, so its order against the program's other promise jobs matches Node 24 (it is the host's loader that decides it: other Node versions and bundlers settle it after other counts, a bundle's `Promise.resolve().then(...)` after two jobs). Compiled modules are linked at compile time; the import's promise reproduces the loader's timing:
+`import('./module.js')` compiles with a string literal or a constant string built from earlier local string constants, concatenation and template expressions, and its promise settles when Node.js 24 settles it, counted in promise jobs, so its order against the program's other promise jobs matches Node 24 (it is the host's loader that decides it: other Node versions and bundlers settle it after other counts, a bundle's `Promise.resolve().then(...)` after two jobs). Compiled modules are linked at compile time; the import's promise reproduces the loader's timing:
 
 - A module of the program's static graph (imported by the entry module, directly or not; the entry module itself too) is already loaded: the promise settles eight jobs after the call.
 - The first `import()` of another module loads it: Node's loader walks the module's static imports depth first (in source order, skipping modules the walk has seen) before it instantiates them, so the promise settles `11 + 2 × height` jobs after the call, where height is the depth of that walk (0 for a module with no imports). The walk counts every module, loaded or not. A static import here is one the JavaScript TypeScript emits: `import type`, and imports whose names are only types or are never used as values, are dropped.
 - A CommonJS module (checked `.cts` source with `export =`, or a package compiled from JavaScript) is one module of that graph, with no imports of its own: its requires are not part of it. Its first `import()` settles after 11 jobs (even when the program already required it), later ones after 8. Its namespace's `default` is its `module.exports`; read only that (`const { default: zip } = await import('./zip.cjs')`), since its other names depend on how Node scans the source.
 - An `import()` of the same module while that load runs settles when the load ends, but no earlier than eight jobs after its own call; once the load has ended, the module is loaded.
 
-What the program reads from the module's namespace is what Node gives: the namespace object itself is a live view of the module with its own identity, so it is not a value of the compiled program, and these forms compile:
+A namespace reads live bindings. These forms preserve the difference between reading a property later and taking a snapshot when the promise settles.
 
 - `const m = await import('./module.js')`, then members `m.name` (read live, as from a static `import * as m`).
-- `const { a, b: c, default: d } = await import('./module.js')`: the names are the exports. A mutable (`let`) export fails, since destructuring takes the value it has at that time; read it as `m.name`.
-- `(await import('./module.js')).name`, a member read when the import settles; calling it directly fails (name the namespace and call `m.name(...)`).
+- `const { a, b: c, default: d } = await import('./module.js')` captures the values at that point, including mutable exports.
+- `(await import('./module.js')).name` and `(await import('./module.js')).f(args)` wait for the import before reading the member or evaluating arguments.
+- A local `const pending = import('./module.js')` can be awaited repeatedly. Both `pending.then(m => m.name)` and a direct `.then()` on the import can use the namespace in a callback.
+- `const [a, b] = await Promise.all([import('./a.js'), pending])` waits for a literal list of ES module imports or stored import promises. Reusing a promise preserves namespace identity.
 - `await import('./module.js');` as a statement.
 
-Module evaluation has nothing to observe: compiled modules run no code when they load (module data is computed at compile time or built on first use), and top-level code of a module only `import()` loads fails at conversion. These fail at conversion as well, with the reason: a computed specifier (it cannot be linked at compile time); the promise used in any other way (`import('./m.js').then(...)`, `Promise.all` over imports); a module that exports `then` (its namespace is a thenable the import would adopt); an `import()` of a module that another `import()` target also loads statically, since which import runs first would decide when it settles; a module whose static graph loads a package kept as JavaScript ([interop](./interop.md)), whose loading runs in the package engine; an `import()` of an interop package; `import()` inside a CommonJS module (TypeScript emits it as a `require` in a promise job); and reading a function straight off an import's result (`(await import(...)).f`; destructure it instead).
+Conversion fails for runtime specifiers, escaping import promises, mixed import groups, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
 
 ### Top-level await
 
-`const name = await value;` at the top level of a module of the program's static graph is module data, computed at compile time ([Module data](../language/module-data.md)): the compiler loads the modules as Node evaluates a graph with async modules (depth first, each module after the modules it imports, a module that waits for an async module it imports running once that one finishes) and takes the value. The program's exported functions run after loading, as they run in Node after the entry module's evaluation. The awaited value must come from the program's own code (compile-time evaluation has no host: no timers, I/O or `Promise` global), and what it computes follows the module-data rules (no mutable module state). Top-level `await` in a module that only `import()` loads, or in the graph an `import()` loads first, fails at conversion: Node evaluates such a module asynchronously, which changes when the import settles.
+Top-level `await` in expressions and statements and top-level `for await` in the static graph can build deterministic module data, computed at compile time ([Module data](../language/module-data.md)): the compiler loads the modules as Node evaluates a graph with async modules (depth first, each module after the modules it imports, a module that waits for an async module it imports running once that one finishes) and takes the value. The program's exported functions run after loading, as they run in Node after the entry module's evaluation. The evaluator drains the realm’s promise jobs under its time limit. Native promises and combinators can compute data, including recoveries from rejection. An uncaught rejection or an await that cannot settle through promise jobs fails conversion. Timers, I/O and mutable module state remain unavailable. Top-level `await` in a module that only `import()` loads, or in the graph an `import()` loads first, fails at conversion: Node evaluates such a module asynchronously, which changes when the import settles.
 
 ### Module loading
 
-The other parts of ECMAScript that observe the loader fail at conversion with the reason:
+Bare imports such as `import './setup.js'` visit and validate the dependency and count toward loader timing. The compiler rejects observable initialization effects that cannot run as deterministic module data. Import attributes remain unsupported.
 
-- `import.meta` (`import.meta.url` names the source file on the machine that ran it).
-- Top-level `await` other than `const name = await value;`, and `for await` at the top level: a compiled module has no initialization to suspend.
-- Side-effect-only imports (`import './setup.js'`) and import attributes.
+`import.meta.url`, `import.meta.dirname` and `import.meta.filename` describe the source file at conversion time. String-literal indexing and `typeof import.meta` also compile. `import.meta.resolve(specifier)` accepts constant relative paths, absolute URLs and Node builtins. Node resolves them at conversion time against the source file URL, including query strings and fragments. Runtime specifiers, package lookups, detached calls, the full metadata object and `main` remain unsupported.
 
 ### Import cycles
 

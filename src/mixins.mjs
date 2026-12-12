@@ -169,8 +169,56 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
   for (const [call, application] of applied) if (notMixins.has(application.mixin)) applied.delete(call);
   lowerReplacingDecorators();
   if (!mixins.size) return;
-  // Each application must be in a class's extends clause, a module-level const, or the base
-  // argument of another application.
+  // A function-local application makes a fresh constructor every time it runs.
+  // Only construction may observe the binding; comparing or passing the constructor
+  // would expose the difference between calls.
+  function constructionSite(call) {
+    let site = call;
+    while (ts.isParenthesizedExpression(site.parent)) site = site.parent;
+    const parent = site.parent;
+    const owner = ts.findAncestor(site, node => ts.isFunctionLike(node) || ts.isClassLike(node));
+    if (!owner || !ts.isFunctionLike(owner) || ts.findAncestor(owner, ts.isClassLike)) return undefined;
+    if (ts.isNewExpression(parent) && parent.expression === site) return { kind: 'construct', site };
+    if (!ts.isVariableDeclaration(parent) || parent.initializer !== site || !ts.isIdentifier(parent.name)
+        || !ts.isVariableStatement(parent.parent.parent) || !ts.isBlock(parent.parent.parent.parent)
+        || parent.parent.declarations.length !== 1 || !(parent.parent.flags & ts.NodeFlags.Const)) return undefined;
+    const symbol = checker.getSymbolAtLocation(parent.name);
+    const uses = [];
+    (function visit(node) {
+      if (ts.isIdentifier(node) && node !== parent.name && node.text === parent.name.text
+          && (ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
+            : checker.getSymbolAtLocation(node)) === symbol) {
+        if (!ts.isNewExpression(node.parent) || node.parent.expression !== node || node.pos < parent.end
+            || ts.findAncestor(node, ts.isFunctionLike) !== owner) {
+          fail(node, 'a function-local mixin class can only be constructed in the same function');
+        }
+        uses.push(node);
+      }
+      ts.forEachChild(node, visit);
+    })(owner);
+    return { kind: 'construct', statement: parent.parent.parent, uses };
+  }
+
+  // The class itself cannot have definition-time effects or expose its own identity.
+  function checkConstruction(mixin) {
+    const node = mixin.classNode;
+    const self = node.name && checker.getSymbolAtLocation(node.name);
+    for (const member of node.members) {
+      if (ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(m => m.kind === K.StaticKeyword)
+          || member.name && ts.isComputedPropertyName(member.name)) {
+        fail(member, 'a function-local mixin cannot have static members or computed member names');
+      }
+      (function visit(child) {
+        if (ts.isDecorator(child) || ts.isPrivateIdentifier(child)
+            || self && ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === self) {
+          fail(child, 'a function-local mixin cannot use decorators, private names or its own class identity');
+        }
+        ts.forEachChild(child, visit);
+      })(member);
+    }
+  }
+
+  // Each outer application determines where to emit its whole inheritance chain.
   const top = new Map();
   for (const application of applied.values()) {
     const { call, mixin } = application;
@@ -187,18 +235,32 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         && parent.parent.declarations.length === 1 && (parent.parent.flags & ts.NodeFlags.Const)) {
       top.set(call, { kind: 'const', statement: parent.parent.parent, name: parent.name.text });
     } else {
-      fail(call, `apply mixin ${mixin.name} in a class's extends clause or a module-level const (each call makes a new class)`);
+      const place = constructionSite(call);
+      if (!place) fail(call, `apply mixin ${mixin.name} in a class's extends clause or a module-level const, or construct it directly`);
+      top.set(call, place);
     }
   }
 
   // ---- Generation.
   for (const [call, place] of top) {
     const file = call.getSourceFile();
-    const at = place.statement.getStart(file);
+    const at = place.kind === 'construct' ? file.end : place.statement.getStart(file);
     const classes = [];
     const names = [];
-    const exported = place.statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword);
+    const exported = place.statement?.modifiers?.some(modifier => modifier.kind === K.ExportKeyword);
     const name = generate(call, place.kind === 'const' ? place.name : undefined);
+    if (place.kind === 'construct') {
+      edits.get(file).push({ start: at, end: at, text: '\n' + classes.join('\n') + '\n' });
+      if (place.statement) edits.get(file).push(blank(file.text, place.statement.getStart(file), place.statement.end));
+      for (const use of place.uses ?? [place.site]) {
+        const start = use.getStart(file);
+        if (edits.get(file).some(edit => edit.start < use.end && edit.end > start)) {
+          fail(use, 'construct the mixin separately from another local class construction');
+        }
+        edits.get(file).push({ start, end: use.end, text: name });
+      }
+      continue;
+    }
     if (place.kind === 'const') {
       edits.get(file).push({ start: at, end: at, text: classes.slice(0, -1).join('\n') + '\n', order: 0 });
       const last = classes[classes.length - 1];
@@ -219,12 +281,20 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
     // The class an application makes, named `given` or a fresh name; inner applications first.
     function generate(application, given) {
       const { mixin } = applied.get(application);
+      if (place.kind === 'construct') checkConstruction(mixin);
       const baseArgument = application.arguments[mixin.baseIndex];
       const innerBase = stripParens(baseArgument);
       let baseText;
       if (ts.isCallExpression(innerBase) && applied.has(innerBase)) {
         baseText = generate(innerBase);
       } else if (ts.isIdentifier(innerBase) || ts.isPropertyAccessExpression(innerBase)) {
+        if (place.kind === 'construct') {
+          const symbol = ts.isIdentifier(innerBase) && checker.getSymbolAtLocation(innerBase);
+          const declaration = symbol && (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol).valueDeclaration;
+          if (!declaration || !ts.isClassDeclaration(declaration) || !ts.isSourceFile(declaration.parent)) {
+            fail(innerBase, 'a function-local mixin needs a module-level base class');
+          }
+        }
         baseText = innerBase.getText(file);
         const type = checker.getTypeAtLocation(innerBase);
         if (!type.getConstructSignatures().length) fail(innerBase, 'the base of a mixin must be a class');
@@ -238,6 +308,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         const argument = application.arguments[index];
         let text = argument ? literalArgument(argument) : parameter.initializer ? literalArgument(parameter.initializer) : 'undefined';
         if (text === undefined && argument) {
+          if (place.kind === 'construct') fail(argument, 'a function-local mixin needs literal arguments besides the base class');
           if (!pureArgument(argument, checker)) {
             fail(argument, 'arguments of a mixin other than its base must be literals, consts, or object and array literals and arithmetic of them');
           }

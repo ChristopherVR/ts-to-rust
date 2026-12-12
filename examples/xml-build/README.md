@@ -96,6 +96,6 @@ namespace bookkeeping.
 
 - The compiler looks for compiled packages only inside the project (the tsconfig's folder), so this
   example has its own `package.json`; `run.mjs` runs `npm ci` here when `node_modules` is missing.
-- xmldom's `DOMParser` does not compile yet, so the example builds XML rather than parsing it.
+- For the reverse direction, the [parser fixture](../../test/fixtures/xmldom-parts/entry.ts) reads four OOXML parts using `DOMParser` and serializes the parsed documents.
 - A callback parameter cannot be destructured yet (`forEach(([type, target], index) => ...)`), so
   the tuple is destructured in the body.

@@ -19,6 +19,12 @@ A function typed `never` (it always throws, or loops forever) returns `Result<In
 
 ## Rest parameters
 
+A direct call to a module function, method or constructor preserves `arguments.length`. For example, `function n(x = arguments.length) { return x; }` returns zero for `n()` and one for `n(undefined)`. The count includes values from spreads into a named rest parameter. An arrow reads the count of its enclosing function. A method called through a base class receives the original count, and an explicit `super(...)` supplies its own count.
+
+A function or method can read a fixed position such as `arguments[1]` when it corresponds to a visible, unchanged parameter. An omitted optional parameter reads as `undefined`. This requires simple named parameters without defaults or a rest parameter. Writes to the arguments object, dynamic indexes and forwarding the whole object remain unsupported.
+
+Array callbacks and replacements with a known pattern can read the number of arguments JavaScript supplies even when they declare fewer parameters. For example, a function passed to `map` receives three arguments and one passed to `Array.from` receives two.
+
 Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A rest parameter may be destructured (`(...[first, second = 0]: number[])`).
 
 Function types may end with a rest parameter (`type Join = (separator: string, ...parts: string[]) => string`): the value takes the gathered array as its last parameter, so a call through it gathers its arguments (and spreads, `join('-', ...xs)`) the same way, a closure for it may declare `...parts`, and a module function with a rest parameter can be used as such a value. A closure with a rest parameter for a function type without one (`run((first, ...rest) => ...)` for `(x: number, y: number) => number`) gathers the parameters from its position on: every call through the value passes each of them, so the array has one element per parameter (none when the type has no more). It fails at conversion when a gathered parameter is optional (JavaScript would gather only the arguments a caller passes) or is not a number, string, boolean or bigint (JavaScript would share an array or object argument with the rest array). A module function with a rest parameter used as a value of a function type without one, and a function that changes its rest parameter, fail at conversion.
@@ -58,24 +64,37 @@ A parameter of a function type `(a: A) => R` takes `&mut dyn FnMut(A') -> R`, wh
 
 ### Function pointers
 
-- Module data can hold arrays and `Record<string, F>` dictionaries of module functions and non-capturing arrows as Rust `fn` pointers, called as `TABLE[i]!(x)`.
+- Module data can hold arrays of module functions and non-capturing arrows as Rust `fn` pointers, called as `TABLE[i]!(x)`.
 - A function can return a function value that captures nothing (a module function, a non-capturing arrow, or one read from such a table; optionally `undefined`) as a Rust `fn` pointer, called directly (`pick(flag)(x)`) or with `?.()`.
 
 ### Owned function values
 
 Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (in a `Func` newtype, behind a `__TsrFnN` type alias per signature; calling one may fail, so its callers return `Result`). They are used where a borrowed closure cannot be:
 
+- string-keyed dictionaries of functions, including nested dictionaries. A closure stored in a local dictionary retains its captures. Calling a missing entry raises a catchable `TypeError`.
 - class fields and record fields of function type (`assign: (a: A) => R`, `onError?: (m: string) => void`);
 - interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values; a method written in an object literal (`{ get(name) { ... } }`) that does not use `this` is such a function value, like an arrow property; an instance's members calling its methods on the shared object;
 - function parameters the body stores, returns or captures in a value;
 - functions returning a closure that captures their parameters or locals;
 - local closures used as values.
 
+A nested helper that is only called locally can borrow a function parameter from the enclosing invocation. This includes a local function declaration that passes the parameter to `String.replace`.
+
+A returned closure or a function held in a field can accept another callback. Local and exported arrows can return these closures, so a curried call such as `caller(2)(x => x + 1)` yields `3` with the definition below.
+
+```ts
+function caller(n: number) {
+  return (f: (x: number) => number) => f(n);
+}
+```
+
+An arrow returned by an instance method or getter can also capture the instance through `this`. When a class implements a callable interface property with a field or getter, the interface reads it on each access. Saving or destructuring the function keeps the value selected by that read. An implementation may ignore trailing arguments. Callers still evaluate them in order.
+
 Arrows, function expressions and module functions become owned values when stored or returned; `a || b` and `c ? f : g` of function values are owned when either side is. An owned value is lent to a function-typed parameter (`twice(q.assign, 1)` wraps it in a closure), called as `this.assign(x)`, `f(x)`, `f?.(x)` or `(f || g)(x)`, and `typeof f === 'function'` tests whether an optional one is set.
 
 ### Shared cells
 
-An owned closure holds its captures. A local it changes, or one assigned after it is made, is a shared cell (`Cell<T>`, an `Arc<Mutex<T>>`) that the function and every closure read and write in place (the cell is locked only for one read or write, never across a call), so a returned arrow can keep counting:
+An owned closure holds its captures. This also applies when a compiled helper retains a callback for a later job, such as a `setImmediate` callback. A local it changes, or one assigned after it is made, is a shared cell (`Cell<T>`, an `Arc<Mutex<T>>`) that the function and every closure read and write in place (the cell is locked only for one read or write, never across a call), so a returned arrow can keep counting:
 
 ```ts
 export function counter(): () => number {
@@ -90,7 +109,7 @@ A local closure that changes a local read between its calls, or reads one change
 
 - A shared collection, record or byte array as a cell, and collections or records changed in place after an owned closure captures them.
 - `===` on owned function values (each use of a module function as a value would be a new allocation).
-- Owned function types that take function values or change a parameter in place; owned closures using `this`; capturing a borrowed function value.
-- Storing a capturing closure in an array or map, recursion of local closures, `this` in borrowed closures other than arrows in methods, `arguments`, generic functions as values, and throwing functions in module data.
+- Owned functions that need a borrowed callback to escape, owned closures that require a dynamically bound `this`, and class field initializers capturing `this` before construction finishes.
+- Storing a capturing closure in an array or map, recursion of local closures, `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, generic functions as values, and throwing functions in module data.
 
 All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).

@@ -13,7 +13,7 @@ title: Values and control flow
 - Chained assignments `a = b = v` (`v` evaluated once) and `const x = (o.f = v)`.
 - `let x: T;` without an initializer declares a number, boolean, string or record local that TypeScript proves is assigned before it is read (a Rust `let mut x: T;`); when `T` admits `undefined` it starts as `undefined`, also an optional array or tuple (`let last: [number, number] | undefined;`). Other collections and function values still need an initializer.
 - A local that code decided away never reads is bound to `_`.
-- Discriminated unions (told apart by a string, number or boolean literal property, such as `ok: true` / `ok: false`) and `switch` statements (without fall-through), including `switch` over an optional number; a discriminant other than a local or field read is evaluated once, before the cases.
+- Discriminated unions (told apart by a string, number or boolean literal property, such as `ok: true` / `ok: false`) and `switch` statements over numbers, strings and booleans, including optional discriminants. Case expressions run until one matches. Fall-through executes later bodies without retesting. A nested `break` exits the switch, while `continue` targets the enclosing loop.
 - `for (const key in dict)` visits the keys present when the loop starts, in JavaScript's order, skipping a key deleted before the loop reaches it. `index in list` of an array-like class tests its index storage.
 
 ## Labels
@@ -49,6 +49,8 @@ The checker rejects a jump to a label that does not enclose it (and one that cro
 
 Unions of primitive kinds (`number | string`, `number | boolean`, `boolean | string`, all three, each also optional) are Rust enums: `typeof` narrows them exactly, `===` compares kind and value as JavaScript does (`1 !== '1'`, `NaN !== NaN`), and `String()`, template literals and truthiness follow the member held.
 
+A union can hold a `Buffer`, a `Uint8Array`, and either an ordinary array or a class instance alongside primitives. For example, a `Promise<string | Buffer | Uint8Array | number[]>` keeps each result distinct. When every member is a string, Buffer, Uint8Array or ordinary array, `.length` works before narrowing. It counts UTF-16 code units for strings and elements for arrays and byte views. Use `typeof` to recognize a string, `Array.isArray` for the ordinary array, and `Buffer.isBuffer` for the Buffer. An `instanceof` check can recognize the class member.
+
 A union may also have one array member (`string | readonly string[]`, `number | number[]`, also optional): a generic Rust enum (`StringOrArray<T>`) that `typeof` (`"object"`) and `Array.isArray` tell apart exactly; `Array.isArray` of a value whose type is or is not an array is constant.
 
 - A narrowed read of the array member borrows it in place; it is only read (the union owns its array).
@@ -61,6 +63,8 @@ A union may instead have one class member (`LiteElement | string`, also optional
 The object member may also be a numeric typed array (`'' | Uint8Array`, `string | Uint8Array`, also optional), held as its owned elements in the same enum: `typeof` is `"object"` for it, `Array.isArray` is `false`, and a narrowed read (`m ? m.length : 0`, also of a record field) reads the bytes.
 
 Where TypeScript types `a && b` or `a || b` of a pure `a` as such a union (`com && strToU8(com)` is `'' | Uint8Array | undefined`; `s != n || (m && c)`), the falsy `a` (or the truthy one) is kept as it is: `''`, `0`, `false` and `undefined` stay distinct. A union value also flows into a union with more members.
+
+A union can hold one plain record alongside primitive values. For example, a dictionary of `number | { size: number }` can store a counter and file metadata. Checking `typeof value === 'number'` distinguishes the counter. A record stored in the union retains its identity, so changing its fields after narrowing also changes what the original reference sees.
 
 A union may instead have a `Date` member with primitives (`Date | string | number`, also optional), an enum whose `Date` variant is the shared Date handle:
 
@@ -93,17 +97,24 @@ Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)`
 
 - `symbol.description` (`undefined` without one), `symbol.toString()` and `String(symbol)` (`Symbol(description)`), `symbol.valueOf()`.
 - `Symbol.for(key)` returns one symbol per key for the whole program (its description is the key); `Symbol.keyFor(symbol)` returns the key of a registered symbol and `undefined` for any other.
+- Well-known symbols such as `Symbol.iterator`, `Symbol.asyncIterator` and `Symbol.species` have stable identities. `Symbol.iterator.description` is `"Symbol.iterator"`, but `Symbol.for("Symbol.iterator")` creates a different symbol and `Symbol.keyFor(Symbol.iterator)` returns `undefined`.
+- [Maps and Sets](records.md#map-and-set) compare symbols by identity, including well-known and registered symbols.
 - Descriptions and registered keys are kept in tables shared by all threads for the life of the program.
 - A module constant such as `const EDGE = Symbol('edge')` can name a record field or class member, including through a named import. Use `{ [EDGE]: id }`, `type Tagged = Run & { [EDGE]?: string }`, `item[EDGE]`, or `box[EDGE]()`. Two constants with the same description name distinct properties. Record spread copies these fields and `JSON.stringify` skips them.
+- To share a fixed record field or class member, use `const EDGE = Symbol.for('edge')` with a string literal or a variable of that literal type. Constants registered with the same key refer to one property across modules and functions. A record declaring several such aliases needs the same required field type for all of them. Duplicate class fields fail at conversion.
+- For a key computed at run time, use a [symbol dictionary](records.md#dictionaries), such as `const items: Record<symbol, string> = {}; items[Symbol.for(name)] = value;`. The registry accepts computed strings and `Symbol.keyFor` retrieves the registered name.
+- A fresh function-local `Symbol()` can key a record created in that call. Declare both constants directly in the function body and access the literal through its own binding, as in `const key = Symbol(); const item = { [key]: 1 }; return item[key];`.
 - `[Symbol.iterator]()` and `[Symbol.asyncIterator]()` methods of classes make them iterable (see [Generators and iteration](generators.md)).
+- `[Symbol.match]`, `[Symbol.search]`, `[Symbol.replace]` and `[Symbol.split]` methods let a class [act as a string pattern](strings.md#custom-string-patterns).
 - Class members that decide how an instance converts, as in JavaScript (ToPrimitive):
   - `[Symbol.toPrimitive](hint: string)`, called with `"string"` by `String(x)` and template literals, `"number"` by `Number(x)`, and `"default"` when the instance is an operand of `+` with a string;
   - otherwise `toString()` and `valueOf()`: `toString()` first for a string, `valueOf()` first for a number or `+`, and Object.prototype's own (`valueOf` returns the object, so it is skipped; `toString` gives `[object Tag]`);
   - `[Symbol.toStringTag]`, a getter or readonly string field, names the `Tag` (else `Object`).
   The class (or a base class) must define the member a conversion uses: one only a subclass defines fails at conversion. These must return a string, number or boolean. An instance added to a string needs a pure other operand, because JavaScript evaluates both operands before converting either.
+- An [Array subclass](classes.md) can declare `static get [Symbol.species]() { return Array; }` to produce plain arrays.
 - `static [Symbol.hasInstance](value)` of a class or a base class decides `x instanceof Class`.
 
-Other computed keys remain unsupported, including symbols created inside a function, keys from `Symbol.for`, and keys chosen at run time. Other unsupported uses include well-known symbols as values (`Symbol.iterator` passed around), other well-known symbols as member names (`Symbol.species`, `Symbol.isConcatSpreadable`, ...), symbols as `Map` keys, symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`), and conversions of `Error` subclasses through these members. The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
+Dynamic symbol keys cannot be mixed with named fields on the same object or used to declare class members. Other unsupported uses include additional well-known symbols as member names such as `Symbol.isConcatSpreadable` and custom species constructors, symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`), and conversions of `Error` subclasses through these members. The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
 
 ## Host feature detection
 

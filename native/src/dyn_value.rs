@@ -26,6 +26,8 @@ pub mod __tsr_dyn {
         Object(Arc<RwLock<Object>>),
         /// A built-in function: its row in `BUILTINS`.
         Function(u16),
+        /// A caught built-in error, symbol or bigint behind an unknown binding.
+        Reason(Arc<Thrown>),
     }
 
     /// The own properties of a plain object, in insertion order.
@@ -95,6 +97,7 @@ pub mod __tsr_dyn {
                 Self::Array(items) => Self::Array(Arc::clone(items)),
                 Self::Object(object) => Self::Object(Arc::clone(object)),
                 Self::Function(row) => Self::Function(*row),
+                Self::Reason(reason) => Self::Reason(reason.clone()),
             }
         }
     }
@@ -116,6 +119,7 @@ pub mod __tsr_dyn {
                 Self::Text(value) => write!(f, "{:?}", String::from_utf16_lossy(value)),
                 Self::Array(_) => f.write_str("[array]"),
                 Self::Object(_) => f.write_str("[object]"),
+                Self::Reason(reason) => write!(f, "{reason}"),
                 Self::Function(row) => write!(f, "[function {}]", BUILTINS[*row as usize].3),
             }
         }
@@ -158,7 +162,7 @@ pub mod __tsr_dyn {
 
     /// The longest array the runtime stores densely: a write past it (which would make
     /// JavaScript keep a sparse array) panics.
-    const DENSE_LIMIT: usize = 1 << 26;
+    pub(super) const DENSE_LIMIT: usize = 1 << 26;
 
     /// The built-in functions of the prototypes: the prototype holding the property, its key,
     /// and the function's owner (`""` for a constructor), name and `length`. Generated from
@@ -291,7 +295,7 @@ pub mod __tsr_dyn {
             Value::Text(_) => &["String", "Object"],
             Value::Number(_) => &["Number", "Object"],
             Value::Bool(_) => &["Boolean", "Object"],
-            Value::Object(_) => &["Object"],
+            Value::Object(_) | Value::Reason(_) => &["Object"],
             Value::Undefined | Value::Null | Value::Function(_) => &[],
         }
     }
@@ -324,6 +328,58 @@ pub mod __tsr_dyn {
     }
 
     type Thrown = super::__tsr_error::Error;
+
+    // Keep the shared handle in the exception. In particular, converting an
+    // array to text at throw time would both lose changes and run too early.
+    pub fn into_reason(value: Value) -> Thrown {
+        use super::__tsr_error::Primitive;
+        match value {
+            Value::Undefined => Thrown::primitive(Primitive::Undefined, units("undefined")),
+            Value::Null => Thrown::primitive(Primitive::Null, units("null")),
+            Value::Bool(b) => Thrown::primitive(Primitive::Boolean(b), units(if b { "true" } else { "false" })),
+            Value::Number(n) => Thrown::primitive(Primitive::Number(n), number_text(n)),
+            Value::Text(s) => Thrown::primitive(Primitive::String, s),
+            Value::Reason(reason) => (*reason).clone(),
+            other => Thrown::object(Vec::new(), Vec::new(), other),
+        }
+    }
+
+    pub fn data(reason: &Thrown) -> Option<&Value> {
+        reason.value.as_deref()?.downcast_ref::<Value>()
+    }
+
+    pub fn is_error(reason: &Thrown) -> bool {
+        reason.reason().is_none() && data(reason).is_none()
+    }
+
+    pub fn same_reason(left: &Thrown, right: &Thrown) -> bool {
+        match (data(left), data(right)) {
+            (Some(a), Some(b)) => a == b,
+            _ => left.same_reason(right),
+        }
+    }
+
+    pub fn reason_value(reason: &Thrown) -> Value {
+        use super::__tsr_error::Primitive;
+        if let Some(value) = data(reason) { return value.clone(); }
+        match reason.reason() {
+            Some(Primitive::Undefined) => Value::Undefined,
+            Some(Primitive::Null) => Value::Null,
+            Some(Primitive::Boolean(b)) => Value::Bool(*b),
+            Some(Primitive::Number(n)) => Value::Number(*n),
+            Some(Primitive::String) => Value::Text(reason.message.clone()),
+            Some(Primitive::BigInt | Primitive::Symbol(_)) | None => Value::Reason(Arc::new(reason.clone())),
+        }
+    }
+
+    impl Value {
+        pub fn reason_field(&self, name: &str) -> Option<Vec<u16>> {
+            match self.get(&units(name)).ok()? {
+                Self::Text(text) => Some(text),
+                _ => None,
+            }
+        }
+    }
 
     /// A `TypeError` with V8's message.
     fn type_error(message: Vec<u16>) -> Thrown {
@@ -404,6 +460,26 @@ pub mod __tsr_dyn {
             Self::Object(Arc::new(RwLock::new(object)))
         }
 
+        /// Refresh an existing interop handle without replacing its identity.
+        pub(super) fn replace_entries(&self, length: usize, entries: Vec<(Vec<u16>, Value)>) {
+            match self {
+                Self::Array(items) => {
+                    dense(length);
+                    let mut slots = vec![None; length];
+                    for (key, item) in entries {
+                        slots[array_index(&key).expect("validated array index") as usize] = Some(item);
+                    }
+                    *write(items) = slots;
+                }
+                Self::Object(object) => {
+                    let mut next = Object::default();
+                    for (key, item) in entries { next.insert(&key, item); }
+                    *write(object) = next;
+                }
+                _ => unreachable!(),
+            }
+        }
+
         /// `typeof value`.
         pub fn type_of(&self) -> &'static str {
             match self {
@@ -413,6 +489,11 @@ pub mod __tsr_dyn {
                 Self::Number(_) => "number",
                 Self::Text(_) => "string",
                 Self::Function(_) => "function",
+                Self::Reason(reason) => match reason.reason() {
+                    Some(super::__tsr_error::Primitive::BigInt) => "bigint",
+                    Some(super::__tsr_error::Primitive::Symbol(_)) => "symbol",
+                    _ => "object",
+                },
             }
         }
 
@@ -446,6 +527,7 @@ pub mod __tsr_dyn {
                 Self::Number(value) => *value != 0.0 && !value.is_nan(),
                 Self::Text(value) => !value.is_empty(),
                 Self::Array(_) | Self::Object(_) | Self::Function(_) => true,
+                Self::Reason(reason) => self.type_of() != "bigint" || !is(&reason.message, "0"),
             }
         }
 
@@ -459,6 +541,7 @@ pub mod __tsr_dyn {
                 (Self::Text(a), Self::Text(b)) => a == b,
                 (Self::Array(a), Self::Array(b)) => Arc::ptr_eq(a, b),
                 (Self::Object(a), Self::Object(b)) => Arc::ptr_eq(a, b),
+                (Self::Reason(a), Self::Reason(b)) => a.same_reason(b),
                 (Self::Function(a), Self::Function(b)) => {
                     let (a, b) = (BUILTINS[*a as usize], BUILTINS[*b as usize]);
                     a.2 == b.2 && a.3 == b.3
@@ -528,6 +611,12 @@ pub mod __tsr_dyn {
                         return Ok(Value::Number(text.len() as f64));
                     }
                 }
+                Self::Reason(reason) => {
+                    if reason.reason().is_none() {
+                        if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
+                        if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
+                    }
+                }
                 Self::Function(row) => {
                     let row = BUILTINS[*row as usize];
                     if is(key, "name") {
@@ -580,7 +669,7 @@ pub mod __tsr_dyn {
                         unsupported("setting the named property", key);
                     }
                 }
-                Self::Function(_) => unsupported("setting the property", key),
+                Self::Function(_) | Self::Reason(_) => unsupported("setting the property", key),
                 Self::Undefined | Self::Null => {
                     return Err(type_error(joined(&[
                         &units("Cannot set properties of "),
@@ -649,7 +738,7 @@ pub mod __tsr_dyn {
                     }
                     Ok(true)
                 }
-                Self::Function(_) => unsupported("deleting the property", key),
+                Self::Function(_) | Self::Reason(_) => unsupported("deleting the property", key),
                 _ => Ok(true),
             }
         }
@@ -658,6 +747,7 @@ pub mod __tsr_dyn {
         pub fn has(&self, key: &[u16]) -> Result<bool, Thrown> {
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
+                Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack"),
                 _ => {
                     return Err(type_error(joined(&[
                         &units("Cannot use 'in' operator to search for '"),
@@ -682,6 +772,7 @@ pub mod __tsr_dyn {
                         || is(key, "length")
                 }
                 Self::Text(text) => self.text_own(text, key),
+                Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || is(key, "message") && !reason.message.is_empty()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }
@@ -782,7 +873,7 @@ pub mod __tsr_dyn {
                     .map(|(index, &unit)| (number_text(index as f64), Value::Text(::std::vec![unit])))
                     .collect(),
                 Self::Undefined | Self::Null => return Err(not_object()),
-                Self::Bool(_) | Self::Number(_) | Self::Function(_) => Vec::new(),
+                Self::Bool(_) | Self::Number(_) | Self::Function(_) | Self::Reason(_) => Vec::new(),
             })
         }
 
@@ -985,6 +1076,7 @@ pub mod __tsr_dyn {
         fn primitive_text(&self) -> Vec<u16> {
             match self {
                 Self::Undefined => units("undefined"),
+                Self::Reason(reason) => super::__tsr_error::text(&reason.name, &reason.message),
                 Self::Null => units("null"),
                 Self::Bool(value) => units(if *value { "true" } else { "false" }),
                 Self::Number(value) => number_text(*value),
@@ -1050,7 +1142,8 @@ pub mod __tsr_dyn {
                 Self::Number(value) => *value,
                 Self::Text(value) => to_number(value),
                 Self::Object(_) => to_number(&self.object_primitive()?),
-                Self::Array(_) | Self::Function(_) => to_number(&self.to_text()?),
+                Self::Reason(_) if self.type_of() == "symbol" => return Err(type_error(units("Cannot convert a Symbol value to a number"))),
+                Self::Reason(_) | Self::Array(_) | Self::Function(_) => to_number(&self.to_text()?),
             })
         }
 
@@ -1189,6 +1282,11 @@ pub mod __tsr_dyn {
             };
             match &value {
                 Value::Undefined | Value::Function(_) => return Ok(false),
+                Value::Reason(reason) => match reason.reason() {
+                    Some(super::__tsr_error::Primitive::Symbol(_)) => return Ok(false),
+                    Some(super::__tsr_error::Primitive::BigInt) => return Err(type_error(units("Do not know how to serialize a BigInt"))),
+                    _ => self.out.extend(units("{}")),
+                },
                 Value::Null => self.out.extend(units("null")),
                 Value::Bool(value) => self.out.extend(units(if *value { "true" } else { "false" })),
                 Value::Number(value) => {

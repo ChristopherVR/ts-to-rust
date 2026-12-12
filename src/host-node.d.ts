@@ -2,6 +2,28 @@
 // docs/language/host-apis.md), added to a program that has no `@types/node`. They declare only
 // what compiled code supports, so anything else is a type error.
 
+interface Buffer extends Uint8Array<ArrayBuffer> {
+  toString(encoding?: string, start?: number, end?: number): string;
+  slice(start?: number, end?: number): Buffer;
+  subarray(start?: number, end?: number): Buffer;
+}
+interface BufferConstructor {
+  alloc(size: number, fill?: number | string | Buffer, encoding?: string): Buffer;
+  concat(list: readonly Buffer[], totalLength?: number): Buffer;
+  byteLength(input: string | Buffer, encoding?: string): number;
+  from(input: string | ArrayLike<number>, encoding?: string): Buffer;
+  isBuffer(value: unknown): value is Buffer;
+  isEncoding(encoding: string): boolean;
+}
+declare var Buffer: BufferConstructor;
+declare module 'buffer' {
+  export type Buffer = globalThis.Buffer;
+  export const Buffer: BufferConstructor;
+}
+declare module 'node:buffer' {
+  export { Buffer } from 'buffer';
+}
+
 /** Node.js's `process`: the members compiled code provides. */
 interface NodeProcess {
   readonly argv: string[];
@@ -29,8 +51,11 @@ interface NodeProcess {
 declare var process: NodeProcess;
 
 /** Runs the callback in the event loop's check phase (see docs/language/async.md); returns its id. */
-declare function setImmediate(callback: () => void): number;
+declare function setImmediate<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, ...args: Args): number;
 declare function clearImmediate(id: number | undefined): void;
+/** Give timer callbacks the types of their extra arguments, which the DOM declares as any. */
+declare function setTimeout<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): number;
+declare function setInterval<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): number;
 
 declare module 'node:fs' {
   /** The file's bytes. */

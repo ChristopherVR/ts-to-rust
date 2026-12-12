@@ -2,10 +2,17 @@
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 pub mod __tsr_date {
     //! JavaScript `Date` objects as V8 implements them: a shared, mutable time value (ms since
-    //! the epoch, or NaN) behind an `Arc<RwLock<f64>>` handle, compared by identity.
+    //! the epoch, or NaN) behind an `Arc<DateValue>` handle, compared by identity.
     //! Local operations use the host time zone in `__tsr_host_localtime`.
 
-    pub struct Date(::std::sync::Arc<::std::sync::RwLock<f64>>);
+    pub struct Date(::std::sync::Arc<DateValue>);
+
+    struct DateValue {
+        // Module initializers run lazily. A module-level copy must see the
+        // initial value even if a setter ran before the copy's first use.
+        initial: f64,
+        time: ::std::sync::RwLock<f64>,
+    }
 
     const MS_PER_DAY: f64 = 86_400_000.0;
     const MAX_TIME: f64 = 8.64e15;
@@ -13,7 +20,8 @@ pub mod __tsr_date {
     impl Date {
         /// `new Date(value)` of a number: the clipped time value.
         pub fn new(time: f64) -> Self {
-            Self(::std::sync::Arc::new(::std::sync::RwLock::new(time_clip(time))))
+            let initial = time_clip(time);
+            Self(::std::sync::Arc::new(DateValue { initial, time: ::std::sync::RwLock::new(initial) }))
         }
 
         /// `new Date()`: the current time.
@@ -26,6 +34,10 @@ pub mod __tsr_date {
             Self::new(self.time())
         }
 
+        pub fn copy_initial(&self) -> Self {
+            Self::new(self.0.initial)
+        }
+
         /// Even an invalid Date is an object. Calling this method evaluates the receiver.
         pub fn is_truthy(&self) -> bool {
             true
@@ -33,19 +45,22 @@ pub mod __tsr_date {
 
         /// `getTime()` and `valueOf()`.
         pub fn time(&self) -> f64 {
-            *self.0.read().unwrap_or_else(::std::sync::PoisonError::into_inner)
+            *self.0.time.read().unwrap_or_else(::std::sync::PoisonError::into_inner)
         }
 
         fn store(&self, time: f64) -> f64 {
             let time = time_clip(time);
-            *self.0.write().unwrap_or_else(::std::sync::PoisonError::into_inner) = time;
+            *self.0.time.write().unwrap_or_else(::std::sync::PoisonError::into_inner) = time;
             time
         }
 
         /// The UTC fields of the time value: `[year, month, date, hours, minutes, seconds,
         /// milliseconds, weekday]`, all NaN for an invalid date.
         fn fields(&self) -> [f64; 8] {
-            let time = self.time();
+            Self::fields_at(self.time())
+        }
+
+        pub fn fields_at(time: f64) -> [f64; 8] {
             if time.is_nan() {
                 return [f64::NAN; 8];
             }
@@ -183,9 +198,14 @@ pub mod __tsr_date {
 
         /// `toISOString()`: a RangeError (a panic here) for an invalid date.
         pub fn to_iso_string(&self) -> ::std::vec::Vec<u16> {
+            self.to_json().expect("RangeError: Invalid time value")
+        }
+
+        /// `toJSON()` takes one snapshot, including when used by JSON.stringify.
+        pub fn to_json(&self) -> Option<::std::vec::Vec<u16>> {
             let [year, month, date, hours, minutes, seconds, ms, _] = self.fields();
             if year.is_nan() {
-                ::core::panic!("RangeError: Invalid time value");
+                return None;
             }
             let year = year as i64;
             let year = if (0..=9999).contains(&year) {
@@ -195,7 +215,7 @@ pub mod __tsr_date {
             } else {
                 format!("+{year:06}")
             };
-            format!(
+            Some(format!(
                 "{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
                 month as i64 + 1,
                 date as i64,
@@ -205,8 +225,73 @@ pub mod __tsr_date {
                 ms as i64
             )
             .encode_utf16()
-            .collect()
+            .collect())
         }
+
+        pub fn to_json_with_key<T>(&self, _key: T) -> Option<::std::vec::Vec<u16>> {
+            self.to_json()
+        }
+    }
+
+    /// A resolved DateTimeFormat field or separator. Names depend on the locale and style.
+    pub enum Part {
+        Literal(&'static str),
+        Year(bool),
+        Month(bool),
+        Day(bool),
+        H11(bool),
+        H12(bool),
+        H23(bool),
+        H24(bool),
+        Minute(bool),
+        Second(bool),
+        Fraction(u32),
+        MonthName(&'static [&'static str; 12]),
+        Weekday(&'static [&'static str; 7]),
+        Period(&'static [&'static str; 2]),
+        Era(&'static [&'static str; 2]),
+    }
+
+    pub fn format_locale(time: f64, parts: &[Part]) -> Vec<u16> {
+        use ::std::fmt::Write;
+        if time.is_nan() {
+            return "Invalid Date".encode_utf16().collect();
+        }
+        let [year, month, day, hour, minute, second, ms, weekday] =
+            Date::fields_at(time).map(|n| n as i64);
+        // ISO year 0 is 1 BC, ISO year -1 is 2 BC.
+        let era_year = if year > 0 { year } else { 1 - year };
+        let mut out = String::new();
+        for part in parts {
+            let mut number = |n: i64, two| {
+                if two {
+                    write!(out, "{n:02}").unwrap();
+                } else {
+                    write!(out, "{n}").unwrap();
+                }
+            };
+            match *part {
+                Part::Literal(text) => out.push_str(text),
+                Part::Year(two) => number(if two { era_year % 100 } else { era_year }, two),
+                Part::Month(two) => number(month + 1, two),
+                Part::Day(two) => number(day, two),
+                Part::H11(two) => number(hour % 12, two),
+                Part::H12(two) => number((hour + 11) % 12 + 1, two),
+                Part::H23(two) => number(hour, two),
+                Part::H24(two) => number((hour + 23) % 24 + 1, two),
+                Part::Minute(two) => number(minute, two),
+                Part::Second(two) => number(second, two),
+                Part::Fraction(digits) => {
+                    let fraction = ms / 10_i64.pow(3 - digits);
+                    write!(out, "{fraction:0width$}", width = digits as usize).unwrap();
+                }
+                Part::MonthName(names) => out.push_str(names[month as usize]),
+                Part::Weekday(names) => out.push_str(names[weekday as usize]),
+                Part::Period(names) => out.push_str(names[usize::from(hour >= 12)]),
+                Part::Era(names) => out.push_str(names[usize::from(year > 0)]),
+            }
+        }
+        out.encode_utf16().collect()
     }
 
     pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -248,7 +333,7 @@ pub mod __tsr_date {
         }
     }
 
-    /// TimeClip: NaN outside ±8.64e15 ms, else the integral part (as +0 for zeros).
+    /// TimeClip: NaN outside Ã‚Â±8.64e15 ms, else the integral part (as +0 for zeros).
     pub fn time_clip(time: f64) -> f64 {
         if (-MAX_TIME..=MAX_TIME).contains(&time) {
             integer(time) + 0.0
@@ -270,7 +355,7 @@ pub mod __tsr_date {
             + integer(ms)
     }
 
-    /// V8's MakeDay: years beyond ±1,000,000 and months beyond ±10,000,000 are NaN.
+    /// V8's MakeDay: years beyond Ã‚Â±1,000,000 and months beyond Ã‚Â±10,000,000 are NaN.
     pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
         if !((-1_000_000.0..=1_000_000.0).contains(&year)
             && (-10_000_000.0..=10_000_000.0).contains(&month)
@@ -417,17 +502,13 @@ pub mod __tsr_date {
         /// A whole word equal (ignoring case) to `letter`. V8's scanner reads a word as a run
         /// of code units from `A` up that are not white space.
         fn letter(&mut self, letter: u8) -> bool {
-            let is_word = |unit: u16| {
-                unit >= 0x41
-                    && !matches!(
-                        unit,
-                        0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F
-                            | 0x3000 | 0xFEFF
-                    )
-            };
             match self.peek() {
                 Some(unit) if unit < 0x80 && (unit as u8).to_ascii_lowercase() == letter => {
-                    if self.text.get(self.at + 1).is_some_and(|next| is_word(*next)) {
+                    if self
+                        .text
+                        .get(self.at + 1)
+                        .is_some_and(|next| word_unit(*next))
+                    {
                         return false;
                     }
                     self.at += 1;
@@ -460,71 +541,293 @@ pub mod __tsr_date {
         }
     }
 
-    /// Why a string is not the ISO format: invalid (NaN), or another format that V8's legacy
-    /// parser would read.
-    enum Failure {
-        Invalid,
-        Legacy,
+    type Parsed = ([i64; 7], Option<i64>);
+
+    fn word_unit(unit: u16) -> bool {
+        unit >= 0x41
+            && !matches!(
+                unit,
+                0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 | 0xFEFF
+            )
     }
 
-    /// V8's ES5 date-time parser: `[year, month, day, hours, minutes, seconds, ms]` and the
-    /// offset in seconds (`None` for local time).
-    fn parse_iso(text: &[u16]) -> Result<([i64; 7], Option<i64>), Failure> {
+    impl Scanner<'_> {
+        /// Month names use only a three-letter prefix. All other keywords have to
+        /// match the entire word. Never allocate in proportion to a word's length.
+        fn word(&mut self) -> ([u8; 3], usize) {
+            let start = self.at;
+            let mut prefix = [0; 3];
+            while let Some(unit) = self.peek().filter(|unit| word_unit(*unit)) {
+                if let Some(slot) = prefix.get_mut(self.at - start) {
+                    *slot = u8::try_from(unit).unwrap_or(255).to_ascii_lowercase();
+                }
+                self.at += 1;
+            }
+            (prefix, self.at - start)
+        }
+
+        fn skip_comment(&mut self) {
+            let mut depth = 1usize;
+            while let Some(ch) = self.peek() {
+                self.at += 1;
+                if ch == u16::from(b'(') {
+                    depth += 1;
+                } else if ch == u16::from(b')') {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A numeric zone may be a single token (+5, -0430) or an hour with a
+    /// separate minute token (+5:30). A named zone already has both parts.
+    struct Zone {
+        sign: i64,
+        hours: i64,
+        minutes: Option<i64>,
+    }
+
+    impl Zone {
+        fn named(word: &[u8]) -> Option<Self> {
+            let hours = match word {
+                b"ut" | b"utc" | b"gmt" | b"z" => 0,
+                b"edt" => 4,
+                b"est" | b"cdt" => 5,
+                b"cst" | b"mdt" => 6,
+                b"mst" | b"pdt" => 7,
+                b"pst" => 8,
+                _ => return None,
+            };
+            Some(Self {
+                sign: -1,
+                hours,
+                minutes: Some(0),
+            })
+        }
+
+        fn numeric(scanner: &mut Scanner<'_>, sign: i64) -> Option<Self> {
+            let Number { value, length } = scanner.number().unwrap_or(Number {
+                value: 0,
+                length: 0,
+            });
+            let (hours, minutes) = if scanner.symbol(b':') {
+                (value, None)
+            } else {
+                match length {
+                    1 | 2 => (value, Some(0)),
+                    3 | 4 => (value / 100, Some(value % 100)),
+                    _ => return None,
+                }
+            };
+            Some(Self {
+                sign,
+                hours,
+                minutes,
+            })
+        }
+
+        fn seconds(self) -> Option<i64> {
+            // Node's legacy offset arithmetic uses an unsigned 32-bit intermediate,
+            // then requires the magnitude to fit a positive small integer.
+            let seconds = (self.hours * 3600 + self.minutes.unwrap_or(0) * 60) as u32;
+            (seconds <= i32::MAX as u32).then_some(self.sign * i64::from(seconds))
+        }
+    }
+
+    /// Continue from the prefix already accepted by the ISO parser. In this grammar
+    /// the meaning of a number depends on the unfinished clock or zone before it.
+    fn legacy(mut scanner: Scanner<'_>, prefix: &[i64]) -> Option<Parsed> {
+        let mut calendar = [1; 3];
+        calendar[..prefix.len()].copy_from_slice(prefix);
+        let mut dates = prefix.len();
+        let mut month_name = None;
+        let mut clock = [0; 4];
+        let mut times = 0;
+        let mut period = None;
+        let mut zone: Option<Zone> = None;
+
+        while let Some(ch) = scanner.peek() {
+            let seen = dates != 0 || times != 0;
+            if let Some(Number { value: n, .. }) = scanner.number() {
+                if scanner.symbol(b':') {
+                    *clock.get_mut(times)? = n;
+                    times += 1;
+                    if scanner.symbol(b':') {
+                        if times != 1 {
+                            return None;
+                        }
+                        times += 1;
+                    } else {
+                        scanner.symbol(b'.');
+                    }
+                    continue;
+                }
+                let in_clock = match times {
+                    1 | 2 => n < 60,
+                    3 => n < 1000,
+                    _ => false,
+                };
+                if scanner.symbol(b'.') && in_clock {
+                    clock[times] = n;
+                    let ms = milliseconds(scanner.number()?);
+                    if times < 3 {
+                        clock[times + 1] = ms;
+                    }
+                    times = 4;
+                } else if let Some(z) = zone.as_mut().filter(|z| z.minutes.is_none() && n < 60) {
+                    z.minutes = Some(n);
+                } else if in_clock {
+                    clock[times] = n;
+                    times = 4;
+                    if let Some(next) = scanner.peek() {
+                        // A completed clock may touch a sign or Z, but other words
+                        // (including AM or PM) need a space first.
+                        if scanner.letter(b'z') {
+                            zone = Zone::named(b"z");
+                        } else if !(matches!(next, 9..=13 | 32)
+                            || (next >= 0x41 && !word_unit(next))
+                            || next == u16::from(b'+')
+                            || next == u16::from(b'-'))
+                        {
+                            return None;
+                        }
+                    }
+                } else {
+                    *calendar.get_mut(dates)? = n;
+                    dates += 1;
+                    scanner.symbol(b'-');
+                }
+            } else if word_unit(ch) {
+                let (prefix, length) = scanner.word();
+                if let Some(index) = MONTHS
+                    .iter()
+                    .position(|name| name.as_bytes().eq_ignore_ascii_case(&prefix))
+                {
+                    month_name = Some(index as i64 + 1);
+                    scanner.symbol(b'-');
+                    continue;
+                }
+                let word = if length <= 3 { &prefix[..length] } else { &[] };
+                if times != 0 && matches!(word, b"am" | b"pm") {
+                    period = Some(if word == b"pm" { 12 } else { 0 });
+                } else if seen {
+                    zone = Some(Zone::named(word)?);
+                } else if scanner
+                    .peek()
+                    .is_some_and(|next| (0x30..=0x39).contains(&next))
+                {
+                    return None;
+                }
+            } else {
+                scanner.at += 1;
+                if ch == u16::from(b'(') {
+                    scanner.skip_comment();
+                } else if (ch == u16::from(b'+') || ch == u16::from(b'-'))
+                    && (times != 0
+                        || zone
+                            .as_ref()
+                            .is_some_and(|z| z.hours == 0 && z.minutes == Some(0)))
+                {
+                    zone = Some(Zone::numeric(
+                        &mut scanner,
+                        if ch == u16::from(b'-') { -1 } else { 1 },
+                    )?);
+                } else if seen && [b')', b'+', b'-'].map(u16::from).contains(&ch) {
+                    return None;
+                }
+            }
+        }
+
+        if dates == 0 {
+            return None;
+        }
+        let [first, second, third] = calendar;
+        let day_first = (1..=31).contains(&first);
+        let (mut year, month, day) = match (month_name, day_first) {
+            (Some(month), true) => (second, month, first),
+            (Some(month), false) => (first, month, second),
+            (None, true) => (third, first, second),
+            (None, false) => (first, second, third),
+        };
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        year += match year {
+            0..=49 => 2000,
+            50..=99 => 1900,
+            _ => 0,
+        };
+        let [mut h, m, s, ms] = clock;
+        if let Some(base) = period {
+            if h > 12 {
+                return None;
+            }
+            h = h % 12 + base;
+        }
+        if h > 24 || m > 59 || s > 59 || ms > 999 || (h == 24 && m + s + ms != 0) {
+            return None;
+        }
+        let offset = match zone {
+            Some(z) => Some(z.seconds()?),
+            None => None,
+        };
+        Some(([year, month, day, h, m, s, ms], offset))
+    }
+
+    /// ISO date-only forms use UTC. Once a T separator has been accepted, a
+    /// malformed ISO time is invalid and cannot fall back to the legacy grammar.
+    fn parse_fields(text: &[u16]) -> Option<Parsed> {
         let mut scanner = Scanner { text, at: 0 };
         let mut fields = [0, 1, 1, 0, 0, 0, 0];
-        if scanner.peek() == Some(u16::from(b'+')) || scanner.peek() == Some(u16::from(b'-')) {
-            let negative = scanner.peek() == Some(u16::from(b'-'));
-            scanner.at += 1;
-            let year = scanner.fixed(6).ok_or(Failure::Legacy)?;
-            if negative && year == 0 {
-                return Err(Failure::Legacy);
-            }
-            fields[0] = if negative { -year } else { year };
-        } else {
-            fields[0] = scanner.fixed(4).ok_or(Failure::Legacy)?;
+        let negative = scanner.symbol(b'-');
+        let signed = negative || scanner.symbol(b'+');
+        let Some(year) = scanner.fixed(if signed { 6 } else { 4 }) else {
+            return legacy(scanner, &[]);
+        };
+        if negative && year == 0 {
+            return legacy(scanner, &[]);
         }
-        if scanner.symbol(b'-') {
-            fields[1] = scanner
-                .fixed(2)
-                .filter(|month| (1..=12).contains(month))
-                .ok_or(Failure::Legacy)?;
-            if scanner.symbol(b'-') {
-                fields[2] = scanner
-                    .fixed(2)
-                    .filter(|day| (1..=31).contains(day))
-                    .ok_or(Failure::Legacy)?;
+        fields[0] = if negative { -year } else { year };
+        let mut count = 1;
+        for limit in [12, 31] {
+            if !scanner.symbol(b'-') {
+                break;
             }
+            let start = scanner.at;
+            let Some(value) = scanner.fixed(2).filter(|n| (1..=limit).contains(n)) else {
+                scanner.at = start;
+                return legacy(scanner, &fields[..count]);
+            };
+            fields[count] = value;
+            count += 1;
         }
         if !scanner.letter(b't') {
             return if scanner.end() {
-                Ok((fields, Some(0)))
+                Some((fields, Some(0)))
             } else {
-                Err(Failure::Legacy)
+                legacy(scanner, &fields[..count])
             };
         }
-        let hours = scanner
-            .fixed(2)
-            .filter(|hours| (0..=24).contains(hours))
-            .ok_or(Failure::Invalid)?;
+        let hours = scanner.fixed(2).filter(|hours| (0..=24).contains(hours))?;
         let midnight = hours == 24;
         fields[3] = hours;
         if !scanner.symbol(b':') {
-            return Err(Failure::Invalid);
+            return None;
         }
         fields[4] = scanner
             .fixed(2)
-            .filter(|minutes| (0..=59).contains(minutes) && !(midnight && *minutes > 0))
-            .ok_or(Failure::Invalid)?;
+            .filter(|minutes| (0..=59).contains(minutes) && !(midnight && *minutes > 0))?;
         if scanner.symbol(b':') {
             fields[5] = scanner
                 .fixed(2)
-                .filter(|seconds| (0..=59).contains(seconds) && !(midnight && *seconds > 0))
-                .ok_or(Failure::Invalid)?;
+                .filter(|seconds| (0..=59).contains(seconds) && !(midnight && *seconds > 0))?;
             if scanner.symbol(b'.') {
                 let fraction = scanner
                     .number()
-                    .filter(|fraction| !(midnight && fraction.value > 0))
-                    .ok_or(Failure::Invalid)?;
+                    .filter(|fraction| !(midnight && fraction.value > 0))?;
                 fields[6] = milliseconds(fraction);
             }
         }
@@ -533,34 +836,42 @@ pub mod __tsr_date {
             offset = Some(0);
         } else if scanner.peek() == Some(u16::from(b'+')) || scanner.peek() == Some(u16::from(b'-'))
         {
-            let sign = if scanner.peek() == Some(u16::from(b'+')) { 1 } else { -1 };
+            let sign = if scanner.peek() == Some(u16::from(b'+')) {
+                1
+            } else {
+                -1
+            };
             scanner.at += 1;
             let (hours, minutes) = if let Some(both) = scanner.fixed(4) {
                 (both / 100, both % 100)
             } else {
-                let hours = scanner.fixed(2).ok_or(Failure::Invalid)?;
+                let hours = scanner.fixed(2)?;
                 if !scanner.symbol(b':') {
-                    return Err(Failure::Invalid);
+                    return None;
                 }
-                (hours, scanner.fixed(2).ok_or(Failure::Invalid)?)
+                (hours, scanner.fixed(2)?)
             };
             if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) {
-                return Err(Failure::Invalid);
+                return None;
             }
             offset = Some(sign * (hours * 3600 + minutes * 60));
         }
         if !scanner.end() {
-            return Err(Failure::Invalid);
+            return None;
         }
-        Ok((fields, offset))
+        Some((fields, offset))
     }
 
-    /// `Date.parse(text)` of the ISO formats of the Date Time String Format, as V8 reads them.
-    /// Only date-times without offsets require the host's time zone.
+    /// V8 stops scanning a date at the first NUL code unit.
     pub fn parse(text: &[u16], local_to_utc: fn(f64) -> f64) -> f64 {
-        match parse_iso(text) {
-            Ok((fields, offset)) => {
-                let [year, month, day, hours, minutes, seconds, ms] = fields.map(|field| field as f64);
+        let end = text
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(text.len());
+        match parse_fields(&text[..end]) {
+            Some((fields, offset)) => {
+                let [year, month, day, hours, minutes, seconds, ms] =
+                    fields.map(|field| field as f64);
                 let date = make_date(
                     make_day(year, month - 1.0, day),
                     make_time(hours, minutes, seconds, ms),
@@ -570,11 +881,7 @@ pub mod __tsr_date {
                     None => local_to_utc(date),
                 }
             }
-            Err(Failure::Invalid) => f64::NAN,
-            Err(Failure::Legacy) => ::core::panic!(
-                "unsupported Date string {:?}: only the ISO date-time format is supported",
-                String::from_utf16_lossy(text)
-            ),
+            None => f64::NAN,
         }
     }
 }

@@ -165,7 +165,7 @@ pub fn analyze(text: ::std::vec::Vec<::core::primitive::u16>, limit: f64) -> ::s
     }
     let width: f64 = {
     let mut __tsr_acc_1: f64 = f64::NEG_INFINITY;
-    for __tsr_item_1 in {
+    for &__tsr_item_1 in {
     let mut __tsr_out_4: ::std::vec::Vec<f64> = ::std::vec::Vec::new();
     for __tsr_item_4 in text_stats_top_words(&stats, limit).as_slice().iter() {
             let entry = __tsr_item_4;
@@ -175,7 +175,7 @@ pub fn analyze(text: ::std::vec::Vec<::core::primitive::u16>, limit: f64) -> ::s
             __tsr_out_4.push(__tsr_value_4);
         }
     __tsr_out_4
-}.as_slice().iter().copied() {
+}.as_slice().iter() {
             let __tsr_item = __tsr_item_1;
             let __tsr_extremum: f64 = __tsr_acc_1;
             let __tsr_value_1: f64 = {
@@ -2588,7 +2588,7 @@ pub mod __tsr_map {
         }
     }
 
-    /// A key JavaScript compares with SameValueZero: a number, string or boolean.
+    /// A key JavaScript compares with SameValueZero.
     pub trait Key: Clone {
         /// What lookups take: the key itself, or a string's UTF-16 code units.
         type Query: ?Sized;
@@ -2634,22 +2634,26 @@ pub mod __tsr_map {
         }
     }
 
-    impl Key for bool {
-        type Query = bool;
-        type Slot = bool;
-        fn slot(&self) -> bool {
+    /// Booleans and symbols are already their own hashed form.
+    pub trait IdentityKey: Copy + Eq + Hash {}
+    impl IdentityKey for bool {}
+
+    impl<T: IdentityKey> Key for T {
+        type Query = T;
+        type Slot = T;
+        fn slot(&self) -> T {
             *self
         }
-        fn query(&self) -> &bool {
+        fn query(&self) -> &T {
             self
         }
-        fn find(index: &Index<bool>, key: &bool) -> Option<usize> {
+        fn find(index: &Index<T>, key: &T) -> Option<usize> {
             index.get(key).copied()
         }
-        fn take(index: &mut Index<bool>, key: &bool) -> Option<usize> {
+        fn take(index: &mut Index<T>, key: &T) -> Option<usize> {
             index.remove(key)
         }
-        fn normalized(self) -> bool {
+        fn normalized(self) -> T {
             self
         }
     }

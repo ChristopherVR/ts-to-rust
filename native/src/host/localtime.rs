@@ -137,10 +137,11 @@ pub mod __tsr_host_localtime {
     /// The zone of an ID given to ICU's `TimeZone::createTimeZone`: a system zone or a custom
     /// `GMT` zone, and otherwise `Etc/Unknown`, which is UTC.
     fn named(id: &str) -> Zone {
-        if let Some(offset) = custom(id) {
-            return Zone::Fixed(offset);
+        // GMT+0 and GMT-0 are IANA links with a different display name from custom zones.
+        if let Some(zone) = system_zone(id) {
+            return Zone::Named(zone);
         }
-        system_zone(id).map_or(Zone::Fixed(0), Zone::Named)
+        Zone::Fixed(custom(id).unwrap_or(0))
     }
 
     fn zone() -> &'static Zone {
@@ -507,18 +508,32 @@ pub mod __tsr_host_localtime {
         }
     }
 
+    fn named_offset(zone: &::jiff::tz::TimeZone, time: i64) -> i64 {
+        let second = in_range(time).div_euclid(1000);
+        let Ok(timestamp) = ::jiff::Timestamp::from_second(second) else {
+            ::std::panic!("a time outside the time zone database's range")
+        };
+        i64::from(zone.to_offset(timestamp).seconds()) * 1000
+    }
+
     /// The zone's offset (ms) at a UTC time value: V8's LocalOffsetInMs(time, is_utc).
     fn offset_at_utc(time: i64) -> i64 {
         match zone() {
             Zone::Fixed(offset) => *offset,
-            Zone::Named(zone) => {
-                let second = in_range(time).div_euclid(1000);
-                let Ok(timestamp) = ::jiff::Timestamp::from_second(second) else {
-                    ::std::panic!("a time outside the time zone database's range")
-                };
-                i64::from(zone.to_offset(timestamp).seconds()) * 1000
-            }
+            Zone::Named(zone) => named_offset(zone, time),
         }
+    }
+
+    /// Convert to an explicit IANA zone without reading the host zone or clipping the
+    /// shifted value. Unsupported IDs must never silently select UTC.
+    pub fn in_zone(time: f64, id: &str) -> f64 {
+        if time.is_nan() {
+            return time;
+        }
+        let Some(zone) = system_zone(id) else {
+            ::std::panic!("the time zone {id:?} is unavailable in the bundled time zone database")
+        };
+        time + named_offset(&zone, time as i64) as f64
     }
 
     /// The offset (ms) of a local time value: the offset before a transition for a skipped or
@@ -554,7 +569,10 @@ pub mod __tsr_host_localtime {
     }
 
     /// LocalTime(t) of a valid time value.
-    fn local(time: f64) -> f64 {
+    pub fn local(time: f64) -> f64 {
+        if time.is_nan() {
+            return time;
+        }
         let time = time as i64;
         (time + offset_at_utc(time)) as f64
     }
@@ -571,23 +589,7 @@ pub mod __tsr_host_localtime {
     /// The local fields of a time value: year, month, date, hours, minutes, seconds,
     /// milliseconds and weekday (all NaN for an invalid date).
     fn fields(time: f64) -> [f64; 8] {
-        if time.is_nan() {
-            return [f64::NAN; 8];
-        }
-        let local = local(time) as i64;
-        let days = local.div_euclid(MS_PER_DAY);
-        let within = local.rem_euclid(MS_PER_DAY);
-        let (year, month, day) = year_month_day(days);
-        [
-            year as f64,
-            month as f64,
-            day as f64,
-            (within / 3_600_000) as f64,
-            (within / 60_000 % 60) as f64,
-            (within / 1000 % 60) as f64,
-            (within % 1000) as f64,
-            (days + 4).rem_euclid(7) as f64,
-        ]
+        super::__tsr_date::Date::fields_at(local(time))
     }
 
     pub fn full_year(time: f64) -> f64 {
@@ -741,4 +743,91 @@ pub mod __tsr_host_localtime {
         .encode_utf16()
         .collect()
     }
+
+    // @helper host_date_text
+    /// The zone names in the generated table are the names ICU uses in US English.
+    /// Resolve the locale once, as ICU does, independently of the time zone.
+    fn check_locale() {
+        static CHECKED: OnceLock<()> = OnceLock::new();
+        CHECKED.get_or_init(|| {
+            #[cfg(windows)]
+            let locale = ::current_locale::current_locale()
+                .expect("cannot determine the Windows user locale for Date.toString()");
+            #[cfg(not(windows))]
+            let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+                .into_iter()
+                .find_map(|key| ::std::env::var_os(key).filter(|s| !s.is_empty()))
+                .map_or_else(|| String::from("C"), |s| s.to_string_lossy().into_owned());
+            let language = locale.split(['.', '@']).next().unwrap_or_default();
+            if !matches!(language.to_ascii_lowercase().as_str(), "en" | "en-us" | "en_us" | "c" | "posix") {
+                ::std::panic!("Date time zone names are unavailable for locale {locale:?}; use toUTCString() or toISOString()");
+            }
+        });
+    }
+
+    /// V8 selects a zone name from a matching Gregorian year for instants outside
+    /// the nonnegative signed 32-bit seconds range. The numeric offset and local
+    /// fields still use the original instant.
+    fn name_time(time: i64) -> i64 {
+        if (0..=i64::from(i32::MAX) * 1000).contains(&time) {
+            return time;
+        }
+        let (year, _, _) = year_month_day(time.div_euclid(MS_PER_DAY));
+        let start = days_from_civil(year, 1, 1);
+        let leap = days_from_civil(year + 1, 1, 1) - start == 366;
+        let weekday = (start + 4).rem_euclid(7);
+        let base = if leap { 1956 } else { 1967 };
+        let equivalent = 2008 + (base + weekday * 12 - 2008).rem_euclid(28);
+        time + (days_from_civil(equivalent, 1, 1) - start) * MS_PER_DAY
+    }
+
+    fn zone_name(time: i64) -> String {
+        check_locale();
+        match zone() {
+            Zone::Fixed(offset) => {
+                let sign = if *offset < 0 { '-' } else { '+' };
+                let seconds = offset.abs() / 1000;
+                let mut name = ::std::format!("GMT{sign}{:02}:{:02}", seconds / 3600, seconds / 60 % 60);
+                if seconds % 60 != 0 {
+                    name.push_str(&::std::format!(":{:02}", seconds % 60));
+                }
+                name
+            }
+            Zone::Named(zone) => {
+                let id = zone.iana_name().expect("Date formatting requires a named time zone");
+                let timestamp = ::jiff::Timestamp::from_second(name_time(time) / 1000)
+                    .expect("equivalent year is in the time zone database");
+                let dst = zone.to_offset_info(timestamp).dst().is_dst();
+                let name = super::__tsr_host_date_names::lookup(id, dst)
+                    .unwrap_or_else(|| ::std::panic!("no Date display name for zone {id:?}, DST={dst}"));
+                String::from(name)
+            }
+        }
+    }
+
+    pub fn to_time_string(time: f64) -> Vec<u16> {
+        if time.is_nan() {
+            return "Invalid Date".encode_utf16().collect();
+        }
+        let [_, _, _, h, m, s, ..] = fields(time);
+        let minutes = offset_at_utc(time as i64) / 60_000;
+        let sign = if minutes < 0 { '-' } else { '+' };
+        let offset = minutes.abs();
+        ::std::format!(
+            "{:02}:{:02}:{:02} GMT{sign}{:02}{:02} ({})",
+            h as i64, m as i64, s as i64, offset / 60, offset % 60, zone_name(time as i64)
+        )
+        .encode_utf16()
+        .collect()
+    }
+
+    pub fn to_string(time: f64) -> Vec<u16> {
+        let mut date = to_date_string(time);
+        if !time.is_nan() {
+            date.push(u16::from(b' '));
+            date.extend(to_time_string(time));
+        }
+        date
+    }
+    // @end-helper
 }

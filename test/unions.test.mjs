@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { compareStrings } from './support/compare.mjs';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
 
@@ -129,11 +130,36 @@ test('discriminated unions and switch statements match JavaScript', async t => {
 });
 
 // A discriminant with side effects is evaluated once (see test/js-packages.test.mjs).
-test('switch fails closed on fall-through and inner break', t => {
+test('switch preserves fall-through, case evaluation order, default and nested breaks', t => compareStrings(t, `
+class Trace {
+  text = '';
+  mark(n: number): number { this.text += n; return n; }
+}
+export function run(): string {
+  const trace = new Trace();
+  for (const n of [1, 2, 3, 4, 5]) {
+    switch (trace.mark(n)) {
+      case trace.mark(1): trace.text += 'a';
+      case trace.mark(2):
+        if (n === 1) break;
+        trace.text += 'b';
+      default: trace.text += 'd';
+      case trace.mark(3): {
+        trace.text += 'c';
+        if (n === 3) continue;
+        break;
+      }
+      case trace.mark(4): trace.text += 'e'; break;
+    }
+    trace.text += '|';
+  }
+  return trace.text;
+}
+`, ['run']));
+
+test('unrepresentable discriminated union fails closed', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['export function f(n: number): number { let r = 0; switch (n) { case 1: r = 1; case 2: r += 2; break; } return r; }', /fall-through/u],
-    ['export function f(n: number): number { let r = 0; switch (n) { case 1: if (r === 0) break; r = 1; break; } return r; }', /break/u],
     ['export type U = { kind: "a"; v: number } | { kind: "b"; v: string };\nexport function f(u: U): number { return u.kind.length; }', /unsupported parameter type/u],
   ]) {
     write('entry.ts', source);
@@ -183,6 +209,24 @@ export function main(): string {
   return parts.join(',');
 }
 `;
+
+test('records in primitive unions retain identity and updates through dictionary reads', t => compareStrings(t, `
+  type Meta = { size: number };
+  type Entry = number | Meta;
+  function read(x: Entry): string {
+    if (typeof x === 'number') return 'n' + x;
+    x.size += 2;
+    return 'm' + x.size;
+  }
+  export function trace(): string {
+    const meta: Meta = { size: 4 };
+    const info: Record<string, Entry> = {};
+    info['count'] = 0;
+    info['file'] = meta;
+    const fromFile = info['file']!;
+    return read(info['count']!) + ':' + read(fromFile) + ':' + meta.size + ':' + (fromFile === meta);
+  }
+`, ['trace']));
 
 test('primitive unions are enums whose typeof, ===, String() and truthiness match JavaScript', async t => {
   const { root, run, write, compile } = workspace(t);

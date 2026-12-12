@@ -45,4 +45,5 @@ declare var URLSearchParams: {
 
 interface ImportMeta {
   url: string;
+  resolve(specifier: string): string;
 }

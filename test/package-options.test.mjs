@@ -223,20 +223,24 @@ export function shared(): string {
   await compareWithNode(space, ['spreads', 'shared']);
 });
 
-test('mismatches between the units fail closed', async t => {
-  const cases = [
-    // The package stores an explicit undefined in `label`, the app leaves it out: a spread of the
-    // field cannot be exact.
-    ['an optional field both missing and explicitly undefined', {
-      'lenient/src/shapes.ts': SHAPES, 'lenient/src/index.ts': INDEX,
-      'app/entry.ts': `import { describe, withLabel, type Options } from 'lenient';
+test('a spread distinguishes missing and explicit undefined across package options', async t => {
+  const space = workspace(t, {
+    'lenient/src/shapes.ts': SHAPES, 'lenient/src/index.ts': INDEX,
+    'app/entry.ts': `import { describe, withLabel, type Options } from 'lenient';
 export function run(): string {
   const mine: Options = { size: 2 };
+  const base: Options = { label: 'keep', size: 1 };
   const theirs = withLabel(undefined, 3);
-  return describe({ ...mine, ...theirs });
+  return describe({ ...base, ...mine }) + '/' + describe({ ...base, ...theirs })
+    + '/' + describe({ ...mine, ...theirs });
 }
 `,
-    }, /spreading optional field label of Options is not exact: .*explicit undefined.*lenient[\\/]src[\\/]shapes\.ts:\d+:\d+ \[in package lenient/],
+  });
+  await compareWithNode(space, ['run']);
+});
+
+test('mismatches between the units fail closed', async t => {
+  const cases = [
     // With noUncheckedIndexedAccess off an element read is typed as defined; the compiled read
     // keeps JavaScript's undefined, so using it as a number fails instead of trusting the type.
     ['an element read used as defined', {

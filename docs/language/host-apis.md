@@ -24,9 +24,10 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_console` | `console.log`, `console.error` (and `info`, `debug`, `warn`) | none (std) |
 | `__tsr_host_path` | `node:path` | none (std) |
 | `__tsr_host_process` | `process` | none (std) |
-| `__tsr_host_localtime` | local time of `Date` (see [Dates](dates.md#local-time)) | `jiff = "=0.2.22"` (features `std`, `tz-system`, `tzdb-bundle-always`), `jiff-tzdb = "=0.1.5"` |
+| `__tsr_host_localtime` | local time of `Date` (see [Dates](dates.md#local-time)) | `jiff = "=0.2.22"` (features `std`, `tz-system`, `tzdb-bundle-always`), `jiff-tzdb = "=0.1.5"`, plus `current_locale = "=0.1.1"` for [strings with time zone names](dates.md#strings-with-time-zone-names) |
 | `__tsr_async` (the event loop) | timer ids, `setInterval`, `clearTimeout`, `clearInterval` | none (std) |
 | `__tsr_host_buffer` | `new Uint8Array(buffer, offset, length)` of an `ArrayBuffer` result | none (std) |
+| `__tsr_host_node_buffer` | Node.js `Buffer` allocation, shared views, encoding and decoding | none (std) |
 | `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` |
 | `__tsr_host_crypto`, subtle part | `crypto.subtle` | `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `hmac = "=0.12.1"`, `aes = "=0.8.4"`, `cbc = "=0.1.2"` (feature `alloc`) |
 | (inline) | `structuredClone` | none |
@@ -66,19 +67,32 @@ Decoders whose label and options are literals are configured at compile time (se
 - **The single-byte encodings** (`windows-1250` to `windows-1258`, `windows-874`, the `iso-8859-*` family, `koi8-r`, `koi8-u`, `ibm866`, `macintosh`, `x-mac-cyrillic`, `x-user-defined`), decoded by WHATWG's index tables, which Node.js uses too. Note that `latin1`, `ascii` and `iso-8859-1` are all `windows-1252`. A byte the encoding does not map is U+FFFD, or with `fatal` a `TypeError: The encoded data was not valid for encoding <name>`. Node.js caches one fatal decoder for `iso-8859-8` and `iso-8859-8-i`, so its error names whichever of the two was made first in the process; compiled code does the same.
 - **Decoders as values**: `new TextDecoder(label, { fatal, ignoreBOM })` with a label computed at run time (`` `windows-${page}` ``) and options that are expressions, stored in locals, fields, maps and returned. An unknown label (or `replacement`, `hz-gb-2312`, `iso-2022-kr`) throws `RangeError: The "<label>" encoding is not supported` at construction; `decoder.decode(bytes)`, `decoder.encoding`, `decoder.fatal` and `decoder.ignoreBOM` read it. Each `new TextDecoder(...)` is its own object: `===` compares identity, as in JavaScript. A decoder with a literal label and literal options (`new TextDecoder('latin1').encoding`) is known at compile time, so its properties are constants.
 
-Node.js decodes the multi-byte legacy encodings (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5, EUC-KR) with ICU, whose error handling is not WHATWG's, so they are not provided: a literal label naming one fails at conversion, and a decoder made at run time for one panics (`TextDecoder: the shift_jis encoding is not supported by compiled code`) rather than decode differently. Streaming (`decode(bytes, { stream: true })`) fails at conversion.
+Node.js decodes the multi-byte legacy encodings (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5, EUC-KR) with ICU, whose error handling is not WHATWG's, so they are not provided: a literal label naming one fails at conversion, and a decoder made at run time for one panics (`TextDecoder: the shift_jis encoding is not supported by compiled code`) rather than decode differently.
+
+### Streaming decode
+
+`decoder.decode(chunk, { stream: true })` returns the text available so far. A chunk can end inside a UTF-8 character, a UTF-16 code unit or a surrogate pair. The decoder retains up to three unfinished bytes, and strips a leading BOM once per stream unless `ignoreBOM` is true. Aliases and calls through a private module-level decoder share this state.
+
+```ts
+export function decodePair(first: Uint8Array, last: Uint8Array): string {
+  const decoder = new TextDecoder();
+  return decoder.decode(first, { stream: true }) + decoder.decode(last);
+}
+```
+
+The second argument must be an object literal with an optional boolean `stream` expression. Omitting the input or passing `undefined` supplies an empty chunk. Omitting `stream` or setting it to `false` flushes the stream, so `decoder.decode()` finishes a series of chunks. Incomplete input at the end produces U+FFFD or throws a catchable `TypeError` with `fatal: true`. A flush resets the decoder even when it throws. After a fatal error mid-stream, the next chunk continues with Node's recovery behavior and the previous BOM decision.
 
 ## Timers and `performance.now()`
 
-`setTimeout(callback, delay)` and `setInterval(callback, delay)` return the timer's id (a number; Node.js returns a `Timeout` object, which is truthy and converts to a number the same way) and can be used as values: stored in locals, fields and optional fields. `clearTimeout(id)` and `clearInterval(id)` remove either kind (as in Node.js); an id of `undefined` or of no pending timer does nothing. An interval runs a copy of its callback each time (its captures cannot change, see [Captures](async.md#captures)) and is scheduled again after the callback returns unless the callback cleared it, as Node.js does. Timers wait real time, in Node.js's order (see [Timers](async.md#timers), also for the `--virtual-clock` option).
+`setTimeout(callback, delay, ...args)` and `setInterval(callback, delay, ...args)` return the timer's id (a number; Node.js returns a `Timeout` object, which is truthy and converts to a number the same way) and can be used as values: stored in locals, fields and optional fields. `clearTimeout(id)` and `clearInterval(id)` remove either kind (as in Node.js); an id of `undefined` or of no pending timer does nothing. An interval runs a copy of its callback each time (its captures cannot change, see [Captures](async.md#captures)) and is scheduled again after the callback returns unless the callback cleared it, as Node.js does. Timers wait real time, in Node.js's order (see [Timers](async.md#timers), also for the `--virtual-clock` option).
 
 `performance.now()` is the milliseconds since the program first read it, from the monotonic clock (Node.js counts from the process start), plus, on the virtual clock, the time the event loop's timers skipped: waiting 100 ms on a timer advances it by about 100 ms, as in Node.js. Its value is never folded at compile time.
 
-`setImmediate(callback)` runs the callback in the event loop's check phase: after the current job's microtasks and the timers and host tasks already due, and before the clock moves on, so an immediate set from a timer callback runs before a `setTimeout(..., 0)` set there, as in Node.js. Immediates set while immediates run wait for the next turn. It returns an id that `clearImmediate` takes (`undefined` does nothing). Node.js races an immediate against a timer set from the main script (which runs first depends on how long the process took to start); compiled code always runs the immediate first, one of Node.js's two orders.
+`setImmediate(callback, ...args)` runs the callback in the event loop's check phase: after the current job's microtasks and the timers and host tasks already due, and before the clock moves on, so an immediate set from a timer callback runs before a `setTimeout(..., 0)` set there, as in Node.js. Immediates set while immediates run wait for the next turn. It returns an id that `clearImmediate` takes (`undefined` does nothing). Node.js races an immediate against a timer set from the main script (which runs first depends on how long the process took to start); compiled code always runs the immediate first, one of Node.js's two orders.
 
 A resolve function can be passed directly as a timer or immediate callback (`new Promise<void>(resolve => setTimeout(resolve, ms))`, see [Promises](async.md)). `typeof` of a timer or immediate id is `'object'`, Node.js's `Timeout` and `Immediate` objects, where the id is a call of `setTimeout`, `setInterval` or `setImmediate` or a variable or property that an assignment in its file stores one in; `typeof` of such a variable that may be `undefined` fails at conversion, and arithmetic on ids gives numbers other than Node.js's.
 
-Not supported (failing at conversion): extra timer arguments, and `timer.unref()` and other `Timeout` methods.
+See [Callback arguments](async.md#callback-arguments) for extra arguments and spreads. Calling `timer.unref()` and other `Timeout` methods fails at conversion.
 
 ## `AbortController` and `AbortSignal`
 
@@ -87,6 +101,29 @@ Not supported (failing at conversion): extra timer arguments, and `timer.unref()
 `new DOMException(message, name)` with a literal name is an error value: it can be thrown and rejected with, and a `catch` sees its `name` and `message` (`instanceof DOMException` is not supported).
 
 Not supported (failing at conversion): `abort(reason)`, `signal.reason`, `AbortSignal.any`, `addEventListener`/`removeEventListener` and `onabort`.
+
+## Node.js Buffer
+
+Use the global `Buffer` or a named import from `node:buffer` or `buffer`. A Buffer owns a view into shared storage. `slice` and `subarray` create new views, so writing a byte through one view changes the others. `Buffer.from(buffer)`, `new Uint8Array(buffer)` and `Uint8Array.from(buffer)` copy the visible bytes.
+
+```ts
+import { Buffer } from 'node:buffer';
+
+export function edit(): string {
+  const bytes = Buffer.from('abc');
+  const copy = Buffer.from(bytes);
+  const view = bytes.slice(1);
+  view[0] = 90;
+  return bytes.toString() + '/' + copy.toString(); // aZc/abc
+}
+```
+
+- `Buffer.alloc(size, fill?, encoding?)` zeroes the bytes or repeats a number, string or Buffer. `Buffer.concat` accepts a list of Buffers and an optional total length. A shorter length truncates the result and a longer one adds zeroes.
+- `Buffer.from` accepts a string with optional encoding, a number array, a numeric typed array or another Buffer. `toString(encoding?, start?, end?)`, `Buffer.byteLength` and `Buffer.isEncoding` support UTF-8, UTF-16LE, Latin-1, ASCII, hex, base64, base64url and Node's encoding aliases. `byteLength` accepts strings and Buffers.
+- Read `length`, `byteLength` and indexed bytes. An out-of-range read yields `undefined`. An out-of-range assignment has no effect. `Buffer.isBuffer` distinguishes Buffers from ordinary Uint8Arrays, including in unions.
+- Invalid allocation lengths, fill patterns and encodings can throw catchable errors. The runtime preserves error names and messages. Node-specific error codes are unavailable.
+
+The legacy constructor, unsafe allocation, wrapping an ArrayBuffer without copying, mixed lists of Buffers and Uint8Arrays in `concat`, and the full set of numeric read/write methods remain unsupported.
 
 ## Node.js file system: `node:fs` and `node:fs/promises`
 
@@ -151,7 +188,7 @@ Domain names go through UTS #46 processing (the `idna` crate 1.1.0 with ICU4X 2.
 
 ### `import.meta`, `__dirname` and `__filename`
 
-`import.meta.url` is the `file:` URL of the module's source file, and `import.meta.dirname` and `import.meta.filename` its directory and path, fixed when the program is compiled (as Node.js reports the location of the module it runs). `new URL('data.json', import.meta.url)` therefore names a file next to the source. `__dirname` and `__filename` are the same in a CommonJS module (`.cts`) and fail at conversion in an ES module, where Node.js throws a `ReferenceError`.
+`import.meta.url` is the `file:` URL of the module's source file, and `import.meta.dirname` and `import.meta.filename` its directory and path, fixed when the program is compiled (as Node.js reports the location of the module it runs). `new URL('data.json', import.meta.url)` therefore names a file next to the source. A direct [`import.meta.resolve()`](../modules/resolution.md#module-loading) call can resolve constant relative paths, URLs and Node builtins at conversion time. `__dirname` and `__filename` are the same in a CommonJS module (`.cts`) and fail at conversion in an ES module, where Node.js throws a `ReferenceError`.
 
 ## `process`
 
@@ -221,8 +258,8 @@ Everything not listed above fails at conversion, among them:
 - Web Crypto: AES-GCM, AES-CTR, AES-KW, PBKDF2, HKDF, RSA, ECDSA, Ed25519, `generateKey`, `deriveBits`, `deriveKey`, `exportKey`, `wrapKey`, formats other than `'raw'`, `CryptoKey` properties (`algorithm`, `usages`, ...), and algorithm parameters computed at run time;
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
-- `TextDecoder` for the multi-byte legacy encodings and streaming decode (see [`TextDecoder`](#textdecoder));
-- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, `Buffer`, ...).
+- `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
+- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
 ### Compression
 

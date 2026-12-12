@@ -46,7 +46,7 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
     let xml: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), ::std::vec![119, 111, 114, 100, 47, 99, 104, 97, 114, 116, 115, 47, 99, 104, 97, 114, 116, 49, 46, 120, 109, 108])?.expect("value is not undefined"), ::std::vec![115, 116, 114, 105, 110, 103])?).await?;
     let chart: self::__tsr_js::Object = __tsr_js_op11_get_document_element(__tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, xml.clone(), ::std::vec![97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 109, 108])?)?.expect("value is not undefined");
     lines.push(self::__tsr_text_ops::concat(::std::vec![99, 104, 97, 114, 116, 32, 116, 105, 116, 108, 101, 58, 32], (texts(chart.clone(), &(DRAWING.to_vec()), &(::std::vec![116]))?.as_slice().join([].as_slice())).as_slice()));
-    let direction: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>> = { let __tsr_optional = match __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![98, 97, 114, 68, 105, 114])?, 0_f64)? { ::core::option::Option::Some(__tsr_chain0) => __tsr_js_op12_method_get_attribute(__tsr_chain0, ::std::vec![118, 97, 108])?, ::core::option::Option::None => ::core::option::Option::None }; if __tsr_optional.is_some() { __tsr_optional } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![110, 111, 110, 101])) } };
+    let direction: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>> = { let __tsr_optional = { let __tsr_chain_input = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![98, 97, 114, 68, 105, 114])?, 0_f64)?; match __tsr_chain_input { ::core::option::Option::Some(__tsr_chain0) => __tsr_js_op12_method_get_attribute(__tsr_chain0, ::std::vec![118, 97, 108])?, ::core::option::Option::None => ::core::option::Option::None } }; if __tsr_optional.is_some() { __tsr_optional } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![110, 111, 110, 101])) } };
     lines.push(self::__tsr_text_ops::concat(::std::vec![98, 97, 114, 32, 100, 105, 114, 101, 99, 116, 105, 111, 110, 58, 32], direction.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").as_slice()));
     let series: self::__tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![115, 101, 114])?;
     {
@@ -70,7 +70,7 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
 };
             let total: f64 = {
     let mut __tsr_acc_1: f64 = 0_f64;
-    for __tsr_item_1 in values.as_slice().iter().copied() {
+    for &__tsr_item_1 in values.as_slice().iter() {
             let value = __tsr_item_1;
             let sum: f64 = __tsr_acc_1;
             let __tsr_value_1: f64 = {
@@ -144,7 +144,9 @@ pub mod __tsr_js {
     use ::std::vec::Vec;
 
     use super::__tsr_async;
-    use super::__tsr_error::Error;
+    use super::__tsr_dyn::{self as data, Value as Data};
+    use super::__tsr_error::{Error, Primitive};
+    use super::__tsr_symbol::Symbol;
 
     /// One embedded JavaScript file: its module id (a path relative to the project), its source,
     /// how it loads (CommonJS, ES module or JSON data), and where each of its imports leads.
@@ -256,6 +258,7 @@ pub mod __tsr_js {
 
     /// A value in transit between Rust and JavaScript.
     pub enum Value {
+        Reason(::std::sync::Arc<Thrown>),
         Undefined,
         Null,
         Bool(bool),
@@ -292,38 +295,12 @@ pub mod __tsr_js {
         Variant(usize, Box<Value>),
     }
 
-    /// A JavaScript error: its `name` and `message` (UTF-16).
-    #[derive(Debug)]
-    pub struct Thrown {
-        pub name: Vec<u16>,
-        pub message: Vec<u16>,
-    }
+    /// Keep thrown values intact between threads. Only the JavaScript engine converts
+    /// between this representation and a QuickJS value.
+    pub type Thrown = Error;
 
-    impl Thrown {
-        pub fn new(name: &str, message: &str) -> Self {
-            Self {
-                name: name.encode_utf16().collect(),
-                message: message.encode_utf16().collect(),
-            }
-        }
-
-        fn error(self) -> Error {
-            Error {
-                name: self.name,
-                message: self.message,
-                value: ::core::option::Option::None,
-            }
-        }
-
-        fn text(&self) -> String {
-            let name = String::from_utf16_lossy(&self.name);
-            let message = String::from_utf16_lossy(&self.message);
-            if message.is_empty() {
-                name
-            } else {
-                ::std::format!("{name}: {message}")
-            }
-        }
+    fn new_error(name: &str, message: &str) -> Thrown {
+        Error::new(name, message.encode_utf16().collect())
     }
 
     /// What one call does with its target.
@@ -515,7 +492,7 @@ pub mod __tsr_js {
     }
 
     fn stopped() -> Thrown {
-        Thrown::new("Error", "the JavaScript engine thread stopped")
+        new_error("Error", "the JavaScript engine thread stopped")
     }
 
     /// The job queue of the engine, shared with this thread's event loop.
@@ -529,19 +506,16 @@ pub mod __tsr_js {
         fn drain(&self) -> Result<(), Error> {
             exchange(|reply| Msg::Drain { reply }, &mut [])
                 .map(|_| ())
-                .map_err(Thrown::error)
         }
 
         fn before_exit(&self) -> Result<(), Error> {
             exchange(|reply| Msg::Lifecycle { event: "beforeExit", reply }, &mut [])
                 .map(|_| ())
-                .map_err(Thrown::error)
         }
 
         fn exit(&self) -> Result<(), Error> {
             exchange(|reply| Msg::Lifecycle { event: "exit", reply }, &mut [])
                 .map(|_| ())
-                .map_err(Thrown::error)
         }
     }
 
@@ -578,7 +552,7 @@ pub mod __tsr_js {
                     Some(callback) => serve(token, || callback(args))?,
                     None => send(Msg::Done {
                         token,
-                        result: Err(Thrown::new("Error", "unknown interop callback")),
+                        result: Err(new_error("Error", "unknown interop callback")),
                     })?,
                 },
                 Ok(Reply::Job { token, id }) => serve(token, || {
@@ -594,7 +568,7 @@ pub mod __tsr_js {
                     let function = lock(functions()).get(&id).cloned();
                     match function {
                         Some(function) => function(args),
-                        None => Err(Thrown::new("Error", "the Rust function was released")),
+                        None => Err(new_error("Error", "the Rust function was released")),
                     }
                 })?,
                 Err(_) => return Err(stopped()),
@@ -608,7 +582,7 @@ pub mod __tsr_js {
         match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(work)) {
             Ok(result) => send(Msg::Done { token, result }),
             Err(panic) => {
-                let result = Err(Thrown::new("Error", "Rust code called from JavaScript panicked"));
+                let result = Err(new_error("Error", "Rust code called from JavaScript panicked"));
                 let _ = send(Msg::Done { token, result });
                 ::std::panic::resume_unwind(panic);
             }
@@ -617,7 +591,7 @@ pub mod __tsr_js {
 
     fn host(request: Request) -> Result<Value, Thrown> {
         if !__tsr_async::running() {
-            return Err(Thrown::new(
+            return Err(new_error(
                 "Error",
                 "timers of an interop package need the program's event loop, which runs while an export of the program runs",
             ));
@@ -653,7 +627,7 @@ pub mod __tsr_js {
     /// ends the program, as an uncaught exception does in Node.js.
     fn run_task(id: u64) {
         if let Err(thrown) = exchange(|reply| Msg::Task { id, reply }, &mut []) {
-            ::std::panic!("Uncaught {}", thrown.text());
+            ::std::panic!("Uncaught {thrown}");
         }
     }
 
@@ -711,16 +685,12 @@ pub mod __tsr_js {
 
     /// Settles JavaScript promise `id` (made for a Rust promise when it crossed).
     pub fn resolve(id: u64, result: Result<Value, Error>) {
-        let result = result.map_err(|error| Thrown {
-            name: error.name,
-            message: error.message,
-        });
         let _ = send(Msg::Resolve { id, result });
     }
 
     /// A value of the wrong shape after the boundary checked it (an internal error).
     pub fn unexpected() -> Thrown {
-        Thrown::new("TypeError", "interop value does not have its declared type")
+        new_error("TypeError", "interop value does not have its declared type")
     }
 
     use ::rquickjs as q;
@@ -874,6 +844,41 @@ pub mod __tsr_js {
       const constructor = resolve(entry, path);
       return typeof constructor === 'function' && value instanceof constructor;
     },
+    reasonText: value => String(value),
+    hasOwn: (object, key) => Object.prototype.hasOwnProperty.call(object, key),
+    // Read descriptors, never getters. Each object gets one row even if it
+    // occurs in several properties or points back to an ancestor.
+    reasonGraph(roots, maxLength) {
+      const rows = [], pending = new Set(roots);
+      for (const object of pending) {
+        const array = Array.isArray(object);
+        if (Object.getPrototypeOf(object) !== (array ? Array.prototype : Object.prototype)) return [];
+        if (array && object.length > maxLength) return [];
+        const row = [object, array ? object.length : -1];
+        for (const key of Reflect.ownKeys(object)) {
+          if (array && key === 'length') continue;
+          if (typeof key !== 'string' || (array && (String(key >>> 0) !== key || +key >= 4294967295))) return [];
+          const d = Object.getOwnPropertyDescriptor(object, key);
+          if (!d.enumerable || !('value' in d) || typeof d.value === 'function') return [];
+          if (d.value !== null && typeof d.value === 'object') pending.add(d.value);
+          row.push(key, d.value);
+        }
+        rows.push(row);
+      }
+      return rows;
+    },
+    updateReason(object, length, entries) {
+      const keys = new Set();
+      for (let i = 0; i < entries.length; i += 2) keys.add(entries[i]);
+      for (const key of Object.keys(object)) if (!keys.has(key)) delete object[key];
+      if (length >= 0 && object.length !== length) object.length = length;
+      for (let i = 0; i < entries.length; i += 2) {
+        const key = entries[i], value = entries[i + 1];
+        const old = Object.getOwnPropertyDescriptor(object, key);
+        if (!old) Object.defineProperty(object, key, { value, enumerable: true, writable: true, configurable: true });
+        else if (!Object.is(old.value, value)) Object.defineProperty(object, key, { value });
+      }
+    },
     describe(error) {
       if (isObject(error) && error instanceof Error) {
         return [String(error.name), String(error.message)];
@@ -920,27 +925,31 @@ pub mod __tsr_js {
     isSet: value => value instanceof Set,
     setValues: value => [...value],
     set: values => new Set(values),
-    // Symbols are paired with the program's by id; JavaScript's own get ids from 2^52 up.
+    // The program allocates ids for both engines, including registry entries.
     symbols: new Map(),
     symbolIds: new Map(),
-    nextSymbol: 2 ** 52,
-    symbolId(symbol) {
-      let id = host.symbolIds.get(symbol);
-      if (id === undefined) {
-        id = host.nextSymbol++;
-        host.symbolIds.set(symbol, id);
-        host.symbols.set(id, symbol);
-      }
-      return id;
-    },
-    symbolFor(id) {
-      let symbol = host.symbols.get(id);
-      if (symbol === undefined) {
-        symbol = Symbol();
-        host.symbols.set(id, symbol);
-        host.symbolIds.set(symbol, id);
-      }
+    rememberSymbol(id, symbol) {
+      host.symbolIds.set(symbol, id);
+      host.symbols.set(id, symbol);
       return symbol;
+    },
+    wellKnown: new Map(Object.getOwnPropertyNames(Symbol)
+      .filter(name => typeof Symbol[name] === 'symbol')
+      .map(name => [Symbol[name], 'Symbol.' + name])),
+    symbolInfo(symbol) {
+      const id = host.symbolIds.get(symbol);
+      if (id !== undefined) return [0, id];
+      const key = Symbol.keyFor(symbol);
+      if (key !== undefined) return [1, key];
+      if (host.wellKnown.has(symbol)) return [2, host.wellKnown.get(symbol)];
+      return [3, symbol.description];
+    },
+    symbolFor(id, kind, text) {
+      const known = host.symbols.get(id);
+      if (known !== undefined) return known;
+      const symbol = kind === 1 ? Symbol.for(text)
+        : kind === 2 ? Symbol[text.slice(7)] ?? Symbol(text) : Symbol(text);
+      return host.rememberSymbol(id, symbol);
     },
     regexp(text) {
       const end = text.lastIndexOf('/');
@@ -12665,6 +12674,7 @@ module.exports = {
         bundle: &'static Bundle,
         messages: mpsc::Receiver<Msg>,
         tokens: Cell<u64>,
+        reasons: RefCell<HashMap<q::Value<'js>, WeakData>>,
         /// The threads waiting for the JavaScript thread, innermost last.
         waiting: RefCell<Vec<mpsc::Sender<Reply>>>,
         /// The JavaScript promises Rust waits for, by id: the type of their value and the
@@ -12704,6 +12714,7 @@ module.exports = {
                 bundle,
                 messages,
                 tokens: Cell::new(0),
+                reasons: RefCell::new(HashMap::new()),
                 waiting: RefCell::new(Vec::new()),
                 promises: RefCell::new(HashMap::new()),
                 next_promise: Cell::new(1),
@@ -12861,7 +12872,139 @@ module.exports = {
         }
     }
 
+    // Keep the QuickJS original alive while compiled code can still observe it.
+    // The engine must not itself keep a discarded Rust reason alive.
+    enum WeakData {
+        Array(::std::sync::Weak<::std::sync::RwLock<Vec<Option<Data>>>>),
+        Object(::std::sync::Weak<::std::sync::RwLock<data::Object>>),
+    }
+
+    impl WeakData {
+        fn new(value: &Data) -> Self {
+            match value {
+                Data::Array(a) => Self::Array(Arc::downgrade(a)),
+                Data::Object(o) => Self::Object(Arc::downgrade(o)),
+                _ => unreachable!(),
+            }
+        }
+
+        fn get(&self) -> Option<Data> {
+            match self {
+                Self::Array(a) => a.upgrade().map(Data::Array),
+                Self::Object(o) => o.upgrade().map(Data::Object),
+            }
+        }
+    }
+
     impl<'js> Engine<'js> {
+        fn live_reasons(&self) -> Vec<(q::Value<'js>, Data)> {
+            let mut live = Vec::new();
+            self.reasons.borrow_mut().retain(|key, weak| {
+                if let Some(value) = weak.get() {
+                    live.push((key.clone(), value));
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        }
+
+        // Allocate all handles before filling fields so a repeated reference
+        // resolves to the very same allocation, including in sparse arrays.
+        fn read_data(&self, roots: Vec<q::Value<'js>>) -> Option<Data> {
+            let root = roots.first()?.clone();
+            let rows: Vec<Vec<q::Value>> = match self.method("reasonGraph", (roots, data::DENSE_LIMIT as f64)) {
+                Ok(rows) => rows,
+                Err(_) => { self.ctx.catch(); return None; }
+            };
+            let mut handles = HashMap::new();
+            for row in &rows {
+                let old = self.reasons.borrow().get(&row[0]).and_then(WeakData::get);
+                let value = old.unwrap_or_else(|| {
+                    if row[1].as_number().unwrap() >= 0.0 { Data::array(Vec::new()) }
+                    else { Data::object(Vec::new()) }
+                });
+                self.reasons.borrow_mut().insert(row[0].clone(), WeakData::new(&value));
+                handles.insert(row[0].clone(), value);
+            }
+            for row in &rows {
+                let mut entries = Vec::new();
+                for pair in row[2..].chunks_exact(2) {
+                    let v = &pair[1];
+                    let item = if v.is_object() { handles.get(v)?.clone() }
+                        else if v.is_null() { Data::Null }
+                        else if v.is_undefined() { Data::Undefined }
+                        else if let Some(n) = v.as_number() { Data::Number(n) }
+                        else if let Some(b) = v.as_bool() { Data::Bool(b) }
+                        else if v.is_string() { Data::Text(self.units(v).ok()?) }
+                        else { data::reason_value(&self.describe(v.clone())) };
+                    entries.push((self.units(&pair[0]).ok()?, item));
+                }
+                handles[&row[0]].replace_entries(row[1].as_number()? as usize, entries);
+            }
+            handles.remove(&root)
+        }
+
+        fn pull_reasons(&self) -> Result<(), Thrown> {
+            let live = self.live_reasons();
+            if !live.is_empty() && self.read_data(live.iter().map(|(object, _)| object.clone()).collect()).is_none() {
+                self.reasons.borrow_mut().clear();
+                return Err(new_error("TypeError", "interop rejection reason no longer contains plain data"));
+            }
+            Ok(())
+        }
+
+        fn push_reasons(&self) -> q::Result<()> {
+            if self.reasons.borrow().is_empty() { return Ok(()); }
+            self.write_data(None).map(|_| ())
+        }
+
+        // One queue for all live roots. A child is registered before walking
+        // its properties, so aliases and back edges never duplicate work.
+        fn write_data(&self, root: Option<&Data>) -> q::Result<q::Value<'js>> {
+            fn id(value: &Data) -> usize {
+                match value {
+                    Data::Object(o) => Arc::as_ptr(o) as usize,
+                    Data::Array(a) => Arc::as_ptr(a) as usize,
+                    _ => unreachable!(),
+                }
+            }
+            let mut pending = self.live_reasons();
+            let mut known: HashMap<_, _> = pending.iter().map(|(js, v)| (id(v), js.clone())).collect();
+            let mut convert = |value: &Data, queue: &mut Vec<(q::Value<'js>, Data)>| {
+                match value {
+                    Data::Function(_) => return Err(q::Error::new_into_js("built-in function", "data")),
+                    Data::Object(_) | Data::Array(_) => (),
+                    _ => return self.thrown_value(data::into_reason(value.clone())),
+                }
+                if let Some(js) = known.get(&id(value)) { return Ok(js.clone()); }
+                let js = if value.is_array() { q::Array::new(self.ctx.clone())?.into_value() }
+                    else { q::Object::new(self.ctx.clone())?.into_value() };
+                known.insert(id(value), js.clone());
+                self.reasons.borrow_mut().insert(js.clone(), WeakData::new(value));
+                queue.push((js.clone(), value.clone()));
+                Ok(js)
+            };
+            let result = match root {
+                Some(value) => convert(value, &mut pending)?,
+                None => q::Value::new_undefined(self.ctx.clone()),
+            };
+            while let Some((object, value)) = pending.pop() {
+                let length = match &value {
+                    Data::Array(items) => items.read().unwrap().len() as f64,
+                    _ => -1.0,
+                };
+                let mut fields = Vec::new();
+                for (key, item) in value.entries().expect("data object") {
+                    fields.push(self.string(key)?);
+                    fields.push(convert(&item, &mut pending)?);
+                }
+                self.method::<()>("updateReason", (object, length, fields))?;
+            }
+            Ok(result)
+        }
+
         fn install(self: &Rc<Self>) -> q::Result<()> {
             let globals = self.ctx.globals();
             globals.set("__tsr_host", self.host.clone())?;
@@ -13055,18 +13198,55 @@ module.exports = {
 
         /// A JavaScript exception for a Rust error.
         fn throw(&self, thrown: Thrown) -> q::Error {
-            let name = String::from_utf16_lossy(&thrown.name);
-            let message = String::from_utf16_lossy(&thrown.message);
-            match self.method::<q::Value>("error", (name, message)) {
-                Ok(error) => self.ctx.throw(error),
+            match self.thrown_value(thrown) {
+                Ok(value) => self.ctx.throw(value),
                 Err(error) => error,
             }
         }
 
+        fn symbol_value(&self, id: u64) -> q::Result<q::Value<'js>> {
+            let symbol = Symbol::from_id(id);
+            let kind = if symbol.key().is_some() { 1 } else if symbol.is_well_known() { 2 } else { 3 };
+            let text = match symbol.description() {
+                Some(units) => self.string(units)?,
+                None => q::Value::new_undefined(self.ctx.clone()),
+            };
+            self.method("symbolFor", (id as f64, kind, text))
+        }
+
+        fn read_symbol(&self, value: q::Value<'js>) -> Result<Symbol, Thrown> {
+            let info: Vec<q::Value<'js>> = self.method("symbolInfo", (value.clone(),)).map_err(|e| self.thrown(e))?;
+            let [kind, text] = info.as_slice() else { return Err(unexpected()) };
+            let symbol = match kind.as_number().ok_or_else(unexpected)? as u8 {
+                0 => return Ok(Symbol::from_id(text.as_number().ok_or_else(unexpected)? as u64)),
+                1 => Symbol::registered(&self.units(text)?),
+                2 => Symbol::well_known(&self.units(text)?),
+                _ if text.is_undefined() => Symbol::fresh(),
+                _ => Symbol::described(&self.units(text)?),
+            };
+            self.method::<q::Value>("rememberSymbol", (symbol.id() as f64, value)).map_err(|e| self.thrown(e))?;
+            Ok(symbol)
+        }
+
+        fn thrown_value(&self, thrown: Thrown) -> q::Result<q::Value<'js>> {
+            if let Some(value) = data::data(&thrown) {
+                return self.write_data(Some(value));
+            }
+            let ctx = self.ctx.clone();
+            match thrown.reason() {
+                Some(Primitive::Symbol(id)) => self.symbol_value(*id),
+                Some(Primitive::BigInt) => self.method("bigint", (self.string(thrown.message)?,)),
+                Some(Primitive::String) => self.string(thrown.message),
+                Some(Primitive::Number(n)) => Ok(q::Value::new_number(ctx, *n)),
+                Some(Primitive::Boolean(b)) => Ok(q::Value::new_bool(ctx, *b)),
+                Some(Primitive::Null) => Ok(q::Value::new_null(ctx)),
+                Some(Primitive::Undefined) => Ok(q::Value::new_undefined(ctx)),
+                None => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
+            }
+        }
+
         fn error_value(&self, thrown: Thrown) -> q::Value<'js> {
-            let name = String::from_utf16_lossy(&thrown.name);
-            let message = String::from_utf16_lossy(&thrown.message);
-            self.method::<q::Value>("error", (name, message))
+            self.thrown_value(thrown)
                 .unwrap_or_else(|_| q::Value::new_undefined(self.ctx.clone()))
         }
 
@@ -13077,12 +13257,15 @@ module.exports = {
             self.tokens.set(token);
             let reply = self.waiting.borrow().last().cloned();
             let Some(reply) = reply else {
-                return Err(self.throw(Thrown::new("Error", "no Rust thread waits for JavaScript")));
+                return Err(self.throw(new_error("Error", "no Rust thread waits for JavaScript")));
             };
+            self.pull_reasons().map_err(|error| self.throw(error))?;
             if reply.send(make(token)).is_err() {
-                return Err(self.throw(Thrown::new("Error", "the Rust caller is gone")));
+                return Err(self.throw(new_error("Error", "the Rust caller is gone")));
             }
-            self.wait(token).map_err(|thrown| self.throw(thrown))
+            let result = self.wait(token);
+            self.push_reasons()?;
+            result.map_err(|thrown| self.throw(thrown))
         }
 
         fn host_request(self: &Rc<Self>, request: Request) -> q::Result<f64> {
@@ -13108,13 +13291,20 @@ module.exports = {
             }
         }
 
+        // Synchronize both ways even if the operation throws. Nested calls
+        // use the same protocol while the outer thread waits for its reply.
+        fn respond(&self, reply: &mpsc::Sender<Reply>, run: impl FnOnce() -> Result<Value, Thrown>) {
+            self.waiting.borrow_mut().push(reply.clone());
+            let result = self.push_reasons().map_err(|e| self.thrown(e)).and_then(|()| run());
+            let result = self.pull_reasons().and(result);
+            self.waiting.borrow_mut().pop();
+            let _ = reply.send(Reply::Return(result));
+        }
+
         fn handle(self: &Rc<Self>, message: Msg) {
             match message {
                 Msg::Call { op, args, reply } => {
-                    self.waiting.borrow_mut().push(reply.clone());
-                    let result = self.serve(op, args, &reply);
-                    self.waiting.borrow_mut().pop();
-                    let _ = reply.send(Reply::Return(result));
+                    self.respond(&reply, || self.serve(op, args, &reply));
                 }
                 Msg::Release(id) => {
                     let _ = self.method::<()>("release", (id as f64,));
@@ -13127,34 +13317,18 @@ module.exports = {
                         let _ = self.method::<()>("enqueue", (job, id as f64));
                     }
                 }
-                Msg::Drain { reply } => {
-                    self.waiting.borrow_mut().push(reply.clone());
-                    let result = self.drain();
-                    self.waiting.borrow_mut().pop();
-                    let _ = reply.send(Reply::Return(result));
-                }
-                Msg::Lifecycle { event, reply } => {
-                    self.waiting.borrow_mut().push(reply.clone());
-                    let mut result = self
-                        .method::<()>("lifecycle", (event,))
+                Msg::Drain { reply } => self.respond(&reply, || self.drain()),
+                Msg::Lifecycle { event, reply } => self.respond(&reply, || {
+                    self.method::<()>("lifecycle", (event,)).map_err(|e| self.thrown(e))?;
+                    if event == "beforeExit" { self.drain() } else { Ok(Value::Undefined) }
+                }),
+                Msg::Task { id, reply } => self.respond(&reply, || {
+                    self.method::<()>("runTask", (id as f64,))
                         .map(|()| Value::Undefined)
-                        .map_err(|e| self.thrown(e));
-                    if result.is_ok() && event == "beforeExit" {
-                        result = self.drain();
-                    }
-                    self.waiting.borrow_mut().pop();
-                    let _ = reply.send(Reply::Return(result));
-                }
-                Msg::Task { id, reply } => {
-                    self.waiting.borrow_mut().push(reply.clone());
-                    let result = self
-                        .method::<()>("runTask", (id as f64,))
-                        .map(|()| Value::Undefined)
-                        .map_err(|e| self.thrown(e));
-                    self.waiting.borrow_mut().pop();
-                    let _ = reply.send(Reply::Return(result));
-                }
+                        .map_err(|e| self.thrown(e))
+                }),
                 Msg::Resolve { id, result } => {
+                    let result = self.push_reasons().map_err(|e| self.thrown(e)).and(result);
                     let (ok, value) = match result {
                         Ok(value) => (true, self.to_js(value, None, "a promise").unwrap_or_else(|thrown| {
                             self.error_value(thrown)
@@ -13204,16 +13378,50 @@ module.exports = {
         }
 
         fn describe(&self, value: q::Value<'js>) -> Thrown {
+            if value.is_string() {
+                return match self.units(&value) {
+                    Ok(units) => Error::primitive(Primitive::String, units),
+                    Err(error) => error,
+                };
+            }
+            let primitive = if value.is_symbol() {
+                return match self.read_symbol(value) {
+                    Ok(symbol) => Error::primitive(Primitive::Symbol(symbol.id()), symbol.text()),
+                    Err(error) => error,
+                };
+            } else if value.is_big_int() {
+                Some(Primitive::BigInt)
+            } else if value.is_undefined() {
+                Some(Primitive::Undefined)
+            } else if value.is_null() {
+                Some(Primitive::Null)
+            } else if let Some(b) = value.as_bool() {
+                Some(Primitive::Boolean(b))
+            } else {
+                value.as_number().map(Primitive::Number)
+            };
+            if let Some(reason) = primitive {
+                // Use JavaScript's number formatting, including exponents and negative zero.
+                return match self.method::<String>("reasonText", (value,)) {
+                    Ok(text) => Error::primitive(reason, text.encode_utf16().collect()),
+                    Err(_) => new_error("Error", "could not stringify a primitive reason"),
+                };
+            }
+            if value.is_object() {
+                if let Some(reason) = self.read_data(vec![value.clone()]) {
+                    return data::into_reason(reason);
+                }
+            }
             match self.method::<Vec<String>>("describe", (value,)) {
-                Ok(parts) if parts.len() == 2 => Thrown::new(&parts[0], &parts[1]),
-                _ => Thrown::new("Error", "an error was thrown across the interop boundary"),
+                Ok(parts) if parts.len() == 2 => new_error(&parts[0], &parts[1]),
+                _ => new_error("Error", "an error was thrown across the interop boundary"),
             }
         }
 
         /// The JavaScript error being thrown, as a Rust error.
         fn thrown(&self, error: q::Error) -> Thrown {
             if !matches!(error, q::Error::Exception) {
-                return Thrown::new("Error", &::std::format!("{error}"));
+                return new_error("Error", &::std::format!("{error}"));
             }
             let value = self.ctx.catch();
             self.describe(value)
@@ -13223,7 +13431,7 @@ module.exports = {
             let got = self
                 .method::<String>("kindOf", (value.clone(),))
                 .unwrap_or_else(|_| "a value".into());
-            Thrown::new(
+            new_error(
                 "TypeError",
                 &::std::format!(
                     "interop boundary: {what} of {label} must be {}, got {got}",
@@ -13240,14 +13448,14 @@ module.exports = {
                 return Ok(());
             }
             let Some(module) = self.bundle.entries.get(entry) else {
-                return Err(Thrown::new("Error", "unknown interop entry"));
+                return Err(new_error("Error", "unknown interop entry"));
             };
             let file = self
                 .bundle
                 .files
                 .iter()
                 .find(|file| file.id == module.file)
-                .ok_or_else(|| Thrown::new("Error", "interop entry is not bundled"))?;
+                .ok_or_else(|| new_error("Error", "interop entry is not bundled"))?;
             if file.format == Format::CommonJs || file.format == Format::Json {
                 self.method::<()>("loadCommonJs", (entry as f64, file.id))
                     .map_err(|e| self.thrown(e))?;
@@ -13329,6 +13537,7 @@ module.exports = {
         ) -> Result<q::Value<'js>, Thrown> {
             let ctx = self.ctx.clone();
             let converted = match value {
+                Value::Reason(reason) => self.thrown_value((*reason).clone()).map_err(|e| self.thrown(e))?,
                 Value::Undefined | Value::Absent => q::Value::new_undefined(ctx),
                 Value::Null => q::Value::new_null(ctx),
                 Value::Bool(value) => q::Value::new_bool(ctx, value),
@@ -13444,8 +13653,7 @@ module.exports = {
                     self.method::<q::Value>("set", (array,))
                         .map_err(|e| self.thrown(e))?
                 }
-                Value::Symbol(id) => self
-                    .method::<q::Value>("symbolFor", (id as f64,))
+                Value::Symbol(id) => self.symbol_value(id)
                     .map_err(|e| self.thrown(e))?,
                 Value::RegExp(text) => {
                     let text = self.string(text).map_err(|e| self.thrown(e))?;
@@ -13470,7 +13678,7 @@ module.exports = {
             label: &'static str,
         ) -> q::Result<q::Value<'js>> {
             if !alive.get() {
-                return Err(self.throw(Thrown::new(
+                return Err(self.throw(new_error(
                     "TypeError",
                     &::std::format!(
                         "a Rust callback passed to {label} was called after that call returned"
@@ -13497,7 +13705,7 @@ module.exports = {
                     index,
                     args: converted,
                 })
-                .map_err(|_| self.throw(Thrown::new("Error", "the Rust caller is gone")))?;
+                .map_err(|_| self.throw(new_error("Error", "the Rust caller is gone")))?;
             let value = self.wait(token).map_err(|thrown| self.throw(thrown))?;
             if matches!(result, Ty::Void) {
                 return Ok(q::Value::new_undefined(self.ctx.clone()));
@@ -13652,8 +13860,14 @@ module.exports = {
                     }
                     let object = value.as_object().ok_or_else(mismatch)?;
                     let mut items = Vec::with_capacity(fields.len());
-                    for (name, _, field) in *fields {
+                    for (name, optional, field) in *fields {
                         let item: q::Value = object.get(*name).map_err(|e| self.thrown(e))?;
+                        if *optional && item.is_undefined()
+                            && !self.method::<bool>("hasOwn", (object.clone(), *name)).map_err(|e| self.thrown(e))?
+                        {
+                            items.push((*name, Value::Absent));
+                            continue;
+                        }
                         let what = ::std::format!("field {name} of {what}");
                         items.push((*name, self.from_js(field, item, label, &what)?));
                     }
@@ -13773,11 +13987,10 @@ module.exports = {
                     if !value.is_symbol() {
                         return Err(mismatch());
                     }
-                    let id: f64 = self.method("symbolId", (value,)).map_err(|e| self.thrown(e))?;
-                    Value::Symbol(id as u64)
+                    Value::Symbol(self.read_symbol(value)?.id())
                 }
                 Ty::RegExp => {
-                    return Err(Thrown::new(
+                    return Err(new_error(
                         "TypeError",
                         &::std::format!(
                             "interop boundary: {what} of {label} is a RegExp, which the program cannot hold"
@@ -37137,7 +37350,7 @@ fn __tsr_js_to_8(value: &self::__tsr_async::Promise<self::__tsr_js::Object>) -> 
 
 #[allow(dead_code, unused_mut)]
 fn __tsr_js_from_8(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_7(value).map_err(__tsr_js_error), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(__tsr_js_error(thrown)) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_7(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_9: self::__tsr_js::Ty = self::__tsr_js::Ty::Boolean;
@@ -37182,7 +37395,7 @@ fn __tsr_js_cbe_12(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &mu
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
-    function(a0, a1).map_err(__tsr_js_thrown)?;
+    function(a0, a1)?;
     ::core::result::Result::Ok(self::__tsr_js::Value::Undefined)
 }
 
@@ -37209,7 +37422,7 @@ fn __tsr_js_to_14(value: &self::__tsr_async::Promise<::std::vec::Vec<::core::pri
 
 #[allow(dead_code, unused_mut)]
 fn __tsr_js_from_14(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_0(value).map_err(__tsr_js_error), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(__tsr_js_error(thrown)) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_0(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_15: self::__tsr_js::Ty = self::__tsr_js::Ty::Handle(::core::option::Option::Some((1, &["DOMParser"])), "DOMParser");
@@ -37293,7 +37506,7 @@ fn __tsr_js_to_21(value: &Record) -> self::__tsr_js::Value {
 
 #[allow(dead_code, unused_mut)]
 fn __tsr_js_from_21(value: self::__tsr_js::Value) -> ::core::result::Result<Record, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Record(items) => { let mut items = items.into_iter(); ::core::result::Result::Ok(Record { type_: __tsr_js_from_0(items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value))?, compression: __tsr_js_from_0(items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value))? }) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+    match value { self::__tsr_js::Value::Record(items) => { let mut items = items.into_iter(); let v0 = items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value); let v1 = items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value); ::core::result::Result::Ok(Record { type_: __tsr_js_from_0(v0)?, compression: __tsr_js_from_0(v1)? }) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_22: self::__tsr_js::Ty = self::__tsr_js::Ty::Promise(&__TSR_JS_TY_6, false);
@@ -37307,7 +37520,7 @@ fn __tsr_js_to_22(value: &self::__tsr_async::Promise<::std::vec::Vec<u8>>) -> se
 
 #[allow(dead_code, unused_mut)]
 fn __tsr_js_from_22(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<u8>>, self::__tsr_js::Thrown> {
-    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_6(value).map_err(__tsr_js_error), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(__tsr_js_error(thrown)) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
+    match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_6(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
 
 static __TSR_JS_TY_23: self::__tsr_js::Ty = self::__tsr_js::Ty::Function(&[&__TSR_JS_TY_0, &__TSR_JS_TY_10], &__TSR_JS_TY_11);
@@ -37317,7 +37530,7 @@ fn __tsr_js_fc_23(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &sel
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
-    (function.0)(a0, a1).map_err(__tsr_js_thrown)?;
+    (function.0)(a0, a1)?;
     ::core::result::Result::Ok(self::__tsr_js::Value::Undefined)
 }
 
@@ -37327,67 +37540,59 @@ fn __tsr_js_to_23(value: &self::__TsrFn18) -> self::__tsr_js::Value {
     self::__tsr_js::Value::Function(self::__tsr_js::register(::std::sync::Arc::new(move |values| __tsr_js_fc_23(values, &function))), &__TSR_JS_TY_23)
 }
 
-fn __tsr_js_error(thrown: self::__tsr_js::Thrown) -> self::__tsr_error::Error {
-    self::__tsr_error::Error { name: thrown.name, message: thrown.message, value: ::core::option::Option::None }
-}
-
-fn __tsr_js_thrown(error: self::__tsr_error::Error) -> self::__tsr_js::Thrown {
-    self::__tsr_js::Thrown { name: error.name, message: error.message }
-}
-
 /// Element.getElementsByTagNameNS
 fn __tsr_js_op0_method_get_elements_by_tag_name_ns(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>, a1: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "getElementsByTagNameNS", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_1, label: "Element.getElementsByTagNameNS", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_1(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut [])?;
+    __tsr_js_from_1(value)
 }
 
 /// LiveNodeList<Element>.length
 fn __tsr_js_op1_get_length(receiver: self::__tsr_js::Object) -> ::core::result::Result<f64, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "length", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_2, label: "LiveNodeList<Element>.length", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_2(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    __tsr_js_from_2(value)
 }
 
 /// LiveNodeList<Element>.item
 fn __tsr_js_op2_method_item(receiver: self::__tsr_js::Object, a0: f64) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "item", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_4, label: "LiveNodeList<Element>.item", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_2(&a0)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_4(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_2(&a0)], &mut [])?;
+    __tsr_js_from_4(value)
 }
 
 /// Element.textContent
 fn __tsr_js_op3_get_text_content(receiver: self::__tsr_js::Object) -> ::core::result::Result<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "textContent", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_5, label: "Element.textContent", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_5(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    __tsr_js_from_5(value)
 }
 
 /// jszip.default.loadAsync
 fn __tsr_js_op4_method_default_load_async(a0: &[u8]) -> ::core::result::Result<self::__tsr_async::Promise<self::__tsr_js::Object>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &["default"], member: "loadAsync", receiver: ::core::option::Option::None, result: &__TSR_JS_TY_8, label: "jszip.default.loadAsync", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_6(a0)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_8(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_6(a0)], &mut [])?;
+    __tsr_js_from_8(value)
 }
 
 /// JSZipObject.dir
 fn __tsr_js_op5_get_dir(receiver: self::__tsr_js::Object) -> ::core::result::Result<bool, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "dir", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_9, label: "JSZipObject.dir", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_9(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    __tsr_js_from_9(value)
 }
 
 /// JSZip.forEach
 fn __tsr_js_op6_method_for_each(receiver: self::__tsr_js::Object, a0: self::__tsr_js::Callback<'_>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "forEach", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![self::__tsr_js::Value::Callback(0, &__TSR_JS_TY_12)], &mut [a0]).map_err(__tsr_js_error)?;
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![self::__tsr_js::Value::Callback(0, &__TSR_JS_TY_12)], &mut [a0])?;
     let _ = value;
     ::core::result::Result::Ok(())
 }
@@ -37396,79 +37601,79 @@ fn __tsr_js_op6_method_for_each(receiver: self::__tsr_js::Object, a0: self::__ts
 fn __tsr_js_op7_method_file(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "file", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_13, label: "JSZip.file", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_13(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut [])?;
+    __tsr_js_from_13(value)
 }
 
 /// JSZipObject.async
 fn __tsr_js_op8_method_async(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "async", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_14, label: "JSZipObject.async", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_14(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut [])?;
+    __tsr_js_from_14(value)
 }
 
 /// new @xmldom/xmldom.DOMParser
 fn __tsr_js_op9_new_domparser() -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 1, kind: self::__tsr_js::Kind::New, path: &["DOMParser"], member: "", receiver: ::core::option::Option::None, result: &__TSR_JS_TY_15, label: "new @xmldom/xmldom.DOMParser", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_15(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    __tsr_js_from_15(value)
 }
 
 /// DOMParser.parseFromString
 fn __tsr_js_op10_method_parse_from_string(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>, a1: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "parseFromString", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_16, label: "DOMParser.parseFromString", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_16(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0), __tsr_js_to_0(&a1)], &mut [])?;
+    __tsr_js_from_16(value)
 }
 
 /// Document.documentElement
 fn __tsr_js_op11_get_document_element(receiver: self::__tsr_js::Object) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Get, path: &[], member: "documentElement", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_4, label: "Document.documentElement", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_4(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    __tsr_js_from_4(value)
 }
 
 /// Element.getAttribute
 fn __tsr_js_op12_method_get_attribute(receiver: self::__tsr_js::Object, a0: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "getAttribute", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_17, label: "Element.getAttribute", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_17(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_0(&a0)], &mut [])?;
+    __tsr_js_from_17(value)
 }
 
 /// new @xmldom/xmldom.XMLSerializer
 fn __tsr_js_op13_new_xmlserializer() -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 1, kind: self::__tsr_js::Kind::New, path: &["XMLSerializer"], member: "", receiver: ::core::option::Option::None, result: &__TSR_JS_TY_18, label: "new @xmldom/xmldom.XMLSerializer", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_18(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![], &mut [])?;
+    __tsr_js_from_18(value)
 }
 
 /// XMLSerializer.serializeToString
 fn __tsr_js_op14_method_serialize_to_string(receiver: self::__tsr_js::Object, a0: self::__tsr_js::Object) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "serializeToString", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_0, label: "XMLSerializer.serializeToString", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_19(&a0)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_0(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_19(&a0)], &mut [])?;
+    __tsr_js_from_0(value)
 }
 
 /// JSZip.generateAsync
 fn __tsr_js_op15_method_generate_async(receiver: self::__tsr_js::Object, a0: &Record) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<u8>>, self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "generateAsync", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_22, label: "JSZip.generateAsync", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_21(a0)], &mut []).map_err(__tsr_js_error)?;
-    __tsr_js_from_22(value).map_err(__tsr_js_error)
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_21(a0)], &mut [])?;
+    __tsr_js_from_22(value)
 }
 
 /// JSZip.forEach
 fn __tsr_js_op16_method_for_each(receiver: self::__tsr_js::Object, a0: self::__TsrFn18) -> ::core::result::Result<(), self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "forEach", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
-    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_23(&a0)], &mut []).map_err(__tsr_js_error)?;
+    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_23(&a0)], &mut [])?;
     let _ = value;
     ::core::result::Result::Ok(())
 }
@@ -37641,6 +37846,1725 @@ pub mod __tsr_host_fs {
     }
 
 }
+#[allow(dead_code, clippy::all, clippy::pedantic)]
+pub mod __tsr_dyn {
+    //! Dynamically typed JavaScript values: what a program holds where TypeScript gives no
+    //! static shape (`unknown`, `object`, `Record<string, unknown>`, `JSON.parse` results).
+    //! A value is `undefined`, `null`, a boolean, a number, a string, an array, a plain object
+    //! or a built-in function read from a prototype (`value.toString`). Arrays and objects are
+    //! shared handles (`Arc<RwLock<..>>`): copying a value aliases them, `===` compares
+    //! identity, and a change through one alias is seen by all. An array element is a slot
+    //! that may be a hole. Objects keep JavaScript's own-property order: integer keys
+    //! ascending, then the other keys in insertion order. The built-in prototypes are modelled
+    //! by name (the Node version the tables were checked against); accessors (`__proto__`),
+    //! symbols and calling built-in functions read as values are not, and panic instead of
+    //! guessing. Operations JavaScript throws a `TypeError` from return it as an `Err`.
+
+    use ::std::sync::{Arc, PoisonError, RwLock};
+    use ::std::vec::Vec;
+
+    pub enum Value {
+        Undefined,
+        Null,
+        Bool(bool),
+        Number(f64),
+        Text(Vec<u16>),
+        /// The elements; `None` is a hole.
+        Array(Arc<RwLock<Vec<Option<Value>>>>),
+        Object(Arc<RwLock<Object>>),
+        /// A built-in function: its row in `BUILTINS`.
+        Function(u16),
+        /// A caught built-in error, symbol or bigint behind an unknown binding.
+        Reason(Arc<Thrown>),
+    }
+
+    /// The own properties of a plain object, in insertion order.
+    #[derive(Default)]
+    pub struct Object {
+        keys: Vec<Vec<u16>>,
+        values: Vec<Value>,
+        index: ::std::collections::HashMap<Vec<u16>, usize>,
+    }
+
+    impl Object {
+        fn get(&self, key: &[u16]) -> Option<&Value> {
+            self.index.get(key).map(|&at| &self.values[at])
+        }
+
+        fn insert(&mut self, key: &[u16], value: Value) {
+            match self.index.get(key) {
+                Some(&at) => self.values[at] = value,
+                None => {
+                    self.index.insert(key.to_vec(), self.keys.len());
+                    self.keys.push(key.to_vec());
+                    self.values.push(value);
+                }
+            }
+        }
+
+        fn remove(&mut self, key: &[u16]) -> bool {
+            let Some(at) = self.index.remove(key) else {
+                return false;
+            };
+            self.keys.remove(at);
+            self.values.remove(at);
+            for slot in self.index.values_mut() {
+                if *slot > at {
+                    *slot -= 1;
+                }
+            }
+            true
+        }
+
+        /// Positions of the own keys in JavaScript's order: array-index keys ascending, then
+        /// the rest in insertion order.
+        fn order(&self) -> Vec<usize> {
+            let mut indexed: Vec<(u32, usize)> = Vec::new();
+            let mut named = Vec::new();
+            for (at, key) in self.keys.iter().enumerate() {
+                match array_index(key) {
+                    Some(index) => indexed.push((index, at)),
+                    None => named.push(at),
+                }
+            }
+            indexed.sort_unstable();
+            let mut order: Vec<usize> = indexed.into_iter().map(|(_, at)| at).collect();
+            order.extend(named);
+            order
+        }
+    }
+
+    impl ::core::clone::Clone for Value {
+        fn clone(&self) -> Self {
+            match self {
+                Self::Undefined => Self::Undefined,
+                Self::Null => Self::Null,
+                Self::Bool(value) => Self::Bool(*value),
+                Self::Number(value) => Self::Number(*value),
+                Self::Text(value) => Self::Text(value.clone()),
+                Self::Array(items) => Self::Array(Arc::clone(items)),
+                Self::Object(object) => Self::Object(Arc::clone(object)),
+                Self::Function(row) => Self::Function(*row),
+                Self::Reason(reason) => Self::Reason(reason.clone()),
+            }
+        }
+    }
+
+    /// JavaScript `===`.
+    impl ::core::cmp::PartialEq for Value {
+        fn eq(&self, other: &Self) -> bool {
+            self.strict_equals(other)
+        }
+    }
+
+    impl ::core::fmt::Debug for Value {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            match self {
+                Self::Undefined => f.write_str("undefined"),
+                Self::Null => f.write_str("null"),
+                Self::Bool(value) => write!(f, "{value}"),
+                Self::Number(value) => write!(f, "{value}"),
+                Self::Text(value) => write!(f, "{:?}", String::from_utf16_lossy(value)),
+                Self::Array(_) => f.write_str("[array]"),
+                Self::Object(_) => f.write_str("[object]"),
+                Self::Reason(reason) => write!(f, "{reason}"),
+                Self::Function(row) => write!(f, "[function {}]", BUILTINS[*row as usize].3),
+            }
+        }
+    }
+
+    fn read<T>(lock: &RwLock<T>) -> ::std::sync::RwLockReadGuard<'_, T> {
+        lock.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write<T>(lock: &RwLock<T>) -> ::std::sync::RwLockWriteGuard<'_, T> {
+        lock.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn lossy(key: &[u16]) -> String {
+        String::from_utf16_lossy(key)
+    }
+
+    fn is(key: &[u16], name: &str) -> bool {
+        name.encode_utf16().eq(key.iter().copied())
+    }
+
+    /// A canonical array index (`0` to `2^32 - 2` without leading zeros).
+    fn array_index(key: &[u16]) -> Option<u32> {
+        if key.is_empty() || key.len() > 10 || (key.len() > 1 && key[0] == 48) {
+            return None;
+        }
+        let mut value: u64 = 0;
+        for &unit in key {
+            if !(48..=57).contains(&unit) {
+                return None;
+            }
+            value = value * 10 + u64::from(unit - 48);
+        }
+        (value < 4_294_967_295).then_some(value as u32)
+    }
+
+    /// The longest array the runtime stores densely: a write past it (which would make
+    /// JavaScript keep a sparse array) panics.
+    pub(super) const DENSE_LIMIT: usize = 1 << 26;
+
+    /// The built-in functions of the prototypes: the prototype holding the property, its key,
+    /// and the function's owner (`""` for a constructor), name and `length`. Generated from
+    /// `Object.getOwnPropertyNames` of the prototypes in Node 24; `trimLeft` and `trimRight`
+    /// are the functions `trimStart` and `trimEnd`.
+    const BUILTINS: &[(&str, &str, &str, &str, u8)] = &[
+            ("Object", "constructor", "", "Object", 1),
+            ("Object", "__defineGetter__", "Object", "__defineGetter__", 2),
+            ("Object", "__defineSetter__", "Object", "__defineSetter__", 2),
+            ("Object", "hasOwnProperty", "Object", "hasOwnProperty", 1),
+            ("Object", "__lookupGetter__", "Object", "__lookupGetter__", 1),
+            ("Object", "__lookupSetter__", "Object", "__lookupSetter__", 1),
+            ("Object", "isPrototypeOf", "Object", "isPrototypeOf", 1),
+            ("Object", "propertyIsEnumerable", "Object", "propertyIsEnumerable", 1),
+            ("Object", "toString", "Object", "toString", 0),
+            ("Object", "valueOf", "Object", "valueOf", 0),
+            ("Object", "toLocaleString", "Object", "toLocaleString", 0),
+            ("Array", "constructor", "", "Array", 1),
+            ("Array", "at", "Array", "at", 1),
+            ("Array", "concat", "Array", "concat", 1),
+            ("Array", "copyWithin", "Array", "copyWithin", 2),
+            ("Array", "fill", "Array", "fill", 1),
+            ("Array", "find", "Array", "find", 1),
+            ("Array", "findIndex", "Array", "findIndex", 1),
+            ("Array", "findLast", "Array", "findLast", 1),
+            ("Array", "findLastIndex", "Array", "findLastIndex", 1),
+            ("Array", "lastIndexOf", "Array", "lastIndexOf", 1),
+            ("Array", "pop", "Array", "pop", 0),
+            ("Array", "push", "Array", "push", 1),
+            ("Array", "reverse", "Array", "reverse", 0),
+            ("Array", "shift", "Array", "shift", 0),
+            ("Array", "unshift", "Array", "unshift", 1),
+            ("Array", "slice", "Array", "slice", 2),
+            ("Array", "sort", "Array", "sort", 1),
+            ("Array", "splice", "Array", "splice", 2),
+            ("Array", "includes", "Array", "includes", 1),
+            ("Array", "indexOf", "Array", "indexOf", 1),
+            ("Array", "join", "Array", "join", 1),
+            ("Array", "keys", "Array", "keys", 0),
+            ("Array", "entries", "Array", "entries", 0),
+            ("Array", "values", "Array", "values", 0),
+            ("Array", "forEach", "Array", "forEach", 1),
+            ("Array", "filter", "Array", "filter", 1),
+            ("Array", "flat", "Array", "flat", 0),
+            ("Array", "flatMap", "Array", "flatMap", 1),
+            ("Array", "map", "Array", "map", 1),
+            ("Array", "every", "Array", "every", 1),
+            ("Array", "some", "Array", "some", 1),
+            ("Array", "reduce", "Array", "reduce", 1),
+            ("Array", "reduceRight", "Array", "reduceRight", 1),
+            ("Array", "toReversed", "Array", "toReversed", 0),
+            ("Array", "toSorted", "Array", "toSorted", 1),
+            ("Array", "toSpliced", "Array", "toSpliced", 2),
+            ("Array", "with", "Array", "with", 2),
+            ("Array", "toLocaleString", "Array", "toLocaleString", 0),
+            ("Array", "toString", "Array", "toString", 0),
+            ("String", "constructor", "", "String", 1),
+            ("String", "anchor", "String", "anchor", 1),
+            ("String", "at", "String", "at", 1),
+            ("String", "big", "String", "big", 0),
+            ("String", "blink", "String", "blink", 0),
+            ("String", "bold", "String", "bold", 0),
+            ("String", "charAt", "String", "charAt", 1),
+            ("String", "charCodeAt", "String", "charCodeAt", 1),
+            ("String", "codePointAt", "String", "codePointAt", 1),
+            ("String", "concat", "String", "concat", 1),
+            ("String", "endsWith", "String", "endsWith", 1),
+            ("String", "fontcolor", "String", "fontcolor", 1),
+            ("String", "fontsize", "String", "fontsize", 1),
+            ("String", "fixed", "String", "fixed", 0),
+            ("String", "includes", "String", "includes", 1),
+            ("String", "indexOf", "String", "indexOf", 1),
+            ("String", "isWellFormed", "String", "isWellFormed", 0),
+            ("String", "italics", "String", "italics", 0),
+            ("String", "lastIndexOf", "String", "lastIndexOf", 1),
+            ("String", "link", "String", "link", 1),
+            ("String", "localeCompare", "String", "localeCompare", 1),
+            ("String", "match", "String", "match", 1),
+            ("String", "matchAll", "String", "matchAll", 1),
+            ("String", "normalize", "String", "normalize", 0),
+            ("String", "padEnd", "String", "padEnd", 1),
+            ("String", "padStart", "String", "padStart", 1),
+            ("String", "repeat", "String", "repeat", 1),
+            ("String", "replace", "String", "replace", 2),
+            ("String", "replaceAll", "String", "replaceAll", 2),
+            ("String", "search", "String", "search", 1),
+            ("String", "slice", "String", "slice", 2),
+            ("String", "small", "String", "small", 0),
+            ("String", "split", "String", "split", 2),
+            ("String", "strike", "String", "strike", 0),
+            ("String", "sub", "String", "sub", 0),
+            ("String", "substr", "String", "substr", 2),
+            ("String", "substring", "String", "substring", 2),
+            ("String", "sup", "String", "sup", 0),
+            ("String", "startsWith", "String", "startsWith", 1),
+            ("String", "toString", "String", "toString", 0),
+            ("String", "toWellFormed", "String", "toWellFormed", 0),
+            ("String", "trim", "String", "trim", 0),
+            ("String", "trimStart", "String", "trimStart", 0),
+            ("String", "trimLeft", "String", "trimStart", 0),
+            ("String", "trimEnd", "String", "trimEnd", 0),
+            ("String", "trimRight", "String", "trimEnd", 0),
+            ("String", "toLocaleLowerCase", "String", "toLocaleLowerCase", 0),
+            ("String", "toLocaleUpperCase", "String", "toLocaleUpperCase", 0),
+            ("String", "toLowerCase", "String", "toLowerCase", 0),
+            ("String", "toUpperCase", "String", "toUpperCase", 0),
+            ("String", "valueOf", "String", "valueOf", 0),
+            ("Number", "constructor", "", "Number", 1),
+            ("Number", "toExponential", "Number", "toExponential", 1),
+            ("Number", "toFixed", "Number", "toFixed", 1),
+            ("Number", "toPrecision", "Number", "toPrecision", 1),
+            ("Number", "toString", "Number", "toString", 1),
+            ("Number", "valueOf", "Number", "valueOf", 0),
+            ("Number", "toLocaleString", "Number", "toLocaleString", 0),
+            ("Boolean", "constructor", "", "Boolean", 1),
+            ("Boolean", "toString", "Boolean", "toString", 0),
+            ("Boolean", "valueOf", "Boolean", "valueOf", 0)
+    ];
+
+    /// Names a function inherits from `Function.prototype` (or has as own properties), which
+    /// reading as values is not modelled.
+    const FUNCTION_NAMES: &[&str] = &[
+        "apply", "bind", "call", "toString", "constructor", "arguments", "caller", "prototype",
+    ];
+
+    /// The prototypes a value of this kind inherits from, nearest first.
+    fn holders(value: &Value) -> &'static [&'static str] {
+        match value {
+            Value::Array(_) => &["Array", "Object"],
+            Value::Text(_) => &["String", "Object"],
+            Value::Number(_) => &["Number", "Object"],
+            Value::Bool(_) => &["Boolean", "Object"],
+            Value::Object(_) | Value::Reason(_) => &["Object"],
+            Value::Undefined | Value::Null | Value::Function(_) => &[],
+        }
+    }
+
+    /// The built-in function a value of this kind inherits as `key`.
+    fn builtin(value: &Value, key: &[u16]) -> Option<u16> {
+        holders(value).iter().find_map(|holder| {
+            BUILTINS
+                .iter()
+                .position(|row| row.0 == *holder && is(key, row.1))
+                .map(|row| row as u16)
+        })
+    }
+
+    /// Whether `key` names something a value of this kind inherits (`in` finds it).
+    fn inherited(value: &Value, key: &[u16]) -> bool {
+        match value {
+            Value::Undefined | Value::Null => false,
+            Value::Function(_) => {
+                FUNCTION_NAMES.iter().any(|name| is(key, name))
+                    || BUILTINS.iter().any(|row| row.0 == "Object" && is(key, row.1))
+                    || is(key, "__proto__")
+            }
+            _ => builtin(value, key).is_some() || is(key, "__proto__"),
+        }
+    }
+
+    fn unsupported(what: &str, key: &[u16]) -> ! {
+        panic!("{what} {:?} of a dynamically typed value is unsupported", lossy(key))
+    }
+
+    type Thrown = super::__tsr_error::Error;
+
+    // Keep the shared handle in the exception. In particular, converting an
+    // array to text at throw time would both lose changes and run too early.
+    pub fn into_reason(value: Value) -> Thrown {
+        use super::__tsr_error::Primitive;
+        match value {
+            Value::Undefined => Thrown::primitive(Primitive::Undefined, units("undefined")),
+            Value::Null => Thrown::primitive(Primitive::Null, units("null")),
+            Value::Bool(b) => Thrown::primitive(Primitive::Boolean(b), units(if b { "true" } else { "false" })),
+            Value::Number(n) => Thrown::primitive(Primitive::Number(n), number_text(n)),
+            Value::Text(s) => Thrown::primitive(Primitive::String, s),
+            Value::Reason(reason) => (*reason).clone(),
+            other => Thrown::object(Vec::new(), Vec::new(), other),
+        }
+    }
+
+    pub fn data(reason: &Thrown) -> Option<&Value> {
+        reason.value.as_deref()?.downcast_ref::<Value>()
+    }
+
+    pub fn is_error(reason: &Thrown) -> bool {
+        reason.reason().is_none() && data(reason).is_none()
+    }
+
+    pub fn same_reason(left: &Thrown, right: &Thrown) -> bool {
+        match (data(left), data(right)) {
+            (Some(a), Some(b)) => a == b,
+            _ => left.same_reason(right),
+        }
+    }
+
+    pub fn reason_value(reason: &Thrown) -> Value {
+        use super::__tsr_error::Primitive;
+        if let Some(value) = data(reason) { return value.clone(); }
+        match reason.reason() {
+            Some(Primitive::Undefined) => Value::Undefined,
+            Some(Primitive::Null) => Value::Null,
+            Some(Primitive::Boolean(b)) => Value::Bool(*b),
+            Some(Primitive::Number(n)) => Value::Number(*n),
+            Some(Primitive::String) => Value::Text(reason.message.clone()),
+            Some(Primitive::BigInt | Primitive::Symbol(_)) | None => Value::Reason(Arc::new(reason.clone())),
+        }
+    }
+
+    impl Value {
+        pub fn reason_field(&self, name: &str) -> Option<Vec<u16>> {
+            match self.get(&units(name)).ok()? {
+                Self::Text(text) => Some(text),
+                _ => None,
+            }
+        }
+    }
+
+    /// A `TypeError` with V8's message.
+    fn type_error(message: Vec<u16>) -> Thrown {
+        super::__tsr_error::Error::new("TypeError", message)
+    }
+
+    fn joined(parts: &[&[u16]]) -> Vec<u16> {
+        parts.concat()
+    }
+
+    /// `undefined` or `null`, as V8 names them in messages.
+    fn empty_name(value: &Value) -> &'static str {
+        if matches!(value, Value::Null) { "null" } else { "undefined" }
+    }
+
+    fn not_object() -> Thrown {
+        type_error(units("Cannot convert undefined or null to object"))
+    }
+
+    fn not_primitive() -> Thrown {
+        type_error(units("Cannot convert object to primitive value"))
+    }
+
+    /// `<callee> is not a function`, with the callee as V8 prints the call's source.
+    fn not_function(callee: Option<&str>) -> Thrown {
+        match callee {
+            Some(callee) => type_error(units(&::std::format!("{callee} is not a function"))),
+            None => panic!(
+                "calling a property of a dynamically typed value that is not a function (V8 names the call in its TypeError, which is not modelled for this expression)"
+            ),
+        }
+    }
+
+    /// An error a program without a `catch` cannot handle: it ends the program as an uncaught
+    /// exception does.
+    pub fn uncaught<T>(result: Result<T, Thrown>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("Uncaught {error}"),
+        }
+    }
+
+    /// The new length `value` sets on an array (ArraySetLength): a `RangeError` unless it is
+    /// a whole number below 2^32.
+    fn array_length(value: &Value) -> Result<usize, Thrown> {
+        let number = value.to_number()?;
+        if !(number >= 0.0 && number < 4_294_967_296.0 && number.trunc() == number) {
+            return Err(super::__tsr_error::Error::new("RangeError", units("Invalid array length")));
+        }
+        Ok(number as usize)
+    }
+
+    fn dense(length: usize) {
+        if length > DENSE_LIMIT {
+            panic!("a dynamically typed array of length {length} is unsupported (JavaScript would keep it sparse)");
+        }
+    }
+
+    impl Value {
+        pub fn text(units: &[u16]) -> Self {
+            Self::Text(units.to_vec())
+        }
+
+        pub fn array(items: Vec<Value>) -> Self {
+            Self::Array(Arc::new(RwLock::new(items.into_iter().map(Some).collect())))
+        }
+
+        fn slots(items: Vec<Option<Value>>) -> Self {
+            Self::Array(Arc::new(RwLock::new(items)))
+        }
+
+        /// An object literal: each key set in turn (a repeated key keeps its first position).
+        pub fn object(entries: Vec<(Vec<u16>, Value)>) -> Self {
+            let mut object = Object::default();
+            for (key, value) in entries {
+                object.insert(&key, value);
+            }
+            Self::Object(Arc::new(RwLock::new(object)))
+        }
+
+        /// Refresh an existing interop handle without replacing its identity.
+        pub(super) fn replace_entries(&self, length: usize, entries: Vec<(Vec<u16>, Value)>) {
+            match self {
+                Self::Array(items) => {
+                    dense(length);
+                    let mut slots = vec![None; length];
+                    for (key, item) in entries {
+                        slots[array_index(&key).expect("validated array index") as usize] = Some(item);
+                    }
+                    *write(items) = slots;
+                }
+                Self::Object(object) => {
+                    let mut next = Object::default();
+                    for (key, item) in entries { next.insert(&key, item); }
+                    *write(object) = next;
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        /// `typeof value`.
+        pub fn type_of(&self) -> &'static str {
+            match self {
+                Self::Undefined => "undefined",
+                Self::Null | Self::Array(_) | Self::Object(_) => "object",
+                Self::Bool(_) => "boolean",
+                Self::Number(_) => "number",
+                Self::Text(_) => "string",
+                Self::Function(_) => "function",
+                Self::Reason(reason) => match reason.reason() {
+                    Some(super::__tsr_error::Primitive::BigInt) => "bigint",
+                    Some(super::__tsr_error::Primitive::Symbol(_)) => "symbol",
+                    _ => "object",
+                },
+            }
+        }
+
+        pub fn type_text(&self) -> Vec<u16> {
+            units(self.type_of())
+        }
+
+        pub fn is_undefined(&self) -> bool {
+            matches!(self, Self::Undefined)
+        }
+
+        pub fn is_null(&self) -> bool {
+            matches!(self, Self::Null)
+        }
+
+        /// `value == null`.
+        pub fn is_nullish(&self) -> bool {
+            matches!(self, Self::Undefined | Self::Null)
+        }
+
+        /// `Array.isArray(value)`.
+        pub fn is_array(&self) -> bool {
+            matches!(self, Self::Array(_))
+        }
+
+        /// ToBoolean.
+        pub fn truthy(&self) -> bool {
+            match self {
+                Self::Undefined | Self::Null => false,
+                Self::Bool(value) => *value,
+                Self::Number(value) => *value != 0.0 && !value.is_nan(),
+                Self::Text(value) => !value.is_empty(),
+                Self::Array(_) | Self::Object(_) | Self::Function(_) => true,
+                Self::Reason(reason) => self.type_of() != "bigint" || !is(&reason.message, "0"),
+            }
+        }
+
+        /// `===`: numbers by IEEE equality, strings by code units, arrays, objects and
+        /// functions by identity.
+        pub fn strict_equals(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Self::Undefined, Self::Undefined) | (Self::Null, Self::Null) => true,
+                (Self::Bool(a), Self::Bool(b)) => a == b,
+                (Self::Number(a), Self::Number(b)) => a == b,
+                (Self::Text(a), Self::Text(b)) => a == b,
+                (Self::Array(a), Self::Array(b)) => Arc::ptr_eq(a, b),
+                (Self::Object(a), Self::Object(b)) => Arc::ptr_eq(a, b),
+                (Self::Reason(a), Self::Reason(b)) => a.same_reason(b),
+                (Self::Function(a), Self::Function(b)) => {
+                    let (a, b) = (BUILTINS[*a as usize], BUILTINS[*b as usize]);
+                    a.2 == b.2 && a.3 == b.3
+                }
+                _ => false,
+            }
+        }
+
+        /// The number TypeScript proved this value is.
+        pub fn as_number(&self) -> f64 {
+            match self {
+                Self::Number(value) => *value,
+                other => panic!("expected a number, got {}", other.type_of()),
+            }
+        }
+
+        pub fn as_bool(&self) -> bool {
+            match self {
+                Self::Bool(value) => *value,
+                other => panic!("expected a boolean, got {}", other.type_of()),
+            }
+        }
+
+        pub fn as_text(&self) -> Vec<u16> {
+            match self {
+                Self::Text(value) => value.clone(),
+                other => panic!("expected a string, got {}", other.type_of()),
+            }
+        }
+
+        /// `value[key]` / `value.key`.
+        pub fn get(&self, key: &[u16]) -> Result<Value, Thrown> {
+            match self {
+                Self::Undefined | Self::Null => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot read properties of "),
+                        &units(empty_name(self)),
+                        &units(" (reading '"),
+                        key,
+                        &units("')"),
+                    ])));
+                }
+                Self::Object(object) => {
+                    if let Some(value) = read(object).get(key) {
+                        return Ok(value.clone());
+                    }
+                }
+                Self::Array(items) => {
+                    let items = read(items);
+                    if let Some(index) = array_index(key) {
+                        return Ok(items
+                            .get(index as usize)
+                            .and_then(Option::clone)
+                            .unwrap_or(Value::Undefined));
+                    }
+                    if is(key, "length") {
+                        return Ok(Value::Number(items.len() as f64));
+                    }
+                }
+                Self::Text(text) => {
+                    if let Some(index) = array_index(key) {
+                        return Ok(text
+                            .get(index as usize)
+                            .map_or(Value::Undefined, |&unit| Value::Text(::std::vec![unit])));
+                    }
+                    if is(key, "length") {
+                        return Ok(Value::Number(text.len() as f64));
+                    }
+                }
+                Self::Reason(reason) => {
+                    if reason.reason().is_none() {
+                        if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
+                        if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
+                    }
+                }
+                Self::Function(row) => {
+                    let row = BUILTINS[*row as usize];
+                    if is(key, "name") {
+                        return Ok(Value::Text(units(row.3)));
+                    }
+                    if is(key, "length") {
+                        return Ok(Value::Number(f64::from(row.4)));
+                    }
+                }
+                Self::Bool(_) | Self::Number(_) => {}
+            }
+            if let Some(row) = builtin(self, key) {
+                return Ok(Value::Function(row));
+            }
+            if inherited(self, key) {
+                unsupported("reading the inherited property", key);
+            }
+            Ok(Value::Undefined)
+        }
+
+        /// `value[number]`.
+        pub fn get_at(&self, key: f64) -> Result<Value, Thrown> {
+            self.get(&number_text(key))
+        }
+
+        /// `value[key] = item` (strict mode).
+        pub fn set(&self, key: &[u16], item: Value) -> Result<(), Thrown> {
+            match self {
+                Self::Object(object) => {
+                    let mut object = write(object);
+                    if object.get(key).is_none() && is(key, "__proto__") {
+                        panic!("setting __proto__ of a dynamically typed object is unsupported");
+                    }
+                    object.insert(key, item);
+                }
+                Self::Array(items) => {
+                    if let Some(index) = array_index(key) {
+                        let index = index as usize;
+                        let mut items = write(items);
+                        if index >= items.len() {
+                            dense(index + 1);
+                            items.resize_with(index + 1, || None);
+                        }
+                        items[index] = Some(item);
+                    } else if is(key, "length") {
+                        let length = array_length(&item)?;
+                        dense(length);
+                        write(items).resize_with(length, || None);
+                    } else {
+                        unsupported("setting the named property", key);
+                    }
+                }
+                Self::Function(_) | Self::Reason(_) => unsupported("setting the property", key),
+                Self::Undefined | Self::Null => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot set properties of "),
+                        &units(empty_name(self)),
+                        &units(" (setting '"),
+                        key,
+                        &units("')"),
+                    ])));
+                }
+                Self::Text(text) if self.text_own(text, key) => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot assign to read only property '"),
+                        key,
+                        &units("' of string '"),
+                        text,
+                        &units("'"),
+                    ])));
+                }
+                _ => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot create property '"),
+                        key,
+                        &units("' on "),
+                        &units(self.type_of()),
+                        &units(" '"),
+                        &self.primitive_text(),
+                        &units("'"),
+                    ])));
+                }
+            }
+            Ok(())
+        }
+
+        pub fn set_at(&self, key: f64, item: Value) -> Result<(), Thrown> {
+            self.set(&number_text(key), item)
+        }
+
+        /// Whether `key` is an own property of a string (an index or `length`).
+        fn text_own(&self, text: &[u16], key: &[u16]) -> bool {
+            array_index(key).is_some_and(|index| (index as usize) < text.len()) || is(key, "length")
+        }
+
+        /// `delete value[key]` (strict mode).
+        pub fn delete(&self, key: &[u16]) -> Result<bool, Thrown> {
+            match self {
+                Self::Object(object) => {
+                    write(object).remove(key);
+                    Ok(true)
+                }
+                Self::Undefined | Self::Null => Err(not_object()),
+                Self::Text(text) if self.text_own(text, key) => Err(type_error(joined(&[
+                    &units("Cannot delete property '"),
+                    key,
+                    &units("' of [object String]"),
+                ]))),
+                Self::Array(items) => {
+                    if let Some(index) = array_index(key) {
+                        // The element becomes a hole.
+                        if let Some(slot) = write(items).get_mut(index as usize) {
+                            *slot = None;
+                        }
+                    } else if is(key, "length") {
+                        return Err(type_error(units(
+                            "Cannot delete property 'length' of [object Array]",
+                        )));
+                    }
+                    Ok(true)
+                }
+                Self::Function(_) | Self::Reason(_) => unsupported("deleting the property", key),
+                _ => Ok(true),
+            }
+        }
+
+        /// `key in value`.
+        pub fn has(&self, key: &[u16]) -> Result<bool, Thrown> {
+            let own = match self {
+                Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
+                Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack"),
+                _ => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot use 'in' operator to search for '"),
+                        key,
+                        &units("' in "),
+                        &self.primitive_text(),
+                    ])));
+                }
+            };
+            // An inherited name (`'toString' in value`) is found on the prototype.
+            Ok(own || inherited(self, key))
+        }
+
+        /// `Object.hasOwn(value, key)`.
+        pub fn has_own(&self, key: &[u16]) -> Result<bool, Thrown> {
+            Ok(match self {
+                Self::Undefined | Self::Null => return Err(not_object()),
+                Self::Object(object) => read(object).get(key).is_some(),
+                Self::Array(items) => {
+                    let items = read(items);
+                    array_index(key).is_some_and(|index| matches!(items.get(index as usize), Some(Some(_))))
+                        || is(key, "length")
+                }
+                Self::Text(text) => self.text_own(text, key),
+                Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || is(key, "message") && !reason.message.is_empty()),
+                Self::Function(row) => {
+                    is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
+                }
+                Self::Bool(_) | Self::Number(_) => false,
+            })
+        }
+
+        /// The own data property `method` of a plain object, which a call of `value.method()`
+        /// would call instead of the inherited one.
+        fn own_method(&self, method: &str) -> Option<Value> {
+            match self {
+                Self::Object(object) => read(object).get(&units(method)).cloned(),
+                _ => None,
+            }
+        }
+
+        /// `value.hasOwnProperty(key)`; `callee` is the call's source as V8 prints it.
+        pub fn has_own_property(&self, key: &[u16], callee: Option<&str>) -> Result<bool, Thrown> {
+            if self.is_nullish() {
+                return self.get(&units("hasOwnProperty")).map(|_| false);
+            }
+            match self.own_method("hasOwnProperty") {
+                None => {}
+                Some(Value::Function(row)) if BUILTINS[row as usize].3 == "hasOwnProperty" => {}
+                Some(Value::Function(_)) => panic!(
+                    "calling a built-in function stored as a property of a dynamically typed value is unsupported"
+                ),
+                Some(_) => return Err(not_function(callee)),
+            }
+            self.has_own(key)
+        }
+
+        /// `value.toString()`; `callee` is the call's source as V8 prints it.
+        pub fn call_to_string(&self, callee: Option<&str>) -> Result<Vec<u16>, Thrown> {
+            if self.is_nullish() {
+                return self.get(&units("toString")).map(|_| Vec::new());
+            }
+            match self.own_method("toString") {
+                None => {}
+                Some(Value::Function(row))
+                    if BUILTINS[row as usize].2 == "Object" && BUILTINS[row as usize].3 == "toString" => {}
+                Some(Value::Function(_)) => panic!(
+                    "calling a built-in function stored as a property of a dynamically typed value is unsupported"
+                ),
+                Some(_) => return Err(not_function(callee)),
+            }
+            Ok(match self {
+                // Object.prototype.toString, whatever own `valueOf` the object has.
+                Self::Object(_) => units("[object Object]"),
+                _ => self.to_text()?,
+            })
+        }
+
+        /// `value.constructor === Object` (`Array`, `String`, `Number`, `Boolean`).
+        pub fn constructor_is(&self, name: &str) -> Result<bool, Thrown> {
+            // A function's constructor is `Function`, none of the names compared with.
+            if let Self::Function(_) = self {
+                return Ok(false);
+            }
+            Ok(match self.get(&units("constructor"))? {
+                Value::Function(row) => {
+                    let row = BUILTINS[row as usize];
+                    row.2.is_empty() && row.3 == name
+                }
+                _ => false,
+            })
+        }
+
+        /// `Object.keys(value)`.
+        pub fn keys(&self) -> Result<Vec<Vec<u16>>, Thrown> {
+            Ok(self.entries()?.into_iter().map(|(key, _)| key).collect())
+        }
+
+        /// `Object.values(value)`.
+        pub fn values(&self) -> Result<Vec<Value>, Thrown> {
+            Ok(self.entries()?.into_iter().map(|(_, value)| value).collect())
+        }
+
+        /// `Object.entries(value)`.
+        pub fn entries(&self) -> Result<Vec<(Vec<u16>, Value)>, Thrown> {
+            Ok(match self {
+                Self::Object(object) => {
+                    let object = read(object);
+                    object
+                        .order()
+                        .into_iter()
+                        .map(|at| (object.keys[at].clone(), object.values[at].clone()))
+                        .collect()
+                }
+                Self::Array(items) => read(items)
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| Some((number_text(index as f64), item.clone()?)))
+                    .collect(),
+                Self::Text(text) => text
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &unit)| (number_text(index as f64), Value::Text(::std::vec![unit])))
+                    .collect(),
+                Self::Undefined | Self::Null => return Err(not_object()),
+                Self::Bool(_) | Self::Number(_) | Self::Function(_) | Self::Reason(_) => Vec::new(),
+            })
+        }
+
+        fn elements(&self) -> &Arc<RwLock<Vec<Option<Value>>>> {
+            match self {
+                Self::Array(items) => items,
+                other => panic!("expected an array, got {}", other.type_of()),
+            }
+        }
+
+        /// `array.push(item)`: the new length.
+        pub fn push(&self, item: Value) -> f64 {
+            match self {
+                Self::Array(items) => {
+                    let mut items = write(items);
+                    items.push(Some(item));
+                    items.len() as f64
+                }
+                other => panic!("push of a dynamically typed {} is unsupported", other.type_of()),
+            }
+        }
+
+        /// `array.pop()`: the last element (`undefined` for a hole or an empty array).
+        pub fn pop(&self) -> Value {
+            match self {
+                Self::Array(items) => write(items).pop().flatten().unwrap_or(Value::Undefined),
+                other => panic!("pop of a dynamically typed {} is unsupported", other.type_of()),
+            }
+        }
+
+        /// The elements of an array (TypeScript proved it one), holes read as `undefined`.
+        pub fn snapshot(&self) -> Vec<Value> {
+            read(self.elements())
+                .iter()
+                .map(|slot| slot.clone().unwrap_or(Value::Undefined))
+                .collect()
+        }
+
+        /// The length of an array an array method walks, read once before it starts.
+        pub fn walk_length(&self) -> usize {
+            read(self.elements()).len()
+        }
+
+        /// The element at `index` now, for the array methods that skip holes (`forEach`,
+        /// `filter`, `some`, ...): `None` for a hole or past the current end.
+        pub fn visit(&self, index: usize) -> Option<Value> {
+            read(self.elements()).get(index).cloned().flatten()
+        }
+
+        /// The element at `index` now, for `find` and `findIndex`, which read holes as
+        /// `undefined`.
+        pub fn element(&self, index: usize) -> Value {
+            self.visit(index).unwrap_or(Value::Undefined)
+        }
+
+        /// The element at `index` now, for `map`, whose result keeps holes: a hole panics,
+        /// since the static array `map` returns has none.
+        pub fn mapped(&self, index: usize) -> Value {
+            self.visit(index).unwrap_or_else(|| {
+                panic!("map over a dynamically typed array with holes is unsupported")
+            })
+        }
+
+        /// A relative index (`slice`, `at`, `indexOf`'s start): negative counts from `length`.
+        fn relative(position: f64, length: usize) -> usize {
+            let position = if position.is_nan() { 0.0 } else { position.trunc() };
+            if position < 0.0 {
+                length.saturating_sub((-position).min(usize::MAX as f64) as usize)
+            } else {
+                (position.min(usize::MAX as f64) as usize).min(length)
+            }
+        }
+
+        /// `array.join(separator)` (`,` when `separator` is `None`).
+        pub fn join(&self, separator: Option<&[u16]>) -> Result<Vec<u16>, Thrown> {
+            let mut out = Vec::new();
+            let mut open = ::std::vec![self.identity()];
+            self.join_into(&mut out, separator.unwrap_or(&[44]), &mut open)?;
+            Ok(out)
+        }
+
+        fn join_into(&self, out: &mut Vec<u16>, separator: &[u16], open: &mut Vec<*const ()>) -> Result<(), Thrown> {
+            let items: Vec<Option<Value>> = read(self.elements()).clone();
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.extend_from_slice(separator);
+                }
+                if let Some(item) = item
+                    && !item.is_nullish()
+                {
+                    item.write_text(out, open)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn identity(&self) -> *const () {
+            match self {
+                Self::Array(items) => Arc::as_ptr(items).cast::<()>(),
+                Self::Object(object) => Arc::as_ptr(object).cast::<()>(),
+                _ => ::core::ptr::null(),
+            }
+        }
+
+        /// `array.indexOf(value, from)` (strict equality; holes are skipped).
+        pub fn index_of(&self, value: &Value, from: Option<f64>) -> f64 {
+            let items = read(self.elements());
+            let start = from.map_or(0, |from| Self::relative(from, items.len()));
+            items[start..]
+                .iter()
+                .position(|item| item.as_ref().is_some_and(|item| item.strict_equals(value)))
+                .map_or(-1.0, |at| (start + at) as f64)
+        }
+
+        /// `array.lastIndexOf(value, from)` (strict equality; holes are skipped).
+        pub fn last_index_of(&self, value: &Value, from: Option<f64>) -> f64 {
+            let items = read(self.elements());
+            let length = items.len();
+            let end = match from {
+                None => length,
+                Some(from) => {
+                    let from = if from.is_nan() { 0.0 } else { from.trunc() };
+                    if from < 0.0 {
+                        let back = (-from).min(usize::MAX as f64) as usize;
+                        if back > length {
+                            return -1.0;
+                        }
+                        length - back + 1
+                    } else {
+                        (from.min(usize::MAX as f64) as usize).saturating_add(1).min(length)
+                    }
+                }
+            };
+            items[..end]
+                .iter()
+                .rposition(|item| item.as_ref().is_some_and(|item| item.strict_equals(value)))
+                .map_or(-1.0, |at| at as f64)
+        }
+
+        /// `array.includes(value, from)` (SameValueZero: `NaN` finds `NaN`; a hole is
+        /// `undefined`).
+        pub fn includes(&self, value: &Value, from: Option<f64>) -> bool {
+            let items = read(self.elements());
+            let start = from.map_or(0, |from| Self::relative(from, items.len()));
+            items[start..].iter().any(|item| match (item.as_ref().unwrap_or(&Value::Undefined), value) {
+                (Self::Number(a), Self::Number(b)) => a == b || a.is_nan() && b.is_nan(),
+                (item, value) => item.strict_equals(value),
+            })
+        }
+
+        /// `array.slice(start, end)`: a new array (holes stay holes).
+        pub fn slice(&self, start: Option<f64>, end: Option<f64>) -> Value {
+            let items = read(self.elements());
+            let length = items.len();
+            let start = start.map_or(0, |start| Self::relative(start, length));
+            let end = end.map_or(length, |end| Self::relative(end, length)).max(start);
+            Value::slots(items[start..end].to_vec())
+        }
+
+        /// `array.at(index)`.
+        pub fn at(&self, index: f64) -> Value {
+            let items = read(self.elements());
+            let index = if index.is_nan() { 0.0 } else { index.trunc() };
+            let at = if index < 0.0 { items.len() as f64 + index } else { index };
+            if at < 0.0 || at >= items.len() as f64 {
+                Value::Undefined
+            } else {
+                items[at as usize].clone().unwrap_or(Value::Undefined)
+            }
+        }
+
+        /// `array.concat(...items)`: a new array; array arguments are spread one level (holes
+        /// stay holes).
+        pub fn concat(&self, others: Vec<Value>) -> Value {
+            let mut items: Vec<Option<Value>> = read(self.elements()).clone();
+            for other in others {
+                match &other {
+                    Self::Array(more) => items.extend(read(more).iter().cloned()),
+                    _ => items.push(Some(other)),
+                }
+            }
+            dense(items.len());
+            Value::slots(items)
+        }
+
+        /// The element at `index` of an array a `for...of` loop walks, or `None` past its
+        /// current end (the loop reads the length again before every step, as JavaScript does;
+        /// a hole is `undefined`).
+        pub fn iterate(&self, index: usize) -> Option<Value> {
+            match self {
+                Self::Array(items) => read(items).get(index).map(|slot| slot.clone().unwrap_or(Value::Undefined)),
+                other => panic!(
+                    "for...of over a dynamically typed {} is unsupported (only arrays)",
+                    other.type_of()
+                ),
+            }
+        }
+
+        /// The text of a primitive, as messages show it.
+        fn primitive_text(&self) -> Vec<u16> {
+            match self {
+                Self::Undefined => units("undefined"),
+                Self::Reason(reason) => super::__tsr_error::text(&reason.name, &reason.message),
+                Self::Null => units("null"),
+                Self::Bool(value) => units(if *value { "true" } else { "false" }),
+                Self::Number(value) => number_text(*value),
+                Self::Text(value) => value.clone(),
+                _ => panic!("expected a primitive"),
+            }
+        }
+
+        /// `String(value)`.
+        pub fn to_text(&self) -> Result<Vec<u16>, Thrown> {
+            let mut out = Vec::new();
+            let mut open = Vec::new();
+            self.write_text(&mut out, &mut open)?;
+            Ok(out)
+        }
+
+        /// The text of the primitive a plain object converts to (OrdinaryToPrimitive): its
+        /// inherited `toString` gives `[object Object]` and its inherited `valueOf` the object
+        /// itself; an own data property of either name is not callable and is passed over, so
+        /// an own `toString` leaves no primitive (whichever method is tried first).
+        fn object_primitive(&self) -> Result<Vec<u16>, Thrown> {
+            for name in ["toString", "valueOf"] {
+                if let Some(Value::Function(_)) = self.own_method(name) {
+                    panic!(
+                        "converting a dynamically typed object with a built-in function as its own {name} is unsupported"
+                    );
+                }
+            }
+            if self.own_method("toString").is_some() {
+                return Err(not_primitive());
+            }
+            Ok(units("[object Object]"))
+        }
+
+        fn write_text(&self, out: &mut Vec<u16>, open: &mut Vec<*const ()>) -> Result<(), Thrown> {
+            match self {
+                Self::Object(_) => out.extend(self.object_primitive()?),
+                Self::Array(items) => {
+                    // Array.prototype.join: a cycle is joined as the empty string.
+                    let id = Arc::as_ptr(items).cast::<()>();
+                    if open.contains(&id) {
+                        return Ok(());
+                    }
+                    open.push(id);
+                    let outcome = self.join_into(out, &[44], open);
+                    open.pop();
+                    outcome?;
+                }
+                Self::Function(row) => {
+                    out.extend(units(&::std::format!("function {}() {{ [native code] }}", BUILTINS[*row as usize].3)));
+                }
+                _ => out.extend(self.primitive_text()),
+            }
+            Ok(())
+        }
+
+        /// `Number(value)`.
+        pub fn to_number(&self) -> Result<f64, Thrown> {
+            Ok(match self {
+                Self::Undefined => f64::NAN,
+                Self::Null => 0.0,
+                Self::Bool(value) => f64::from(u8::from(*value)),
+                Self::Number(value) => *value,
+                Self::Text(value) => to_number(value),
+                Self::Object(_) => to_number(&self.object_primitive()?),
+                Self::Reason(_) if self.type_of() == "symbol" => return Err(type_error(units("Cannot convert a Symbol value to a number"))),
+                Self::Reason(_) | Self::Array(_) | Self::Function(_) => to_number(&self.to_text()?),
+            })
+        }
+
+        /// `Number.isFinite(value)`.
+        pub fn is_finite(&self) -> bool {
+            matches!(self, Self::Number(value) if value.is_finite())
+        }
+
+        /// `Number.isInteger(value)`.
+        pub fn is_integer(&self) -> bool {
+            matches!(self, Self::Number(value) if value.is_finite() && value.trunc() == *value)
+        }
+
+        /// `Number.isSafeInteger(value)`.
+        pub fn is_safe_integer(&self) -> bool {
+            self.is_integer() && self.as_number().abs() <= 9_007_199_254_740_991.0
+        }
+
+        /// `Number.isNaN(value)`.
+        pub fn is_nan(&self) -> bool {
+            matches!(self, Self::Number(value) if value.is_nan())
+        }
+
+        /// `JSON.stringify(value)` written compactly into `out`: false (nothing written) when
+        /// the result is `undefined`.
+        pub fn json_write(&self, out: &mut Vec<u16>) -> Result<bool, Thrown> {
+            Json { out, stack: Vec::new(), replacer: None, keys: None }.property(Key::Root, self.clone())
+        }
+
+        /// `JSON.stringify(value, replacer)` written compactly into `out`: `replacer` is called
+        /// with each key and value (`""` and the value first), and `keys` (an array replacer)
+        /// lists the properties objects write.
+        pub fn json_replaced(
+            &self,
+            out: &mut Vec<u16>,
+            replacer: Option<&mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>>,
+            keys: Option<Vec<Vec<u16>>>,
+        ) -> Result<bool, Thrown> {
+            Json { out, stack: Vec::new(), replacer, keys }.property(Key::Root, self.clone())
+        }
+
+        /// `JSON.stringify(value)` of a dynamic value inside a static one: an error (a cycle)
+        /// is kept for `json_error` to return once the whole value is written.
+        pub fn json_nested(&self, out: &mut Vec<u16>) -> bool {
+            match self.json_write(out) {
+                Ok(written) => written,
+                Err(error) => {
+                    JSON_ERROR.with(|slot| {
+                        slot.borrow_mut().get_or_insert(error);
+                    });
+                    true
+                }
+            }
+        }
+    }
+
+    ::std::thread_local! {
+        static JSON_ERROR: ::core::cell::RefCell<Option<Thrown>> = const { ::core::cell::RefCell::new(None) };
+    }
+
+    /// The error a dynamic value inside a static one threw while `JSON.stringify` wrote it.
+    pub fn json_error() -> Result<(), Thrown> {
+        match JSON_ERROR.with(|slot| slot.borrow_mut().take()) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// The array replacer of `JSON.stringify`: its strings and numbers (as strings), without
+    /// repeats, in order.
+    pub fn json_keys(replacer: &Value) -> Vec<Vec<u16>> {
+        let mut keys: Vec<Vec<u16>> = Vec::new();
+        for item in replacer.snapshot() {
+            let key = match item {
+                Value::Text(text) => text,
+                Value::Number(number) => number_text(number),
+                _ => continue,
+            };
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// The key a value was reached by, as the circular-structure message names it.
+    #[derive(Clone)]
+    enum Key {
+        Root,
+        Index(usize),
+        Property(Vec<u16>),
+    }
+
+    impl Key {
+        fn text(&self) -> Vec<u16> {
+            match self {
+                Self::Root => Vec::new(),
+                Self::Index(index) => number_text(*index as f64),
+                Self::Property(key) => key.clone(),
+            }
+        }
+
+        fn describe(&self) -> Vec<u16> {
+            match self {
+                Self::Index(index) => units(&::std::format!("index {index}")),
+                Self::Property(key) if !key.is_empty() => joined(&[&units("property '"), key, &units("'")]),
+                _ => units("<anonymous>"),
+            }
+        }
+    }
+
+    /// SerializeJSONProperty and its helpers, writing compactly (a `space` re-indents the
+    /// text afterwards).
+    /// A replacer function of `JSON.stringify` (or a reviver of `JSON.parse`): called with a key
+    /// and a value.
+    type Replacer<'f> = &'f mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>;
+
+    struct Json<'a, 'f> {
+        out: &'a mut Vec<u16>,
+        /// The arrays and objects being written: how each was reached, its identity and its
+        /// constructor's name.
+        stack: Vec<(Key, *const (), &'static str)>,
+        replacer: Option<Replacer<'f>>,
+        keys: Option<Vec<Vec<u16>>>,
+    }
+
+    impl Json<'_, '_> {
+        /// Writes `value` (reached by `key`); false when it writes nothing (`undefined`).
+        fn property(&mut self, key: Key, value: Value) -> Result<bool, Thrown> {
+            if let Some(Value::Function(_)) = value.own_method("toJSON") {
+                panic!("JSON.stringify of a dynamically typed object whose toJSON is a built-in function is unsupported");
+            }
+            let value = match self.replacer.as_mut() {
+                Some(replacer) => replacer(&key.text(), value)?,
+                None => value,
+            };
+            match &value {
+                Value::Undefined | Value::Function(_) => return Ok(false),
+                Value::Reason(reason) => match reason.reason() {
+                    Some(super::__tsr_error::Primitive::Symbol(_)) => return Ok(false),
+                    Some(super::__tsr_error::Primitive::BigInt) => return Err(type_error(units("Do not know how to serialize a BigInt"))),
+                    _ => self.out.extend(units("{}")),
+                },
+                Value::Null => self.out.extend(units("null")),
+                Value::Bool(value) => self.out.extend(units(if *value { "true" } else { "false" })),
+                Value::Number(value) => {
+                    if value.is_finite() {
+                        self.out.extend(number_text(*value));
+                    } else {
+                        self.out.extend(units("null"));
+                    }
+                }
+                Value::Text(value) => json_quote(self.out, value),
+                Value::Array(items) => {
+                    self.enter(key, value.identity(), "Array")?;
+                    let length = read(items).len();
+                    self.out.push(91);
+                    for index in 0..length {
+                        if index > 0 {
+                            self.out.push(44);
+                        }
+                        let item = value.get_at(index as f64)?;
+                        if !self.property(Key::Index(index), item)? {
+                            self.out.extend(units("null"));
+                        }
+                    }
+                    self.out.push(93);
+                    self.stack.pop();
+                }
+                Value::Object(_) => {
+                    self.enter(key, value.identity(), "Object")?;
+                    let keys = match &self.keys {
+                        Some(keys) => keys.clone(),
+                        None => value.keys()?,
+                    };
+                    self.out.push(123);
+                    let mut first = true;
+                    for key in keys {
+                        let item = value.get(&key)?;
+                        let mark = self.out.len();
+                        if !first {
+                            self.out.push(44);
+                        }
+                        json_quote(self.out, &key);
+                        self.out.push(58);
+                        if self.property(Key::Property(key), item)? {
+                            first = false;
+                        } else {
+                            self.out.truncate(mark);
+                        }
+                    }
+                    self.out.push(125);
+                    self.stack.pop();
+                }
+            }
+            Ok(true)
+        }
+
+        /// Starts writing an array or object: V8's TypeError when it is already being written.
+        fn enter(&mut self, key: Key, id: *const (), constructor: &'static str) -> Result<(), Thrown> {
+            let Some(start) = self.stack.iter().position(|entry| entry.1 == id) else {
+                self.stack.push((key, id, constructor));
+                return Ok(());
+            };
+            let line = |entry: &(Key, *const (), &'static str)| {
+                joined(&[
+                    &units("\n    |     "),
+                    &entry.0.describe(),
+                    &units(&::std::format!(" -> object with constructor '{}'", entry.2)),
+                ])
+            };
+            let mut message = units(&::std::format!(
+                "Converting circular structure to JSON\n    --> starting at object with constructor '{}'",
+                self.stack[start].2
+            ));
+            let middle = &self.stack[start + 1..];
+            if middle.len() > 3 {
+                for entry in &middle[..2] {
+                    message.extend(line(entry));
+                }
+                message.extend(units("\n    |     ..."));
+                message.extend(line(&middle[middle.len() - 1]));
+            } else {
+                for entry in middle {
+                    message.extend(line(entry));
+                }
+            }
+            message.extend(joined(&[&units("\n    --- "), &key.describe(), &units(" closes the circle")]));
+            Err(type_error(message))
+        }
+    }
+
+    /// `JSON.parse(text, reviver)`: the parsed value, then InternalizeJSONProperty from the
+    /// root (`""` of a new object holding it), calling `reviver` with each key and value,
+    /// innermost first; an `undefined` result deletes the property.
+    pub fn json_revive(
+        text: &[u16],
+        reviver: &mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>,
+    ) -> Result<Value, Thrown> {
+        let root = Value::object(::std::vec![(Vec::new(), json_parse(text)?)]);
+        internalize(&root, Vec::new(), reviver)
+    }
+
+    fn internalize(
+        holder: &Value,
+        key: Vec<u16>,
+        reviver: &mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>,
+    ) -> Result<Value, Thrown> {
+        let value = holder.get(&key)?;
+        let keys: Vec<Vec<u16>> = match &value {
+            Value::Array(items) => (0..read(items).len()).map(|index| number_text(index as f64)).collect(),
+            Value::Object(_) => value.keys()?,
+            _ => Vec::new(),
+        };
+        for key in keys {
+            let revived = internalize(&value, key.clone(), reviver)?;
+            if revived.is_undefined() {
+                value.delete(&key)?;
+            } else {
+                value.set(&key, revived)?;
+            }
+        }
+        reviver(&key, value)
+    }
+
+
+    fn number_text(value: f64) -> Vec<u16> {
+        super::__tsr_int_ops::number_text(value)
+    }
+
+    fn to_number(text: &[u16]) -> f64 {
+        super::__tsr_text_ops::to_number(text)
+    }
+
+    fn json_quote(out: &mut Vec<u16>, text: &[u16]) {
+        super::__tsr_text_ops::json_quote(out, text);
+    }
+
+    /// `JSON.parse(text)`: V8's parser, with its SyntaxError messages.
+    pub fn json_parse(text: &[u16]) -> Result<Value, super::__tsr_error::Error> {
+        let mut parser = Parser { text, at: 0 };
+        let value = parser.value()?;
+        parser.space();
+        if parser.at < text.len() {
+            return Err(parser.positioned("Unexpected non-whitespace character after JSON"));
+        }
+        Ok(value)
+    }
+
+    struct Parser<'a> {
+        text: &'a [u16],
+        at: usize,
+    }
+
+    type Parsed<T> = Result<T, super::__tsr_error::Error>;
+
+    impl Parser<'_> {
+        fn error(message: Vec<u16>) -> super::__tsr_error::Error {
+            super::__tsr_error::Error::new("SyntaxError", message)
+        }
+
+        fn peek(&self) -> Option<u16> {
+            self.text.get(self.at).copied()
+        }
+
+        fn space(&mut self) {
+            while matches!(self.peek(), Some(32 | 9 | 10 | 13)) {
+                self.at += 1;
+            }
+        }
+
+        /// `<what> in JSON at position N (line L column C)`.
+        fn located(&self, what: &str) -> super::__tsr_error::Error {
+            self.positioned(&::std::format!("{what} in JSON"))
+        }
+
+        /// `<what> at position N (line L column C)`.
+        fn positioned(&self, what: &str) -> super::__tsr_error::Error {
+            let mut line = 1;
+            let mut start = 0;
+            let mut index = 0;
+            while index < self.at {
+                match self.text[index] {
+                    13 if self.text.get(index + 1) == Some(&10) => {
+                        index += 1;
+                        line += 1;
+                        start = index + 1;
+                    }
+                    10 | 13 => {
+                        line += 1;
+                        start = index + 1;
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            let column = self.at - start + 1;
+            Self::error(units(&::std::format!(
+                "{what} at position {} (line {line} column {column})",
+                self.at
+            )))
+        }
+
+        /// V8's message for an unexpected character where a value or a token was expected.
+        fn unexpected(&self) -> super::__tsr_error::Error {
+            let Some(unit) = self.peek() else {
+                return Self::error(units("Unexpected end of JSON input"));
+            };
+            if matches!(unit, 34) {
+                return self.located("Unexpected string");
+            }
+            if matches!(unit, 45 | 48..=57) {
+                return self.located("Unexpected number");
+            }
+            for special in ["NaN", "Infinity", "undefined", "[object Object]"] {
+                if self.text.iter().copied().eq(special.encode_utf16()) {
+                    return Self::error(units(&::std::format!("\"{special}\" is not valid JSON")));
+                }
+            }
+            const CONTEXT: usize = 10;
+            let length = self.text.len();
+            let pos = self.at;
+            let mut message = units("Unexpected token '");
+            message.push(unit);
+            message.extend(units("', "));
+            if length <= CONTEXT * 2 {
+                message.push(34);
+                message.extend_from_slice(self.text);
+                message.push(34);
+            } else if pos < CONTEXT {
+                message.push(34);
+                message.extend_from_slice(&self.text[..(pos + CONTEXT).min(length)]);
+                message.extend(units("\"..."));
+            } else if pos < length - CONTEXT {
+                message.extend(units("...\""));
+                message.extend_from_slice(&self.text[pos - CONTEXT..pos + CONTEXT]);
+                message.extend(units("\"..."));
+            } else {
+                message.extend(units("...\""));
+                message.extend_from_slice(&self.text[pos - CONTEXT..]);
+                message.push(34);
+            }
+            message.extend(units(" is not valid JSON"));
+            Self::error(message)
+        }
+
+        fn value(&mut self) -> Parsed<Value> {
+            self.space();
+            match self.peek() {
+                Some(34) => Ok(Value::Text(self.string()?)),
+                Some(45 | 48..=57) => self.number(),
+                Some(123) => self.object(),
+                Some(91) => self.array(),
+                Some(116) => self.literal("true", Value::Bool(true)),
+                Some(102) => self.literal("false", Value::Bool(false)),
+                Some(110) => self.literal("null", Value::Null),
+                _ => Err(self.unexpected()),
+            }
+        }
+
+        fn literal(&mut self, word: &str, value: Value) -> Parsed<Value> {
+            for unit in word.encode_utf16() {
+                if self.peek() != Some(unit) {
+                    return Err(self.unexpected());
+                }
+                self.at += 1;
+            }
+            Ok(value)
+        }
+
+        fn digits(&mut self) -> usize {
+            let start = self.at;
+            while matches!(self.peek(), Some(48..=57)) {
+                self.at += 1;
+            }
+            self.at - start
+        }
+
+        fn number(&mut self) -> Parsed<Value> {
+            let start = self.at;
+            if self.peek() == Some(45) {
+                self.at += 1;
+                if !matches!(self.peek(), Some(48..=57)) {
+                    return Err(self.located("No number after minus sign"));
+                }
+            }
+            if self.peek() == Some(48) {
+                self.at += 1;
+                if matches!(self.peek(), Some(48..=57)) {
+                    return Err(self.located("Unexpected number"));
+                }
+            } else {
+                self.digits();
+            }
+            if self.peek() == Some(46) {
+                self.at += 1;
+                if self.digits() == 0 {
+                    return Err(self.located("Unterminated fractional number"));
+                }
+            }
+            if matches!(self.peek(), Some(101 | 69)) {
+                self.at += 1;
+                if matches!(self.peek(), Some(43 | 45)) {
+                    self.at += 1;
+                }
+                if self.digits() == 0 {
+                    return Err(self.located("Exponent part is missing a number"));
+                }
+            }
+            let literal: String = self.text[start..self.at].iter().map(|&unit| unit as u8 as char).collect();
+            Ok(Value::Number(literal.parse::<f64>().unwrap_or(f64::NAN)))
+        }
+
+        fn string(&mut self) -> Parsed<Vec<u16>> {
+            self.at += 1;
+            let mut out = Vec::new();
+            loop {
+                let Some(unit) = self.peek() else {
+                    return Err(self.located("Unterminated string"));
+                };
+                match unit {
+                    34 => {
+                        self.at += 1;
+                        return Ok(out);
+                    }
+                    92 => {
+                        self.at += 1;
+                        let Some(escape) = self.peek() else {
+                            return Err(self.unexpected());
+                        };
+                        let simple = match escape {
+                            34 => Some(34),
+                            92 => Some(92),
+                            47 => Some(47),
+                            98 => Some(8),
+                            102 => Some(12),
+                            110 => Some(10),
+                            114 => Some(13),
+                            116 => Some(9),
+                            _ => None,
+                        };
+                        if let Some(simple) = simple {
+                            out.push(simple);
+                            self.at += 1;
+                            continue;
+                        }
+                        if escape != 117 {
+                            return Err(self.located("Bad escaped character"));
+                        }
+                        self.at += 1;
+                        let mut code: u16 = 0;
+                        for _ in 0..4 {
+                            let digit = match self.peek() {
+                                Some(unit @ 48..=57) => unit - 48,
+                                Some(unit @ 97..=102) => unit - 87,
+                                Some(unit @ 65..=70) => unit - 55,
+                                _ => return Err(self.located("Bad Unicode escape")),
+                            };
+                            code = code * 16 + digit;
+                            self.at += 1;
+                        }
+                        out.push(code);
+                    }
+                    0..=31 => return Err(self.located("Bad control character in string literal")),
+                    _ => {
+                        out.push(unit);
+                        self.at += 1;
+                    }
+                }
+            }
+        }
+
+        fn array(&mut self) -> Parsed<Value> {
+            self.at += 1;
+            let mut items = Vec::new();
+            self.space();
+            if self.peek() == Some(93) {
+                self.at += 1;
+                return Ok(Value::array(items));
+            }
+            loop {
+                items.push(self.value()?);
+                self.space();
+                match self.peek() {
+                    Some(44) => self.at += 1,
+                    Some(93) => {
+                        self.at += 1;
+                        return Ok(Value::array(items));
+                    }
+                    _ => return Err(self.located("Expected ',' or ']' after array element")),
+                }
+            }
+        }
+
+        fn object(&mut self) -> Parsed<Value> {
+            self.at += 1;
+            let mut object = Object::default();
+            self.space();
+            if self.peek() == Some(125) {
+                self.at += 1;
+                return Ok(Value::Object(Arc::new(RwLock::new(object))));
+            }
+            if self.peek() != Some(34) {
+                return Err(self.located("Expected property name or '}'"));
+            }
+            loop {
+                let key = self.string()?;
+                self.space();
+                if self.peek() != Some(58) {
+                    return Err(self.located("Expected ':' after property name"));
+                }
+                self.at += 1;
+                let value = self.value()?;
+                object.insert(&key, value);
+                self.space();
+                match self.peek() {
+                    Some(44) => {
+                        self.at += 1;
+                        self.space();
+                        if self.peek() != Some(34) {
+                            return Err(self.located("Expected double-quoted property name"));
+                        }
+                    }
+                    Some(125) => {
+                        self.at += 1;
+                        return Ok(Value::Object(Arc::new(RwLock::new(object))));
+                    }
+                    _ => return Err(self.located("Expected ',' or '}' after property value")),
+                }
+            }
+        }
+    }
+}
 
 pub type __TsrFn18 = self::__tsr_func::Func<dyn Fn(::std::vec::Vec<::core::primitive::u16>, self::__tsr_js::Object) -> ::core::result::Result<(), self::__tsr_error::Error> + Send + Sync>;
 
@@ -37708,10 +39632,25 @@ pub mod __tsr_cell {
 pub mod __tsr_error {
     #![allow(dead_code)]
 
+    /// A primitive promise rejection retains its JavaScript type and value. The UTF-16
+    /// string itself (or the display text of another primitive) lives in Error.message.
+    #[derive(PartialEq)]
+    pub enum Primitive {
+        BigInt,
+        Symbol(u64),
+        String,
+        Number(f64),
+        Boolean(bool),
+        Null,
+        Undefined,
+    }
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
     pub struct Error {
+        // Built-in errors with identical messages still have distinct identities.
+        identity: ::std::sync::Arc<()>,
         pub name: ::std::vec::Vec<u16>,
         pub message: ::std::vec::Vec<u16>,
         pub value: ::core::option::Option<
@@ -37720,9 +39659,69 @@ pub mod __tsr_error {
     }
 
     impl Error {
+        pub fn primitive(value: Primitive, text: ::std::vec::Vec<u16>) -> Self {
+            Self::object(::std::vec::Vec::new(), text, value)
+        }
+
+        pub fn reason(&self) -> Option<&Primitive> {
+            self.value.as_deref()?.downcast_ref()
+        }
+
+        pub fn check_text(&self) -> ::core::result::Result<(), Self> {
+            if matches!(self.reason(), Some(Primitive::Symbol(_))) {
+                return Err(Self::new("TypeError", "Cannot convert a Symbol value to a string".encode_utf16().collect()));
+            }
+            Ok(())
+        }
+
+        pub fn check_property(&self, field: &str) -> ::core::result::Result<(), Self> {
+            let base = match self.reason() {
+                Some(Primitive::Null) => "null",
+                Some(Primitive::Undefined) => "undefined",
+                _ => return Ok(()),
+            };
+            Err(Self::new("TypeError", ::std::format!("Cannot read properties of {base} (reading '{field}')").encode_utf16().collect()))
+        }
+
+        pub fn typeof_reason(&self) -> ::std::vec::Vec<u16> {
+            match self.reason() {
+                Some(Primitive::BigInt) => "bigint",
+                Some(Primitive::Symbol(_)) => "symbol",
+                Some(Primitive::String) => "string",
+                Some(Primitive::Number(_)) => "number",
+                Some(Primitive::Boolean(_)) => "boolean",
+                Some(Primitive::Undefined) => "undefined",
+                Some(Primitive::Null) | None => "object",
+            }.encode_utf16().collect()
+        }
+
+        pub fn same_reason(&self, other: &Self) -> bool {
+            match (self.reason(), other.reason()) {
+                (Some(Primitive::BigInt), Some(Primitive::BigInt)) | (Some(Primitive::String), Some(Primitive::String)) => self.message == other.message,
+                (Some(a), Some(b)) => a == b,
+                (None, None) => ::std::sync::Arc::ptr_eq(&self.identity, &other.identity),
+                _ => false,
+            }
+        }
+
+        pub fn reason_symbol(&self) -> u64 {
+            let Some(Primitive::Symbol(id)) = self.reason() else { unreachable!("narrowed to a symbol") };
+            *id
+        }
+
+        pub fn reason_number(&self) -> f64 {
+            let Some(Primitive::Number(n)) = self.reason() else { unreachable!("narrowed to a number") };
+            *n
+        }
+
+        pub fn reason_boolean(&self) -> bool {
+            let Some(Primitive::Boolean(b)) = self.reason() else { unreachable!("narrowed to a boolean") };
+            *b
+        }
+
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
-            Self { name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
+            Self { identity: ::std::sync::Arc::new(()), name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
         }
 
         /// A `RangeError` of a built-in string operation: an invalid `repeat` count (given as
@@ -37744,7 +39743,7 @@ pub mod __tsr_error {
             message: ::std::vec::Vec<u16>,
             value: T,
         ) -> Self {
-            Self { name, message, value: ::core::option::Option::Some(::std::sync::Arc::new(value)) }
+            Self { identity: ::std::sync::Arc::new(()), name, message, value: ::core::option::Option::Some(::std::sync::Arc::new(value)) }
         }
     }
 
@@ -37767,6 +39766,12 @@ pub mod __tsr_error {
 
     impl ::core::fmt::Display for Error {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            if let Some(data) = super::__tsr_dyn::data(self) {
+                return match data.to_text() {
+                    Ok(text) => write_units(f, &text),
+                    Err(error) => ::core::fmt::Display::fmt(&error, f),
+                };
+            }
             // `Error.prototype.toString`: the name and the message, joined by `: ` when both
             // are non-empty.
             write_units(f, &self.name)?;
@@ -37803,6 +39808,105 @@ pub mod __tsr_error {
     impl ::core::cmp::Eq for Error {}
 
     impl ::std::error::Error for Error {}
+}
+
+#[allow(dead_code)]
+pub mod __tsr_symbol {
+    use ::std::collections::HashMap;
+    use ::std::sync::{LazyLock, Mutex, PoisonError};
+    use ::std::vec::Vec;
+
+    static NEXT: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct Tables {
+        /// Descriptions by symbol id.
+        descriptions: HashMap<u64, Vec<u16>>,
+        /// `Symbol.for` keys and their symbols, both ways.
+        registered: HashMap<Vec<u16>, u64>,
+        keys: HashMap<u64, Vec<u16>>,
+        well_known: HashMap<Vec<u16>, u64>,
+    }
+
+    static TABLES: LazyLock<Mutex<Tables>> = LazyLock::new(Mutex::default);
+
+    fn tables() -> ::std::sync::MutexGuard<'static, Tables> {
+        TABLES.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Symbol(u64);
+
+    impl Symbol {
+        pub fn fresh() -> Self {
+            Self(NEXT.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed))
+        }
+
+        /// The symbol's id (how a symbol crosses to JavaScript in interop mode).
+        pub fn id(self) -> u64 {
+            self.0
+        }
+
+        /// The symbol with an id allocated by this program.
+        pub fn from_id(id: u64) -> Self {
+            Self(id)
+        }
+
+        /// `Symbol(description)`.
+        pub fn described(description: &[u16]) -> Self {
+            let symbol = Self::fresh();
+            tables().descriptions.insert(symbol.0, description.to_vec());
+            symbol
+        }
+
+        /// `Symbol.for(key)`: one symbol per key, for the whole program.
+        pub fn registered(key: &[u16]) -> Self {
+            let mut tables = tables();
+            if let Some(id) = tables.registered.get(key) {
+                return Self(*id);
+            }
+            let symbol = Self::fresh();
+            tables.registered.insert(key.to_vec(), symbol.0);
+            tables.keys.insert(symbol.0, key.to_vec());
+            tables.descriptions.insert(symbol.0, key.to_vec());
+            symbol
+        }
+
+        /// Built-in symbols are singletons outside the Symbol.for registry.
+        pub fn well_known(description: &[u16]) -> Self {
+            let mut tables = tables();
+            if let Some(id) = tables.well_known.get(description) {
+                return Self(*id);
+            }
+            let symbol = Self::fresh();
+            tables.well_known.insert(description.to_vec(), symbol.0);
+            tables.descriptions.insert(symbol.0, description.to_vec());
+            symbol
+        }
+
+        /// `symbol.description`.
+        pub fn description(self) -> Option<Vec<u16>> {
+            tables().descriptions.get(&self.0).cloned()
+        }
+
+        pub fn is_well_known(self) -> bool {
+            let tables = tables();
+            tables.descriptions.get(&self.0).and_then(|d| tables.well_known.get(d)) == Some(&self.0)
+        }
+
+        /// `Symbol.keyFor(symbol)`.
+        pub fn key(self) -> Option<Vec<u16>> {
+            tables().keys.get(&self.0).cloned()
+        }
+
+        /// `symbol.toString()`: `Symbol(description)`.
+        pub fn text(self) -> Vec<u16> {
+            let mut text: Vec<u16> = "Symbol(".encode_utf16().collect();
+            text.extend(self.description().unwrap_or_default());
+            text.push(u16::from(b')'));
+            text
+        }
+    }
 }
 
 /// JavaScript promises, async functions and the event loop, embedded in generated code that
@@ -38176,6 +40280,8 @@ pub mod __tsr_async {
         Rejected(Error),
     }
 
+    type ThenInit<T> = Box<dyn FnOnce(Resolver<T>) + Send>;
+
     struct Inner<T> {
         state: State<T>,
         /// A handler was added (HostPromiseRejectionTracker's "handle").
@@ -38185,6 +40291,9 @@ pub mod __tsr_async {
         /// A value an async function or callback returned, wrapped only to share one result
         /// type with returned promises: resolving with it fulfills at once.
         direct: bool,
+        /// Like a direct value, a returned thenable is only assimilated when
+        /// the enclosing function actually resolves (after any finally block).
+        then_init: Option<ThenInit<T>>,
         /// Called at once when the promise settles (see `Promise::observe`).
         observers: Vec<Reaction<T>>,
     }
@@ -38227,6 +40336,7 @@ pub mod __tsr_async {
                 handled: false,
                 resolved,
                 direct,
+                then_init: None,
                 observers: Vec::new(),
             })))
         }
@@ -38247,6 +40357,27 @@ pub mod __tsr_async {
             Self::with_state(State::Fulfilled(value), true, true)
         }
 
+        pub fn thenable(defer: bool, method: impl FnOnce(Resolver<T>) + Send + 'static) -> Self {
+            Self::then_getter(defer, move || Ok(method))
+        }
+
+        // Get(then) runs synchronously when resolution is claimed. Only calling
+        // the retrieved function happens in the NewPromiseResolveThenableJob.
+        pub fn then_getter<F>(defer: bool, get: impl FnOnce() -> Result<F, Error> + Send + 'static) -> Self
+        where F: FnOnce(Resolver<T>) + Send + 'static {
+            let promise = Self::pending();
+            let init: ThenInit<T> = Box::new(move |resolver| match get() {
+                Ok(method) => enqueue(Box::new(move || method(resolver))),
+                Err(error) => resolver.reject(error),
+            });
+            if defer {
+                lock(&promise.0).then_init = Some(init);
+            } else {
+                init(promise.resolver());
+            }
+            promise
+        }
+
         /// `Promise.reject(error)`.
         pub fn rejected(error: Error) -> Self {
             let promise = Self::pending();
@@ -38259,10 +40390,14 @@ pub mod __tsr_async {
             promise
         }
 
+        pub fn resolver(&self) -> Resolver<T> {
+            Resolver(self.clone(), None)
+        }
+
         /// `new Promise(executor)`: the promise and its resolving functions.
         pub fn with_resolvers() -> (Self, Resolver<T>) {
             let promise = Self::pending();
-            let resolver = Resolver(promise.clone());
+            let resolver = promise.resolver();
             (promise, resolver)
         }
 
@@ -38360,14 +40495,25 @@ pub mod __tsr_async {
             if !self.first_resolution() {
                 return;
             }
-            let direct = {
-                let inner = lock(&other.0);
-                match &inner.state {
+            self.adopt_claimed(other);
+        }
+
+        fn adopt_claimed(&self, other: Self) {
+            let (direct, init) = {
+                let mut inner = lock(&other.0);
+                let direct = match &inner.state {
                     State::Fulfilled(value) if inner.direct => Some(value.clone()),
                     _ => None,
-                }
+                };
+                (direct, inner.then_init.take())
             };
-            if let Some(value) = direct {
+            if let Some(init) = init {
+                // Reuse the unexposed marker only for its AlreadyResolved
+                // flag. Nested resolution still targets the original promise,
+                // so resolving it with itself rejects rather than deadlocking.
+                let resolver = Resolver(self.clone(), Some(other));
+                init(resolver);
+            } else if let Some(value) = direct {
                 self.settle(Ok(value));
             } else if *self == other {
                 self.settle(Err(Error::new(
@@ -38382,6 +40528,20 @@ pub mod __tsr_async {
                     other.subscribe(Box::new(move |outcome| target.settle(outcome)));
                 }));
             }
+        }
+
+        /// Promise.try invokes the callback synchronously. Only a returned
+        /// promise or thenable needs the extra resolution step.
+        pub fn attempt(outcome: Result<T, Error>) -> Self {
+            let result = Self::pending();
+            result.complete(outcome);
+            result
+        }
+
+        pub fn attempt_promise(outcome: Result<Self, Error>) -> Self {
+            let result = Self::pending();
+            result.complete_promise(outcome);
+            result
         }
 
         fn complete(&self, outcome: Result<T, Error>) {
@@ -38402,6 +40562,14 @@ pub mod __tsr_async {
         pub fn subscribe(&self, reaction: Box<dyn FnOnce(Result<T, Error>) + Send>) {
             let mut inner = lock(&self.0);
             inner.handled = true;
+            // finally and the combinators perform PromiseResolve just before
+            // subscribing. In particular the whole input array is evaluated first.
+            if let Some(init) = inner.then_init.take() {
+                // A getter can re-enter user code or reject this very promise.
+                drop(inner);
+                init(self.resolver());
+                inner = lock(&self.0);
+            }
             let ready = match &mut inner.state {
                 State::Pending(reactions) => {
                     reactions.push(reaction);
@@ -38480,11 +40648,11 @@ pub mod __tsr_async {
         }
 
         /// `promise.finally(onFinally)` with an `onFinally` that returns no promise.
-        pub fn finally_value(
+        pub fn finally_value<V>(
             &self,
-            on_finally: impl FnOnce() -> Result<(), Error> + Send + 'static,
+            on_finally: impl FnOnce() -> Result<V, Error> + Send + 'static,
         ) -> Self {
-            self.finally(move || on_finally().map(|()| Promise::direct(())))
+            self.finally(move || on_finally().map(|_| Promise::direct(())))
         }
 
         /// Erases the value type, for `Promise.all` over promises of different types.
@@ -38494,6 +40662,15 @@ pub mod __tsr_async {
                 promise.subscribe(Box::new(move |outcome| {
                     reaction(outcome.map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>));
                 }));
+            }))
+        }
+
+        // Turn either outcome into a fulfilled result in the input's reaction itself.
+        // Chaining a separate then here would add a microtask before gathering.
+        pub fn settled<R: Send + 'static>(&self, map: impl FnOnce(Result<T, Error>) -> R + Send + 'static) -> Erased {
+            let promise = self.clone();
+            Erased(Box::new(move |reaction| {
+                promise.subscribe(Box::new(move |outcome| reaction(Ok(Box::new(map(outcome))))));
             }))
         }
 
@@ -38507,11 +40684,11 @@ pub mod __tsr_async {
     }
 
     /// The resolving functions of a promise made by `new Promise(executor)`.
-    pub struct Resolver<T>(Promise<T>);
+    pub struct Resolver<T>(Promise<T>, Option<Promise<T>>);
 
     impl<T> Clone for Resolver<T> {
         fn clone(&self) -> Self {
-            Self(self.0.clone())
+            Self(self.0.clone(), self.1.clone())
         }
     }
 
@@ -38528,19 +40705,25 @@ pub mod __tsr_async {
     }
 
     impl<T: Clone + Send + 'static> Resolver<T> {
+        fn claim(&self) -> bool {
+            self.1.as_ref().unwrap_or(&self.0).first_resolution()
+        }
+
         /// `resolve(value)`.
         pub fn resolve(&self, value: T) {
-            self.0.resolve_value(value);
+            if self.claim() {
+                self.0.settle(Ok(value));
+            }
         }
 
         /// `resolve(promise)`: adopts the promise's state.
         pub fn resolve_promise(&self, promise: Promise<T>) {
-            self.0.resolve_promise(promise);
+            if self.claim() { self.0.adopt_claimed(promise); }
         }
 
         /// `reject(error)`.
         pub fn reject(&self, error: Error) {
-            self.0.reject(error);
+            if self.claim() { self.0.settle(Err(error)); }
         }
 
         /// Settles the promise from inside the job that settled the promise of another engine
@@ -38569,9 +40752,18 @@ pub mod __tsr_async {
     /// `Promise.all(promises)`: fulfilled with every value in order once all fulfill, or
     /// rejected with the first rejection.
     pub fn all<T: Clone + Send + 'static>(promises: Vec<Promise<T>>) -> Promise<Vec<T>> {
-        all_erased(
-            promises.iter().map(Promise::erased).collect(),
-            |mut values| {
+        gather_array(promises.iter().map(Promise::erased).collect())
+    }
+
+    pub fn all_settled<T: Clone + Send + 'static, R: Clone + Send + 'static>(
+        promises: Vec<Promise<T>>,
+        map: fn(Result<T, Error>) -> R,
+    ) -> Promise<Vec<R>> {
+        gather_array(promises.iter().map(|promise| promise.settled(map)).collect())
+    }
+
+    fn gather_array<T: Clone + Send + 'static>(promises: Vec<Erased>) -> Promise<Vec<T>> {
+        all_erased(promises, |mut values| {
                 (0..values.len())
                     .map(|index| take::<T>(&mut values, index))
                     .collect()
@@ -39591,6 +41783,41 @@ mod __tsr_text_ops {
             .ok()
             .and_then(|literal| literal.parse::<f64>().ok())
             .unwrap_or(f64::NAN)
+    }
+
+    /// JSON.stringify's QuoteJSONString: `"` and `\` escaped, the short escapes and `\u00XX`
+    /// for other control characters, and `\uXXXX` (lowercase) for lone surrogates.
+    pub(super) fn json_quote(out: &mut Vec<u16>, text: &[u16]) {
+        fn hex(out: &mut Vec<u16>, unit: u16) {
+            out.extend_from_slice(&[92, 117]);
+            for shift in [12, 8, 4, 0] {
+                let digit = (unit >> shift) & 15;
+                out.push(if digit < 10 { 48 + digit } else { 87 + digit });
+            }
+        }
+        out.push(34);
+        let mut index = 0;
+        while index < text.len() {
+            let unit = text[index];
+            match unit {
+                0x22 => out.extend_from_slice(&[92, 34]),
+                0x5C => out.extend_from_slice(&[92, 92]),
+                0x08 => out.extend_from_slice(&[92, 98]),
+                0x0C => out.extend_from_slice(&[92, 102]),
+                0x0A => out.extend_from_slice(&[92, 110]),
+                0x0D => out.extend_from_slice(&[92, 114]),
+                0x09 => out.extend_from_slice(&[92, 116]),
+                0..=0x1F => hex(out, unit),
+                0xD800..=0xDBFF if text.get(index + 1).is_some_and(|next| (0xDC00..0xE000).contains(next)) => {
+                    out.extend_from_slice(&text[index..index + 2]);
+                    index += 1;
+                }
+                0xD800..=0xDFFF => hex(out, unit),
+                _ => out.push(unit),
+            }
+            index += 1;
+        }
+        out.push(34);
     }
 
 }

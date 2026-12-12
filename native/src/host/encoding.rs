@@ -20,12 +20,20 @@ pub mod __tsr_host_encoding {
         encoding: u8,
         fatal: bool,
         ignore_bom: bool,
-        identity: ::std::sync::Arc<()>,
+        stream: ::std::sync::Arc<::std::sync::Mutex<Stream>>,
+    }
+
+    /// At most three trailing bytes: a UTF-8 prefix or a UTF-16 high surrogate
+    /// followed by a partial code unit. Aliases share the same pending input.
+    #[derive(Debug, Default)]
+    struct Stream {
+        pending: Vec<u8>,
+        started: bool,
     }
 
     impl PartialEq for TextDecoder {
         fn eq(&self, other: &Self) -> bool {
-            ::std::sync::Arc::ptr_eq(&self.identity, &other.identity)
+            ::std::sync::Arc::ptr_eq(&self.stream, &other.stream)
         }
     }
 
@@ -80,8 +88,13 @@ pub mod __tsr_host_encoding {
             encoding,
             fatal,
             ignore_bom,
-            identity: ::std::sync::Arc::new(()),
+            stream: ::std::sync::Arc::default(),
         })
+    }
+
+    /// A private module decoder whose label was checked during conversion.
+    pub fn known_decoder(label: &[u16], fatal: bool, ignore_bom: bool) -> TextDecoder {
+        text_decoder(label, fatal, ignore_bom).expect("validated TextDecoder label")
     }
 
     /// `decoder.encoding`.
@@ -110,42 +123,103 @@ pub mod __tsr_host_encoding {
 
     /// `decoder.decode(bytes)`.
     pub fn decode(decoder: TextDecoder, bytes: &[u8]) -> Result<Vec<u16>, Error> {
+        decode_chunk(decoder, bytes, false)
+    }
+
+    pub fn decode_empty(decoder: TextDecoder, stream: bool) -> Result<Vec<u16>, Error> {
+        decode_chunk(decoder, &[], stream)
+    }
+
+    /// Find a potentially valid, incomplete UTF-8 sequence, even when malformed
+    /// bytes earlier in the chunk will decode to U+FFFD.
+    fn utf8_end(bytes: &[u8]) -> usize {
+        let start = bytes.len().saturating_sub(3);
+        for at in start..bytes.len() {
+            if bytes[at] >= 0xC2
+                && ::core::str::from_utf8(&bytes[at..])
+                    .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+            {
+                return at;
+            }
+        }
+        bytes.len()
+    }
+
+    pub fn decode_chunk(
+        decoder: TextDecoder,
+        bytes: &[u8],
+        stream: bool,
+    ) -> Result<Vec<u16>, Error> {
         let index = usize::from(decoder.encoding);
         let name = NAMES[index];
         if index >= FIRST_SINGLE_BYTE {
             return single_byte(index, decoder.fatal, bytes);
         }
-        let strip = |bom: &[u8]| {
-            if decoder.ignore_bom {
-                bytes
-            } else {
-                bytes.strip_prefix(bom).unwrap_or(bytes)
-            }
+        let mut state = decoder
+            .stream
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let joined;
+        let continued = !state.pending.is_empty();
+        let bytes = if continued {
+            joined = [state.pending.as_slice(), bytes].concat();
+            state.pending.clear();
+            &joined
+        } else {
+            bytes
         };
-        match name {
-            "utf-8" => {
-                let bytes = strip(&[0xEF, 0xBB, 0xBF]);
-                if decoder.fatal {
-                    ::core::str::from_utf8(bytes)
-                        .map(units)
-                        .map_err(|_| invalid(name))
-                } else {
-                    Ok(units(&::std::string::String::from_utf8_lossy(bytes)))
-                }
+        let unit = if name == "utf-16le" {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let end = if !stream {
+            bytes.len()
+        } else if name == "utf-8" {
+            utf8_end(bytes)
+        } else {
+            let (pairs, _) = bytes.as_chunks::<2>();
+            // When ICU resumes a buffered UTF-16 sequence and encounters an
+            // unpaired high surrogate, a fatal streaming call leaves the first
+            // byte of the following unit buffered. A final flush discards it.
+            if continued
+                && decoder.fatal
+                && pairs.len() >= 2
+                && (0xD800..=0xDBFF).contains(&unit(pairs[0]))
+                && !(0xDC00..=0xDFFF).contains(&unit(pairs[1]))
+            {
+                state.pending.push(pairs[1][0]);
+                return Err(invalid(name));
             }
-            "utf-16le" => utf16(
-                strip(&[0xFF, 0xFE]),
-                u16::from_le_bytes,
-                decoder.fatal,
-                name,
-            ),
-            _ => utf16(
-                strip(&[0xFE, 0xFF]),
-                u16::from_be_bytes,
-                decoder.fatal,
-                name,
-            ),
+            let high = pairs
+                .last()
+                .is_some_and(|pair| (0xD800..=0xDBFF).contains(&unit(*pair)));
+            (pairs.len() - usize::from(high)) * 2
+        };
+        let (chunk, pending) = bytes.split_at(end);
+        // A flush closes the stream even on failure. A fatal error mid-stream
+        // discards the pending sequence without changing the prior BOM decision.
+        let first = !state.started;
+        if !stream {
+            state.started = false;
         }
+        let mut out = if name == "utf-8" {
+            if decoder.fatal {
+                units(::core::str::from_utf8(chunk).map_err(|_| invalid(name))?)
+            } else {
+                units(&::std::string::String::from_utf8_lossy(chunk))
+            }
+        } else {
+            utf16(chunk, unit, decoder.fatal, name)?
+        };
+        state.pending.extend_from_slice(pending);
+        if !out.is_empty() {
+            state.started = stream;
+            if first && !decoder.ignore_bom && out[0] == 0xFEFF {
+                out.remove(0);
+            }
+        }
+        Ok(out)
     }
 
     /// `new TextDecoder(label, { fatal }).decode(bytes)` of a single-byte encoding the front end

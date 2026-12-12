@@ -166,6 +166,7 @@ pub(crate) struct Emitter<'m> {
     regexes: &'m [crate::ir::RegexProgram],
     /// See `Module::commonjs`.
     commonjs: bool,
+    data_reasons: bool,
     /// See `Module::environment`.
     environment: &'m [crate::ir::EnvironmentAssumption],
     used_regexes: RefCell<std::collections::BTreeSet<usize>>,
@@ -428,6 +429,7 @@ impl<'m> Emitter<'m> {
             dict_helper: false,
             regexes: &module.regexes,
             commonjs: module.commonjs,
+            data_reasons: module.datareasons || module.interop.is_some(),
             environment: &module.environment,
             used_regexes: RefCell::default(),
             helper_fragments: RefCell::default(),
@@ -494,10 +496,11 @@ impl<'m> Emitter<'m> {
         }
         let (host_runtimes, host_crates) = emitter.host_runtimes();
         emitter.output.borrow_mut().push_str(&host_runtimes);
-        let dynamic_values = emitter
-            .output
-            .borrow()
-            .contains(&format!("{}::", dynamic::MODULE));
+        let dynamic_values = emitter.data_reasons
+            || emitter
+                .output
+                .borrow()
+                .contains(&format!("{}::", dynamic::MODULE));
         if dynamic_values {
             if emitter.uses_global_name("__tsr_dyn") {
                 return invalid("module binding conflicts with the dynamic value runtime");
@@ -530,7 +533,21 @@ impl<'m> Emitter<'m> {
             if emitter.uses_global_name("__tsr_error") {
                 return invalid("module binding conflicts with the error helper");
             }
-            emitter.output.borrow_mut().push_str(ERROR_MODULE);
+            let display = if emitter.data_reasons {
+                r#"            if let Some(data) = super::__tsr_dyn::data(self) {
+                return match data.to_text() {
+                    Ok(text) => write_units(f, &text),
+                    Err(error) => ::core::fmt::Display::fmt(&error, f),
+                };
+            }
+"#
+            } else {
+                ""
+            };
+            emitter
+                .output
+                .borrow_mut()
+                .push_str(&ERROR_MODULE.replace("__TSR_DATA_DISPLAY__\n", display));
             // Only a fatal decoder fails (the error type exists only then).
             if let Some(decode) = emitter
                 .decode_helper
@@ -612,7 +629,7 @@ impl<'m> Emitter<'m> {
             }
             emitter.dict_helper = true;
         }
-        if emitter.output.borrow().contains("self::__tsr_symbol::") {
+        if emitter.interop.is_some() || emitter.output.borrow().contains("self::__tsr_symbol::") {
             if emitter.uses_global_name("__tsr_symbol") {
                 return invalid("module binding conflicts with the symbol helper");
             }
@@ -740,6 +757,11 @@ impl<'m> Emitter<'m> {
             }
             emitter.output.borrow_mut().push('\n');
             emitter.output.borrow_mut().push_str(include_str!("map.rs"));
+            if emitter.output.borrow().contains("self::__tsr_symbol::") {
+                emitter.output.borrow_mut().push_str(
+                    "\nimpl self::__tsr_map::IdentityKey for self::__tsr_symbol::Symbol {}\n",
+                );
+            }
         }
         let dict_helper = emitter.dict_helper;
         let enabled = emitter.helper_fragments.into_inner();
@@ -1074,7 +1096,7 @@ impl<'m> Emitter<'m> {
                     }
                 }
                 // JavaScript returns `undefined` when control reaches the end of the body.
-                let void = *result == Scalar::Void;
+                let void = *result == Scalar::Void || *result == Scalar::unit();
                 let falls_through = !void && !self.leaves(body);
                 if falls_through && result.defined().is_none() {
                     return invalid(format!("missing guaranteed return in function {name}"));
@@ -1273,10 +1295,7 @@ impl<'m> Emitter<'m> {
                 }
                 if void
                     && self.current_fallible.get()
-                    && matches!(
-                        body.last(),
-                        Some(Stmt::Throw { .. } | Stmt::ThrowObject { .. })
-                    )
+                    && matches!(body.last(), Some(Stmt::Throw { .. } | Stmt::Rethrow { .. }))
                 {
                     // A body ending in `throw`: its error is the tail value.
                     self.tail(body, &mut scope, *result, 1)?;
@@ -1572,7 +1591,14 @@ impl<'m> Emitter<'m> {
                 self.unread_let
                     .set(!self.body_names.borrow().contains(name.as_str()));
             }
-            self.statement(&items[index], scope, result, depth, in_loop)?;
+            self.statement(
+                &items[index],
+                items.get(index + 1),
+                scope,
+                result,
+                depth,
+                in_loop,
+            )?;
             index += 1;
         }
         Ok(())
@@ -1641,11 +1667,11 @@ impl<'m> Emitter<'m> {
                 depth,
                 Loop::Outside,
             )?,
-            Stmt::Throw { .. } | Stmt::ThrowObject { .. } => {
+            Stmt::Throw { .. } | Stmt::Rethrow { .. } => {
                 let error = match last {
-                    Stmt::Throw { name, message } => self.thrown(name, message, scope)?,
-                    Stmt::ThrowObject { value } => self.thrown_object(value, scope)?,
-                    _ => unreachable!("matched a throw"),
+                    Stmt::Throw { value } => self.thrown(value, scope)?,
+                    Stmt::Rethrow { name } => self.rethrown(name, scope)?,
+                    _ => unreachable!(),
                 };
                 if in_callback || self.catching() {
                     // The error leaves the enclosing function (or `try` block), not just the
@@ -1680,32 +1706,12 @@ impl<'m> Emitter<'m> {
         Ok(())
     }
 
-    /// `Err(Error { .. })` for a thrown built-in error.
-    fn thrown(&self, name: &str, message: &Expr, scope: &Scopes) -> Result<String> {
-        const ERRORS: [&str; 7] = [
-            "Error",
-            "TypeError",
-            "RangeError",
-            "SyntaxError",
-            "ReferenceError",
-            "EvalError",
-            "URIError",
-        ];
-        // `new DOMException(message, name)` names any error (see src/host.mjs).
-        let name = match name.strip_prefix("DOMException:") {
-            Some(name) => name,
-            None if ERRORS.contains(&name) => name,
-            None => return invalid(format!("unsupported error constructor {name}")),
-        };
+    fn thrown(&self, value: &Expr, scope: &Scopes) -> Result<String> {
         if !(self.current_fallible.get() || self.catching()) || !self.throws {
             return invalid("throw outside a fallible function");
         }
-        let message = self
-            .expression(message, scope)?
-            .expect(Scalar::Text, "error message")?;
-        Ok(format!(
-            "::core::result::Result::Err(self::__tsr_error::Error::new({name:?}, {message}))"
-        ))
+        let error = self.error_value(value, scope)?;
+        Ok(format!("::core::result::Result::Err({error})"))
     }
 
     fn block(
@@ -1732,6 +1738,7 @@ impl<'m> Emitter<'m> {
     fn statement(
         &self,
         node: &Stmt,
+        next: Option<&Stmt>,
         scope: &mut Scopes,
         result: Scalar,
         depth: usize,
@@ -1746,16 +1753,17 @@ impl<'m> Emitter<'m> {
             .map(|(_, name)| name.clone());
         if let Some(moved) = moved {
             let previous = self.move_now.replace(vec![moved]);
-            let outcome = self.statement_body(node, scope, result, depth, in_loop);
+            let outcome = self.statement_body(node, next, scope, result, depth, in_loop);
             *self.move_now.borrow_mut() = previous;
             return outcome;
         }
-        self.statement_body(node, scope, result, depth, in_loop)
+        self.statement_body(node, next, scope, result, depth, in_loop)
     }
 
     fn statement_body(
         &self,
         node: &Stmt,
+        next: Option<&Stmt>,
         scope: &mut Scopes,
         result: Scalar,
         depth: usize,
@@ -1913,12 +1921,18 @@ impl<'m> Emitter<'m> {
                 }
                 let qualifier = if *mutable { "mut " } else { "" };
                 let value_assigned = self.value_assigned.contains(name.as_str());
+                // Keep the initializer's effects even when the next statement discards its value.
+                let overwritten = matches!(next, Some(Stmt::Assign { name: target, op: Assign::Set, value })
+                    if target == name && !crate::effects::expression_reads(value).contains_key(name.as_str()));
                 let name = self.emitted_name(name, scope);
                 // A JavaScript binding starts as `undefined`, which an assignment may replace
                 // before anything reads it (a hoisted `var`, or a placeholder); so may an
                 // assignment used as a value.
                 let allow = if *mutable
-                    && (matches!(value, Expr::Undefined { .. }) || value_assigned || *placeholder)
+                    && (matches!(value, Expr::Undefined { .. })
+                        || value_assigned
+                        || *placeholder
+                        || overwritten)
                 {
                     "#[allow(unused_assignments)] "
                 } else {
@@ -2183,7 +2197,9 @@ impl<'m> Emitter<'m> {
                 }
                 self.line(depth, &format!("if {condition} {{"));
                 self.block(yes, scope, result, depth, in_loop)?;
-                if let Some(no) = no {
+                if let Some(no) = no
+                    && !no.is_empty()
+                {
                     self.line(depth, "} else {");
                     self.block(no, scope, result, depth, in_loop)?;
                 }
@@ -2414,16 +2430,12 @@ impl<'m> Emitter<'m> {
                 None,
                 labels,
             )?,
-            Stmt::Throw { name, message } => {
-                let error = self.thrown(name, message, scope)?;
-                self.line(depth, &self.throw_statement(&error));
-            }
-            Stmt::ThrowObject { value } => {
-                let error = self.thrown_object(value, scope)?;
+            Stmt::Throw { value } => {
+                let error = self.thrown(value, scope)?;
                 self.line(depth, &self.throw_statement(&error));
             }
             Stmt::Rethrow { name } => {
-                let statement = self.rethrow(name, scope)?;
+                let statement = self.throw_statement(&self.rethrown(name, scope)?);
                 self.line(depth, &statement);
             }
             Stmt::Try { .. } => self.try_statement(node, scope, result, depth, in_loop)?,
@@ -2566,13 +2578,13 @@ impl<'m> Emitter<'m> {
                 let source_name = self.fresh_local_name("__tsr_source", scope);
                 let offset_name = self.fresh_local_name("__tsr_offset", scope);
                 self.require_helpers(&["typed_copy"]);
-                self.line(
-                    depth,
-                    &format!(
-                        "{{ let {source_name} = {source}.to_vec(); let {offset_name} = {offset}; self::{}::copy(&mut {emitted}[..], &{source_name}, {offset_name}); }}",
-                        self.typed_module()
-                    ),
-                );
+                let call = self.typed_copy_result(format!(
+                    "self::{}::copy(&mut {emitted}[..], &{source_name}, {offset_name})",
+                    self.typed_module()
+                ))?;
+                self.line(depth, &format!(
+                    "{{ let {source_name} = {source}.to_vec(); let {offset_name} = {offset}; {call}; }}"
+                ));
             }
             Stmt::HostUpdate { op, name, args } => {
                 let line = self.host_update(name, op, args, scope)?;
@@ -2589,7 +2601,11 @@ impl<'m> Emitter<'m> {
                 if *sort
                     && matches!(
                         ty.typed(),
-                        Some(crate::types::Typed::F32 | crate::types::Typed::F64)
+                        Some(
+                            crate::types::Typed::F16
+                                | crate::types::Typed::F32
+                                | crate::types::Typed::F64
+                        )
                     )
                 {
                     // TypedArray sort of floats: ascending, -0 before +0, every NaN last. The
@@ -2653,11 +2669,11 @@ impl<'m> Emitter<'m> {
                 bigint,
                 float,
             } => {
-                if *float && (*bigint || !matches!(width, 4 | 8))
+                if *float && (*bigint || !matches!(width, 2 | 4 | 8))
                     || !*float && (!matches!(width, 1 | 2 | 4 | 8) || (*width == 8) != *bigint)
                 {
                     return invalid(
-                        "DataView writes are 8-, 16- or 32-bit numbers, 64-bit bigints or 32- or 64-bit floats",
+                        "DataView writes are 8-, 16- or 32-bit numbers, 64-bit bigints or 16-, 32- or 64-bit floats",
                     );
                 }
                 let (emitted, ty) = self.mutable_sequence(name, scope, "DataView write")?;
@@ -2687,6 +2703,11 @@ impl<'m> Emitter<'m> {
                     format!("self::__tsr_bigint::to_u64(&{value})")
                 } else if *float {
                     self.require_helpers(&["data_view_float_bits"]);
+                    let value = if *width == 2 {
+                        self.math_call("f16round", &["math_f16round"], &value)
+                    } else {
+                        value
+                    };
                     format!("self::{helper}::float_bits::<{width}>({value})")
                 } else {
                     self.require_helpers(&["data_view_bits"]);
@@ -3025,13 +3046,19 @@ impl<'m> Emitter<'m> {
                     }),
                 )
             }
-            CallbackOp::Find => {
+            CallbackOp::Find | CallbackOp::FindNullable => {
                 needs(Scalar::Bool)?;
-                let Some(optional) = ty.optional_element() else {
+                let nullable = matches!(op, CallbackOp::FindNullable);
+                let result = if nullable {
+                    ty.element().and_then(Scalar::optional)
+                } else {
+                    ty.optional_element()
+                };
+                let Some(optional) = result else {
                     return invalid("find requires an array");
                 };
                 // An optional element is the result itself (a found `undefined` is `undefined`).
-                let wrap = !ty.flattens_element();
+                let wrap = nullable || !ty.flattens_element();
                 (
                     format!("let mut {out}: {optional} = ::core::option::Option::None;"),
                     optional,
@@ -3356,6 +3383,12 @@ impl<'m> Emitter<'m> {
             (result, "map")
         };
         let body = &value.rust;
+        // A fallible operation can propagate with ? or jump to the active
+        // catch block. Neither can cross an Option::map closure boundary.
+        let needs_match = body.contains('?')
+            || body.contains("__tsr_catch!(")
+            || body.contains("break '__tsr_")
+            || body.contains(".await");
         // A property that is `undefined` either way (as `match.index` of a global match's
         // strings): the input only for its effects.
         if matches!(
@@ -3376,7 +3409,7 @@ impl<'m> Emitter<'m> {
         }
         if let Some(target) = field {
             let read = format!("({scrutinee}).{method}(|{emitted}| {body})");
-            if !read.contains("with(") && !read.contains("with_mut(") && !body.contains('?') {
+            if !read.contains("with(") && !read.contains("with_mut(") && !needs_match {
                 let (_, rust) = self.load_view(
                     target,
                     Vec::new(),
@@ -3395,8 +3428,8 @@ impl<'m> Emitter<'m> {
         {
             return Ok((result, scrutinee));
         }
-        if body.contains('?') {
-            // `?` cannot leave a closure: test the value with a match instead.
+        if needs_match {
+            let target = self.fresh_local_name("__tsr_chain_input", scope);
             let arm = if method == "map" {
                 format!("::core::option::Option::Some({body})")
             } else {
@@ -3405,7 +3438,7 @@ impl<'m> Emitter<'m> {
             return Ok((
                 result,
                 format!(
-                    "match {scrutinee} {{ ::core::option::Option::Some({emitted}) => {arm}, ::core::option::Option::None => ::core::option::Option::None }}"
+                    "{{ let {target} = {scrutinee}; match {target} {{ ::core::option::Option::Some({emitted}) => {arm}, ::core::option::Option::None => ::core::option::Option::None }} }}"
                 ),
             ));
         }
@@ -3598,7 +3631,7 @@ impl<'m> Emitter<'m> {
             return invalid("closure parameters do not match its function type");
         }
         self.check_type(ty, &mut Vec::new())?;
-        let void = result == Scalar::Void;
+        let void = result == Scalar::Void || result == Scalar::unit();
         let falls_through = !void && !self.leaves(body);
         if falls_through && result.defined().is_none() {
             return invalid("missing guaranteed return in a closure");
@@ -3654,7 +3687,12 @@ impl<'m> Emitter<'m> {
             self.line(1, prelude);
         }
         let outcome = (|| {
-            if void {
+            if void
+                && fallible
+                && matches!(body.last(), Some(Stmt::Throw { .. } | Stmt::Rethrow { .. }))
+            {
+                self.tail(body, &mut inner, result, 1)?;
+            } else if void {
                 self.statements(body, &mut inner, result, 1, Loop::Outside)?;
                 if fallible && !self.leaves(body) {
                     self.line(1, "::core::result::Result::Ok(())");
@@ -4364,19 +4402,19 @@ impl<'m> Emitter<'m> {
         outcome?;
         let pad = "    ".repeat(depth + 1);
         let pad2 = "    ".repeat(depth + 2);
-        let adapter = if element.is_owned() { "" } else { ".copied()" };
-        let enumerate = if callback.index.is_some() {
-            format!("({position}, {item})")
-        } else {
+        let pattern = if element.is_owned() {
             item.clone()
+        } else {
+            format!("&{item}")
         };
-        let iterator = if callback.index.is_some() {
-            format!(
-                "{}.iter(){adapter}.enumerate()",
-                self.array_view(input, scope)?
+        let view = self.array_view(input, scope)?;
+        let (enumerate, iterator) = if callback.index.is_some() {
+            (
+                format!("({position}, {pattern})"),
+                format!("{view}.iter().enumerate()"),
             )
         } else {
-            format!("{}.iter(){adapter}", self.array_view(input, scope)?)
+            (pattern, format!("{view}.iter()"))
         };
         let value = format!("__tsr_value_{label}");
         // The label is only written when an early `return` leaves the block through it.
@@ -4440,8 +4478,21 @@ impl<'m> Emitter<'m> {
     }
 
     /// A `Date` operation of `native/src/date.rs`.
-    fn date_call(&self, op: DateOp, args: &[Expr], scope: &Scopes) -> Result<(Scalar, String)> {
+    fn date_call(
+        &self,
+        op: DateOp,
+        args: &[Expr],
+        format: Option<&crate::ir::DateFormat>,
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
         use DateOp as D;
+        let locale = matches!(
+            op,
+            D::ToLocaleString | D::ToLocaleDateString | D::ToLocaleTimeString
+        );
+        if !locale && format.is_some() {
+            return invalid("only Date locale methods accept a format");
+        }
         let numbers = |args: &[Expr]| -> Result<String> {
             Ok(args
                 .iter()
@@ -4466,13 +4517,15 @@ impl<'m> Emitter<'m> {
             | D::GetSeconds
             | D::GetMilliseconds
             | D::GetTimezoneOffset
+            | D::ToString
+            | D::ToTimeString
             | D::ToDateString => 1..=1,
             D::SetDate | D::SetYear => 2..=2,
             D::SetFullYear | D::SetMinutes => 2..=4,
             D::SetMonth | D::SetSeconds => 2..=3,
             D::SetHours => 2..=5,
             D::SetMilliseconds => 2..=2,
-            D::Parse | D::NewTime | D::NewCopy | D::NewParse => 1..=1,
+            D::Parse | D::NewTime | D::NewCopy | D::NewCopyInitial | D::NewParse => 1..=1,
             D::GetTime
             | D::GetUtcFullYear
             | D::GetUtcMonth
@@ -4483,7 +4536,11 @@ impl<'m> Emitter<'m> {
             | D::GetUtcSeconds
             | D::GetUtcMilliseconds
             | D::ToIsoString
-            | D::ToUtcString => 1..=1,
+            | D::ToUtcString
+            | D::ToLocaleString
+            | D::ToLocaleDateString
+            | D::ToLocaleTimeString => 1..=1,
+            D::ToJson => 1..=2,
             D::SetTime | D::SetUtcDate | D::SetUtcMilliseconds => 2..=2,
             D::SetUtcFullYear | D::SetUtcMinutes => 2..=4,
             D::SetUtcMonth | D::SetUtcSeconds => 2..=3,
@@ -4509,6 +4566,50 @@ impl<'m> Emitter<'m> {
                 }
             }
             D::New => (Scalar::date(), format!("{module}::Date::current()")),
+            D::ToLocaleString | D::ToLocaleDateString | D::ToLocaleTimeString => {
+                use crate::ir::{DatePart as P, DateZone};
+                let (receiver, ty) = self.receiver(&args[0], scope)?;
+                if ty != Scalar::date() {
+                    return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
+                }
+                let Some(format) = format.filter(|f| !f.parts.is_empty()) else {
+                    return invalid("Date locale methods require format parts");
+                };
+                let time = format!("{receiver}.time()");
+                let time = match &format.zone {
+                    DateZone::Local => format!("{LOCAL}::local({time})"),
+                    DateZone::Fixed { minutes: 0 } => time,
+                    DateZone::Fixed { minutes } if (-1439..=1439).contains(minutes) => {
+                        format!("{time} + {}.0", i32::from(*minutes) * 60_000)
+                    }
+                    DateZone::Fixed { .. } => return invalid("invalid Date time zone offset"),
+                    DateZone::Named { id } => format!("{LOCAL}::in_zone({time}, {id:?})"),
+                };
+                let parts = format
+                    .parts
+                    .iter()
+                    .map(|part| {
+                        let value = match part {
+                            P::Literal { value } => format!("Literal({value:?})"),
+                            P::Number { field, two } => format!("{field:?}({two})"),
+                            P::Fraction { digits } if (1..=3).contains(digits) => {
+                                format!("Fraction({digits})")
+                            }
+                            P::Fraction { .. } => return invalid("invalid Date fraction width"),
+                            P::Month { names } => format!("MonthName(&{names:?})"),
+                            P::Weekday { names } => format!("Weekday(&{names:?})"),
+                            P::Period { names } => format!("Period(&{names:?})"),
+                            P::Era { names } => format!("Era(&{names:?})"),
+                        };
+                        Ok(format!("{module}::Part::{value}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                (
+                    Scalar::Text,
+                    format!("{module}::format_locale({time}, &[{parts}])"),
+                )
+            }
             D::NewLocal => (
                 Scalar::date(),
                 format!(
@@ -4526,6 +4627,8 @@ impl<'m> Emitter<'m> {
             | D::GetSeconds
             | D::GetMilliseconds
             | D::GetTimezoneOffset
+            | D::ToString
+            | D::ToTimeString
             | D::ToDateString => {
                 let (receiver, ty) = self.receiver(&args[0], scope)?;
                 if ty != Scalar::date() {
@@ -4542,12 +4645,18 @@ impl<'m> Emitter<'m> {
                     D::GetSeconds => (Scalar::F64, "seconds"),
                     D::GetMilliseconds => (Scalar::F64, "milliseconds"),
                     D::GetTimezoneOffset => (Scalar::F64, "timezone_offset"),
+                    D::ToString | D::ToTimeString => {
+                        self.require_helpers(&["host_date_text"]);
+                        let name = if op == D::ToString {
+                            "to_string"
+                        } else {
+                            "to_time_string"
+                        };
+                        (Scalar::Text, name)
+                    }
                     _ => (Scalar::Text, "to_date_string"),
                 };
-                (
-                    result,
-                    format!("{LOCAL}::{function}({module}::Date::time(&{receiver}))"),
-                )
+                (result, format!("{LOCAL}::{function}({receiver}.time())"))
             }
             D::SetYear
             | D::SetFullYear
@@ -4599,6 +4708,7 @@ impl<'m> Emitter<'m> {
                 }
                 let (result, method) = match op {
                     D::NewCopy => (Scalar::date(), "copy"),
+                    D::NewCopyInitial => (Scalar::date(), "copy_initial"),
                     D::GetTime => (Scalar::F64, "time"),
                     D::GetUtcFullYear => (Scalar::F64, "utc_full_year"),
                     D::GetUtcMonth => (Scalar::F64, "utc_month"),
@@ -4610,6 +4720,7 @@ impl<'m> Emitter<'m> {
                     D::GetUtcMilliseconds => (Scalar::F64, "utc_milliseconds"),
                     D::ToIsoString => (Scalar::Text, "to_iso_string"),
                     D::ToUtcString => (Scalar::Text, "to_utc_string"),
+                    D::ToJson => (Scalar::OptionalText, "to_json"),
                     D::SetTime => (Scalar::F64, "set_time"),
                     D::SetUtcDate => (Scalar::F64, "set_utc_date"),
                     D::SetUtcFullYear => (Scalar::F64, "set_utc_full_year"),
@@ -4620,6 +4731,10 @@ impl<'m> Emitter<'m> {
                     D::SetUtcMilliseconds => (Scalar::F64, "set_utc_milliseconds"),
                     _ => unreachable!("static Date operations are rendered above"),
                 };
+                if op == D::ToJson && args.len() == 2 {
+                    let key = self.expression(&args[1], scope)?.rust;
+                    return Ok((result, format!("{receiver}.to_json_with_key({key})")));
+                }
                 let rest = numbers(&args[1..])?;
                 let rest = match op {
                     D::SetUtcFullYear
@@ -4734,8 +4849,30 @@ impl<'m> Emitter<'m> {
             bare = value;
         }
         let direct = match bare {
+            Expr::NumberRadixValue { .. } => self.catches && self.current_fallible.get(),
+            Expr::NumberFormat { op, digits, .. } => {
+                self.catches
+                    && self.current_fallible.get()
+                    && crate::effects::format_throws(*op, digits.as_deref())
+            }
+            Expr::TypedNew {
+                length: Some(length),
+                fill: None,
+                ..
+            } => {
+                self.catches
+                    && self.current_fallible.get()
+                    && crate::effects::typed_length_throws(length)
+            }
+            Expr::TextFromCodes { points: true, args } => {
+                self.catches
+                    && self.current_fallible.get()
+                    && crate::effects::code_points_throw(args)
+            }
             Expr::DecodeText { fatal, .. } => *fatal,
-            Expr::DataViewRead { .. } => true,
+            // A direct return can reuse the read's Result only when the function
+            // also returns ReadError. Otherwise propagate through From<ReadError>.
+            Expr::DataViewRead { .. } => !self.throws,
             Expr::TextOp { op, input, args } => {
                 (self.catches || op.is_normalize())
                     && self.current_fallible.get()
@@ -4981,12 +5118,12 @@ impl<'m> Emitter<'m> {
                 let Some((place, union)) = self.place(value, scope)? else {
                     return Ok(None);
                 };
-                if union.union_array() != Some(*ty) {
+                let Some(variant) = union.union_variant(*ty) else {
                     return Ok(None);
-                }
+                };
                 Ok(Some((
                     format!(
-                        "(*match &{place} {{ {}::Array(value) => value, _ => ::core::panic!(\"value is not an array\") }})",
+                        "(*match &{place} {{ {}::{variant}(value) => value, _ => ::core::panic!(\"value is not an array\") }})",
                         union_path(union)
                     ),
                     *ty,
@@ -5086,15 +5223,18 @@ impl<'m> Emitter<'m> {
     ) -> Result<(Scalar, String)> {
         if op == UnionOp::Wrap {
             let value = self.owned_value(value, scope)?;
-            let (Some(members), Some(variant)) =
-                (ty.union_members(), Scalar::union_variant(value.ty))
-            else {
-                return invalid(format!("{} is not a member of a primitive union", value.ty));
-            };
-            if !members.contains(&value.ty) {
+            let Some(variant) = ty.union_variant(value.ty) else {
                 return invalid(format!("{} is not a member of {ty}", value.ty));
-            }
-            return Ok((ty, format!("{}::{variant}({})", union_path(ty), value.rust)));
+            };
+            // The payload may leave type parameters uninferred when a new union is
+            // used directly in a test or match, with no annotated local to constrain it.
+            let path = ty.to_string();
+            let path = if path.contains('<') {
+                format!("<{path}>")
+            } else {
+                path
+            };
+            return Ok((ty, format!("{path}::{variant}({})", value.rust)));
         }
         // A place is matched by reference (its members copied out); a value is consumed.
         let (subject, union, borrowed) = match self.place(value, scope)? {
@@ -5115,6 +5255,7 @@ impl<'m> Emitter<'m> {
             (true, _)
                 if member.union_object_element().is_some()
                     || member.is_class()
+                    || member == Scalar::host(crate::types::Host::Buffer)
                     || member == Scalar::date() =>
             {
                 format!("{text}.clone()")
@@ -5126,7 +5267,7 @@ impl<'m> Emitter<'m> {
             members
                 .iter()
                 .map(|member| {
-                    let variant = Scalar::union_variant(*member).expect("a union member");
+                    let variant = union_type.union_variant(*member).expect("a union member");
                     let arm = arm(*member, "value");
                     let binding = if arm.contains("value") { "value" } else { "_" };
                     format!("{union}::{variant}({binding}) => {arm}")
@@ -5134,11 +5275,39 @@ impl<'m> Emitter<'m> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let match_arms = |arms: String| {
+            if subject.starts_with('{') {
+                let name = self.fresh_pattern_name("__tsr_union_input");
+                format!("{{ let {name} = {subject}; match {name} {{ {arms} }} }}")
+            } else {
+                format!("match {subject} {{ {arms} }}")
+            }
+        };
         Ok(match op {
             UnionOp::Wrap => unreachable!("wrapping is rendered above"),
+            UnionOp::Length => {
+                let buffer = Scalar::host(crate::types::Host::Buffer);
+                if !members.iter().all(|member| {
+                    *member == Scalar::Text
+                        || *member == buffer
+                        || member.union_object_element().is_some()
+                }) {
+                    return invalid(format!("{union_type} has no common length"));
+                }
+                let arms = arms(&|member, name| {
+                    if member == buffer {
+                        format!(
+                            "self::__tsr_host_node_buffer::length({})",
+                            take(name, member)
+                        )
+                    } else {
+                        format!("{name}.len() as f64")
+                    }
+                });
+                (Scalar::F64, match_arms(arms))
+            }
             UnionOp::Is => {
-                let Some(variant) = Scalar::union_variant(ty).filter(|_| members.contains(&ty))
-                else {
+                let Some(variant) = union_type.union_variant(ty) else {
                     return invalid(format!("{ty} is not a member of {union_type}"));
                 };
                 (
@@ -5147,8 +5316,7 @@ impl<'m> Emitter<'m> {
                 )
             }
             UnionOp::Get => {
-                let Some(variant) = Scalar::union_variant(ty).filter(|_| members.contains(&ty))
-                else {
+                let Some(variant) = union_type.union_variant(ty) else {
                     return invalid(format!("{ty} is not a member of {union_type}"));
                 };
                 (
@@ -5168,8 +5336,11 @@ impl<'m> Emitter<'m> {
                 )
             }
             UnionOp::Text => {
-                if union_type.union_array().is_some()
+                if members
+                    .iter()
+                    .any(|member| member.union_object_element().is_some())
                     || members.last().is_some_and(|member| member.is_class())
+                    || members.contains(&Scalar::host(crate::types::Host::Buffer))
                     || members.contains(&Scalar::date())
                 {
                     // (A Date converts to its local time string.)
@@ -5189,10 +5360,14 @@ impl<'m> Emitter<'m> {
                     ),
                     _ => take(name, member),
                 });
-                (Scalar::Text, format!("match {subject} {{ {arms} }}"))
+                (Scalar::Text, match_arms(arms))
             }
             UnionOp::Number => {
-                if union_type.union_array().is_some() {
+                if members
+                    .iter()
+                    .any(|member| member.union_object_element().is_some())
+                    || members.contains(&Scalar::host(crate::types::Host::Buffer))
+                {
                     return invalid(format!("{union_type} has no number conversion"));
                 }
                 if members.contains(&Scalar::Text) {
@@ -5206,7 +5381,7 @@ impl<'m> Emitter<'m> {
                     }
                     _ => format!("self::{module}::to_number({name}.as_slice())"),
                 });
-                (Scalar::F64, format!("match {subject} {{ {arms} }}"))
+                (Scalar::F64, match_arms(arms))
             }
             UnionOp::Truthy => {
                 if members.contains(&Scalar::F64) {
@@ -5220,7 +5395,7 @@ impl<'m> Emitter<'m> {
                     // An array is an object: always truthy.
                     _ => "true".to_owned(),
                 });
-                (Scalar::Bool, format!("match {subject} {{ {arms} }}"))
+                (Scalar::Bool, match_arms(arms))
             }
         })
     }
@@ -5266,6 +5441,12 @@ impl<'m> Emitter<'m> {
             crate::types::Typed::I16 => ("typed_i16", "to_i16"),
             crate::types::Typed::U32 => ("typed_u32", "to_u32"),
             crate::types::Typed::I32 => ("typed_i32", "to_i32"),
+            crate::types::Typed::F16 => {
+                return format!(
+                    "{} as f32",
+                    self.math_call("f16round", &["math_f16round"], value)
+                );
+            }
             // A number stored in a Float32Array rounds to the nearest single (ties to even,
             // NaN and -0 kept), which `as f32` does; a Float64Array stores it as it is.
             crate::types::Typed::F32 => return format!("({value}) as f32"),
@@ -5456,6 +5637,100 @@ impl<'m> Emitter<'m> {
         Ok(format!("({value}).as_slice()"))
     }
 
+    // In table[row][column](args), evaluating column precedes the failure
+    // to read a missing row. Arguments are evaluated only after that read.
+    fn handler_lookup(&self, callee: &Expr, scope: &Scopes) -> Result<Rendered> {
+        if let Expr::DictGet {
+            input,
+            key,
+            nullable,
+        } = callee
+            && let Expr::Unwrap { value } = &**input
+            && matches!(&**value, Expr::DictGet { .. })
+            && self.expression_type(key, scope)? == Scalar::Text
+        {
+            let row = self.expression(value, scope)?;
+            let Some(element) = row.ty.defined().and_then(Scalar::dict_value) else {
+                return invalid("handler lookup needs a dictionary row");
+            };
+            let column = self
+                .owned_value(key, scope)?
+                .expect(Scalar::Text, "column")?;
+            let table = self.fresh_local_name("__tsr_row", scope);
+            let index = self.fresh_local_name("__tsr_column", scope);
+            let checked = self.must_propagate(&format!(
+                r#"{table}.ok_or_else(|| {{
+                    let mut message = "Cannot read properties of undefined (reading '".encode_utf16().collect::<::std::vec::Vec<u16>>();
+                    message.extend_from_slice(&{index});
+                    message.extend("')".encode_utf16());
+                    self::__tsr_error::Error::new("TypeError", message)
+                }})"#
+            ))?;
+            let (ty, read) =
+                Self::lookup_result(element, format!("{checked}.get(&{index})"), *nullable)?;
+            return Ok(Rendered {
+                ty,
+                rust: format!(
+                    "{{ let ({table}, {index}) = ({}, {column}); {read} }}",
+                    row.rust
+                ),
+            });
+        }
+        self.expression(callee, scope)
+    }
+
+    // An absent key is undefined. Only flatten the outer Option when a stored
+    // empty value also means undefined, so that Some(None) can represent null.
+    fn lookup_result(value: Scalar, read: String, nullable: bool) -> Result<(Scalar, String)> {
+        if !nullable && value.defined().is_some() {
+            return Ok((value, format!("{read}.flatten()")));
+        }
+        let Some(optional) = Scalar::optional(value) else {
+            return invalid(format!("{value} cannot be optional"));
+        };
+        Ok((optional, read))
+    }
+
+    fn checked_number_text(&self, call: String, message: &str, propagate: bool) -> Result<String> {
+        let checked = format!(
+            "{call}.ok_or_else(|| self::__tsr_error::Error::new(\"RangeError\", \"{message}\".encode_utf16().collect()))"
+        );
+        if propagate {
+            self.must_propagate(&checked)
+        } else {
+            Ok(checked)
+        }
+    }
+
+    fn typed_copy_result(&self, call: String) -> Result<String> {
+        if self.catches {
+            self.must_propagate(&format!("{call}.map_err(|()| self::__tsr_error::Error::new(\"RangeError\", \"offset is out of bounds\".encode_utf16().collect()))"))
+        } else {
+            Ok(format!(
+                "{call}.expect(\"RangeError: offset is out of bounds\")"
+            ))
+        }
+    }
+
+    fn array_length(&self, length: &Expr, from: bool, scope: &Scopes) -> Result<String> {
+        let checked = self.catches && crate::effects::array_length_throws(length, from);
+        let value = self
+            .expression(length, scope)?
+            .expect(Scalar::F64, "array length")?;
+        self.require_helpers(&["array_length"]);
+        let call = format!(
+            "self::{}::array_length({value}, {from})",
+            self.array_module()
+        );
+        if checked {
+            self.must_propagate(&format!("{call}.map_err(|()| self::__tsr_error::Error::new(\"RangeError\", \"Invalid array length\".encode_utf16().collect()))"))
+        } else {
+            Ok(format!(
+                "{call}.expect(\"RangeError: Invalid array length\")"
+            ))
+        }
+    }
+
     fn expression(&self, expr: &Expr, scope: &Scopes) -> Result<Rendered> {
         self.render_expression(expr, scope, false)
     }
@@ -5536,14 +5811,17 @@ impl<'m> Emitter<'m> {
             Expr::Async { .. }
             | Expr::Await { .. }
             | Expr::PromiseValue { .. }
+            | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }
             | Expr::ErrorObject { .. }
+            | Expr::PrimitiveReason { .. }
             | Expr::PromiseNew { .. }
             | Expr::Settle { .. }
+            | Expr::PromiseTry { .. }
             | Expr::PromiseThen { .. }
             | Expr::PromiseFinally { .. }
             | Expr::PromiseCombine { .. }
@@ -5955,6 +6233,21 @@ impl<'m> Emitter<'m> {
                 let int = self.int_module();
                 let number = self.fresh_pattern_name("__tsr_number");
                 let base = self.fresh_pattern_name("__tsr_radix");
+                if self.catches {
+                    let call = format!(
+                        "{{ let {number}: f64 = {value}; let {base}: f64 = {radix}; \
+                        (2.0..=36.0).contains(&{base}.trunc()).then(|| if {base}.trunc() == 10.0 {{ self::{int}::number_text({number}) }} \
+                        else {{ self::{text}::radix_text({number}, {base}) }}) }}"
+                    );
+                    return Ok(Rendered {
+                        ty: Scalar::Text,
+                        rust: self.checked_number_text(
+                            call,
+                            "toString() radix argument must be between 2 and 36",
+                            propagate,
+                        )?,
+                    });
+                }
                 (
                     Scalar::Text,
                     format!(
@@ -5996,6 +6289,7 @@ impl<'m> Emitter<'m> {
             ),
             Expr::NumberFormat { op, value, digits } => {
                 use crate::ir::NumberFormat as F;
+                let checked = self.catches && crate::effects::format_throws(*op, digits.as_deref());
                 let value = self
                     .expression(value, scope)?
                     .expect(Scalar::F64, "number")?;
@@ -6041,6 +6335,16 @@ impl<'m> Emitter<'m> {
                     ),
                 };
                 self.require_helpers(&["number_text", "number_digits", fragment]);
+                if checked {
+                    return Ok(Rendered {
+                        ty: Scalar::Text,
+                        rust: self.checked_number_text(
+                            format!("self::{int}::{call}"),
+                            message,
+                            propagate,
+                        )?,
+                    });
+                }
                 (
                     Scalar::Text,
                     format!("self::{int}::{call}.expect(\"RangeError: {message}\")"),
@@ -6101,7 +6405,15 @@ impl<'m> Emitter<'m> {
                             "{items}.iter().map(|value| if *value {{ \"true\" }} else {{ \"false\" }}.encode_utf16().collect::<::std::vec::Vec<u16>>()).collect::<::std::vec::Vec<_>>().join({separator})"
                         )
                     }),
-                    _ => return invalid("join supports string, number and boolean arrays"),
+                    Some(element) if element == Scalar::date() => {
+                        self.require_helpers(&["host_date_text"]);
+                        Box::new(|items: &str, separator: &str| {
+                            format!(
+                                "{items}.iter().map(|value| self::__tsr_host_localtime::to_string(value.time())).collect::<::std::vec::Vec<_>>().join({separator})"
+                            )
+                        })
+                    }
+                    _ => return invalid("join supports string, number, boolean and Date arrays"),
                 };
                 if let Expr::Load { target } = &**input {
                     // An array in a field is joined under its lock, without copying it out.
@@ -6260,11 +6572,14 @@ impl<'m> Emitter<'m> {
                     format!("self::__tsr_dict::Dict::<{element}>::from_entries({entries})"),
                 )
             }
-            Expr::DictGet { input, key } if matches!(&**input, Expr::Load { .. }) => {
+            Expr::DictGet {
+                input,
+                key,
+                nullable,
+            } if matches!(&**input, Expr::Load { .. }) => {
                 let Expr::Load { target } = &**input else {
                     unreachable!("matched a field read")
                 };
-                let flatten = std::cell::Cell::new(false);
                 let (ty, rust) = if let Some((number, text)) = self.number_key(key, scope)? {
                     // `this[i]`: the number is evaluated first, then looked up under the lock.
                     self.load_view(
@@ -6280,18 +6595,13 @@ impl<'m> Emitter<'m> {
                 let Some(value) = ty.dict_value() else {
                     return invalid("keyed read requires a dictionary");
                 };
-                flatten.set(value.defined().is_some());
-                // A missing key and a stored `undefined` read the same in JavaScript.
-                if flatten.get() {
-                    (value, format!("{rust}.flatten()"))
-                } else {
-                    let Some(optional) = Scalar::optional(value) else {
-                        return invalid(format!("{value} cannot be optional"));
-                    };
-                    (optional, rust)
-                }
+                Self::lookup_result(value, rust, *nullable)?
             }
-            Expr::DictGet { input, key } => {
+            Expr::DictGet {
+                input,
+                key,
+                nullable,
+            } => {
                 let (dict, ty) = self.receiver(input, scope)?;
                 let Some(value) = ty.dict_value() else {
                     return invalid("keyed read requires a dictionary");
@@ -6300,15 +6610,7 @@ impl<'m> Emitter<'m> {
                     Some((number, text)) => format!("{dict}.get_number({number}, {text})"),
                     None => format!("{dict}.get({})", self.text_view(key, scope)?),
                 };
-                // A missing key and a stored `undefined` read the same in JavaScript.
-                if value.defined().is_some() {
-                    (value, format!("{read}.flatten()"))
-                } else {
-                    let Some(optional) = Scalar::optional(value) else {
-                        return invalid(format!("{value} cannot be optional"));
-                    };
-                    (optional, read)
-                }
+                Self::lookup_result(value, read, *nullable)?
             }
             Expr::DictKeys { input } | Expr::DictValues { input }
                 if matches!(&**input, Expr::Load { .. }) =>
@@ -6484,7 +6786,7 @@ impl<'m> Emitter<'m> {
                     None => (ty, self.expression(input, scope)?.rust),
                 }
             }
-            Expr::MapGet { input, key } | Expr::MapHas { input, key }
+            Expr::MapGet { input, key, .. } | Expr::MapHas { input, key }
                 if matches!(&**input, Expr::Load { .. }) =>
             {
                 // A Map or Set in a field is looked up under its lock instead of being copied
@@ -6522,32 +6824,24 @@ impl<'m> Emitter<'m> {
                     let Some(value) = ty.map_value() else {
                         return invalid("get requires a Map");
                     };
-                    // A missing key and a stored `undefined` read the same in JavaScript.
-                    if value.defined().is_some() {
-                        (value, format!("{rust}.flatten()"))
-                    } else {
-                        let Some(optional) = Scalar::optional(value) else {
-                            return invalid(format!("{value} cannot be optional"));
-                        };
-                        (optional, rust)
-                    }
+                    Self::lookup_result(
+                        value,
+                        rust,
+                        matches!(expr, Expr::MapGet { nullable: true, .. }),
+                    )?
                 }
             }
-            Expr::MapGet { input, key } => {
+            Expr::MapGet {
+                input,
+                key,
+                nullable,
+            } => {
                 let (map, ty) = self.receiver(input, scope)?;
                 let (Some(key_ty), Some(value)) = (ty.map_key(), ty.map_value()) else {
                     return invalid("get requires a Map");
                 };
                 let key = self.map_query(key_ty, key, scope)?;
-                // A missing key and a stored `undefined` read the same in JavaScript.
-                if value.defined().is_some() {
-                    (value, format!("{map}.get({key}).flatten()"))
-                } else {
-                    let Some(optional) = Scalar::optional(value) else {
-                        return invalid(format!("{value} cannot be optional"));
-                    };
-                    (optional, format!("{map}.get({key})"))
-                }
+                Self::lookup_result(value, format!("{map}.get({key})"), *nullable)?
             }
             Expr::MapHas { input, key } => {
                 let (map, ty) = self.receiver(input, scope)?;
@@ -6597,7 +6891,12 @@ impl<'m> Emitter<'m> {
                 };
                 (array, format!("{map}.{method}()"))
             }
-            Expr::ArraySearch { op, input, needle } => {
+            Expr::ArraySearch {
+                op,
+                input,
+                needle,
+                start,
+            } => {
                 let ty = self.expression_type(input, scope)?;
                 let Some(element) = ty.element() else {
                     return invalid(format!("{op} requires an array, got {ty}"));
@@ -6628,16 +6927,29 @@ impl<'m> Emitter<'m> {
                         self.text_view(needle, scope)?,
                         "|_: &::std::vec::Vec<u16>, _: &&[u16]| false",
                     ),
+                    _ if element == Scalar::symbol() => (
+                        self.expression(needle, scope)?
+                            .expect(element, "search value")?,
+                        "|_: &self::__tsr_symbol::Symbol, _: &self::__tsr_symbol::Symbol| false",
+                    ),
                     _ => {
                         return invalid(format!(
-                            "{op} searches arrays of numbers, strings or booleans"
+                            "{op} searches arrays of numbers, strings, booleans or symbols"
                         ));
                     }
+                };
+                let start = match start {
+                    Some(start) => self
+                        .expression(start, scope)?
+                        .expect(Scalar::F64, "search start")?,
+                    None if op == "lastindexof" => "::core::primitive::f64::INFINITY".to_owned(),
+                    None => "0.0_f64".to_owned(),
                 };
                 self.require_helpers(&["array_search"]);
                 let module = self.array_module().to_owned();
                 if let Some(target) = loaded {
                     let needle_name = self.fresh_local_name("__tsr_needle", scope);
+                    let start_name = self.fresh_local_name("__tsr_start", scope);
                     let (result, call) = match op.as_str() {
                         "includes" => (Scalar::Bool, "includes"),
                         "indexof" | "lastindexof" => (Scalar::F64, "index_of"),
@@ -6655,10 +6967,10 @@ impl<'m> Emitter<'m> {
                     };
                     let (_, rust) = self.load_view(
                         target,
-                        vec![(needle_name.clone(), value)],
+                        vec![(needle_name.clone(), value), (start_name.clone(), start)],
                         |items| {
                             format!(
-                                "self::{module}::{call}({items}.as_slice(), {needle_name}{extra})"
+                                "self::{module}::{call}({items}.as_slice(), {needle_name}, {start_name}{extra})"
                             )
                         },
                         scope,
@@ -6668,12 +6980,12 @@ impl<'m> Emitter<'m> {
                 match op.as_str() {
                     "includes" => (
                         Scalar::Bool,
-                        format!("self::{module}::includes({items}, {value}, {same_nan})"),
+                        format!("self::{module}::includes({items}, {value}, {start}, {same_nan})"),
                     ),
                     "indexof" | "lastindexof" => (
                         Scalar::F64,
                         format!(
-                            "self::{module}::index_of({items}, {value}, {})",
+                            "self::{module}::index_of({items}, {value}, {start}, {})",
                             op == "lastindexof"
                         ),
                     ),
@@ -6769,7 +7081,29 @@ impl<'m> Emitter<'m> {
                     _ => return invalid("unsupported Map or Set change"),
                 }
             }
-            Expr::ArrayConcat { ty, parts } => {
+            Expr::ArrayConcat { ty, parts, order } if !order.is_empty() => {
+                if ty.element().is_none() || parts.len() != order.len() {
+                    return invalid("enumeration needs a rank for each array part");
+                }
+                let mut rows = Vec::new();
+                for (part, rank) in parts.iter().zip(order) {
+                    let position = self
+                        .expression(rank, scope)?
+                        .expect(Scalar::F64, "insertion rank")?;
+                    let items = self
+                        .owned_value(part, scope)?
+                        .expect(*ty, "enumeration part")?;
+                    rows.push(format!("({position}, {items})"));
+                }
+                let rows = rows.join(", ");
+                (
+                    *ty,
+                    format!(
+                        "{{ let mut __tsr_rows = [{rows}]; __tsr_rows.sort_by(|a,b| a.0.total_cmp(&b.0)); __tsr_rows.into_iter().flat_map(|(_, items)| items).collect::<::std::vec::Vec<_>>() }}"
+                    ),
+                )
+            }
+            Expr::ArrayConcat { ty, parts, .. } => {
                 let Some(element) = ty.element() else {
                     return invalid("spread requires an array type");
                 };
@@ -6827,22 +7161,18 @@ impl<'m> Emitter<'m> {
                 callback,
                 reverse,
             } => self.array_sort(input, callback.as_deref(), *reverse, scope)?,
-            Expr::ArrayPop { name } => {
+            Expr::ArrayPop { name, nullable } => {
                 let Some(local) = scope.get(name).filter(|local| local.mutable) else {
                     return invalid(format!("pop requires a mutable array: {name}"));
                 };
-                let Some(optional) = local.ty.optional_element() else {
-                    return invalid("pop requires an array of defined values");
+                let Some(element) = local.ty.element() else {
+                    return invalid("pop requires an array");
                 };
-                let flatten = if local.ty.flattens_element() {
-                    ".flatten()"
-                } else {
-                    ""
-                };
-                (
-                    optional,
-                    format!("{}.pop(){flatten}", self.emitted_name(name, scope)),
-                )
+                Self::lookup_result(
+                    element,
+                    format!("{}.pop()", self.emitted_name(name, scope)),
+                    *nullable,
+                )?
             }
             Expr::ArraySplice {
                 name,
@@ -6937,6 +7267,13 @@ impl<'m> Emitter<'m> {
                         Scalar::symbol(),
                         format!(
                             "{module}::Symbol::described({})",
+                            self.text_view(arg, scope)?
+                        ),
+                    ),
+                    S::WellKnown => (
+                        Scalar::symbol(),
+                        format!(
+                            "{module}::Symbol::well_known({})",
                             self.text_view(arg, scope)?
                         ),
                     ),
@@ -7042,9 +7379,22 @@ impl<'m> Emitter<'m> {
                 }
             }
             Expr::Func { ty, value } => (*ty, self.func_value(*ty, value, scope)?),
-            Expr::CallFunc { callee, args } => {
-                let target = self.expression(callee, scope)?;
-                let Some((params, result)) = target.ty.func_signature() else {
+            Expr::CallFunc {
+                callee,
+                args,
+                missing,
+            } => {
+                let target = if missing.is_some() {
+                    self.handler_lookup(callee, scope)?
+                } else {
+                    self.expression(callee, scope)?
+                };
+                let ty = if missing.is_some() {
+                    target.ty.defined()
+                } else {
+                    Some(target.ty)
+                };
+                let Some((params, result)) = ty.and_then(Scalar::func_signature) else {
                     return invalid("only owned function values can be called with callfunc");
                 };
                 if params.len() != args.len() {
@@ -7061,7 +7411,23 @@ impl<'m> Emitter<'m> {
                     .collect::<Result<Vec<_>>>()?;
                 // The callee is read first (and any lock it takes released), then the arguments.
                 let held = self.fresh_local_name("__tsr_callee", scope);
-                let call = format!("({held}.0)({})", args.join(", "));
+                let call = if let Some(message) = missing {
+                    let inputs = self.fresh_local_name("__tsr_inputs", scope);
+                    let handler = self.fresh_local_name("__tsr_handler", scope);
+                    let names = (0..args.len())
+                        .map(|i| format!("{inputs}.{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let tuple = args
+                        .iter()
+                        .map(|value| format!("{value},"))
+                        .collect::<String>();
+                    format!(
+                        "{{ let {inputs} = ({tuple}); match {held} {{ ::core::option::Option::Some({handler}) => ({handler}.0)({names}), ::core::option::Option::None => ::core::result::Result::Err(self::__tsr_error::Error::new(\"TypeError\", {message:?}.encode_utf16().collect())) }} }}"
+                    )
+                } else {
+                    format!("({held}.0)({})", args.join(", "))
+                };
                 let call = if propagate {
                     self.propagated(&call).ok_or_else(|| {
                         CompileError::InvalidIr(
@@ -7148,9 +7514,15 @@ impl<'m> Emitter<'m> {
                 for effect in effects {
                     text.push_str(&format!(" {};", self.expression(effect, &inner)?.rust));
                 }
-                let then = self.expression(then, &inner)?;
-                text.push_str(&format!(" {} }}", then.rust));
-                (then.ty, text)
+                let result = self.expression(then, &inner)?;
+                // A function pointer cast in tail position needs no parentheses.
+                let tail = if matches!(then.as_ref(), Expr::FnRef { .. } | Expr::Closure { .. }) {
+                    integers::unparen(&result.rust)
+                } else {
+                    &result.rust
+                };
+                text.push_str(&format!(" {tail} }}"));
+                (result.ty, text)
             }
             Expr::ObjNew { class, fields } => self.object_new(class, fields, scope)?,
             Expr::Load { .. }
@@ -7194,25 +7566,23 @@ impl<'m> Emitter<'m> {
                 if !matches!(element, Scalar::F64 | Scalar::Bool | Scalar::Text) {
                     return invalid("Array.fill requires numbers, booleans or strings");
                 }
-                let length = self
-                    .expression(length, scope)?
-                    .expect(Scalar::F64, "array length")?;
+                let length = self.array_length(length, false, scope)?;
                 let value = self
                     .owned_value(value, scope)?
                     .expect(element, "fill value")?;
-                self.require_helpers(&["array_fill"]);
-                let helper = self.array_module().to_owned();
-                (*ty, format!("self::{helper}::filled({length}, {value})"))
+                let size = self.fresh_local_name("__tsr_length", scope);
+                (
+                    *ty,
+                    format!("{{ let {size} = {length}; ::std::vec![{value}; {size}] }}"),
+                )
             }
             Expr::ArrayRange { length } => {
-                let length = self
-                    .expression(length, scope)?
-                    .expect(Scalar::F64, "array length")?;
-                self.require_helpers(&["array_range"]);
-                let helper = self.array_module().to_owned();
+                let length = self.array_length(length, true, scope)?;
                 (
                     Scalar::NumberArray,
-                    format!("self::{helper}::range({length})"),
+                    format!(
+                        "(0..({length}) as u32).map(::core::primitive::f64::from).collect::<::std::vec::Vec<_>>()"
+                    ),
                 )
             }
             Expr::TypedNew {
@@ -7234,14 +7604,37 @@ impl<'m> Emitter<'m> {
                 let module = self.typed_module().to_owned();
                 match (length, source) {
                     (Some(length), None) => {
+                        let checked = self.catches && crate::effects::typed_length_throws(length);
                         let length = self
                             .expression(length, scope)?
                             .expect(Scalar::F64, "typed array length")?;
                         self.require_helpers(&["typed_new"]);
-                        let made = if *buffer {
-                            format!("self::{module}::zeroed_as::<{element}>({length}, true)")
+                        let made = if checked {
+                            let call = format!("self::{module}::zeroed::<{element}>({length})");
+                            let invalid = if *buffer {
+                                "\"Invalid array buffer length\".encode_utf16().collect()"
+                                    .to_owned()
+                            } else {
+                                self.require_helpers(&["number_text"]);
+                                format!(
+                                    "{{ let mut msg = \"Invalid typed array length: \".encode_utf16().collect::<::std::vec::Vec<u16>>(); msg.extend(self::{}::number_text(n)); msg }}",
+                                    self.int_module()
+                                )
+                            };
+                            let pattern = if *buffer { "_" } else { "n" };
+                            let call = format!(
+                                "{call}.map_err(|reason| self::__tsr_error::Error::new(\"RangeError\", match reason {{ ::core::option::Option::Some({pattern}) => {invalid}, ::core::option::Option::None => \"Array buffer allocation failed\".encode_utf16().collect() }}))"
+                            );
+                            if propagate {
+                                self.must_propagate(&call)?
+                            } else {
+                                call
+                            }
                         } else {
-                            format!("self::{module}::zeroed::<{element}>({length})")
+                            self.require_helpers(&["typed_zeroed"]);
+                            format!(
+                                "self::{module}::zeroed_or_panic::<{element}>({length}, {buffer})"
+                            )
                         };
                         match fill {
                             Some(value) => {
@@ -7395,7 +7788,10 @@ impl<'m> Emitter<'m> {
                     format!("self::__tsr_bigint::to_number({value})"),
                 )
             }
-            Expr::Caught { .. } | Expr::CaughtIs { .. } | Expr::CaughtObject { .. } => {
+            Expr::ErrorPart { .. }
+            | Expr::Caught { .. }
+            | Expr::CaughtIs { .. }
+            | Expr::CaughtObject { .. } => {
                 let (ty, rust) = self.caught_expression(expr, scope)?;
                 (ty, wrap(rust))
             }
@@ -7590,9 +7986,10 @@ impl<'m> Emitter<'m> {
                 input,
                 index,
                 relative,
+                nullable,
             } if matches!(&**input, Expr::Load { .. }) => {
                 let ty = self.expression_type(input, scope)?;
-                let Some(optional) = ty.optional_element() else {
+                let Some(element) = ty.element() else {
                     return invalid(format!("index reads are unsupported for {ty}"));
                 };
                 let Expr::Load { target } = &**input else {
@@ -7605,23 +8002,17 @@ impl<'m> Emitter<'m> {
                 };
                 self.require_helpers(&[helper]);
                 let module = self.array_module().to_owned();
-                let flatten = if ty.flattens_element() {
-                    ".flatten()"
-                } else {
-                    ""
-                };
-                (
-                    optional,
-                    self.load_at(target, index, &module, function, flatten, scope)?,
-                )
+                let read = self.load_at(target, index, &module, function, "", scope)?;
+                Self::lookup_result(element, read, *nullable)?
             }
             Expr::ArrayAt {
                 input,
                 index,
                 relative,
+                nullable,
             } => {
                 let ty = self.expression_type(input, scope)?;
-                let Some(optional) = ty.optional_element() else {
+                let Some(element) = ty.element() else {
                     return invalid(format!("index reads are unsupported for {ty}"));
                 };
                 let input = self.array_view(input, scope)?;
@@ -7635,15 +8026,11 @@ impl<'m> Emitter<'m> {
                 };
                 self.require_helpers(&[helper]);
                 let module = self.array_module();
-                let flatten = if ty.flattens_element() {
-                    ".flatten()"
-                } else {
-                    ""
-                };
-                (
-                    optional,
-                    format!("self::{module}::{function}({input}, {index}){flatten}"),
-                )
+                Self::lookup_result(
+                    element,
+                    format!("self::{module}::{function}({input}, {index})"),
+                    *nullable,
+                )?
             }
             Expr::Increment {
                 name,
@@ -7804,21 +8191,18 @@ impl<'m> Emitter<'m> {
                     (defined, format!("{}.expect({UNWRAP_MESSAGE})", value.rust))
                 }
             }
-            Expr::Expect {
-                value,
-                name,
-                message,
-            } => {
+            Expr::Expect { value, error } => {
                 let value = self.render_expression(value, scope, true)?;
                 let Some(defined) = value.ty.defined() else {
                     return invalid("only optional values can be unwrapped");
                 };
-                let error = self.thrown(name, message, scope)?;
+                let error = self.thrown(error, scope)?;
                 let held = self.fresh_local_name("__tsr_defined", scope);
+                let input = self.fresh_local_name("__tsr_expected", scope);
                 (
                     defined,
                     format!(
-                        "match {} {{ ::core::option::Option::Some({held}) => {held}, ::core::option::Option::None => {} }}",
+                        "{{ let {input} = {}; match {input} {{ ::core::option::Option::Some({held}) => {held}, ::core::option::Option::None => {} }} }}",
                         value.rust,
                         self.throw_statement(&error).trim_end_matches(';')
                     ),
@@ -8010,6 +8394,23 @@ impl<'m> Emitter<'m> {
             }
             Expr::Binary { op, left, right } => {
                 let left = self.render_expression(left, scope, true)?;
+                if left.ty == Scalar::error() && matches!(op, Binary::Eq | Binary::Ne) {
+                    let right = self
+                        .expression(right, scope)?
+                        .expect(Scalar::error(), "rejection reason")?;
+                    let negate = if matches!(op, Binary::Ne) { "!" } else { "" };
+                    return Ok(Rendered {
+                        ty: Scalar::Bool,
+                        rust: if self.data_reasons {
+                            format!(
+                                "{negate}self::__tsr_dyn::same_reason(&{}, &{right})",
+                                left.rust
+                            )
+                        } else {
+                            format!("{negate}{}.same_reason(&{right})", left.rust)
+                        },
+                    });
+                }
                 if matches!(left.ty, Scalar::Bytes | Scalar::DataView) {
                     return invalid("byte slice identity comparisons are not supported");
                 }
@@ -8327,12 +8728,29 @@ impl<'m> Emitter<'m> {
             Expr::TextFromCodes { args, points } => {
                 let helper = if *points { "from_points" } else { "from_codes" };
                 self.require_helpers(&[helper, "text_vec"]);
+                let checked = *points && self.catches && crate::effects::code_points_throw(args);
                 let args = self.numeric_arguments(args, scope)?;
                 let module = self.text_module();
-                (
-                    Scalar::Text,
-                    format!("self::{module}::{helper}(&[{}])", args.join(", ")),
-                )
+                let call = format!("self::{module}::{helper}(&[{}])", args.join(", "));
+                let rust = if checked {
+                    self.require_helpers(&["number_text"]);
+                    let checked = format!(
+                        "{call}.map_err(|point| {{ let mut msg = \"Invalid code point \".encode_utf16().collect::<::std::vec::Vec<u16>>(); msg.extend(self::{}::number_text(point)); self::__tsr_error::Error::new(\"RangeError\", msg) }})",
+                        self.int_module()
+                    );
+                    if propagate {
+                        self.must_propagate(&checked)?
+                    } else {
+                        checked
+                    }
+                } else if *points {
+                    format!(
+                        "{call}.unwrap_or_else(|point| panic!(\"RangeError: Invalid code point {{point}}\"))"
+                    )
+                } else {
+                    call
+                };
+                (Scalar::Text, rust)
             }
             Expr::TextConcat { left, right } => {
                 self.require_helpers(&["concat", "text_vec"]);
@@ -8412,10 +8830,13 @@ impl<'m> Emitter<'m> {
                 width,
                 signed,
                 float,
+                bigint,
             } => {
-                if *float && !matches!(width, 4 | 8) || !*float && !matches!(width, 1 | 2 | 4) {
+                if *float && (*bigint || !matches!(width, 2 | 4 | 8))
+                    || !*float && (!matches!(width, 1 | 2 | 4 | 8) || (*width == 8) != *bigint)
+                {
                     return invalid(
-                        "DataView reads are 8-, 16- or 32-bit integers or 32- or 64-bit floats",
+                        "DataView reads are 8-, 16- or 32-bit integers, 64-bit bigints or 16-, 32- or 64-bit floats",
                     );
                 }
                 let input = self
@@ -8428,15 +8849,29 @@ impl<'m> Emitter<'m> {
                     .expression(little, scope)?
                     .expect(Scalar::Bool, "DataView endianness")?;
                 let helper = self.data_view_module().to_owned();
-                let call = if *float {
-                    self.require_helpers(&["data_view_read_float"]);
+                let call = if *bigint {
+                    self.require_helpers(&["data_view_read_bits"]);
+                    let convert = if *signed {
+                        "|bits| self::__tsr_bigint::BigInt::from_i64(bits as i64)"
+                    } else {
+                        "self::__tsr_bigint::BigInt::from_u64"
+                    };
+                    format!(
+                        "self::{helper}::read_bits::<8>({input}, {index}, {little}).map({convert})"
+                    )
+                } else if *float {
+                    self.require_helpers(&["data_view_read_float", "data_view_read_bits"]);
                     format!("self::{helper}::read_float::<{width}>({input}, {index}, {little})")
                 } else {
                     self.require_helpers(&["data_view_read"]);
                     format!("self::{helper}::read::<{width}>({input}, {index}, {little}, {signed})")
                 };
                 (
-                    Scalar::F64,
+                    if *bigint {
+                        Scalar::bigint()
+                    } else {
+                        Scalar::F64
+                    },
                     if propagate {
                         self.must_propagate(&call)?
                     } else {
@@ -8488,10 +8923,23 @@ impl<'m> Emitter<'m> {
                     None => "::core::option::Option::None".to_owned(),
                 };
                 let helper = self.text_module();
-                (
-                    Scalar::Bytes,
-                    format!("self::{helper}::view_window({input}, {offset}, {length}, {whole})"),
-                )
+                let call =
+                    format!("self::{helper}::view_window({input}, {offset}, {length}, {whole})");
+                let rust = if self.catches {
+                    self.require_helpers(&["number_text"]);
+                    self.must_propagate(&format!("{call}.map_err(|(offset, n)| {{
+                        let prefix = if offset {{ \"Start offset \" }} else {{ \"Invalid DataView length \" }};
+                        let mut message = prefix.encode_utf16().collect::<::std::vec::Vec<u16>>();
+                        message.extend(self::{}::number_text(n));
+                        if offset {{ message.extend(\" is outside the bounds of the buffer\".encode_utf16()); }}
+                        self::__tsr_error::Error::new(\"RangeError\", message)
+                    }})", self.int_module()))?
+                } else {
+                    format!(
+                        "{call}.unwrap_or_else(|(offset, n)| if offset {{ panic!(\"RangeError: Start offset {{n}} is outside the bounds of the buffer\") }} else {{ panic!(\"RangeError: Invalid DataView length {{n}}\") }})"
+                    )
+                };
+                (Scalar::Bytes, rust)
             }
             Expr::ByteLength { input } => {
                 let value = self
@@ -8661,7 +9109,9 @@ impl<'m> Emitter<'m> {
                 };
                 (Scalar::F64, rust)
             }
-            Expr::DateCall { op, args } => self.date_call(*op, args, scope)?,
+            Expr::DateCall { op, args, format } => {
+                self.date_call(*op, args, format.as_deref(), scope)?
+            }
             Expr::Dyn {
                 op,
                 args,
@@ -8847,9 +9297,12 @@ impl<'m> Emitter<'m> {
 /// Module constants that are built once into a shared static rather than a Rust `const`.
 fn is_data(ty: Scalar) -> bool {
     ty.is_composite()
+        || ty == Scalar::host(crate::types::Host::TextDecoder)
+        || ty == Scalar::host(crate::types::Host::Buffer)
         || ty.defined().is_some()
         || ty == Scalar::symbol()
         || ty == Scalar::regexp()
+        || ty == Scalar::date()
         || ty == Scalar::bigint()
         || ty.class_name().is_some()
         || ty.weak_parts().is_some()
@@ -8942,6 +9395,7 @@ pub mod __tsr_symbol {
         /// `Symbol.for` keys and their symbols, both ways.
         registered: HashMap<Vec<u16>, u64>,
         keys: HashMap<u64, Vec<u16>>,
+        well_known: HashMap<Vec<u16>, u64>,
     }
 
     static TABLES: LazyLock<Mutex<Tables>> = LazyLock::new(Mutex::default);
@@ -8963,7 +9417,7 @@ pub mod __tsr_symbol {
             self.0
         }
 
-        /// The symbol with an id, made by `fresh` or by JavaScript (ids from 2^52 up).
+        /// The symbol with an id allocated by this program.
         pub fn from_id(id: u64) -> Self {
             Self(id)
         }
@@ -8988,9 +9442,26 @@ pub mod __tsr_symbol {
             symbol
         }
 
+        /// Built-in symbols are singletons outside the Symbol.for registry.
+        pub fn well_known(description: &[u16]) -> Self {
+            let mut tables = tables();
+            if let Some(id) = tables.well_known.get(description) {
+                return Self(*id);
+            }
+            let symbol = Self::fresh();
+            tables.well_known.insert(description.to_vec(), symbol.0);
+            tables.descriptions.insert(symbol.0, description.to_vec());
+            symbol
+        }
+
         /// `symbol.description`.
         pub fn description(self) -> Option<Vec<u16>> {
             tables().descriptions.get(&self.0).cloned()
+        }
+
+        pub fn is_well_known(self) -> bool {
+            let tables = tables();
+            tables.descriptions.get(&self.0).and_then(|d| tables.well_known.get(d)) == Some(&self.0)
         }
 
         /// `Symbol.keyFor(symbol)`.
@@ -9095,7 +9566,7 @@ fn union_module(output: &str) -> String {
         ("Boolean", "bool"),
         ("String", "::std::vec::Vec<u16>"),
     ];
-    for mask in 1..8_usize {
+    for mask in 0..8_usize {
         let members: Vec<_> = primitives
             .iter()
             .enumerate()
@@ -9118,6 +9589,59 @@ fn union_module(output: &str) -> String {
                 format!("            (Self::{variant}(a), Self::{variant}(b)) => a == b,\n")
             })
             .collect();
+        // Buffers and class handles have identity. Owned vectors never compare by
+        // contents. In mixed unions the Array variant is reserved for Uint8Array.
+        for (suffix, params, bounds) in [
+            ("Buffer", "B", "B: PartialEq"),
+            ("BufferOrArray", "B", "B: PartialEq"),
+            ("BufferOrList", "B, T", "B: PartialEq, T"),
+            ("BufferOrArrayOrList", "B, T", "B: PartialEq, T"),
+            ("ArrayOrList", "T", "T"),
+            ("BufferOrObject", "B, O", "B: PartialEq, O: PartialEq"),
+            (
+                "BufferOrArrayOrObject",
+                "B, O",
+                "B: PartialEq, O: PartialEq",
+            ),
+            ("ArrayOrObject", "O", "O: PartialEq"),
+        ] {
+            let mixed = name.replace("Array", suffix);
+            if !output.contains(&format!("__tsr_union::{mixed}<"))
+                && !output.contains(&format!("__tsr_union::{mixed}::"))
+            {
+                continue;
+            }
+            let mut variants = variants.clone();
+            let mut equal = equal.clone();
+            for variant in suffix.split("Or") {
+                let ty = match variant {
+                    "Buffer" => "B",
+                    "Array" => "::std::vec::Vec<u8>",
+                    "List" => "::std::vec::Vec<T>",
+                    "Object" => "O",
+                    _ => unreachable!(),
+                };
+                variants.push_str(&format!("        {variant}({ty}),\n"));
+                if matches!(variant, "Buffer" | "Object") {
+                    equal.push_str(&format!(
+                        "                (Self::{variant}(a), Self::{variant}(b)) => a == b,\n"
+                    ));
+                }
+            }
+            let comparison = if equal.is_empty() {
+                "let _ = other;\n            false".to_owned()
+            } else {
+                format!(
+                    "match (self, other) {{\n{equal}                _ => false,\n            }}"
+                )
+            };
+            module.push_str(&format!(
+                "\n    #[derive(Clone, Debug)]\n    pub enum {mixed}<{params}> {{\n{variants}    }}\n\n    impl<{bounds}> PartialEq for {mixed}<{params}> {{\n        fn eq(&self, other: &Self) -> bool {{\n            {comparison}\n        }}\n    }}\n"
+            ));
+        }
+        if mask == 0 {
+            continue;
+        }
         module.push_str(&format!(
             "\n    #[derive(Clone, Debug)]\n    pub enum {name}<A> {{\n{variants}        Array(::std::vec::Vec<A>),\n    }}\n\n    impl<A> PartialEq for {name}<A> {{\n        fn eq(&self, other: &Self) -> bool {{\n            #[allow(unreachable_patterns)]\n            match (self, other) {{\n{equal}                _ => false,\n            }}\n        }}\n    }}\n"
         ));
@@ -9292,10 +9816,25 @@ const ERROR_MODULE: &str = r#"
 pub mod __tsr_error {
     #![allow(dead_code)]
 
+    /// A primitive promise rejection retains its JavaScript type and value. The UTF-16
+    /// string itself (or the display text of another primitive) lives in Error.message.
+    #[derive(PartialEq)]
+    pub enum Primitive {
+        BigInt,
+        Symbol(u64),
+        String,
+        Number(f64),
+        Boolean(bool),
+        Null,
+        Undefined,
+    }
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
     pub struct Error {
+        // Built-in errors with identical messages still have distinct identities.
+        identity: ::std::sync::Arc<()>,
         pub name: ::std::vec::Vec<u16>,
         pub message: ::std::vec::Vec<u16>,
         pub value: ::core::option::Option<
@@ -9304,9 +9843,69 @@ pub mod __tsr_error {
     }
 
     impl Error {
+        pub fn primitive(value: Primitive, text: ::std::vec::Vec<u16>) -> Self {
+            Self::object(::std::vec::Vec::new(), text, value)
+        }
+
+        pub fn reason(&self) -> Option<&Primitive> {
+            self.value.as_deref()?.downcast_ref()
+        }
+
+        pub fn check_text(&self) -> ::core::result::Result<(), Self> {
+            if matches!(self.reason(), Some(Primitive::Symbol(_))) {
+                return Err(Self::new("TypeError", "Cannot convert a Symbol value to a string".encode_utf16().collect()));
+            }
+            Ok(())
+        }
+
+        pub fn check_property(&self, field: &str) -> ::core::result::Result<(), Self> {
+            let base = match self.reason() {
+                Some(Primitive::Null) => "null",
+                Some(Primitive::Undefined) => "undefined",
+                _ => return Ok(()),
+            };
+            Err(Self::new("TypeError", ::std::format!("Cannot read properties of {base} (reading '{field}')").encode_utf16().collect()))
+        }
+
+        pub fn typeof_reason(&self) -> ::std::vec::Vec<u16> {
+            match self.reason() {
+                Some(Primitive::BigInt) => "bigint",
+                Some(Primitive::Symbol(_)) => "symbol",
+                Some(Primitive::String) => "string",
+                Some(Primitive::Number(_)) => "number",
+                Some(Primitive::Boolean(_)) => "boolean",
+                Some(Primitive::Undefined) => "undefined",
+                Some(Primitive::Null) | None => "object",
+            }.encode_utf16().collect()
+        }
+
+        pub fn same_reason(&self, other: &Self) -> bool {
+            match (self.reason(), other.reason()) {
+                (Some(Primitive::BigInt), Some(Primitive::BigInt)) | (Some(Primitive::String), Some(Primitive::String)) => self.message == other.message,
+                (Some(a), Some(b)) => a == b,
+                (None, None) => ::std::sync::Arc::ptr_eq(&self.identity, &other.identity),
+                _ => false,
+            }
+        }
+
+        pub fn reason_symbol(&self) -> u64 {
+            let Some(Primitive::Symbol(id)) = self.reason() else { unreachable!("narrowed to a symbol") };
+            *id
+        }
+
+        pub fn reason_number(&self) -> f64 {
+            let Some(Primitive::Number(n)) = self.reason() else { unreachable!("narrowed to a number") };
+            *n
+        }
+
+        pub fn reason_boolean(&self) -> bool {
+            let Some(Primitive::Boolean(b)) = self.reason() else { unreachable!("narrowed to a boolean") };
+            *b
+        }
+
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
-            Self { name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
+            Self { identity: ::std::sync::Arc::new(()), name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
         }
 
         /// A `RangeError` of a built-in string operation: an invalid `repeat` count (given as
@@ -9328,7 +9927,7 @@ pub mod __tsr_error {
             message: ::std::vec::Vec<u16>,
             value: T,
         ) -> Self {
-            Self { name, message, value: ::core::option::Option::Some(::std::sync::Arc::new(value)) }
+            Self { identity: ::std::sync::Arc::new(()), name, message, value: ::core::option::Option::Some(::std::sync::Arc::new(value)) }
         }
     }
 
@@ -9351,6 +9950,7 @@ pub mod __tsr_error {
 
     impl ::core::fmt::Display for Error {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+__TSR_DATA_DISPLAY__
             // `Error.prototype.toString`: the name and the message, joined by `: ` when both
             // are non-empty.
             write_units(f, &self.name)?;
@@ -9433,8 +10033,8 @@ fn is_fresh(value: &Expr) -> bool {
     if let Expr::Unwrap { value } = value {
         return is_fresh(value);
     }
-    // An optional chain ending in a fresh value.
-    if let Expr::OptionalChain { then, .. } = value {
+    // An optional chain or a binding whose result is fresh.
+    if let Expr::OptionalChain { then, .. } | Expr::Bind { then, .. } = value {
         return is_fresh(then);
     }
     matches!(
@@ -9499,7 +10099,7 @@ fn read_only(value: &Expr) -> bool {
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {
         Some(
-            Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::ThrowObject { .. } | Stmt::Unreachable,
+            Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::Rethrow { .. } | Stmt::Unreachable,
         ) => true,
         // A call that never returns (the block diverges).
         Some(Stmt::Expr {
@@ -9745,10 +10345,25 @@ fn named_constant(value: &str) -> Option<String> {
         None => ("", value),
     };
     let number = digits.parse::<f64>().ok()?;
-    NAMES
-        .iter()
-        .find(|(_, constant)| *constant == number)
-        .map(|(name, _)| format!("{sign}::core::f64::consts::{name}"))
+    if let Some((name, _)) = NAMES.iter().find(|(_, constant)| *constant == number) {
+        return Some(format!("{sign}::core::f64::consts::{name}"));
+    }
+    // Clippy also rejects truncated and rounded constants such as 3.14159.
+    // Substituting PI would change the source value, so emit its exact bits.
+    let places = digits.split_once('.')?.1.len();
+    if (2..=16).contains(&places) && !digits.contains(['e', 'E']) {
+        let unit = 10_f64.powi(-(places as i32));
+        if NAMES
+            .iter()
+            .any(|(_, constant)| (constant - number).abs() <= unit)
+        {
+            return Some(format!(
+                "{sign}::core::primitive::f64::from_bits({:#018x})",
+                number.to_bits()
+            ));
+        }
+    }
+    None
 }
 
 fn valid_decimal(value: &str) -> bool {

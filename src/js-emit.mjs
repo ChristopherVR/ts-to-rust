@@ -373,6 +373,35 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // (a conservative, name-based closure: a call through any handle may dispatch to it).
   // Compiled code never converts objects to primitives implicitly, so `toString` is no exception.
   const reachable = new Set();
+  const tables = new Set();
+  const tableHandlers = new Set();
+  const unstableTables = model.tables.size ? unstableExports(model.tables) : new Set();
+  function useTable(node, table) {
+    const description = table.ns.target ? 'CommonJS export table' : 'local handler table';
+    if (table.ns.target && unstableTables.has(table.ns.target)) jsFail(node, 'the CommonJS export table may change at runtime');
+    let access = node;
+    while ((ts.isElementAccessExpression(access.parent) || ts.isPropertyAccessExpression(access.parent)
+        || ts.isParenthesizedExpression(access.parent)) && access.parent.expression === access) access = access.parent;
+    if (isWriteTarget(access) || ts.isDeleteExpression(access.parent)) jsFail(node, 'writing a ' + description + ' is unsupported');
+    if (tables.has(table)) return;
+    if (types.tableMutated(table)) jsFail(node, 'writing a ' + description + ' through an alias is unsupported');
+    tables.add(table);
+    for (const handler of table.handlers) {
+      if (tableHandlers.has(handler)) continue;
+      tableHandlers.add(handler);
+      scan(handler.fn);
+    }
+  }
+  const unstablePromises = types.promiseAliases.size ? unstableExports(new Set()) : new Set();
+  function promiseAlias(node) {
+    const target = types.promiseAliases.get(node);
+    if (!target) return false;
+    if (unstablePromises.has(target)) jsFail(node, 'the package can change its Promise constructor');
+    if (checker.resolveName('Promise', node, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === node.getSourceFile()) {
+      jsFail(node, 'Promise is shadowed where its alias is used');
+    }
+    return true;
+  }
   const queue = [];
   const names = memberNames === undefined ? undefined : new Set(memberNames);
   const liveMember = key => names === undefined || names.has(key);
@@ -391,7 +420,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   function exportedSymbol(module, name) {
     const exported = module.exports.get(name);
     if (!exported) return undefined;
-    if (exported.constant) return exported.constant.symbol;
+    if (exported.symbol) return exported.symbol;
     const value = exported.value;
     return model.resolve(ts.isPropertyAccessExpression(value) ? checker.getSymbolAtLocation(value.name)
       : checker.getSymbolAtLocation(value));
@@ -414,9 +443,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   function scan(node) {
     (function visit(child) {
+      if (promiseAlias(child)) return;
+      if (model.tables.has(child)) return useTable(child, model.tables.get(child));
       // Statements dead in every copy (and the opening default of an unpassed parameter) lower
       // to nothing: what only they name is not reachable.
-      if (ts.isStatement(child) && (types.isDeadEverywhere(child) || types.isBuiltinDefault(child))) return;
+      if (ts.isStatement(child) && (types.isDeadEverywhere(child) || types.isBuiltinDefault(child) || types.referenceError(child))) return;
       if (regexBuilder(child) && !foldRegex(child).error) return;
       if (ts.isIdentifier(child)) {
         const symbol = checker.getSymbolAtLocation(child);
@@ -477,7 +508,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // function, and each further distinct copy is emitted as `name_2`, `name_3`, ... with its
   // call sites renamed, like a generic function instantiated per use.
   const specializedAt = node => {
-    const decl = model.valueAt(node)?.valueDeclaration;
+    const decl = model.functions.get(model.valueAt(node))?.decl;
     return decl && types.specializable(decl) && decl.name !== node ? decl : undefined;
   };
   // The call whose callee is this identifier (directly or as `ns.name`).
@@ -525,10 +556,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   function keyOf(decl, s) {
     const id = nodeKey(decl) + s;
     if (keys.has(id)) return keys.get(id);
-    if (pending.has(id)) return `${decl.name.text}${s}`;
+    if (pending.has(id)) return `${model.functionNames.get(decl)}${s}`;
     pending.add(id);
     const saved = env;
-    env = { s, name: (callee, calleeSuffix) => `${callee.name.text}#${keyOf(callee, calleeSuffix)}`, constant: (info, key) => constantName(info, key) };
+    env = { s, name: (callee, calleeSuffix) => `${model.functionNames.get(callee)}#${keyOf(callee, calleeSuffix)}`, constant: (info, key) => constantName(info, key) };
     let key;
     try {
       const out = new Output(decl.getSourceFile());
@@ -545,6 +576,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     return key;
   }
   const needed = new Map();
+  const foldedHelpers = new Set();
   const work = [];
   function need(decl, s) {
     if (!needed.has(decl)) needed.set(decl, new Set());
@@ -554,6 +586,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   function scanCalls(root, s) {
     (function visit(node) {
+      if (types.isTagTest(node, s)) {
+        foldedHelpers.add(specializedAt(node.expression));
+        return;
+      }
       // Dead statements lower to nothing and run no copies.
       if (ts.isStatement(node) && (ts.isBlock(node.parent) || ts.isIfStatement(node.parent) && node !== node.parent.expression)
           && (types.isDead(node, s) || types.isBuiltinDefault(node))) return;
@@ -568,7 +604,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     })(root);
   }
   for (const name of roots) {
-    const decl = exportedSymbol(entry, name)?.valueDeclaration;
+    const decl = model.functions.get(exportedSymbol(entry, name))?.decl;
     if (decl && types.specializable(decl)) need(decl, '');
   }
   for (const declaration of reachable) {
@@ -577,12 +613,18 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       scanCalls(info.decl, '');
       for (const [key, member] of [...info.members, ...info.statics]) {
         if (!liveMember(key)) continue;
-        for (const part of [member.fn, member.init, member.get, member.set]) if (part) scanCalls(part, '');
+        for (const part of [member.fn, member.init, member.get, member.set]) {
+          if (!part) continue;
+          const copies = types.methodCopies(part);
+          if (copies) for (const copy of copies.values()) scanCalls(part, copy.suffix);
+          else scanCalls(part, '');
+        }
       }
     } else if (declaration.kind === 'variable' && declaration.info.init && !declaration.info.constant) {
       scanCalls(declaration.info.init, '');
     }
   }
+  for (const handler of tableHandlers) scanCalls(handler.fn, '');
   while (work.length) {
     const [decl, s] = work.pop();
     scanCalls(decl, s);
@@ -591,32 +633,39 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   const order = suffixes => [...suffixes].sort((a, b) => (a === '' ? -1 : Number(a.slice(1))) - (b === '' ? -1 : Number(b.slice(1))));
   // decl -> [{ name, s }] (one per distinct copy); `${decl}${s}` -> name.
   const copies = new Map();
+  for (const decl of foldedHelpers) {
+    if (decl && !needed.has(decl)) copies.set(decl, []);
+  }
   const copyName = new Map();
   for (const [decl, suffixes] of needed) {
     const distinct = new Map();
     for (const s of order(suffixes)) {
       const key = keyOf(decl, s);
       if (!distinct.has(key)) {
-        const name = distinct.size === 0 ? decl.name.text : copyNameFor(decl, distinct.size + 1);
+        const name = distinct.size === 0 ? model.functionNames.get(decl) : copyNameFor(decl, distinct.size + 1);
         distinct.set(key, { name, s });
       }
       copyName.set(nodeKey(decl) + s, distinct.get(key).name);
     }
     copies.set(decl, [...distinct.values()]);
   }
-  const nameOf = (decl, s) => copyName.get(nodeKey(decl) + s) ?? decl.name.text;
+  const nameOf = (decl, s) => copyName.get(nodeKey(decl) + s) ?? model.functionNames.get(decl);
   // `name_2`, `name_3`, ...: a further copy, named apart from the module's own top-level names.
   function copyNameFor(decl, index) {
     const taken = new Set(decl.getSourceFile().statements.flatMap(statement => ts.isFunctionDeclaration(statement) && statement.name
       ? [statement.name.text]
       : ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(item => item.name.getText()) : []));
-    let name = `${decl.name.text}_${index}`;
+    for (const exported of moduleOf(decl).exports.keys()) taken.add(exported);
+    let name = `${model.functionNames.get(decl)}_${index}`;
     while (taken.has(name)) name = `${name}_`;
     return name;
   }
   function moduleEnv(module, imports) {
     return {
       s: '',
+      importMethod(method) {
+        imports.add(JSON.stringify([method.module.file, method.name, method.name]));
+      },
       // A shared collection's handle class created in another module than the one declaring it
       // is imported.
       wrapper(info) {
@@ -637,8 +686,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         const name = nameOf(decl, s);
         if (ts.isIdentifier(target) && !ts.isPropertyAccessExpression(target.parent) && decl.getSourceFile() !== module.source) {
           const named = module.named.get(checker.getSymbolAtLocation(target));
-          if (named && name !== decl.name.text) {
-            const local = target.text + name.slice(decl.name.text.length);
+          if (named?.callable && name === model.functionNames.get(decl)) return named.name;
+          if (named && name !== model.functionNames.get(decl)) {
+            const local = target.text + name.slice(model.functionNames.get(decl).length);
             imports.add(JSON.stringify([named.namespace?.target ?? named.target, name, local]));
             return local;
           }
@@ -648,6 +698,24 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     };
   }
 
+  // A prototype method supplied by require() runs in its defining module.
+  // Keep the body there so its imports and closed-over module names retain
+  // their meanings, and forward the receiver from the class.
+  const foreignMethods = new Map();
+  for (const declaration of reachable) {
+    if (declaration.kind !== 'class') continue;
+    const info = declaration.info;
+    for (const [key, member] of info.members) {
+      if (member.kind !== 'method' || !liveMember(key) || member.fn.getSourceFile() === info.module.source) continue;
+      const fn = member.fn;
+      if (foreignMethods.has(fn)) continue;
+      const module = moduleOf(fn);
+      if (!module) jsFail(fn, 'prototype method outside the compiled package');
+      let name = 'tsrPrototypeMethod' + foreignMethods.size;
+      while ([...model.modules.values()].some(unit => unit.source.identifiers.has(name))) name += '_';
+      foreignMethods.set(fn, { module, name });
+    }
+  }
   const files = new Map();
   // Settled before any type is written: a keyed parameter is typed `string`.
   keyedParameters();
@@ -750,6 +818,14 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
 
     // Imports used by reachable code.
     const used = new SymbolMap();
+    for (const [fn, method] of [...foreignMethods, ...[...tableHandlers].map(handler => [handler.fn, handler])]) {
+      if (method.module !== module) continue;
+      (function visit(node) {
+        if (promiseAlias(node) || model.tables.has(node)) return;
+        if (ts.isIdentifier(node)) used.set(checker.getSymbolAtLocation(node), true);
+        ts.forEachChild(node, visit);
+      })(fn);
+    }
     for (const declaration of module.declarations) {
       if (!reachable.has(declaration)) continue;
       const node = declaration.kind === 'variable' ? declaration.info.init : declaration.info.decl;
@@ -762,6 +838,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       for (const root of nodes) {
         (function visit(child) {
+          if (promiseAlias(child) || model.tables.has(child)) return;
           if (ts.isIdentifier(child)) used.set(checker.getSymbolAtLocation(child), true);
           ts.forEachChild(child, visit);
         })(root);
@@ -771,7 +848,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const exportsUsed = [...module.exports.values()].filter(exported => module === entry ? roots.includes(exported.name)
       : reachable.has(declarationOf.get(exportedSymbol(module, exported.name))));
     for (const namespace of module.namespaces.values()) {
-      if (!used.has(namespace.symbol)) continue;
+      if (!used.has(namespace.symbol) || namespace.callable) continue;
       if (!namespace.target) {
         jsFail(namespace.declaration, namespace.builtin ? `the Node.js built-in module ${namespace.builtin} is not available in compiled code`
           : 'unresolved require');
@@ -785,6 +862,17 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       out.add(`import { ${alias} } from '${specifierFrom(module.file, target)}';\n`);
     }
 
+    for (const table of tables) {
+      if (table.module !== module) continue;
+      for (const handler of table.handlers) if (handler.module !== module) moduleScope.importMethod(handler);
+      const type = typed(types.tableType(table, classRef), table.ns.declaration, table.ns.target ? 'CommonJS export table' : 'local handler table');
+      out.add(`const ${table.name}: ${type} = ${table.text};\n`, table.ns.declaration.getStart(source));
+    }
+    for (const handler of tableHandlers) {
+      if (handler.module !== module) continue;
+      env = moduleScope;
+      emitFunction(handler.fn, body, classRef, typed, handler.name);
+    }
     for (const declaration of module.declarations) {
       if (!reachable.has(declaration)) continue;
       // With `errors`, a declaration that cannot be lowered is recorded and left out.
@@ -806,7 +894,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const decl = declaration.info.decl;
         if (declaration.info.constantFailure) jsFail(decl, declaration.info.constantFailure);
         // With `errors`, a copy that cannot be lowered is recorded and left out on its own.
-        for (const { name, s } of copies.get(decl) ?? [{ name: decl.name.text, s: '' }]) {
+        for (const { name, s } of copies.get(decl) ?? [{ name: declaration.info.name, s: '' }]) {
           env = { ...moduleScope, s };
           const target = errors ? new Output(source) : out;
           try {
@@ -876,6 +964,16 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const name = declaration.info.name;
       body.add(`export { ${name === exported.name ? name : name + ' as ' + exported.name} } from '${specifierFrom(module.file, declaration.info.module.file)}';\n`,
         exported.node.getStart(source));
+    }
+    for (const [fn, method] of foreignMethods) {
+      if (module !== method.module) continue;
+      env = moduleScope;
+      try {
+        forEachMethod(fn, copy => emitFunction(fn, body, classRef, typed, helperName(method, copy)));
+      } catch (error) {
+        if (!errors || !(error instanceof JsError)) throw error;
+        errors.push(error.message);
+      }
     }
     for (const entry of [...imports].sort()) {
       const [from, name, local] = JSON.parse(entry);
@@ -956,8 +1054,9 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   }
   function signature(fn, classRef, typed, { result = true } = {}) {
     const parts = [];
-    let trailingOptional = true;
-    const params = [...fn.parameters].reverse().map(parameter => {
+    let trailingOptional = !env.copy;
+    const relay = types.methodRelay(env.s);
+    const params = fn.parameters.slice(relay?.fn === fn ? 2 : 0, env.copy?.count).reverse().map(parameter => {
       if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) jsFail(parameter, 'only plain named parameters are supported');
       const split = ts.isFunctionDeclaration(fn) && splitParameter(parameter, env.s, classRef);
       if (split) {
@@ -995,11 +1094,47 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   // also has other types, the end says so explicitly (TypeScript needs a reachable return).
   function bodyText(fn, out, classRef, typed, extraEdits = [], returns = undefined) {
     const edits = [...extraEdits];
+    if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) {
+      collectEdits(fn.body, edits, classRef, typed);
+      out.add('{ return ');
+      out.slice(fn.body.getStart(fn.getSourceFile()), fn.body.end, edits);
+      out.add('; }');
+      return;
+    }
+    if (env.copy) {
+      const pos = fn.body.getStart(fn.getSourceFile()) + 1;
+      for (const param of fn.parameters.slice(env.copy.count)) {
+        const type = typed(types.parameter(param, classRef, env.s), param, 'omitted parameter ' + param.name.text);
+        edits.push({ pos, end: pos, text: `let ${param.name.text}: ${type} = undefined;\n` });
+      }
+    }
     const last = fn.body.statements?.at(-1);
     if (returns && /\| undefined$/u.test(returns) && !(last && (ts.isReturnStatement(last) || ts.isThrowStatement(last)))) {
       edits.push({ pos: fn.body.end - 1, end: fn.body.end - 1, text: 'return undefined;\n', after: true });
     }
+    const snapshots = new Map();
+    const relay = types.methodRelay(env.s);
+    if (relay?.fn === fn) {
+      // The original method lookup throws synchronously, even when the
+      // helper schedules the actual invocation for a later job.
+      const { nullable } = types.parameter(relay.receiver, classRef, env.s);
+      const pos = fn.body.getStart(fn.getSourceFile()) + 1;
+      const name = relay.receiver.name.text;
+      for (const empty of ['undefined', 'null']) {
+        if (nullable !== empty && nullable !== 'both') continue;
+        const message = JSON.stringify(`Cannot read properties of ${empty} (reading '${relay.key}')`);
+        edits.push({ pos, end: pos, text: `if (${name} === ${empty}) throw new TypeError(${message});\n` });
+      }
+    }
+    const previous = env.snapshots;
+    env.snapshots = snapshots;
     collectEdits(fn.body, edits, classRef, typed);
+    env.snapshots = previous;
+    if (snapshots.size) {
+      const pos = fn.body.getStart(fn.getSourceFile()) + 1;
+      const text = [...snapshots].map(([read, name]) => `const ${name} = ${read};\n`).join('');
+      edits.push({ pos, end: pos, text });
+    }
     out.slice(fn.body.getStart(fn.getSourceFile()), fn.body.end, edits);
   }
 
@@ -1067,13 +1202,42 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     })(fn);
     return found;
   }
+  function asyncPrefix(fn) {
+    return fn.modifiers?.some(m => m.kind === K.AsyncKeyword) ? 'async ' : '';
+  }
   function emitFunction(fn, out, classRef, typed, name = fn.name.text) {
+    const defaults = types.defaultsCopy(fn, env.s, classRef);
+    if (defaults) {
+      const params = defaults.params.map((type, i) => `arg${i}: ${typed(type, fn, 'defaults argument')}`);
+      const result = typed(types.result(fn, classRef, env.s), fn, 'defaults result');
+      const checks = [], entries = [];
+      for (const [key, sources] of defaults.fields) {
+        const values = [];
+        for (const { index, maybe } of sources) {
+          values.push(`arg${index}.${key}`);
+          if (!maybe) break;
+        }
+        // Null, false, zero and the empty string all stop the search.
+        const value = values.reduceRight((fallback, read) => `${read} !== undefined ? ${read} : ${fallback}`);
+        const entry = `${key}: ${value}`;
+        if (sources.some(source => !source.optional)) entries.push(entry);
+        else {
+          const flag = 'present' + checks.length;
+          const tests = sources.map(({ index }) => `Object.prototype.hasOwnProperty.call(arg${index}, ${JSON.stringify(key)})`);
+          checks.push(`const ${flag} = ${tests.join(' || ')};`);
+          entries.push(`...(${flag} ? { ${entry} } : {})`);
+        }
+      }
+      out.add(`export function ${name}(${params.join(', ')}): ${result} { ${checks.join(' ')} return { ${entries.join(', ')} }; }\n`,
+        fn.getStart(fn.getSourceFile()));
+      return;
+    }
     const self = thisClassOf(fn);
     const mode = self ? 'param' : receiverMode(fn, env.s);
     const { params, returns } = signature(fn, classRef, typed);
     if (self) params.unshift(`__this: ${classRef(self)}`);
     else if (mode === 'param') params.unshift(`__this: ${typed(types.receiverType(fn, classRef, env.s), fn, 'the receiver this')}`);
-    out.add(`export function ${name}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
+    out.add(`export ${asyncPrefix(fn)}function ${name}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
     const saved = env;
     env = { ...env, thisOf: mode ? fn : undefined, thisMode: mode, thisAliases: mode === 'module' ? receiverAliases(fn) : undefined };
     try {
@@ -1123,7 +1287,10 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   }
   function emitClass(info, out, classRef, typed) {
     const source = info.decl.getSourceFile();
-    if (info.failures?.length) jsFail(info.failures[0].node, info.failures[0].message);
+    // Static values are initialized by the package evaluator. A value it
+    // cannot materialize matters only if reachable code reads that property.
+    const failure = info.failures?.find(item => item.staticKey === undefined || liveMember(item.staticKey));
+    if (failure) jsFail(failure.node, failure.message);
     const at = node => (node.getSourceFile() === source ? node : info.decl).getStart(source);
     const heritage = info.base ? ' extends ' + classRef(info.base) : info.extendsError ? ' extends Error' : '';
     out.add(`export class ${info.name}${heritage} {\n`, info.decl.getStart(source));
@@ -1294,10 +1461,38 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     out.add('}\n');
   }
 
+  function forEachMethod(fn, emit) {
+    const copies = types.methodCopies(fn);
+    if (!copies) return emit();
+    const saved = env;
+    try {
+      for (const copy of copies.values()) {
+        env = { ...saved, s: copy.suffix, copy, method: fn };
+        emit(copy);
+      }
+    } finally {
+      env = saved;
+    }
+  }
+  function helperName(method, copy) {
+    return copy ? method.name + 'AtArity' + copy.count : method.name;
+  }
   function emitMethod(key, fn, out, classRef, typed, prefix) {
+    forEachMethod(fn, copy => emitMethodBody(copy?.key ?? key, fn, out, classRef, typed, prefix));
+  }
+  function emitMethodBody(key, fn, out, classRef, typed, prefix) {
     if (ts.isArrowFunction(fn) || !ts.isBlock(fn.body)) jsFail(fn, 'prototype methods must be function expressions');
     const { params, returns } = signature(fn, classRef, typed);
-    out.add(`  ${prefix}${key}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
+    const method = foreignMethods.get(fn);
+    if (method && out.source !== fn.getSourceFile()) {
+      const args = fn.parameters.slice(0, env.copy?.count).map(parameter => parameter.name.text);
+      if (thisClassOf(fn)) args.unshift('this');
+      const name = helperName(method, env.copy);
+      env.importMethod({ ...method, name });
+      out.add(`  ${prefix}${key}(${params.join(', ')}): ${returns} { return ${name}(${args.join(', ')}); }\n`);
+      return;
+    }
+    out.add(`  ${prefix}${asyncPrefix(fn)}${key}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
     bodyText(fn, out, classRef, typed, [], returns);
     out.add('\n');
   }
@@ -1471,6 +1666,11 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     })(fn);
     return found;
   }
+  function extraArgumentName(fn, i) {
+    let name = '__arg' + i;
+    while (fn.getText().includes(name)) name = '_' + name;
+    return name;
+  }
   // Effect free, or a read of a property that no package class member (accessor) can serve.
   function readOnly(node) {
     node = strip(node);
@@ -1569,13 +1769,109 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const localChains = [];
     const splitArguments = [];
     (function visit(node) {
-      if (isFunctionNode(node) && node !== root) {
+      if (types.resetValues.has(node)) {
+        const pos = node.getStart(source);
+        if (ts.isArrayLiteralExpression(node)) {
+          edits.push({ pos, end: node.end, text: '{ array: true, entries: {} }' });
+          return;
+        }
+        edits.push({ pos, end: pos, text: '{ array: false, entries: ' });
+        edits.push({ pos: node.end, end: node.end, text: ' }', after: true });
+      }
+      if (types.resetReads.has(node)) {
+        edits.push({ pos: node.end, end: node.end, text: '.entries', after: true });
+      }
+      if (types.resetTests.has(node)) {
+        const field = node.arguments[0];
+        edits.push({ pos: node.getStart(source), end: field.getStart(source), text: '' });
+        edits.push({ pos: field.end, end: node.end, text: '.array' });
+        visit(field);
+        return;
+      }
+      // JavaScript catch parameters can be read without an instanceof
+      // guard. Keep their dynamic type when checking the generated module.
+      if (ts.isCatchClause(node) && node.variableDeclaration && ts.isIdentifier(node.variableDeclaration.name)) {
+        const pos = node.variableDeclaration.name.end;
+        edits.push({ pos, end: pos, text: ': any', after: true });
+      }
+      const missing = types.referenceError(node);
+      if (missing && !types.isDead(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.end,
+          text: `throw new ReferenceError(${JSON.stringify(missing + ' is not defined')});` });
+        return;
+      }
+      if (ts.isTypeOfExpression(node) && types.missingHostGlobal(strip(node.expression))) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: '"undefined"' });
+        return;
+      }
+      const table = model.tables.get(node);
+      if (table) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: table.name });
+        return;
+      }
+      if (promiseAlias(node)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: 'Promise' });
+        return;
+      }
+      if (ts.isNewExpression(node)) {
+        const element = types.arrayElementType(node, classRef, env.s);
+        if (element) {
+          const type = typed(element, node, 'the array element');
+          edits.push({ pos: node.expression.end, end: node.expression.end, text: '<' + type + '>', after: true });
+        }
+        const value = types.promiseValue(node, classRef, env.s);
+        if (value) {
+          const type = typed(value, node, 'Promise fulfillment');
+          edits.push({ pos: node.expression.end, end: node.expression.end, text: '<' + (type === 'undefined' ? 'void' : type) + '>', after: true });
+        }
+      }
+      if (ts.isCallExpression(node)) {
+        const key = types.methodCall(node, env.s);
+        const target = strip(node.expression);
+        if (key && ts.isPropertyAccessExpression(target) && key !== target.name.text) {
+          edits.push({ pos: target.name.getStart(source), end: target.name.end, text: key });
+        }
+      }
+      // Keep the count for the TypeScript call lowering unless this
+      // translation changes the parameter list.
+      if (ts.isPropertyAccessExpression(node) && node.name.text === 'length'
+          && ts.isIdentifier(node.expression) && node.expression.text === 'arguments'
+          && !checker.getSymbolAtLocation(node.expression)?.valueDeclaration && !isWriteTarget(node)) {
+        const fn = ts.findAncestor(node, n => isFunctionNode(n) && !ts.isArrowFunction(n));
+        const width = fn && types.callbackWidth(fn, env.s);
+        if (width !== undefined) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: String(width) });
+          return;
+        }
+        if (env.copy && fn === env.method) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: String(env.copy.count) });
+          return;
+        }
+        if (fn && !types.freeThis(fn) && !(ts.isFunctionDeclaration(fn)
+            && fn.parameters.some(p => splitParameter(p, env.s, classRef)))) return;
+      }
+      if (model.methodInitializers.has(node)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: '' });
+        return;
+      }
+      if (isFunctionNode(node) && node !== root && !types.contextualCallbacks.has(node)) {
         // Nested functions and callbacks: annotate their parameters; results are inferred
         // by the checker from the annotated body.
         for (const parameter of node.parameters) {
           if (!ts.isIdentifier(parameter.name)) jsFail(parameter, 'only plain named parameters are supported');
           const type = typed(types.parameter(parameter, classRef, env.s), parameter, 'parameter ' + parameter.name.text);
           edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ': ' + type });
+        }
+        const width = types.callbackWidth(node, env.s);
+        if (width > node.parameters.length && ts.isFunctionExpression(node)) {
+          const extra = [];
+          for (let i = node.parameters.length; i < width; i++) {
+            const type = typed(types.callbackArgument(node, env.s, i, classRef), node, 'callback argument');
+            extra.push(extraArgumentName(node, i) + ': ' + type);
+          }
+          const pos = node.parameters.end;
+          const comma = node.parameters.length && !node.parameters.hasTrailingComma ? ', ' : '';
+          edits.push({ pos, end: pos, text: comma + extra.join(', '), after: true });
         }
         if (ts.isArrowFunction(node) && node.parameters.length === 1 && !node.getChildren().some(child => child.kind === K.OpenParenToken)) {
           const parameter = node.parameters[0];
@@ -1658,6 +1954,27 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       if (ts.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.constructorProperty(node)) {
         if (!isPureRead(node.expression)) jsFail(node, 'a constructor read from a property needs a plain receiver');
         edits.push({ pos: node.getStart(source), end: node.end, text: classRef(types.constructorProperty(node)) });
+        return;
+      }
+      const relay = types.methodRelay(env.s);
+      if (relay?.applications.has(node)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: `${relay.receiver.name.text}.${relay.key}()` });
+        return;
+      }
+      const application = ts.isCallExpression(node) && types.tupleApplication(node, env.s);
+      if (application) {
+        const parameter = checker.getSymbolAtLocation(application.source)?.valueDeclaration;
+        const args = Array.from({ length: application.width }, (_, i) => {
+          const read = `${application.source.text}[${i}]`;
+          if (!env.snapshots || !types.privateList(parameter, env.s)) return read;
+          if (!env.snapshots.has(read)) {
+            const name = extraArgumentName(parameter.parent, 'List' + env.snapshots.size);
+            env.snapshots.set(read, name);
+          }
+          return env.snapshots.get(read);
+        });
+        edits.push({ pos: node.expression.expression.end, end: node.end, text: `(${args.join(', ')})` });
+        visit(node.expression.expression);
         return;
       }
       // `f.apply(this, arguments)` forwarding exactly the parameters: `f(a, b, c)`.
@@ -1755,7 +2072,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       // A branch inference proves unreachable is an empty block.
       // An `if` with a pure condition and an unreachable branch is its other branch (so
       // TypeScript sees, for one, that a function ends in its `return`).
-      if (ts.isIfStatement(node) && types.isPureCondition(node.expression)) {
+      if (ts.isIfStatement(node) && types.isPureCondition(node.expression, env.s)) {
         const live = types.isDead(node.thenStatement, env.s) ? node.elseStatement
           : node.elseStatement && types.isDead(node.elseStatement, env.s) || types.isAlwaysTaken(node, env.s) ? node.thenStatement : undefined;
         // A block branch stands in for the `if` when nothing in it is block-scoped (the compiled
@@ -1787,6 +2104,13 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         return;
       }
       // `typeof ac.find === 'function'` where `ac` stands for `Array.prototype`: constant.
+      if (ts.isBinaryExpression(node) || ts.isPropertyAccessExpression(node)) {
+        const feature = types.bufferFeature(node);
+        if (feature !== undefined) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: String(feature) });
+          return;
+        }
+      }
       if (ts.isBinaryExpression(node) && types.builtinTypeof(node) !== undefined) {
         edits.push({ pos: node.getStart(source), end: node.end, text: String(types.builtinTypeof(node)) });
         return;
@@ -2092,7 +2416,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
             && types.isDefiniteRead(strip(node.expression), env.s))) {
         edits.push({ pos: node.expression.end, end: node.expression.end, text: '!', after: true });
       }
-      // A dictionary key that may be `null` or `undefined` is the string JavaScript converts it to.
+      // Non-string primitive dictionary keys use JavaScript's property name conversion.
       if (ts.isElementAccessExpression(node) && types.convertsKey(node, env.s)) {
         const key = node.argumentExpression;
         edits.push({ pos: key.getStart(source), end: key.getStart(source), text: 'String(' });
@@ -2139,7 +2463,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           }
         }
       }
-      // `o.f++` (as a statement) of a field holding a number or `undefined`:
+      // `i++` or `o.f++` (as a statement) of a number or `undefined`:
       // `o.f = (o.f ?? NaN) + 1`, as JavaScript converts `undefined` to `NaN`.
       if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
           && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
@@ -2150,8 +2474,9 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const plainReceiver = receiver && (receiver.kind === K.ThisKeyword
           || ts.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)));
         // (One Get and one Set, as the update does, so an accessor sees the same calls.)
-        if (!plainReceiver) jsFail(node, 'an update of a value that may be undefined is supported only for a field of a name or `this`');
-        const copy = `${receiver.kind === K.ThisKeyword ? 'this' : receiver.text}${types.mayBeEmpty(operand) ? '!' : ''}.${operand.name.text}`;
+        if (!ts.isIdentifier(operand) && !plainReceiver) jsFail(node, 'an optional numeric update needs a binding or a field of a name or `this`');
+        const copy = ts.isIdentifier(operand) ? operand.getText()
+          : `${receiver.kind === K.ThisKeyword ? 'this' : receiver.text}${types.mayBeEmpty(operand) ? '!' : ''}.${operand.name.text}`;
         const step = node.operator === K.PlusPlusToken ? '+' : '-';
         const update = ` = (${copy} ?? NaN) ${step} 1`;
         if (ts.isPrefixUnaryExpression(node)) {
@@ -2178,6 +2503,13 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       // A dictionary read of a key an own-key test just proved present.
       if (ts.isElementAccessExpression(node) && !isAssignmentTarget(node) && types.isPresentRead(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      }
+      if (ts.isCallExpression(node) && !node.questionDotToken && ts.isElementAccessExpression(node.expression)) {
+        let base = node.expression;
+        while (ts.isElementAccessExpression(base)) base = strip(base.expression);
+        if (model.tables.has(base) && !types.isPresentRead(node.expression, env.s)) {
+          edits.push({ pos: node.expression.end, end: node.expression.end, text: '!', after: true });
+        }
       }
       // The object a `for...in` iterates, read in its body, is neither null nor undefined.
       if (ts.isIdentifier(node) && !isAssignmentTarget(node) && !ts.isShorthandPropertyAssignment(node.parent)
@@ -2253,9 +2585,31 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         if (decl) {
           const name = env.name(decl, types.calleeVariant(node, env.s) ?? '', target);
           if (name !== target.text) edits.push({ pos: target.getStart(source), end: target.end, text: name });
+          if (types.methodRelay(types.calleeVariant(node, env.s))) {
+            edits.push({ pos: node.arguments[0].getStart(source), end: node.arguments[2].getStart(source), text: '' });
+            visit(node.arguments[2]);
+            return;
+          }
         }
       }
+      const position = types.argumentParameter(node);
+      if (position && !(ts.isFunctionDeclaration(position.parent) && splitParameter(position, env.s, classRef))) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: position.name.text });
+        return;
+      }
+      const unnamed = types.unnamedPosition(node);
+      if (unnamed && unnamed.index < types.callbackWidth(unnamed.fn, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: extraArgumentName(unnamed.fn, unnamed.index) });
+        return;
+      }
       if (ts.isIdentifier(node) && node.text === 'arguments' && !checker.getSymbolAtLocation(node)?.valueDeclaration) {
+        const owner = types.argumentList(node);
+        const width = owner && types.callbackWidth(owner, env.s);
+        if (width) {
+          const values = Array.from({ length: width }, (_, i) => extraArgumentName(owner, i));
+          edits.push({ pos: node.getStart(source), end: node.end, text: '[' + values.join(', ') + ']' });
+          return;
+        }
         jsFail(node, '`arguments` is unsupported');
       }
       // A record of callbacks passed field by field: `p.key` is the parameter `p_key`.
@@ -2289,7 +2643,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       // A shared array or dictionary is a handle: a literal creating one is wrapped, and a use of
       // the collection itself goes through the handle's `items`.
-      if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node)) {
+      if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node) || ts.isNewExpression(node)) {
         const wrapper = types.sharedAllocation(node, env.s);
         if (wrapper) {
           classRef(wrapper);

@@ -199,8 +199,8 @@ export function fallback(): string {
 });
 
 test('setTimeout ids, clearTimeout, setInterval and clearInterval run in Node order', async t => {
-  // Node's timers run on the real clock (about 15 ms coarse on Windows, and an interval drifts by
-  // that much each run), so events are spaced widely enough to keep Node's own order fixed.
+  // Node reschedules intervals from the actual callback time. Synchronize on the
+  // ticks themselves so a delayed callback cannot race a fixed cancellation deadline.
   const source = `
 class Log {
   text = '';
@@ -213,12 +213,17 @@ class Repeater {
   count = 0;
   timer: number | undefined = undefined;
   constructor(readonly log: Log) {}
-  start(): void {
-    this.timer = setInterval(() => {
-      this.count++;
-      this.log.put('self' + this.count);
-      if (this.count === 3) clearInterval(this.timer);
-    }, 330);
+  start(): Promise<void> {
+    return new Promise<void>(resolve => {
+      this.timer = setInterval(() => {
+        this.count++;
+        this.log.put('self' + this.count);
+        if (this.count === 3) {
+          clearInterval(this.timer);
+          resolve();
+        }
+      }, 20);
+    });
   }
 }
 
@@ -230,17 +235,18 @@ export async function timers(): Promise<string> {
   clearTimeout(cancelled);
   clearTimeout(undefined);
   clearInterval(undefined);
-  const ticker = setInterval(() => {
-    log.count++;
-    log.put('tick' + log.count);
-  }, 200);
-  setTimeout(() => {
-    clearInterval(ticker);
-    log.put('stop');
-  }, 500);
-  new Repeater(log).start();
   queueMicrotask(() => log.put('micro'));
-  await new Promise<void>(resolve => setTimeout(() => resolve(), 1400));
+  await new Promise<void>(resolve => {
+    log.timer = setInterval(() => {
+      log.count++;
+      log.put('tick' + log.count);
+      if (log.count === 2) resolve();
+    }, 150);
+  });
+  clearInterval(log.timer);
+  log.put('stop');
+  await new Repeater(log).start();
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 180));
   log.put('end');
   return log.text;
 }
@@ -256,7 +262,7 @@ export async function optional(): Promise<string> {
   return log.text;
 }
 `;
-  await matchesNode(t, source);
+  await matchesNode(t, source, 'optional: fired120 \ntimers: truetruthy micro t100 tick1 tick2 stop self1 self2 self3 end \n');
 });
 
 test('performance.now is monotonic and sees the time timers wait', async t => {
@@ -460,8 +466,8 @@ export async function phases(): Promise<string> {
 
 test('setImmediate forms the layer cannot make exact fail at conversion', t => {
   const space = workspace(t);
-  space.write('entry.ts', 'export function f(): void { setImmediate((x: number) => {}, 1); }\n');
+  space.write('entry.ts', 'export function f(): void { setImmediate((x: number) => {}, "bad"); }\n');
   const result = space.compile();
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /setImmediate takes one callback|TS2554|TS2345/u);
+  assert.match(result.stderr, /TS2345/u);
 });

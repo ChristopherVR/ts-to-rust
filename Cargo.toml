@@ -27,6 +27,7 @@ include = [
     "/native/src/**/*.js",
     "/native/frontend/ts-to-rust.mjs",
     "/src/host-node.d.ts",
+    "/src/host-date.d.ts",
     "/src/host-url.d.ts",
 ]
 

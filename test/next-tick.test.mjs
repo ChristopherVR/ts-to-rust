@@ -29,6 +29,7 @@ class Log {
   text = '';
   put(entry: string): void { this.text += entry + ' '; }
   mark(entry: string): string { this.put(entry); return entry; }
+  pair(): [string, number] { this.put('pair'); return ['x', 2]; }
 }
 export async function ticks(): Promise<string> {
   const log = new Log();
@@ -66,6 +67,11 @@ export async function ticks(): Promise<string> {
   process.nextTick(async (entry: string) => { await 0; log.put(entry); }, 'async');
   const adopted = await new Promise<string>(resolve => process.nextTick(resolve, Promise.resolve('adopted')));
   log.put(adopted);
+  const numbers: [number, number] = [3, 4];
+  process.nextTick((a, b, c, d, e, f) => log.put(a + b + c + d + e + f), log.mark('left'), ...log.pair(), ...numbers, log.mark('right'));
+  const items: number[] = [5, 6];
+  process.nextTick((...xs: number[]) => log.put(xs.join(',')), 4, ...items);
+  await new Promise<void>(resolve => process.nextTick(resolve));
   return log.text;
 }
 `;
@@ -94,7 +100,7 @@ async function compare(t, entry, commonJs) {
   const built = run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]);
   assert.equal(built.status, 0, built.stderr);
   assert.equal(run(executable, []).stdout.trim(), expected);
-  assert.match(expected, /end a b queued4 ignored tick-after-await ab3 ran resolved7 async adopted$/u);
+  assert.match(expected, /end a b queued4 ignored tick-after-await ab3 ran resolved7 async adopted left pair right leftx234right 4,5,6$/u);
   return expected;
 }
 
@@ -112,7 +118,7 @@ test('process.nextTick outside its supported form fails closed', t => {
   const { root, compile } = workspace(t);
   for (const [source, message] of [
     ['export function f(): void { process.nextTick((a: number) => {}, "bad"); }', /TS2345/u],
-    ['export function f(): void { const args: [number] = [1]; process.nextTick((a: number) => {}, ...args); }', /explicit arguments/u],
+    ['export function f(): void { const args: number[] = [1]; process.nextTick(() => {}, ...args); }', /fixed tuple or a callback rest parameter/u],
     ['export function f(): void { const g = process.nextTick; void g; }', /process\.nextTick can only be called as a statement/u],
   ]) {
     writeFileSync(join(root, 'entry.ts'), source);

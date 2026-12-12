@@ -9,7 +9,8 @@ title: Errors and exceptions
 `throw new Error(message)` and the other built-in error constructors make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`.
 
 - Classes extending `Error` can be thrown too (see [Classes](classes.md#error-classes)).
-- Throwing other values is not supported.
+- You can throw plain data objects and arrays. A local literal and its caught value share identity. Mutating a property through either reference changes what the other sees, even after a rethrow.
+- You can throw a string, number, boolean, bigint, symbol, `null` or `undefined`. The value keeps its type through function calls, rethrows and `finally`. In an async function it becomes the [promise rejection reason](async.md#rejection-reasons).
 - Module-level data that calls a fallible function panics on error, and data is initialized lazily on first use.
 - A function typed `never` returns `Result<Infallible, _>`; see [Functions](functions.md#never).
 
@@ -26,14 +27,28 @@ title: Errors and exceptions
 
 The catch binding (`unknown` or `any`) supports:
 
-- `e.message`, `e.name`;
+- `e.message`, `e.name` and data properties such as `e.detail` and `e[0]` on thrown data, including reads through a record or array assertion
+- `Array.isArray(e)` and `JSON.stringify(e)` for data
 - `String(e)`, template and `+` conversion (`Error.prototype.toString`);
 - assertions to `Error` such as `(e as Error).message`;
-- `e instanceof Error` (always true: only errors can be thrown), `e instanceof TypeError` and the other built-in error constructors;
+- `typeof e`, strict equality with a primitive and operations on strings, numbers, booleans, bigints or symbols after a `typeof` check;
+- `e instanceof Error` (false for a primitive), `e instanceof TypeError` and the other built-in error constructors;
 - `e instanceof C` for classes extending `Error`, narrowing `e` to the thrown object, so its fields and methods can be used;
 - `throw e`, which rethrows the same error.
 
-Name and message are read from the thrown object, so changes after the throw are seen.
+Check `e instanceof Error` before reading its fields if the code can throw a primitive. Name and message are read from the thrown object, so changes after the throw are seen.
+
+```ts
+function describe(n: number): string {
+  try {
+    if (n < 0) throw n;
+    return 'ok';
+  } catch (e) {
+    if (typeof e === 'number') return 'negative ' + Math.abs(e);
+    throw e;
+  }
+}
+```
 
 ## Built-in RangeErrors
 
@@ -50,7 +65,7 @@ The errors of regular expressions and `normalize` are errors in every module, li
 - the `RangeError` of `normalize` (`Invalid string length`) for a result longer than JavaScript strings can be (a literal short enough stays infallible);
 - an error a replacement function throws.
 
-Operations that still panic on a RangeError (for example `String.fromCodePoint` of an invalid code point, negative typed array lengths) fail at conversion inside a `try` block with a `catch` clause, because the catch could observe the difference.
+Invalid code points in `String.fromCodePoint` and invalid lengths in `new Array(n).fill(value)` and `Array.from({ length }, mapper)` raise catchable `RangeError` values. The same holds for invalid number formatting arguments, invalid typed array and `ArrayBuffer` lengths, out-of-bounds typed array `set` calls and `DataView` windows outside a known buffer.
 
 ## Panics versus errors
 
@@ -58,4 +73,4 @@ A few JavaScript failures are panics in the compiled code: a failed non-null ass
 
 ## Not supported
 
-Other uses of the catch binding (other properties, passing or storing it, comparing it), destructuring it, `{ cause }` options, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.
+Functions, non-error class instances and objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as passing or storing it as an arbitrary value), destructuring it, `{ cause }` options, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.

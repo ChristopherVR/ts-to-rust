@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -57,12 +58,18 @@ test('typed const arrows preserve concise and block bodies across module imports
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
 });
 
-test('async, generic, curried and rest arrow shapes cannot replace existing output', async t => {
+test('exported curried arrows pass captured values to callbacks', async t => {
+  await compareStrings(t, `
+export const f = (n: number) => (g: (x: number) => number) => g(n);
+export function main(): string { return String(f(8)(n => n * 2)); }
+`, ['main']);
+});
+
+test('unsupported async, generic and rest arrow shapes cannot replace existing output', async t => {
   for (const [source, error] of [
     ['export const f = async (ns: number[]): Promise<number> => { for await (const n of ns) ns.push(n); return 0; };',
       /for await over an array keeps a copy of ns, which changes later/u],
     ['export const f = <T>(n: T): T => n;', /non-generic|at least one supported export/u],
-    ['export const f = (n: number) => (g: (x: number) => number) => g(n);', /unsupported result type/u],
     ['export const f = (...ns: [number, string]): number => ns[0];', /a rest parameter must be an array/u],
     ['export const singular = 1 / 0;', /must produce a finite number/u],
     ['export const atLoad = Math.random();', /module initializer only supports/u],

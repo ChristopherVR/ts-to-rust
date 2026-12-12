@@ -25,7 +25,7 @@ pub fn escape_time(cx: f64, cy: f64, max_iterations: f64) -> f64 {
 pub use self::escape_time as escapeTime;
 
 pub fn render_row(view: &View, row: f64) -> ::std::vec::Vec<u8> {
-    let mut pixels: ::std::vec::Vec<u8> = self::__tsr_typed_ops::zeroed::<u8>(view.width);
+    let mut pixels: ::std::vec::Vec<u8> = self::__tsr_typed_ops::zeroed_or_panic::<u8>(view.width, false);
     let step: f64 = view.span / view.width;
     let left: f64 = view.center_x - ((view.width / 2_f64) * step);
     let cy: f64 = view.center_y + (((view.height / 2_f64) - row) * step);
@@ -45,7 +45,7 @@ const SHADES: &[u16] = &[32, 46, 58, 45, 61, 43, 42, 35, 37, 64];
 
 #[allow(clippy::unnecessary_unwrap)]
 pub fn ascii_art(view: &View) -> ::std::vec::Vec<::core::primitive::u16> {
-    let cells: View = View { center_x: view.center_x, center_y: view.center_y, span: view.span, width: view.width, height: view.height * 2_f64, max_iterations: view.max_iterations };
+    let cells: View = { let __tsr_property4 = view.center_x; { let __tsr_property3 = view.center_y; { let __tsr_property2 = view.span; { let __tsr_property1 = view.width; { let __tsr_property0 = view.max_iterations; View { center_x: __tsr_property4, center_y: __tsr_property3, span: __tsr_property2, width: __tsr_property1, height: view.height * 2_f64, max_iterations: __tsr_property0 } } } } } };
     let mut lines: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
     {
         let mut row: f64 = 0_f64;
@@ -126,33 +126,29 @@ mod __tsr_typed_ops {
         }
     }
 
-    /// `new Uint8Array(length)`: ECMAScript ToIndex, zero-filled. A length that is negative or
-    /// beyond 2^53 - 1, or that cannot be allocated, is a RangeError (a panic here).
+    /// ToIndex truncates toward zero. Keep the original number for the exception.
     pub(super) fn zeroed<T: ::core::clone::Clone + ::core::default::Default>(
-        length: f64,
-    ) -> ::std::vec::Vec<T> {
-        zeroed_as(length, false)
-    }
-
-    /// `new ArrayBuffer(length)` (`buffer`) or `new Uint8Array(length)`: the RangeError names
-    /// what is made.
-    pub(super) fn zeroed_as<T: ::core::clone::Clone + ::core::default::Default>(
-        length: f64,
-        buffer: bool,
-    ) -> ::std::vec::Vec<T> {
-        let length = if length.is_nan() { 0.0 } else { length.trunc() };
+        value: f64,
+    ) -> ::core::result::Result<::std::vec::Vec<T>, ::core::option::Option<f64>> {
+        let length = if value.is_nan() { 0.0 } else { value.trunc() };
         if !(0.0..=9_007_199_254_740_991.0).contains(&length) {
-            if buffer {
-                ::core::panic!("RangeError: Invalid array buffer length");
-            }
-            ::core::panic!("RangeError: Invalid typed array length: {length}");
+            return Err(Some(value));
         }
         let mut items = ::std::vec::Vec::new();
-        if items.try_reserve_exact(length as usize).is_err() {
-            ::core::panic!("RangeError: Array buffer allocation failed");
-        }
-        items.resize(length as usize, T::default());
-        items
+        let size = <usize as ::core::convert::TryFrom<u64>>::try_from(length as u64).map_err(|_| None)?;
+        items.try_reserve_exact(size).map_err(|_| None)?;
+        items.resize(size, T::default());
+        Ok(items)
+    }
+
+    pub(super) fn zeroed_or_panic<T: ::core::clone::Clone + ::core::default::Default>(
+        value: f64, buffer: bool,
+    ) -> ::std::vec::Vec<T> {
+        zeroed(value).unwrap_or_else(|reason| match reason {
+            Some(_) if buffer => panic!("RangeError: Invalid array buffer length"),
+            Some(n) => panic!("RangeError: Invalid typed array length: {n}"),
+            None => panic!("RangeError: Array buffer allocation failed"),
+        })
     }
 
     /// A typed array element write: only an integral index inside the array names an element;

@@ -27,12 +27,12 @@ JavaScript reference identity must never become observable with copies: where a 
 - Array literals and spreads (`[a, ...xs]`), `.length`, destructuring.
 - Element writes `xs[i] = value` (inside the array or just past its end; other indexes would leave holes or set properties, and panic).
 - `push`, `pop` and `splice(start?, deleteCount?, ...items)` (on a local, or a parameter the function then changes; `splice` takes relative and clamped positions and returns the removed elements, as in JavaScript), `slice`.
-- `join` of string, number and boolean arrays.
+- `join` of string, number, boolean and [Date](dates.md#strings-with-time-zone-names) arrays. A Date array needs a separator without side effects.
 - `at(index)`: an integer index (truncated; NaN is 0) counted from the end when negative, `undefined` outside the array.
-- `includes(x)` (SameValueZero: NaN is found, `-0` equals `0`), `indexOf(x)` and `lastIndexOf(x)` (`===`) over arrays of numbers, strings and booleans (without a start index).
+- `includes(x, fromIndex?)` uses SameValueZero, so it finds NaN and treats `-0` and `0` as equal. `indexOf(x, fromIndex?)` and `lastIndexOf(x, fromIndex?)` use strict equality. All three search arrays of numbers, strings, booleans and symbols. Negative indices count from the end. Omitting the index starts `lastIndexOf` at the end, while explicitly passing `undefined` starts at zero.
 - `for (const x of xs)` (also over a `Uint8Array`, and over a string by code point, as are `[...text]` and `Array.from(text)`: a surrogate pair is one element, a lone surrogate its own).
 - The callback methods `map`, `filter`, `some`, `every`, `find`, `findIndex`, `reduce`, `flatMap` and `forEach`. A callback parameter (other than `reduce`'s accumulator) may be a destructuring pattern, unpacked at the start of the body as a `const` declaration would be: `forEach(([key, value], i) => ...)` over tuples or arrays, `map(({ x, y: why }) => ...)` over records; the same holds for `sort` comparators. Nested patterns and defaults fail at conversion, as in declarations, and so do patterns in async callbacks.
-- `Array.from({ length }, (_, index) => ...)` (the element parameter must go unused) and `new Array(length).fill(value)` of numbers, booleans or strings build arrays, also in module data; invalid lengths panic with JavaScript's RangeError.
+- `Array.from({ length }, (_, index) => ...)` (the element parameter must go unused) and `new Array(length).fill(value)` of numbers, booleans or strings build arrays, including in module data. Invalid lengths raise a catchable `RangeError` before the fill argument or mapping callback runs. `Array.from` truncates fractions and treats a negative length or NaN as zero.
 - `const items: T[] = new Array(n)` (or `Array(n)`) directly followed by `for (let i = 0; i < n; i++) { ...; items[i] = value; }`, where `n` is a number literal, a name or `name.length`, the write is the last statement of the loop, nothing else in the loop uses `items` or changes `i` or the array behind `n`, and there is no `break` or `continue`: the array is never seen with holes, so it is built element by element. Other uses of `new Array(n)` fail at conversion (holes are not modelled).
 - `[...x]` and `Array.from(x)` of arrays, Sets, Map keys or values, and typed arrays.
 - `Array.from(x, (value, index) => ...)` of an array, a string (by code point), a Set, Map keys or values, or a typed array, as `map` over the iterated values. A mapping function that changes the array it reads, or that names a Set, Map or typed array it reads (those are read from a copy), fails at conversion, as does one over an iterator (whose steps would interleave with it) or a `thisArg`.
@@ -50,6 +50,8 @@ Index reads of number and string arrays follow `noUncheckedIndexedAccess`: `xs[i
 With `noUncheckedIndexedAccess` off, an element or key read is typed as defined, but the compiled read still yields `undefined` past the end: it is never unwrapped on the strength of its type. Using it where a defined value is needed fails at conversion, and says so; a destructured array element without a default must then be a required tuple element.
 
 ## Arrays of optional elements
+
+For `(T | null)[]`, an indexed read, `at`, `find` or `pop` can return either a stored `null` or `undefined` when there is no element. For example, `[null].at(0)` returns `null` and `[null].at(1)` returns `undefined`. Reading the result of `shift()` or `pop()` on an initialized array field preserves this distinction too.
 
 Arrays of `T | undefined` and `T | null | undefined` elements (such as `NodeList.filter` results in compiled packages): element reads, `pop` and `find` flatten the missing-element and stored-`undefined` cases, which read the same in JavaScript; `join` writes `null`/`undefined` as empty strings; sorting them and destructuring fail at conversion.
 

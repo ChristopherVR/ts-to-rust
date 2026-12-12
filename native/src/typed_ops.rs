@@ -72,33 +72,31 @@ mod __tsr_typed_ops {
 
     // @end-helper
     // @helper typed_new
-    /// `new Uint8Array(length)`: ECMAScript ToIndex, zero-filled. A length that is negative or
-    /// beyond 2^53 - 1, or that cannot be allocated, is a RangeError (a panic here).
+    /// ToIndex truncates toward zero. Keep the original number for the exception.
     pub(super) fn zeroed<T: ::core::clone::Clone + ::core::default::Default>(
-        length: f64,
-    ) -> ::std::vec::Vec<T> {
-        zeroed_as(length, false)
-    }
-
-    /// `new ArrayBuffer(length)` (`buffer`) or `new Uint8Array(length)`: the RangeError names
-    /// what is made.
-    pub(super) fn zeroed_as<T: ::core::clone::Clone + ::core::default::Default>(
-        length: f64,
-        buffer: bool,
-    ) -> ::std::vec::Vec<T> {
-        let length = if length.is_nan() { 0.0 } else { length.trunc() };
+        value: f64,
+    ) -> ::core::result::Result<::std::vec::Vec<T>, ::core::option::Option<f64>> {
+        let length = if value.is_nan() { 0.0 } else { value.trunc() };
         if !(0.0..=9_007_199_254_740_991.0).contains(&length) {
-            if buffer {
-                ::core::panic!("RangeError: Invalid array buffer length");
-            }
-            ::core::panic!("RangeError: Invalid typed array length: {length}");
+            return Err(Some(value));
         }
         let mut items = ::std::vec::Vec::new();
-        if items.try_reserve_exact(length as usize).is_err() {
-            ::core::panic!("RangeError: Array buffer allocation failed");
-        }
-        items.resize(length as usize, T::default());
-        items
+        let size = <usize as ::core::convert::TryFrom<u64>>::try_from(length as u64).map_err(|_| None)?;
+        items.try_reserve_exact(size).map_err(|_| None)?;
+        items.resize(size, T::default());
+        Ok(items)
+    }
+
+    // @end-helper
+    // @helper typed_zeroed
+    pub(super) fn zeroed_or_panic<T: ::core::clone::Clone + ::core::default::Default>(
+        value: f64, buffer: bool,
+    ) -> ::std::vec::Vec<T> {
+        zeroed(value).unwrap_or_else(|reason| match reason {
+            Some(_) if buffer => panic!("RangeError: Invalid array buffer length"),
+            Some(n) => panic!("RangeError: Invalid typed array length: {n}"),
+            None => panic!("RangeError: Array buffer allocation failed"),
+        })
     }
 
     // @end-helper
@@ -114,17 +112,15 @@ mod __tsr_typed_ops {
     // @end-helper
     // @helper typed_copy
     /// `target.set(source, offset)`: the offset is ToIntegerOrInfinity; a negative offset, or a
-    /// source that does not fit, is a RangeError (a panic here).
-    pub(super) fn copy<T: ::core::marker::Copy>(target: &mut [T], source: &[T], offset: f64) {
+    /// source that does not fit, is a RangeError. Check before modifying the target.
+    pub(super) fn copy<T: ::core::marker::Copy>(target: &mut [T], source: &[T], offset: f64) -> ::core::result::Result<(), ()> {
         let offset = if offset.is_nan() { 0.0 } else { offset.trunc() };
-        if offset < 0.0 {
-            ::core::panic!("RangeError: offset is out of bounds");
-        }
-        if offset + source.len() as f64 > target.len() as f64 {
-            ::core::panic!("RangeError: offset is out of bounds");
+        if offset < 0.0 || offset + source.len() as f64 > target.len() as f64 {
+            return Err(());
         }
         let start = offset as usize;
         target[start..start + source.len()].copy_from_slice(source);
+        Ok(())
     }
 
     // @end-helper

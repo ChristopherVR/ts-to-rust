@@ -53,7 +53,7 @@ fn plain(expr: &Expr, object: &str, reads: &mut usize) -> bool {
         Expr::Conditional { test, yes, no } => {
             plain(test, object, reads) && plain(yes, object, reads) && plain(no, object, reads)
         }
-        Expr::MapGet { input, key }
+        Expr::MapGet { input, key, .. }
         | Expr::MapHas { input, key }
         | Expr::ArrayAt {
             input, index: key, ..
@@ -137,6 +137,7 @@ impl Emitter<'_> {
         let outcome = items[..count].iter().try_for_each(|statement| {
             self.statement(
                 statement,
+                None,
                 scope,
                 super::Scalar::Void,
                 depth + 1,
@@ -182,7 +183,9 @@ pub(super) fn same_entry<'e>(target: &Target, key: &Expr, value: &'e Expr) -> Op
         others: &mut usize,
     ) {
         match expr {
-            Expr::MapGet { input, key: read } => {
+            Expr::MapGet {
+                input, key: read, ..
+            } => {
                 let same_field = matches!(&**input, Expr::Load { target: Target::Field { object: read_object, field: read_field } }
                     if read_field == field && matches!((&**read_object, object), (Expr::Variable { name: a }, Expr::Variable { name: b }) if a == b));
                 let same_key = matches!(&**read, Expr::Variable { name } if name == key);

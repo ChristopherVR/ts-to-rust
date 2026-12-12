@@ -34,7 +34,7 @@ export const NODE_VERSION = 'v24.14.1';
 // Host constructors whose instances are deterministic values, built at load time by the host
 // engine (`new ArrayBuffer(0)`, `new Blob([buffer]).size` in feature tests).
 const HOST_CONSTRUCTORS = new Set(['ArrayBuffer', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
-  'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Blob'].map(name => globalThis[name]));
+  'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'DataView', 'Blob'].map(name => globalThis[name]).filter(Boolean));
 // Host functions with deterministic results, called at load time by the host engine
 // (`Buffer.alloc(1)` in a feature test).
 const HOST_FUNCTIONS = new Set([Buffer.alloc, Buffer.from, Buffer.isBuffer, ArrayBuffer.isView]);
@@ -110,7 +110,7 @@ const dataProp = (value, writable = true, enumerable = true, configurable = true
 // conversion, windows over a shared buffer and every method are exactly specified, and the
 // evaluator passes them only primitives, other host binaries and callbacks with checked results.
 export const TYPED_ARRAY_NAMES = ['Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int16Array', 'Uint32Array',
-  'Int32Array', 'Float32Array', 'Float64Array'];
+  'Int32Array', 'Float16Array', 'Float32Array', 'Float64Array'].filter(name => typeof globalThis[name] === 'function');
 const TYPED_ARRAY_CTORS = new Set(TYPED_ARRAY_NAMES.map(name => globalThis[name]));
 // A host typed array of one of the standard constructors (a Buffer is a host object of its own).
 const isTypedArrayHost = host => ArrayBuffer.isView(host) && TYPED_ARRAY_CTORS.has(host.constructor);
@@ -1980,7 +1980,12 @@ export function evaluatePackage(pkg, sourceOf) {
     arrayOrigin: array => arrayOrigins.get(array),
     builtinName: value => value instanceof JsBuiltin ? value.name : undefined,
     // The name of the global a value is (`Uint8Array`), when it is a built-in global function.
-    globalName: value => isCallable(value) ? [...globals].find(([, global]) => global === value)?.[0] : undefined,
+    globalName(value) {
+      if (!isCallable(value)) return;
+      if (value === hostValues.get(Promise)) return 'Promise';
+      if (value === hostValues.get(Buffer)) return 'Buffer';
+      return [...globals].find(([, global]) => global === value)?.[0];
+    },
     // Call the top-level function `name` of a module with primitive arguments, as at load time:
     // { value } or { error }. The caller passes only functions that cannot change the heap.
     // Evaluate an expression of run-time code at compile time, in the scope of its module, with

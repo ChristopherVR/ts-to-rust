@@ -245,7 +245,7 @@ impl Emitter<'_> {
                 self.require_helpers(&["json_quote"]);
                 // Date.prototype.toJSON: the ISO string of a valid date, else null.
                 code.push_str(&format!(
-                    "if {var}.time().is_finite() {{ self::{text}::json_quote(out, &{var}.to_iso_string()); }} else {{ {NULL} }} "
+                    "if let ::core::option::Option::Some(iso) = {var}.to_json() {{ self::{text}::json_quote(out, &iso); }} else {{ {NULL} }} "
                 ));
             }
             JsonShape::Union => {
@@ -254,7 +254,7 @@ impl Emitter<'_> {
                 };
                 code.push_str(&format!("match {var} {{ "));
                 for member in members {
-                    let Some(variant) = Scalar::union_variant(member) else {
+                    let Some(variant) = ty.union_variant(member) else {
                         return invalid("unsupported union member");
                     };
                     let inner = match member {
@@ -262,7 +262,7 @@ impl Emitter<'_> {
                         Scalar::Bool => JsonShape::Bool,
                         _ => JsonShape::Text,
                     };
-                    code.push_str(&format!("{ty}::{variant}({next}) => {{ "));
+                    code.push_str(&format!("{}::{variant}({next}) => {{ ", super::union_path(ty)));
                     self.json_write(&inner, member, &next, depth + 1, code)?;
                     code.push_str("} ");
                 }

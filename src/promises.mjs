@@ -7,7 +7,6 @@
 // of what they capture, which is exact only when nothing changes those locals, so captures of
 // locals that change anywhere in the enclosing function fail closed.
 import ts from 'typescript';
-import { isNodeDeclarationFile } from './host.mjs';
 
 const K = ts.SyntaxKind;
 const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
@@ -24,7 +23,7 @@ const TIMERS = new Set(['setTimeout', 'setInterval', 'setImmediate']);
 export { promisedOf };
 
 export function createPromiseLowering(ctx) {
-  const { checker, fail, isDefaultLibrary } = ctx;
+  const { checker, fail, isDefaultLibrary, scheduler } = ctx;
 
   const isAsync = node => Boolean(node?.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword));
 
@@ -39,24 +38,29 @@ export function createPromiseLowering(ctx) {
     return symbol?.name === 'Promise' && libraryDeclared(symbol);
   }
 
-  // A value with a `then` member that is not a standard promise: awaiting or resolving with it
-  // calls that method, which is not compiled.
+  // A non-callable data field named "then" is an ordinary value.
   function isThenable(type) {
     if (!type || isPromiseType(type)) return false;
     if (type.isUnion?.()) return type.types.some(isThenable);
     if (!(type.flags & ts.TypeFlags.Object)) return type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? true : false;
-    return Boolean(checker.getPropertyOfType(type, 'then'));
+    const member = checker.getTypeOfPropertyOfType(type, 'then');
+    const callable = part => part.isUnion?.() ? part.types.some(callable)
+      : Boolean(part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || part.getCallSignatures().length);
+    return member && callable(member);
   }
 
   // `Promise<T>` → `promise<T>` (`promise<void>` for `Promise<void>`); '' when T has no promise.
   function valueType(type) {
     if (!isPromiseType(type)) return undefined;
-    const [argument] = checker.getTypeArguments(type) ?? [];
+    let [argument] = checker.getTypeArguments(type) ?? [];
+    // Inferred Promise<Thenable> (e.g. from .then) actually fulfills with
+    // the recursively awaited value, never with the original receiver.
+    if (argument && isThenable(argument)) argument = checker.getAwaitedType(argument);
     if (!argument) return '';
     // A promise that never fulfills (`Promise<never>`, from `Promise.reject`) holds no value.
     if (argument.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return 'promise<void>';
     const inner = ctx.valueType(argument);
-    if (!inner || ['bytes', 'dataview', 'unit', 'nullunit'].includes(inner) || ctx.hasFn(inner) || inner.startsWith('mut<')
+    if (!inner || ['bytes', 'dataview', 'unit'].includes(inner) || ctx.hasFn(inner) || inner.startsWith('mut<')
         || inner.includes('promise<') || inner.includes('resolver<')) return '';
     return `promise<${inner}>`;
   }
@@ -89,13 +93,12 @@ export function createPromiseLowering(ctx) {
 
   // Whether a body returns promises (then every returned value is adopted as a promise).
   function adopts(fnNode) {
-    if (!ts.isBlock(fnNode.body)) return isPromiseType(ctx.typeAt(fnNode.body));
+    if (!ts.isBlock(fnNode.body)) return isPromiseType(ctx.typeAt(fnNode.body)) || isThenable(ctx.typeAt(fnNode.body));
     let adopt = false;
     for (const statement of returnsOf(fnNode.body)) {
       if (!statement.expression) continue;
       const type = ctx.typeAt(statement.expression);
-      if (isPromiseType(type)) adopt = true;
-      else if (isThenable(type)) fail(statement, 'returning a thenable that is not a Promise from an async function is unsupported');
+      if (isPromiseType(type) || isThenable(type)) adopt = true;
     }
     if (adopt) {
       const bare = returnsOf(fnNode.body).find(statement => !statement.expression);
@@ -113,6 +116,8 @@ export function createPromiseLowering(ctx) {
       return lowered;
     }
     if (result === 'void') return ctx.updateIr(body, scope);
+    const adopted = returnedThenable(body, scope, result);
+    if (adopted) return [{ kind: 'return', value: adopted }];
     if (promisedOf(result) === 'void' && !isPromiseType(ctx.typeAt(body))) {
       return [...ctx.updateIr(body, scope), { kind: 'return', value: { kind: 'promisevalue', value: { kind: 'void' } } }];
     }
@@ -169,8 +174,10 @@ export function createPromiseLowering(ctx) {
         if (local && !local.caught && !local.resolver) {
           if (ctx.hasFn(local.type)) fail(node, `${what} cannot capture the function value ${node.text}`);
           if (local.type === 'bytes' || local.type === 'dataview') fail(node, `${what} cannot capture the borrowed bytes ${node.text}`);
-          const reassigned = local.mutable && changes(symbol, local) && !iterationBinding(symbol, local, fnNode);
-          if (reassigned || ctx.pushedArrays().has(symbol) && !ctx.sharedHandle(local.type)) {
+          // Stored closures (including iterator methods) share reassigned locals via cells.
+          const reassigned = !local.cell && local.mutable && changes(symbol, local) && !iterationBinding(symbol, local, fnNode);
+          const shared = ctx.sharedHandle(local.type) || local.type.startsWith('class<');
+          if (reassigned || ctx.pushedArrays().has(symbol) && !shared) {
             // A collection changed in place (not assigned again) is shared by every closure as
             // a handle; a reassigned variable is not.
             const kind = !reassigned ? ctx.shareableKind(local.type) : undefined;
@@ -214,13 +221,20 @@ export function createPromiseLowering(ctx) {
     }
   }
 
-  // An error value: `new Error(message)`, a caught error or an object of a class extending Error.
-  function errorValue(node, locals) {
-    const bare = ctx.stripParens(node);
-    if (ts.isIdentifier(bare)) {
-      const local = locals.get(checker.getSymbolAtLocation(bare));
-      if (local?.caught) return { kind: 'caughterror', name: local.name };
+  // Keep the original primitive or error object through every rejection and adoption.
+  let symbolReason = false;
+  function primitiveReason(type, value) {
+    if (type === 'symbol') symbolReason = true;
+    return { kind: 'primitivereason', value };
+  }
+
+  function errorValue(node, locals, operation = 'reject') {
+    if (!node || ctx.isUndefined(node)) {
+      return { kind: 'primitivereason', value: { kind: 'void' }, null: Boolean(node && ctx.stripParens(node).kind === K.NullKeyword) };
     }
+    const bare = ctx.stripParens(node);
+    const forwarded = ctx.rejectionReason(bare, locals);
+    if (forwarded) return forwarded;
     const dom = ctx.domException?.(bare, locals);
     if (dom) return { kind: 'newerror', name: dom.name, message: dom.message };
     if (ts.isNewExpression(bare) && ts.isIdentifier(bare.expression) && ERRORS.includes(bare.expression.text)
@@ -232,23 +246,32 @@ export function createPromiseLowering(ctx) {
       return { kind: 'newerror', name: bare.expression.text, message: message.ir };
     }
     const type = ctx.valueType(ctx.typeAt(bare));
+    if (['text', 'f64', 'bool', 'bigint', 'symbol'].includes(type)) {
+      return primitiveReason(type, ctx.expression(bare, locals).ir);
+    }
+    if (ctx.dataReasonType(type, bare)) {
+      const value = ctx.dataReason(bare, locals);
+      return primitiveReason(value.type, value.ir);
+    }
     if (type?.startsWith('class<')) {
       const value = ctx.expression(bare, locals);
       if (!ctx.errorRoot() || value.type !== `class<${ctx.errorRoot().name}>`) {
-        fail(node, 'only objects of classes extending Error can be rejection reasons');
+        fail(node, operation === 'throw' ? 'only objects of classes extending Error can be thrown'
+          : 'only objects of classes extending Error can be rejection reasons');
       }
       return { kind: 'errorobject', value: value.ir };
     }
-    fail(node, 'a rejection reason must be `new Error(message)` (or another built-in error), a caught error or an Error object');
+    const subject = operation === 'throw' ? 'a thrown value' : 'a rejection reason';
+    fail(node, subject + ' must be a string, number, boolean, null, undefined, bigint, symbol, a caught reason or an Error');
   }
 
-  function plainFunction(fnNode, what) {
+  function plainFunction(fnNode, what, allowRest = false, method = false) {
     fnNode = ctx.stripParens(fnNode);
-    if (!ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !fnNode.name)) {
+    if (!(method && ts.isMethodDeclaration(fnNode)) && !ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !fnNode.name)) {
       fail(fnNode, `${what} must be an arrow function or an anonymous function expression`);
     }
     if (fnNode.asteriskToken || fnNode.typeParameters?.length) fail(fnNode, `${what} cannot be a generator or generic`);
-    if (fnNode.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken
+    if (fnNode.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken && !allowRest
         || param.questionToken)) {
       fail(fnNode, `${what} parameters must be plain names`);
     }
@@ -263,17 +286,19 @@ export function createPromiseLowering(ctx) {
   // A callback that runs later: `{ kind: 'detached', params, result, body }`. `params` are the
   // value types it receives ('error' for a rejection reason); `result` what it returns, or
   // `adoptAs` (a promise type) when it returns promises.
-  function detached(fnNode, locals, params, result, what, adoptAs) {
+  function detached(fnNode, locals, params, result, what, adoptAs, allowRest = false) {
     const passed = resolverValue(fnNode, locals, params, result, adoptAs);
     if (passed) return passed;
-    fnNode = plainFunction(fnNode, what);
+    fnNode = plainFunction(fnNode, what, allowRest);
     if (fnNode.parameters.length > params.length) fail(fnNode.parameters[params.length], `${what} takes too many parameters`);
     checkCaptures(fnNode, locals, what);
     const scope = new Map(locals);
     // A value of a kind the program shares, from a promise of the plain kind (a host result, a
     // new value): the callback holds it in a new handle.
     const wrapped = [];
-    const declared = fnNode.parameters.map((param, index) => {
+    // import().then(m => ...) receives a static namespace. The promise carries
+    // only the time of settlement and the callback reads live module bindings.
+    const declared = fnNode.parameters.filter(param => !ctx.namespaceImports.has(checker.getSymbolAtLocation(param.name))).map((param, index) => {
       const type = params[index];
       if (type === 'error') {
         return { name: ctx.bindLocal(param.name, { type: 'caught', caught: true }, scope).name, type: 'error' };
@@ -304,24 +329,76 @@ export function createPromiseLowering(ctx) {
     return { kind: 'detached', params: declared, result: returns, body };
   }
 
-  // Timers and microtasks call a resolver without arguments. nextTick can pass a value.
+  // A capability has one promise and two functions sharing its settlement
+  // flag. The fields can be destructured or read from a local const.
+  function withResolvers(decl, locals) {
+    if (!decl.initializer) return;
+    const call = ctx.stripParens(decl.initializer);
+    if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)
+        || call.expression.name.text !== 'withResolvers' || !isPromiseGlobal(call.expression.expression)) return;
+    const type = valueType(checker.getTypeOfPropertyOfType(ctx.typeAt(call), 'promise'));
+    if (!type || call.arguments.length) fail(call, 'Promise.withResolvers needs a supported promise type');
+    const resolver = 'resolver<' + promisedOf(type) + '>';
+    const fields = new Map();
+    let packet;
+    if (ts.isIdentifier(decl.name)) {
+      packet = ctx.bindLocal(decl.name, { type, mutable: false, capability: fields }, locals);
+    } else if (ts.isObjectBindingPattern(decl.name)) {
+      for (const part of decl.name.elements) {
+        const key = (part.propertyName ?? part.name).text;
+        if (!ts.isIdentifier(part.name) || part.initializer || part.dotDotDotToken || fields.has(key)
+            || !['promise', 'resolve', 'reject'].includes(key)) fail(part, 'unsupported Promise.withResolvers binding');
+        const value = key === 'promise' ? { type } : { type: resolver, resolver: key };
+        fields.set(key, ctx.bindLocal(part.name, { ...value, mutable: false }, locals));
+      }
+    } else fail(decl.name, 'expected a Promise.withResolvers binding');
+    const name = packet?.name ?? fields.get('promise')?.name ?? ctx.receiverName();
+    const statements = [{ kind: 'let', name, type, mutable: false, value: { kind: 'promisenew', type, body: [] } }];
+    for (const key of ['resolve', 'reject']) {
+      if (packet) fields.set(key, { name: ctx.receiverName(), type: resolver, resolver: key });
+      if (!fields.has(key)) continue;
+      statements.push({ kind: 'let', name: fields.get(key).name, type: resolver, mutable: false,
+        value: { kind: 'resolverof', value: { kind: 'variable', name } } });
+    }
+    return statements;
+  }
+
+  function capability(node, locals) {
+    if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.expression)) return;
+    const local = locals.get(checker.getSymbolAtLocation(node.expression));
+    if (local?.capability) return local;
+  }
+
+  function resolverLocal(node, locals) {
+    return ts.isIdentifier(node) ? locals.get(checker.getSymbolAtLocation(node))
+      : capability(node, locals)?.capability.get(node.name.text);
+  }
+
+  // Timers and nextTick can pass a settlement value. queueMicrotask has no arguments.
   function resolverValue(node, locals, params, result, adoptAs) {
     const bare = ctx.stripParens(node);
-    const local = ts.isIdentifier(bare) && locals.get(checker.getSymbolAtLocation(bare));
+    const local = resolverLocal(bare, locals);
     if (!local?.resolver) return undefined;
     if (result !== 'void' || adoptAs) {
       fail(bare, 'resolve and reject can only be called, or passed as a timer or microtask callback');
     }
     const promised = promisedOf(local.type.replace(/^resolver</u, 'promise<'));
+    const reject = local.resolver === 'reject';
     if (params.length) {
-      if (local.resolver === 'reject' || params.length !== 1 || params[0] !== promised && promisedOf(params[0]) !== promised) {
-        fail(bare, 'process.nextTick needs resolve and a matching value or promise');
+      if (params.length !== 1 || (reject ? !['text', 'f64', 'bool', 'bigint', 'symbol'].includes(params[0])
+        : params[0] !== promised && promisedOf(params[0]) !== promised)) {
+        fail(bare, reject ? 'a scheduled reject needs one string, number, boolean, bigint or symbol' : 'a scheduled resolve needs a matching value or promise');
       }
-      const name = '__tsr_tick_value';
+      const name = '__tsr_job_value';
+      const arg = { kind: 'variable', name };
       return { kind: 'detached', params: [{ name, type: params[0] }], result: 'void',
-        body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject: false, value: { kind: 'variable', name } } }] };
+        body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject,
+          value: reject ? primitiveReason(params[0], arg) : arg } }] };
     }
-    if (local.resolver === 'reject') fail(bare, 'reject passed as a callback rejects with undefined, which is unsupported');
+    if (reject) {
+      return { kind: 'detached', params: [], result: 'void',
+        body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject: true, value: errorValue(undefined, locals) } }] };
+    }
     if (promised !== 'void') {
       fail(bare, 'a resolve function passed as a callback resolves with undefined; this needs a Promise<void>');
     }
@@ -358,7 +435,134 @@ export function createPromiseLowering(ctx) {
     if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     if (!executor || rest.length) fail(node, 'new Promise takes one executor function');
     const fnNode = plainFunction(executor, 'a Promise executor');
-    if (isAsync(fnNode)) fail(fnNode, 'an async Promise executor is unsupported');
+    if (isAsync(fnNode)) {
+      checkCaptures(fnNode, locals, 'an async Promise executor');
+      return ctx.withFunction(fnNode, () => executorBody(fnNode, locals, type));
+    }
+    return executorBody(fnNode, locals, type);
+  }
+
+  // A literal consisting solely of a method has no creation-time effects.
+  // Store the definition, not a promise: every assimilation invokes it anew.
+  const definitions = new WeakMap();
+  function thenMethod(node) {
+    const literal = ctx.stripParens(node);
+    if (ts.isIdentifier(literal)) return definitions.get(ctx.referenced(literal));
+    if (!ts.isObjectLiteralExpression(literal) || literal.properties.length !== 1) return;
+    const [prop] = literal.properties;
+    if (prop.name?.text !== 'then') return;
+    if (ts.isMethodDeclaration(prop)) return prop;
+    if (ts.isPropertyAssignment(prop) && (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) return prop.initializer;
+  }
+
+  function defineThenable(decl) {
+    if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;
+    const method = thenMethod(decl.initializer);
+    if (!method) return false;
+    // A representable method record can also escape through an argument or
+    // alias. Keep the binding so each lookup shares its actual closure.
+    if (ctx.thenBinding(decl.name)) return false;
+    definitions.set(checker.getSymbolAtLocation(decl.name), method);
+    return true;
+  }
+
+  // Evaluate the receiver now. Dispatch its method with fresh resolving
+  // functions in the job, so overrides and intervening field writes are visible.
+  function boundThenable(node, receiver, binding, type, inner, defer, source = ctx.typeAt(node), seen = new Set()) {
+    if (binding.params.length > 2 || binding.rest) fail(node, 'unsupported then method signature');
+    if (seen.has(source)) fail(node, 'recursive thenable assimilation is unsupported');
+    seen.add(source);
+    const name = ctx.receiverName();
+    const job = { kind: 'promisenew', type, thenable: defer };
+    const args = [{ kind: 'variable', name }];
+    for (const [index, param] of binding.params.entries()) {
+      const signature = ctx.fnOf(param) ?? ctx.funcOf(param);
+      if (!signature || signature.result !== 'void' || signature.params.length > 1) fail(node, 'unsupported then callback signature');
+      const reject = index === 1;
+      const target = reject ? 'reject' : 'resolve';
+      const resolver = job[target] = name + '_' + target;
+      const argument = resolver + '_value';
+      const [input] = signature.params;
+      const value = { kind: 'variable', name: argument };
+      const settle = { kind: 'settle', name: resolver, reject };
+      if (reject) {
+        if (input && !['text', 'f64', 'bool', 'bigint', 'symbol'].includes(input)) fail(node, 'unsupported then rejection type');
+        settle.value = primitiveReason(input, input ? value : { kind: 'void' });
+      } else {
+        if ((input ?? 'void') === inner || promisedOf(input) === inner) {
+          if (input) settle.value = value;
+        } else {
+          // A resolving callback can itself take a thenable. Build a deferred
+          // lookup for its argument so a second settlement never reads it.
+          const method = checker.getTypeOfPropertyOfType(source, 'then');
+          const firstParam = type => type?.getCallSignatures()[0]?.parameters[0];
+          const callback = firstParam(method);
+          const parameter = callback && firstParam(checker.getTypeOfSymbol(callback));
+          const nested = parameter && checker.getTypeOfSymbol(parameter);
+          const next = nested && isThenable(nested) && ctx.thenBinding(node, nested);
+          if (!next || ctx.valueType(nested) !== input) fail(node, 'unsupported then fulfillment type');
+          settle.value = boundThenable(node, value, next, type, inner, true, nested, seen).ir;
+        }
+      }
+      const closure = { kind: 'closure', type: ctx.fnFromFunc(param) ?? param,
+        params: input ? [{ name: argument }] : [], body: [{ kind: 'expr', value: settle }] };
+      args.push(ctx.funcOf(param) ? { kind: 'func', type: param, value: closure } : closure);
+    }
+    if (binding.lookup) {
+      const callable = name + '_then';
+      job.getter = true;
+      job.body = [
+        { kind: 'let', name: callable, type: binding.type, mutable: false, value: binding.lookup(args[0]) },
+        { kind: 'expr', value: { kind: 'callfunc', callee: { kind: 'variable', name: callable }, args: args.slice(1) } }
+      ];
+    } else {
+      job.body = [{ kind: 'expr', value: { kind: 'call', name: binding.name, args } }];
+    }
+    return { type, ir: { kind: 'bind', name, value: receiver, then: job } };
+  }
+
+  const compiling = new Set();
+  function assimilate(node, locals, defer = false) {
+    if (!isThenable(ctx.typeAt(node))) return;
+    // A PromiseLike assertion changes the static interface, never the object
+    // whose then property JavaScript actually reads.
+    let actual = ctx.stripParens(node);
+    while (ts.isAsExpression(actual) || ts.isTypeAssertionExpression(actual)) actual = ctx.stripParens(actual.expression);
+    if (actual !== node && isThenable(ctx.typeAt(actual))) node = actual;
+    const method = thenMethod(node);
+    const binding = !method && ctx.thenBinding(node);
+    if (!method && !binding) return;
+    const awaited = checker.getAwaitedType(ctx.typeAt(node));
+    const inner = awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
+    if (!inner) fail(node, 'unsupported thenable result');
+    if (binding) return boundThenable(node, ctx.expression(node, locals).ir, binding, `promise<${inner}>`, inner, defer);
+    const fn = plainFunction(method, 'a then method', false, true);
+    if (!ts.isArrowFunction(fn)) {
+      (function scan(child) {
+        if (child.kind === K.ThisKeyword) fail(child, 'thenable methods using this are unsupported');
+        ts.forEachChild(child, scan);
+      })(fn.body);
+    }
+    checkCaptures(fn, locals, 'a then method');
+    if (compiling.has(fn)) fail(node, 'recursive thenable assimilation is unsupported');
+    compiling.add(fn);
+    try {
+      const value = ctx.withFunction(fn, () => executorBody(fn, locals, `promise<${inner}>`));
+      value.ir.thenable = defer;
+      return value;
+    } finally {
+      compiling.delete(fn);
+    }
+  }
+
+  function returnedThenable(node, locals, result) {
+    if (!promisedOf(result) || !isThenable(ctx.typeAt(node))) return;
+    const adopted = assimilate(node, locals, true);
+    if (!adopted) fail(node, 'returning an unsupported thenable');
+    return ctx.coerce(adopted, result, node);
+  }
+
+  function executorBody(fnNode, locals, type) {
     if (fnNode.parameters.length > 2) fail(fnNode.parameters[2], 'a Promise executor takes resolve and reject');
     const scope = new Map(locals);
     const resolver = `resolver<${promisedOf(type)}>`;
@@ -371,18 +575,32 @@ export function createPromiseLowering(ctx) {
         if (ts.isIdentifier(child) && child !== param.name && ctx.referenced(child) === symbol
             && !(ts.isCallExpression(child.parent) && child.parent.expression === child)
             && !(ts.isCallExpression(child.parent) && child.parent.arguments[0] === child
-              && (isGlobalCall(child.parent, 'setTimeout') || isGlobalCall(child.parent, 'setImmediate')
+              && (isGlobalCall(child.parent, 'setTimeout') || isGlobalCall(child.parent, 'setInterval') || isGlobalCall(child.parent, 'setImmediate')
                 || isGlobalCall(child.parent, 'queueMicrotask') || isNextTick(child.parent.expression)))) {
           fail(child, 'resolve and reject can only be called, or passed as a timer or microtask callback');
         }
         ts.forEachChild(child, scan);
       })(fnNode.body);
     }
-    const body = bodyStatements(fnNode, scope, 'void');
+    // Executor and then method return values are ignored. An async body runs
+    // independently and may call a resolving function after a suspension.
+    let body;
+    if (isAsync(fnNode)) {
+      const result = valueType(returnTypeOf(fnNode));
+      if (!result) fail(fnNode, 'unsupported async executor or then method result');
+      body = [{ kind: 'expr', value: asyncBody(fnNode, scope, result, [], false) }];
+    } else {
+      body = bodyStatements(fnNode, scope, 'void');
+    }
     const ir = { kind: 'promisenew', type, body };
     if (resolve) ir.resolve = resolve;
     if (reject) ir.reject = reject;
     return { type, ir };
+  }
+
+  // Even a void argument runs before settlement checks AlreadyResolved.
+  function voidArgument(value) {
+    return value.type === 'void' && value.ir?.kind !== 'void' ? value.ir : undefined;
   }
 
   // `resolve(value)` / `reject(error)`.
@@ -391,7 +609,6 @@ export function createPromiseLowering(ctx) {
     if (node.arguments.length > 1) fail(node, 'resolve and reject take one argument');
     const [arg] = node.arguments;
     if (local.resolver === 'reject') {
-      if (!arg) fail(node, 'reject needs an error');
       return { type: 'void', ir: { kind: 'settle', name: local.name, reject: true, value: errorValue(arg, locals) } };
     }
     if (!arg) {
@@ -399,12 +616,10 @@ export function createPromiseLowering(ctx) {
       return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false } };
     }
     const argType = ctx.typeAt(arg);
-    if (isThenable(argType)) fail(arg, 'resolving with a thenable that is not a Promise is unsupported');
-    const lowered = ctx.expression(arg, locals);
-    if (value === 'void' && !promisedOf(lowered.type)) {
-      return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false } };
-    }
-    const ir = promisedOf(lowered.type) ? lowered.ir : ctx.coerce(ctx.owned(lowered, arg), value, arg);
+    const lowered = isThenable(argType) ? assimilate(arg, locals, true) : ctx.expression(arg, locals);
+    if (!lowered) fail(arg, 'resolving with an unsupported thenable');
+    const ir = promisedOf(lowered.type) ? lowered.ir : value === 'void' ? voidArgument(lowered)
+      : ctx.coerce(ctx.owned(lowered, arg), value, arg);
     return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false, value: ir } };
   }
 
@@ -418,7 +633,10 @@ export function createPromiseLowering(ctx) {
     if (method === 'finally') {
       if (node.arguments.length !== 1) fail(node, 'finally takes one callback');
       const ret = returnTypeOf(plainFunction(node.arguments[0], 'a finally callback'));
-      const result = isPromiseType(ret) ? valueType(ret) : 'void';
+      const awaited = isThenable(ret) && checker.getAwaitedType(ret);
+      const inner = awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
+      const result = isPromiseType(ret) ? valueType(ret) : inner ? `promise<${inner}>`
+        : ret.flags & (ts.TypeFlags.Void | ts.TypeFlags.Never | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(ret);
       if (!result) fail(node.arguments[0], 'unsupported finally callback result');
       const callback = detached(node.arguments[0], locals, [], result, 'a finally callback');
       return { type: input.type, ir: { kind: 'promisefinally', input: input.ir, callback } };
@@ -434,7 +652,11 @@ export function createPromiseLowering(ctx) {
     // Every callback returns the value (or every one returns a promise, adopted).
     const adopt = callbacks.some(callback => present(callback) && adopts(plainFunction(callback, `a ${method} callback`))
       || present(callback) && isAsync(ctx.stripParens(callback)));
-    const ir = { kind: 'promisethen', type, input: input.ir };
+    // A direct rejection has no fulfillment to pass through. Give it the
+    // recovery type without inserting another reaction into the queue.
+    const source = !present(callbacks[0]) && input.ir.kind === 'promisereject'
+      ? { ...input.ir, type } : input.ir;
+    const ir = { kind: 'promisethen', type, input: source };
     if (present(callbacks[0])) ir.fulfilled = detached(callbacks[0], locals, [value], result, `a ${method} callback`, adopt ? type : undefined);
     if (present(callbacks[1])) ir.rejected = detached(callbacks[1], locals, ['error'], result, `a ${method} callback`, adopt ? type : undefined);
     return { type, ir };
@@ -449,63 +671,98 @@ export function createPromiseLowering(ctx) {
       const contextual = checker.getContextualType(node);
       return (contextual && valueType(contextual)) || 'promise<void>';
     };
+    if (name === 'try') {
+      const [fn, ...rest] = node.arguments;
+      if (!fn) fail(node, 'Promise.try needs a callback');
+      const type = valueType(ctx.typeAt(node));
+      if (!type) fail(node, 'unsupported Promise.try result');
+      const args = rest.map(arg => {
+        if (ts.isSpreadElement(arg)) fail(arg, 'spreading Promise.try arguments is unsupported');
+        return ctx.owned(ctx.expression(arg, locals), arg);
+      });
+      const target = plainFunction(fn, 'a Promise.try callback');
+      const adopt = isAsync(target) || adopts(target);
+      const callback = detached(fn, locals, args.map(arg => arg.type), promisedOf(type), 'a Promise.try callback', adopt ? type : undefined);
+      return { type, ir: { kind: 'promisetry', callback, args: args.map(arg => arg.ir) } };
+    }
     if (name === 'resolve') {
       const [arg, ...rest] = node.arguments;
       if (rest.length) fail(node, 'Promise.resolve takes one value');
       if (!arg) return { type: 'promise<void>', ir: { kind: 'promiseof', value: { kind: 'void' } } };
-      if (isThenable(ctx.typeAt(arg))) fail(arg, 'Promise.resolve of a thenable that is not a Promise is unsupported');
-      const value = ctx.expression(arg, locals);
+      const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals) : ctx.expression(arg, locals);
+      if (!value) fail(arg, 'Promise.resolve of an unsupported thenable');
       if (promisedOf(value.type)) return value;
       const type = valueType(ctx.typeAt(node));
       if (!type) fail(node, 'unsupported promise type');
-      if (promisedOf(type) === 'void') return { type, ir: { kind: 'promiseof', value: { kind: 'void' } } };
+      if (promisedOf(type) === 'void') return { type, ir: { kind: 'promiseof', value: voidArgument(value) ?? { kind: 'void' } } };
       return { type, ir: { kind: 'promiseof', value: ctx.coerce(ctx.owned(value, arg), promisedOf(type), arg) } };
     }
     if (name === 'reject') {
-      if (node.arguments.length !== 1) fail(node, 'Promise.reject takes one error');
+      if (node.arguments.length > 1) fail(node, 'Promise.reject takes at most one reason');
       const type = resultType();
       return { type, ir: { kind: 'promisereject', type, error: errorValue(node.arguments[0], locals) } };
     }
-    if (name === 'all' || name === 'race' || name === 'any') {
+    if (name === 'all' || name === 'allSettled' || name === 'race' || name === 'any') {
       if (node.arguments.length !== 1) fail(node, `Promise.${name} takes one array`);
       const [arg] = node.arguments;
+      const settled = name === 'allSettled';
+      const literal = ctx.stripParens(arg);
+      // Both combinators fulfill immediately with [] for an empty tuple. There is
+      // no result element type to infer and no settlement record to construct.
+      if (settled && ts.isArrayLiteralExpression(literal) && !literal.elements.length && !node.typeArguments?.length) {
+        const type = 'promise<array<unit>>';
+        const input = { kind: 'arrayliteral', type: 'array<promise<unit>>', items: [] };
+        return { type, ir: { kind: 'promisecombine', op: 'all', type, input } };
+      }
       const type = valueType(ctx.typeAt(node));
       if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
       const result = promisedOf(type);
-      const literal = ctx.stripParens(arg);
-      if (name === 'all' && result.startsWith('record<')) {
+      if ((name === 'all' || settled) && result.startsWith('record<')) {
         if (!ts.isArrayLiteralExpression(literal) || literal.elements.some(ts.isSpreadElement)) {
-          fail(arg, 'Promise.all of a tuple needs an array literal');
+          fail(arg, `Promise.${name} of a tuple needs an array literal`);
         }
         const items = literal.elements.map(element => {
-          if (isThenable(ctx.typeAt(element))) fail(element, 'thenables that are not Promises are unsupported');
-          const item = ctx.expression(element, locals);
+          const item = isThenable(ctx.typeAt(element)) ? assimilate(element, locals, true) : ctx.expression(element, locals);
+          if (!item) fail(element, 'unsupported thenable');
+          if (settled && item.type === 'undefined') return ctx.coerce(item, item.null ? 'nullunit' : 'unit', element);
           return promisedOf(item.type) ? item.ir : ctx.owned(item, element).ir;
         });
-        return { type, ir: { kind: 'promisealltuple', type, items } };
+        return { type, ir: { kind: 'promisealltuple', type, items, settled } };
       }
-      const element = name === 'all' ? ctx.elementOf(result) : result;
+      const element = settled ? ctx.settledType(ctx.elementOf(result))
+        : name === 'all' ? ctx.elementOf(result) : result;
       if (!element) fail(node, `unsupported Promise.${name} result`);
       let input;
       if (ts.isArrayLiteralExpression(literal) && !literal.elements.some(ts.isSpreadElement)) {
         const items = literal.elements.map(item => {
-          if (isThenable(ctx.typeAt(item))) fail(item, 'thenables that are not Promises are unsupported');
-          const value = ctx.expression(item, locals);
+          const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true) : ctx.expression(item, locals);
+          if (!value) fail(item, 'unsupported thenable');
           if (value.type === `promise<${element}>`) return value.ir;
-          if (value.ir.kind === 'promisereject') return { ...value.ir, type: `promise<${element}>` };
+          if (value.ir?.kind === 'promisereject') return { ...value.ir, type: `promise<${element}>` };
+          if (settled && element === 'void' && value.type === 'undefined' && !value.null) {
+            return { kind: 'promiseof', value: { kind: 'void' } };
+          }
           return { kind: 'promiseof', value: ctx.coerce(ctx.owned(value, item), element, item) };
         });
         input = { kind: 'arrayliteral', type: `array<promise<${element}>>`, items };
       } else {
         const value = ctx.expression(arg, locals);
         const items = ctx.elementOf(value.type);
-        if (items !== `promise<${element}>` && items !== element) fail(arg, `Promise.${name} needs an array of promises of ${element}`);
-        if (isThenable(ctx.typeAt(arg).getNumberIndexType?.())) fail(arg, 'thenables that are not Promises are unsupported');
-        input = value.ir;
+        const item = ctx.typeAt(arg).getNumberIndexType?.();
+        if (isThenable(item)) {
+          const binding = ctx.thenBinding(arg, item);
+          if (!items || !binding) fail(arg, 'unsupported thenable array');
+          const local = ctx.receiverName();
+          const job = boundThenable(arg, { kind: 'variable', name: local }, binding, `promise<${element}>`, element, true, item);
+          input = { kind: 'arraycallback', op: 'map', input: value.ir,
+            callback: { element: local, type: job.type, body: [{ kind: 'return', value: job.ir }] } };
+        } else {
+          if (items !== `promise<${element}>` && items !== element) fail(arg, `Promise.${name} needs an array of promises of ${element}`);
+          input = value.ir;
+        }
       }
       return { type, ir: { kind: 'promisecombine', op: name, type, input } };
     }
-    if (name === 'allSettled') fail(node, 'Promise.allSettled is unsupported');
     fail(node, `Promise.${name} is unsupported`);
   }
 
@@ -520,22 +777,84 @@ export function createPromiseLowering(ctx) {
       if (node.arguments.length !== 1) fail(node, 'queueMicrotask takes one callback');
       return { kind: 'queuemicrotask', callback: detached(node.arguments[0], locals, [], 'void', 'a queueMicrotask callback') };
     }
-    if (callee.text === 'setImmediate') {
-      if (node.arguments.length !== 1) fail(node, 'setImmediate takes one callback (extra arguments are unsupported)');
-      return { kind: 'settimeout', immediate: true, delay: { kind: 'literal', type: 'f64', value: '0' },
-        callback: detached(node.arguments[0], locals, [], 'void', 'a setImmediate callback') };
-    }
-    const [callback, delay, ...rest] = node.arguments;
-    const name = callee.text;
-    if (!callback || rest.length) fail(node, `${name} takes a callback and a delay (extra arguments are unsupported)`);
-    let delayIr = { kind: 'literal', type: 'f64', value: '0' };
-    if (delay) {
+    const tick = isNextTick(callee);
+    const name = tick ? 'process.nextTick' : callee.text;
+    const [fn, ...args] = node.arguments;
+    if (!fn || ts.isSpreadElement(fn)) fail(node, `${name} needs an explicit callback`);
+    const immediate = name === 'setImmediate';
+    const delay = tick || immediate ? undefined : args.shift();
+    const ir = tick ? { kind: 'queuemicrotask', tick } : { kind: 'settimeout', immediate, repeat: name === 'setInterval',
+      delay: { kind: 'literal', type: 'f64', value: '0' } };
+    if (delay && !(ts.isIdentifier(delay) && delay.text === 'undefined' && !locals.has(checker.getSymbolAtLocation(delay)))) {
+      if (ts.isSpreadElement(delay)) fail(delay, `${name} needs an explicit delay before spread arguments`);
       const value = ctx.expression(delay, locals);
       if (value.type !== 'f64') fail(delay, 'a timer delay must be a number');
-      delayIr = value.ir;
+      ir.delay = value.ir;
     }
-    return { kind: 'settimeout', callback: detached(callback, locals, [], 'void', `a ${name} callback`), delay: delayIr,
-      repeat: name === 'setInterval' };
+    const parameters = ctx.stripParens(fn).parameters;
+    const rest = parameters?.at(-1);
+    let gathered;
+    if (rest?.dotDotDotToken) {
+      const fixed = parameters.length - 1;
+      if (args.length < fixed || args.slice(0, fixed).some(ts.isSpreadElement)) {
+        fail(node, `${name} needs explicit arguments before a rest parameter`);
+      }
+      const type = ctx.valueType(ctx.typeAt(rest.name));
+      if (!['f64', 'bool', 'text', 'bigint'].includes(ctx.elementOf(type))) {
+        fail(rest, 'a scheduled rest parameter needs an array of primitive values');
+      }
+      gathered = { type, ir: ctx.arrayElements(args.splice(fixed), type, locals) };
+    }
+    // A tuple spread expands to several reads. Bind its source and earlier arguments
+    // in order so even a call producing a tuple runs exactly once, after the delay.
+    const bindings = [];
+    const fixedArgs = args.flatMap(arg => {
+      const literal = ts.isSpreadElement(arg) && ctx.stripParens(arg.expression);
+      return literal && ts.isArrayLiteralExpression(literal) ? [...literal.elements] : [arg];
+    });
+    const spread = fixedArgs.some(ts.isSpreadElement);
+    const hold = value => {
+      if (!spread) return value;
+      let name = '__tsr_job_arg' + bindings.length;
+      while ([...locals.values()].some(local => local.name === name)) name += '_';
+      bindings.push({ kind: 'bind', name, value });
+      return { kind: 'variable', name };
+    };
+    if (delay) ir.delay = hold(ir.delay);
+    const values = [];
+    for (const arg of fixedArgs) {
+      if (ts.isOmittedExpression(arg)) fail(arg, 'array holes are unsupported in scheduled arguments');
+      if (!ts.isSpreadElement(arg)) {
+        checkAsyncArguments([arg], locals);
+        const value = ctx.owned(ctx.expression(arg, locals), arg);
+        if (!value.ir || ['bytes', 'dataview', 'void'].includes(value.type) || ctx.hasFn(value.type)) {
+          fail(arg, `unsupported ${name} argument`);
+        }
+        const snapshot = spread && ctx.elementOf(value.type) ? { kind: 'arrayconcat', type: value.type, parts: [value.ir] } : value.ir;
+        values.push({ type: value.type, ir: hold(snapshot) });
+        continue;
+      }
+      const tuple = ctx.typeAt(arg.expression);
+      if (!checker.isTupleType(tuple) || tuple.target.hasRestElement || tuple.target.minLength !== tuple.target.fixedLength) {
+        fail(arg, `${name} spread needs a fixed tuple or a callback rest parameter`);
+      }
+      const source = ctx.expression(arg.expression, locals);
+      const fields = ctx.tupleOf(source.type);
+      const element = ctx.elementOf(source.type);
+      const input = hold(element ? { kind: 'arrayconcat', type: source.type, parts: [source.ir] } : source.ir);
+      for (let i = 0; i < tuple.target.fixedLength; i++) {
+        const type = fields ? fields[i].type : element;
+        if (!type || ctx.isComposite(type) || ctx.hasFn(type) || ctx.definedOf(type)) {
+          fail(arg, 'unsupported scheduled tuple element');
+        }
+        values.push({ type, ir: fields ? { kind: 'field', input, name: fields[i].name }
+          : { kind: 'unwrap', value: { kind: 'arrayat', input, index: { kind: 'literal', type: 'f64', value: String(i) } } } });
+      }
+    }
+    if (gathered) values.push(gathered);
+    ir.callback = detached(fn, locals, values.map(value => value.type), 'void', `a ${name} callback`, undefined, Boolean(gathered));
+    ir.args = values.map(value => value.ir);
+    return bindings.reduceRight((then, binding) => ({ ...binding, then }), ir);
   }
 
   // `clearTimeout(handle)` / `clearInterval(handle)` of a timer id (or undefined or null).
@@ -555,13 +874,6 @@ export function createPromiseLowering(ctx) {
     fail(handle, `${name} takes a timer handle (or undefined), got ${value.type}`);
   }
 
-  // A global of the default library, or of Node.js's declarations (`setImmediate`).
-  function scheduler(identifier) {
-    if (ctx.builtin(identifier)) return true;
-    const declarations = checker.getSymbolAtLocation(identifier)?.declarations;
-    return Boolean(declarations?.length) && declarations.every(decl => isNodeDeclarationFile(decl.getSourceFile()));
-  }
-
   // `process.nextTick` of Node.js's `process` (from @types/node or the compiler's declarations).
   function isNextTick(node) {
     return ts.isPropertyAccessExpression(node) && node.name.text === 'nextTick' && ts.isIdentifier(node.expression)
@@ -573,6 +885,21 @@ export function createPromiseLowering(ctx) {
       && scheduler(node.expression);
   }
 
+  // A parameter captured here needs an owned closure even if it is only
+  // called. The callback can run after the enclosing invocation returns.
+  function runsLater(fn) {
+    if (isAsync(fn)) return true;
+    let node = fn;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const call = node.parent;
+    if (!ts.isCallExpression(call) || !call.arguments.includes(node)) return false;
+    const callee = call.expression;
+    return isNextTick(callee) || isGlobalCall(call, 'queueMicrotask')
+      || ts.isIdentifier(callee) && TIMERS.has(callee.text) && scheduler(callee)
+      || ts.isPropertyAccessExpression(callee) && ['then', 'catch', 'finally'].includes(callee.name.text)
+        && isPromiseType(ctx.typeAt(callee.expression));
+  }
+
   // Promise expressions; undefined for anything else.
   function expression(node, locals) {
     if (ts.isAwaitExpression(node)) {
@@ -580,10 +907,9 @@ export function createPromiseLowering(ctx) {
       while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (!isAsync(fn)) fail(node, 'await is only supported directly inside an async function');
       const type = ctx.typeAt(node.expression);
-      // A thenable is awaited only as a promise (a package's thenable, which the interop
-      // boundary resolves into one).
-      let value;
-      if (isThenable(type)) {
+      let value = assimilate(node.expression, locals);
+      // Package thenables are already assimilated by the interop boundary.
+      if (!value && isThenable(type)) {
         try {
           value = ctx.expression(node.expression, locals);
         } catch {
@@ -605,11 +931,16 @@ export function createPromiseLowering(ctx) {
     }
     if (isNextTick(node)) fail(node, 'process.nextTick can only be called as a statement, with one callback');
     if (ts.isNewExpression(node) && isPromiseGlobal(node.expression)) return newPromise(node, locals);
+    const packet = capability(node, locals);
+    if (packet && node.name.text === 'promise') return { type: packet.type, ir: { kind: 'variable', name: packet.name } };
+    if (ts.isIdentifier(node) && locals.get(checker.getSymbolAtLocation(node))?.capability) {
+      fail(node, 'only promise, resolve and reject reads on a Promise.withResolvers binding are supported');
+    }
     if (!ts.isCallExpression(node)) return undefined;
     const callee = node.expression;
+    const local = resolverLocal(callee, locals);
+    if (local?.resolver) return settle(node, local, locals);
     if (ts.isIdentifier(callee)) {
-      const local = locals.get(checker.getSymbolAtLocation(callee));
-      if (local?.resolver) return settle(node, local, locals);
       if (callee.text === 'queueMicrotask' && ctx.builtin(callee)) fail(node, 'queueMicrotask can only be called as a statement');
       if (TIMERS.has(callee.text) && scheduler(callee)) return { type: 'f64', ir: scheduling(node, locals) };
       if (['clearTimeout', 'clearInterval', 'clearImmediate'].includes(callee.text) && scheduler(callee)) return clearTimer(node, locals);
@@ -619,7 +950,9 @@ export function createPromiseLowering(ctx) {
         && !callee.questionDotToken) {
       const receiver = ctx.typeAt(callee.expression);
       if (isPromiseType(receiver)) return promiseMethod(node, locals);
-      if (callee.name.text === 'then' && isThenable(receiver)) fail(node, 'thenables that are not Promises are unsupported');
+      if (callee.name.text === 'then' && isThenable(receiver) && !ctx.thenBinding(callee.expression)) {
+        fail(node, 'direct calls on this thenable are unsupported');
+      }
     }
     // A host operation (`crypto.subtle.digest(...)`) copies its arguments when called.
     const declaration = checker.getResolvedSignature(node)?.declaration;
@@ -639,23 +972,8 @@ export function createPromiseLowering(ctx) {
       return [{ kind: 'expr', value: value.ir }];
     }
     if (isGlobalCall(node, 'queueMicrotask') || isGlobalCall(node, 'setTimeout') || isGlobalCall(node, 'setInterval')
-        || isGlobalCall(node, 'setImmediate')) {
+        || isGlobalCall(node, 'setImmediate') || ts.isCallExpression(node) && isNextTick(node.expression)) {
       return [{ kind: 'expr', value: scheduling(node, locals) }];
-    }
-    // Evaluate arguments now, even those ignored by the callback, and deliver them next tick.
-    if (ts.isCallExpression(node) && isNextTick(node.expression)) {
-      const [fn, ...args] = node.arguments;
-      if (!fn || node.arguments.some(ts.isSpreadElement)) fail(node, 'process.nextTick needs a callback and explicit arguments');
-      checkAsyncArguments(args, locals);
-      const values = args.map(arg => {
-        const value = ctx.owned(ctx.expression(arg, locals), arg);
-        if (!value.ir || ['bytes', 'dataview', 'void'].includes(value.type) || ctx.hasFn(value.type)) {
-          fail(arg, 'unsupported process.nextTick argument');
-        }
-        return value;
-      });
-      const callback = detached(fn, locals, values.map(value => value.type), 'void', 'a process.nextTick callback');
-      return [{ kind: 'expr', value: { kind: 'queuemicrotask', tick: true, callback, args: values.map(value => value.ir) } }];
     }
     if (ts.isAwaitExpression(node) || ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const value = expression(node, locals);
@@ -678,5 +996,6 @@ export function createPromiseLowering(ctx) {
     return [{ kind: 'return', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, result, [], false)) }];
   }
 
-  return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue };
+  return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue,
+    defineThenable, returnedThenable, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
 }

@@ -25,7 +25,9 @@ pub mod __tsr_js {
     use ::std::vec::Vec;
 
     use super::__tsr_async;
-    use super::__tsr_error::Error;
+    use super::__tsr_dyn::{self as data, Value as Data};
+    use super::__tsr_error::{Error, Primitive};
+    use super::__tsr_symbol::Symbol;
 
     /// One embedded JavaScript file: its module id (a path relative to the project), its source,
     /// how it loads (CommonJS, ES module or JSON data), and where each of its imports leads.
@@ -137,6 +139,7 @@ pub mod __tsr_js {
 
     /// A value in transit between Rust and JavaScript.
     pub enum Value {
+        Reason(::std::sync::Arc<Thrown>),
         Undefined,
         Null,
         Bool(bool),
@@ -173,38 +176,12 @@ pub mod __tsr_js {
         Variant(usize, Box<Value>),
     }
 
-    /// A JavaScript error: its `name` and `message` (UTF-16).
-    #[derive(Debug)]
-    pub struct Thrown {
-        pub name: Vec<u16>,
-        pub message: Vec<u16>,
-    }
+    /// Keep thrown values intact between threads. Only the JavaScript engine converts
+    /// between this representation and a QuickJS value.
+    pub type Thrown = Error;
 
-    impl Thrown {
-        pub fn new(name: &str, message: &str) -> Self {
-            Self {
-                name: name.encode_utf16().collect(),
-                message: message.encode_utf16().collect(),
-            }
-        }
-
-        fn error(self) -> Error {
-            Error {
-                name: self.name,
-                message: self.message,
-                value: ::core::option::Option::None,
-            }
-        }
-
-        fn text(&self) -> String {
-            let name = String::from_utf16_lossy(&self.name);
-            let message = String::from_utf16_lossy(&self.message);
-            if message.is_empty() {
-                name
-            } else {
-                ::std::format!("{name}: {message}")
-            }
-        }
+    fn new_error(name: &str, message: &str) -> Thrown {
+        Error::new(name, message.encode_utf16().collect())
     }
 
     /// What one call does with its target.
@@ -396,7 +373,7 @@ pub mod __tsr_js {
     }
 
     fn stopped() -> Thrown {
-        Thrown::new("Error", "the JavaScript engine thread stopped")
+        new_error("Error", "the JavaScript engine thread stopped")
     }
 
     /// The job queue of the engine, shared with this thread's event loop.
@@ -410,19 +387,16 @@ pub mod __tsr_js {
         fn drain(&self) -> Result<(), Error> {
             exchange(|reply| Msg::Drain { reply }, &mut [])
                 .map(|_| ())
-                .map_err(Thrown::error)
         }
 
         fn before_exit(&self) -> Result<(), Error> {
             exchange(|reply| Msg::Lifecycle { event: "beforeExit", reply }, &mut [])
                 .map(|_| ())
-                .map_err(Thrown::error)
         }
 
         fn exit(&self) -> Result<(), Error> {
             exchange(|reply| Msg::Lifecycle { event: "exit", reply }, &mut [])
                 .map(|_| ())
-                .map_err(Thrown::error)
         }
     }
 
@@ -459,7 +433,7 @@ pub mod __tsr_js {
                     Some(callback) => serve(token, || callback(args))?,
                     None => send(Msg::Done {
                         token,
-                        result: Err(Thrown::new("Error", "unknown interop callback")),
+                        result: Err(new_error("Error", "unknown interop callback")),
                     })?,
                 },
                 Ok(Reply::Job { token, id }) => serve(token, || {
@@ -475,7 +449,7 @@ pub mod __tsr_js {
                     let function = lock(functions()).get(&id).cloned();
                     match function {
                         Some(function) => function(args),
-                        None => Err(Thrown::new("Error", "the Rust function was released")),
+                        None => Err(new_error("Error", "the Rust function was released")),
                     }
                 })?,
                 Err(_) => return Err(stopped()),
@@ -489,7 +463,7 @@ pub mod __tsr_js {
         match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(work)) {
             Ok(result) => send(Msg::Done { token, result }),
             Err(panic) => {
-                let result = Err(Thrown::new("Error", "Rust code called from JavaScript panicked"));
+                let result = Err(new_error("Error", "Rust code called from JavaScript panicked"));
                 let _ = send(Msg::Done { token, result });
                 ::std::panic::resume_unwind(panic);
             }
@@ -498,7 +472,7 @@ pub mod __tsr_js {
 
     fn host(request: Request) -> Result<Value, Thrown> {
         if !__tsr_async::running() {
-            return Err(Thrown::new(
+            return Err(new_error(
                 "Error",
                 "timers of an interop package need the program's event loop, which runs while an export of the program runs",
             ));
@@ -534,7 +508,7 @@ pub mod __tsr_js {
     /// ends the program, as an uncaught exception does in Node.js.
     fn run_task(id: u64) {
         if let Err(thrown) = exchange(|reply| Msg::Task { id, reply }, &mut []) {
-            ::std::panic!("Uncaught {}", thrown.text());
+            ::std::panic!("Uncaught {thrown}");
         }
     }
 
@@ -592,16 +566,12 @@ pub mod __tsr_js {
 
     /// Settles JavaScript promise `id` (made for a Rust promise when it crossed).
     pub fn resolve(id: u64, result: Result<Value, Error>) {
-        let result = result.map_err(|error| Thrown {
-            name: error.name,
-            message: error.message,
-        });
         let _ = send(Msg::Resolve { id, result });
     }
 
     /// A value of the wrong shape after the boundary checked it (an internal error).
     pub fn unexpected() -> Thrown {
-        Thrown::new("TypeError", "interop value does not have its declared type")
+        new_error("TypeError", "interop value does not have its declared type")
     }
 
     use ::rquickjs as q;
@@ -755,6 +725,41 @@ pub mod __tsr_js {
       const constructor = resolve(entry, path);
       return typeof constructor === 'function' && value instanceof constructor;
     },
+    reasonText: value => String(value),
+    hasOwn: (object, key) => Object.prototype.hasOwnProperty.call(object, key),
+    // Read descriptors, never getters. Each object gets one row even if it
+    // occurs in several properties or points back to an ancestor.
+    reasonGraph(roots, maxLength) {
+      const rows = [], pending = new Set(roots);
+      for (const object of pending) {
+        const array = Array.isArray(object);
+        if (Object.getPrototypeOf(object) !== (array ? Array.prototype : Object.prototype)) return [];
+        if (array && object.length > maxLength) return [];
+        const row = [object, array ? object.length : -1];
+        for (const key of Reflect.ownKeys(object)) {
+          if (array && key === 'length') continue;
+          if (typeof key !== 'string' || (array && (String(key >>> 0) !== key || +key >= 4294967295))) return [];
+          const d = Object.getOwnPropertyDescriptor(object, key);
+          if (!d.enumerable || !('value' in d) || typeof d.value === 'function') return [];
+          if (d.value !== null && typeof d.value === 'object') pending.add(d.value);
+          row.push(key, d.value);
+        }
+        rows.push(row);
+      }
+      return rows;
+    },
+    updateReason(object, length, entries) {
+      const keys = new Set();
+      for (let i = 0; i < entries.length; i += 2) keys.add(entries[i]);
+      for (const key of Object.keys(object)) if (!keys.has(key)) delete object[key];
+      if (length >= 0 && object.length !== length) object.length = length;
+      for (let i = 0; i < entries.length; i += 2) {
+        const key = entries[i], value = entries[i + 1];
+        const old = Object.getOwnPropertyDescriptor(object, key);
+        if (!old) Object.defineProperty(object, key, { value, enumerable: true, writable: true, configurable: true });
+        else if (!Object.is(old.value, value)) Object.defineProperty(object, key, { value });
+      }
+    },
     describe(error) {
       if (isObject(error) && error instanceof Error) {
         return [String(error.name), String(error.message)];
@@ -801,27 +806,31 @@ pub mod __tsr_js {
     isSet: value => value instanceof Set,
     setValues: value => [...value],
     set: values => new Set(values),
-    // Symbols are paired with the program's by id; JavaScript's own get ids from 2^52 up.
+    // The program allocates ids for both engines, including registry entries.
     symbols: new Map(),
     symbolIds: new Map(),
-    nextSymbol: 2 ** 52,
-    symbolId(symbol) {
-      let id = host.symbolIds.get(symbol);
-      if (id === undefined) {
-        id = host.nextSymbol++;
-        host.symbolIds.set(symbol, id);
-        host.symbols.set(id, symbol);
-      }
-      return id;
-    },
-    symbolFor(id) {
-      let symbol = host.symbols.get(id);
-      if (symbol === undefined) {
-        symbol = Symbol();
-        host.symbols.set(id, symbol);
-        host.symbolIds.set(symbol, id);
-      }
+    rememberSymbol(id, symbol) {
+      host.symbolIds.set(symbol, id);
+      host.symbols.set(id, symbol);
       return symbol;
+    },
+    wellKnown: new Map(Object.getOwnPropertyNames(Symbol)
+      .filter(name => typeof Symbol[name] === 'symbol')
+      .map(name => [Symbol[name], 'Symbol.' + name])),
+    symbolInfo(symbol) {
+      const id = host.symbolIds.get(symbol);
+      if (id !== undefined) return [0, id];
+      const key = Symbol.keyFor(symbol);
+      if (key !== undefined) return [1, key];
+      if (host.wellKnown.has(symbol)) return [2, host.wellKnown.get(symbol)];
+      return [3, symbol.description];
+    },
+    symbolFor(id, kind, text) {
+      const known = host.symbols.get(id);
+      if (known !== undefined) return known;
+      const symbol = kind === 1 ? Symbol.for(text)
+        : kind === 2 ? Symbol[text.slice(7)] ?? Symbol(text) : Symbol(text);
+      return host.rememberSymbol(id, symbol);
     },
     regexp(text) {
       const end = text.lastIndexOf('/');
@@ -916,6 +925,7 @@ pub mod __tsr_js {
         bundle: &'static Bundle,
         messages: mpsc::Receiver<Msg>,
         tokens: Cell<u64>,
+        reasons: RefCell<HashMap<q::Value<'js>, WeakData>>,
         /// The threads waiting for the JavaScript thread, innermost last.
         waiting: RefCell<Vec<mpsc::Sender<Reply>>>,
         /// The JavaScript promises Rust waits for, by id: the type of their value and the
@@ -955,6 +965,7 @@ pub mod __tsr_js {
                 bundle,
                 messages,
                 tokens: Cell::new(0),
+                reasons: RefCell::new(HashMap::new()),
                 waiting: RefCell::new(Vec::new()),
                 promises: RefCell::new(HashMap::new()),
                 next_promise: Cell::new(1),
@@ -1112,7 +1123,139 @@ pub mod __tsr_js {
         }
     }
 
+    // Keep the QuickJS original alive while compiled code can still observe it.
+    // The engine must not itself keep a discarded Rust reason alive.
+    enum WeakData {
+        Array(::std::sync::Weak<::std::sync::RwLock<Vec<Option<Data>>>>),
+        Object(::std::sync::Weak<::std::sync::RwLock<data::Object>>),
+    }
+
+    impl WeakData {
+        fn new(value: &Data) -> Self {
+            match value {
+                Data::Array(a) => Self::Array(Arc::downgrade(a)),
+                Data::Object(o) => Self::Object(Arc::downgrade(o)),
+                _ => unreachable!(),
+            }
+        }
+
+        fn get(&self) -> Option<Data> {
+            match self {
+                Self::Array(a) => a.upgrade().map(Data::Array),
+                Self::Object(o) => o.upgrade().map(Data::Object),
+            }
+        }
+    }
+
     impl<'js> Engine<'js> {
+        fn live_reasons(&self) -> Vec<(q::Value<'js>, Data)> {
+            let mut live = Vec::new();
+            self.reasons.borrow_mut().retain(|key, weak| {
+                if let Some(value) = weak.get() {
+                    live.push((key.clone(), value));
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        }
+
+        // Allocate all handles before filling fields so a repeated reference
+        // resolves to the very same allocation, including in sparse arrays.
+        fn read_data(&self, roots: Vec<q::Value<'js>>) -> Option<Data> {
+            let root = roots.first()?.clone();
+            let rows: Vec<Vec<q::Value>> = match self.method("reasonGraph", (roots, data::DENSE_LIMIT as f64)) {
+                Ok(rows) => rows,
+                Err(_) => { self.ctx.catch(); return None; }
+            };
+            let mut handles = HashMap::new();
+            for row in &rows {
+                let old = self.reasons.borrow().get(&row[0]).and_then(WeakData::get);
+                let value = old.unwrap_or_else(|| {
+                    if row[1].as_number().unwrap() >= 0.0 { Data::array(Vec::new()) }
+                    else { Data::object(Vec::new()) }
+                });
+                self.reasons.borrow_mut().insert(row[0].clone(), WeakData::new(&value));
+                handles.insert(row[0].clone(), value);
+            }
+            for row in &rows {
+                let mut entries = Vec::new();
+                for pair in row[2..].chunks_exact(2) {
+                    let v = &pair[1];
+                    let item = if v.is_object() { handles.get(v)?.clone() }
+                        else if v.is_null() { Data::Null }
+                        else if v.is_undefined() { Data::Undefined }
+                        else if let Some(n) = v.as_number() { Data::Number(n) }
+                        else if let Some(b) = v.as_bool() { Data::Bool(b) }
+                        else if v.is_string() { Data::Text(self.units(v).ok()?) }
+                        else { data::reason_value(&self.describe(v.clone())) };
+                    entries.push((self.units(&pair[0]).ok()?, item));
+                }
+                handles[&row[0]].replace_entries(row[1].as_number()? as usize, entries);
+            }
+            handles.remove(&root)
+        }
+
+        fn pull_reasons(&self) -> Result<(), Thrown> {
+            let live = self.live_reasons();
+            if !live.is_empty() && self.read_data(live.iter().map(|(object, _)| object.clone()).collect()).is_none() {
+                self.reasons.borrow_mut().clear();
+                return Err(new_error("TypeError", "interop rejection reason no longer contains plain data"));
+            }
+            Ok(())
+        }
+
+        fn push_reasons(&self) -> q::Result<()> {
+            if self.reasons.borrow().is_empty() { return Ok(()); }
+            self.write_data(None).map(|_| ())
+        }
+
+        // One queue for all live roots. A child is registered before walking
+        // its properties, so aliases and back edges never duplicate work.
+        fn write_data(&self, root: Option<&Data>) -> q::Result<q::Value<'js>> {
+            fn id(value: &Data) -> usize {
+                match value {
+                    Data::Object(o) => Arc::as_ptr(o) as usize,
+                    Data::Array(a) => Arc::as_ptr(a) as usize,
+                    _ => unreachable!(),
+                }
+            }
+            let mut pending = self.live_reasons();
+            let mut known: HashMap<_, _> = pending.iter().map(|(js, v)| (id(v), js.clone())).collect();
+            let mut convert = |value: &Data, queue: &mut Vec<(q::Value<'js>, Data)>| {
+                match value {
+                    Data::Function(_) => return Err(q::Error::new_into_js("built-in function", "data")),
+                    Data::Object(_) | Data::Array(_) => (),
+                    _ => return self.thrown_value(data::into_reason(value.clone())),
+                }
+                if let Some(js) = known.get(&id(value)) { return Ok(js.clone()); }
+                let js = if value.is_array() { q::Array::new(self.ctx.clone())?.into_value() }
+                    else { q::Object::new(self.ctx.clone())?.into_value() };
+                known.insert(id(value), js.clone());
+                self.reasons.borrow_mut().insert(js.clone(), WeakData::new(value));
+                queue.push((js.clone(), value.clone()));
+                Ok(js)
+            };
+            let result = match root {
+                Some(value) => convert(value, &mut pending)?,
+                None => q::Value::new_undefined(self.ctx.clone()),
+            };
+            while let Some((object, value)) = pending.pop() {
+                let length = match &value {
+                    Data::Array(items) => items.read().unwrap().len() as f64,
+                    _ => -1.0,
+                };
+                let mut fields = Vec::new();
+                for (key, item) in value.entries().expect("data object") {
+                    fields.push(self.string(key)?);
+                    fields.push(convert(&item, &mut pending)?);
+                }
+                self.method::<()>("updateReason", (object, length, fields))?;
+            }
+            Ok(result)
+        }
+
         fn install(self: &Rc<Self>) -> q::Result<()> {
             let globals = self.ctx.globals();
             globals.set("__tsr_host", self.host.clone())?;
@@ -1306,18 +1449,55 @@ pub mod __tsr_js {
 
         /// A JavaScript exception for a Rust error.
         fn throw(&self, thrown: Thrown) -> q::Error {
-            let name = String::from_utf16_lossy(&thrown.name);
-            let message = String::from_utf16_lossy(&thrown.message);
-            match self.method::<q::Value>("error", (name, message)) {
-                Ok(error) => self.ctx.throw(error),
+            match self.thrown_value(thrown) {
+                Ok(value) => self.ctx.throw(value),
                 Err(error) => error,
             }
         }
 
+        fn symbol_value(&self, id: u64) -> q::Result<q::Value<'js>> {
+            let symbol = Symbol::from_id(id);
+            let kind = if symbol.key().is_some() { 1 } else if symbol.is_well_known() { 2 } else { 3 };
+            let text = match symbol.description() {
+                Some(units) => self.string(units)?,
+                None => q::Value::new_undefined(self.ctx.clone()),
+            };
+            self.method("symbolFor", (id as f64, kind, text))
+        }
+
+        fn read_symbol(&self, value: q::Value<'js>) -> Result<Symbol, Thrown> {
+            let info: Vec<q::Value<'js>> = self.method("symbolInfo", (value.clone(),)).map_err(|e| self.thrown(e))?;
+            let [kind, text] = info.as_slice() else { return Err(unexpected()) };
+            let symbol = match kind.as_number().ok_or_else(unexpected)? as u8 {
+                0 => return Ok(Symbol::from_id(text.as_number().ok_or_else(unexpected)? as u64)),
+                1 => Symbol::registered(&self.units(text)?),
+                2 => Symbol::well_known(&self.units(text)?),
+                _ if text.is_undefined() => Symbol::fresh(),
+                _ => Symbol::described(&self.units(text)?),
+            };
+            self.method::<q::Value>("rememberSymbol", (symbol.id() as f64, value)).map_err(|e| self.thrown(e))?;
+            Ok(symbol)
+        }
+
+        fn thrown_value(&self, thrown: Thrown) -> q::Result<q::Value<'js>> {
+            if let Some(value) = data::data(&thrown) {
+                return self.write_data(Some(value));
+            }
+            let ctx = self.ctx.clone();
+            match thrown.reason() {
+                Some(Primitive::Symbol(id)) => self.symbol_value(*id),
+                Some(Primitive::BigInt) => self.method("bigint", (self.string(thrown.message)?,)),
+                Some(Primitive::String) => self.string(thrown.message),
+                Some(Primitive::Number(n)) => Ok(q::Value::new_number(ctx, *n)),
+                Some(Primitive::Boolean(b)) => Ok(q::Value::new_bool(ctx, *b)),
+                Some(Primitive::Null) => Ok(q::Value::new_null(ctx)),
+                Some(Primitive::Undefined) => Ok(q::Value::new_undefined(ctx)),
+                None => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
+            }
+        }
+
         fn error_value(&self, thrown: Thrown) -> q::Value<'js> {
-            let name = String::from_utf16_lossy(&thrown.name);
-            let message = String::from_utf16_lossy(&thrown.message);
-            self.method::<q::Value>("error", (name, message))
+            self.thrown_value(thrown)
                 .unwrap_or_else(|_| q::Value::new_undefined(self.ctx.clone()))
         }
 
@@ -1328,12 +1508,15 @@ pub mod __tsr_js {
             self.tokens.set(token);
             let reply = self.waiting.borrow().last().cloned();
             let Some(reply) = reply else {
-                return Err(self.throw(Thrown::new("Error", "no Rust thread waits for JavaScript")));
+                return Err(self.throw(new_error("Error", "no Rust thread waits for JavaScript")));
             };
+            self.pull_reasons().map_err(|error| self.throw(error))?;
             if reply.send(make(token)).is_err() {
-                return Err(self.throw(Thrown::new("Error", "the Rust caller is gone")));
+                return Err(self.throw(new_error("Error", "the Rust caller is gone")));
             }
-            self.wait(token).map_err(|thrown| self.throw(thrown))
+            let result = self.wait(token);
+            self.push_reasons()?;
+            result.map_err(|thrown| self.throw(thrown))
         }
 
         fn host_request(self: &Rc<Self>, request: Request) -> q::Result<f64> {
@@ -1359,13 +1542,20 @@ pub mod __tsr_js {
             }
         }
 
+        // Synchronize both ways even if the operation throws. Nested calls
+        // use the same protocol while the outer thread waits for its reply.
+        fn respond(&self, reply: &mpsc::Sender<Reply>, run: impl FnOnce() -> Result<Value, Thrown>) {
+            self.waiting.borrow_mut().push(reply.clone());
+            let result = self.push_reasons().map_err(|e| self.thrown(e)).and_then(|()| run());
+            let result = self.pull_reasons().and(result);
+            self.waiting.borrow_mut().pop();
+            let _ = reply.send(Reply::Return(result));
+        }
+
         fn handle(self: &Rc<Self>, message: Msg) {
             match message {
                 Msg::Call { op, args, reply } => {
-                    self.waiting.borrow_mut().push(reply.clone());
-                    let result = self.serve(op, args, &reply);
-                    self.waiting.borrow_mut().pop();
-                    let _ = reply.send(Reply::Return(result));
+                    self.respond(&reply, || self.serve(op, args, &reply));
                 }
                 Msg::Release(id) => {
                     let _ = self.method::<()>("release", (id as f64,));
@@ -1378,34 +1568,18 @@ pub mod __tsr_js {
                         let _ = self.method::<()>("enqueue", (job, id as f64));
                     }
                 }
-                Msg::Drain { reply } => {
-                    self.waiting.borrow_mut().push(reply.clone());
-                    let result = self.drain();
-                    self.waiting.borrow_mut().pop();
-                    let _ = reply.send(Reply::Return(result));
-                }
-                Msg::Lifecycle { event, reply } => {
-                    self.waiting.borrow_mut().push(reply.clone());
-                    let mut result = self
-                        .method::<()>("lifecycle", (event,))
+                Msg::Drain { reply } => self.respond(&reply, || self.drain()),
+                Msg::Lifecycle { event, reply } => self.respond(&reply, || {
+                    self.method::<()>("lifecycle", (event,)).map_err(|e| self.thrown(e))?;
+                    if event == "beforeExit" { self.drain() } else { Ok(Value::Undefined) }
+                }),
+                Msg::Task { id, reply } => self.respond(&reply, || {
+                    self.method::<()>("runTask", (id as f64,))
                         .map(|()| Value::Undefined)
-                        .map_err(|e| self.thrown(e));
-                    if result.is_ok() && event == "beforeExit" {
-                        result = self.drain();
-                    }
-                    self.waiting.borrow_mut().pop();
-                    let _ = reply.send(Reply::Return(result));
-                }
-                Msg::Task { id, reply } => {
-                    self.waiting.borrow_mut().push(reply.clone());
-                    let result = self
-                        .method::<()>("runTask", (id as f64,))
-                        .map(|()| Value::Undefined)
-                        .map_err(|e| self.thrown(e));
-                    self.waiting.borrow_mut().pop();
-                    let _ = reply.send(Reply::Return(result));
-                }
+                        .map_err(|e| self.thrown(e))
+                }),
                 Msg::Resolve { id, result } => {
+                    let result = self.push_reasons().map_err(|e| self.thrown(e)).and(result);
                     let (ok, value) = match result {
                         Ok(value) => (true, self.to_js(value, None, "a promise").unwrap_or_else(|thrown| {
                             self.error_value(thrown)
@@ -1455,16 +1629,50 @@ pub mod __tsr_js {
         }
 
         fn describe(&self, value: q::Value<'js>) -> Thrown {
+            if value.is_string() {
+                return match self.units(&value) {
+                    Ok(units) => Error::primitive(Primitive::String, units),
+                    Err(error) => error,
+                };
+            }
+            let primitive = if value.is_symbol() {
+                return match self.read_symbol(value) {
+                    Ok(symbol) => Error::primitive(Primitive::Symbol(symbol.id()), symbol.text()),
+                    Err(error) => error,
+                };
+            } else if value.is_big_int() {
+                Some(Primitive::BigInt)
+            } else if value.is_undefined() {
+                Some(Primitive::Undefined)
+            } else if value.is_null() {
+                Some(Primitive::Null)
+            } else if let Some(b) = value.as_bool() {
+                Some(Primitive::Boolean(b))
+            } else {
+                value.as_number().map(Primitive::Number)
+            };
+            if let Some(reason) = primitive {
+                // Use JavaScript's number formatting, including exponents and negative zero.
+                return match self.method::<String>("reasonText", (value,)) {
+                    Ok(text) => Error::primitive(reason, text.encode_utf16().collect()),
+                    Err(_) => new_error("Error", "could not stringify a primitive reason"),
+                };
+            }
+            if value.is_object() {
+                if let Some(reason) = self.read_data(vec![value.clone()]) {
+                    return data::into_reason(reason);
+                }
+            }
             match self.method::<Vec<String>>("describe", (value,)) {
-                Ok(parts) if parts.len() == 2 => Thrown::new(&parts[0], &parts[1]),
-                _ => Thrown::new("Error", "an error was thrown across the interop boundary"),
+                Ok(parts) if parts.len() == 2 => new_error(&parts[0], &parts[1]),
+                _ => new_error("Error", "an error was thrown across the interop boundary"),
             }
         }
 
         /// The JavaScript error being thrown, as a Rust error.
         fn thrown(&self, error: q::Error) -> Thrown {
             if !matches!(error, q::Error::Exception) {
-                return Thrown::new("Error", &::std::format!("{error}"));
+                return new_error("Error", &::std::format!("{error}"));
             }
             let value = self.ctx.catch();
             self.describe(value)
@@ -1474,7 +1682,7 @@ pub mod __tsr_js {
             let got = self
                 .method::<String>("kindOf", (value.clone(),))
                 .unwrap_or_else(|_| "a value".into());
-            Thrown::new(
+            new_error(
                 "TypeError",
                 &::std::format!(
                     "interop boundary: {what} of {label} must be {}, got {got}",
@@ -1491,14 +1699,14 @@ pub mod __tsr_js {
                 return Ok(());
             }
             let Some(module) = self.bundle.entries.get(entry) else {
-                return Err(Thrown::new("Error", "unknown interop entry"));
+                return Err(new_error("Error", "unknown interop entry"));
             };
             let file = self
                 .bundle
                 .files
                 .iter()
                 .find(|file| file.id == module.file)
-                .ok_or_else(|| Thrown::new("Error", "interop entry is not bundled"))?;
+                .ok_or_else(|| new_error("Error", "interop entry is not bundled"))?;
             if file.format == Format::CommonJs || file.format == Format::Json {
                 self.method::<()>("loadCommonJs", (entry as f64, file.id))
                     .map_err(|e| self.thrown(e))?;
@@ -1580,6 +1788,7 @@ pub mod __tsr_js {
         ) -> Result<q::Value<'js>, Thrown> {
             let ctx = self.ctx.clone();
             let converted = match value {
+                Value::Reason(reason) => self.thrown_value((*reason).clone()).map_err(|e| self.thrown(e))?,
                 Value::Undefined | Value::Absent => q::Value::new_undefined(ctx),
                 Value::Null => q::Value::new_null(ctx),
                 Value::Bool(value) => q::Value::new_bool(ctx, value),
@@ -1695,8 +1904,7 @@ pub mod __tsr_js {
                     self.method::<q::Value>("set", (array,))
                         .map_err(|e| self.thrown(e))?
                 }
-                Value::Symbol(id) => self
-                    .method::<q::Value>("symbolFor", (id as f64,))
+                Value::Symbol(id) => self.symbol_value(id)
                     .map_err(|e| self.thrown(e))?,
                 Value::RegExp(text) => {
                     let text = self.string(text).map_err(|e| self.thrown(e))?;
@@ -1721,7 +1929,7 @@ pub mod __tsr_js {
             label: &'static str,
         ) -> q::Result<q::Value<'js>> {
             if !alive.get() {
-                return Err(self.throw(Thrown::new(
+                return Err(self.throw(new_error(
                     "TypeError",
                     &::std::format!(
                         "a Rust callback passed to {label} was called after that call returned"
@@ -1748,7 +1956,7 @@ pub mod __tsr_js {
                     index,
                     args: converted,
                 })
-                .map_err(|_| self.throw(Thrown::new("Error", "the Rust caller is gone")))?;
+                .map_err(|_| self.throw(new_error("Error", "the Rust caller is gone")))?;
             let value = self.wait(token).map_err(|thrown| self.throw(thrown))?;
             if matches!(result, Ty::Void) {
                 return Ok(q::Value::new_undefined(self.ctx.clone()));
@@ -1903,8 +2111,14 @@ pub mod __tsr_js {
                     }
                     let object = value.as_object().ok_or_else(mismatch)?;
                     let mut items = Vec::with_capacity(fields.len());
-                    for (name, _, field) in *fields {
+                    for (name, optional, field) in *fields {
                         let item: q::Value = object.get(*name).map_err(|e| self.thrown(e))?;
+                        if *optional && item.is_undefined()
+                            && !self.method::<bool>("hasOwn", (object.clone(), *name)).map_err(|e| self.thrown(e))?
+                        {
+                            items.push((*name, Value::Absent));
+                            continue;
+                        }
                         let what = ::std::format!("field {name} of {what}");
                         items.push((*name, self.from_js(field, item, label, &what)?));
                     }
@@ -2024,11 +2238,10 @@ pub mod __tsr_js {
                     if !value.is_symbol() {
                         return Err(mismatch());
                     }
-                    let id: f64 = self.method("symbolId", (value,)).map_err(|e| self.thrown(e))?;
-                    Value::Symbol(id as u64)
+                    Value::Symbol(self.read_symbol(value)?.id())
                 }
                 Ty::RegExp => {
-                    return Err(Thrown::new(
+                    return Err(new_error(
                         "TypeError",
                         &::std::format!(
                             "interop boundary: {what} of {label} is a RegExp, which the program cannot hold"

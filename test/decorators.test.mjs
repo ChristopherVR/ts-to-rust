@@ -285,6 +285,33 @@ export function replaced(): string {
 ` }, { experimentalDecorators: true });
 });
 
+test('stateless mixins constructed inside functions match JavaScript', t => {
+  matchesNode(t, { 'mixins.ts': `
+type C = new (...args: any[]) => object;
+export function Tagged<T extends C>(Base: T, tag: string) {
+  return class extends Base {
+    label = tag;
+    constructor(...args: any[]) { super(...args); this.label += '!'; }
+  };
+}
+export function Counted<T extends C>(Base: T) {
+  return class extends Base { count = 1; };
+}
+`, 'entry.ts': `
+import { Tagged, Counted } from './mixins';
+class User { constructor(public name: string) {} }
+function run(name: string): string {
+  const Active = Counted(Tagged(User, 'active'));
+  const x = new Active(name);
+  const y = new Active('other');
+  x.count++;
+  const z = new (Tagged(User, 'new'))(name);
+  return [x.name, x.label, String(x.count), y.label, String(y.count), z.label, String(z instanceof User)].join(':');
+}
+export function inside(): string { return run('a') + '|' + run('b'); }
+` });
+});
+
 test('mixins and classes declared in functions match JavaScript', t => {
   matchesNode(t, { 'mixins.ts': `export type Constructor<T = {}> = new (...args: any[]) => T;
 function pad(n: number): string { return n < 10 ? '0' + n : String(n); }
@@ -742,8 +769,10 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /context.addInitializer is unsupported at run time/u],
     ['function dec(t: (this: A, n?: number) => number, c: ClassMethodDecoratorContext) { return function (this: A, ...args: [number?]): number { return args.length; }; }\nclass A { @dec m(n?: number): number { return n ?? 0; } }\nexport function f(): number { return new A().m(); }',
       /calls may pass fewer/u],
-    ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T) { return class extends Base { k = 1; }; }\nclass B {}\nexport function f(): number { return new (M(B))().k; }',
-      /apply mixin M in a class's extends clause or a module-level const/u],
+    ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T) { return class extends Base { static k = 1; }; }\nclass B {}\nexport function f(): object { return new (M(B))(); }',
+      /a function-local mixin cannot have static members/u],
+    ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T) { return class extends Base { k = 1; }; }\nclass B {}\nexport function f(): boolean { const Local = M(B); return new Local() instanceof Local; }',
+      /a function-local mixin class can only be constructed/u],
     ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T, n: number) { return class extends Base { k = n; }; }\nclass B {}\nfunction size(): number { return 3; }\nclass D extends M(B, size()) {}\nexport function f(): number { return new D().k; }',
       /arguments of a mixin other than its base must be literals, consts, or object and array literals/u],
     ['export function f(k: number): number { let j = k; class P { n(): number { return j; } } j += 1; return new P().n(); }', /class declarations in functions are unsupported here/u],

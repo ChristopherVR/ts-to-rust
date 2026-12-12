@@ -18,7 +18,14 @@ exports.nothing = async () => { log.push('nothing'); };
 exports.schedule = report => new Promise(resolve => {
   setImmediate(() => {
     report('immediate');
+    // Start both timers in this turn. If the 5 ms timer starts before the
+    // immediate, an OS scheduling delay can reverse their deadlines.
     setTimeout(() => report('timeout 0 from immediate'), 0);
+    setTimeout(() => {
+      report('timeout 5');
+      setImmediate(() => { report('immediate after timeout'); resolve(); });
+      process.nextTick(() => report('tick in timeout'));
+    }, 5);
   });
   process.nextTick(() => report('tick 1'));
   Promise.resolve().then(() => {
@@ -27,11 +34,6 @@ exports.schedule = report => new Promise(resolve => {
   }).then(() => report('job 2'));
   queueMicrotask(() => report('microtask'));
   process.nextTick(() => report('tick 2'));
-  setTimeout(() => {
-    report('timeout 5');
-    setImmediate(() => { report('immediate after timeout'); resolve(); });
-    process.nextTick(() => report('tick in timeout'));
-  }, 5);
   report('sync');
 });
 

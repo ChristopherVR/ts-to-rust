@@ -369,6 +369,8 @@ pub mod __tsr_async {
         Rejected(Error),
     }
 
+    type ThenInit<T> = Box<dyn FnOnce(Resolver<T>) + Send>;
+
     struct Inner<T> {
         state: State<T>,
         /// A handler was added (HostPromiseRejectionTracker's "handle").
@@ -378,6 +380,9 @@ pub mod __tsr_async {
         /// A value an async function or callback returned, wrapped only to share one result
         /// type with returned promises: resolving with it fulfills at once.
         direct: bool,
+        /// Like a direct value, a returned thenable is only assimilated when
+        /// the enclosing function actually resolves (after any finally block).
+        then_init: Option<ThenInit<T>>,
         /// Called at once when the promise settles (see `Promise::observe`).
         observers: Vec<Reaction<T>>,
     }
@@ -420,6 +425,7 @@ pub mod __tsr_async {
                 handled: false,
                 resolved,
                 direct,
+                then_init: None,
                 observers: Vec::new(),
             })))
         }
@@ -440,6 +446,27 @@ pub mod __tsr_async {
             Self::with_state(State::Fulfilled(value), true, true)
         }
 
+        pub fn thenable(defer: bool, method: impl FnOnce(Resolver<T>) + Send + 'static) -> Self {
+            Self::then_getter(defer, move || Ok(method))
+        }
+
+        // Get(then) runs synchronously when resolution is claimed. Only calling
+        // the retrieved function happens in the NewPromiseResolveThenableJob.
+        pub fn then_getter<F>(defer: bool, get: impl FnOnce() -> Result<F, Error> + Send + 'static) -> Self
+        where F: FnOnce(Resolver<T>) + Send + 'static {
+            let promise = Self::pending();
+            let init: ThenInit<T> = Box::new(move |resolver| match get() {
+                Ok(method) => enqueue(Box::new(move || method(resolver))),
+                Err(error) => resolver.reject(error),
+            });
+            if defer {
+                lock(&promise.0).then_init = Some(init);
+            } else {
+                init(promise.resolver());
+            }
+            promise
+        }
+
         /// `Promise.reject(error)`.
         pub fn rejected(error: Error) -> Self {
             let promise = Self::pending();
@@ -452,10 +479,14 @@ pub mod __tsr_async {
             promise
         }
 
+        pub fn resolver(&self) -> Resolver<T> {
+            Resolver(self.clone(), None)
+        }
+
         /// `new Promise(executor)`: the promise and its resolving functions.
         pub fn with_resolvers() -> (Self, Resolver<T>) {
             let promise = Self::pending();
-            let resolver = Resolver(promise.clone());
+            let resolver = promise.resolver();
             (promise, resolver)
         }
 
@@ -553,14 +584,25 @@ pub mod __tsr_async {
             if !self.first_resolution() {
                 return;
             }
-            let direct = {
-                let inner = lock(&other.0);
-                match &inner.state {
+            self.adopt_claimed(other);
+        }
+
+        fn adopt_claimed(&self, other: Self) {
+            let (direct, init) = {
+                let mut inner = lock(&other.0);
+                let direct = match &inner.state {
                     State::Fulfilled(value) if inner.direct => Some(value.clone()),
                     _ => None,
-                }
+                };
+                (direct, inner.then_init.take())
             };
-            if let Some(value) = direct {
+            if let Some(init) = init {
+                // Reuse the unexposed marker only for its AlreadyResolved
+                // flag. Nested resolution still targets the original promise,
+                // so resolving it with itself rejects rather than deadlocking.
+                let resolver = Resolver(self.clone(), Some(other));
+                init(resolver);
+            } else if let Some(value) = direct {
                 self.settle(Ok(value));
             } else if *self == other {
                 self.settle(Err(Error::new(
@@ -575,6 +617,20 @@ pub mod __tsr_async {
                     other.subscribe(Box::new(move |outcome| target.settle(outcome)));
                 }));
             }
+        }
+
+        /// Promise.try invokes the callback synchronously. Only a returned
+        /// promise or thenable needs the extra resolution step.
+        pub fn attempt(outcome: Result<T, Error>) -> Self {
+            let result = Self::pending();
+            result.complete(outcome);
+            result
+        }
+
+        pub fn attempt_promise(outcome: Result<Self, Error>) -> Self {
+            let result = Self::pending();
+            result.complete_promise(outcome);
+            result
         }
 
         fn complete(&self, outcome: Result<T, Error>) {
@@ -595,6 +651,14 @@ pub mod __tsr_async {
         pub fn subscribe(&self, reaction: Box<dyn FnOnce(Result<T, Error>) + Send>) {
             let mut inner = lock(&self.0);
             inner.handled = true;
+            // finally and the combinators perform PromiseResolve just before
+            // subscribing. In particular the whole input array is evaluated first.
+            if let Some(init) = inner.then_init.take() {
+                // A getter can re-enter user code or reject this very promise.
+                drop(inner);
+                init(self.resolver());
+                inner = lock(&self.0);
+            }
             let ready = match &mut inner.state {
                 State::Pending(reactions) => {
                     reactions.push(reaction);
@@ -673,11 +737,11 @@ pub mod __tsr_async {
         }
 
         /// `promise.finally(onFinally)` with an `onFinally` that returns no promise.
-        pub fn finally_value(
+        pub fn finally_value<V>(
             &self,
-            on_finally: impl FnOnce() -> Result<(), Error> + Send + 'static,
+            on_finally: impl FnOnce() -> Result<V, Error> + Send + 'static,
         ) -> Self {
-            self.finally(move || on_finally().map(|()| Promise::direct(())))
+            self.finally(move || on_finally().map(|_| Promise::direct(())))
         }
 
         /// Erases the value type, for `Promise.all` over promises of different types.
@@ -687,6 +751,15 @@ pub mod __tsr_async {
                 promise.subscribe(Box::new(move |outcome| {
                     reaction(outcome.map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>));
                 }));
+            }))
+        }
+
+        // Turn either outcome into a fulfilled result in the input's reaction itself.
+        // Chaining a separate then here would add a microtask before gathering.
+        pub fn settled<R: Send + 'static>(&self, map: impl FnOnce(Result<T, Error>) -> R + Send + 'static) -> Erased {
+            let promise = self.clone();
+            Erased(Box::new(move |reaction| {
+                promise.subscribe(Box::new(move |outcome| reaction(Ok(Box::new(map(outcome))))));
             }))
         }
 
@@ -700,11 +773,11 @@ pub mod __tsr_async {
     }
 
     /// The resolving functions of a promise made by `new Promise(executor)`.
-    pub struct Resolver<T>(Promise<T>);
+    pub struct Resolver<T>(Promise<T>, Option<Promise<T>>);
 
     impl<T> Clone for Resolver<T> {
         fn clone(&self) -> Self {
-            Self(self.0.clone())
+            Self(self.0.clone(), self.1.clone())
         }
     }
 
@@ -721,19 +794,25 @@ pub mod __tsr_async {
     }
 
     impl<T: Clone + Send + 'static> Resolver<T> {
+        fn claim(&self) -> bool {
+            self.1.as_ref().unwrap_or(&self.0).first_resolution()
+        }
+
         /// `resolve(value)`.
         pub fn resolve(&self, value: T) {
-            self.0.resolve_value(value);
+            if self.claim() {
+                self.0.settle(Ok(value));
+            }
         }
 
         /// `resolve(promise)`: adopts the promise's state.
         pub fn resolve_promise(&self, promise: Promise<T>) {
-            self.0.resolve_promise(promise);
+            if self.claim() { self.0.adopt_claimed(promise); }
         }
 
         /// `reject(error)`.
         pub fn reject(&self, error: Error) {
-            self.0.reject(error);
+            if self.claim() { self.0.settle(Err(error)); }
         }
 
         /// Settles the promise from inside the job that settled the promise of another engine
@@ -762,9 +841,18 @@ pub mod __tsr_async {
     /// `Promise.all(promises)`: fulfilled with every value in order once all fulfill, or
     /// rejected with the first rejection.
     pub fn all<T: Clone + Send + 'static>(promises: Vec<Promise<T>>) -> Promise<Vec<T>> {
-        all_erased(
-            promises.iter().map(Promise::erased).collect(),
-            |mut values| {
+        gather_array(promises.iter().map(Promise::erased).collect())
+    }
+
+    pub fn all_settled<T: Clone + Send + 'static, R: Clone + Send + 'static>(
+        promises: Vec<Promise<T>>,
+        map: fn(Result<T, Error>) -> R,
+    ) -> Promise<Vec<R>> {
+        gather_array(promises.iter().map(|promise| promise.settled(map)).collect())
+    }
+
+    fn gather_array<T: Clone + Send + 'static>(promises: Vec<Erased>) -> Promise<Vec<T>> {
+        all_erased(promises, |mut values| {
                 (0..values.len())
                     .map(|index| take::<T>(&mut values, index))
                     .collect()

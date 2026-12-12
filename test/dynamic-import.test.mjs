@@ -176,18 +176,79 @@ export async function run(): Promise<string> {
     + 'export const TABLE: readonly number[] = await build();\nexport const SCALE = TABLE.length * 2;\n',
 }, ['run'], ['run: 15 a,b,c8 0,1,4,9 8']));
 
+test('namespace callbacks, direct calls and mutable snapshots preserve import order', t => traces(t, LOG + `
+import './counter.js';
+export async function run(): Promise<string> {
+  const log = new Log();
+  const chain = ticks(log, 12);
+  const pending = import('./counter.js');
+  const first = pending.then(m => { m.bump(); log.put('count' + m.count); return m.count; });
+  const { count: before, bump } = await pending;
+  bump();
+  const fn = (await pending).add;
+  const result = (await pending)['add'](await first) + fn(0);
+  const current = await import('./counter.js').then(async m => m.count);
+  await chain;
+  const m = await pending;
+  return log.text + before + ':' + result + ':' + current + ':' + (await pending)['count'] + ':' + m.count;
+}
+`, {
+  'counter.ts': 'export let count = 0; export function bump(): void { count++; } export function add(n: number): number { return count + n; }',
+}, ['run'], ['run: 1 2 3 4 5 6 7 8 count1 9 10 11 12 1:5:2:2:2']));
+
+test('Promise.all starts imports concurrently and binds each live namespace in input order', t => traces(t, LOG + `
+export async function run(): Promise<string> {
+  const log = new Log();
+  const chain = ticks(log, 15);
+  const pending = import('./counter.js');
+  const [a, b, again] = await Promise.all([pending, import('./other.js'), pending]);
+  a.bump();
+  log.put(b.then + again.count + (a === again));
+  await chain;
+  return log.text;
+}
+`, {
+  'counter.ts': 'export let count = 0; export function bump(): void { count++; }',
+  'other.ts': "export const then = 'B';",
+}, ['run'], ['run: 1 2 3 4 5 6 7 8 9 10 11 12 B1true 13 14 15']));
+
+test('computed constant imports link and type-check newly discovered dependencies', t => traces(t, `
+const DIR = './';
+export async function run(): Promise<string> {
+  const leaf = 'first';
+  const m = await import(\`\${DIR}\${leaf}.js\`);
+  return await m.read();
+}
+`, {
+  'first.ts': "const path = './' + 'next.js'; export async function read(): Promise<string> { const m = await import(path); return m.name; }",
+  'next.ts': "export const name = 'linked';",
+}, ['run'], ['run: linked']));
+
+test('top-level statements await deterministic module data in source order', t => traces(t, `
+import { rows } from './rows.js';
+const data: number[] = [];
+async function step(n: number): Promise<number> { await 0; return n + 1; }
+await Promise.resolve(step(1));
+const offset = 2 + (await Promise.all([step(2), Promise.resolve(1)]))[0];
+await Promise.reject('caught').catch(reason => data.push(String(reason).length));
+for await (const n of rows) data.push(n + offset);
+export async function run(): Promise<string> { return typeof import.meta + ':' + data.join(','); }
+`, {
+  'rows.ts': 'export const rows: number[] = []; for await (const n of [1, 2, 3]) rows.push(n * 2);',
+}, ['run'], ['run: object:6,7,9,11']));
+
 const USE = "export async function f(): Promise<number> {\n";
 test('import() that cannot settle exactly fails at conversion', t => rejects(t, [
-  ['a computed specifier', `const P = './entry.js';\n${USE}const m = await import(P); return m.N; }\nexport const N = 1;`,
+  ['a runtime specifier', 'export async function f(path: string): Promise<number> { const m = await import(path); return m.N; }',
     /dynamic import\(\) needs one string literal specifier/u],
-  ['a promise used as a value', `${USE}return import('./entry.js').then(m => m.N); }\nexport const N = 1;`,
+  ['a top-level import inside an expression', "export const x = (await import('./entry.js')).N; export const N = 1;",
+    /import\(\) at the top level/u],
+  ['mixed import group', `${USE}const [m, n] = await Promise.all([import('./entry.js'), 2]); return m.N + n; }\nexport const N = 1;`,
+    /an import group needs only import promises/u],
+  ['a promise escaping', `${USE}const p = import('./entry.js'); return String(p).length; }\nexport const N = 1;`,
     /import\(\) is supported as `const m = await import\(\.\.\.\)`/u],
   ['a namespace as a value', `function g(m: { N: number }): number { return m.N; }\n${USE}const m = await import('./entry.js'); return g(m); }\nexport const N = 1;`,
     /module namespace object used as a value is unsupported/u],
-  ['a direct member call', `export function g(): number { return 1; }\n${USE}return (await import('./entry.js')).g(); }`,
-    /calling a member of an import\(\) result directly is unsupported/u],
-  ['a destructured mutable export', `export let n = 1;\n${USE}const { n: v } = await import('./entry.js'); return v; }`,
-    /destructuring takes the value the mutable export n has at that time/u],
   ['a namespace that is a thenable', `export function then(): void {}\n${USE}await import('./entry.js'); return 1; }`,
     /import\(\) of a module that exports then is unsupported/u],
 ]));

@@ -1,13 +1,104 @@
 import { realpathSync } from 'node:fs';
-import { dirname, isAbsolute } from 'node:path';
+import { isBuiltin } from 'node:module';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { namedImportsOnly } from './host.mjs';
-import { isCompiledPackageFile } from './js-lane.mjs';
+import { importMetaField, namedImportsOnly } from './host.mjs';
+import { isCompiledPackageFile, setRewrittenOrigin } from './js-lane.mjs';
+import { applyEdits } from './source-edits.mjs';
 import { allowlistedPackages, insideDirectory, splitPackage } from './package-resolution.mjs';
 
 const K = ts.SyntaxKind;
 const importPath = /^#?[A-Za-z0-9_@.\/-]+$/u;
 const relativePath = /^\.\.?\//u;
+
+// TypeScript only links import() with a literal operand. Fold side-effect-free
+// strings before lowering so the checker also sees the target's real exports.
+export function linkConstantImports(program, host, fail) {
+  const replacements = new Map();
+  const scanned = new Set();
+  const linkedHost = Object.create(host);
+  linkedHost.readFile = name => replacements.get(resolve(name))?.text ?? host.readFile(name);
+  linkedHost.getSourceFile = (name, version, ...args) => {
+    const item = replacements.get(resolve(name));
+    if (!item) return host.getSourceFile(name, version, ...args);
+    if (!item.file) {
+      item.file = ts.createSourceFile(name, item.text, version, true, ts.ScriptKind.TS);
+      setRewrittenOrigin(item.file, item);
+    }
+    return item.file;
+  };
+  // New targets can themselves contain imports of local string constants.
+  for (;;) {
+    const before = replacements.size;
+    const checker = program.getTypeChecker();
+    for (const file of program.getSourceFiles()) {
+      if (file.isDeclarationFile || scanned.has(file.fileName) || isCompiledPackageFile(file)
+          || program.isSourceFileFromExternalLibrary(file) || !file.text.includes('import')) continue;
+      scanned.add(file.fileName);
+      const edits = [];
+      const strings = new Map();
+      function literal(node) {
+        if (ts.isStringLiteralLike(node)) return node.text;
+        if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) {
+          return literal(node.expression);
+        }
+        if (ts.isIdentifier(node)) {
+          const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+          if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || decl.getSourceFile() !== file
+              || !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer || decl.end >= node.pos) return undefined;
+          if (!strings.has(decl)) strings.set(decl, literal(decl.initializer));
+          return strings.get(decl);
+        }
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken) {
+          const a = literal(node.left), b = literal(node.right);
+          if (a !== undefined && b !== undefined && a.length + b.length <= 4096) return a + b;
+        }
+        if (ts.isTemplateExpression(node)) {
+          let text = node.head.text;
+          for (const span of node.templateSpans) {
+            const part = literal(span.expression);
+            if (part === undefined || text.length + part.length + span.literal.text.length > 4096) return undefined;
+            text += part + span.literal.text;
+          }
+          return text;
+        }
+      }
+      (function scan(node) {
+        if (ts.isCallExpression(node) && importMetaField(node.expression) === 'resolve') {
+          const specifier = node.arguments.length === 1 && literal(node.arguments[0]);
+          if (typeof specifier !== 'string') fail(node, 'import.meta.resolve needs one constant string');
+          // Resolve relative to the source, never to the compiler bundle. Let
+          // Node handle canonical paths, encoded separators and builtin names.
+          let url;
+          try {
+            if (isBuiltin(specifier)) url = import.meta.resolve(specifier);
+            else if (/^\.{1,2}(?:\/|$)/u.test(specifier)) {
+              url = import.meta.resolve(new URL(specifier, pathToFileURL(file.fileName)).href);
+            } else if (/^[a-z][a-z0-9+.\-]*:/iu.test(specifier)) url = import.meta.resolve(specifier);
+          } catch {
+            fail(node, 'import.meta.resolve would throw for this specifier');
+          }
+          if (!url) fail(node, 'import.meta.resolve supports relative paths, URLs and Node builtins');
+          edits.push({ start: node.getStart(file), end: node.end, text: '(' + JSON.stringify(url) + ')' });
+          return;
+        }
+        if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword && node.arguments.length === 1) {
+          const arg = node.arguments[0];
+          if (!ts.isStringLiteral(arg)) {
+            const text = literal(arg);
+            if (text !== undefined) edits.push({ start: arg.getStart(file), end: arg.end, text: JSON.stringify(text) });
+          }
+        }
+        ts.forEachChild(node, scan);
+      })(file);
+      if (edits.length) replacements.set(resolve(file.fileName), { ...applyEdits(file.text, edits), source: file, origin: file.fileName });
+    }
+    if (before === replacements.size) return { program, host: before ? linkedHost : host };
+    program = ts.createProgram({ rootNames: program.getRootFileNames(), host: linkedHost, oldProgram: program,
+      options: { ...program.getCompilerOptions(), noUnusedLocals: false } });
+  }
+}
 
 function matchesAlias(path, pattern) {
   const star = pattern.indexOf('*');
@@ -28,8 +119,11 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   const dynamicCalls = [];
   // Modules with top-level await.
   const asyncModules = new Map();
+  const asyncStatements = new Set();
   const dynamicImports = new Map();
   const dynamicAliases = new Map();
+  const storedImports = new Map();
+  const importGroups = new Set();
   // The modules the program's static graph loads before it runs (when it has import() calls).
   let staticModules;
   const rootPath = project && realpathSync(dirname(project));
@@ -181,6 +275,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (numbers.has(module)) return;
     checkModuleSyntax(module, fail, call => dynamicCalls.push(call), (module, node) => {
       if (!asyncModules.has(module)) asyncModules.set(module, node);
+      let statement = node;
+      while (statement.parent !== module) statement = statement.parent;
+      asyncStatements.add(statement);
     });
     numbers.set(module, numbers.size);
     pending.add(module);
@@ -223,10 +320,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
           if (importsClass(clause)) visitDependency(statement.moduleSpecifier, statement);
           continue;
         }
-        if (!clause || statement.attributes) {
-          fail(statement, 'module attributes and side-effect-only imports are unsupported');
-        }
-        const bindings = clause.namedBindings;
+        if (statement.attributes) fail(statement, 'module attributes are unsupported');
+        // A bare import still visits the dependency and checks its initialization.
+        const bindings = clause?.namedBindings;
         if (bindings && ts.isNamespaceImport(bindings)) {
           const symbol = checker.getSymbolAtLocation(bindings.name);
           if (!symbol) fail(bindings, 'unresolved module namespace');
@@ -234,9 +330,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         }
         visitDependency(statement.moduleSpecifier, statement);
       } else if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
-        if (statement.attributes || statement.exportClause && !ts.isNamedExports(statement.exportClause)) {
-          fail(statement, 'exporting namespace objects or module attributes is unsupported');
-        }
+        if (statement.attributes) fail(statement, 'module attributes are unsupported');
         if (statement.moduleSpecifier) visitDependency(statement.moduleSpecifier, statement);
       }
     }
@@ -273,21 +367,17 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   }
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
-  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, staticModules };
+  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups, staticModules, asyncStatements };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
   // (`(await import(...)).name`) or nothing (`await import(...);`). A namespace object is a
   // live view with its own identity, so it is not a value of the compiled program.
-  function dynamicUse(call) {
+  function dynamicUse(call, reference = call) {
     const usage = 'import() is supported as `const m = await import(...)` (then m.name), '
       + '`const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`';
-    let operand = call;
+    let operand = reference;
     while (ts.isParenthesizedExpression(operand.parent)) operand = operand.parent;
-    if (!ts.isAwaitExpression(operand.parent)) fail(call, usage);
-    let awaited = operand.parent;
-    while (ts.isParenthesizedExpression(awaited.parent)) awaited = awaited.parent;
-    const parent = awaited.parent;
     const moduleSymbol = checker.getSymbolAtLocation(call.arguments[0]);
     // A CommonJS module's namespace (with `export =`): `default` is its `module.exports`; which
     // other names it has depends on Node's scan of the source, so only `default` is read.
@@ -296,15 +386,65 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       + 'read only that (const { default: x } = await import(...)): its other names depend on how Node scans the source');
     const exports = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
     const exported = name => exports.find(symbol => symbol.name === name);
-    if (exported('then')) {
+    const then = exported('then');
+    if (then && !(checker.getTypeOfSymbolAtLocation(then, call).flags & ts.TypeFlags.Primitive)) {
       fail(call, 'import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts');
     }
-    if (ts.isExpressionStatement(parent)) return commonJs;
-    if (ts.isPropertyAccessExpression(parent) && parent.expression === awaited && !parent.questionDotToken) {
-      if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent) {
-        fail(parent, 'calling a member of an import() result directly is unsupported; name the namespace (const m = await import(...)) and call m.' + parent.name.text);
+    const access = operand.parent;
+    if (!commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
+      const group = access.parent;
+      const head = group.expression;
+      const awaitNode = group.parent;
+      const decl = awaitNode.parent;
+      if (ts.isPropertyAccessExpression(head) && head.name.text === 'all' && ts.isIdentifier(head.expression)
+          && head.expression.text === 'Promise' && group.arguments.length === 1 && group.arguments[0] === access
+          && checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))
+          && ts.isAwaitExpression(awaitNode) && ts.isVariableDeclaration(decl) && decl.initializer === awaitNode
+          && ts.isArrayBindingPattern(decl.name) && decl.parent.flags & ts.NodeFlags.Const) {
+        const binding = decl.name.elements[access.elements.indexOf(operand)];
+        if (binding && !ts.isOmittedExpression(binding)) {
+          if (!ts.isIdentifier(binding.name) || binding.initializer || binding.dotDotDotToken) fail(binding, usage);
+          namespaceImports.add(checker.getSymbolAtLocation(binding.name));
+        }
+        importGroups.add(decl);
+        return false;
       }
-      if (commonJs && parent.name.text !== 'default') defaultOnly(parent);
+    }
+    if (reference === call && ts.isVariableDeclaration(access) && access.initializer === operand
+        && ts.isIdentifier(access.name) && access.parent.flags & ts.NodeFlags.Const
+        && ts.isVariableStatement(access.parent.parent) && ts.isBlock(access.parent.parent.parent)) {
+      // Keep one real promise, but link each use of the resolved namespace to the
+      // same module. Do not issue a second import when awaiting it again.
+      const binding = checker.getSymbolAtLocation(access.name);
+      (function uses(node) {
+        if (ts.isTypeNode(node)) return;
+        if (ts.isIdentifier(node) && node !== access.name && checker.getSymbolAtLocation(node) === binding) {
+          dynamicUse(call, node);
+          storedImports.set(node, call);
+        }
+        ts.forEachChild(node, uses);
+      })(access.parent.parent.parent);
+      return commonJs;
+    }
+    if (!commonJs && ts.isPropertyAccessExpression(access) && access.name.text === 'then'
+        && !access.questionDotToken && ts.isCallExpression(access.parent) && access.parent.expression === access) {
+      const callback = access.parent.arguments[0];
+      if (!callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) fail(access, usage);
+      const parameter = callback.parameters[0];
+      if (parameter) {
+        if (!ts.isIdentifier(parameter.name) || parameter.type) fail(parameter, 'an import callback needs one inferred namespace name');
+        namespaceImports.add(checker.getSymbolAtLocation(parameter.name));
+      }
+      return false;
+    }
+    if (!ts.isAwaitExpression(operand.parent)) fail(call, usage);
+    let awaited = operand.parent;
+    while (ts.isParenthesizedExpression(awaited.parent)) awaited = awaited.parent;
+    const parent = awaited.parent;
+    if (ts.isExpressionStatement(parent)) return commonJs;
+    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) && ts.isStringLiteralLike(parent.argumentExpression))
+        && parent.expression === awaited && !parent.questionDotToken) {
+      if (commonJs && (parent.name ?? parent.argumentExpression).text !== 'default') defaultOnly(parent);
       return commonJs;
     }
     const list = ts.isVariableDeclaration(parent) && parent.initializer === awaited ? parent.parent : undefined;
@@ -332,7 +472,8 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       while (target.flags & ts.SymbolFlags.Alias) target = checker.getImmediateAliasedSymbol(target);
       const declaration = target?.valueDeclaration;
       if (declaration && ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.Const)) {
-        fail(element, `destructuring takes the value the mutable export ${name} has at that time, and it can change later; read it as a member of the namespace (m.${name})`);
+        dynamicAliases.set(checker.getSymbolAtLocation(element.name), { snapshot: target });
+        continue;
       }
       dynamicAliases.set(checker.getSymbolAtLocation(element.name), property);
     }
@@ -428,16 +569,16 @@ export function discoverModules(source, program, project, allowPackages, fail, c
           fail(statement, 'import() of a module whose graph loads CommonJS is unsupported: Node loads CommonJS on its own schedule');
         } else if (ts.isImportDeclaration(statement)) {
           const clause = statement.importClause;
-          if (!clause || clause.isTypeOnly) continue;
-          const bindings = clause.namedBindings;
-          const names = [...clause.name ? [clause.name] : [], ...bindings && ts.isNamespaceImport(bindings) ? [bindings.name] : [],
+          if (clause?.isTypeOnly) continue;
+          const bindings = clause?.namedBindings;
+          const names = [...clause?.name ? [clause.name] : [], ...bindings && ts.isNamespaceImport(bindings) ? [bindings.name] : [],
             ...bindings && ts.isNamedImports(bindings) ? bindings.elements.filter(element => !element.isTypeOnly).map(element => element.name) : []];
-          if (!names.some(name => used.has(checker.getSymbolAtLocation(name)))) continue;
+          if (clause && !names.some(name => used.has(checker.getSymbolAtLocation(name)))) continue;
           specifier = statement.moduleSpecifier;
         } else if (ts.isExportDeclaration(statement) && statement.moduleSpecifier && !statement.isTypeOnly) {
           if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
             if (!statement.exportClause.elements.some(element => !element.isTypeOnly && isValue(checker.getSymbolAtLocation(element.name)))) continue;
-          } else {
+          } else if (!statement.exportClause) {
             const exported = checker.getSymbolAtLocation(statement.moduleSpecifier);
             if (!exported || !checker.getExportsOfModule(exported).some(isValue)) continue;
           }
@@ -487,14 +628,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 // Module-level constructs whose JavaScript behavior depends on the host's module loader, which
 // compiled code does not have: modules are linked at compile time, functions are items and
 // module data is computed at compile time or built on first use (see docs/modules/resolution.md).
-function stripParentheses(node) {
-  while (ts.isParenthesizedExpression(node)) node = node.expression;
-  return node;
-}
-
 function checkModuleSyntax(module, fail, dynamicImport, asyncModule) {
   (function scan(node, inFunction) {
     if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword) {
+      if (!inFunction) fail(node, 'import() at the top level is unsupported; import the module statically');
       const [specifier] = node.arguments;
       if (!specifier || !ts.isStringLiteralLike(specifier) || node.arguments.length > 1) {
         fail(node, 'dynamic import() needs one string literal specifier; a computed specifier cannot be linked at compile time');
@@ -504,27 +641,16 @@ function checkModuleSyntax(module, fail, dynamicImport, asyncModule) {
     }
     // `import.meta.url`, `.dirname` and `.filename` are the host layer's (fixed at compile time);
     // anything else of `import.meta` needs a loader compiled code does not have.
-    if (ts.isMetaProperty(node) && node.keywordToken === K.ImportKeyword
-        && !(ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node
-          && ['url', 'dirname', 'filename'].includes(node.parent.name.text))) {
-      fail(node, 'import.meta is unsupported here: only import.meta.url, import.meta.dirname and import.meta.filename are');
+    if (ts.isMetaProperty(node) && node.keywordToken === K.ImportKeyword) {
+      let parent = node.parent;
+      while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
+      const field = importMetaField(parent);
+      if (field === 'resolve') fail(node, 'import.meta.resolve must be called directly with a constant string');
+      if (!ts.isTypeOfExpression(parent) && !field) {
+        fail(node, 'import.meta is unsupported here: use url, dirname, filename or a direct resolve call');
+      }
     }
-    if (!inFunction && ts.isForOfStatement(node) && node.awaitModifier) fail(node, 'top-level for await is unsupported');
-    if (!inFunction && ts.isAwaitExpression(node)) {
-      // `const name = await value;`: module data, computed at compile time by loading the
-      // modules as Node does, each module with top-level await after the modules it imports.
-      let initializer = node;
-      while (ts.isParenthesizedExpression(initializer.parent)) initializer = initializer.parent;
-      const declaration = initializer.parent;
-      if (!(ts.isVariableDeclaration(declaration) && declaration.initializer === initializer
-          && declaration.parent.flags & ts.NodeFlags.Const && ts.isVariableStatement(declaration.parent.parent)
-          && declaration.parent.parent.parent === module)) {
-        fail(node, 'top-level await is supported as `const name = await value;` (module data computed at compile time)');
-      }
-      const operand = stripParentheses(node.expression);
-      if (ts.isCallExpression(operand) && operand.expression.kind === K.ImportKeyword) {
-        fail(node, 'import() at the top level is unsupported; import the module statically');
-      }
+    if (!inFunction && (ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier)) {
       asyncModule(module, node);
     }
     ts.forEachChild(node, child => scan(child, inFunction || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)));

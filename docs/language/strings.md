@@ -14,8 +14,9 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 - `.length`, `.charCodeAt()`, `.charAt()`, `str[i]` (`undefined` out of range), `.slice()`.
 - `s.charCodeAt()` (and `charAt`, `codePointAt`) with no argument reads position 0, as JavaScript defaults it.
 - `text.codePointAt(i)` is the code point at a code unit index (a surrogate pair combined, a lone surrogate as itself) and `undefined` out of range, as `Option<f64>`.
-- `String.fromCharCode()` and `String.fromCodePoint()`. A value that is not an integer code point is a RangeError for `fromCodePoint`, which panics; inside a `try` block with a `catch` clause it fails at conversion.
+- `String.fromCharCode()` and `String.fromCodePoint()`. After evaluating its arguments, `String.fromCodePoint` raises a catchable `RangeError` for the first value outside the integer range 0 through 0x10FFFF. Surrogates are accepted.
 - `.startsWith(needle, position?)`, `.endsWith(needle, position?)`, `.includes(needle, position?)`, `.indexOf(needle, position?)`. Search needles must be strings and positions must be numeric; the default end of `.endsWith()` is the input's length.
+- `slice`, `substring` and `substr` treat an optional end or length of `undefined` as omitted. An explicit `NaN` still converts to zero.
 - `trim`, `trimStart`, `trimEnd`, `toUpperCase`, `toLowerCase`, `substring`, `padStart`, `padEnd`, `repeat`, `lastIndexOf` and `split`.
 - `toLocaleLowerCase` and `toLocaleUpperCase`: every locale maps case as `toLowerCase`/`toUpperCase` do except Turkish, Azerbaijani, Lithuanian and (in upper case) Greek. With literal locales (a string or an array of strings) whose first locale the compiler checks, with Node, to map every code point as the plain methods do, they are the plain mapping; others (Turkish, Azerbaijani, Lithuanian, Greek upper case, or locales that are not literals) fail at conversion. Without a locale the host's default decides, which compiled code does not know: text holding a character those three languages map differently (`I`, `J`, `Ì`, `Í`, `Ĩ`, `Į`, `İ` and U+0307 for lower case; `i` and U+0307 for upper case) panics, and inside a `try` block with a `catch` clause the call fails at conversion.
 - `text.replace('literal', replacement)` and `replaceAll` with a string literal pattern and a string replacement: the first (every) occurrence, with the replacement's `$$`, `$&`, `` $` `` and `$'` patterns as in JavaScript.
@@ -30,6 +31,19 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 - `for (const ch of text)`, `[...text]` and `Array.from(text)` iterate by code point: a surrogate pair is one element, a lone surrogate its own.
 
 `repeat` with a negative or infinite count or a result longer than JavaScript strings can be, and `padStart`/`padEnd` beyond that length, are RangeErrors: they panic, unless the module has a `try` statement, in which case they are catchable errors (a literal count or length proved to be in range stays infallible). See [Errors](errors.md#built-in-rangeerrors).
+
+## Custom string patterns
+
+A class can implement the pattern argument of a string method. Each call passes the original string to the corresponding instance method, including when a subclass overrides it.
+
+| String call | Method invoked |
+| --- | --- |
+| `text.match(pattern)` | `pattern[Symbol.match](text)` |
+| `text.search(pattern)` | `pattern[Symbol.search](text)` |
+| `text.replace(pattern, replacement)` | `pattern[Symbol.replace](text, replacement)` |
+| `text.split(pattern, limit)` | `pattern[Symbol.split](text, limit)` |
+
+The replacement string or callback goes directly to the method. The method decides how to interpret `$&` and other replacement syntax. An omitted split limit is `undefined`. Declare these methods with ordinary fixed or optional parameters. Generic methods, rest parameters and static pattern methods are unsupported.
 
 ## Conversions
 

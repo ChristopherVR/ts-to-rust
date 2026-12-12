@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { compareStrings } from './support/compare.mjs';
 import { frontEnd } from './support/front-end.mjs';
 
 const require = createRequire(import.meta.url);
@@ -34,6 +35,64 @@ function success({ status, stdout, stderr }) {
   assert.equal(status, 0, stderr || stdout);
   return stdout.trim();
 }
+
+test('fixed arguments positions retain values in functions and methods', async t => {
+  await compareStrings(t, `
+    function read(a: number, b?: number): string {
+      return arguments[0] + ':' + arguments[1] + ':' + arguments.length;
+    }
+    class Box {
+      twice(n: number): number { return arguments[0] * 2; }
+    }
+    export function trace(): string {
+      return [read(1), read(2, undefined), read(3, 0)].join(',') + ':' + new Box().twice(4);
+    }
+  `, ['trace']);
+});
+
+test('arguments.length observes calls before padding, defaults, dispatch and super', async t => {
+  await compareStrings(t, `
+    function f(a = 4, b?: number): number {
+      const read = () => arguments.length;
+      return read() * 100 + a + (b ?? 0);
+    }
+    class Base {
+      count: number;
+      constructor(x?: number) { this.count = arguments.length; }
+      run(x?: number): number { return arguments.length; }
+    }
+    class Child extends Base {
+      constructor(x?: number) { super(undefined); this.count += arguments.length * 10; }
+      override run(x?: number): number { return super.run(x) + arguments.length * 10; }
+    }
+    function invoke(b: Base): number { return b.run() * 100 + b.run(undefined); }
+    function mapCount(n: number): number { return n + arguments.length; }
+    function defaultCount(n = arguments.length): number { return n; }
+    export function trace(): string {
+      return [defaultCount(), defaultCount(undefined), defaultCount(9), f(), f(undefined), f(2, undefined), f(2, 3), new Base().count, new Base(5).count,
+        new Child().count, new Child(undefined).count, invoke(new Child()), invoke(new Base()),
+        [0].map(mapCount)[0]!, Array.from([0], mapCount)[0]!].join(',');
+    }
+  `, ['trace']);
+});
+
+test('arguments.length counts rest spreads, callbacks and recursive calls', async t => {
+  await compareStrings(t, `
+    function rest(n = 10, ...tail: number[]): number { return arguments.length * 100 + n + tail.length; }
+    function replace(match: string): string { return match + arguments.length; }
+    function loop(n: number, label?: string): number {
+      if (n === 0) return arguments.length;
+      return arguments.length * 10 + loop(n - 1);
+    }
+    export function trace(): string {
+      const data = [4, 5, 6];
+      return [rest(), rest(undefined), rest(8, ...data), loop(2, 'x'),
+        data.reduce(function(a, b) { return a + arguments.length; }, 0),
+        data.map(function(v) { return arguments.length + v; })[1]!].join(',') +
+        'xy'.replace(/(x)(y)/, replace) + 'ab'.replace(/a/, function() { return String(arguments.length); });
+    }
+  `, ['trace']);
+});
 
 const SOURCE = `
 function record(out: string[], label: string, value: number): void {

@@ -45,18 +45,63 @@ test('default imports and exports match JavaScript', t => compareStrings(t, [
   'point.ts': 'export interface Point { x: number; y: number }\nexport const origin: Point = { x: -1, y: 2 };\n',
 }));
 
+test('anonymous default classes retain their own constructors, statics and generic arguments', t => compareStrings(t, `
+  import Box from './box.js';
+  import Cell from './cell.js';
+  import { Other } from './barrel.js';
+  class Child extends Box { twice(): number { return this.get() * 2; } }
+  export function classes(): string {
+    const box = new Child(4);
+    const other = new Other(9);
+    const cell = new Cell<string>('value');
+    return box.twice() + ':' + Box.label() + ':' + other.get() + ':' + cell.get() + ':' + (box instanceof Box);
+  }`, ['classes'], {
+  'box.ts': "export default class { constructor(public n: number) {} get(): number { return this.n; } static label(): string { return 'box'; } }",
+  'cell.ts': 'export default class<T> { constructor(public v: T) {} get(): T { return this.v; } }',
+  'other.ts': 'export default class { constructor(public n: number) {} get(): number { return this.n + 1; } }',
+  'barrel.ts': "export { default as Other } from './other.js';",
+}));
+
+test('namespace re-exports and aliases keep live bindings and module identity', t => compareStrings(t, `
+  import './checked.js';
+  import * as root from './root.js';
+  import { tools as named } from './barrel.js';
+  import * as direct from './tools.js';
+  import * as separate from './other.js';
+  const top = root.nested.tools;
+  export function read(): string {
+    const alias = named;
+    const { count: before, default: add } = alias;
+    root['nested'].tools['bump']();
+    return before + ':' + top['count'] + ':' + named.default(4) + ':' + (alias === direct) + ':' + (alias !== separate) + ':' + add(5);
+  }`, ['read'], {
+  'checked.ts': 'export const checked = 1;',
+  'root.ts': "export * as nested from './barrel.js';",
+  'barrel.ts': "export * as tools from './tools.js';",
+  'tools.ts': 'export let count = 0; export function bump(): void { count++; } export default function f(n: number): number { return n + count; }',
+  'other.ts': "export { count, bump, default } from './tools.js';",
+}));
+
 test('module edges that cannot be compiled exactly fail at conversion', t => rejects(t, [
-  ['a namespace object as a value', "import * as ns from './entry.js';\nexport const N = 1;\nexport function f(): number { const m = ns; return m.N; }",
+  ['a namespace object escaping', "import * as ns from './entry.js';\nexport const N = 1;\nexport function f(): string { return String(ns); }",
     /module namespace object used as a value is unsupported/u],
-  ['a namespace re-export', "export * as ns from './entry.js';\nexport const N = 1;",
-    /exporting namespace objects or module attributes is unsupported/u],
-  ['a default class expression', 'export default class {}\nexport const N = 1;', /anonymous default-exported classes are unsupported/u],
   ['a default export of a let binding', 'let count = 0;\nexport function bump(): number { count++; return count; }\nexport default count;',
     /export default count exports the value count has when the module loads/u],
   ['a default export reading module state', 'let count = 0;\nexport function bump(): number { count++; return count; }\nexport default count + 1;',
     /a module initializer that uses mutable module state/u],
-  ['a side-effect import', "import './entry.js';\nexport const N = 1;", /side-effect-only imports are unsupported/u],
-  ['import.meta', 'export function f(): boolean { return typeof import.meta === "object"; }', /import\.meta is unsupported here/u],
-  ['top-level await as a statement', 'async function f(): Promise<void> {}\nawait f();\nexport const N = 1;',
-    /top-level await is supported as `const name = await value;`/u],
+  ['escaping import.meta', 'export function f(): string { return String(import.meta); }', /import\.meta is unsupported here/u],
+  ['top-level promise rejected without a reason', 'await Promise.reject(); export const N = 1;',
+    /cannot load at compile time: undefined/u],
+  ['top-level rejection matching a diagnostic', "await Promise.reject('no name'); export const N = 1;",
+    /cannot load at compile time: no name/u],
+  ['top-level promise that never settles', 'await new Promise<void>(() => {}); export const N = 1;',
+    /top-level await waits for something other than promise jobs/u],
+  ['runtime resolve', 'export function f(name: string): string { return import.meta.resolve(name); }',
+    /import\.meta\.resolve needs one constant string/u],
+  ['package resolve', "export function f(): string { return import.meta.resolve('my-package'); }",
+    /relative paths, URLs and Node builtins/u],
+  ['invalid file URL', "export function f(): string { return import.meta.resolve('./encoded%2fseparator'); }",
+    /would throw for this specifier/u],
+  ['await mutating module state', 'let n = 0; async function f(): Promise<void> { n++; }\nawait f();\nexport function read(): number { return n; }',
+    /module initializer that uses mutable module state/u],
 ]));

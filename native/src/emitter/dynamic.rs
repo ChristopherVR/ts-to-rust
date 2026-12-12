@@ -524,11 +524,14 @@ impl Emitter<'_> {
                 } else if let Some(members) = ty.union_members() {
                     let mut arms = Vec::new();
                     for member in members {
-                        let Some(variant) = Scalar::union_variant(member) else {
+                        let Some(variant) = ty.union_variant(member) else {
                             return invalid("unsupported union member");
                         };
                         let boxed = self.boxed(&item, member, false, depth + 1, None)?;
-                        arms.push(format!("{ty}::{variant}({item}) => {boxed}"));
+                        arms.push(format!(
+                            "{}::{variant}({item}) => {boxed}",
+                            super::union_path(ty)
+                        ));
                     }
                     format!("match {value} {{ {} }}", arms.join(", "))
                 } else if let Some(element) = ty.element() {
@@ -594,6 +597,19 @@ impl Emitter<'_> {
             let key: Vec<u16> = item.field.encode_utf16().collect();
             let key = format!("::std::vec::Vec::from({key:?})");
             let place = format!("__tsr_record.{rust}");
+            if let Some(bit) = &item.presence {
+                let Some((_, flag)) = fields
+                    .iter()
+                    .find(|(f, _)| f.name == *bit && f.ty == Scalar::Bool)
+                else {
+                    return invalid(format!("missing boolean presence field {bit}"));
+                };
+                let boxed = self.boxed(&place, field.ty, false, 1, Some(&item.v))?;
+                body.push_str(&format!(
+                    "    if __tsr_record.{flag} {{ __tsr_entries.push(({key}, {boxed})); }}\n"
+                ));
+                continue;
+            }
             match &item.v {
                 // An unset optional field is a missing property, unless the program never
                 // leaves it missing.

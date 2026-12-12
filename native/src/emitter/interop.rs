@@ -147,6 +147,8 @@ pub(crate) enum JsType {
 pub(crate) struct JsField {
     pub name: String,
     pub optional: bool,
+    #[serde(default)]
+    pub presence: Option<String>,
     pub of: usize,
 }
 
@@ -235,7 +237,13 @@ impl Emitter<'_> {
                 let Some(record) = self.records.get(name.as_str()) else {
                     return invalid(format!("unknown interop record {name}"));
                 };
-                if record.len() != fields.len()
+                let flags: std::collections::HashSet<_> =
+                    fields.iter().filter_map(|f| f.presence.as_ref()).collect();
+                if record.len() != fields.len() + flags.len()
+                    || record
+                        .iter()
+                        .skip(fields.len())
+                        .any(|(f, _)| f.ty != Scalar::Bool || !flags.contains(&f.name))
                     || record.iter().zip(fields).any(|((field, _), declared)| {
                         field.name != declared.name
                             || self
@@ -403,11 +411,6 @@ impl Emitter<'_> {
             self.js_scalar(index)?;
             out.push_str(&self.type_items(index)?);
         }
-        writeln!(
-            out,
-            "\nfn __tsr_js_error(thrown: {THROWN}) -> self::__tsr_error::Error {{\n    self::__tsr_error::Error {{ name: thrown.name, message: thrown.message, value: ::core::option::Option::None }}\n}}\n\nfn __tsr_js_thrown(error: self::__tsr_error::Error) -> {THROWN} {{\n    {THROWN} {{ name: error.name, message: error.message }}\n}}"
-        )
-        .expect("writing to a String");
         for function in &interop.functions {
             out.push_str(&self.wrapper(function)?);
         }
@@ -562,7 +565,7 @@ impl Emitter<'_> {
                     .expect("a function type is callable");
                 let call = format!("function({})", pass.join(", "));
                 let call = if error.is_some() {
-                    format!("{call}.map_err(__tsr_js_thrown)?")
+                    format!("{call}?")
                 } else {
                     call
                 };
@@ -596,10 +599,7 @@ impl Emitter<'_> {
                     format!("a{position}")
                 });
             }
-            let call = format!(
-                "(function.0)({}).map_err(__tsr_js_thrown)?",
-                pass.join(", ")
-            );
+            let call = format!("(function.0)({})?", pass.join(", "));
             let (bind, back) = if result_ty == Scalar::Void {
                 (format!("{call};"), format!("{VALUE}::Undefined"))
             } else {
@@ -651,7 +651,13 @@ impl Emitter<'_> {
                     .iter()
                     .zip(record)
                     .map(|(field, (_, emitted))| {
-                        if field.optional {
+                        if let Some(bit) = &field.presence {
+                            let flag = &record.iter().find(|(f, _)| f.name == *bit).expect("validated presence").1;
+                            format!(
+                                "({:?}, if value.{flag} {{ __tsr_js_to_{}(&value.{emitted}) }} else {{ {VALUE}::Absent }})",
+                                field.name, field.of
+                            )
+                        } else if field.optional {
                             format!(
                                 "({:?}, match &value.{emitted} {{ ::core::option::Option::None => {VALUE}::Absent, _ => __tsr_js_to_{}(&value.{emitted}) }})",
                                 field.name, field.of
@@ -747,7 +753,7 @@ impl Emitter<'_> {
                     .iter()
                     .map(|member| {
                         let variant =
-                            Scalar::union_variant(self.js_scalar(*member)?).ok_or_else(|| {
+                            ty.union_variant(self.js_scalar(*member)?).ok_or_else(|| {
                                 crate::CompileError::InvalidIr("interop union member".into())
                             })?;
                         Ok(format!(
@@ -791,18 +797,24 @@ impl Emitter<'_> {
             ),
             JsType::Record { name, fields } => {
                 let record = &self.records[name.as_str()];
-                let parts = fields
-                    .iter()
-                    .zip(record)
-                    .map(|(field, (_, emitted))| {
-                        format!(
-                            "{emitted}: __tsr_js_from_{}(items.next().map_or({VALUE}::Absent, |(_, value)| value))?",
-                            field.of
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                let mut parts = Vec::new();
+                let mut reads = String::new();
+                for (i, (field, (_, emitted))) in fields.iter().zip(record).enumerate() {
+                    reads.push_str(&format!(
+                        "let v{i} = items.next().map_or({VALUE}::Absent, |(_, value)| value); "
+                    ));
+                    if let Some(bit) = &field.presence {
+                        let flag = &record
+                            .iter()
+                            .find(|(f, _)| f.name == *bit)
+                            .expect("validated presence")
+                            .1;
+                        parts.push(format!("{flag}: !matches!(v{i}, {VALUE}::Absent)"));
+                    }
+                    parts.push(format!("{emitted}: __tsr_js_from_{}(v{i})?", field.of));
+                }
                 format!(
-                    "match value {{ {VALUE}::Record(items) => {{ let mut items = items.into_iter(); ::core::result::Result::Ok({name} {{ {} }}) }} _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}",
+                    "match value {{ {VALUE}::Record(items) => {{ let mut items = items.into_iter(); {reads}::core::result::Result::Ok({name} {{ {} }}) }} _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}",
                     parts.join(", ")
                 )
             }
@@ -830,10 +842,10 @@ impl Emitter<'_> {
                 let value = if self.js_scalar(*of)? == Scalar::Void {
                     "{ let _ = value; ::core::result::Result::Ok(()) }".to_owned()
                 } else {
-                    format!("__tsr_js_from_{of}(value).map_err(__tsr_js_error)")
+                    format!("__tsr_js_from_{of}(value)")
                 };
                 format!(
-                    "match value {{ {VALUE}::Promise(id) => {{ let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome {{ ::core::result::Result::Ok(value) => {value}, ::core::result::Result::Err(thrown) => ::core::result::Result::Err(__tsr_js_error(thrown)) }}))); ::core::result::Result::Ok(promise) }} _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+                    "match value {{ {VALUE}::Promise(id) => {{ let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome {{ ::core::result::Result::Ok(value) => {value}, ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }}))); ::core::result::Result::Ok(promise) }} _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
                 )
             }
             JsType::Typed { .. } => {
@@ -875,10 +887,9 @@ impl Emitter<'_> {
                 let path = union_path(ty);
                 let mut arms = Vec::new();
                 for (index, member) in members.iter().enumerate() {
-                    let variant =
-                        Scalar::union_variant(self.js_scalar(*member)?).ok_or_else(|| {
-                            crate::CompileError::InvalidIr("interop union member".into())
-                        })?;
+                    let variant = ty.union_variant(self.js_scalar(*member)?).ok_or_else(|| {
+                        crate::CompileError::InvalidIr("interop union member".into())
+                    })?;
                     arms.push(format!(
                         "{index} => __tsr_js_from_{member}(*value).map({path}::{variant})"
                     ));
@@ -945,10 +956,7 @@ impl Emitter<'_> {
         let convert = if result == Scalar::Void {
             "let _ = value;\n    ::core::result::Result::Ok(())".to_owned()
         } else {
-            format!(
-                "__tsr_js_from_{}(value).map_err(__tsr_js_error)",
-                function.result
-            )
+            format!("__tsr_js_from_{}(value)", function.result)
         };
         let result_type = if result == Scalar::Void {
             "()".to_owned()
@@ -956,7 +964,7 @@ impl Emitter<'_> {
             result.to_string()
         };
         Ok(format!(
-            "\n/// {label}\nfn __tsr_js_{name}({params}) -> ::core::result::Result<{result_type}, self::__tsr_error::Error> {{\n    self::__tsr_js::start(&__TSR_JS_BUNDLE);\n    let op = self::__tsr_js::Op {{ entry: {entry}, kind: self::__tsr_js::Kind::{kind}, path: &[{path}], member: {member:?}, receiver: {receiver}, result: &__TSR_JS_TY_{result_index}, label: {label:?}, spreads: &[{spread}] }};\n    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![{values}], &mut [{callbacks}]).map_err(__tsr_js_error)?;\n    {convert}\n}}\n",
+            "\n/// {label}\nfn __tsr_js_{name}({params}) -> ::core::result::Result<{result_type}, self::__tsr_error::Error> {{\n    self::__tsr_js::start(&__TSR_JS_BUNDLE);\n    let op = self::__tsr_js::Op {{ entry: {entry}, kind: self::__tsr_js::Kind::{kind}, path: &[{path}], member: {member:?}, receiver: {receiver}, result: &__TSR_JS_TY_{result_index}, label: {label:?}, spreads: &[{spread}] }};\n    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![{values}], &mut [{callbacks}])?;\n    {convert}\n}}\n",
             label = function.label,
             name = function.name,
             params = params.join(", "),
@@ -1026,7 +1034,7 @@ fn raw_string(text: &str) -> String {
 fn dyn_to_js() -> String {
     let dynamic = super::dynamic::MODULE;
     format!(
-        "fn convert(value: &{dynamic}::Value, seen: &mut ::std::vec::Vec<usize>) -> {VALUE} {{\n        let entries = |at: usize, seen: &mut ::std::vec::Vec<usize>| {{\n            if seen.contains(&at) {{\n                ::std::panic!(\"a cyclic dynamically typed value cannot be copied to JavaScript\");\n            }}\n            seen.push(at);\n            let entries = value.entries().unwrap_or_default().into_iter().map(|(key, item)| (key, convert(&item, seen))).collect::<::std::vec::Vec<_>>();\n            seen.pop();\n            entries\n        }};\n        match value {{\n            {dynamic}::Value::Undefined => {VALUE}::Undefined,\n            {dynamic}::Value::Null => {VALUE}::Null,\n            {dynamic}::Value::Bool(value) => {VALUE}::Bool(*value),\n            {dynamic}::Value::Number(value) => {VALUE}::Number(*value),\n            {dynamic}::Value::Text(units) => {VALUE}::String(units.clone()),\n            {dynamic}::Value::Array(items) => {{\n                let at = ::std::sync::Arc::as_ptr(items) as usize;\n                if seen.contains(&at) {{\n                    ::std::panic!(\"a cyclic dynamically typed value cannot be copied to JavaScript\");\n                }}\n                seen.push(at);\n                let mut list = ::std::vec::Vec::new();\n                for index in 0..value.walk_length() {{\n                    let ::core::option::Option::Some(item) = value.visit(index) else {{\n                        ::std::panic!(\"a dynamically typed array with holes cannot be copied to JavaScript\");\n                    }};\n                    list.push(convert(&item, seen));\n                }}\n                seen.pop();\n                {VALUE}::Array(list)\n            }}\n            {dynamic}::Value::Object(object) => {VALUE}::Dict(entries(::std::sync::Arc::as_ptr(object) as usize, seen)),\n            {dynamic}::Value::Function(_) => ::std::panic!(\"a built-in function read from a dynamically typed value cannot be copied to JavaScript\"),\n        }}\n    }}\n    convert(value, &mut ::std::vec::Vec::new())"
+        "fn convert(value: &{dynamic}::Value, seen: &mut ::std::vec::Vec<usize>) -> {VALUE} {{\n        let entries = |at: usize, seen: &mut ::std::vec::Vec<usize>| {{\n            if seen.contains(&at) {{\n                ::std::panic!(\"a cyclic dynamically typed value cannot be copied to JavaScript\");\n            }}\n            seen.push(at);\n            let entries = value.entries().unwrap_or_default().into_iter().map(|(key, item)| (key, convert(&item, seen))).collect::<::std::vec::Vec<_>>();\n            seen.pop();\n            entries\n        }};\n        match value {{\n            {dynamic}::Value::Undefined => {VALUE}::Undefined,\n            {dynamic}::Value::Null => {VALUE}::Null,\n            {dynamic}::Value::Bool(value) => {VALUE}::Bool(*value),\n            {dynamic}::Value::Number(value) => {VALUE}::Number(*value),\n            {dynamic}::Value::Text(units) => {VALUE}::String(units.clone()),\n            {dynamic}::Value::Array(items) => {{\n                let at = ::std::sync::Arc::as_ptr(items) as usize;\n                if seen.contains(&at) {{\n                    ::std::panic!(\"a cyclic dynamically typed value cannot be copied to JavaScript\");\n                }}\n                seen.push(at);\n                let mut list = ::std::vec::Vec::new();\n                for index in 0..value.walk_length() {{\n                    let ::core::option::Option::Some(item) = value.visit(index) else {{\n                        ::std::panic!(\"a dynamically typed array with holes cannot be copied to JavaScript\");\n                    }};\n                    list.push(convert(&item, seen));\n                }}\n                seen.pop();\n                {VALUE}::Array(list)\n            }}\n            {dynamic}::Value::Object(object) => {VALUE}::Dict(entries(::std::sync::Arc::as_ptr(object) as usize, seen)),\n            {dynamic}::Value::Reason(reason) => {VALUE}::Reason(reason.clone()),\n            {dynamic}::Value::Function(_) => ::std::panic!(\"a built-in function read from a dynamically typed value cannot be copied to JavaScript\"),\n        }}\n    }}\n    convert(value, &mut ::std::vec::Vec::new())"
     )
 }
 

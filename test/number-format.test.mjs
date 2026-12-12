@@ -79,11 +79,29 @@ test('Number formatting methods match V8', async t => {
   await compareStrings(t, SOURCE, ['fixed', 'exponential', 'precision', 'computed', 'radix']);
 });
 
-test('Number formatting with possible RangeErrors inside try fails at conversion', async t => {
+test('computed number formatting errors propagate through calls like Node', async t => {
+  await compareStrings(t, `
+function radix(n: number, d: number): string { return n.toString(d); }
+function fixed(n: number, d: number): string { return n.toFixed(d); }
+export function errors(): string {
+  let out = '';
+  for (const n of [12.375, NaN, Infinity, -Infinity]) {
+    for (const d of [-Infinity, -1, -0.75, NaN, 0, 1, 2.9, 10.5, 36.8, 37, 100, 101, Infinity]) {
+      try { out += radix(n, d); } catch (e) { out += String(e instanceof RangeError) + String(e); }
+      try { out += fixed(n, d); } catch (e) { out += String(e); }
+      try { out += n.toExponential(d); } catch (e) { out += String(e); }
+      try { out += n.toPrecision(d); } catch (e) { out += String(e); }
+    }
+    try { out += n.toPrecision(0); } catch (e) { out += String(e); }
+    out += n.toString(undefined);
+  }
+  return out;
+}
+`, ['errors']);
+});
+
+test('number formatting rejects nonnumeric arguments', async t => {
   await rejects(t, [
-    ['toFixed with computed digits', 'export function f(x: number, d: number): string { try { return x.toFixed(d); } catch { return ""; } }\n', /toFixed with digits not a literal in range inside a try block/u],
-    ['toPrecision of zero', 'export function f(x: number): string { try { return x.toPrecision(0); } catch { return ""; } }\n', /toPrecision with digits/u],
-    ['toString with computed radix', 'export function f(x: number, r: number): string { try { return x.toString(r); } catch { return ""; } }\n', /computed radix inside a try block/u],
     ['toFixed of a string', '// @ts-expect-error\nexport function f(x: number): string { return x.toFixed("2"); }\n', /toFixed requires a numeric argument/u],
   ]);
 });

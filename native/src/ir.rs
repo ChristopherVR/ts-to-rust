@@ -24,6 +24,9 @@ pub(crate) struct Module {
     /// callbacks run (see `__tsr_async::run`).
     #[serde(default)]
     pub commonjs: bool,
+    /// Plain objects or arrays can reach a catch binding.
+    #[serde(default)]
+    pub datareasons: bool,
     /// The record shapes `JSON.stringify` writes, named by `JsonShape::Ref`.
     #[serde(default)]
     pub json: Vec<JsonShape>,
@@ -98,6 +101,9 @@ pub(crate) struct JsonField {
     /// becomes a dynamic object (else it is missing). `JSON.stringify` skips it either way.
     #[serde(default)]
     pub present: bool,
+    /// Record boolean tracking presence when both states are possible.
+    #[serde(default)]
+    pub presence: Option<String>,
 }
 
 /// A class. Every class of one hierarchy shares the handle type of its root (`class<Root>`);
@@ -132,6 +138,8 @@ pub(crate) enum Target {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Mutation {
+    /// A field assignment whose value is used by the enclosing expression.
+    Assign,
     /// `array.push(value)`.
     Push,
     /// `map.set(key, value)`.
@@ -156,8 +164,10 @@ pub(crate) enum Mutation {
     PushLength,
     /// `array.pop()`: the last element, or `undefined` when empty.
     Pop,
+    PopNullable,
     /// `array.shift()`: the first element, or `undefined` when empty.
     Shift,
+    ShiftNullable,
     /// `array.unshift(values...)`: the new length.
     Unshift,
     /// `array.splice(start, deleteCount?, items...)` (the arguments are the start, whether a
@@ -308,6 +318,8 @@ pub(crate) enum NullishOp {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum UnionOp {
+    /// The length shared by strings, ordinary arrays and byte containers.
+    Length,
     /// A member value (`type` is its member type's union) as the union `type`.
     Wrap,
     /// The member value of type `type` that TypeScript narrowed the union to (or that a type
@@ -332,6 +344,7 @@ pub(crate) enum CallbackOp {
     Some,
     Every,
     Find,
+    FindNullable,
     FindIndex,
     Reduce,
     FlatMap,
@@ -468,6 +481,8 @@ pub(crate) enum SymbolOp {
     Text,
     /// `Symbol.for(key)`: the registered symbol for the key, made on first use.
     For,
+    /// A built-in symbol, identified by its standard description.
+    WellKnown,
     /// `Symbol.keyFor(symbol)`: the key of a registered symbol, or `undefined`.
     KeyFor,
 }
@@ -500,6 +515,48 @@ pub(crate) enum WeakOp {
     Unregister,
 }
 
+/// The numeric fields in a resolved English Date format.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DateField {
+    Year,
+    Month,
+    Day,
+    H11,
+    H12,
+    H23,
+    H24,
+    Minute,
+    Second,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum DatePart {
+    Literal { value: String },
+    Number { field: DateField, two: bool },
+    Fraction { digits: u8 },
+    Month { names: Box<[String; 12]> },
+    Weekday { names: Box<[String; 7]> },
+    Era { names: [String; 2] },
+    Period { names: [String; 2] },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum DateZone {
+    Local,
+    Fixed { minutes: i16 },
+    Named { id: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DateFormat {
+    pub zone: DateZone,
+    pub parts: Vec<DatePart>,
+}
+
 /// `Date` operations; the local-time ones read the host time zone
 /// (`native/src/host/localtime.rs`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -517,6 +574,7 @@ pub(crate) enum DateOp {
     NewTime,
     /// `new Date(date)`.
     NewCopy,
+    NewCopyInitial,
     /// `new Date(text)`.
     NewParse,
     /// `getTime()` and `valueOf()`.
@@ -539,6 +597,11 @@ pub(crate) enum DateOp {
     SetUtcMilliseconds,
     ToIsoString,
     ToUtcString,
+    ToJson,
+    /// Receiver with a resolved time zone and format parts.
+    ToLocaleString,
+    ToLocaleDateString,
+    ToLocaleTimeString,
     /// `new Date(year, month, ...)` in local time.
     NewLocal,
     GetYear,
@@ -560,6 +623,8 @@ pub(crate) enum DateOp {
     SetSeconds,
     SetMilliseconds,
     ToDateString,
+    ToTimeString,
+    ToString,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -663,6 +728,9 @@ pub(crate) struct Field {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Scalar,
+    /// A synthetic class's insertion rank, updated under the field's lock.
+    #[serde(default)]
+    pub presence: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -840,6 +908,8 @@ pub(crate) enum Expr {
         little: Box<Expr>,
         width: usize,
         signed: bool,
+        #[serde(default)]
+        bigint: bool,
         /// `getFloat32` / `getFloat64`.
         #[serde(default)]
         float: bool,
@@ -935,6 +1005,8 @@ pub(crate) enum Expr {
     ArrayAt {
         input: Box<Expr>,
         index: Box<Expr>,
+        #[serde(default)]
+        nullable: bool,
         /// `items.at(index)`: an integer index (truncated, NaN is 0), negative from the end.
         #[serde(default)]
         relative: bool,
@@ -948,12 +1020,11 @@ pub(crate) enum Expr {
     Unwrap {
         value: Box<Expr>,
     },
-    /// The defined value of an optional, else a throw of the built-in error `name` (`x!.f`
+    /// The defined value of an optional, else a throw of the given error (`x!.f`
     /// inside a `try` block with a `catch` clause: JavaScript's TypeError reading `f`).
     Expect {
         value: Box<Expr>,
-        name: String,
-        message: Box<Expr>,
+        error: Box<Expr>,
     },
     /// `undefined` where an optional of `type` is expected; `annotated` names the type in
     /// the Rust code, for a value whose use does not fix it.
@@ -1150,6 +1221,8 @@ pub(crate) enum Expr {
     DictGet {
         input: Box<Expr>,
         key: Box<Expr>,
+        #[serde(default)]
+        nullable: bool,
     },
     /// `Object.keys(dict)`.
     DictKeys {
@@ -1186,6 +1259,8 @@ pub(crate) enum Expr {
     MapGet {
         input: Box<Expr>,
         key: Box<Expr>,
+        #[serde(default)]
+        nullable: bool,
     },
     /// `map.has(key)` / `set.has(value)`.
     MapHas {
@@ -1217,6 +1292,8 @@ pub(crate) enum Expr {
         op: String,
         input: Box<Expr>,
         needle: Box<Expr>,
+        #[serde(default)]
+        start: Option<Box<Expr>>,
     },
     /// `[...bytes]` or `Array.from(bytes)` of a typed array: a fresh number array.
     TypedToArray {
@@ -1234,6 +1311,9 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
         parts: Vec<Expr>,
+        /// Stable insertion ranks for enumeration of mutable records.
+        #[serde(default)]
+        order: Vec<Expr>,
     },
     /// `input?.rest`: when `input` is defined, `then` with `name` bound to its value.
     OptionalChain {
@@ -1263,6 +1343,8 @@ pub(crate) enum Expr {
     DateCall {
         op: DateOp,
         args: Vec<Expr>,
+        #[serde(default)]
+        format: Option<Box<DateFormat>>,
     },
     /// An operation on dynamically typed values (see `DynOp`).
     Dyn {
@@ -1308,6 +1390,8 @@ pub(crate) enum Expr {
     /// `items.pop()` on an owned local or a parameter the function changes.
     ArrayPop {
         name: String,
+        #[serde(default)]
+        nullable: bool,
     },
     /// `items.splice(start?, count?, ...items)` on an owned local or a parameter the function
     /// changes: the removed elements.
@@ -1383,6 +1467,10 @@ pub(crate) enum Expr {
         name: String,
         part: CaughtPart,
     },
+    ErrorPart {
+        value: Box<Expr>,
+        part: CaughtPart,
+    },
     /// `error instanceof X` of the catch binding `name`: a class extending `Error`, or a
     /// built-in error constructor other than `Error` itself.
     CaughtIs {
@@ -1431,7 +1519,7 @@ pub(crate) enum Expr {
     TypedAt {
         input: Box<Expr>,
         index: Box<Expr>,
-        /// A Float32Array or Float64Array: its elements are not integers of a range.
+        /// A floating-point typed array: its elements are not integers of a range.
         #[serde(default)]
         float: bool,
     },
@@ -1494,6 +1582,10 @@ pub(crate) enum Expr {
         #[serde(default)]
         value: Option<Box<Expr>>,
     },
+    /// The shared resolving functions of a Promise.withResolvers capability.
+    ResolverOf {
+        value: Box<Expr>,
+    },
     /// `Promise.resolve(value)`.
     PromiseOf {
         value: Box<Expr>,
@@ -1517,10 +1609,21 @@ pub(crate) enum Expr {
     ErrorObject {
         value: Box<Expr>,
     },
+    /// A primitive rejection reason. A void value is undefined, or null with `null`.
+    PrimitiveReason {
+        value: Box<Expr>,
+        #[serde(default)]
+        null: bool,
+    },
     /// `new Promise((resolve, reject) => { body })`: the body runs at once.
     PromiseNew {
         #[serde(rename = "type")]
         ty: Scalar,
+        #[serde(default)]
+        thenable: Option<bool>,
+        /// The first let evaluates a then getter before the invocation job.
+        #[serde(default)]
+        getter: bool,
         #[serde(default)]
         resolve: Option<String>,
         #[serde(default)]
@@ -1533,6 +1636,11 @@ pub(crate) enum Expr {
         reject: bool,
         #[serde(default)]
         value: Option<Box<Expr>>,
+    },
+    /// Promise.try invokes the callback before returning its promise.
+    PromiseTry {
+        callback: Box<Expr>,
+        args: Vec<Expr>,
     },
     /// `promise.then(fulfilled, rejected)` (and `.catch(rejected)`), with `Detached` callbacks.
     PromiseThen {
@@ -1558,6 +1666,8 @@ pub(crate) enum Expr {
     },
     /// `Promise.all([a, b])` of promises of different types: a tuple.
     PromiseAllTuple {
+        #[serde(default)]
+        settled: bool,
         #[serde(rename = "type")]
         ty: Scalar,
         items: Vec<Expr>,
@@ -1576,14 +1686,16 @@ pub(crate) enum Expr {
         #[serde(default)]
         tick: bool,
     },
-    /// `setTimeout(callback, delay)`, or with `repeat` `setInterval(callback, delay)`: the
+    /// `setTimeout(callback, delay, ...args)`, or with `repeat` `setInterval(callback, delay, ...args)`: the
     /// timer's id.
     SetTimeout {
         callback: Box<Expr>,
         delay: Box<Expr>,
         #[serde(default)]
+        args: Vec<Expr>,
+        #[serde(default)]
         repeat: bool,
-        /// `setImmediate(callback)` (no delay): the loop's check phase.
+        /// `setImmediate(callback, ...args)` (no delay): the loop's check phase.
         #[serde(default)]
         immediate: bool,
     },
@@ -1693,6 +1805,10 @@ pub(crate) enum Expr {
     CallFunc {
         callee: Box<Expr>,
         args: Vec<Expr>,
+        /// Optional dictionary lookup. Evaluate the arguments before raising
+        /// a TypeError if the lookup did not yield a callable.
+        #[serde(default)]
+        missing: Option<String>,
     },
     /// An owned function value lent to a function-typed parameter for one call.
     Lend {
@@ -1737,6 +1853,8 @@ pub(crate) enum Expr {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Combinator {
     All,
+    #[serde(rename = "allSettled")]
+    AllSettled,
     Race,
     Any,
 }
@@ -1764,8 +1882,21 @@ pub(crate) struct DetachedParam {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CaughtPart {
+    Data,
+    DataText,
+    ImplicitText,
+    Bigint,
+    Symbol,
     Message,
     Name,
+    MaybeMessage,
+    MaybeName,
+    SafeMessage,
+    SafeName,
+    Typeof,
+    IsError,
+    Number,
+    Boolean,
     /// `Error.prototype.toString`.
     Text,
 }
@@ -1908,13 +2039,8 @@ pub(crate) enum Stmt {
         name: String,
         mutable: bool,
     },
-    /// `throw new Error(message)` and the other built-in error constructors.
+    /// Thrown values use the same representation as promise rejection reasons.
     Throw {
-        name: String,
-        message: Expr,
-    },
-    /// `throw value` of an instance of a class extending `Error`.
-    ThrowObject {
         value: Expr,
     },
     /// `target = value` for an object field or a static field.

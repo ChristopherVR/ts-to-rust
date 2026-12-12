@@ -119,8 +119,18 @@ export function legacy(): string {
   const out: number[] = [];
   const d = new Date(NaN);
   for (const y of [99.5, 0, -0.5, 100, NaN, 2024, -1]) {
-    // @ts-expect-error TypeScript omits the legacy year methods.
     out.push(d.setYear(y), d.getYear(), d.getTime());
   }
   return out.join(',');
+}
+
+export function localized(): string {
+  const out: string[] = [];
+  for (const time of [NaN, -8.64e15, 8.64e15, -1, 0, 43200000, Date.parse('0000-01-01'), Date.parse('0099-01-01'),
+    Date.UTC(2024, 2, 10, 6, 59, 59), Date.UTC(2024, 2, 10, 7), Date.UTC(2024, 10, 3, 6)]) {
+    const d = new Date(time);
+    out.push(d.toLocaleString('en-US'), d.toLocaleDateString('en-US'), d.toLocaleTimeString('en-US'),
+      d.toLocaleString('en-GB'), d.toLocaleDateString('en-GB'), d.toLocaleTimeString('en-GB'));
+  }
+  return out.join('|');
 }

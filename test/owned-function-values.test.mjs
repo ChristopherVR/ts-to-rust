@@ -1,6 +1,34 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('dictionary handlers retain captures and evaluate keys and arguments in order', async t => {
+  await compareStrings(t, `
+type Handler = (input: number) => number;
+class Trace {
+  log = '';
+  key(label: string, value: string): string { this.log += label; return value; }
+  input(): number { this.log += 'i'; return 3; }
+}
+function dispatch(row: string, column: string): string {
+  const trace = new Trace();
+  let offset = 2;
+  const handlers: Record<string, Record<string, Handler>> = {
+    math: { add: x => x + offset }
+  };
+  offset = 5;
+  try {
+    const result = handlers[trace.key('r', row)]![trace.key('c', column)]!(trace.input());
+    return trace.log + result;
+  } catch (e) {
+    return trace.log + (e instanceof TypeError ? 'TypeError' : 'other');
+  }
+}
+export function handlers(): string {
+  return [dispatch('math', 'add'), dispatch('math', 'absent'), dispatch('absent', 'add')].join('/');
+}
+`, ['handlers']);
+});
+
 // Owned function values (`Arc<dyn Fn>`): stored in fields and records, returned, defaulted with
 // `||`, lent to function-typed parameters, and called through `?.()`. Locals a closure shares
 // with its function (changed by either while both can see it) live in shared cells.
@@ -155,11 +183,41 @@ export function between(): string {
 `, ['returned', 'shared', 'between']);
 });
 
+test('interface properties read live callbacks and destructuring saves the selected function', async t => {
+  await compareStrings(t, `
+type Reader = (n:number)=>number;
+interface Service { read: Reader }
+class ServiceImpl {
+  constructor(public n:number) {}
+  get read():Reader { const seen = this.n++; return n => n + seen; }
+}
+class Wrapper { read: Reader = n => n * 3; }
+function call(s: Service):string {
+  const first = s.read;
+  const { read } = s;
+  return [first(3),read(3),s.read(3),first(3)].join(',');
+}
+export function main():string {
+  const source = new ServiceImpl(7);
+  return [call(source),call(new Wrapper()),call({read: n=>n+4}), String(source.n)].join(':');
+}
+`, ['main']);
+});
+
+test('local arrows return closures accepting callbacks', async t => {
+  await compareStrings(t, `
+export function main(): string {
+  const f = (n: number) => (g: (x: number) => number) => g(n);
+  const first = f(3);
+  const second = f(8);
+  return String(f(1)(x => x)) + '/' + first(x => x * 2) + '/' + second(x => x + 2);
+}
+`, ['main']);
+});
+
 test('function values fail closed where identity or ownership would differ', async t => {
   await rejects(t, [
     ['comparing function values', 'function inc(x: number): number { return x + 1; }\nclass A { f: (x: number) => number = inc; }\nexport function main(): string { const a = new A(); return String(a.f === inc); }\n',
       /comparing function values is unsupported/u],
-    ['a returned closure taking a function', 'export function main(): string { const f = (n: number) => (g: (x: number) => number) => g(n); return String(f(1)(x => x)); }\n',
-      /unsupported function type/u],
   ]);
 });

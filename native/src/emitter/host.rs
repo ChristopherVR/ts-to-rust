@@ -78,6 +78,14 @@ fn decoder() -> Scalar {
     Scalar::host(Host::TextDecoder)
 }
 
+fn buffer() -> Scalar {
+    Scalar::host(Host::Buffer)
+}
+
+fn buffers() -> Scalar {
+    Scalar::array(buffer()).expect("an array of buffers")
+}
+
 fn boolean() -> Scalar {
     Scalar::Bool
 }
@@ -153,6 +161,7 @@ fn bytes() -> Scalar {
 const BASE64: &str = "__tsr_host_base64";
 const CRYPTO: &str = "__tsr_host_crypto";
 const BUFFER: &str = "__tsr_host_buffer";
+const NODE_BUFFER: &str = "__tsr_host_node_buffer";
 const URI: &str = "__tsr_host_uri";
 const ENCODING: &str = "__tsr_host_encoding";
 const TIME: &str = "__tsr_host_time";
@@ -176,6 +185,7 @@ type FragmentCrates = (Option<&'static str>, &'static [&'static str]);
 const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (BASE64, include_str!("../host/base64.rs"), &[]),
     (BUFFER, include_str!("../host/buffer.rs"), &[]),
+    (NODE_BUFFER, include_str!("../host/node_buffer.rs"), &[]),
     (URI, include_str!("../host/uri.rs"), &[]),
     (ENCODING, include_str!("../host/encoding.rs"), &[]),
     (TIME, include_str!("../host/time.rs"), &[]),
@@ -201,14 +211,21 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     ),
     (
         LOCALTIME,
-        include_str!("../host/localtime.rs"),
-        &[(
-            None,
-            &[
-                r#"jiff = { version = "=0.2.22", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }"#,
-                r#"jiff-tzdb = "=0.1.5""#,
-            ],
-        )],
+        concat!(
+            include_str!("../host/localtime.rs"),
+            "\n",
+            include_str!("../host/date_names.rs")
+        ),
+        &[
+            (
+                None,
+                &[
+                    r#"jiff = { version = "=0.2.22", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }"#,
+                    r#"jiff-tzdb = "=0.1.5""#,
+                ],
+            ),
+            (Some("host_date_text"), &[r#"current_locale = "=0.1.1""#]),
+        ],
     ),
     (
         CRYPTO,
@@ -875,6 +892,33 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "textDecoderKnown",
+        ENCODING,
+        "known_decoder",
+        None,
+        [Text, Bool, Bool],
+        Returns::Type(decoder),
+        false
+    ),
+    op!(
+        "textDecodeChunk",
+        ENCODING,
+        "decode_chunk",
+        None,
+        [Value(decoder), Bytes, Bool],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "textDecodeEmpty",
+        ENCODING,
+        "decode_empty",
+        None,
+        [Value(decoder), Bool],
+        Returns::Type(text),
+        true
+    ),
+    op!(
         "textDecode",
         ENCODING,
         "decode",
@@ -972,6 +1016,177 @@ const OPS: &[Op] = &[
         [Text],
         Returns::Type(text),
         true
+    ),
+    op!(
+        "buffer.alloc",
+        NODE_BUFFER,
+        "alloc",
+        None,
+        [Number],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "buffer.allocNumber",
+        NODE_BUFFER,
+        "alloc_number",
+        None,
+        [Number, Number],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "buffer.allocText",
+        NODE_BUFFER,
+        "alloc_text",
+        None,
+        [Number, Text, Text],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "buffer.allocBuffer",
+        NODE_BUFFER,
+        "alloc_buffer",
+        None,
+        [Number, Value(buffer)],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "buffer.concat",
+        NODE_BUFFER,
+        "concat",
+        None,
+        [Value(buffers)],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "buffer.concatLength",
+        NODE_BUFFER,
+        "concat_length",
+        None,
+        [Value(buffers), Number],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "buffer.byteLength",
+        NODE_BUFFER,
+        "byte_length",
+        None,
+        [Text, Text],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "buffer.fromText",
+        NODE_BUFFER,
+        "from_text",
+        None,
+        [Text, Text],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "buffer.fromBytes",
+        NODE_BUFFER,
+        "from_bytes",
+        None,
+        [Value(bytes)],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "buffer.fromBytesWithEncoding",
+        NODE_BUFFER,
+        "from_bytes_with_encoding",
+        None,
+        [Value(bytes), Text],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "buffer.bytes",
+        NODE_BUFFER,
+        "bytes",
+        None,
+        [Value(buffer)],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "buffer.length",
+        NODE_BUFFER,
+        "length",
+        None,
+        [Value(buffer)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "buffer.optionalGet",
+        NODE_BUFFER,
+        "optional_get",
+        None,
+        [Value(buffer), Number],
+        Returns::Type(optional_number),
+        false
+    ),
+    op!(
+        "buffer.set",
+        NODE_BUFFER,
+        "set",
+        None,
+        [Value(buffer), Number, Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "buffer.slice",
+        NODE_BUFFER,
+        "slice",
+        None,
+        [Value(buffer), Number, Number],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "buffer.string",
+        NODE_BUFFER,
+        "string",
+        None,
+        [Value(buffer), Text, Number, Number],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "buffer.validEncoding",
+        NODE_BUFFER,
+        "valid_encoding",
+        None,
+        [Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "buffer.isBuffer",
+        NODE_BUFFER,
+        "is_buffer",
+        None,
+        [Value(buffer)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "buffer.isBytes",
+        NODE_BUFFER,
+        "is_bytes",
+        None,
+        [Value(bytes)],
+        Returns::Type(boolean),
+        false
     ),
     op!(
         "bufferFrom",

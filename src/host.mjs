@@ -18,6 +18,8 @@ const K = ts.SyntaxKind;
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
+  ['Buffer', { type: 'host<buffer>', members: { length: 'number', byteLength: 'number',
+    slice: 'function', subarray: 'function', toString: 'function' } }],
   ['Crypto', { type: 'host<crypto>', members: { subtle: 'object', getRandomValues: 'function', randomUUID: 'function' } }],
   ['SubtleCrypto', { type: 'host<subtle>', members: { digest: 'function', importKey: 'function', encrypt: 'function',
     decrypt: 'function', sign: 'function', verify: 'function' } }],
@@ -39,6 +41,7 @@ const HOST_TYPES = new Map([
 ]);
 // Host globals and their `typeof`; objects name their interface in HOST_TYPES.
 const HOST_GLOBALS = new Map([
+  ['Buffer', { typeof: 'function' }],
   ['crypto', { typeof: 'object', interface: 'Crypto' }],
   ['atob', { typeof: 'function' }],
   ['btoa', { typeof: 'function' }],
@@ -76,7 +79,8 @@ const TYPED = new Map([['Uint8Array', 'typed<u8>'], ['Uint32Array', 'typed<u32>'
 // The Node.js built-in modules the layer provides, and the declarations of them it adds to a
 // program without `@types/node` (they declare only the supported functions).
 const PATH_MODULES = new Set(['node:path', 'path', 'node:path/posix', 'path/posix', 'node:path/win32', 'path/win32']);
-const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', 'node:url', 'url', ...PATH_MODULES]);
+const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', 'node:url', 'url',
+  'buffer', 'node:buffer', ...PATH_MODULES]);
 // The functions and constants of `node:path` the layer provides.
 const PATH_FUNCTIONS = new Set(['join', 'resolve', 'normalize', 'isAbsolute', 'relative', 'dirname', 'basename', 'extname',
   'parse', 'format', 'toNamespacedPath']);
@@ -86,20 +90,36 @@ const PATH_PARTS = ['root', 'dir', 'base', 'ext', 'name'];
 const pathModuleVariant = specifier => specifier.endsWith('/posix') ? 0 : specifier.endsWith('/win32') ? 1 : 2;
 const NODE_DECLARATIONS = fileURLToPath(new URL('./host-node.d.ts', import.meta.url));
 const URL_DECLARATIONS = fileURLToPath(new URL('./host-url.d.ts', import.meta.url));
+const DATE_DECLARATIONS = fileURLToPath(new URL('./host-date.d.ts', import.meta.url));
+export function importMetaField(node) {
+  if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return undefined;
+  const target = ts.skipParentheses(node.expression);
+  if (!ts.isMetaProperty(target) || target.keywordToken !== K.ImportKeyword) return undefined;
+  const key = ts.isPropertyAccessExpression(node) ? node.name : ts.skipParentheses(node.argumentExpression);
+  if (ts.isElementAccessExpression(node) && !ts.isStringLiteralLike(key)) return undefined;
+  return ['url', 'dirname', 'filename', 'resolve'].includes(key.text) ? key.text : undefined;
+}
+
+export function moduleLocationValue(fileName, name) {
+  const file = resolve(fileName);
+  return name === 'url' ? pathToFileURL(file).href : name === 'dirname' ? dirname(file) : file;
+}
+export const isDateDeclarationFile = file => normalized(file.fileName) === normalized(DATE_DECLARATIONS);
 
 export const isHostModule = specifier => HOST_MODULES.has(specifier);
 // Whether a host module is imported only by named imports of its functions (`node:fs`); the
 // others also have default and namespace imports (`import path from 'node:path'`).
 export const namedImportsOnly = specifier => !PATH_MODULES.has(specifier);
 
-// A program's root files: the input, and the layer's Node.js declarations unless the program
+// A program's root files: the input, Date, and the layer's Node.js declarations unless the program
 // has `@types/node`.
 export function hostRoots(input, options) {
   const types = ts.resolveTypeReferenceDirective('node', input, options, ts.sys).resolvedTypeReferenceDirective;
-  if (types) return [input];
+  const roots = [input, DATE_DECLARATIONS];
+  if (types) return roots;
   // The default libraries include the DOM's, which declares the URL classes.
   const dom = !options.noLib && (!options.lib || options.lib.some(lib => /(^|[\\/])lib\.dom\.d\.ts$/iu.test(lib)));
-  return dom ? [input, NODE_DECLARATIONS] : [input, NODE_DECLARATIONS, URL_DECLARATIONS];
+  return dom ? [...roots, NODE_DECLARATIONS] : [...roots, NODE_DECLARATIONS, URL_DECLARATIONS];
 }
 
 const normalized = path => path.replace(/\\/gu, '/');
@@ -121,6 +141,7 @@ export function createHost(ctx) {
   // The host interface a checked type is (by its standard library declaration), if any.
   function hostInterface(type) {
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
+    if (symbol?.name === 'Buffer' && symbol.declarations?.every(decl => isNodeDeclarationFile(decl.getSourceFile()))) return 'Buffer';
     return symbol && HOST_TYPES.has(symbol.name) && libraryDeclared(symbol) ? symbol.name : undefined;
   }
   const isArrayBuffer = type => {
@@ -151,6 +172,7 @@ export function createHost(ctx) {
     node = strip(node);
     while (ts.isNonNullExpression(node)) node = strip(node.expression);
     if (ts.isIdentifier(node)) {
+      if (hostValue(node) === 'Buffer') return 'Buffer';
       return HOST_GLOBALS.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : undefined;
     }
     if (ts.isPropertyAccessExpression(node) && isGlobalThis(strip(node.expression)) && HOST_GLOBALS.has(node.name.text)) {
@@ -162,6 +184,8 @@ export function createHost(ctx) {
   // `typeof` of a chain of names from the global object (`['crypto', 'subtle']`): 'object' or
   // 'function' for host APIs, undefined when the layer does not know the path.
   function typeofPath(names) {
+    if (names[0] === 'Buffer' && names.length === 2
+        && ['alloc', 'from', 'isBuffer', 'isEncoding', 'concat', 'byteLength'].includes(names[1])) return 'function';
     const global = HOST_GLOBALS.get(names[0]);
     if (!global) return undefined;
     let result = global.typeof;
@@ -210,12 +234,14 @@ export function createHost(ctx) {
   }
 
   const host = (op, args, type) => ({ type, ir: { kind: 'host', op, args } });
+  // Snapshot the visible range only at APIs which copy or consume their input.
+  const copyBuffer = value => value.type === 'host<buffer>' ? host('buffer.bytes', [value.ir], 'typed<u8>') : value;
 
   function lower(node, locals, expected, what) {
     // A shorthand property (`{ name: 'AES-CBC', iv }`) names a local.
     let value = ts.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip(node), locals);
     if (expected === 'bytes') {
-      value = ctx.readShared(value, ts.isShorthandPropertyAssignment(node) ? node.name : strip(node));
+      value = copyBuffer(ctx.readShared(value, ts.isShorthandPropertyAssignment(node) ? node.name : strip(node)));
       if (value.type === 'typed<u8>') return ctx.coerce(value, 'bytes', node);
       if (value.type === 'bytes') return value.ir;
       fail(node, `${what} must be a Uint8Array`);
@@ -404,11 +430,26 @@ export function createHost(ctx) {
     return host('textDecoder', [label, flags.fatal, flags.ignoreBOM], 'host<textdecoder>');
   }
 
+  function omittedDecoderArgument(arg) {
+    if (!arg) return true;
+    const value = strip(arg);
+    return ts.isIdentifier(value) && value.text === 'undefined' && !checker.getSymbolAtLocation(value)?.declarations?.length;
+  }
+
   function decoderCall(node, method, receiver, locals) {
     const args = node.arguments;
     if (method === 'decode') {
-      if (args.length !== 1 || ts.isSpreadElement(args[0])) fail(node, 'only one-shot TextDecoder.decode of one Uint8Array is supported');
-      return host('textDecode', [receiver, lower(args[0], locals, 'bytes', 'TextDecoder input')], 'text');
+      if (args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'TextDecoder.decode takes input and options');
+      const input = omittedDecoderArgument(args[0]) ? undefined : lower(args[0], locals, 'bytes', 'TextDecoder input');
+      let stream = { kind: 'literal', type: 'bool', value: 'false' };
+      if (!omittedDecoderArgument(args[1])) {
+        const options = literalProperties(args[1], 'TextDecoder.decode options', ['stream']);
+        if (!options) fail(args[1], 'TextDecoder.decode options must be an object literal');
+        if (options.has('stream')) stream = lower(options.get('stream'), locals, 'bool', 'the stream option');
+      }
+      if (!input) return host('textDecodeEmpty', [receiver, stream], 'text');
+      return args.length === 1 ? host('textDecode', [receiver, input], 'text')
+        : host('textDecodeChunk', [receiver, input, stream], 'text');
     }
     fail(node, `TextDecoder.${method} is not supported`);
   }
@@ -589,6 +630,12 @@ export function createHost(ctx) {
 
   // `url.href = value` and the other setters, as a statement.
   function assignment(node, locals) {
+    if (ts.isBinaryExpression(node) && ts.isElementAccessExpression(node.left) && interfaceAt(node.left.expression) === 'Buffer') {
+      if (node.operatorToken.kind !== K.EqualsToken) fail(node, 'only = assigns a Buffer byte');
+      const args = [lower(node.left.expression, locals, 'host<buffer>', 'the Buffer'),
+        lower(node.left.argumentExpression, locals, 'f64', 'the byte index'), lower(node.right, locals, 'f64', 'the byte')];
+      return [{ kind: 'expr', value: host('buffer.set', args, 'f64').ir }];
+    }
     if (!ts.isBinaryExpression(node) || !ts.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return undefined;
     if (isProcess(node.left.expression) && node.left.name.text === 'exitCode') {
       if (node.operatorToken.kind !== K.EqualsToken) fail(node, 'only = assigns process.exitCode');
@@ -634,7 +681,7 @@ export function createHost(ctx) {
     }
     if (base === 'writeFile') {
       expect([2], 'a path and a string or Uint8Array');
-      const data = ctx.expression(strip(args[1]), locals);
+      const data = copyBuffer(ctx.expression(strip(args[1]), locals));
       if (data.type === 'text') return host(op('writeFileText'), [path(), data.ir], promise('void'));
       if (data.type !== 'typed<u8>' && data.type !== 'bytes') fail(args[1], `${name}: the data must be a string or a Uint8Array`);
       const bytes = data.type === 'bytes' ? data.ir : ctx.coerce(data, 'bytes', args[1]);
@@ -898,27 +945,122 @@ export function createHost(ctx) {
   // `__dirname` and `__filename`: the source file's location where it was compiled (as Node.js
   // reports the location of the module it runs).
   function moduleLocation(node) {
-    let name;
-    if (ts.isPropertyAccessExpression(node) && ts.isMetaProperty(node.expression)
-        && node.expression.keywordToken === K.ImportKeyword) {
-      name = node.name.text;
-      if (!['url', 'dirname', 'filename'].includes(name)) fail(node, `import.meta.${name} is not supported by the host layer`);
-    } else if (ts.isIdentifier(node) && (node.text === '__dirname' || node.text === '__filename')) {
+    let name = importMetaField(node);
+    if (ts.isIdentifier(node) && (node.text === '__dirname' || node.text === '__filename')) {
       const declarations = checker.getSymbolAtLocation(node)?.declarations;
       if (!declarations?.length || !declarations.every(decl => isNodeDeclarationFile(decl.getSourceFile()))) return undefined;
       if (!node.getSourceFile().fileName.endsWith('.cts')) {
         fail(node, `${node.text} is not defined in an ES module (a ReferenceError in Node.js); use import.meta.${node.text.slice(2)}`);
       }
       name = node.text.slice(2);
-    } else {
-      return undefined;
-    }
-    const file = resolve(node.getSourceFile().fileName);
-    const value = name === 'url' ? pathToFileURL(file).href : name === 'dirname' ? dirname(file) : file;
+    } else if (!name) return undefined;
+    const value = moduleLocationValue(node.getSourceFile().fileName, name);
     return { type: 'text', ir: textLiteral(value) };
   }
 
+  const bufferText = value => host('buffer.string', [value.ir, textLiteral('utf8'), bits(0),
+    { kind: 'nonfinite', value: 'infinity' }], 'text').ir;
+  function bufferExpression(node, locals) {
+    const type = 'host<buffer>';
+    if (ts.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Buffer') {
+      const args = [lower(node.expression, locals, type, 'the Buffer'), lower(node.argumentExpression, locals, 'f64', 'the byte index')];
+      return host('buffer.optionalGet', args, 'optionalnumber');
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && ['length', 'byteLength'].includes(node.name.text)
+        && interfaceAt(node.expression) === 'Buffer') {
+      return host('buffer.length', [lower(node.expression, locals, type, 'the Buffer')], 'f64');
+    }
+    if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)
+        || node.expression.questionDotToken) return undefined;
+    const receiver = node.expression.expression;
+    const method = node.expression.name.text;
+    const args = node.arguments;
+    const constructor = hostValue(receiver) === 'Buffer' || ts.isPropertyAccessExpression(receiver) && globalName(receiver) === 'Buffer';
+    if (!constructor && interfaceAt(receiver) !== 'Buffer') return undefined;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments in Buffer calls are unsupported');
+    const optional = (arg, expected, fallback) => {
+      if (!arg) return fallback;
+      const value = ctx.expression(strip(arg), locals);
+      if (value.type === 'undefined' && ctx.isPure(arg)) return fallback;
+      if (value.type === expected) return value.ir;
+      if (value.type === (expected === 'text' ? 'optionaltext' : 'optionalnumber')) {
+        return { kind: 'bytefallback', left: value.ir, right: fallback };
+      }
+      fail(arg, 'unsupported Buffer argument of type ' + value.type);
+    };
+    const encoding = arg => optional(arg, 'text', textLiteral('utf8'));
+    if (constructor) {
+      if (method === 'alloc' && args.length >= 1 && args.length <= 3) {
+        const size = lower(args[0], locals, 'f64', 'size');
+        if (args.length === 1) return host('buffer.alloc', [size], type);
+        const fill = ctx.expression(strip(args[1]), locals);
+        if (fill.type === 'text') return host('buffer.allocText', [size, fill.ir, encoding(args[2])], type);
+        if (args.length === 2) {
+          if (fill.type === 'f64') return host('buffer.allocNumber', [size, fill.ir], type);
+          if (fill.type === type) return host('buffer.allocBuffer', [size, fill.ir], type);
+          if (fill.type === 'undefined' && ctx.isPure(args[1])) return host('buffer.alloc', [size], type);
+        }
+      }
+      if (method === 'byteLength' && args.length >= 1 && args.length <= 2) {
+        const input = ctx.expression(strip(args[0]), locals);
+        if (input.type === 'text') return host('buffer.byteLength', [input.ir, encoding(args[1])], 'f64');
+        if (input.type === type && args.length === 1) return host('buffer.length', [input.ir], 'f64');
+      }
+      if (method === 'concat' && args.length >= 1 && args.length <= 2) {
+        const list = strip(args[0]);
+        const values = ts.isArrayLiteralExpression(list) && !list.elements.length
+          ? { kind: 'arrayliteral', type: 'array<host<buffer>>', items: [] }
+          : lower(list, locals, 'array<host<buffer>>', 'Buffer.concat input');
+        return args.length === 1 ? host('buffer.concat', [values], type)
+          : host('buffer.concatLength', [values, lower(args[1], locals, 'f64', 'totalLength')], type);
+      }
+      if (method === 'isEncoding' && args.length === 1) {
+        return host('buffer.validEncoding', [lower(args[0], locals, 'text', 'encoding')], 'bool');
+      }
+      if (method === 'isBuffer' && args.length === 1) {
+        const arg = strip(args[0]);
+        const input = ctx.readShared(ctx.expression(arg, locals), arg);
+        if (input.type === type) return host('buffer.isBuffer', [input.ir], 'bool');
+        if (ctx.unionOf(input.type)?.includes(type)) {
+          return { type: 'bool', ir: { kind: 'union', op: 'is', value: input.ir, type } };
+        }
+        if (input.type === 'typed<u8>' || input.type === 'bytes') {
+          return host('buffer.isBytes', [{ kind: 'typednew', type: 'typed<u8>', source: input.ir }], 'bool');
+        }
+        if (ctx.isPure(arg) && ['text', 'bool', 'f64', 'undefined', 'null', 'array<f64>'].includes(input.type)) {
+          return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
+        }
+      }
+      if (method === 'from' && args.length >= 1 && args.length <= 2) {
+        const arg = strip(args[0]);
+        const input = ctx.readShared(ctx.expression(arg, locals), arg);
+        if (input.type === 'text') return host('buffer.fromText', [input.ir, encoding(args[1])], type);
+        let bytes;
+        if (input.type === type) bytes = host('buffer.bytes', [input.ir], 'typed<u8>').ir;
+        else if ((input.type === 'array<f64>' || input.type === 'bytes' || /^typed<[iuf]\d+>$/u.test(input.type))
+            && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
+          bytes = { kind: 'typednew', type: 'typed<u8>', source: input.ir };
+        }
+        if (bytes) return args.length === 1 ? host('buffer.fromBytes', [bytes], type)
+          : host('buffer.fromBytesWithEncoding', [bytes, encoding(args[1])], type);
+      }
+      fail(node, 'unsupported arguments to Buffer.' + method);
+    }
+    const buffer = lower(receiver, locals, type, 'the Buffer');
+    const start = arg => optional(arg, 'f64', bits(0));
+    const end = arg => optional(arg, 'f64', { kind: 'nonfinite', value: 'infinity' });
+    if (method === 'toString' && args.length <= 3) {
+      return host('buffer.string', [buffer, encoding(args[0]), start(args[1]), end(args[2])], 'text');
+    }
+    if (['slice', 'subarray'].includes(method) && args.length <= 2) {
+      return host('buffer.slice', [buffer, start(args[0]), end(args[1])], type);
+    }
+    fail(node, 'unsupported Buffer instance call to ' + method);
+  }
+
   function expression(node, locals) {
+    const buffer = bufferExpression(node, locals);
+    if (buffer) return buffer;
     const located = moduleLocation(node);
     if (located) return located;
     const processed = processExpression(node, locals);
@@ -1064,7 +1206,8 @@ export function createHost(ctx) {
     }
     if (owner === 'TextDecoder') {
       // A decoder the front end configures at compile time decodes there (see transpile.mjs).
-      if (ctx.staticDecoder(target.expression)) return undefined;
+      if (ctx.staticDecoder(target.expression) && node.arguments.length === 1
+          && !omittedDecoderArgument(node.arguments[0])) return undefined;
       return decoderCall(node, method, lower(target.expression, locals, 'host<textdecoder>', 'the decoder'), locals);
     }
     if (owner === 'SubtleCrypto') {
@@ -1130,11 +1273,12 @@ export function createHost(ctx) {
   // Whether an identifier names a host global (`process`, `crypto`) by its declarations.
   const isGlobal = node => ts.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
 
-  // Whether an identifier names a global function of Node.js's declarations (`setImmediate`).
+  // Timer overloads can come from both the default library and Node.js declarations.
   const isGlobalFunction = node => {
     const declarations = checker.getSymbolAtLocation(node)?.declarations;
-    return Boolean(declarations?.length) && declarations.every(decl => isNodeDeclarationFile(decl.getSourceFile()));
+    return Boolean(declarations?.length) && declarations.every(decl => isNodeDeclarationFile(decl.getSourceFile())
+      || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { assignment, moduleBinding, isGlobal, isGlobalFunction, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
+  return { assignment, moduleBinding, isGlobal, isGlobalFunction, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

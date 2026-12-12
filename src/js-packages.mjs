@@ -176,6 +176,7 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
   // the graph reaches -> its name.
   const packages = new Map([[folder, name]]);
   const modules = new Map();
+  let usesBuffer = false;
   // `bound`: the directory package lookups stay inside (none for the compiler's own packages).
   const pending = [{ file: entry, folder, name, bound: projectRoot }];
   while (pending.length) {
@@ -185,6 +186,7 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
     const unwrapped = unwrapModule(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
     const declared = functionVars(ts.createSourceFile(file, unwrapped ?? original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
     const text = declared?.text ?? unwrapped ?? original;
+    usesBuffer ||= /\bBuffer\b/u.test(text);
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
     const requires = new Map();
     const builtins = new Map();
@@ -239,7 +241,8 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
     modules.set(file, { file, requires, builtins, folder: home, package: owner, ...(text === original ? {} : { text }),
       ...(declared ? { functionVars: declared.positions } : {}) });
   }
-  return { name, folder, entry, types: types && realpathSync.native(types), modules, packages };
+  usesBuffer ||= Boolean(types && /\bBuffer\b/u.test(readFileSync(types, 'utf8')));
+  return { name, folder, entry, types: types && realpathSync.native(types), modules, packages, usesBuffer };
 }
 
 // The `types` of the root export's `require` branch (`exports['.'].node.require.types`).

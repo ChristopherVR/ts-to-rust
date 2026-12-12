@@ -8,7 +8,7 @@
 // emits as a literal.
 //
 // The context is deterministic: it has only the ECMAScript built-ins of a new realm, without
-// `Math.random`, `Date`, `Intl`, `Promise`, `console`, `WebAssembly`, locale-dependent methods
+// `Math.random`, `Date`, `Intl`, `console`, `WebAssembly`, locale-dependent methods
 // or garbage-collection observers, and
 // no host objects (no `require` of anything but the compiled modules, no I/O, no timers). The
 // whole import closure of the entry loads, in Node's order, so effects of later modules on
@@ -16,6 +16,7 @@
 // fixed time budget, makes every evaluation fail, and the compiler reports its own error.
 import vm from 'node:vm';
 import ts from 'typescript';
+import { moduleLocationValue } from './host.mjs';
 
 const TIME_BUDGET_MS = 5_000;
 
@@ -23,7 +24,6 @@ const HARDEN = `
 'use strict';
 delete globalThis.console;
 delete globalThis.WebAssembly;
-delete globalThis.Promise;
 delete globalThis.Date;
 delete globalThis.Intl;
 delete globalThis.WeakRef;
@@ -81,7 +81,7 @@ export function transpileForEvaluation(text, fileName, options = {}) {
       importsNotUsedAsValues: undefined, verbatimModuleSyntax: false, isolatedModules: false, sourceMap: false,
       experimentalDecorators: Boolean(options.experimentalDecorators), emitDecoratorMetadata: false },
     reportDiagnostics: false,
-    transformers: { before: [privateStaticReaders] },
+    transformers: { before: [evaluationSyntax(fileName)] },
   }).outputText;
 }
 
@@ -91,11 +91,13 @@ export function runModules(sources, links, entry, prelude = '', asyncFiles = [])
   // With async modules (`asyncFiles`), the context runs its own promise jobs after each evaluation.
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false },
     ...asyncFiles.length ? { microtaskMode: 'afterEvaluate' } : {} });
-  vm.runInContext(HARDEN + prelude, context, { timeout: TIME_BUDGET_MS });
+  // Only the async loader drains the realm's job queue under the VM timeout.
+  const setup = asyncFiles.length ? HARDEN : HARDEN + 'delete globalThis.Promise;\n';
+  vm.runInContext(setup + prelude, context, { timeout: TIME_BUDGET_MS });
   context.__tsr_args = [sources, links, entry, asyncFiles];
   if (asyncFiles.length) {
     const { cache, state } = vm.runInContext(`${ASYNC_LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
-    if (state.error !== undefined) throw state.error;
+    if (Object.hasOwn(state, 'error')) throw state.error;
     if (!state.done) throw new Error('top-level await waits for something other than promise jobs');
     return { cache, context };
   }
@@ -125,7 +127,7 @@ const ASYNC_LOADER = `
   'use strict';
   const cache = new Map();
   const pending = new Map();
-  const state = { done: false, error: undefined };
+  const state = { done: false };
   function load(file) {
     if (cache.has(file)) return pending.get(file);
     const module = { exports: {} };
@@ -161,7 +163,7 @@ const ASYNC_LOADER = `
 // Whether a module has top-level `await`.
 function awaitsAtTopLevel(module) {
   return (function scan(node) {
-    if (ts.isAwaitExpression(node)) return true;
+    if (ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier) return true;
     if (ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)) return false;
     return Boolean(ts.forEachChild(node, scan));
   })(module);
@@ -172,9 +174,15 @@ function awaitsAtTopLevel(module) {
 // class): each class with private static fields gains a static method `__tsr_private`, taking a
 // field's name (`'#x'`) and returning its value, used only by this evaluator.
 export const PRIVATE_STATIC_READER = '__tsr_private';
-function privateStaticReaders(context) {
+// The evaluator runs CommonJS. Materialize the same import.meta fields the host
+// layer uses so an ESM source containing them remains valid in the evaluator.
+const evaluationSyntax = fileName => context => {
   const f = context.factory;
   const visit = node => {
+    if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
+      return f.createObjectLiteralExpression(['url', 'dirname', 'filename'].map(name =>
+        f.createPropertyAssignment(name, f.createStringLiteral(moduleLocationValue(fileName, name)))));
+    }
     node = ts.visitEachChild(node, visit, context);
     if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return node;
     const fields = node.members.filter(member => ts.isPropertyDeclaration(member) && ts.isPrivateIdentifier(member.name)
@@ -192,7 +200,7 @@ function privateStaticReaders(context) {
       : f.updateClassExpression(node, node.modifiers, node.name, node.typeParameters, node.heritageClauses, members);
   };
   return file => ts.visitNode(file, visit);
-}
+};
 
 export function createModuleEvaluator(program, checker, source, modules) {
   let loaded;
@@ -211,7 +219,7 @@ export function createModuleEvaluator(program, checker, source, modules) {
     try {
       loaded = { cache: runModules(sources, links, source.fileName, '', asyncFiles).cache };
     } catch (error) {
-      loaded = { error: String(error?.message ?? error) };
+      loaded = { error: String(error?.message ?? error) || 'module evaluation failed' };
     }
     return loaded;
   }
@@ -222,7 +230,7 @@ export function createModuleEvaluator(program, checker, source, modules) {
     if (state.error) return { error: state.error };
     const record = state.cache.get(module.fileName);
     if (!record) return { error: 'module not loaded' };
-    if (name === undefined) return { error: 'no name' };
+    if (name === undefined) return {};
     try {
       // An exported constant lives on `exports` in the CommonJS output (TypeScript rewrites its
       // uses to `exports.name`), so it is not a local of the module function.

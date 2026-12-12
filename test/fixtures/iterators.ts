@@ -306,3 +306,16 @@ export function fieldIterators(): string {
   out.push(nextModule(), nextModule(), String(g === current));
   return out.join(' ');
 }
+
+export function resultOrder(): string {
+  let n = 0;
+  const first: IterableIterator<number> = {
+    next(): IteratorResult<number> { return { value: n++, done: n > 3 }; },
+    [Symbol.iterator]() { return this; },
+  };
+  const second: IterableIterator<number> = {
+    next(): IteratorResult<number> { return { done: n > 5, value: n++ }; },
+    [Symbol.iterator]() { return this; },
+  };
+  return [...first].join(',') + '/' + [...second].join(',') + '/' + n;
+}

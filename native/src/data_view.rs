@@ -85,14 +85,12 @@ pub mod __tsr_data_view {
         Ok(())
     }
     // @end-helper
-    // @helper data_view_read_float
-    /// A DataView `getFloat32` or `getFloat64`: the offset is ToIndex, and a read outside the
-    /// bytes is a range error.
-    pub(super) fn read_float<const N: usize>(
+    // @helper data_view_read_bits
+    pub(super) fn read_bits<const N: usize>(
         bytes: &[u8],
         index: f64,
         little: bool,
-    ) -> Result<f64, ReadError> {
+    ) -> Result<u64, ReadError> {
         let index = if index.is_nan() { 0.0 } else { index.trunc() };
         if !(0.0..=9_007_199_254_740_991.0).contains(&index) {
             return Err(ReadError::DataViewRange);
@@ -107,8 +105,28 @@ pub mod __tsr_data_view {
         if little {
             raw[8 - N..].reverse();
         }
-        let bits = u64::from_be_bytes(raw);
-        Ok(if N == 4 {
+        Ok(u64::from_be_bytes(raw))
+    }
+    // @end-helper
+    // @helper data_view_read_float
+    pub(super) fn read_float<const N: usize>(
+        bytes: &[u8],
+        index: f64,
+        little: bool,
+    ) -> Result<f64, ReadError> {
+        let bits = read_bits::<N>(bytes, index, little)?;
+        Ok(if N == 2 {
+            let sign = (bits & 0x8000) << 48;
+            let fraction = bits & 0x3ff;
+            match (bits >> 10) & 31 {
+                0 => f64::from_bits(sign | ((fraction as f64) / 16_777_216.0).to_bits()),
+                31 => {
+                    let quiet = if fraction == 0 { 0 } else { 1 << 51 };
+                    f64::from_bits(sign | 0x7ff0_0000_0000_0000 | quiet | (fraction << 42))
+                }
+                exponent => f64::from_bits(sign | ((exponent + 1008) << 52) | (fraction << 42)),
+            }
+        } else if N == 4 {
             let single = f32::from_bits(bits as u32);
             if single.is_nan() {
                 // A float32 NaN widens as the hardware widens it (and V8 with it): the sign,
@@ -134,7 +152,20 @@ pub mod __tsr_data_view {
     /// narrows them as the hardware does (the sign, the top 22 payload bits, quieted).
     pub(super) fn float_bits<const N: usize>(value: f64) -> u64 {
         let bits = value.to_bits();
-        if N == 8 {
+        if N == 2 {
+            // The caller has rounded once to binary16 with Math.f16round.
+            let sign = (bits >> 48) & 0x8000;
+            let magnitude = if value.is_nan() {
+                0x7e00
+            } else if value.is_infinite() {
+                0x7c00
+            } else if value.abs() < 1.0 / 16_384.0 {
+                (value.abs() * 16_777_216.0) as u64
+            } else {
+                (value.abs().to_bits() >> 42) - (1008 << 10)
+            };
+            sign | magnitude
+        } else if N == 8 {
             bits
         } else if value.is_nan() {
             ((bits >> 32) & 0x8000_0000) | 0x7FC0_0000 | ((bits >> 29) & 0x003F_FFFF)

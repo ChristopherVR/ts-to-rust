@@ -3,7 +3,8 @@
 //! A `try` block is a labeled Rust block evaluating to `Result<_, Error>`: a failing operation
 //! inside it leaves the block with its error (`__tsr_catch!`), a `throw` breaks out with it.
 //! Without a `finally`, `return`, `break` and `continue` leave the block directly. With one,
-//! they leave it with a completion code (`Ok(1)` return, `Ok(2)` break, `Ok(3)` continue; the
+//! they leave it with a completion code (`Ok(1)` return, `Ok(2)` break, `Ok(3)` continue,
+//! `Ok(4)` forwarded generator return; the
 //! returned value waits in `__tsr_return_N`), the `finally` block runs, and the completion is
 //! replayed after it, unless the `finally` block itself leaves, which overrides it.
 
@@ -44,8 +45,10 @@ const BREAK: u8 = 4;
 const CONTINUE: u8 = 8;
 /// A `break label` or `continue label` left the block; its codes are in `labeled_jumps`.
 const LABELED: u8 = 16;
+/// A generator is propagating the value supplied by its caller's return request.
+const FORWARD_RETURN: u8 = 32;
 /// The completion code of the first labelled jump out of a `try` block followed by `finally`.
-const FIRST_LABELED: usize = 4;
+const FIRST_LABELED: usize = 5;
 
 /// Where `break` or `continue` goes.
 pub(super) enum Jump {
@@ -158,6 +161,18 @@ impl Emitter<'_> {
             ),
             None => format!("break {label} ::core::result::Result::Ok(1);"),
         })
+    }
+
+    /// A void generator can still propagate the return value of a delegating generator.
+    /// Preserve the distinction from a bare `return;` until all finally blocks have run.
+    pub(super) fn forward_return(&self) -> String {
+        if let Some(index) = self.completion_region()
+            && let Frame::Region(region) = &mut self.frames.borrow_mut()[index]
+        {
+            region.used |= FORWARD_RETURN;
+            return format!("break {} ::core::result::Result::Ok(4);", region.label);
+        }
+        "__tsr_co.forward_return(); return ::core::result::Result::Ok(());".to_owned()
     }
 
     /// `return` straight out of the current callback or function, with a rendered value.
@@ -346,7 +361,6 @@ impl Emitter<'_> {
         body.iter().any(|statement| match statement {
             Stmt::Return { .. }
             | Stmt::Throw { .. }
-            | Stmt::ThrowObject { .. }
             | Stmt::Rethrow { .. }
             | Stmt::Break
             | Stmt::Continue
@@ -575,6 +589,12 @@ impl Emitter<'_> {
             return Ok(());
         }
         let mut arms = Vec::new();
+        if used & FORWARD_RETURN != 0 {
+            arms.push((
+                "::core::result::Result::Ok(4)".to_owned(),
+                self.forward_return(),
+            ));
+        }
         if used & RETURN != 0 {
             let value = valued.then(|| format!("{slot}.unwrap()"));
             let jump = self
@@ -650,12 +670,12 @@ impl Emitter<'_> {
     }
 
     /// `throw error` of a catch binding: the same error again.
-    pub(super) fn rethrow(&self, name: &str, scope: &Scopes) -> Result<String> {
+    pub(super) fn rethrown(&self, name: &str, scope: &Scopes) -> Result<String> {
         if !self.current_fallible.get() && !self.catching() {
             return invalid("throw outside a fallible function");
         }
         let caught = self.caught_binding(name, scope)?;
-        Ok(self.throw_statement(&format!("::core::result::Result::Err({caught}.clone())")))
+        Ok(format!("::core::result::Result::Err({caught}.clone())"))
     }
 
     /// The root of the classes extending `Error`, if the module has any.
@@ -685,6 +705,98 @@ impl Emitter<'_> {
         ))
     }
 
+    fn error_part(&self, caught: &str, part: CaughtPart) -> Result<(Scalar, String)> {
+        let text = match part {
+            CaughtPart::Data => {
+                return Ok((
+                    Scalar::dynamic(),
+                    format!("self::__tsr_dyn::reason_value(&{caught})"),
+                ));
+            }
+            CaughtPart::DataText => {
+                let (_, fallback) = self.error_part(caught, CaughtPart::Text)?;
+                let text = self.must_propagate("__tsr_data.to_text()")?;
+                Ok(format!(
+                    "if let Some(__tsr_data) = self::__tsr_dyn::data(&{caught}) {{ {text} }} else {{ {fallback} }}"
+                ))
+            }
+            CaughtPart::Typeof => Ok(format!("{caught}.typeof_reason()")),
+            CaughtPart::IsError => {
+                if self.data_reasons {
+                    return Ok((
+                        Scalar::Bool,
+                        format!("self::__tsr_dyn::is_error(&{caught})"),
+                    ));
+                }
+                return Ok((Scalar::Bool, format!("{caught}.reason().is_none()")));
+            }
+            CaughtPart::Symbol => {
+                return Ok((
+                    Scalar::symbol(),
+                    format!("self::__tsr_symbol::Symbol::from_id({caught}.reason_symbol())"),
+                ));
+            }
+            CaughtPart::Bigint => {
+                return Ok((
+                    Scalar::bigint(),
+                    format!("self::__tsr_bigint::from_text(&{caught}.message)"),
+                ));
+            }
+            CaughtPart::Number => return Ok((Scalar::F64, format!("{caught}.reason_number()"))),
+            CaughtPart::Boolean => return Ok((Scalar::Bool, format!("{caught}.reason_boolean()"))),
+            CaughtPart::Message => self.caught_field(caught, "message"),
+            CaughtPart::Name => self.caught_field(caught, "name"),
+            CaughtPart::MaybeMessage
+            | CaughtPart::MaybeName
+            | CaughtPart::SafeMessage
+            | CaughtPart::SafeName => {
+                let field = if matches!(part, CaughtPart::MaybeMessage | CaughtPart::SafeMessage) {
+                    "message"
+                } else {
+                    "name"
+                };
+                let read = self.caught_field(caught, field)?;
+                let value = format!("{caught}.reason().is_none().then(|| {read})");
+                let value = if self.data_reasons {
+                    format!(
+                        "if let Some(__tsr_data) = self::__tsr_dyn::data(&{caught}) {{ __tsr_data.reason_field(\"{field}\") }} else {{ {value} }}"
+                    )
+                } else {
+                    value
+                };
+                let value = if matches!(part, CaughtPart::MaybeMessage | CaughtPart::MaybeName) {
+                    let check =
+                        self.must_propagate(&format!("{caught}.check_property(\"{field}\")"))?;
+                    format!("{{ {check}; {value} }}")
+                } else {
+                    value
+                };
+                return Ok((Scalar::OptionalText, value));
+            }
+            CaughtPart::ImplicitText => {
+                let check = self.must_propagate(&format!("{caught}.check_text()"))?;
+                let (_, text) = self.error_part(
+                    caught,
+                    if self.data_reasons {
+                        CaughtPart::DataText
+                    } else {
+                        CaughtPart::Text
+                    },
+                )?;
+                Ok(format!("{{ {check}; {text} }}"))
+            }
+            CaughtPart::Text if self.error_root().is_none() => Ok(format!(
+                "self::__tsr_error::text(&{caught}.name, &{caught}.message)"
+            )),
+            CaughtPart::Text => Ok(format!(
+                "self::__tsr_error::text(&{}, &{})",
+                self.caught_field(caught, "name")?,
+                self.caught_field(caught, "message")?
+            )),
+        }?;
+        Ok((Scalar::Text, text))
+    }
+
     pub(super) fn caught_expression(
         &self,
         expr: &Expr,
@@ -693,21 +805,24 @@ impl Emitter<'_> {
         match expr {
             Expr::Caught { name, part } => {
                 let caught = self.caught_binding(name, scope)?;
-                Ok((
-                    Scalar::Text,
-                    match part {
-                        CaughtPart::Message => self.caught_field(caught, "message")?,
-                        CaughtPart::Name => self.caught_field(caught, "name")?,
-                        CaughtPart::Text if self.error_root().is_none() => {
-                            format!("self::__tsr_error::text(&{caught}.name, &{caught}.message)")
-                        }
-                        CaughtPart::Text => format!(
-                            "self::__tsr_error::text(&{}, &{})",
-                            self.caught_field(caught, "name")?,
-                            self.caught_field(caught, "message")?
-                        ),
-                    },
-                ))
+                self.error_part(caught, *part)
+            }
+            Expr::ErrorPart { value, part } => {
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::error(), "rejection reason")?;
+                if matches!(
+                    part,
+                    CaughtPart::IsError
+                        | CaughtPart::Typeof
+                        | CaughtPart::Boolean
+                        | CaughtPart::Number
+                ) {
+                    return self.error_part(&format!("({value})"), *part);
+                }
+                let reason = self.fresh_local_name("__tsr_reason", scope);
+                let (ty, text) = self.error_part(&reason, *part)?;
+                Ok((ty, format!("{{ let {reason} = {value}; {text} }}")))
             }
             Expr::CaughtIs {
                 name,

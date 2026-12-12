@@ -594,6 +594,5 @@ test('dynamic values outside the exact forms fail at conversion', async t => {
     ['record used after it became dynamic', "interface P { a: number }\nexport function f(): string { const p: P = { a: 1 }; const x: unknown = p; return JSON.stringify(x) + p.a; }\n", /afterwards/u],
     ['class instance to dynamic', "class C { a = 1; get b(): number { return 2; } }\nexport function f(): string { const x: unknown = new C(); return JSON.stringify(x); }\n", /class|cannot become/u],
     ['view passed as a record', "interface P { a: number }\nfunction g(p: P): number { return p.a; }\nexport function f(): number { const x = JSON.parse('{\"a\":1}') as P; return g(x); }\n", /cannot be used as/u],
-    ['optional field missing and undefined', "interface P { a?: number | undefined }\nexport function f(): string { const p: P = {}; const q: P = { a: undefined }; const x: unknown[] = [p, q]; return JSON.stringify(x); }\n", /explicit undefined/u],
   ]);
 });

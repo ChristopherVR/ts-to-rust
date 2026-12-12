@@ -1,6 +1,27 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('module Dates retain identity and calendar values across calls', async t => {
+  await compareStrings(t, `
+const YEAR = 2000;
+const EPOCH = Date.UTC(YEAR, 1, 29, 12, 34, 56, 789);
+const ZONE = Date.parse('2000-02-29T13:34:56.789+01:00');
+const birthday = new Date(EPOCH);
+const alias = birthday;
+const copy = new Date(alias);
+const midnight = new Date(Date.UTC(2020, 1, 29));
+const invalid = new Date(1e25);
+const epochs = [Date.UTC(0, 0, 1), Date.UTC(2000, 1, 29)];
+export function dates(): string {
+  const first = birthday.toISOString();
+  alias.setTime(123);
+  return String(ZONE === EPOCH) + first + ':' + midnight.toISOString() + ':' + birthday.getTime()
+    + ':' + String(alias === birthday) + ':' + copy.toISOString() + ':' + String(invalid.toJSON()) + ':' + epochs.join(',');
+}
+export function later(): string { return birthday.toISOString(); }
+`, ['dates', 'later']);
+});
+
 const SOURCE = `
 interface Point { x: number; label: string; tags: string[] }
 

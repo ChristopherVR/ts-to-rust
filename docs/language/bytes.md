@@ -16,16 +16,18 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 
 ## Owned typed arrays
 
-`Uint8Array` locals, results and record fields, and `Int8Array`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array`/`Float32Array`/`Float64Array` parameters, locals, results and record fields are Rust `Vec<u8>`/`Vec<i8>`/`Vec<u16>`/`Vec<i16>`/`Vec<u32>`/`Vec<i32>`/`Vec<f32>`/`Vec<f64>`. A `Float64Array` keeps every number as it is (NaN, `-0`, infinities, subnormals); a `Float32Array` stores the nearest single-precision number (ties to even, as `Math.fround`), keeping NaN and `-0`. Supported:
+`Uint8Array` locals, results and record fields, and `Int8Array`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array`/`Float32Array`/`Float64Array` parameters, locals, results and record fields are Rust `Vec<u8>`/`Vec<i8>`/`Vec<u16>`/`Vec<i16>`/`Vec<u32>`/`Vec<i32>`/`Vec<f32>`/`Vec<f64>`. A `Float64Array` keeps every number as it is (NaN, `-0`, infinities, subnormals); a `Float32Array` stores the nearest single-precision number (ties to even, as `Math.fround`), keeping NaN and `-0`.
 
-- `new Uint8Array(length | numberArray | typedArray)`. A length is ToIndex: negative lengths panic with JavaScript's RangeError message.
+`Float16Array` uses `Vec<f32>` with every element rounded directly from a JavaScript number to binary16 on assignment. Rust can represent each resulting value exactly in an `f32`. JavaScript `byteLength` counts two bytes per element. A Rust caller supplying an array should pass binary16-rounded values. Include `esnext.float16` in the TypeScript libraries for this type and the corresponding DataView methods.
+
+- `new Uint8Array(length | numberArray | typedArray)`. Lengths use ToIndex. NaN becomes zero and fractions truncate toward zero. Negative integers, infinities and values above the maximum safe integer raise a catchable `RangeError`.
 - `Uint8Array.of(a, b, ...)` (also `Uint32Array.of`, `Int32Array.of`; each number converted as the array stores it).
 - `Uint8Array.from(source, mapFn?)` (also `Uint32Array.from`, `Int32Array.from`) of a number array or typed array, with `mapFn(value, index)` over an array source; each result converted as the typed array stores it.
 - `.length`, `.byteLength`, element reads (`undefined` when out of range).
 - Element writes, `x[i] = f(x[i])` and `x[i]++`/`x[i]--` statements (also on number arrays, where they are `x[i] += 1`) with ToUint8/ToInt8/ToUint16/ToInt16/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
-- `.set(source, offset?)` (a RangeError panic when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
+- `.set(source, offset?)` (a catchable `RangeError` before any writes when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
 - A returned `subarray` of a typed array local the function owns (also as a field of a returned object literal), when the return names the array nowhere else except for `.length` and element reads: nothing else can see the buffer afterwards, so the window is copied out.
-- `.join(separator?)`, `.indexOf(x)`, `.lastIndexOf(x)` and `.includes(x)`, as on a number array of the elements (also on borrowed `Uint8Array`s).
+- `.join(separator?)`, `.indexOf(x, fromIndex?)`, `.lastIndexOf(x, fromIndex?)` and `.includes(x, fromIndex?)`, as on a number array of the elements (also on borrowed `Uint8Array`s).
 - `.reverse()` and `.sort()` (numeric order; for float arrays `-0` before `+0` and every NaN last) as statements on a local or a parameter the function changes; their result (the receiver itself) cannot be used, and `sort` with a comparator fails at conversion.
 - `new Int32Array(n).fill(value)` (any typed array) as a value: a new array of the value converted to the element type.
 - `some`, `every`, `find`, `findIndex`, `reduce` and `forEach` over a typed array (or its `subarray`) held by a name, as over a number array; the callback may not use that array.
@@ -66,7 +68,7 @@ The start of the window is resolved as `subarray` resolves it, so negative bound
 
 An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (locals, results, fields), a borrowed read-only slice as a parameter, like a `Uint8Array`. Fixed-length buffers only: resizing, `transfer` and detaching are not supported.
 
-- `new ArrayBuffer(length)` (zero bytes; ToIndex, with JavaScript's RangeError message), `byteLength` and `slice(start?, end?)` (a copy).
+- `new ArrayBuffer(length)` (zero-filled, with the same length conversion as typed arrays and the `ArrayBuffer` range error message), `byteLength` and `slice(start?, end?)` (a copy).
 - `new Uint8Array(buffer)` and `new DataView(buffer)` view the whole buffer and share its bytes. A `const` view of a `const` buffer local (or a parameter) is the buffer under another name: writes through any view show through the others and the buffer, as in JavaScript (`const out = new ArrayBuffer(n); const view = new DataView(out); const bytes = new Uint8Array(out); ...; return out;`). Elsewhere the view takes the buffer: a fresh buffer (`new Uint8Array(build())`), or a local at its last use.
 - `const view = new DataView(new ArrayBuffer(n))` owns its fresh buffer.
 - `x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength)` is a copy of the bytes `x` views.
@@ -86,12 +88,12 @@ Typed arrays over part of a buffer (`new Uint8Array(buffer, offset)`), other typ
 
 `new DataView(bytes.buffer)` over an owned `Uint8Array` supports, through a `const` view or inline:
 
-- integer reads and writes (`setUint8`...`setInt32`, `setBigUint64`/`setBigInt64`);
-- float reads and writes (`getFloat32`/`getFloat64`, `setFloat32`/`setFloat64`; a float32 write rounds to nearest, ties to even).
+- integer reads and writes from 8 through 32 bits, plus signed and unsigned 64-bit BigInts using `getBigInt64`, `getBigUint64`, `setBigInt64` and `setBigUint64`.
+- floating-point reads and writes at 16, 32 and 64 bits. Writes to smaller formats round directly to nearest with ties to even.
 
 Returning such a view returns the bytes.
 
-**NaN.** V8 writes a NaN's own bits; it does not canonicalize them. Compiled code does the same:
+**NaN.** `getFloat16` preserves the sign and payload and sets the quiet bit. `setFloat16` canonicalizes the payload and preserves the sign. For wider formats the following rules apply.
 
 - a NaN constant (`NaN`, a failed `Number(..)` parse and the like) is the quiet NaN `7FF8000000000000`, which `setFloat32` writes as `7FC00000`;
 - a NaN read with `getFloat64` keeps its sign and payload, even a signaling one, when written back with `setFloat64`. (V8 sets the quiet bit of a NaN it stores in a number array, so a signaling NaN, which only a read produces, that passes through an array is written quieted in Node.js and unchanged by compiled code.)
@@ -103,11 +105,11 @@ A NaN that arithmetic produced (`0 / 0`, `Infinity - Infinity`, `Math.sqrt(-1)`)
 
 Built-in `DataView` parameters are borrowed byte slices covering only the view's visible bytes. A checked constructor also accepts the exact idiom `new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)` for one `Uint8Array` binding.
 
-A window of a `Uint8Array`'s bytes, `new DataView(bytes.buffer, bytes.byteOffset + offset, length?)` (or `new DataView(bytes.buffer, offset, length?)` of owned bytes, which start their buffer), is a borrowed view of those bytes, for reads only. The offset and length are ToIndex; a window outside owned bytes is JavaScript's RangeError (a panic). A window past the end of a borrowed `Uint8Array` panics: its buffer may hold more bytes, which JavaScript would read but compiled code does not have.
+`new DataView(buffer, offset, length?)` reads a window of an `ArrayBuffer` binding. For a `Uint8Array`, use `new DataView(bytes.buffer, bytes.byteOffset + offset, length?)`. Owned bytes also allow `new DataView(bytes.buffer, offset, length?)`. Offsets and lengths use ToIndex. A window outside a known complete buffer raises a catchable `RangeError`. A window past the end of a borrowed `Uint8Array` can panic because JavaScript may have access to more bytes in its backing buffer.
 
-- Signed/unsigned 8-, 16- and 32-bit integer reads support numeric offsets and little-endian flags (default big endian).
+- Integer, BigInt and floating-point reads support numeric offsets and little-endian flags (default big endian).
 - Out-of-window reads return a typed error. A module with these reads uses a shared `ReadError` for propagated range and strict text decode errors.
-- `DataView` writes over borrowed bytes or a window, floating-point and BigInt reads of borrowed views, and view identity are not supported.
+- `DataView` writes over borrowed bytes or a window and view identity are unsupported.
 
 In a module with a `try` statement, `DataView` range errors are catchable, with JavaScript's names and messages (see [Errors](errors.md#built-in-rangeerrors)).
 
@@ -122,7 +124,7 @@ In a module with a `try` statement, `DataView` range errors are catchable, with 
 One-shot built-in `TextDecoder.decode(bytes)` supports replacement and fatal UTF-8, UTF-16LE and UTF-16BE with literal constructor options and optional BOM preservation. Every other WHATWG label, the single-byte legacy encodings (`windows-1252`, `latin1`, `iso-8859-2`, ...), labels computed at run time and decoders stored as values come from the [host platform layer](host-apis.md#textdecoder).
 
 - Its input is a `Uint8Array` parameter, window or owned value (such as `Uint8Array.from(...)`).
-- Construct the decoder inline or bind it at module scope with a private `const`.
+- Construct the decoder inline or bind it at module scope with a private `const`, optionally annotated as `TextDecoder`. Literal labels and options can use `as const`. An explicit `undefined` label selects UTF-8, as in `const decoder: TextDecoder = new TextDecoder(undefined, { fatal: true })`.
 - A function that can throw from fatal decoding, directly or through a checked call, returns Rust `Result<T, TextDecodeError>` unless the module also needs the shared `ReadError` for `DataView`. Other signatures remain infallible.
 - In a module that throws its own errors, the error is the shared `Error` (a `TypeError`); with a `try` statement in the module, its message names the encoding as in JavaScript, and fatal decoding errors are catchable.
-- Streaming is unsupported.
+- For incremental decoding, pass `{ stream: true }` with each chunk and finish with `decode()` or a final `decode(bytes)`. The [host decoder](host-apis.md#textdecoder) retains incomplete sequences and BOM state between calls.

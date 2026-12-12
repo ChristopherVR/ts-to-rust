@@ -32,13 +32,127 @@ function projectModules(program, checker, entry) {
   return files;
 }
 
-export function rewriteClasses(program, entry, host, fail) {
+function receiverKey(prop, checker) {
+  if (!prop.name) return;
+  if (!ts.isComputedPropertyName(prop.name)) return prop.name.text;
+  const key = checker.getTypeAtLocation(prop.name.expression);
+  if (key.isStringLiteral()) return key.value;
+}
+
+// A thenable with state needs one shared receiver per evaluation. Put the
+// declaration in the enclosing block so local-class lowering handles captures.
+// Field initializers stay at the expression site, in source order.
+function receiverLiteral(node, checker, fresh, edits) {
+  const then = node.properties.find(p => receiverKey(p, checker) === 'then');
+  const method = ts.isPropertyAssignment(then) ? then.initializer : then;
+  const getter = ts.isGetAccessorDeclaration(method);
+  if (!getter && (!(ts.isMethodDeclaration(method) || ts.isFunctionExpression(method) || ts.isArrowFunction(method))
+      || !method.parameters.length || method.asteriskToken || method.typeParameters || ts.isFunctionExpression(method) && method.name)) return;
+  const usesReceiver = child => child.kind === K.ThisKeyword || ts.forEachChild(child, usesReceiver);
+  // An arrow's lexical this cannot become the new class's receiver.
+  if (ts.isArrowFunction(method) && usesReceiver(method)) return;
+  if (!getter && node.properties.length === 1 && ts.isIdentifier(then.name) && !usesReceiver(method)
+      && !method.modifiers?.some(mod => mod.kind === K.AsyncKeyword)) return;
+  const type = checker.getTypeAtLocation(node);
+  const awaited = checker.getAwaitedType(type);
+  if (!awaited || awaited === type) return;
+  let statement = node;
+  while (!ts.isBlock(statement.parent)) {
+    if (ts.isSourceFile(statement.parent) || ts.isFunctionLike(statement.parent)) return;
+    statement = statement.parent;
+  }
+  const fields = new Map();
+  const snapshots = [];
+  const params = [];
+  const args = [];
+  const methods = [];
+  const render = t => checker.typeToString(t, statement, ts.TypeFormatFlags.NoTruncation);
+  const valid = key => key && ts.isIdentifierText(key, ts.ScriptTarget.Latest) && !['constructor', '__proto__'].includes(key);
+  function argument(text, annotation) {
+    const name = fresh('thenInput');
+    params.push(`${name}: ${annotation}`);
+    args.push(text);
+    return name;
+  }
+  for (const prop of node.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      // Snapshot at the argument site. A later initializer may mutate the
+      // source, and even a field overwritten later must be read now.
+      const source = checker.getTypeAtLocation(prop.expression);
+      if (source.isUnion() || source.isClass() || source.getStringIndexType() || source.getNumberIndexType()) return;
+      const members = source.getProperties();
+      if (!members.length || members.some(member => !valid(member.name) || member.name === 'then'
+          || member.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
+          || checker.getTypeOfSymbolAtLocation(member, prop).getCallSignatures().length)) return;
+      const snapshot = fresh('ThenSpread');
+      const declarations = members.map(m => `${m.name}: ${render(checker.getTypeOfSymbolAtLocation(m, prop))};`);
+      const copy = members.map(m => `this.${m.name} = source.${m.name};`);
+      const input = argument(`new ${snapshot}(${prop.expression.getText()})`, snapshot);
+      for (const m of members) {
+        const previous = fields.get(m.name);
+        const read = `${input}.${m.name}`;
+        if (previous && m.flags & ts.SymbolFlags.Optional) {
+          const bit = fresh('hasField');
+          declarations.push(`${bit}: boolean;`);
+          copy.push(`this.${bit} = Object.prototype.hasOwnProperty.call(source, ${JSON.stringify(m.name)});`);
+          const target = type.getProperty(m.name);
+          const optional = target && checker.getTypeOfSymbolAtLocation(target, node).isUnion()
+            && checker.getTypeOfSymbolAtLocation(target, node).types.some(t => t.flags & ts.TypeFlags.Undefined);
+          fields.set(m.name, `(${input}.${bit} ? ${read}${optional ? '' : '!'} : ${previous})`);
+        } else fields.set(m.name, read);
+      }
+      snapshots.push(`class ${snapshot} { ${declarations.join(' ')} constructor(source: ${render(source)}) { ${copy.join(' ')} } }`);
+      continue;
+    }
+    const key = receiverKey(prop, checker);
+    if (!valid(key)) return;
+    if (ts.isComputedPropertyName(prop.name) && !ts.isStringLiteralLike(prop.name.expression)) {
+      argument(prop.name.expression.getText(), 'string');
+    }
+    const namedMethod = () => prop.getText().slice(0, prop.name.getStart() - prop.getStart())
+      + key + prop.getText().slice(prop.name.end - prop.getStart());
+    if (prop === then) {
+      if (getter || ts.isMethodDeclaration(prop)) methods.push(namedMethod());
+      else {
+        const prefix = method.modifiers?.some(mod => mod.kind === K.AsyncKeyword) ? 'async ' : '';
+        const result = method.type ? ': ' + method.type.getText() : '';
+        const body = ts.isBlock(method.body) ? method.body.getText() : `{ return ${method.body.getText()}; }`;
+        methods.push(`${prefix}then(${method.parameters.map(p => p.getText()).join(', ')})${result} ${body}`);
+      }
+      continue;
+    }
+    if (ts.isMethodDeclaration(prop)) {
+      methods.push(namedMethod());
+      continue;
+    }
+    if (!(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) || key === 'then') return;
+    const value = prop.initializer ?? prop.name;
+    fields.set(key, argument(value.getText(), render(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(value)))));
+  }
+  const declarations = [], assignments = [];
+  for (const [key, value] of fields) {
+    const field = type.getProperty(key);
+    if (!field) return;
+    declarations.push(`${key}: ${render(checker.getTypeOfSymbolAtLocation(field, node))};`);
+    assignments.push(`this.${key} = ${value};`);
+  }
+  const name = fresh('ThenReceiver');
+  const start = statement.getStart();
+  const constructor = `constructor(${params.join(', ')}) { ${assignments.join(' ')} }`;
+  edits.push({ start, end: start, text: `${snapshots.join('\n')}class ${name} { ${declarations.join(' ')} ${constructor} ${methods.join('\n')} }\n` });
+  edits.push({ start: node.getStart(), end: node.end, text: `new ${name}(${args.join(', ')})` });
+  return true;
+}
+
+export function rewriteClasses(program, entry, host, fail, originals) {
   const checker = program.getTypeChecker();
   const files = projectModules(program, checker, entry);
   const found = { decorators: false, mixins: false };
+  const receivers = [];
   for (const file of files) {
-    if (!/@|\baccessor\b|\bclass\b/u.test(file.text)) continue;
+    if (!/@|\baccessor\b|\bclass\b|then/u.test(file.text)) continue;
     (function visit(node) {
+      if (ts.isObjectLiteralExpression(node) && node.properties.some(p => receiverKey(p, checker) === 'then')) receivers.push(node);
       if (ts.isDecorator(node) || node.kind === K.AccessorKeyword) found.decorators = true;
       const moduleConstant = node.parent && ts.isVariableDeclaration(node.parent) && ts.isVariableStatement(node.parent.parent?.parent)
         && ts.isSourceFile(node.parent.parent.parent.parent);
@@ -49,7 +163,7 @@ export function rewriteClasses(program, entry, host, fail) {
       ts.forEachChild(node, visit);
     })(file);
   }
-  if (!found.decorators && !found.mixins) return undefined;
+  if (!found.decorators && !found.mixins && !receivers.length) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -61,10 +175,23 @@ export function rewriteClasses(program, entry, host, fail) {
   let count = 0;
   const fresh = base => {
     let name;
-    do name = `${base}_${count++}`; while (generatedNames.has(name) || [...files].some(file => file.locals?.has(ts.escapeLeadingUnderscores(name))));
+    // Generated classes can also be referenced inside functions. A local with
+    // the generated name would shadow the module binding there.
+    do name = `${base}_${count++}`; while (generatedNames.has(name) || [...files].some(file => file.identifiers?.has(name)));
     generatedNames.add(name);
     return name;
   };
+  const replaced = new Set();
+  for (const literal of receivers) {
+    if (ts.findAncestor(literal.parent, parent => replaced.has(parent))) continue;
+    if (receiverLiteral(literal, checker, fresh, edits.get(literal.getSourceFile()))) replaced.add(literal);
+  }
+  if (replaced.size) {
+    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources) ?? first.program;
+  }
+  if (!found.decorators && !found.mixins) return undefined;
   const importer = createImporter({ checker, files, entry, edits, fresh, fail });
   // Class decorators the mixin lowering replaces by subclasses, and the new names of the classes
   // they decorate.
@@ -80,7 +207,10 @@ export function rewriteClasses(program, entry, host, fail) {
   }
   if (![...edits.values()].some(list => list.length)) return undefined;
   eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, decoratorNodes, erased });
+  return rebuild(program, host, edits, evaluationExtras, originals).program;
+}
 
+function rebuild(program, host, edits, evaluationExtras, originals) {
   const texts = new Map();
   for (const [file, list] of edits) {
     if (list.length) texts.set(resolve(file.fileName), { ...applyEdits(file.text, list), source: file, origin: file.fileName });
@@ -98,8 +228,8 @@ export function rewriteClasses(program, entry, host, fail) {
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten = ts.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
   setEvaluatedTexts(rewritten, new Map([...texts.values()].filter(item => item.sourceFile)
-    .map(item => [item.sourceFile.fileName, item.source.text + '\n' + (evaluationExtras.get(item.source) ?? []).join('\n')])));
-  return rewritten;
+    .map(item => [item.sourceFile.fileName, (originals?.get(item.source.fileName) ?? item.source.text) + '\n' + (evaluationExtras.get(item.source) ?? []).join('\n')])));
+  return { program: rewritten, host: rewrittenHost };
 }
 
 // Module-level functions and constants only decorators use run at compile time only: they are

@@ -229,35 +229,23 @@ mod __tsr_text_ops {
     /// (ECMAScript ToIndex), `length` of them or the rest. An offset or length outside the
     /// buffer is a RangeError; a window past the end of `x` that its buffer may still hold
     /// (JavaScript would read the other bytes) panics, as compiled code only has `x`'s bytes.
-    pub(super) fn view_window(bytes: &[u8], offset: f64, length: Option<f64>, whole: bool) -> &[u8] {
+    pub(super) fn view_window(bytes: &[u8], offset: f64, length: Option<f64>, whole: bool) -> Result<&[u8], (bool, f64)> {
         let index = |value: f64| if value.is_nan() { 0.0 } else { value.trunc() };
         let start = index(offset);
-        if start < 0.0 || start > 9_007_199_254_740_991.0 {
-            panic!("RangeError: Start offset {start} is outside the bounds of the buffer");
+        if !(0.0..=9_007_199_254_740_991.0).contains(&start) || whole && start > bytes.len() as f64 {
+            return Err((true, start));
         }
         if start > bytes.len() as f64 {
-            if whole {
-                panic!("RangeError: Start offset {start} is outside the bounds of the buffer");
-            }
             panic!("a DataView window past the end of its Uint8Array is unsupported");
         }
-        let end = match length {
-            None => bytes.len() as f64,
-            Some(length) => {
-                let length = index(length);
-                if length < 0.0 || length > 9_007_199_254_740_991.0 {
-                    panic!("RangeError: Invalid DataView length {length}");
-                }
-                start + length
-            }
-        };
-        if end > bytes.len() as f64 {
-            if whole {
-                panic!("RangeError: Invalid DataView length {}", end - start);
-            }
-            panic!("a DataView window past the end of its Uint8Array is unsupported");
+        let start = start as usize;
+        let remaining = &bytes[start..];
+        let Some(length) = length else { return Ok(remaining); };
+        let length = index(length);
+        if !(0.0..=9_007_199_254_740_991.0).contains(&length) || whole && length > remaining.len() as f64 {
+            return Err((false, length));
         }
-        &bytes[start as usize..end as usize]
+        Ok(remaining.get(..length as usize).expect("a DataView window past the end of its Uint8Array is unsupported"))
     }
 
     // @end-helper
@@ -273,11 +261,11 @@ mod __tsr_text_ops {
     // @helper from_points
     /// `String.fromCodePoint(...)`: UTF-16 for each code point; a value that is not an
     /// integer from 0 to 0x10FFFF is a RangeError.
-    pub(super) fn from_points(values: &[f64]) -> Vec<u16> {
+    pub(super) fn from_points(values: &[f64]) -> ::core::result::Result<Vec<u16>, f64> {
         let mut units = Vec::with_capacity(values.len());
         for &value in values {
             if value.fract() != 0.0 || !(0.0..=1_114_111.0).contains(&value) {
-                panic!("RangeError: Invalid code point {value}");
+                return Err(value);
             }
             let point = value as u32;
             if point < 0x1_0000 {
@@ -288,7 +276,7 @@ mod __tsr_text_ops {
                 units.push(0xDC00 + (offset & 0x3FF) as u16);
             }
         }
-        units
+        Ok(units)
     }
 
     // @end-helper

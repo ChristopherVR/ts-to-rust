@@ -253,7 +253,7 @@ export function createGeneratorLowering(ctx) {
     if (!inner || inner.async !== async || inner.yields !== yields) {
       fail(node.expression, `yield* needs an iterator or array of ${yields}, got ${input.type}`);
     }
-    if (returns !== 'void' && inner.returns !== returns) {
+    if (returns !== 'void' && inner.returns !== 'void' && inner.returns !== returns) {
       fail(node.expression, `yield* of an iterator returning ${inner.returns} in a generator returning ${returns} is unsupported`);
     }
     if (inner.sent !== 'unit' && sent !== 'unit' && inner.sent !== sent) {
@@ -457,8 +457,18 @@ export function createGeneratorLowering(ctx) {
 
   // `(function* () { ... })()`: a generator made where it is written.
   function immediate(node, fnNode, locals) {
-    if (fnNode.name || fnNode.parameters.length || node.arguments.length) {
-      fail(node, 'a generator function called where it is written must be anonymous and take no arguments');
+    if (fnNode.name) {
+      const self = checker.getSymbolAtLocation(fnNode.name);
+      (function scan(child) {
+        if (ts.isIdentifier(child) && child !== fnNode.name && ctx.referenced(child) === self) {
+          fail(child, 'a generator expression referencing its own name is unsupported');
+        }
+        ts.forEachChild(child, scan);
+      })(fnNode);
+    }
+    if (fnNode.parameters.length || node.arguments.length) {
+      checkArguments(node);
+      return ctx.immediateCall(fnNode, node, locals);
     }
     const type = ctx.valueType(ctx.typeAt(node));
     if (!generatorParts(type)) fail(node, 'unsupported generator type: ' + checker.typeToString(ctx.typeAt(node)));
@@ -531,21 +541,28 @@ export function createGeneratorLowering(ctx) {
     return undefined;
   }
 
+  // An async method without a return annotation can infer an anonymous record type.
+  // The iterator context still specifies the representation its result needs.
+  const methodResults = new WeakMap();
+
   // `{ value, done }` where an iterator result is expected (the `next()` of an iterator written
-  // by hand): undefined for other object literals. A `done` that is not a literal needs a
-  // value that reading twice (or not at all) cannot tell apart: a name or a literal.
+  // by hand): undefined for other object literals. Evaluate the properties in source order
+  // even when a computed done flag means the value will be discarded.
   function resultLiteral(node, locals) {
     let contextual = checker.getContextualType(node);
     // Returned from an async function (`async next()`): its promise's result type.
-    let fn = ts.isReturnStatement(node.parent) || ts.isArrowFunction(node.parent) ? node.parent : undefined;
+    let parent = node.parent;
+    while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
+    let fn = ts.isReturnStatement(parent) || ts.isArrowFunction(parent) ? parent : undefined;
     while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
     if (fn?.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) && !fn.asteriskToken) {
       const signature = checker.getSignatureFromDeclaration(fn);
       const awaited = signature && checker.getAwaitedType(checker.getReturnTypeOfSignature(signature));
       if (awaited && resultOf(awaited)) contextual = awaited;
     }
-    if (!contextual || !resultOf(contextual)) return undefined;
-    const type = valueType(contextual);
+    const expected = methodResults.get(fn);
+    if (!expected && (!contextual || !resultOf(contextual))) return undefined;
+    const type = expected ?? valueType(contextual);
     if (!type) fail(node, 'unsupported iterator result type: ' + checker.typeToString(contextual));
     const parts = { done: undefined, value: undefined };
     for (const property of node.properties) {
@@ -558,7 +575,8 @@ export function createGeneratorLowering(ctx) {
       if (ts.isShorthandPropertyAssignment(property)) {
         const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
         if (!local) fail(property, 'a shorthand property must name a local');
-        return ctx.owned({ type: local.type, ir: { kind: 'variable', name: local.name } }, property.name);
+        const variable = { kind: 'variable', name: local.name };
+        return ctx.owned({ type: local.type, ir: local.cell ? { kind: 'cellget', cell: variable } : variable }, property.name);
       }
       return ctx.owned(ctx.expression(property.initializer, locals), property.initializer);
     };
@@ -571,16 +589,18 @@ export function createGeneratorLowering(ctx) {
     const step = stepOf(type);
     const yields = step ? step.yields : ctx.definedOf(type);
     const returns = step ? step.returns : 'void';
+    let saved;
+    const value = () => saved ?? read(parts.value);
     const yielded = () => {
       if (isUndefined && !ctx.definedOf(yields) && !yields.startsWith('nullish<')) fail(node, 'an iterator result that is not done needs a value');
-      return isUndefined ? ctx.coerce({ type: 'undefined', ir: null }, yields, node) : ctx.coerce(read(parts.value), yields, parts.value);
+      return isUndefined ? ctx.coerce({ type: 'undefined', ir: null }, yields, node) : ctx.coerce(value(), yields, parts.value);
     };
     const returned = () => {
       if (returns === 'void') {
-        if (!pure) fail(parts.value, 'the value of a done iterator result whose type returns nothing is dropped: it must be a name or a literal');
+        if (!pure && !saved) fail(parts.value, 'the value of a done iterator result whose type returns nothing is dropped: it must be a name or a literal');
         return null;
       }
-      return isUndefined ? null : ctx.coerce(read(parts.value), returns, parts.value);
+      return isUndefined ? null : ctx.coerce(value(), returns, parts.value);
     };
     const make = isDone => {
       if (step) return { kind: 'stepnew', type, done: isDone, value: isDone ? returned() : yielded() };
@@ -591,10 +611,21 @@ export function createGeneratorLowering(ctx) {
       return { kind: 'some', value: yielded() };
     };
     if (done !== undefined) return { type, ir: make(done) };
-    if (!pure) fail(parts.value, 'with a `done` that is not a literal, an iterator result value must be a name or a literal');
     const test = read(parts.done);
     if (test.type !== 'bool') fail(parts.done, 'done must be a boolean');
-    return { type, ir: { kind: 'conditional', test: test.ir, yes: make(true), no: make(false) } };
+    const choose = test => ({ kind: 'conditional', test, yes: make(true), no: make(false) });
+    if (isUndefined || pure && (!ts.isIdentifier(valueNode) || parts.done.pos < parts.value.pos)) return { type, ir: choose(test.ir) };
+    const item = read(parts.value);
+    const fresh = base => {
+      while ([...locals.values()].some(local => local.name === base)) base += '_';
+      return base;
+    };
+    const name = fresh('__tsr_result_value');
+    saved = { type: item.type, ir: { kind: 'variable', name } };
+    const bind = test => ({ kind: 'bind', name, value: item.ir, then: choose(test) });
+    if (parts.value.pos < parts.done.pos) return { type, ir: bind(test.ir) };
+    const flag = fresh('__tsr_result_done');
+    return { type, ir: { kind: 'bind', name: flag, value: test.ir, then: bind({ kind: 'variable', name: flag }) } };
   }
 
   // An object written by hand used as an iterator: an adapter generator calling its `next()`
@@ -642,7 +673,32 @@ export function createGeneratorLowering(ctx) {
     else if (parts.returns === ctx.optionalOf(parts.yields)) value = read('either', parts.returns);
     else if (parts.returns === 'void' && !ctx.definedOf(parts.yields) && !parts.yields.startsWith('nullish<')) {
       value = read('option', ctx.optionalOf(parts.yields));
-    } else fail(node, 'reading the value of an iterator result that may be either a yielded or a returned value is unsupported; check done first');
+    } else {
+      // Read the step once, then tag just the selected variant. A second
+      // read of an expression like it.next() would advance the iterator.
+      let expected = ctx.valueType(ctx.typeAt(node));
+      if (!ctx.unionAt(expected) || parts.returns === 'void') {
+        fail(node, 'unsupported iterator result union; check done first');
+      }
+      // After completion next() returns undefined even when TReturn excludes it.
+      // String conversion can represent this without asserting a defined value.
+      const parent = node.parent;
+      if (!ctx.definedOf(expected) && (ts.isTemplateSpan(parent)
+          || ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)
+            && parent.expression.text === 'String' && libraryDeclared(checker.getSymbolAtLocation(parent.expression)))) {
+        expected = ctx.optionalOf(expected);
+      }
+      const name = '__tsr_step_value' + loops++;
+      const input = { kind: 'variable', name };
+      const yielded = { type: parts.yields, ir: { kind: 'stepvalue', input, part: 'yield' } };
+      let returned = { type: parts.returns, ir: { kind: 'stepvalue', input, part: 'return' } };
+      if (!ctx.definedOf(expected) && ctx.definedOf(parts.returns)) {
+        returned = { type: ctx.definedOf(parts.returns), ir: { kind: 'unwrap', value: returned.ir } };
+      }
+      return { type: expected, ir: { kind: 'bind', name, value: step.ir,
+        then: { kind: 'conditional', test: { kind: 'stepdone', input },
+          yes: ctx.coerce(returned, expected, node), no: ctx.coerce(yielded, expected, node) } } };
+    }
     // A returned value typed without `undefined` (a done generator gives `undefined`).
     const expected = ctx.valueType(ctx.typeAt(node));
     if (expected && expected === ctx.definedOf(value.type)) return { type: expected, ir: { kind: 'unwrap', value: value.ir } };
@@ -691,36 +747,47 @@ export function createGeneratorLowering(ctx) {
   // request calls its method (owned function values, which share the locals they change).
   function objectIterator(node, locals, type) {
     const parts = generatorParts(type);
-    if (parts.async) fail(node, 'async iterators written by hand are unsupported');
+    const key = parts.async ? 'asyncIterator' : 'iterator';
+    const symbol = '@@' + key;
     const methods = new Map();
     for (const property of node.properties) {
       const name = property.name && (ts.isIdentifier(property.name) ? property.name.text
         : ts.isComputedPropertyName(property.name) && ts.isPropertyAccessExpression(property.name.expression)
           && ts.isIdentifier(property.name.expression.expression) && property.name.expression.expression.text === 'Symbol'
-          && property.name.expression.name.text === 'iterator' ? '@@iterator' : undefined);
+          && property.name.expression.name.text === key ? symbol : undefined);
       const fnNode = ts.isMethodDeclaration(property) ? property
         : ts.isPropertyAssignment(property) && (ts.isArrowFunction(property.initializer) || ts.isFunctionExpression(property.initializer))
           ? property.initializer : undefined;
-      if (!['next', 'return', '@@iterator'].includes(name) || !fnNode || methods.has(name)) {
-        fail(property, 'an iterator object literal has only next(), return() and [Symbol.iterator]() methods (state lives in locals)');
+      if (!['next', 'return', symbol].includes(name) || !fnNode || methods.has(name)) {
+        fail(property, `an iterator object literal has only next(), return() and [Symbol.${key}]() methods (state lives in locals)`);
       }
-      if (fnNode.asteriskToken || fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
-        fail(property, `an iterator's ${name === '@@iterator' ? '[Symbol.iterator]' : name}() must be a plain method`);
+      if (fnNode.asteriskToken || (!parts.async || name === symbol) && fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
+        fail(property, `an iterator's ${name === symbol ? '[Symbol.' + key + ']' : name}() must be a plain method`);
       }
       methods.set(name, fnNode);
     }
     if (!methods.has('next')) fail(node, 'an iterator object literal needs a next() method');
-    const self = methods.get('@@iterator');
-    if (self && !(ts.isMethodDeclaration(self) && self.body?.statements.length === 1 && ts.isReturnStatement(self.body.statements[0])
+    const self = methods.get(symbol);
+    if (self && !(ts.isMethodDeclaration(self) && !self.parameters.length && self.body?.statements.length === 1 && ts.isReturnStatement(self.body.statements[0])
         && self.body.statements[0].expression?.kind === K.ThisKeyword)) {
-      fail(self, 'an iterator object literal\'s [Symbol.iterator]() must return this');
+      fail(self, `an iterator object literal's [Symbol.${key}]() must return this`);
     }
-    const fnType = `fn<${resultType(parts.yields, parts.returns)}>`;
+    const result = resultType(parts.yields, parts.returns);
+    const fnType = parts.async ? `fn<promise<${result}>>` : `fn<${result}>`;
     const method = name => {
       const fnNode = methods.get(name);
       if (!fnNode) return undefined;
       if (fnNode.parameters.length) fail(fnNode.parameters[0], `an object literal iterator's ${name}() cannot take parameters`);
-      return ctx.ownedClosure(fnNode, locals, fnType);
+      if (!parts.async) return ctx.ownedClosure(fnNode, locals, fnType);
+      if (!fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
+        fail(fnNode, `an async iterator object literal's ${name}() must be async`);
+      }
+      methodResults.set(fnNode, result);
+      try {
+        return ctx.ownedClosure(fnNode, locals, fnType, true);
+      } finally {
+        methodResults.delete(fnNode);
+      }
     };
     const next = method('next');
     const close = method('return');

@@ -15,7 +15,8 @@ use ts_to_rust::{MAX_INPUT_BYTES, emit};
 const FRONT_END: &str = include_str!("../frontend/ts-to-rust.mjs");
 /// The declarations of the host platform layer the front end adds to programs (src/host.mjs
 /// finds them next to itself).
-const DECLARATIONS: [(&str, &str); 2] = [
+const DECLARATIONS: [(&str, &str); 3] = [
+    ("host-date.d.ts", include_str!("../../src/host-date.d.ts")),
     ("host-node.d.ts", include_str!("../../src/host-node.d.ts")),
     ("host-url.d.ts", include_str!("../../src/host-url.d.ts")),
 ];

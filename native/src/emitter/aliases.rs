@@ -131,6 +131,7 @@ impl Emitter<'_> {
                     input,
                     index,
                     relative: false,
+                    nullable: false,
                 },
         } = statement
         else {

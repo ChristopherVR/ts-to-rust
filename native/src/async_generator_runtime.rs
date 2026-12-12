@@ -40,12 +40,17 @@ pub mod __tsr_agen {
     struct Channel<T, R, N> {
         yielded: Option<T>,
         resume: Option<Resume<N, R>>,
+        forwarded: bool,
     }
 
     /// The body's end of its channel.
     pub struct Co<T, R = (), N = ()>(Arc<Mutex<Channel<T, R, N>>>);
 
     impl<T, R, N> Co<T, R, N> {
+        pub fn forward_return(&self) {
+            lock(&self.0).forwarded = true;
+        }
+
         /// `yield value` (of a value already awaited): suspends the body, and resolves to how
         /// it is resumed.
         pub fn suspend(&self, value: T) -> Suspend<T, R, N> {
@@ -90,6 +95,68 @@ pub mod __tsr_agen {
     /// An async iterator: what `next(value)`, `return(value)` and `throw(error)` do.
     trait Source<T, R, N>: Send + Sync {
         fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>);
+        fn forwarded_return(&self) -> bool;
+
+        fn has_return(&self) -> bool {
+            true
+        }
+    }
+
+    /// An object literal's methods return their own promises. Observing the settlement
+    /// directly avoids inserting another promise reaction before the loop resumes.
+    pub type Method<U> = Arc<dyn Fn() -> Result<Promise<U>, Error> + Send + Sync>;
+
+    struct Methods<U, T, R> {
+        next: Method<U>,
+        ret: Option<Method<U>>,
+        map: fn(U) -> Step<T, R>,
+    }
+
+    impl<U, T, R, N> Source<T, R, N> for Methods<U, T, R>
+    where
+        U: Clone + Send + 'static,
+        T: 'static,
+        R: 'static,
+    {
+        fn forwarded_return(&self) -> bool {
+            self.ret.is_none()
+        }
+
+        fn has_return(&self) -> bool {
+            self.ret.is_some()
+        }
+
+        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) {
+            let map = self.map;
+            let method = match how {
+                Resume::Next(_) => &self.next,
+                Resume::Return(value) => match &self.ret {
+                    Some(ret) => ret,
+                    None => return settle(Ok(Step::Done(value))),
+                },
+                Resume::Throw(_) => {
+                    let missing = || {
+                        Error::new(
+                            "TypeError",
+                            "The iterator does not provide a 'throw' method."
+                                .encode_utf16()
+                                .collect(),
+                        )
+                    };
+                    return match self.ret.as_ref().map(|ret| ret()) {
+                        None => settle(Err(missing())),
+                        Some(Err(error)) => settle(Err(error)),
+                        Some(Ok(result)) => result.observe(move |outcome| {
+                            settle(Err(outcome.err().unwrap_or_else(missing)));
+                        }),
+                    };
+                }
+            };
+            match method() {
+                Ok(result) => result.observe(move |outcome| settle(outcome.map(map))),
+                Err(error) => settle(Err(error)),
+            }
+        }
     }
 
     /// An async generator object, or another async iterator compiled as one: a shared handle.
@@ -129,6 +196,7 @@ pub mod __tsr_agen {
             let channel = Arc::new(Mutex::new(Channel {
                 yielded: None,
                 resume: None,
+                forwarded: false,
             }));
             let body: Body<R> = Box::pin(start(Co(channel.clone())));
             Self(Arc::new_cyclic(|this| Generator {
@@ -166,9 +234,25 @@ pub mod __tsr_agen {
             self.request(Resume::Next(N::default()), ::core::convert::identity)
         }
 
-        /// `return()` (as `for await` calls it on an early exit).
+        pub fn from_methods<U: Clone + Send + 'static>(
+            next: Method<U>,
+            ret: Option<Method<U>>,
+            map: fn(U) -> Step<T, R>,
+        ) -> Self {
+            Self(Arc::new(Methods { next, ret, map }))
+        }
+
+        pub fn forwarded_return(&self) -> bool {
+            self.0.forwarded_return()
+        }
+
         pub fn finish(&self) -> Promise<Step<T, R>> {
             self.request(Resume::Return(R::default()), ::core::convert::identity)
+        }
+
+        /// AsyncIteratorClose skips the await entirely when there is no return method.
+        pub fn close(&self) -> Option<Promise<Step<T, R>>> {
+            self.0.has_return().then(|| self.finish())
         }
     }
 
@@ -266,6 +350,10 @@ pub mod __tsr_agen {
         R: Clone + Default + Send + 'static,
         N: Default + Send + 'static,
     {
+        fn forwarded_return(&self) -> bool {
+            lock(&self.channel).forwarded
+        }
+
         fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) {
             let mut machine = lock(&self.machine);
             match how {
@@ -463,6 +551,7 @@ pub mod __tsr_agen {
                 return;
             };
             Promise::resolved(value).subscribe(Box::new(move |outcome| {
+                lock(&this.channel).forwarded = true;
                 this.complete_step(outcome.map(Step::Done));
                 this.drain_queue();
             }));
@@ -520,6 +609,10 @@ pub mod __tsr_agen {
         R: Clone + Default + Send + 'static,
         N: Default + Send + 'static,
     {
+        fn forwarded_return(&self) -> bool {
+            !self.closable || self.iterator.forwarded_return()
+        }
+
         fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) {
             let (step, close) = match how {
                 Resume::Next(sent) => (self.iterator.step(sent), true),

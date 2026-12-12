@@ -30,7 +30,7 @@ Compile from source when you can (`--allow-package` or `--package-source` for Ty
 
 ## Can I compile any npm package?
 
-No. `--compile-package` handles untyped CommonJS packages built from the patterns described in [JavaScript packages](modules/javascript-packages.md); ESM JavaScript packages, dynamic `require` and requires of other packages fail closed. `@xmldom/xmldom` 0.9.12's DOM building and serializer compile from unmodified source; its `DOMParser` does not compile yet.
+No. `--compile-package` handles the CommonJS patterns described in [JavaScript packages](modules/javascript-packages.md), including selected dependencies. ESM JavaScript packages and dynamic `require` calls remain unsupported. The compiler builds `@xmldom/xmldom` 0.9.12’s DOM, parser and serializer from unmodified source.
 
 ## Is the compiler fast? Is the output fast?
 
