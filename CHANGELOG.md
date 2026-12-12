@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.6
+
+- Infer literal format branches in package methods and preserve promised byte array identity (4349377)
+
+Built from main commit 43493773d8839cdcef2cdc1be73594cec7482ae2.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
