@@ -4452,13 +4452,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return builtinResult(stringType(), key);
       }
       // A function held by a record field, and `f.call(thisArg, ...args)` of a function value.
-      const held = recordsOf(receiver).flatMap(root => functionsOf(read(recordField(root, key))));
-      if (held.length) return callFunctions(held, node.arguments, context, node);
+      const values = recordsOf(receiver).flatMap(root => read(recordField(root, key)));
+      const held = functionsOf(values);
+      if (held.length) return callFunctions(held, node.arguments, context, node, values);
       if (key === 'call' && functionsOf(receiver).length) return callFunctions(functionsOf(receiver), node.arguments.slice(1), context);
     } else {
       // A parameter, local or expression (`(f || g)(x)`) holding a function value.
-      const held = functionsOf(typeOf(callee, context));
-      if (held.length) return callFunctions(held, node.arguments, context, node);
+      const values = typeOf(callee, context);
+      const held = functionsOf(values);
+      if (held.length) return callFunctions(held, node.arguments, context, node, values);
     }
     // A built-in function sees the collection itself.
     const argumentFacts = node.arguments.map(argument => typeOf(argument, context));
@@ -4515,10 +4517,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   }
   // Calls of function values: the functions each may call.
   const valueCalls = new Map();
-  function callFunctions(list, args, context, call) {
+  const nullableCalls = new Map();
+  function callFunctions(list, args, context, call, values) {
     const result = [];
     if (call) {
       const key = nodeId(call) + sfx(call, context);
+      if (values?.some(isEmpty) && values.every(fact => isEmpty(fact) || fact.startsWith('fn:'))) {
+        nullableCalls.set(key, { ...list[0], missing: [...new Set(values.filter(isEmpty))] });
+      }
       if (!valueCalls.has(key)) valueCalls.set(key, new Map());
       for (const ref of list) valueCalls.get(key).set(nodeId(ref.node) + ref.s, ref);
     }
@@ -5040,6 +5046,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     alwaysTaken.clear();
     nothingReads.clear();
     failedConditions.clear();
+    nullableCalls.clear();
     nullishOrs.clear();
     storedElements.clear();
     copyLoops.clear();
@@ -6256,6 +6263,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     convertsKey: (node, s = '') => convertedKeys.has(nodeId(node) + s),
     // How many arguments the functions a call of a function value may call can see: the most
     // parameters any declares (undefined when unknown, or when one reads `arguments`).
+    nullableCall: (call, s = '') => nullableCalls.get(nodeId(call) + s),
     valueCallArity: (call, s = '') => {
       const refs = valueCalls.get(nodeId(call) + s);
       if (!refs?.size) return undefined;

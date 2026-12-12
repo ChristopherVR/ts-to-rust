@@ -63,6 +63,29 @@ test('optional function parameters, optional tuple locals and stored functions i
   await compareStrings(t, SOURCE, ['optional', 'moduleValues', 'tuples', 'collections', 'table']);
 });
 
+test('optional stored callbacks preserve absence and propagate exceptions through borrowed calls', async t => {
+  await compareStrings(t, `
+    type Callback = (input: string) => string;
+    type Hooks = { read: Callback | undefined };
+    function run(fn: Callback | undefined, input: string): string {
+      if (fn === undefined) return "none";
+      return fn(input);
+    }
+    function read(input: string): string {
+      if (input === "") throw new Error("empty");
+      return input + "!";
+    }
+    function use(enabled: boolean, input: string): string {
+      const hooks: Hooks = { read: enabled ? read : undefined };
+      try { return run(hooks.read, input); }
+      catch (error) { return error instanceof Error ? error.message : "unexpected"; }
+    }
+    export function check(): string {
+      return use(true, "ok") + use(false, "") + use(true, "");
+    }
+  `, ['check']);
+});
+
 test('function values called without their required parameters fail closed', async t => {
   await rejects(t, [
     ['missing required', 'type F = (a: number, b?: number) => number;\nfunction call(f: F): number { return (f as unknown as (a?: number) => number)(); }\nexport function g(): number { return call((a, b = 1) => a + b); }',

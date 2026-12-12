@@ -183,6 +183,71 @@ test('Buffer unions keep byte views distinct through promises and narrowing', as
   `);
 });
 
+test('Buffer.concat copies mixed lists, spreads and byte windows with optional lengths', async t => {
+  await matchesNode(t, `
+    type Chunk = Buffer | Uint8Array;
+    function merge(parts: readonly Chunk[], length?: number): string {
+      try { return Buffer.concat(parts, length).toString('hex'); }
+      catch (e) { return e instanceof Error ? e.name + '/' + e.message : 'bad'; }
+    }
+    function bytes(parts: Uint8Array[]): string { return Buffer.concat(parts).toString('hex'); }
+    export function run(): string {
+      const plain = new Uint8Array([0, 1, 2, 3]);
+      const b = Buffer.from('xabcx');
+      const parts: Chunk[] = [b.slice(1, -1), plain.subarray(1, 3), Buffer.alloc(0)];
+      const mixed = [Buffer.from('A'), new Uint8Array([66])];
+      const copy = Buffer.concat([b.subarray(2, 3), ...parts, ...mixed, plain.subarray(2)]);
+      b[1] = 90;
+      return [copy.toString('hex'), merge(parts), merge(parts, 0), merge(parts, 4),
+        merge(parts, 9), merge(parts, -1), merge(parts, 1.25), merge([], -2),
+        Buffer.concat(mixed, undefined).toString(), bytes([plain.subarray(2), new Uint8Array(0)])].join('/');
+    }
+  `);
+});
+
+test('Buffer.concat evaluates each item and the length before copying bytes', async t => {
+  await matchesNode(t, `
+    class Trace {
+      log = '';
+      data = Buffer.from('abc');
+      first(): Buffer { this.log += 'a'; return this.data.slice(0, 2); }
+      next(): Uint8Array { this.log += 'b'; this.data[0] = 88; return new Uint8Array([67]); }
+      size(): number { this.log += 'c'; this.data[1] = 89; return 5; }
+    }
+    export function run(): string {
+      const t = new Trace();
+      const result = Buffer.concat([t.first(), t.next(), t.data], t.size());
+      t.data[0] = 1;
+      const direct = [Buffer.from('A'), Buffer.from('B')];
+      const spread = [Buffer.from('A'), Buffer.from('B')];
+      return [result.toString(), t.log,
+        Buffer.concat(direct, direct.pop()!.length + 1).toString('hex'),
+        Buffer.concat([...spread], spread.pop()!.length + 1).toString('hex'),
+        Buffer.concat([new Uint8Array([1, 2]).subarray(1)]).toString('hex')].join('/');
+    }
+  `);
+});
+
+test('Buffer.concat sees writes through an earlier Uint8Array and preserves copy independence', async t => {
+  await matchesNode(t, `
+    function change(bytes: Uint8Array): number {
+      bytes[0] = 67;
+      return 4;
+    }
+    export function run(): string {
+      const bytes = Uint8Array.of(65, 66);
+      const parts = [bytes, Buffer.from('!')];
+      bytes[1] = 88;
+      const copy = Buffer.concat(parts, change(bytes));
+      bytes[0] = 65;
+      const spread = Buffer.concat([...parts], change(bytes));
+      const repeated = Buffer.concat([bytes, bytes], change(bytes));
+      bytes[0] = 90;
+      return [copy.toString('hex'), spread.toString('hex'), repeated.toString('hex'), Buffer.concat(parts).toString('hex')].join('/');
+    }
+  `);
+});
+
 test('Buffer concatenation, byte lengths and repeated fill patterns match Node', async t => {
   await matchesNode(t, `
     export function run(): string {

@@ -3895,26 +3895,28 @@ impl<'m> Emitter<'m> {
         }
         if let Some(inner) = ty.defined() {
             return match bare {
+                Expr::Lend { value } => self.lent_function(value, ty, fallible, scope),
                 Expr::Undefined { .. } => Ok("::core::option::Option::None".to_owned()),
                 Expr::Some { value } => Ok(format!(
                     "::core::option::Option::Some({})",
                     self.function_argument(value, inner, fallible, scope)?
                 )),
-                Expr::Variable { name } => {
-                    let emitted = self.emitted_name(name, scope).to_owned();
-                    let local = self.function_locals.borrow().get(&emitted).copied();
-                    match local {
-                        Some(local)
-                            if local.kind == FunctionKind::Parameter
-                                && local.fallible == fallible
-                                && scope.get(name).is_some_and(|local| local.ty == ty) =>
-                        {
-                            Ok(format!("{emitted}.as_deref_mut()"))
-                        }
-                        _ => invalid("unsupported optional function argument"),
+                _ => {
+                    let (rust, function) = self.optional_function(bare, scope)?;
+                    if self.expression_type(bare, scope)? != ty || function.fallible != fallible {
+                        return invalid("incompatible optional function argument");
+                    }
+                    if function.kind == FunctionKind::Parameter {
+                        Ok(rust)
+                    } else {
+                        // Take a snapshot of the function pointer before later arguments
+                        // run, then lend the copy for the duration of the call.
+                        Ok(format!(
+                            "{{ {rust} }}.as_mut().map(|f| f as {})",
+                            inner.parameter()
+                        ))
                     }
                 }
-                _ => invalid("unsupported optional function argument"),
             };
         }
         if ty.signature().is_none() {
@@ -4128,10 +4130,17 @@ impl<'m> Emitter<'m> {
         scope: &Scopes,
     ) -> Result<String> {
         let rendered = self.expression(value, scope)?;
-        let Some((params, result)) = rendered.ty.func_signature() else {
+        let optional = ty.defined().is_some();
+        let signature = if optional {
+            rendered.ty.defined().and_then(Scalar::func_signature)
+        } else {
+            rendered.ty.func_signature()
+        };
+        let Some((params, result)) = signature else {
             return invalid("only an owned function value can be lent");
         };
-        if Scalar::function(params.clone(), result) != Some(ty) {
+        let inner = ty.defined().unwrap_or(ty);
+        if Scalar::function(params.clone(), result) != Some(inner) {
             return invalid(format!("{} lent where {ty} is expected", rendered.ty));
         }
         if !fallible {
@@ -4147,6 +4156,14 @@ impl<'m> Emitter<'m> {
             .map(|(name, param)| format!("{name}: {}", param.parameter()))
             .collect::<Vec<_>>()
             .join(", ");
+        if optional {
+            let call = inner.callable(Some(&self.error_type())).expect("function");
+            return Ok(format!(
+                "({}).map(|{held}| move |{signature}| ({held}.0)({})).as_mut().map(|f| f as &mut dyn FnMut{call})",
+                rendered.rust,
+                names.join(", ")
+            ));
+        }
         Ok(format!(
             "&mut {{ let {held} = {}; move |{signature}| ({held}.0)({}) }}",
             rendered.rust,
@@ -7902,7 +7919,12 @@ impl<'m> Emitter<'m> {
                 let Some(ty) = Scalar::optional(value.ty) else {
                     return invalid(format!("{} cannot be optional", value.ty));
                 };
-                (ty, format!("::core::option::Option::Some({})", value.rust))
+                let rust = if value.ty.signature().is_some() {
+                    integers::unparen(&value.rust)
+                } else {
+                    &value.rust
+                };
+                (ty, format!("::core::option::Option::Some({rust})"))
             }
             Expr::Nullish { op, value } => {
                 // `null` and `undefined` tests match the value in place: their patterns bind

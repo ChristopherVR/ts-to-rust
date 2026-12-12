@@ -49,13 +49,22 @@ export function createPromiseLowering(ctx) {
     return member && callable(member);
   }
 
+  // Awaited<T> keeps a receiver whose then may be absent. The checker's
+  // getAwaitedType can drop that branch when T is a union.
+  function optionalThen(type) {
+    if (type.isUnion?.()) return type.types.some(optionalThen);
+    const member = checker.getTypeOfPropertyOfType(type, 'then');
+    return member?.isUnion?.() && member.types.some(t => t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))
+      && member.types.some(t => t.getCallSignatures().length);
+  }
+
   // `Promise<T>` → `promise<T>` (`promise<void>` for `Promise<void>`); '' when T has no promise.
   function valueType(type) {
     if (!isPromiseType(type)) return undefined;
     let [argument] = checker.getTypeArguments(type) ?? [];
     // Inferred Promise<Thenable> (e.g. from .then) actually fulfills with
     // the recursively awaited value, never with the original receiver.
-    if (argument && isThenable(argument)) argument = checker.getAwaitedType(argument);
+    if (argument && isThenable(argument) && !optionalThen(argument)) argument = checker.getAwaitedType(argument);
     if (!argument) return '';
     // A promise that never fulfills (`Promise<never>`, from `Promise.reject`) holds no value.
     if (argument.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return 'promise<void>';
@@ -475,6 +484,11 @@ export function createPromiseLowering(ctx) {
     const name = ctx.receiverName();
     const job = { kind: 'promisenew', type, thenable: defer };
     const args = [{ kind: 'variable', name }];
+    if (binding.optionalLookup) {
+      // A non-callable then fulfills with the receiver itself. Keep the
+      // original handle even if a later read would produce a function.
+      job.plain = ctx.coerce({ type: ctx.valueType(source), ir: args[0] }, inner, node);
+    }
     for (const [index, param] of binding.params.entries()) {
       const signature = ctx.fnOf(param) ?? ctx.funcOf(param);
       if (!signature || signature.result !== 'void' || signature.params.length > 1) fail(node, 'unsupported then callback signature');
@@ -493,7 +507,15 @@ export function createPromiseLowering(ctx) {
           settle.value = primitiveReason(input, input ? value : { kind: 'void' });
         }
       } else {
-        if ((input ?? 'void') === inner || promisedOf(input) === inner) {
+        if (binding.optionalLookup) {
+          // A callback accepting the receiver would need another fresh lookup
+          // on each resolution. Do not treat a recursive thenable as plain data.
+          if (input === ctx.valueType(source)) fail(node, 'recursive thenable assimilation is unsupported');
+          if (!input || !ctx.unionAt(inner)?.members.includes(input)) {
+            fail(node, 'an optional then getter needs a promise result including the receiver and callback value');
+          }
+          settle.value = ctx.coerce({ type: input, ir: value }, inner, node);
+        } else if ((input ?? 'void') === inner || promisedOf(input) === inner) {
           if (input) settle.value = value;
         } else {
           // A resolving callback can itself take a thenable. Build a deferred
@@ -526,7 +548,7 @@ export function createPromiseLowering(ctx) {
   }
 
   const compiling = new Set();
-  function assimilate(node, locals, defer = false) {
+  function assimilate(node, locals, defer = false, expected) {
     if (!isThenable(ctx.typeAt(node))) return;
     // A PromiseLike assertion changes the static interface, never the object
     // whose then property JavaScript actually reads.
@@ -537,7 +559,8 @@ export function createPromiseLowering(ctx) {
     const binding = !method && ctx.thenBinding(node);
     if (!method && !binding) return;
     const awaited = checker.getAwaitedType(ctx.typeAt(node));
-    const inner = awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
+    const inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node))
+      : awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
     if (!inner) fail(node, 'unsupported thenable result');
     if (binding) return boundThenable(node, ctx.expression(node, locals).ir, binding, `promise<${inner}>`, inner, defer);
     const fn = plainFunction(method, 'a then method', false, true);
@@ -561,7 +584,7 @@ export function createPromiseLowering(ctx) {
 
   function returnedThenable(node, locals, result) {
     if (!promisedOf(result) || !isThenable(ctx.typeAt(node))) return;
-    const adopted = assimilate(node, locals, true);
+    const adopted = assimilate(node, locals, true, promisedOf(result));
     if (!adopted) fail(node, 'returning an unsupported thenable');
     return ctx.coerce(adopted, result, node);
   }
@@ -620,7 +643,7 @@ export function createPromiseLowering(ctx) {
       return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false } };
     }
     const argType = ctx.typeAt(arg);
-    const lowered = isThenable(argType) ? assimilate(arg, locals, true) : ctx.expression(arg, locals);
+    const lowered = isThenable(argType) ? assimilate(arg, locals, true, value) : ctx.expression(arg, locals);
     if (!lowered) fail(arg, 'resolving with an unsupported thenable');
     const ir = promisedOf(lowered.type) ? lowered.ir : value === 'void' ? voidArgument(lowered)
       : ctx.coerce(ctx.owned(lowered, arg), value, arg);
@@ -714,7 +737,8 @@ export function createPromiseLowering(ctx) {
         const result = ctx.resolvedResult(node, locals);
         if (result) return { type: `promise<${result.type}>`, ir: { kind: 'promiseof', value: result.ir } };
       }
-      const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals) : ctx.expression(arg, locals);
+      const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals, false, promisedOf(valueType(ctx.typeAt(node))))
+        : ctx.expression(arg, locals);
       if (!value) fail(arg, 'Promise.resolve of an unsupported thenable');
       if (promisedOf(value.type)) return value;
       const settled = settleUnion(value, node, false);
@@ -762,7 +786,7 @@ export function createPromiseLowering(ctx) {
       let input;
       if (ts.isArrayLiteralExpression(literal) && !literal.elements.some(ts.isSpreadElement)) {
         const items = literal.elements.map(item => {
-          const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true) : ctx.expression(item, locals);
+          const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true, element) : ctx.expression(item, locals);
           if (!value) fail(item, 'unsupported thenable');
           if (value.type === `promise<${element}>`) return value.ir;
           if (value.ir?.kind === 'promisereject') return { ...value.ir, type: `promise<${element}>` };

@@ -73,6 +73,24 @@ A class thenable's rejection callback can receive an instance of a compiled clas
 
 A class or local literal may expose a getter returning a callable `then`. A class may also hold the function in a field. Resolution reads the property synchronously and queues a call to the function it retrieved. Replacing the field later affects the next resolution. A getter that throws rejects the promise immediately. A second call to an already used resolving function skips lookup, and a return through `finally` waits for that block to finish before lookup.
 
+A class getter can switch between a function and `undefined` or between a function and `null`. Give the promise a union type that includes both the original receiver and the value the function supplies. Each resolution checks the getter once. A missing function fulfills immediately with the same receiver. A callable runs in a later job, even if the getter would now return something else.
+
+```ts
+type Handler = (ok: (n: number) => void) => void;
+class Source {
+  active = false;
+  get then(): Handler | undefined {
+    if (!this.active) return undefined;
+    return ok => ok(8);
+  }
+}
+const source = new Source();
+const plain = Promise.resolve<Source | number>(source);
+source.active = true;
+const called = Promise.resolve<Source | number>(source);
+// plain fulfills with source. called fulfills with 8.
+```
+
 Each resolution queues a fresh call. Class methods see the receiver's current fields and dispatch to overrides. A method may suspend or schedule its callback. The first resolve or reject wins, even when resolving to another thenable. A synchronous throw before settlement rejects the promise. The method's own return value is ignored. A record with a non-callable `then` field passes through as data.
 
 Combinators evaluate the complete array before reading the getters in input order and scheduling calls. They accept literal inputs and homogeneous arrays of class instances or interface values. A package's thenables cross the [interop boundary](../modules/interop.md) as promises.
@@ -235,6 +253,6 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 ## Not supported
 
 - Class-based async iterators outside `for await` and iterator literals with additional properties.
-- A `then` getter that can alternate between callable and non-callable values, recursive literal definitions and ambient declarations with no implementation or interop binding. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
+- A `then` getter mixing a function with non-callable values other than `undefined` or `null`, recursive thenable definitions and ambient declarations with no implementation or interop binding. Optional class getters need a promise result that represents both outcomes. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

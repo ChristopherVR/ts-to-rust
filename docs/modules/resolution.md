@@ -8,7 +8,7 @@ title: Module resolution
 
 - Named and namespace imports of supported values, relative specifiers and project-selected tsconfig `paths` aliases, plus named and star re-exports. TypeScript resolves them; the compiler checks every direct dependency, including barrels, for unsupported runtime behavior.
 - Type-only declarations are erased. A module of types only compiles to an empty Rust module.
-- Checked package subpaths and private imports support exact keys, wildcards, conditions and ordered target arrays. Private imports can point to allowlisted dependencies. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
+- Checked package subpaths and private imports support exact keys, wildcards, conditions and ordered target arrays. Private imports can point to the package’s own exports or allowlisted dependencies. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
 - Default exports and imports, below.
 - Namespace imports and namespace re-exports in dependencies (`export * as ns from './lib.js'`) support nested member reads, including `ns['count']`. A local `const alias = ns` preserves identity and live reads. Destructuring takes a snapshot. You can compare namespaces for equality and read `typeof ns`. Passing a namespace as an ordinary object, indexing it with a runtime key and exposing it as an entry-point Rust value remain unsupported.
 - `export *` re-exports every name of the module but `default`; a name the module declares or re-exports by name wins over a star, and one binding reached through several stars is one export. Where two stars export a name from different bindings, ECMAScript leaves the name out (importing it is an error), while TypeScript rejects the module (TS2308), so it fails at conversion.
@@ -77,7 +77,9 @@ A private `imports` map can redirect to an installed dependency. For example, wi
 }
 ~~~
 
-The compiler looks up the dependency from the directory containing the map. Each dependency reached this way needs its own `--allow-package` entry, including transitive dependencies. Both package imports and exports resolution must be enabled. Private redirects to Node builtins or to the declaring package’s own name remain unsupported.
+The compiler looks up the dependency from the directory containing the map. Each external dependency reached this way needs its own `--allow-package` entry, including transitive dependencies. Both package imports and exports resolution must be enabled. Private redirects to Node builtins remain unsupported.
+
+If the same manifest declares `"name": "@example/metrics"` and an `exports` map, the example becomes a self-reference. Node and the compiler select `./rates` from that map before searching installed packages. A blocked or missing export stops resolution even if another copy is installed. The project needs no allowlist entry for its own files. An installed package stays within its existing scope. If `exports` is absent or `null`, the name resolves as an external dependency and requires the allowlist entry.
 
 ~~~sh
 node bin/ts-to-rust.mjs --project tsconfig.browser.json --allow-package @example/metrics --input src/entry.ts --output generated.rs

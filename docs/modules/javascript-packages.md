@@ -173,6 +173,12 @@ A class whose instances are indexed with numbers (`this[this.length++] = node`, 
 
 A function value has the function type of its parameter and result slots; functions flowing into one slot share them, and calls through parameters, locals, record fields, `f.call(thisArg, ...)` and expressions such as `(f || g)(x)` reach them (a non-arrow function using `this` is not a value).
 
+A call such as `options.decode(bytes)` can select a function, `undefined` or `null`.
+For fixed signatures with the declared argument count, the compiler saves the callee,
+evaluates the arguments in order and then throws a `TypeError` if the callee is missing.
+An exception from an argument reaches the caller first. This also works for local
+function pointers and calls with no arguments.
+
 Top-level functions are analyzed once per tuple of argument kinds, like a generic instantiated per use: a parameter given arguments of different kinds across the package (a primitive type, an instance of one class hierarchy, an array of a kind, one record or one function value; `null` and `undefined` never split) gets one copy of the function per kind, with its own slots for the parameters, locals, closures and literals inside, so `f(1)` and `f('a')` type `f` twice, a helper given a callback type-checks it per callback, and recursion stays in its copy. The shared copy stands for the function where it is used as a value (calls through function values reach it) or imported by the program, where only the declaration file types it.
 
 ### Where facts come from

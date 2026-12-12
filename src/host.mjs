@@ -1042,6 +1042,91 @@ export function createHost(ctx) {
       : { type: 'f64', ir };
   }
 
+  let concatCount = 0;
+  function bufferConcat(args, locals) {
+    const buffer = 'host<buffer>';
+    const buffers = 'array<host<buffer>>';
+    const list = strip(args[0]);
+    const bindings = [];
+    const bind = value => {
+      const name = '__tsr_concat' + concatCount++;
+      bindings.push({ kind: 'bind', name, value });
+      return { kind: 'variable', name };
+    };
+    const bytes = source => host('buffer.fromBytes', [{ kind: 'typednew', type: 'typed<u8>', source }], buffer).ir;
+    // Keep the owner of a temporary subarray alive. Evaluate each bound now,
+    // but borrow the bytes only at the point where concat copies them.
+    const capture = ir => {
+      if (ir.kind === 'variable') return ir;
+      if (ir.kind === 'bytesubarray') return { ...ir, input: capture(ir.input), args: ir.args.map(bind) };
+      if (ir.kind === 'byteview') return { ...ir, input: capture(ir.input) };
+      return bind(ir);
+    };
+    const part = (value, node) => {
+      const item = ctx.consumeShared(value);
+      if (item.type === buffer) return item.ir;
+      if (item.type === 'typed<u8>' || item.type === 'bytes') return bytes(item.ir);
+      const members = ctx.unionOf(item.type);
+      if (!members?.includes(buffer) || members.length !== 2) fail(node, 'Buffer.concat needs Buffers or Uint8Arrays');
+      const other = members.find(type => type !== buffer);
+      const get = type => ({ kind: 'union', op: 'get', type, value: item.ir });
+      const data = ctx.consumeShared({ type: other, ir: get(other) });
+      if (data.type !== 'typed<u8>') fail(node, 'Buffer.concat needs Buffers or Uint8Arrays');
+      return { kind: 'conditional', test: { kind: 'union', op: 'is', type: buffer, value: item.ir },
+        yes: get(buffer), no: bytes(data.ir) };
+    };
+    // Keep handles until all arguments have run. A later item or totalLength
+    // may write through a view of an earlier item.
+    const array = (node, spread) => {
+      const value = ctx.expression(node, locals);
+      const input = ctx.consumeShared(!spread && value.ir.kind !== 'variable' && args[1]
+        ? { type: value.type, ir: bind(value.ir) } : value);
+      const type = /^array<(.*)>$/u.exec(input.type)?.[1];
+      if (!type) fail(node, 'Buffer.concat needs an array of Buffers or Uint8Arrays');
+      // Spread fixes the sequence now, but the referenced bytes are read later.
+      const source = spread ? bind({ kind: 'arrayconcat', type: input.type, parts: [input.ir] }) : input.ir;
+      if (type === buffer) return source;
+      const element = '__tsr_chunk' + concatCount++;
+      const result = part({ type, ir: { kind: 'variable', name: element } }, node);
+      return { kind: 'arraycallback', op: 'map', input: source,
+        callback: { type: buffer, element, body: [{ kind: 'return', value: result }] } };
+    };
+    let values;
+    if (ts.isArrayLiteralExpression(list)) {
+      const parts = [];
+      let items;
+      for (const item of list.elements) {
+        if (ts.isOmittedExpression(item)) fail(item, 'Buffer.concat does not support array holes');
+        if (ts.isSpreadElement(item)) {
+          const source = strip(item.expression);
+          if (ts.isArrayLiteralExpression(source) && !source.elements.length) continue;
+          parts.push(array(source, true));
+          items = undefined;
+          continue;
+        }
+        if (!items) {
+          items = [];
+          parts.push({ kind: 'arrayliteral', type: buffers, items });
+        }
+        const value = ctx.expression(strip(item), locals);
+        items.push(part({ type: value.type, ir: capture(value.ir) }, item));
+      }
+      values = parts.length === 1 ? parts[0] : parts.length ? { kind: 'arrayconcat', type: buffers, parts }
+        : { kind: 'arrayliteral', type: buffers, items: [] };
+    } else values = array(list, false);
+    let ir = host('buffer.concat', [values], buffer).ir;
+    if (args[1] && !ctx.isUndefined(strip(args[1]))) {
+      const length = ctx.expression(strip(args[1]), locals);
+      const total = bind(length.ir);
+      const explicit = size => host('buffer.concatLength', [values, size], buffer).ir;
+      if (length.type === 'f64') ir = explicit(total);
+      else if (length.type === 'optionalnumber') ir = { kind: 'conditional',
+        test: { kind: 'isundefined', value: total, negate: false }, yes: ir, no: explicit({ kind: 'unwrap', value: total }) };
+      else fail(args[1], 'Buffer.concat totalLength must be a number or undefined');
+    }
+    return { type: buffer, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) };
+  }
+
   function bufferExpression(node, locals) {
     const type = 'host<buffer>';
     if (ts.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Buffer') {
@@ -1089,12 +1174,7 @@ export function createHost(ctx) {
         if (input.type === type && args.length === 1) return host('buffer.length', [input.ir], 'f64');
       }
       if (method === 'concat' && args.length >= 1 && args.length <= 2) {
-        const list = strip(args[0]);
-        const values = ts.isArrayLiteralExpression(list) && !list.elements.length
-          ? { kind: 'arrayliteral', type: 'array<host<buffer>>', items: [] }
-          : lower(list, locals, 'array<host<buffer>>', 'Buffer.concat input');
-        return args.length === 1 ? host('buffer.concat', [values], type)
-          : host('buffer.concatLength', [values, lower(args[1], locals, 'f64', 'totalLength')], type);
+        return bufferConcat(args, locals);
       }
       if (method === 'isEncoding' && args.length === 1) {
         return host('buffer.validEncoding', [lower(args[0], locals, 'text', 'encoding')], 'bool');

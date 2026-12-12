@@ -886,6 +886,7 @@ impl Emitter<'_> {
             ty,
             thenable,
             getter,
+            plain,
             resolve,
             reject,
             body,
@@ -909,6 +910,7 @@ impl Emitter<'_> {
         let mut body = body.as_slice();
         let mut lookup = String::new();
         if *getter {
+            let ty_of_promise = value;
             let [
                 Stmt::Let {
                     name,
@@ -922,7 +924,17 @@ impl Emitter<'_> {
             else {
                 return invalid("then getter needs a function binding");
             };
-            if thenable.is_none() || ty.func_signature().is_none() {
+            let callable = if plain.is_some() {
+                ty.defined()
+            } else {
+                Some(*ty)
+            };
+            let Some(callable) = callable.filter(|ty| ty.func_signature().is_some()) else {
+                return invalid(
+                    "then getter must return an owned function or an optional function",
+                );
+            };
+            if thenable.is_none() {
                 return invalid("then getter must return an owned function");
             }
             // Getter failures reject the promise, even inside an enclosing
@@ -939,13 +951,25 @@ impl Emitter<'_> {
                 &mut inner,
                 name,
                 Local {
-                    ty: *ty,
+                    ty: callable,
                     mutable: false,
                     borrowed: false,
                 },
             )?;
-            lookup = format!("let {} = {read};", self.emitted_name(name, &inner));
+            let emitted = self.emitted_name(name, &inner);
+            lookup = if let Some(plain) = plain {
+                let receiver = self
+                    .owned_value(plain, &inner)?
+                    .expect(ty_of_promise, "plain then receiver")?;
+                format!(
+                    "let Some({emitted}) = {read} else {{ return Ok({ASYNC}::Then::Value({receiver})); }};"
+                )
+            } else {
+                format!("let {emitted} = {read};")
+            };
             body = rest;
+        } else if plain.is_some() {
+            return invalid("a plain receiver requires a then getter");
         }
         let fallback = self.fresh_local_name("__tsr_resolver", scope);
         let mut lines = Vec::new();
@@ -983,7 +1007,7 @@ impl Emitter<'_> {
         if let Some(defer) = thenable {
             if *getter {
                 return Ok(format!(
-                    "{{\n{}\n{ASYNC}::Promise::<{value}>::then_getter({defer}, move || {{ {lookup} ::core::result::Result::Ok(move |{fallback}: {ASYNC}::Resolver<{value}>| {{\n{}\n}}) }})\n}}",
+                    "{{\n{}\n{ASYNC}::Promise::<{value}>::then_getter({defer}, move || {{ {lookup} ::core::result::Result::Ok({ASYNC}::Then::Method(move |{fallback}: {ASYNC}::Resolver<{value}>| {{\n{}\n}})) }})\n}}",
                     prelude.join("\n"),
                     lines.join("\n")
                 ));

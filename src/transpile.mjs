@@ -426,6 +426,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     errorValue: (node, locals) => promises.errorValue(node, locals, 'throw'),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
+    consumeShared: value => consumeShared(value),
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
     staticDecoder: node => staticDecoder(node),
@@ -541,8 +542,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (member?.kind === 'method' && !member.static && !member.binding.generic) return dispatch(member, 'method');
       if (member?.kind === 'accessor' && member.get && !member.static) {
         const getter = dispatch(member, 'get');
-        const signature = funcOf(getter.result);
-        if (signature) return { ...signature, lookup: object => ({ kind: 'call', name: getter.name, args: [object] }), type: getter.result };
+        const optional = definedOf(getter.result);
+        const signature = funcOf(optional ?? getter.result);
+        if (signature) return { ...signature, lookup: object => ({ kind: 'call', name: getter.name, args: [object] }),
+          type: getter.result, optionalLookup: Boolean(optional) };
       }
       if (member?.kind === 'field' && funcOf(member.type)) {
         return { ...funcOf(member.type), type: member.type,
@@ -1637,6 +1640,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `undefined` result panics).
     if (value.type === 'optionaltext' && target === 'text' && node && isJsonText(node)) return { kind: 'unwrap', value: value.ir };
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
+    if (ownedFn && definedOf(target) && definedOf(value.type) === fnFromFunc(ownedFn)
+        && value.ir.kind === 'conditional') {
+      const arm = ir => ir.kind === 'undefined' ? { ...ir, type: target }
+        : ir.kind === 'some' ? { ...ir, value: ownedFunction({ type: definedOf(value.type), ir: ir.value }, ownedFn, node) }
+        : coerce({ type: value.type, ir }, target, node);
+      return { ...value.ir, yes: arm(value.ir.yes), no: arm(value.ir.no) };
+    }
     if (ownedFn && value.type === fnFromFunc(ownedFn)) {
       // A closure or module function becomes an owned function value.
       const made = ownedFunction(value, ownedFn, node);
@@ -1644,6 +1654,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (fnOf(target) && fnFromFunc(value.type) === target) {
       // An owned function value lent to a function-typed parameter for the call.
+      return { kind: 'lend', value: value.ir };
+    }
+    if (fnOf(definedOf(target)) && funcOf(definedOf(value.type)) && fnFromFunc(definedOf(value.type)) === definedOf(target)) {
       return { kind: 'lend', value: value.ir };
     }
     if (fnOf(definedOf(target)) && fnFromFunc(value.type) === definedOf(target)) {
@@ -3540,6 +3553,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const confined = confinedHandle(node);
     if (confined) confinedStaleCheck(node, confined);
     else staleCheck(node, info.items);
+    return consumeShared(value, info);
+  }
+
+  // A host operation that has bound the input handles and every subsequent
+  // argument can consume the collection immediately, with no intervening call.
+  function consumeShared(value, info = sharedCollectionOf(value.type)) {
+    if (!info) return value;
     return { type: info.sharedCollection, ir: { kind: 'load', target: { kind: 'field', object: value.ir, field: 'items' } } };
   }
 
@@ -4053,6 +4073,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!elementOf(type)) type = unshared(valueType(checker.getTypeAtLocation(node)));
       if (!elementOf(type)) fail(node, 'array literal needs a supported element type; annotate it');
+      // TypeScript may infer either supertype for a list mixing structurally
+      // compatible Buffers and Uint8Arrays. Preserve the actual byte views.
+      if (ts.isVariableDeclaration(node.parent) && !node.parent.type
+          && ['host<buffer>', 'typed<u8>'].includes(unshared(elementOf(type))) && node.elements.length > 1) {
+        const items = new Set(node.elements.map(item => ownedType(typeAt(item))));
+        if (items.size === 2 && items.has('host<buffer>') && [...items].some(item => unshared(item) === 'typed<u8>')) {
+          type = arrayOf(unionType([...items]));
+        }
+      }
       return { type, ir: arrayElements(node.elements, type, locals) };
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Symbol'

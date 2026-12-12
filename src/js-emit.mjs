@@ -1699,6 +1699,35 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return arrayLikeHelpers.get(key).name;
   }
+  // A missing callee throws only after all supplied arguments have run. Pass
+  // the function value first so an argument cannot replace it before the call.
+  function checkedCallHelper(node, ref, classRef, arity) {
+    const { node: fn, s, missing } = ref;
+    if (arity !== fn.parameters.length || fn.parameters.some(p => p.dotDotDotToken)) return;
+    const params = fn.parameters.map(p => types.parameter(p, classRef, s));
+    const result = types.result(fn, classRef, s);
+    if (params.some(p => p.error) || result.error && result.error !== 'no evidence') return;
+    const returns = result.error || result.text === 'undefined' ? 'void' : result.text;
+    const args = params.map((_, i) => 'arg' + i);
+    const signature = params.map((p, i) => args[i] + ': ' + p.text).join(', ');
+    const module = moduleOf(node);
+    const label = node.expression.getText();
+    const key = JSON.stringify([module.file, 'checkedCall', label, signature, returns, missing]);
+    if (!arrayLikeHelpers.has(key)) {
+      const symbol = checker.resolveName('TypeError', module.source, ts.SymbolFlags.Value, false);
+      if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, 'TypeError is shadowed in a checked call');
+      let name = 'tsrCall' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      const type = '((' + signature + ') => ' + returns + ') | ' + missing.join(' | ');
+      const text = `function ${name}(fn: ${type}${signature ? ', ' + signature : ''}): ${returns} {
+  if (fn == null) throw new TypeError(${JSON.stringify(label + ' is not a function')});
+  ${returns === 'void' ? '' : 'return '}fn(${args.join(', ')});
+}
+`;
+      arrayLikeHelpers.set(key, { name, module, text });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function primitiveHelper(node, spec) {
     const module = moduleOf(node);
     const { left, right, operator } = spec;
@@ -2472,6 +2501,21 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const nested = declared && ts.isFunctionDeclaration(declared) && !ts.isSourceFile(declared.parent) && !readsArguments(declared)
           && !declared.parameters.some(parameter => parameter.dotDotDotToken) ? declared.parameters.length : undefined;
         const arity = nested ?? types.valueCallArity(node, env.s);
+        // Indexed handler tables have their own checked dispatch, including
+        // the distinct failure at each missing intermediate row.
+        let base = callee;
+        while (ts.isElementAccessExpression(base)) base = strip(base.expression);
+        const checked = !ts.isOptionalChain(node) && !model.tables.has(base) && types.nullableCall(node, env.s);
+        if (checked && arity === node.arguments.length) {
+          const name = checkedCallHelper(node, checked, classRef, arity);
+          if (name) {
+            edits.push({ pos: node.getStart(source), end: node.getStart(source), text: name + '(' });
+            visit(node.expression);
+            edits.push({ pos: node.expression.end, end: node.arguments.pos, after: true, text: arity ? ', ' : '' });
+            for (const arg of node.arguments) visit(arg);
+            return;
+          }
+        }
         // Fewer arguments: the missing ones are passed as `undefined` (function types have no
         // optional parameters).
         if (arity !== undefined && arity > node.arguments.length) {

@@ -153,6 +153,76 @@ test('external private imports reject blocked exports, missing files and diverge
   }
 });
 
+test('private self-references use the project exports before a same-name installation', t => {
+  const { dir, write, pkg, run } = fixture(t);
+  write('package.json', {
+    name: '@fixtures/metrics', type: 'module',
+    imports: { '#base': '@fixtures/metrics', '#rates/*': '@fixtures/metrics/rates/*' },
+    exports: { '.': './base.ts', './rates/*': { browser: './local/*.ts', default: './fallback.ts' } },
+  });
+  write('entry.ts', `import { base } from '#base';
+    import { city } from '#rates/city';
+    export function rate() { return base + city; }`);
+  write('base.ts', 'export const base = 5;');
+  write('local/city.ts', 'export const city = 18;');
+  write(pkg + 'package.json', { name: '@fixtures/metrics', type: 'module',
+    exports: { '.': './duplicate.ts', './rates/city': './duplicate.ts' } });
+  write(pkg + 'duplicate.ts', 'export const base = 41; export const city = 82;');
+  const expected = nodeResult(dir, './entry.ts');
+  assert.equal(expected, '23');
+  assert.equal(rustResult(dir, write, []), expected);
+  write('tsconfig.json', {
+    compilerOptions: { moduleResolution: 'Bundler', customConditions: ['browser'], resolvePackageJsonExports: false },
+    include: ['entry.ts'],
+  });
+  assert.throws(() => run(false), /package exports requires Bundler module resolution with the package metadata enabled/);
+});
+
+test('private self-references retain the installed package scope for transitive imports', t => {
+  const { dir, write, descriptor, pkg, run } = fixture(t);
+  write('tsconfig.json', {
+    compilerOptions: { moduleResolution: 'Bundler', allowImportingTsExtensions: true, noEmit: true },
+    include: ['entry.ts'],
+  });
+  descriptor({ './rates': './rates.ts', './value': './value.ts' }, { imports: { '#value': '@fixtures/metrics/value' } });
+  write(pkg + 'rates.ts', "import { value } from '#value'; export function rate() { return 2 * value; }");
+  write(pkg + 'value.ts', "export { value } from './data.ts';");
+  write(pkg + 'data.ts', 'export const value = 9;');
+  const expected = nodeResult(dir, './entry.ts');
+  assert.equal(expected, '18');
+  assert.equal(rustResult(dir, write, ['@fixtures/metrics']), expected);
+  write(pkg + 'value.ts', "export { value } from '../../../outside.ts';");
+  write('outside.ts', 'export const value = 100;');
+  assert.equal(nodeResult(dir, './entry.ts'), '200');
+  assert.throws(run, /package dependency escapes the allowed package/);
+});
+
+test('private self-references do not fall through blocked, missing or mismatched exports', t => {
+  const { dir, write, run, pkg } = fixture(t);
+  write('entry.ts', "export { rate } from '#rates';");
+  write('local.ts', 'export function rate() { return 35; }');
+  write('types.d.ts', 'export declare function rate(): number;');
+  write(pkg + 'browser.ts', 'export function rate() { return 71; }');
+  const metadata = { name: '@fixtures/metrics', type: 'module', imports: { '#rates': '@fixtures/metrics/rates' } };
+  for (const [branch, result, diagnostic] of [
+    [null, 'ERR_PACKAGE_PATH_NOT_EXPORTED', /blocks this subpath/],
+    ['./missing.ts', 'ERR_MODULE_NOT_FOUND', /selected package target source is missing/],
+    ['./local.ts', '35', /checker and runtime package targets differ/],
+  ]) {
+    write('package.json', { ...metadata, exports: { './rates': { types: './types.d.ts', browser: branch } } });
+    assert.equal(nodeResult(dir, './entry.ts'), result);
+    assert.throws(run, diagnostic);
+  }
+  // Without an exports map a matching name alone does not make the import local.
+  write('package.json', metadata);
+  assert.equal(nodeResult(dir, './entry.ts'), '71');
+  assert.throws(() => run(false), /private import requires --allow-package/);
+  assert.equal(rustResult(dir, write, ['@fixtures/metrics']), '71');
+  write('package.json', { ...metadata, exports: null });
+  assert.equal(nodeResult(dir, './entry.ts'), '71');
+  assert.throws(() => run(false), /private import requires --allow-package/);
+});
+
 test('finds named exports with an exact ESM condition and validates the transitive package source', t => {
   const { run } = fixture(t);
   assert.throws(() => run(false), /bare dependency.*--allow-package/);

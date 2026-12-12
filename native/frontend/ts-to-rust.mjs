@@ -320,14 +320,19 @@ function allowlistedPackages(program, project, allowPackages) {
         }
         const map = data.imports;
         if (!map || typeof map !== "object" || Array.isArray(map)) fail3("package imports requires a declared subpath map");
-        const runtime = selectSubpath(map, specifier.text, conditions, fail3, true);
+        let runtime = selectSubpath(map, specifier.text, conditions, fail3, true);
         if (typeof runtime === "string" && !runtime.startsWith("./")) {
           const spec = splitPackage(runtime);
-          if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime) || spec.name === data.name) {
-            fail3("package imports requires an external dependency or a relative source target");
+          if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime)) {
+            fail3("package imports requires a package export or a relative source target");
           }
-          if (!allowed.has(spec.name)) fail3("private import requires --allow-package " + spec.name);
-          return claimExport(spec, manifest, specifier, target, fail3);
+          if (spec.name === data.name && data.exports != null) {
+            resolutionProfile("package exports", source, specifier, fail3);
+            runtime = selectExport(data.exports, spec.key, conditions, fail3);
+          } else {
+            if (!allowed.has(spec.name)) fail3("private import requires --allow-package " + spec.name);
+            return claimExport(spec, manifest, specifier, target, fail3);
+          }
         }
         proveExactTarget(folder, runtime, target, commonjs, fail3);
         if (packageScope) packageFiles.set(target, packageScope);
@@ -5458,6 +5463,95 @@ function createHost(ctx) {
     const ir = bindings.reduceRight((then, binding) => ({ ...binding, then }), result);
     return method === "includes" ? { type: "bool", ir: { kind: "binary", op: ">=", left: ir, right: bits(0) } } : { type: "f64", ir };
   }
+  let concatCount = 0;
+  function bufferConcat(args, locals) {
+    const buffer = "host<buffer>";
+    const buffers = "array<host<buffer>>";
+    const list = strip3(args[0]);
+    const bindings = [];
+    const bind = (value) => {
+      const name = "__tsr_concat" + concatCount++;
+      bindings.push({ kind: "bind", name, value });
+      return { kind: "variable", name };
+    };
+    const bytes = (source) => host("buffer.fromBytes", [{ kind: "typednew", type: "typed<u8>", source }], buffer).ir;
+    const capture = (ir2) => {
+      if (ir2.kind === "variable") return ir2;
+      if (ir2.kind === "bytesubarray") return { ...ir2, input: capture(ir2.input), args: ir2.args.map(bind) };
+      if (ir2.kind === "byteview") return { ...ir2, input: capture(ir2.input) };
+      return bind(ir2);
+    };
+    const part = (value, node) => {
+      const item = ctx.consumeShared(value);
+      if (item.type === buffer) return item.ir;
+      if (item.type === "typed<u8>" || item.type === "bytes") return bytes(item.ir);
+      const members = ctx.unionOf(item.type);
+      if (!members?.includes(buffer) || members.length !== 2) fail3(node, "Buffer.concat needs Buffers or Uint8Arrays");
+      const other = members.find((type) => type !== buffer);
+      const get = (type) => ({ kind: "union", op: "get", type, value: item.ir });
+      const data = ctx.consumeShared({ type: other, ir: get(other) });
+      if (data.type !== "typed<u8>") fail3(node, "Buffer.concat needs Buffers or Uint8Arrays");
+      return {
+        kind: "conditional",
+        test: { kind: "union", op: "is", type: buffer, value: item.ir },
+        yes: get(buffer),
+        no: bytes(data.ir)
+      };
+    };
+    const array = (node, spread) => {
+      const value = ctx.expression(node, locals);
+      const input = ctx.consumeShared(!spread && value.ir.kind !== "variable" && args[1] ? { type: value.type, ir: bind(value.ir) } : value);
+      const type = /^array<(.*)>$/u.exec(input.type)?.[1];
+      if (!type) fail3(node, "Buffer.concat needs an array of Buffers or Uint8Arrays");
+      const source = spread ? bind({ kind: "arrayconcat", type: input.type, parts: [input.ir] }) : input.ir;
+      if (type === buffer) return source;
+      const element = "__tsr_chunk" + concatCount++;
+      const result = part({ type, ir: { kind: "variable", name: element } }, node);
+      return {
+        kind: "arraycallback",
+        op: "map",
+        input: source,
+        callback: { type: buffer, element, body: [{ kind: "return", value: result }] }
+      };
+    };
+    let values;
+    if (typescript_default.isArrayLiteralExpression(list)) {
+      const parts = [];
+      let items;
+      for (const item of list.elements) {
+        if (typescript_default.isOmittedExpression(item)) fail3(item, "Buffer.concat does not support array holes");
+        if (typescript_default.isSpreadElement(item)) {
+          const source = strip3(item.expression);
+          if (typescript_default.isArrayLiteralExpression(source) && !source.elements.length) continue;
+          parts.push(array(source, true));
+          items = void 0;
+          continue;
+        }
+        if (!items) {
+          items = [];
+          parts.push({ kind: "arrayliteral", type: buffers, items });
+        }
+        const value = ctx.expression(strip3(item), locals);
+        items.push(part({ type: value.type, ir: capture(value.ir) }, item));
+      }
+      values = parts.length === 1 ? parts[0] : parts.length ? { kind: "arrayconcat", type: buffers, parts } : { kind: "arrayliteral", type: buffers, items: [] };
+    } else values = array(list, false);
+    let ir = host("buffer.concat", [values], buffer).ir;
+    if (args[1] && !ctx.isUndefined(strip3(args[1]))) {
+      const length = ctx.expression(strip3(args[1]), locals);
+      const total = bind(length.ir);
+      const explicit = (size) => host("buffer.concatLength", [values, size], buffer).ir;
+      if (length.type === "f64") ir = explicit(total);
+      else if (length.type === "optionalnumber") ir = {
+        kind: "conditional",
+        test: { kind: "isundefined", value: total, negate: false },
+        yes: ir,
+        no: explicit({ kind: "unwrap", value: total })
+      };
+      else fail3(args[1], "Buffer.concat totalLength must be a number or undefined");
+    }
+    return { type: buffer, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) };
+  }
   function bufferExpression(node, locals) {
     const type = "host<buffer>";
     if (typescript_default.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "Buffer") {
@@ -5503,9 +5597,7 @@ function createHost(ctx) {
         if (input.type === type && args.length === 1) return host("buffer.length", [input.ir], "f64");
       }
       if (method === "concat" && args.length >= 1 && args.length <= 2) {
-        const list = strip3(args[0]);
-        const values = typescript_default.isArrayLiteralExpression(list) && !list.elements.length ? { kind: "arrayliteral", type: "array<host<buffer>>", items: [] } : lower(list, locals, "array<host<buffer>>", "Buffer.concat input");
-        return args.length === 1 ? host("buffer.concat", [values], type) : host("buffer.concatLength", [values, lower(args[1], locals, "f64", "totalLength")], type);
+        return bufferConcat(args, locals);
       }
       if (method === "isEncoding" && args.length === 1) {
         return host("buffer.validEncoding", [lower(args[0], locals, "text", "encoding")], "bool");
@@ -9479,12 +9571,14 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         }
         return builtinResult(stringType(), key);
       }
-      const held = recordsOf(receiver).flatMap((root2) => functionsOf(read(recordField(root2, key))));
-      if (held.length) return callFunctions(held, node.arguments, context, node);
+      const values = recordsOf(receiver).flatMap((root2) => read(recordField(root2, key)));
+      const held = functionsOf(values);
+      if (held.length) return callFunctions(held, node.arguments, context, node, values);
       if (key === "call" && functionsOf(receiver).length) return callFunctions(functionsOf(receiver), node.arguments.slice(1), context);
     } else {
-      const held = functionsOf(typeOf(callee, context));
-      if (held.length) return callFunctions(held, node.arguments, context, node);
+      const values = typeOf(callee, context);
+      const held = functionsOf(values);
+      if (held.length) return callFunctions(held, node.arguments, context, node, values);
     }
     const argumentFacts = node.arguments.map((argument) => typeOf(argument, context));
     node.arguments.forEach((argument, index) => collectionUse(argument, argumentFacts[index], context));
@@ -9528,10 +9622,14 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     return Boolean(last && typescript_default.isExpressionStatement(last) && typescript_default.isCallExpression(strip2(last.expression)) && neverReturns(strip2(last.expression)));
   }
   const valueCalls = /* @__PURE__ */ new Map();
-  function callFunctions(list, args, context, call2) {
+  const nullableCalls = /* @__PURE__ */ new Map();
+  function callFunctions(list, args, context, call2, values) {
     const result = [];
     if (call2) {
       const key = nodeId(call2) + sfx(call2, context);
+      if (values?.some(isEmpty) && values.every((fact) => isEmpty(fact) || fact.startsWith("fn:"))) {
+        nullableCalls.set(key, { ...list[0], missing: [...new Set(values.filter(isEmpty))] });
+      }
       if (!valueCalls.has(key)) valueCalls.set(key, /* @__PURE__ */ new Map());
       for (const ref of list) valueCalls.get(key).set(nodeId(ref.node) + ref.s, ref);
     }
@@ -10008,6 +10106,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     alwaysTaken.clear();
     nothingReads.clear();
     failedConditions.clear();
+    nullableCalls.clear();
     nullishOrs.clear();
     storedElements.clear();
     copyLoops.clear();
@@ -11114,6 +11213,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     convertsKey: (node, s = "") => convertedKeys.has(nodeId(node) + s),
     // How many arguments the functions a call of a function value may call can see: the most
     // parameters any declares (undefined when unknown, or when one reads `arguments`).
+    nullableCall: (call2, s = "") => nullableCalls.get(nodeId(call2) + s),
     valueCallArity: (call2, s = "") => {
       const refs = valueCalls.get(nodeId(call2) + s);
       if (!refs?.size) return void 0;
@@ -12822,6 +12922,33 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     }
     return arrayLikeHelpers.get(key).name;
   }
+  function checkedCallHelper(node, ref, classRef, arity) {
+    const { node: fn, s, missing } = ref;
+    if (arity !== fn.parameters.length || fn.parameters.some((p) => p.dotDotDotToken)) return;
+    const params = fn.parameters.map((p) => types.parameter(p, classRef, s));
+    const result = types.result(fn, classRef, s);
+    if (params.some((p) => p.error) || result.error && result.error !== "no evidence") return;
+    const returns = result.error || result.text === "undefined" ? "void" : result.text;
+    const args = params.map((_, i) => "arg" + i);
+    const signature3 = params.map((p, i) => args[i] + ": " + p.text).join(", ");
+    const module = moduleOf(node);
+    const label = node.expression.getText();
+    const key = JSON.stringify([module.file, "checkedCall", label, signature3, returns, missing]);
+    if (!arrayLikeHelpers.has(key)) {
+      const symbol = checker.resolveName("TypeError", module.source, typescript_default.SymbolFlags.Value, false);
+      if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, "TypeError is shadowed in a checked call");
+      let name = "tsrCall" + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += "_";
+      const type = "((" + signature3 + ") => " + returns + ") | " + missing.join(" | ");
+      const text = `function ${name}(fn: ${type}${signature3 ? ", " + signature3 : ""}): ${returns} {
+  if (fn == null) throw new TypeError(${JSON.stringify(label + " is not a function")});
+  ${returns === "void" ? "" : "return "}fn(${args.join(", ")});
+}
+`;
+      arrayLikeHelpers.set(key, { name, module, text });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function primitiveHelper(node, spec) {
     const module = moduleOf(node);
     const { left, right, operator } = spec;
@@ -13540,6 +13667,19 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         const declared = typescript_default.isIdentifier(callee) ? model.valueAt(callee)?.valueDeclaration : void 0;
         const nested = declared && typescript_default.isFunctionDeclaration(declared) && !typescript_default.isSourceFile(declared.parent) && !readsArguments(declared) && !declared.parameters.some((parameter) => parameter.dotDotDotToken) ? declared.parameters.length : void 0;
         const arity = nested ?? types.valueCallArity(node, env.s);
+        let base = callee;
+        while (typescript_default.isElementAccessExpression(base)) base = strip2(base.expression);
+        const checked = !typescript_default.isOptionalChain(node) && !model.tables.has(base) && types.nullableCall(node, env.s);
+        if (checked && arity === node.arguments.length) {
+          const name = checkedCallHelper(node, checked, classRef, arity);
+          if (name) {
+            edits.push({ pos: node.getStart(source), end: node.getStart(source), text: name + "(" });
+            visit(node.expression);
+            edits.push({ pos: node.expression.end, end: node.arguments.pos, after: true, text: arity ? ", " : "" });
+            for (const arg of node.arguments) visit(arg);
+            return;
+          }
+        }
         if (arity !== void 0 && arity > node.arguments.length) {
           const missing2 = Array.from({ length: arity - node.arguments.length }, () => "undefined");
           const at = node.arguments.length ? node.arguments.at(-1).end : node.end - 1;
@@ -19184,10 +19324,15 @@ function createPromiseLowering(ctx) {
     const callable = (part) => part.isUnion?.() ? part.types.some(callable) : Boolean(part.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown) || part.getCallSignatures().length);
     return member && callable(member);
   }
+  function optionalThen(type) {
+    if (type.isUnion?.()) return type.types.some(optionalThen);
+    const member = checker.getTypeOfPropertyOfType(type, "then");
+    return member?.isUnion?.() && member.types.some((t) => t.flags & (typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined)) && member.types.some((t) => t.getCallSignatures().length);
+  }
   function valueType(type) {
     if (!isPromiseType(type)) return void 0;
     let [argument] = checker.getTypeArguments(type) ?? [];
-    if (argument && isThenable(argument)) argument = checker.getAwaitedType(argument);
+    if (argument && isThenable(argument) && !optionalThen(argument)) argument = checker.getAwaitedType(argument);
     if (!argument) return "";
     if (argument.flags & (typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Never)) return "promise<void>";
     const inner = ctx.valueType(argument);
@@ -19554,6 +19699,9 @@ function createPromiseLowering(ctx) {
     const name = ctx.receiverName();
     const job = { kind: "promisenew", type, thenable: defer };
     const args = [{ kind: "variable", name }];
+    if (binding.optionalLookup) {
+      job.plain = ctx.coerce({ type: ctx.valueType(source), ir: args[0] }, inner, node);
+    }
     for (const [index, param] of binding.params.entries()) {
       const signature2 = ctx.fnOf(param) ?? ctx.funcOf(param);
       if (!signature2 || signature2.result !== "void" || signature2.params.length > 1) fail3(node, "unsupported then callback signature");
@@ -19572,7 +19720,13 @@ function createPromiseLowering(ctx) {
           settle2.value = primitiveReason(input, input ? value : { kind: "void" });
         }
       } else {
-        if ((input ?? "void") === inner || promisedOf(input) === inner) {
+        if (binding.optionalLookup) {
+          if (input === ctx.valueType(source)) fail3(node, "recursive thenable assimilation is unsupported");
+          if (!input || !ctx.unionAt(inner)?.members.includes(input)) {
+            fail3(node, "an optional then getter needs a promise result including the receiver and callback value");
+          }
+          settle2.value = ctx.coerce({ type: input, ir: value }, inner, node);
+        } else if ((input ?? "void") === inner || promisedOf(input) === inner) {
           if (input) settle2.value = value;
         } else {
           const method = checker.getTypeOfPropertyOfType(source, "then");
@@ -19606,7 +19760,7 @@ function createPromiseLowering(ctx) {
     return { type, ir: { kind: "bind", name, value: receiver, then: job } };
   }
   const compiling = /* @__PURE__ */ new Set();
-  function assimilate(node, locals, defer = false) {
+  function assimilate(node, locals, defer = false, expected) {
     if (!isThenable(ctx.typeAt(node))) return;
     let actual = ctx.stripParens(node);
     while (typescript_default.isAsExpression(actual) || typescript_default.isTypeAssertionExpression(actual)) actual = ctx.stripParens(actual.expression);
@@ -19615,7 +19769,7 @@ function createPromiseLowering(ctx) {
     const binding = !method && ctx.thenBinding(node);
     if (!method && !binding) return;
     const awaited = checker.getAwaitedType(ctx.typeAt(node));
-    const inner = awaited && (awaited.flags & (typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Undefined) ? "void" : ctx.valueType(awaited));
+    const inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node)) : awaited && (awaited.flags & (typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Undefined) ? "void" : ctx.valueType(awaited));
     if (!inner) fail3(node, "unsupported thenable result");
     if (binding) return boundThenable(node, ctx.expression(node, locals).ir, binding, `promise<${inner}>`, inner, defer);
     const fn = plainFunction(method, "a then method", false, true);
@@ -19638,7 +19792,7 @@ function createPromiseLowering(ctx) {
   }
   function returnedThenable(node, locals, result) {
     if (!promisedOf(result) || !isThenable(ctx.typeAt(node))) return;
-    const adopted = assimilate(node, locals, true);
+    const adopted = assimilate(node, locals, true, promisedOf(result));
     if (!adopted) fail3(node, "returning an unsupported thenable");
     return ctx.coerce(adopted, result, node);
   }
@@ -19684,7 +19838,7 @@ function createPromiseLowering(ctx) {
       return { type: "void", ir: { kind: "settle", name: local.name, reject: false } };
     }
     const argType = ctx.typeAt(arg);
-    const lowered = isThenable(argType) ? assimilate(arg, locals, true) : ctx.expression(arg, locals);
+    const lowered = isThenable(argType) ? assimilate(arg, locals, true, value) : ctx.expression(arg, locals);
     if (!lowered) fail3(arg, "resolving with an unsupported thenable");
     const ir = promisedOf(lowered.type) ? lowered.ir : value === "void" ? voidArgument(lowered) : ctx.coerce(ctx.owned(lowered, arg), value, arg);
     return { type: "void", ir: { kind: "settle", name: local.name, reject: false, value: ir } };
@@ -19767,7 +19921,7 @@ function createPromiseLowering(ctx) {
         const result = ctx.resolvedResult(node, locals);
         if (result) return { type: `promise<${result.type}>`, ir: { kind: "promiseof", value: result.ir } };
       }
-      const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals) : ctx.expression(arg, locals);
+      const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals, false, promisedOf(valueType(ctx.typeAt(node)))) : ctx.expression(arg, locals);
       if (!value) fail3(arg, "Promise.resolve of an unsupported thenable");
       if (promisedOf(value.type)) return value;
       const settled = settleUnion(value, node, false);
@@ -19812,7 +19966,7 @@ function createPromiseLowering(ctx) {
       let input;
       if (typescript_default.isArrayLiteralExpression(literal) && !literal.elements.some(typescript_default.isSpreadElement)) {
         const items = literal.elements.map((item) => {
-          const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true) : ctx.expression(item, locals);
+          const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true, element) : ctx.expression(item, locals);
           if (!value) fail3(item, "unsupported thenable");
           if (value.type === `promise<${element}>`) return value.ir;
           if (value.ir?.kind === "promisereject") return { ...value.ir, type: `promise<${element}>` };
@@ -23009,6 +23163,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     errorValue: (node, locals) => promises.errorValue(node, locals, "throw"),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
+    consumeShared: (value) => consumeShared(value),
     coerce: (value, target, node) => coerce(value, target, node),
     stripAssertions: (node) => stripAssertions(node),
     isPure: (node) => isPure(node),
@@ -23130,8 +23285,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (member?.kind === "method" && !member.static && !member.binding.generic) return dispatch(member, "method");
       if (member?.kind === "accessor" && member.get && !member.static) {
         const getter = dispatch(member, "get");
-        const signature2 = funcOf(getter.result);
-        if (signature2) return { ...signature2, lookup: (object) => ({ kind: "call", name: getter.name, args: [object] }), type: getter.result };
+        const optional = definedOf(getter.result);
+        const signature2 = funcOf(optional ?? getter.result);
+        if (signature2) return {
+          ...signature2,
+          lookup: (object) => ({ kind: "call", name: getter.name, args: [object] }),
+          type: getter.result,
+          optionalLookup: Boolean(optional)
+        };
       }
       if (member?.kind === "field" && funcOf(member.type)) {
         return {
@@ -24094,11 +24255,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === DYN) return dynamic.unbox(value, target, node).ir;
     if (value.type === "optionaltext" && target === "text" && node && isJsonText(node)) return { kind: "unwrap", value: value.ir };
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : void 0;
+    if (ownedFn && definedOf(target) && definedOf(value.type) === fnFromFunc(ownedFn) && value.ir.kind === "conditional") {
+      const arm = (ir2) => ir2.kind === "undefined" ? { ...ir2, type: target } : ir2.kind === "some" ? { ...ir2, value: ownedFunction({ type: definedOf(value.type), ir: ir2.value }, ownedFn, node) } : coerce({ type: value.type, ir: ir2 }, target, node);
+      return { ...value.ir, yes: arm(value.ir.yes), no: arm(value.ir.no) };
+    }
     if (ownedFn && value.type === fnFromFunc(ownedFn)) {
       const made = ownedFunction(value, ownedFn, node);
       return ownedFn === target ? made : { kind: "some", value: made };
     }
     if (fnOf(target) && fnFromFunc(value.type) === target) {
+      return { kind: "lend", value: value.ir };
+    }
+    if (fnOf(definedOf(target)) && funcOf(definedOf(value.type)) && fnFromFunc(definedOf(value.type)) === definedOf(target)) {
       return { kind: "lend", value: value.ir };
     }
     if (fnOf(definedOf(target)) && fnFromFunc(value.type) === definedOf(target)) {
@@ -25689,6 +25857,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const confined = confinedHandle(node);
     if (confined) confinedStaleCheck(node, confined);
     else staleCheck(node, info.items);
+    return consumeShared(value, info);
+  }
+  function consumeShared(value, info = sharedCollectionOf(value.type)) {
+    if (!info) return value;
     return { type: info.sharedCollection, ir: { kind: "load", target: { kind: "field", object: value.ir, field: "items" } } };
   }
   function confinedHandle(node) {
@@ -26143,6 +26315,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!elementOf(type)) type = unshared(valueType(checker.getTypeAtLocation(node)));
       if (!elementOf(type)) fail2(node, "array literal needs a supported element type; annotate it");
+      if (typescript_default.isVariableDeclaration(node.parent) && !node.parent.type && ["host<buffer>", "typed<u8>"].includes(unshared(elementOf(type))) && node.elements.length > 1) {
+        const items2 = new Set(node.elements.map((item) => ownedType(typeAt(item))));
+        if (items2.size === 2 && items2.has("host<buffer>") && [...items2].some((item) => unshared(item) === "typed<u8>")) {
+          type = arrayOf(unionType([...items2]));
+        }
+      }
       return { type, ir: arrayElements(node.elements, type, locals) };
     }
     if (typescript_default.isCallExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "Symbol" && builtin(node.expression)) {

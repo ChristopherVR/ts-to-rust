@@ -151,7 +151,9 @@ export function edit(): string {
 }
 ```
 
-- `Buffer.alloc(size, fill?, encoding?)` zeroes the bytes or repeats a number, string or Buffer. `Buffer.concat` accepts a list of Buffers and an optional total length. A shorter length truncates the result and a longer one adds zeroes.
+- `Buffer.alloc(size, fill?, encoding?)` zeroes the bytes or repeats a number, string or Buffer.
+- `Buffer.concat(list, totalLength?)` accepts Buffers and Uint8Arrays in the same list, including array spreads. Each view contributes only its visible bytes. For example, `Buffer.concat([Buffer.from('ab').slice(1), Uint8Array.of(99)]).toString()` returns `'bc'`. The copy happens after all arguments run, so changes to the inputs during argument evaluation are visible. Later writes leave the result unchanged.
+- Omitting `totalLength` or passing `undefined` uses the sum of the input lengths. A shorter length truncates the result and a longer one adds zeroes. An empty list always gives an empty Buffer.
 - `Buffer.from` accepts a string with optional encoding, a number array, a numeric typed array or another Buffer. `toString(encoding?, start?, end?)`, `Buffer.byteLength` and `Buffer.isEncoding` support UTF-8, UTF-16LE, Latin-1, ASCII, hex, base64, base64url and Node's encoding aliases. `byteLength` accepts strings and Buffers.
 - Read `length`, `byteLength` and indexed bytes. An out-of-range read yields `undefined`. An out-of-range assignment has no effect. `Buffer.isBuffer` distinguishes Buffers from ordinary Uint8Arrays, including in unions.
 - `indexOf`, `lastIndexOf` and `includes` search the visible bytes for a string, a number converted to one byte, a Buffer or a Uint8Array. A union of these types also works. Offsets count bytes from the start of the view, or from the end for negative values. An empty search string matches at the offset clamped to the view.
@@ -159,7 +161,7 @@ export function edit(): string {
 - Compiled searches encode unpaired surrogates like `Buffer.from`. UTF-8 replaces them with U+FFFD, UTF-16LE preserves them, and Latin-1 and ASCII keep the low byte. For portable UTF-8 searches, pass `Buffer.from(needle)` directly. Some Node versions can terminate when searching for a string containing an unpaired surrogate.
 - Invalid allocation lengths, fill patterns and encodings can throw catchable errors. The runtime preserves error names and messages. Node-specific error codes are unavailable.
 
-The legacy constructor, unsafe allocation, wrapping an ArrayBuffer without copying, mixed lists of Buffers and Uint8Arrays in `concat`, and the full set of numeric read/write methods remain unsupported.
+The legacy constructor, unsafe allocation, wrapping an ArrayBuffer without copying, and the full set of numeric read/write methods remain unsupported.
 
 ## Node.js file system: `node:fs` and `node:fs/promises`
 

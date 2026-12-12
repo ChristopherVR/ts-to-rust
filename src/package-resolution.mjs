@@ -231,16 +231,22 @@ export function allowlistedPackages(program, project, allowPackages) {
         }
         const map = data.imports;
         if (!map || typeof map !== 'object' || Array.isArray(map)) fail('package imports requires a declared subpath map');
-        const runtime = selectSubpath(map, specifier.text, conditions, fail, true);
+        let runtime = selectSubpath(map, specifier.text, conditions, fail, true);
         if (typeof runtime === 'string' && !runtime.startsWith('./')) {
           const spec = splitPackage(runtime);
-          if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime) || spec.name === data.name) {
-            fail('package imports requires an external dependency or a relative source target');
+          if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime)) {
+            fail('package imports requires a package export or a relative source target');
           }
-          if (!allowed.has(spec.name)) fail('private import requires --allow-package ' + spec.name);
-          // The imports map redirects from the declaring package.json. A nested
-          // node_modules beside the importing file must not shadow this target.
-          return claimExport(spec, manifest, specifier, target, fail);
+          if (spec.name === data.name && data.exports != null) {
+            // A self-reference uses this scope's exports, even if the requested
+            // path is blocked and another copy is installed in node_modules.
+            resolutionProfile('package exports', source, specifier, fail);
+            runtime = selectExport(data.exports, spec.key, conditions, fail);
+          } else {
+            if (!allowed.has(spec.name)) fail('private import requires --allow-package ' + spec.name);
+            // External redirects resolve from the declaring package.json.
+            return claimExport(spec, manifest, specifier, target, fail);
+          }
         }
         proveExactTarget(folder, runtime, target, commonjs, fail);
         if (packageScope) packageFiles.set(target, packageScope);

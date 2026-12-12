@@ -1628,6 +1628,9 @@ pub(crate) enum Expr {
         /// The first let evaluates a then getter before the invocation job.
         #[serde(default)]
         getter: bool,
+        /// The receiver, converted to the result type when then is absent.
+        #[serde(default)]
+        plain: Option<Box<Expr>>,
         #[serde(default)]
         resolve: Option<String>,
         #[serde(default)]

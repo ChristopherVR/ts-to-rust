@@ -36,6 +36,11 @@ pub mod __tsr_async {
     /// What runs when a promise settles (inside a reaction job).
     type Reaction<T> = Box<dyn FnOnce(Result<T, Error>) + Send>;
 
+    pub enum Then<T, F> {
+        Value(T),
+        Method(F),
+    }
+
     /// A rejected promise, checked for a handler once the microtask queue is empty.
     trait Tracked: Send + Sync {
         fn unhandled(&self) -> Option<Error>;
@@ -447,16 +452,17 @@ pub mod __tsr_async {
         }
 
         pub fn thenable(defer: bool, method: impl FnOnce(Resolver<T>) + Send + 'static) -> Self {
-            Self::then_getter(defer, move || Ok(method))
+            Self::then_getter(defer, move || Ok(Then::Method(method)))
         }
 
         // Get(then) runs synchronously when resolution is claimed. Only calling
         // the retrieved function happens in the NewPromiseResolveThenableJob.
-        pub fn then_getter<F>(defer: bool, get: impl FnOnce() -> Result<F, Error> + Send + 'static) -> Self
+        pub fn then_getter<F>(defer: bool, get: impl FnOnce() -> Result<Then<T, F>, Error> + Send + 'static) -> Self
         where F: FnOnce(Resolver<T>) + Send + 'static {
             let promise = Self::pending();
             let init: ThenInit<T> = Box::new(move |resolver| match get() {
-                Ok(method) => enqueue(Box::new(move || method(resolver))),
+                Ok(Then::Value(value)) => resolver.resolve(value),
+                Ok(Then::Method(method)) => enqueue(Box::new(move || method(resolver))),
                 Err(error) => resolver.reject(error),
             });
             if defer {

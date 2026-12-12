@@ -3414,6 +3414,36 @@ test('CommonJS export arrays skip invalid targets but never retry missing files'
   }
 });
 
+test('nullable function calls evaluate arguments before reporting a missing callee', async t => {
+  await matchesNode(t, [{ callbacks: {
+    'package.json': JSON.stringify({ name: 'callbacks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function twice(n) { return n * 2; }
+      function greeting() { return "hello"; }
+      function read(enabled) {
+        var options = { greet: enabled ? greeting : null };
+        try { return options.greet(); }
+        catch (e) { return e.name + ":" + e.message; }
+      }
+      function argument(state, fail) {
+        state.count++;
+        if (fail) throw new Error("argument");
+        return state.count;
+      }
+      function invoke(enabled, fail) {
+        var state = { count: 0 };
+        var fn = enabled ? twice : undefined;
+        try { return "ok:" + fn(argument(state, fail)); }
+        catch (e) { return e.name + ":" + e.message + "/" + state.count; }
+      }
+      exports.run = function() {
+        return invoke(true, false) + ":" + invoke(false, false) + ":" + invoke(false, true) + ':' + read(true) + ':' + read(false);
+      };`,
+  } }], "import { run } from 'callbacks'; export function main(): string { return run(); }",
+  ['--compile-package', 'callbacks']);
+});
+
 test('nullish property conditions evaluate the receiver and throw before either branch', async t => {
   await matchesNode(t, [{ headers: {
     'package.json': JSON.stringify({ name: 'headers', main: 'index.js', types: 'index.d.ts' }),

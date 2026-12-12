@@ -12,7 +12,7 @@ interface Buffer extends Uint8Array<ArrayBuffer> {
 }
 interface BufferConstructor {
   alloc(size: number, fill?: number | string | Buffer, encoding?: string): Buffer;
-  concat(list: readonly Buffer[], totalLength?: number): Buffer;
+  concat(list: readonly (Buffer | Uint8Array)[], totalLength?: number): Buffer;
   byteLength(input: string | Buffer, encoding?: string): number;
   from(input: string | ArrayLike<number>, encoding?: string): Buffer;
   isBuffer(value: unknown): value is Buffer;

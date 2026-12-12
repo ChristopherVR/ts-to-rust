@@ -833,6 +833,96 @@ export async function run(): Promise<string> {
 `, ['run']);
 });
 
+test('optional then getters switch between receiver fulfillment and a queued call', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void, bad: (reason: string) => void) => void;
+class Source {
+  constructor(readonly log: Log, public mode: number) {}
+  get then(): Handler | undefined {
+    const mode = this.mode;
+    this.log.put('get' + mode);
+    if (mode < 0) throw new Error('lookup');
+    if (mode === 0) return undefined;
+    return (ok, bad) => {
+      this.log.put('call' + mode + '/' + this.mode);
+      if (mode === 2) bad('rejected');
+      ok(mode);
+    };
+  }
+}
+export async function switching(): Promise<string> {
+  const log = new Log();
+  const item = new Source(log, 1);
+  const first = Promise.resolve<Source | number>(item);
+  item.mode = 0;
+  const second = Promise.resolve<Source | number>(item);
+  item.mode = 2;
+  const third = Promise.resolve<Source | number>(item);
+  item.mode = -1;
+  const fourth = Promise.resolve<Source | number>(item);
+  log.put('sync');
+  first.then(x => { if (typeof x === 'number') log.put('first ' + x); });
+  second.then(x => { if (typeof x !== 'number') log.put(x === item ? 'same' : 'other'); });
+  third.then(() => log.put('unexpected'), e => log.put(String(e)));
+  fourth.then(() => log.put('unexpected'), e => log.put(String(e)));
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  await 0;
+  return log.text;
+}
+export async function deferredLookup(): Promise<string> {
+  const log = new Log();
+  const plain = new Source(log, 0);
+  const callable = new Source(log, 3);
+  const failed = new Source(log, -1);
+  const result = new Promise<Source | number>(resolve => {
+    resolve(plain);
+    resolve(failed);
+  });
+  const both = Promise.all<Source | number>([plain, callable]);
+  log.put('after');
+  queueMicrotask(() => log.put('tick'));
+  result.then(x => { if (typeof x !== 'number') log.put(x === plain ? 'same' : 'wrong'); });
+  for (const x of await both) {
+    if (typeof x === 'number') log.put('number ' + x);
+    else log.put(x === plain ? 'original' : 'other');
+  }
+  return log.text;
+}
+class Nullable {
+  constructor(readonly log: Log, public active: boolean) {}
+  get then(): Handler | null {
+    this.log.put('read');
+    if (!this.active) return null;
+    return (ok, bad) => { this.log.put('call'); ok(8); };
+  }
+}
+export async function nullable(): Promise<string> {
+  const log = new Log();
+  const x = new Nullable(log, false);
+  const a = Promise.resolve<Nullable | number>(x);
+  x.active = true;
+  const b = Promise.resolve<Nullable | number>(x);
+  a.then(y => { if (typeof y !== 'number') log.put(y === x ? 'same' : 'other'); });
+  b.then(y => { if (typeof y === 'number') log.put('value' + y); });
+  await 0;
+  await 0;
+  return log.text;
+}
+`, ['switching', 'deferredLookup', 'nullable']);
+});
+
+test('optional then getters require a result type that can hold both outcomes', t => {
+  rejects(t, `
+    class Source {
+      get then(): ((ok: (n: number) => void) => void) | undefined {
+        return ok => ok(1);
+      }
+    }
+    export async function run(): Promise<void> { Promise.resolve(new Source()); }
+  `, /optional then getter needs a promise result/);
+});
+
 test('dynamic then getters run synchronously and their returned functions run in jobs', async t => {
   await compare(t, LOG + `
 class Source {
