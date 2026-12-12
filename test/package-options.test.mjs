@@ -7,11 +7,10 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import ts from 'typescript';
+import { frontEnd } from './support/front-end.mjs';
 
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const require = createRequire(import.meta.url);
 
 const APP_OPTIONS = { strict: true, exactOptionalPropertyTypes: true, noUncheckedIndexedAccess: true,
@@ -42,7 +41,7 @@ function workspace(t, files, packageOptions = LENIENT) {
   };
   const compile = (input = 'app/entry.ts') => {
     const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-    return run(process.execPath, [cli, '--project', 'app/tsconfig.json', '--package-source', 'lenient=lenient',
+    return frontEnd(root, ['--project', 'app/tsconfig.json', '--package-source', 'lenient=lenient',
       '--input', input, '--output', 'app/generated.rs', ...(emitter ? ['--emitter', emitter] : [])]);
   };
   return { root, write, run, compile, read: path => readFileSync(join(root, path), 'utf8') };

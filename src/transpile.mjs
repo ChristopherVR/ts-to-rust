@@ -3,6 +3,7 @@ import ts from 'typescript';
 import vm from 'node:vm';
 import { lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
+import { createCompilerHost } from './lib-cache.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
 import { createHost, hostRoots, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
@@ -280,14 +281,14 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const options = unitOptions(configured);
   // JavaScript packages compiled from source reach the program, and the TypeScript packages
   // that import them, as typed modules.
-  let baseHost = hostOptions => ts.createCompilerHost(hostOptions);
+  let baseHost = hostOptions => createCompilerHost(hostOptions);
   let lowered;
   if (compilePackages.length) {
     try {
       // The TypeScript modules that may import a compiled package: the program's own (before
       // the packages are typed, a package import resolves to its declarations) and those of
       // every package compiled from source.
-      const sources = [...new Set([...ts.createProgram({ rootNames: hostRoots(input, options), options }).getSourceFiles()
+      const sources = [...new Set([...ts.createProgram({ rootNames: hostRoots(input, options), options, host: createCompilerHost(options) }).getSourceFiles()
         .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'))
         .map(file => resolve(file.fileName)), ...packageSourceFiles(packageSources).map(file => resolve(file))])];
       lowered = lowerPackages(input, project && dirname(project), compilePackages, sources, { builtinPackages });

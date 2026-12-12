@@ -7,8 +7,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { frontEnd } from './support/front-end.mjs';
 
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const tsc = fileURLToPath(new URL('../node_modules/typescript/bin/tsc', import.meta.url));
 const require = createRequire(import.meta.url);
 
@@ -39,7 +39,7 @@ function succeeded(result) {
 
 function compile(root, input) {
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-  return run(root, process.execPath, [cli, '--project', 'tsconfig.json', '--input', input,
+  return frontEnd(root, ['--project', 'tsconfig.json', '--input', input,
     '--output', 'generated.rs', ...(emitter ? ['--emitter', emitter] : [])]);
 }
 

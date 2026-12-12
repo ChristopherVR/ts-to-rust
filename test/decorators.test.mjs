@@ -4,14 +4,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import ts from 'typescript';
+import { frontEnd } from './support/front-end.mjs';
 
 // Decorators (both flavours), accessor fields, mixins and classes declared in functions. Node
 // runs no decorators natively: the reference is tsc's output for the project's options, run in
 // Node, as the compiler's own compile-time evaluation runs it.
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const OPTIONS = { strict: true, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true, target: 'ES2022',
   module: 'ESNext', moduleResolution: 'Bundler' };
 
@@ -31,7 +30,7 @@ function workspace(t, options = {}) {
   write('tsconfig.json', JSON.stringify({ compilerOptions: { ...OPTIONS, ...options }, include: ['*.ts'] }));
   const compile = () => {
     const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    return frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
       ...(emitter ? ['--emitter', emitter] : [])]);
   };
   // tsc's output of every module, run in Node: each exported function's result.

@@ -4,12 +4,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { compareStrings } from './support/compare.mjs';
+import { frontEnd } from './support/front-end.mjs';
 
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const require = createRequire(import.meta.url);
 
 function workspace(t) {
@@ -25,7 +24,7 @@ function workspace(t) {
     write: (path, contents) => writeFileSync(join(root, path), contents),
     compile: () => {
       const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-      return run(process.execPath, [cli, '--input', 'entry.ts', '--output', 'generated.rs',
+      return frontEnd(root, ['--input', 'entry.ts', '--output', 'generated.rs',
         ...(emitter ? ['--emitter', emitter] : [])]);
     },
   };

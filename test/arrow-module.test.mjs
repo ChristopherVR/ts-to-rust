@@ -4,11 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { frontEnd } from './support/front-end.mjs';
 
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const require = createRequire(import.meta.url);
 
 function workspace(t) {
@@ -30,7 +29,7 @@ function workspace(t) {
 
 function compilerArgs() {
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-  return [cli, '--input', 'entry.ts', '--output', 'generated.rs', ...(emitter ? ['--emitter', emitter] : [])];
+  return ['--input', 'entry.ts', '--output', 'generated.rs', ...(emitter ? ['--emitter', emitter] : [])];
 }
 
 function success({ status, stdout, stderr }) {
@@ -49,7 +48,7 @@ test('typed const arrows preserve concise and block bodies across module imports
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
   assert.ok(Object.is(js.NEGATIVE_ZERO, -0));
-  success(run(process.execPath, compilerArgs()));
+  success(frontEnd(root, compilerArgs()));
   write('main.rs', 'mod generated; fn main() { assert!(generated::NEGATIVE_ZERO.is_sign_negative()); for n in [-4.0, 0.0, 5.0] { '
     + 'println!("{},{},{}", generated::timesThree(n), generated::adjusted(n), generated::marked(n)); }}');
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
@@ -72,7 +71,7 @@ test('async, generic, curried and rest arrow shapes cannot replace existing outp
       const { root, write, run } = workspace(child);
       write('entry.ts', source);
       write('generated.rs', 'previous output');
-      const result = run(process.execPath, compilerArgs());
+      const result = frontEnd(root, compilerArgs());
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, error);
       assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');

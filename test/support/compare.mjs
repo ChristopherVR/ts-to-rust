@@ -6,10 +6,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { frontEnd } from './front-end.mjs';
 
-const cli = fileURLToPath(new URL('../../bin/ts-to-rust.mjs', import.meta.url));
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
@@ -27,7 +26,7 @@ export function workspace(t, prefix = 'ts-rust-') {
   write('tsconfig.json', TSCONFIG);
   const compile = () => {
     const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    return frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
       ...(emitter ? ['--emitter', emitter] : [])]);
   };
   return { root, run, write, read, compile };

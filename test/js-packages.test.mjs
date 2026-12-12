@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { runRust } from './support/host.mjs';
+import { frontEnd } from './support/front-end.mjs';
 
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const fixtures = fileURLToPath(new URL('./fixtures/js-packages/', import.meta.url));
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext',
@@ -51,7 +51,7 @@ function workspace(t, packages) {
   const write = (path, text) => writeFileSync(join(root, path), text);
   const compile = (...flags) => {
     const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    return frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
       ...flags, ...(emitter ? ['--emitter', emitter] : [])]);
   };
   return { root, run, write, compile };
@@ -217,7 +217,7 @@ test('ESM packages and missing packages are rejected', t => {
 
 test('inference coverage reports resolved slots and failure kinds', t => {
   const { root, run } = workspace(t, ['shapes']);
-  const report = JSON.parse(success(run(process.execPath, [cli, 'infer', '--package', 'shapes', '--from', root])));
+  const report = JSON.parse(success(frontEnd(root, ['infer', '--package', 'shapes', '--from', root])));
   assert.equal(report.package, 'shapes');
   assert.equal(report.classes, 4);
   assert.deepEqual(report.unsupportedTopLevel, []);
@@ -829,7 +829,7 @@ test('xmldom fails closed and reports coverage', t => {
   const result = compile('--compile-package', '@xmldom/xmldom');
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /xmldom[\\/]lib[\\/][a-z-]+\.js:\d+:\d+: /u);
-  const report = JSON.parse(success(run(process.execPath, [cli, 'infer', '--package', '@xmldom/xmldom', '--from', root])));
+  const report = JSON.parse(success(frontEnd(root, ['infer', '--package', '@xmldom/xmldom', '--from', root])));
   assert.equal(report.modules, 8);
   assert.deepEqual(report.unsupportedTopLevel, []);
   assert.ok(report.slots.anyResolved > 0);

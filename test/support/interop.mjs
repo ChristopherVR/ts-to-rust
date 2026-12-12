@@ -7,9 +7,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { frontEnd } from './front-end.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
-const cli = join(repository, 'bin', 'ts-to-rust.mjs');
 const fixtures = join(repository, 'test', 'fixtures', 'interop');
 // One crate per test process (test files may run at once); the target directory, and so the
 // built dependencies, are shared (Cargo locks it).
@@ -51,9 +51,9 @@ export function workspace(t, packages) {
     }
   }
   write('tsconfig.json', TSCONFIG);
-  const compile = names => run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts',
+  const compile = names => frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts',
     '--output', 'generated.rs', ...names.flatMap(name => ['--interop-package', name]),
-    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])], { cwd: root });
+    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])]);
   return { root, write, compile, read: path => readFileSync(join(root, path), 'utf8') };
 }
 

@@ -4,11 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { frontEnd } from './support/front-end.mjs';
 
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
@@ -212,7 +211,7 @@ test('reference cycles between objects are reclaimed without changing results', 
   const held = js.keep();
   expected.push(js.kept(), held.path(), js.chain().path(), js.clickKept(), 'ok');
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-  run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+  frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
     ...(emitter ? ['--emitter', emitter] : [])]);
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // Only hierarchies that can be part of a cycle are traced.

@@ -1,0 +1,69 @@
+// One conversion as a library call: TypeScript in, a Rust module (and its Cargo dependency list)
+// out. The command line (src/cli.mjs, bin/ts-to-rust.mjs) and the test helpers call it.
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { analyzeFile } from './transpile.mjs';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const maximumBytes = 16 * 1024 * 1024;
+
+// The emitter: `explicit` (--emitter), else the installed `ts-to-rust` binary that runs this
+// front end (TS_TO_RUST_EMITTER, its `emit` command), else `cargo run` in this repository.
+export function emitNative(ir, explicit) {
+  const input = JSON.stringify(ir);
+  if (Buffer.byteLength(input) > maximumBytes) throw new Error('Compiler input exceeds the intermediate representation limit.');
+  const target = resolve(root, 'target');
+  const host = !explicit && process.env.TS_TO_RUST_EMITTER;
+  const executable = explicit ? resolve(explicit) : host;
+  const options = { encoding: 'utf8', timeout: 120000, maxBuffer: maximumBytes, windowsHide: true };
+  const result = executable
+    ? spawnSync(executable, host ? ['emit'] : [], { ...options, input })
+    : spawnSync('cargo', ['run', '--quiet', '--locked', '--manifest-path', resolve(root, 'Cargo.toml'),
+        '--target-dir', target, '--bin', 'ts-to-rust-emit'], { ...options, input, cwd: root });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(result.stderr?.trim() || 'Native Rust emission failed.');
+  if (!result.stdout?.trim()) throw new Error('The native emitter returned no Rust source.');
+  return result.stdout;
+}
+
+export function writeAtomically(output, content) {
+  const temp = resolve(dirname(output), '.' + basename(output) + '.' + randomUUID() + '.tmp');
+  try {
+    writeFileSync(temp, content, { encoding: 'utf8', flag: 'wx' });
+    renameSync(temp, output);
+  } finally {
+    try { unlinkSync(temp); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+
+// Converts `input` to `output` (a `.rs` path), relative paths against the current directory, as
+// `ts-to-rust --input ... --output ...` does. Throws an Error whose message is what the command
+// line prints. Nothing is written when the conversion fails.
+export function convert({ input, output, project, emitter, allowPackages, compilePackages, packageSources,
+  interopPackages, builtinPackages, virtualClock = false }) {
+  const ir = analyzeFile(resolve(input), project && resolve(project), { allowPackages, compilePackages, packageSources,
+    interopPackages, builtinPackages });
+  // Timers on a virtual clock, for deterministic tests (docs/language/async.md#timers).
+  if (virtualClock) ir.virtualclock = true;
+  const rust = emitNative(ir, emitter);
+  const target = resolve(output);
+  // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it:
+  // the `// Cargo dependency:` lines after its first line.
+  const dependencies = target.replace(/\.rs$/u, '.deps.toml');
+  const header = [];
+  for (const line of rust.split('\n').slice(1)) {
+    const dependency = /^\/\/ Cargo dependency: (.*)$/u.exec(line)?.[1];
+    if (!dependency) break;
+    header.push(dependency);
+  }
+  if (header.length) {
+    writeAtomically(dependencies, `# Cargo dependencies of ${basename(target)}.\n[dependencies]\n${header.join('\n')}\n`);
+  } else if (existsSync(dependencies)) {
+    unlinkSync(dependencies);
+  }
+  writeAtomically(target, rust);
+  return rust;
+}

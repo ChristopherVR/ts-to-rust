@@ -11,8 +11,8 @@ import { test } from 'node:test';
 import { build } from 'esbuild';
 import { createRequire } from 'node:module';
 import { analyzeFile } from '../src/transpile.mjs';
+import { frontEnd } from './support/front-end.mjs';
 
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const fixtures = fileURLToPath(new URL('./fixtures/js-packages/', import.meta.url));
 const require = createRequire(import.meta.url);
 
@@ -52,7 +52,7 @@ test('a package imported only by a dependency of the input keeps what the depend
     assert.equal(result.status, 0, result.stderr || result.stdout);
     return result.stdout;
   };
-  run(process.execPath, [cli, '--project', 'tsconfig.json', '--compile-package', 'shapes', '--input', 'src/entry.ts',
+  frontEnd(root, ['--project', 'tsconfig.json', '--compile-package', 'shapes', '--input', 'src/entry.ts',
     '--output', 'generated.rs', ...(emitter ? ['--emitter', emitter] : [])]);
   writeFileSync(join(root, 'main.rs'), [
     '#[allow(dead_code, unused_imports)]',

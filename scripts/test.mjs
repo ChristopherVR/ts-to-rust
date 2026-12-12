@@ -10,6 +10,9 @@
 // --jobs N sets how many files run at once (default: a third of the CPUs, at least 2; the
 // TS_TO_RUST_TEST_JOBS environment variable also sets it). Each file builds and runs Rust, so
 // more than that mostly waits on the linker.
+//
+// Conversions run the front end inside each test process (test/support/front-end.mjs);
+// TS_TO_RUST_TEST_CLI=1 spawns bin/ts-to-rust.mjs for each instead.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -83,7 +86,7 @@ if (!env.TS_TO_RUST_TEST_EMITTER) {
   env.TS_TO_RUST_TEST_EMITTER = join(repository, 'target', 'debug', process.platform === 'win32' ? 'ts-to-rust-emit.exe' : 'ts-to-rust-emit');
 }
 
-console.log(`${files.length} test file(s), ${jobs} at a time`);
+console.log(`${files.length} test file(s), ${jobs} at a time${env.TS_TO_RUST_TEST_CLI === '1' ? ', conversions through the command line' : ''}`);
 const result = spawnSync(process.execPath, ['--test', `--test-concurrency=${jobs}`, ...files],
   { cwd: repository, stdio: 'inherit', env });
 process.exit(result.status ?? 1);

@@ -5,11 +5,10 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { frontEnd } from './support/front-end.mjs';
 
-const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 
 function workspace(t) {
   const root = mkdtempSync(join(tmpdir(), 'ts-rust-tick-'));
@@ -19,7 +18,7 @@ function workspace(t) {
   const run = (command, args) => spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
   const compile = () => {
     const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    return frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
       ...(emitter ? ['--emitter', emitter] : [])]);
   };
   return { root, run, compile };
@@ -86,7 +85,7 @@ async function compare(t, entry, commonJs) {
   const node = run(process.execPath, [main]);
   assert.equal(node.status, 0, node.stderr);
   const expected = node.stdout.trim();
-  const compiled = run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', entry, '--output', 'generated.rs',
+  const compiled = frontEnd(root, ['--project', 'tsconfig.json', '--input', entry, '--output', 'generated.rs',
     ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])]);
   assert.equal(compiled.status, 0, compiled.stderr);
   writeFileSync(join(root, 'main.rs'), '#[allow(dead_code)]\nmod generated;\n'

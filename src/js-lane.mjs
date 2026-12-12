@@ -14,6 +14,7 @@ import { builtinPackageMap, loadPackage } from './js-packages.mjs';
 import { buildModel, jsFail } from './js-model.mjs';
 import { coverage, inferTypes } from './infer.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
+import { createCompilerHost } from './lib-cache.mjs';
 
 // Typed module source file -> its JavaScript origin, for diagnostics.
 const origins = new WeakMap();
@@ -75,7 +76,7 @@ function usedNames(input) {
 // The checker sees each `require` as the package loader resolved it (relative files, other
 // installed packages by Node's CommonJS resolution, `exports` included).
 function requireHost(pkg) {
-  const host = ts.createCompilerHost(inferenceOptions);
+  const host = createCompilerHost(inferenceOptions);
   // A module read with its wrapper function blanked out (see unwrapModule in js-packages).
   const getSourceFile = host.getSourceFile.bind(host);
   host.getSourceFile = (fileName, languageVersion, ...rest) => {
@@ -214,7 +215,7 @@ export function packageCoverage(name, fromDirectory, { builtinPackages = [] } = 
 // source that import the packages) serves the same source files, so each declaration of a
 // package has one identity in every program.
 export function packageHost(options, lowered) {
-  const host = ts.createCompilerHost(options);
+  const host = createCompilerHost(options);
   const { virtual, packages } = lowered;
   const byName = new Map(packages.map(pkg => [pkg.name, pkg]));
   lowered.sources ??= new Map();

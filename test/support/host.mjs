@@ -10,9 +10,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { frontEnd } from './front-end.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
-const cli = join(repository, 'bin', 'ts-to-rust.mjs');
 const appName = `host-app-${process.pid}`;
 const crate = join(repository, 'target', 'host-tests', appName);
 const targetDir = join(repository, 'target', 'host-tests', 'target');
@@ -46,8 +46,8 @@ export function workspace(t) {
     writeFileSync(join(root, path), text);
   };
   write('tsconfig.json', TSCONFIG);
-  const compile = () => run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
-    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])], { cwd: root });
+  const compile = () => frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])]);
   const read = path => readFileSync(join(root, path), 'utf8');
   return { root, write, compile, read, exists: path => existsSync(join(root, path)) };
 }

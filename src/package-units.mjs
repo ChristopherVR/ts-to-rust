@@ -18,6 +18,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import { isCompiledPackageFile } from './js-lane.mjs';
+import { createCompilerHost } from './lib-cache.mjs';
 import { selectExport, splitPackage } from './package-resolution.mjs';
 
 // Source file of a package unit -> the unit's description, appended to lowering errors.
@@ -73,8 +74,14 @@ export function parsePackageSources(entries = []) {
 }
 
 // Loaded units, reused while their configuration and sources (and the units they import) are
-// unchanged (a probe compiles many entries against the same packages).
+// unchanged (a probe compiles many entries against the same packages). The command line starts
+// each run with an empty cache (src/cli.mjs), as a new process would: the stamp is sizes and
+// modification times, which a test rewriting a package in place within a clock tick could fool.
 const cache = new Map();
+
+export function resetUnitCache() {
+  cache.clear();
+}
 
 function signature(paths) {
   return paths.map(path => {
@@ -168,7 +175,7 @@ function checkPackage(config, hostFor, dependencies) {
 // checked under its own options, as the program sees them), and JavaScript packages compiled
 // from source by name (`baseHost` serves their typed modules). Packages that import each other
 // in a cycle fail.
-export function loadUnits(entries, baseHost = options => ts.createCompilerHost(options)) {
+export function loadUnits(entries, baseHost = options => createCompilerHost(options)) {
   const configs = parsePackageSources(entries).map(configurePackage);
   for (const a of configs) {
     for (const b of configs) {
