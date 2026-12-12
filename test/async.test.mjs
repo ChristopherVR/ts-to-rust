@@ -2156,6 +2156,131 @@ export async function skip(): Promise<string> {
 });
 
 // Async generators and for await, with the exact order of their jobs among other microtasks.
+test('async-from-sync iteration waits for promised completion and cleanup in order', async t => {
+  await compare(t, LOG + `
+async function completion(log: Log, fail: boolean): Promise<number> {
+  log.put('start');
+  await 0;
+  log.put('finish');
+  if (fail) throw new Error('completion');
+  return 12;
+}
+async function label(log: Log, fail: boolean): Promise<string> {
+  return 'value' + await completion(log, fail);
+}
+function feed(log: Log, mode: number): IterableIterator<number, Promise<string>> {
+  return {
+    next(): IteratorResult<number, Promise<string>> {
+      log.put('next');
+      if (mode === 0) return { done: true, value: label(log, true) };
+      return { done: false, value: 3 };
+    },
+    return(): IteratorResult<number, Promise<string>> {
+      log.put('close');
+      return { done: true, value: label(log, mode !== 1) };
+    },
+    [Symbol.iterator]() { return this; }
+  };
+}
+async function ticks(log: Log): Promise<void> {
+  for (let i = 0; i < 7; i++) { await 0; log.put('tick' + i); }
+}
+async function loop(mode: number): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log);
+  try {
+    for await (const n of feed(log, mode)) {
+      log.put('value' + n);
+      if (mode === 3) throw new Error('body');
+      break;
+    }
+    log.put('left');
+  } catch (e) { log.put(String(e)); }
+  await clock;
+  return log.text;
+}
+export async function exhausted(): Promise<string> { return loop(0); }
+export async function early(): Promise<string> { return loop(1); }
+export async function rejected(): Promise<string> { return loop(2); }
+export async function thrown(): Promise<string> { return loop(3); }
+async function* outer(log: Log, mode: number): AsyncGenerator<number, void> {
+  try { yield* feed(log, mode); } finally { log.put('finally'); }
+}
+export async function delegated(): Promise<string> {
+  const log = new Log();
+  const it = outer(log, 2);
+  await it.next();
+  const clock = ticks(log);
+  const end = it.return();
+  const after = it.next();
+  try { await end; } catch (e) { log.put(String(e)); }
+  log.put((await after).done ? 'drained' : 'open');
+  await clock;
+  return log.text;
+}
+function* source(log: Log): Generator<Promise<number>, Promise<number>> {
+  yield Promise.resolve(5);
+  return completion(log, false);
+}
+async function* read(log: Log): AsyncGenerator<number, void> {
+  const result: number = yield* source(log);
+  log.put('done' + result);
+}
+export async function consume(): Promise<string> {
+  const log = new Log();
+  const it = read(log);
+  const clock = ticks(log);
+  const first = it.next();
+  const last = it.next();
+  log.put('value' + (await first).value);
+  log.put((await last).done ? 'closed' : 'open');
+  await clock;
+  return log.text;
+}
+function* cleanup(log: Log, replace: boolean): Generator<number, Promise<number>> {
+  try { yield 1; }
+  finally {
+    log.put('clean');
+    if (replace) return completion(log, false);
+  }
+  return Promise.resolve(6);
+}
+async function* forward(log: Log, replace: boolean): AsyncGenerator<number, number> {
+  return yield* cleanup(log, replace);
+}
+export async function forwarded(): Promise<string> {
+  const log = new Log();
+  for (let mode = 0; mode < 3; mode++) {
+    const it = forward(log, mode === 2);
+    await it.next();
+    const clock = ticks(log);
+    const last = mode === 0 ? it.next() : it.return(7);
+    log.put('last' + (await last).value);
+    await clock;
+  }
+  return log.text;
+}
+function* nothing(): Generator<number, Promise<void>> {
+  yield 1;
+  return Promise.reject<void>('empty');
+}
+export async function empty(): Promise<string> {
+  const log = new Log();
+  try { for await (const x of nothing()) log.put('value' + x); }
+  catch (e) { log.put(String(e)); }
+  return log.text;
+}
+`, ['exhausted', 'early', 'rejected', 'thrown', 'delegated', 'consume', 'forwarded', 'empty']);
+});
+
+test('a typed return cannot pass a plain value to a promise-taking custom iterator method', t => {
+  rejects(t, `
+    export async function* values(it: IterableIterator<number, Promise<number>>): AsyncGenerator<number, number> {
+      return yield* it;
+    }
+  `, /promised completion needs a direct sync generator call/);
+});
+
 test('async generators and for await match Node', async t => {
   const source = readFileSync(new URL('./fixtures/async-generators.ts', import.meta.url), 'utf8');
   await compare(t, source, ['forAwaitGenerator', 'forAwaitBreak', 'forAwaitArrays', 'manualAsyncNext', 'awaitInside',

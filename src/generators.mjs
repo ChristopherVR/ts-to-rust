@@ -229,6 +229,14 @@ export function createGeneratorLowering(ctx) {
       : value;
   }
 
+  // Async-from-sync awaits a done result too. A completed iterator can
+  // subsequently return undefined even when the promise fulfills with T.
+  function asyncCompletion(parts) {
+    if (!parts || parts.async) return;
+    const value = promisedOf(ctx.definedOf(parts.returns) ?? '');
+    if (value) return value === 'void' || ctx.definedOf(value) ? value : ctx.optionalOf(value);
+  }
+
   // What `for await` iterates, as an async iterator: an async iterator itself, or an array or
   // sync iterator of values or promises (an async-from-sync iterator, whose values are
   // awaited). An array is copied when the loop starts, exact only while nothing can change it.
@@ -240,7 +248,11 @@ export function createGeneratorLowering(ctx) {
     if (!element) fail(node, `for await needs an async iterable, an array or an iterable, got ${value.type}`);
     if (ctx.elementOf(value.type)) checkCopied(node, 'for await over an array');
     const yields = promisedOf(element) ?? element;
-    return { type: generatorType({ yields, async: true }), ir: { kind: 'genasyncfrom', input: value.ir } };
+    // A loop discards the completion, but a promised value from next() or
+    // return() must settle before the async-from-sync wrapper can discard it.
+    const returns = asyncCompletion(parts);
+    const type = generatorType({ yields, returns, sent: returns && parts.sent, async: true });
+    return { type, ir: { kind: 'genasyncfrom', input: value.ir } };
   }
 
   // The iterator (or array) a `yield*` delegates to.
@@ -255,7 +267,18 @@ export function createGeneratorLowering(ctx) {
       return input;
     }
     let inner = generatorParts(input.type);
-    if (async && inner && !inner.async) inner = { ...inner, yields: awaited(inner.yields), async: true };
+    if (async && inner && !inner.async) {
+      const completion = asyncCompletion(inner);
+      if (returns !== 'void' && completion) {
+        // A hand-written return method could inspect the raw argument, which
+        // is not a promise. Only a generator can carry it opaquely.
+        const source = ctx.stripParens(node.expression);
+        if (!ts.isCallExpression(source) || !isGenerator(checker.getResolvedSignature(source)?.declaration)) {
+          fail(node.expression, 'yield* with a typed return and a promised completion needs a direct sync generator call');
+        }
+      }
+      inner = { ...inner, yields: awaited(inner.yields), returns: completion ?? inner.returns, async: true };
+    }
     if (!inner || inner.async !== async || inner.yields !== yields) {
       fail(node.expression, `yield* needs an iterator or array of ${yields}, got ${input.type}`);
     }
@@ -270,13 +293,13 @@ export function createGeneratorLowering(ctx) {
 
   // `yield value` and `yield* iterator` whose value is used.
   function yieldValue(node, locals) {
-    const { sent } = bodyType(node);
+    const { sent, async } = bodyType(node);
     let value;
     if (node.asteriskToken) {
       const input = delegated(node, locals);
       const inner = generatorParts(input.type);
       if (!inner || inner.returns === 'void') fail(node, 'the value of yield* of an iterator that returns nothing is unsupported');
-      value = { type: inner.returns, ir: { kind: 'yieldfrom', input: input.ir } };
+      value = { type: async && asyncCompletion(inner) || inner.returns, ir: { kind: 'yieldfrom', input: input.ir } };
     } else {
       if (sent === 'unit') {
         fail(node, 'the value of yield is unsupported where the generator type sends nothing (declare Generator<T, TReturn, TNext>)');

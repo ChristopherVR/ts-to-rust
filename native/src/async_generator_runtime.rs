@@ -362,7 +362,44 @@ pub mod __tsr_agen {
 
         /// An async-from-sync iterator whose values `wrap` resolves to promises.
         fn from_sync<P: Send + 'static>(iterator: Gen<P, R, N>, wrap: fn(P) -> Promise<T>) -> Self {
-            Self(Arc::new(FromSync { iterator, wrap }))
+            Self(Arc::new(FromSync {
+                iterator,
+                wrap,
+                return_value: ::core::convert::identity,
+                complete: |value, settle| {
+                    Promise::resolved(value).subscribe(Box::new(move |outcome| {
+                        settle(outcome.map(Step::Done));
+                    }));
+                },
+            }))
+        }
+
+        /// Subscribe to a promised completion directly. Wrapping the promise as
+        /// ordinary data would hide cleanup failures and resume the loop early.
+        pub fn from_completing_iterator<P: Send + 'static, U: Clone + Send + 'static>(
+            iterator: Gen<P, Option<Promise<U>>, N>,
+            wrap: fn(P) -> Promise<T>,
+            return_value: fn(R) -> Option<Promise<U>>,
+        ) -> Self
+        where
+            R: From<U>,
+        {
+            Self(Arc::new(FromSync {
+                iterator,
+                wrap,
+                return_value,
+                complete: |value, settle| {
+                    if let Some(promise) = value {
+                        promise.subscribe(Box::new(move |outcome| {
+                            settle(outcome.map(|value| Step::Done(R::from(value))));
+                        }));
+                    } else {
+                        Promise::resolved(R::default()).subscribe(Box::new(move |outcome| {
+                            settle(outcome.map(Step::Done));
+                        }));
+                    }
+                },
+            }))
         }
     }
 
@@ -653,14 +690,17 @@ pub mod __tsr_agen {
     }
 
     /// An async-from-sync iterator (CreateAsyncFromSyncIterator).
-    struct FromSync<P, T, R, N> {
-        iterator: Gen<P, R, N>,
+    struct FromSync<P, T, Q, R, N> {
+        iterator: Gen<P, Q, N>,
         wrap: fn(P) -> Promise<T>,
+        return_value: fn(R) -> Q,
+        complete: fn(Q, Settle<T, R>),
     }
 
-    impl<P, T, R, N> FromSync<P, T, R, N>
+    impl<P, T, Q, R, N> FromSync<P, T, Q, R, N>
     where
         P: Send + 'static,
+        Q: Default + Send + 'static,
         T: Clone + Send + 'static,
         R: Clone + Default + Send + 'static,
         N: Default + Send + 'static,
@@ -668,12 +708,10 @@ pub mod __tsr_agen {
         /// AsyncFromSyncIteratorContinuation: the result settles in the reaction job of the
         /// (yielded or returned) value's promise; when it rejects (with `close`), the sync
         /// iterator is closed first.
-        fn continuation(&self, step: Step<P, R>, close: bool, settle: Settle<T, R>) {
+        fn continuation(&self, step: Step<P, Q>, close: bool, settle: Settle<T, R>) {
             let value = match step {
                 Step::Done(value) => {
-                    Promise::resolved(value).subscribe(Box::new(move |outcome| {
-                        settle(outcome.map(Step::Done));
-                    }));
+                    (self.complete)(value, settle);
                     return;
                 }
                 Step::Yield(value) => value,
@@ -692,9 +730,10 @@ pub mod __tsr_agen {
         }
     }
 
-    impl<P, T, R, N> Source<T, R, N> for FromSync<P, T, R, N>
+    impl<P, T, Q, R, N> Source<T, R, N> for FromSync<P, T, Q, R, N>
     where
         P: Send + 'static,
+        Q: Default + Send + 'static,
         T: Clone + Send + 'static,
         R: Clone + Default + Send + 'static,
         N: Default + Send + 'static,
@@ -712,7 +751,7 @@ pub mod __tsr_agen {
                     settle(Ok(Step::Done(value)));
                     return Ok(());
                 }
-                Resume::Return(value) => (self.iterator.ret(value), false),
+                Resume::Return(value) => (self.iterator.ret((self.return_value)(value)), false),
                 // An array iterator has no `throw()`: TypeError (closing it does nothing).
                 Resume::Throw(error) => (self.iterator.throw(error), true),
             };

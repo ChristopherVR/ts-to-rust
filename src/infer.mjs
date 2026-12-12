@@ -914,6 +914,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const constructorAliases = new Map();
   const contextualCallbacks = new Set();
   const settlers = new Map();
+  const emptyResolutions = new Map();
+  const bufferInputs = new Map();
   const fulfillmentSlot = (node, context) => slot('fulfill:' + nodeId(node) + sfx(node, context), 'fulfillment');
   const isAsync = fn => fn.modifiers?.some(m => m.kind === K.AsyncKeyword);
   const arraySlots = new Map();
@@ -4218,7 +4220,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const settle = settlers.get(paramSlot(decl, sfx(decl, context)));
       if (!settle) return;
       const args = node.arguments.map(arg => typeOf(arg, context));
-      if (!settle.reject) add(settle.id, args.length ? fulfilled(args[0]) : ['undefined']);
+      if (!settle.reject) {
+        if (!args.length) emptyResolutions.set(nodeId(node) + sfx(node, context), settle.id);
+        add(settle.id, args.length ? fulfilled(args[0]) : ['undefined']);
+      }
       return ['undefined'];
     }
     if (!ts.isPropertyAccessExpression(callee)) return;
@@ -4253,6 +4258,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       for (const argument of node.arguments) {
         const facts = typeOf(argument, context);
         if (buffer !== 'isBuffer' || !facts.includes('lib:Buffer')) collectionUse(argument, facts, context);
+        if (buffer === 'from' && argument === node.arguments[0] && node.arguments.length <= 2
+            && !node.arguments.some(ts.isSpreadElement)) {
+          bufferInputs.set(nodeId(node) + sfx(node, context), facts);
+        }
       }
       return [BUFFER_RESULTS.get(buffer)];
     }
@@ -5131,6 +5140,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     changed = false;
     failures.clear();
+    emptyResolutions.clear();
+    bufferInputs.clear();
     receivers.clear();
     definiteReads.clear();
     deadCode.clear();
@@ -6332,6 +6343,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const id = slotOf.get('elem:' + nodeId(node) + s);
       return id === undefined ? undefined : resultFor(id, classRef);
     },
+    needsExplicitUndefined(node, s = '') {
+      const id = emptyResolutions.get(nodeId(node) + s);
+      return id !== undefined && read(id).some(fact => fact !== 'undefined');
+    },
     promiseValue(node, classRef, s = '') {
       const id = slotOf.get('fulfill:' + nodeId(node) + s);
       if (id === undefined) return;
@@ -6506,6 +6521,26 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The handle class a collection literal creates, or a collection use goes through.
     sharedAllocation: (node, s = '') => wrappers.get(sharedKindOf(sharing.allocations.get(nodeId(node) + s)?.facts)),
     sharedUse: (node, s = '') => wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip(node)) + s))),
+    bufferInput(node, s, classRef) {
+      const facts = bufferInputs.get(nodeId(node) + s);
+      if (!facts?.length) return;
+      const empty = facts.filter(isEmpty).sort();
+      const text = facts.some(textFact);
+      const views = [...new Set(librariesOf(facts))].sort();
+      const arrays = facts.filter(fact => fact.startsWith('array:'));
+      if (!facts.every(fact => textFact(fact) || isEmpty(fact) || fact.startsWith('array:')
+          || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
+      const elements = arrays.flatMap(fact => read(Number(fact.slice(6))));
+      if (!elements.every(item => PRIMITIVES.includes(item) || isEmpty(item))) return;
+      const convert = elements.some(item => item !== 'number');
+      if (!empty.length && !convert && node.arguments.length === 1
+          && views.length + Number(text) + Number(!!arrays.length) < 2) return;
+      const wrapper = wrappers.get(sharedKindOf(facts));
+      const item = !wrapper && arrays.length && resultFor(Number(arrays[0].slice(6)), classRef);
+      if (item?.error) return;
+      const array = arrays.length ? wrapper ? classRef(wrapper) : 'Array<' + item.text + '>' : undefined;
+      return { empty, text, views, array, convert, shared: !!wrapper, encoding: node.arguments.length === 2 };
+    },
     mixedArrayRead(node, s, classRef) {
       const facts = sharing.uses.get(nodeId(strip(node.expression)) + s);
       if (!facts) return;

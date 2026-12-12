@@ -199,7 +199,9 @@ impl Emitter<'_> {
                     let map = if is_async { "" } else { map };
                     // A returned string, for example, nests Vec inside Option,
                     // Step, Promise and the method closure's Result.
-                    let allow = if is_async && result.step_parts().is_some() {
+                    let allow = if result.step_parts().is_some()
+                        && (is_async || returns.defined().and_then(Scalar::promised).is_some())
+                    {
                         "#[allow(clippy::type_complexity)] "
                     } else {
                         ""
@@ -709,7 +711,17 @@ impl Emitter<'_> {
             }
         } else if let Some((element, returns, sent, false)) = ty.generator_parts() {
             let mut iterator = self.owned_value(input, scope)?.rust;
-            let (returns, sent) = if keep || (returns == Scalar::Void && sent == Scalar::unit()) {
+            let completion = returns.defined().and_then(Scalar::promised);
+            let (returns, sent) = if let Some(done) = completion {
+                let result = if done == Scalar::Void || done.defined().is_some() {
+                    done
+                } else if let Some(optional) = Scalar::optional(done) {
+                    optional
+                } else {
+                    return invalid(format!("a promised iterator completion of {done}"));
+                };
+                (result, sent)
+            } else if keep || (returns == Scalar::Void && sent == Scalar::unit()) {
                 (returns, sent)
             } else {
                 iterator = format!("{iterator}.erased()");
@@ -719,7 +731,33 @@ impl Emitter<'_> {
                 Some(value) => (value, "from_promise_iterator"),
                 None => (element, "from_iterator"),
             };
-            let rust = format!("{AGEN}::AsyncGen::{constructor}({iterator})");
+            let rust = if let Some(done) = completion {
+                let wrap = if element.promised().is_some() {
+                    "adopt"
+                } else {
+                    "resolved"
+                };
+                // A sync generator cannot inspect the abrupt return before it
+                // leaves through finally. Carry it as a fulfilled promise
+                // through the generator's promise-valued return slot.
+                let ret = if keep
+                    && any_parts(self.body_type()?)?.1 != Scalar::Void
+                    && done != Scalar::Void
+                {
+                    if done.defined().is_some() {
+                        format!("|arg| arg.is_some().then(|| {ASYNC}::Promise::resolved(arg))")
+                    } else {
+                        format!("|arg| arg.map({ASYNC}::Promise::resolved)")
+                    }
+                } else {
+                    "|_| ::core::option::Option::None".to_owned()
+                };
+                format!(
+                    "{AGEN}::AsyncGen::<{value}, {returns}, {sent}>::from_completing_iterator({iterator}, {ASYNC}::Promise::{wrap}, {ret})"
+                )
+            } else {
+                format!("{AGEN}::AsyncGen::{constructor}({iterator})")
+            };
             (value, returns, sent, rust)
         } else {
             return invalid(format!("an async iterator over {ty}"));

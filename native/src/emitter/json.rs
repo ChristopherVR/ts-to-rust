@@ -440,7 +440,29 @@ impl Emitter<'_> {
         self.json_functions.borrow_mut().insert(id, String::new());
         let fields = self.json_fields(ty)?;
         let mut body = String::new();
-        for item in order {
+        let ranked = order.iter().any(|item| item.rank.is_some());
+        if ranked {
+            body.push_str("let mut __tsr_order = [");
+            for (i, item) in order.iter().enumerate() {
+                let rank = if let Some(bit) = &item.rank {
+                    let Some((_, rust, _)) = fields
+                        .iter()
+                        .find(|(name, _, ty)| name == bit && *ty == Scalar::F64)
+                    else {
+                        return invalid(format!("unknown record rank {bit}"));
+                    };
+                    format!("__tsr_json_0.{rust}")
+                } else {
+                    "-2.0_f64".to_owned()
+                };
+                body.push_str(&format!("({rank}, {i}usize),"));
+            }
+            body.push_str("]; __tsr_order.sort_by(|a,b| a.0.total_cmp(&b.0)); for (_, __tsr_index) in __tsr_order { match __tsr_index { ");
+        }
+        for (i, item) in order.iter().enumerate() {
+            if ranked {
+                body.push_str(&format!("{i} => "));
+            }
             let Some((_, rust, field_ty)) = fields.iter().find(|(name, _, _)| *name == item.field)
             else {
                 return invalid(format!("unknown record field {}", item.field));
@@ -455,6 +477,9 @@ impl Emitter<'_> {
             ));
             self.json_member(&item.v, *field_ty, "__tsr_json_1", 1, &key, &mut body)?;
             body.push_str("} ");
+        }
+        if ranked {
+            body.push_str("_ => ::core::unreachable!(), } } ");
         }
         let function = format!(
             "\nfn {name}(out: &mut ::std::vec::Vec<u16>, __tsr_json_0: &{ty}) {{\n    out.push(123); {body}out.push(125);\n}}\n"

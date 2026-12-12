@@ -101,7 +101,10 @@ pub(crate) struct JsonField {
     /// becomes a dynamic object (else it is missing). `JSON.stringify` skips it either way.
     #[serde(default)]
     pub present: bool,
-    /// Record boolean tracking presence when both states are possible.
+    /// Optional insertion position for records created in multiple key orders.
+    #[serde(default)]
+    pub rank: Option<String>,
+    /// Boolean or nonnegative insertion position tracking presence.
     #[serde(default)]
     pub presence: Option<String>,
 }

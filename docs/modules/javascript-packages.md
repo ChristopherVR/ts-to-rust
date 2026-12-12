@@ -138,6 +138,8 @@ A missing optional numeric index reads as `undefined` on ordinary arrays, typed 
 
 A reader that accepts strings and byte sequences can search for a string with one-argument `indexOf`, `lastIndexOf` and `includes`. A string reports UTF-16 positions, a Buffer searches UTF-8 bytes, and an ordinary array compares elements without coercion. A string never matches a numeric Uint8Array element.
 
+A `Buffer.from` input can be a string, a Buffer, a typed array or an ordinary or shared array of primitive elements. Both arguments run before the conversion. Strings use the encoding, arrays convert their elements to bytes, and a null or undefined input throws a TypeError.
+
 A numeric index or `length` read can select between an ordinary or shared array, a typed array, a Buffer and a string. The shared array keeps its identity when another reference changes its contents. The index runs once, even if the receiver is null or undefined. Missing elements read as `undefined` and numeric operators such as `^` convert numeric strings as in JavaScript.
 
 A field holding several input types can call `slice` on strings, ordinary arrays, Uint8Arrays and Buffers. Dispatch preserves the receiver’s slice semantics, including Buffer views. Numeric strings and other primitive bounds follow JavaScript conversion rules. An explicit `undefined` end extends to the full length. A mixed field can also call `charCodeAt` and `substring` on strings. A nullish receiver throws before the arguments run, while a receiver missing the method throws after the arguments run.
@@ -209,7 +211,7 @@ A property not assigned by every run of the constructor chain, and an element re
 
 ### Promises and async functions
 
-Compiled JavaScript can use `async` functions and methods, `await`, inline promise executors, and `then`, `catch` and `finally` callbacks. The compiler tracks a promise's fulfillment type separately from its rejection reason. Resolving with another promise adopts its outcome. Array inputs to `Promise.all`, `Promise.race` and `Promise.any` work when the compiler can infer a common element type. The generated code uses the [async runtime](../language/async.md), including its rules for captures, rejection reasons and job order.
+Compiled JavaScript can use `async` functions and methods, `await`, inline promise executors, and `then`, `catch` and `finally` callbacks. The compiler tracks a promise's fulfillment type separately from its rejection reason. Resolving with another promise adopts its outcome. A single executor can call `resolve()` on one path and `resolve(value)` on another. The empty call fulfills with `undefined`, even if a local variable shadows that name. Array inputs to `Promise.all`, `Promise.race` and `Promise.any` work when the compiler can infer a common element type. The generated code uses the [async runtime](../language/async.md), including its rules for captures, rejection reasons and job order.
 
 A required module may choose the built-in constructor during initialization and export it as a property. For example, `new external.Promise(resolve => resolve(42))` can compile when the evaluator proves that the property holds the original constructor. The same check handles numeric typed arrays such as `new utils.Buf16(n)` when the export holds `Uint16Array`. A reachable configuration switch, reassignment, escaping namespace alias or shadowed global prevents substitution. Calling promise APIs during package initialization remains unsupported.
 

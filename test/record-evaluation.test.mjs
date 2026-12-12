@@ -83,14 +83,56 @@ export function boxed(): string {
 `, ['main', 'boxed']);
 });
 
+test('record enumeration follows each literal through calls, spread, rest and mutation', async t => {
+  await compareStrings(t, `
+const left = Symbol('tag');
+const right = Symbol('tag');
+type Row = { a: number; b: number; [left]: number; [right]: number };
+function show(row: Row): string {
+  const next = { ...row, b: 3, c: 4 };
+  const { c, ...copy } = next;
+  return [Object.keys(row).join(), Object.values(row).join(), JSON.stringify(Object.entries(row)),
+    Object.keys(next).join(), Object.keys(copy).join(), String(Object.getOwnPropertySymbols(copy)[0] === left)].join('/');
+}
+export function main(): string {
+  const p: Row = { a: 1, [left]: 11, [right]: 22, b: 2 };
+  const q: Row = { b: 2, [right]: 22, a: 1, [left]: 11 };
+  return show(p) + '|' + show(q);
+}
+type Sparse = { first: number; extra?: number | undefined; last: number; 2?: number; 10: number };
+function add(x: Sparse): string {
+  x.extra = 5;
+  x[2] = 6;
+  return Object.keys(x).join() + String(x[2]);
+}
+export function sparse(): string {
+  const p: Sparse = { first: 1, last: 2, 10: 10 };
+  const q: Sparse = { last: 2, extra: undefined, first: 1, 10: 10 };
+  return add(p) + '|' + add(q);
+}
+type Base = { first?: number | undefined; last: number };
+type Extended = Base & { other: number };
+function extend(x: Base): string {
+  const original = Object.keys(x).join();
+  const y: Extended = { ...x, other: 3 };
+  const z: Extended = { other: 3, first: 1, last: 2 };
+  x.first = 7;
+  return [original, Object.keys(y).join(), Object.keys(z).join(), Object.keys(x).join()].join('/');
+}
+export function shared(): string {
+  return extend({ first: undefined, last: 2 }) + '|' + extend({ last: 2 });
+}
+`, ['main', 'sparse', 'shared']);
+});
+
 test('record enumeration rejects ambiguous order', async t => {
   await rejects(t, [
-    ['conflicting orders', `export function f(): string {
-      const p = { a: 1, [key]: true, b: 2 };
-      const q = { b: 2, a: 1, [key]: true };
-      return Object.keys(p).join() + Object.keys(q).join();
-    }`, /Object.keys needs the property order.*different orders/u],
-  ], "const key = Symbol('key');\n");
+    ['later spread', `export function f(): string {
+      const p = { a: 1, b: 2 };
+      const q = { c: 3, ...p };
+      return Object.keys(q).join();
+    }`, /Object.keys needs the property order/u],
+  ]);
 });
 
 test('record fields evaluate in source order regardless of the declared shape', async t => {

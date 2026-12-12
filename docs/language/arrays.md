@@ -38,7 +38,7 @@ JavaScript reference identity must never become observable with copies: where a 
 - `const items: T[] = new Array(n)` (or `Array(n)`) directly followed by `for (let i = 0; i < n; i++) { ...; items[i] = value; }`, where `n` is a number literal, a name or `name.length`, the write is the last statement of the loop, nothing else in the loop uses `items` or changes `i` or the array behind `n`, and there is no `break` or `continue`: the array is never seen with holes, so it is built element by element. Other uses of `new Array(n)` fail at conversion (holes are not modelled).
 - `[...x]` and `Array.from(x)` of arrays, Sets, Map keys or values, and typed arrays.
 - `Array.from(x, (value, index) => ...)` of an array, a string (by code point), a Set, Map keys or values, or a typed array, as `map` over the iterated values. A mapping function that changes the array it reads, or that names a Set, Map or typed array it reads (those are read from a copy), fails at conversion, as does one over an iterator (whose steps would interleave with it) or a `thisArg`.
-- When the elements are numbers, `xs.map(Math.round)` and `Array.from(xs, Math.abs)` accept [unary Math methods](numbers.md) directly. Typed array constructors also accept these mappers with a number array source, as in `Uint8Array.from(xs, Math.floor)`.
+- For numbers, `map`, `reduce` with an initial value and `Array.from` accept [unary and binary Math methods](numbers.md) directly. A binary method uses the element and index in `xs.map(Math.pow)`, and the accumulator and element in `xs.reduce(Math.pow, 2)`. Typed arrays also support these reducers and accept these mappers with a number array source in `from`, as in `Uint8Array.from(xs, Math.floor)`.
 
 ## Sorting and reversing
 

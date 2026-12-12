@@ -13,6 +13,17 @@ const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
 
+test('void literals pass undefined to defaults and compare as undefined', async t => {
+  await compareStrings(t, `
+    function pick(n: number = 7): number { return n; }
+    function maybe(flag: boolean): number | undefined { return flag ? 3 : void (0); }
+    export function values(): string {
+      return [pick(void 0), pick(void "x"), pick(void false), pick(void null),
+        Number(maybe(false) === void 0), Number(maybe(true) !== void 1)].join(",");
+    }
+  `, ['values']);
+});
+
 function workspace(t) {
   const root = mkdtempSync(join(tmpdir(), 'ts-rust-functions-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

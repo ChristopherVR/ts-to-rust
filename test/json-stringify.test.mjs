@@ -68,11 +68,24 @@ test('JSON.stringify matches JavaScript', async t => {
   await compareStrings(t, SOURCE, ['compact', 'spaced']);
 });
 
+test('JSON.stringify preserves per-instance field order and sorts only canonical indices', async t => {
+  await compareStrings(t, `
+type P = { a: number; b: number; 2: number; 10: number; '01': number; '4294967295': number; c?: number | undefined };
+export function main(): string {
+  const p: P = { a: 1, 10: 10, '01': 0, b: 2, 2: 2, '4294967295': 5 };
+  const q: P = { '4294967295': 5, 2: 2, b: 2, c: undefined, '01': 0, 10: 10, a: 1 };
+  const direct = [JSON.stringify([p, q]), JSON.stringify([q, p], null, 2), Object.keys(p).join(), Object.keys(q).join()].join('|');
+  const boxed: unknown[] = [p, q];
+  return [direct, JSON.stringify(boxed),
+    Object.keys(boxed[0] as object).join(), Object.keys(boxed[1] as object).join()].join('|');
+}
+`, ['main']);
+});
+
 test('JSON.stringify outside the exact forms fails at conversion', async t => {
   await rejects(t, [
     ['may be undefined', "export function f(x: number | undefined): string { return JSON.stringify(x); }\n", /may be undefined/u],
     ['optional field spread', "interface P { a: number; b?: number }\nexport function f(p: P): string { const q: P = { ...p, b: 1 }; return JSON.stringify(q); }\n", /property order of/u],
-    ['conflicting orders', "interface P { a: number; b: number }\nexport function f(): string { const p: P = { a: 1, b: 2 }; const q: P = { b: 1, a: 2 }; return JSON.stringify([p, q]); }\n", /different orders/u],
     ['class instance', "class C { a = 1; }\nexport function f(): string { return JSON.stringify(new C()); }\n", /JSON.stringify of/u],
   ]);
 });

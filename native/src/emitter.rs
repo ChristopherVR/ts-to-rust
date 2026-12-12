@@ -387,7 +387,9 @@ impl<'m> Emitter<'m> {
             let mut seen = HashSet::new();
             for field in &record.fields {
                 // A Rust keyword (`type`) is emitted with a trailing `_`.
-                if identifier(&field.name).is_err() {
+                let numeric =
+                    !field.name.is_empty() && field.name.bytes().all(|b| b.is_ascii_digit());
+                if !numeric && identifier(&field.name).is_err() {
                     identifier(&format!("{}_", field.name))?;
                 }
                 if matches!(field.ty, Scalar::Bytes | Scalar::DataView) {
@@ -396,7 +398,11 @@ impl<'m> Emitter<'m> {
                 if field.ty.has_function() {
                     return invalid("record fields cannot hold functions");
                 }
-                let mut emitted = standardized_name(&field.name, false);
+                let mut emitted = if numeric {
+                    format!("field_{}", field.name)
+                } else {
+                    standardized_name(&field.name, false)
+                };
                 while !seen.insert(emitted.clone()) {
                     emitted.push('_');
                 }

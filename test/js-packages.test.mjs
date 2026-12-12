@@ -2390,6 +2390,45 @@ test('Node Buffer feature checks in CommonJS select the modern allocation and co
   `, ['--compile-package', 'binary']);
 });
 
+test('Buffer.from dispatches mixed shared bytes and strings after evaluating encoding', async t => {
+  await matchesNode(t, [{ binary: {
+    'package.json': JSON.stringify({ name: 'binary', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.encoding = function() { this.calls++; return "hex"; };
+      Reader.prototype.read = function() {
+        try { return Buffer.from(this.data, this.encoding()).toString('hex') + ':' + this.calls; }
+        catch (e) { return e.name + ':' + e.message + ':' + this.calls; }
+      };
+      exports.run = function() {
+        var bytes = [1, 300, -1];
+        var reader = new Reader(bytes);
+        bytes[0] = 9;
+        return [reader.read(), new Reader("cafe").read(), new Reader(Buffer.from("ab")).read(),
+          new Reader(new Uint8Array([2, 7])).read(), new Reader(null).read(), new Reader(undefined).read()].join('|');
+      };`,
+  } }], "import { run } from 'binary'; export function main(): string { return run(); }",
+  ['--compile-package', 'binary']);
+});
+
+test('Buffer.from converts primitive array elements and reports invalid string encodings', async t => {
+  await matchesNode(t, [{ binary: {
+    'package.json': JSON.stringify({ name: 'binary', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.read = function() {
+        try { return Buffer.from(this.data, 'invalid').toString('hex'); }
+        catch (e) { return e.name + ':' + e.message; }
+      };
+      exports.run = function() {
+        return new Reader([1, 300, -1, "42", undefined]).read() + "/" + new Reader('x').read();
+      };`,
+  } }], "import { run } from 'binary'; export function main(): string { return run(); }",
+  ['--compile-package', 'binary']);
+});
+
 test('CommonJS function assignments specialize by argument at internal calls', async t => {
   await matchesNode(t, [{ poly: {
     'package.json': JSON.stringify({ name: 'poly', main: 'index.js', types: 'index.d.ts' }),
@@ -4045,6 +4084,40 @@ test('package promises preserve async function and method suspension and rejecti
       const after = await pending;
       try { await fetchValue(-1); } catch (e) { return before + "/" + after + "/" + String(e); }
       return 'missed';
+    }
+  `, ['--compile-package', 'jobs']);
+});
+
+test('package promise executors can omit a value when other resolutions supply one', async t => {
+  await matchesNode(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(n: number): Promise<number | undefined>;',
+    'index.js': `
+      function run(n) {
+        var undefined = 17;
+        return new Promise(function(resolve, reject) {
+          if (n < 0) {
+            resolve();
+            resolve(99);
+          } else {
+            queueMicrotask(function() {
+              if (n === 0) resolve();
+              else if (n === 1) reject("bad");
+              else resolve(n);
+            });
+          }
+        });
+      }
+      exports.run = run;
+    `,
+  } }], `
+    import { run } from 'jobs';
+    export async function trace(): Promise<string> {
+      const a = await run(-1);
+      const b = await run(0);
+      const c = await run(2);
+      try { await run(1); } catch (e) { return [String(a), String(b), String(c), String(e)].join('/'); }
+      return "missed";
     }
   `, ['--compile-package', 'jobs']);
 });

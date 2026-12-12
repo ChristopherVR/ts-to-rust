@@ -233,6 +233,10 @@ When the promise passed to `return()` rejects during `yield*`, Node resumes the 
 
 An array or sync iterator goes through an async-from-sync iterator, which awaits each value. If the sync iterator has no `return()`, the wrapper's `return()` fulfills immediately. The loop still awaits that promise for one job. If the method exists, the wrapper waits for the value it returns before settling. A rejected element also closes the sync iterator when it has a `return()` method. An array is copied when the loop starts, exact only while nothing can change it.
 
+This includes the final `{ done: true, value: promise }` from a sync iterator. A `for await` loop waits for that promise even though it discards the value. Rejection from the final `next()` ends the loop without calling `return()` again. Rejection during cleanup propagates on `break`, while a throw from the loop body keeps its original error.
+
+In an async generator, `yield* source()` evaluates to the fulfilled completion value of a sync generator. For example, `function* source(): Generator<number, Promise<number>>` can supply the result of `return yield* source()` in an `AsyncGenerator<number, number>`. An early `return(7)` carries 7 through the sync generator's `finally` unless cleanup overrides it. When the outer generator returns a value and the sync iterator returns a promise, use a direct sync generator call. A custom iterator could inspect the plain return argument even though its declared parameter expects a promise.
+
 An instance of a class with `[Symbol.asyncIterator]() { return this; }` and its own `next()` (an async method, or one returning a promise of an `IteratorResult`) and, optionally, `return()` (whose parameters must be optional: the loop calls them without arguments) is an async iterator written by hand: `for await` awaits what each `next()` call returns, and awaits `return()` when it leaves early.
 
 An object literal in an `AsyncIterableIterator<T>` context can keep its state in captured locals. The loop calls `next()` on every step. If it leaves early, it awaits the optional `return()` method. Without that method the loop exits immediately.

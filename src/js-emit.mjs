@@ -1758,6 +1758,44 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     return arrayLikeHelpers.get(key).name;
   }
 
+  // Buffer.from reads the encoding only for strings. A helper evaluates
+  // both arguments before dispatch or a nullish input error.
+  function bufferInputHelper(node, spec) {
+    const module = moduleOf(node);
+    const key = JSON.stringify([module.file, 'bufferInput', spec]);
+    if (!arrayLikeHelpers.has(key)) {
+      const { array, views, text, empty, encoding } = spec;
+      let name = 'tsrCopyBytes' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      for (const global of ['Buffer', ...views, ...(empty.length ? ['TypeError'] : []), ...(spec.convert ? ['Number'] : [])]) {
+        const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed in Buffer.from');
+      }
+      const input = [array, ...views, text && 'string', ...empty].filter(Boolean).join(' | ');
+      const param = encoding ? ', encoding: string | undefined' : '';
+      let code = `function ${name}(value: ${input}${param}): Buffer {\n`;
+      const arms = [];
+      for (const base of empty) {
+        arms.push([`value === ${base}`, `throw new TypeError("The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received ${base}")`]);
+      }
+      // Node declarations narrow encoding labels, while host-node.d.ts accepts
+      // strings. Use the same encoding parameter as the non-overloaded
+      // byteLength and leave validation to Buffer.from at runtime.
+      if (text) arms.push(['typeof value === "string"', `return Buffer.from(value${encoding ? ', encoding as Parameters<typeof Buffer.byteLength>[1]' : ''})`]);
+      for (const view of views) {
+        arms.push([view === 'Buffer' ? 'Buffer.isBuffer(value!)' : 'value instanceof ' + view, 'return Buffer.from(value)']);
+      }
+      if (array) {
+        const copy = spec.shared ? '.items.slice()' : '';
+        const convert = spec.convert ? '.map(item => Number(item))' : '';
+        arms.push([undefined, `return Buffer.from(value${copy}${convert})`]);
+      }
+      const [, last] = arms.pop();
+      for (const [test, action] of arms) code += `  if (${test}) ${action};\n`;
+      arrayLikeHelpers.set(key, { module, name, text: code + `  ${last};\n}\n` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   // The ordinary array is a shared handle. Read its storage only after
   // evaluating the index, since the index expression can mutate an alias.
   function mixedReadHelper(node, spec) {
@@ -2192,6 +2230,18 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         }
       }
       if (ts.isCallExpression(node)) {
+        const input = types.bufferInput(node, env.s, classRef);
+        if (input) {
+          mixedReceivers.add(node.arguments[0]);
+          edits.push({ pos: node.expression.getStart(source), end: node.expression.end, text: bufferInputHelper(node, input) });
+          for (const arg of node.arguments) visit(arg);
+          return;
+        }
+        // A resolver shared by valued and empty settlements takes an
+        // explicit undefined in TypeScript even when JavaScript omits it.
+        if (!node.arguments.length && types.needsExplicitUndefined(node, env.s)) {
+          edits.push({ pos: node.arguments.pos, end: node.arguments.pos, text: 'void 0' });
+        }
         const key = types.methodCall(node, env.s);
         const target = strip(node.expression);
         if (key && ts.isPropertyAccessExpression(target) && key !== target.name.text) {

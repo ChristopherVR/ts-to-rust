@@ -589,6 +589,7 @@ impl Emitter<'_> {
             return invalid(format!("unknown record {record}"));
         };
         let mut body = String::new();
+        let ranked = order.iter().any(|item| item.rank.is_some());
         for item in order {
             let Some((field, rust)) = fields.iter().find(|(field, _)| field.name == item.field)
             else {
@@ -596,18 +597,36 @@ impl Emitter<'_> {
             };
             let key: Vec<u16> = item.field.encode_utf16().collect();
             let key = format!("::std::vec::Vec::from({key:?})");
+            let rank = if let Some(bit) = &item.rank {
+                let Some((_, rust)) = fields
+                    .iter()
+                    .find(|(f, _)| f.name == *bit && f.ty == Scalar::F64)
+                else {
+                    return invalid(format!("unknown record rank {bit}"));
+                };
+                format!("__tsr_record.{rust}")
+            } else {
+                "-2.0_f64".to_owned()
+            };
+            let push = |boxed: String| {
+                if ranked {
+                    format!("__tsr_entries.push(({rank}, ({key}, {boxed})));")
+                } else {
+                    format!("__tsr_entries.push(({key}, {boxed}));")
+                }
+            };
             let place = format!("__tsr_record.{rust}");
             if let Some(bit) = &item.presence {
-                let Some((_, flag)) = fields
-                    .iter()
-                    .find(|(f, _)| f.name == *bit && f.ty == Scalar::Bool)
-                else {
-                    return invalid(format!("missing boolean presence field {bit}"));
+                let Some((presence, flag)) = fields.iter().find(|(f, _)| f.name == *bit) else {
+                    return invalid(format!("missing presence field {bit}"));
+                };
+                let test = match presence.ty {
+                    Scalar::F64 => format!("__tsr_record.{flag} >= 0.0"),
+                    Scalar::Bool => format!("__tsr_record.{flag}"),
+                    _ => return invalid(format!("invalid presence field {bit}")),
                 };
                 let boxed = self.boxed(&place, field.ty, false, 1, Some(&item.v))?;
-                body.push_str(&format!(
-                    "    if __tsr_record.{flag} {{ __tsr_entries.push(({key}, {boxed})); }}\n"
-                ));
+                body.push_str(&format!("    if {test} {{ {} }}\n", push(boxed)));
                 continue;
             }
             match &item.v {
@@ -619,14 +638,18 @@ impl Emitter<'_> {
                     };
                     let boxed = self.boxed("__tsr_field", inner, false, 1, Some(v))?;
                     body.push_str(&format!(
-                        "    if let ::core::option::Option::Some(__tsr_field) = {place} {{ __tsr_entries.push(({key}, {boxed})); }}\n"
+                        "    if let ::core::option::Option::Some(__tsr_field) = {place} {{ {} }}\n",
+                        push(boxed)
                     ));
                 }
                 shape => {
                     let boxed = self.boxed(&place, field.ty, false, 1, Some(shape))?;
-                    body.push_str(&format!("    __tsr_entries.push(({key}, {boxed}));\n"));
+                    body.push_str(&format!("    {}\n", push(boxed)));
                 }
             }
+        }
+        if ranked {
+            body.push_str("    __tsr_entries.sort_by(|a,b| a.0.total_cmp(&b.0)); let __tsr_entries = __tsr_entries.into_iter().map(|(_, entry)| entry).collect();\n");
         }
         let function = format!(
             "\n#[allow(clippy::vec_init_then_push)]\nfn {name}(__tsr_record: {ty}) -> {MODULE}::Value {{\n    let mut __tsr_entries = ::std::vec::Vec::new();\n{body}    {MODULE}::Value::object(__tsr_entries)\n}}\n"

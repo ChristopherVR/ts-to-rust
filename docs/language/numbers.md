@@ -116,7 +116,11 @@ const largest = Math.max(...values, values.pop()! - 1); // 9
 
 **`Math.random()`** is V8's xorshift128+ generator with its 53-bit conversion to a double in [0, 1). Its seed comes from the standard library's randomly keyed hasher and the clock, once per thread, so the sequence differs from Node's as it does between Node runs. Module data that calls it at load time still fails at conversion.
 
-You can pass a unary `Math` method directly when mapping numbers. For example, `[-2.5, 1.5].map(Math.round)` returns `[-2, 2]`. This also works with `Array.from(xs, Math.abs)` and `Uint8Array.from(xs, Math.round)` for a number array `xs`. For methods that take multiple arguments, use an arrow such as `xs.map(x => Math.pow(x, 2))` to choose the arguments explicitly.
+You can pass a unary `Math` method or `Math.pow`, `Math.atan2` or `Math.imul` directly when mapping or reducing numbers.
+
+- In `map`, a unary method receives the element and a binary method also uses its index. For example, `[-2.5, 1.5].map(Math.round)` returns `[-2, 2]` and `[5, 6, 7].map(Math.pow)` returns `[1, 6, 49]`.
+- In `reduce`, a unary method uses only the accumulator. A binary method uses the accumulator and current element. For example, `[3, 2].reduce(Math.pow, 2)` computes `(2 ** 3) ** 2`, giving `64`. An empty array returns the initial value unchanged.
+- `Array.from` and typed array `from` pass exactly the element and index, so they also accept `Math.min`, `Math.max` and `Math.hypot`. For example, `Array.from([3, -1, 4], Math.min)` returns `[0, -1, 2]`. Ordinary `map` and `reduce` also pass the source array, which a variadic method would try to convert to a number. Use an arrow to choose the arguments, as in `xs.reduce((a, b) => Math.min(a, b), Infinity)`.
 
 A unary `Math` method can also be a function-typed parameter's default (`round: (n: number) => number = Math.round`). See [Functions](functions.md#function-values).
 

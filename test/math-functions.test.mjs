@@ -207,14 +207,40 @@ export function mapped(): string {
 `, ['mapped']);
 });
 
+test('Math callbacks use the index in maps and the accumulator in reductions', async t => {
+  await compareStrings(t, `
+function show(xs: readonly number[]): string {
+  return xs.map(x => Object.is(x, -0) ? '-0' : String(x)).join(',');
+}
+export function mapped(): string {
+  const xs = [NaN, -0, -2, 0.5, -Infinity, 4294967295, Infinity, NaN];
+  const pairs = new Set<number>([-5, 0, 2, -3]);
+  return [show(xs.map(Math.pow)), show(xs.map(Math.imul)), show(xs.map(Math.atan2)),
+    show(Array.from(pairs, Math.pow)), show(Array.from(xs, Math.min)), show(Array.from(xs, Math.max)),
+    show(Array.from(xs, Math.hypot)), show(Array.from(Int8Array.from(xs, Math.imul))),
+    show(Array.from(Float64Array.from([-0, -1, 3, NaN], Math.min)))].join('|');
+}
+export function reduced(): string {
+  const empty: number[] = [];
+  const bytes = new Uint8Array([3, 2]);
+  const xs = [3, 2];
+  return show([xs.reduce(Math.pow, 2), xs.reduce(Math.atan2, -0), xs.reduce(Math.imul, 2147483647),
+    xs.reduce(Math.sqrt, 16), xs.reduce(Math.round, -0.5), xs.reduce(Math.abs, -3),
+    empty.reduce(Math.pow, -0), empty.reduce(Math.abs, -3), bytes.reduce(Math.pow, 2),
+    bytes.reduce(Math.sqrt, 16), [0].reduce(Math.pow, NaN), [-0].reduce(Math.atan2, -0)]);
+}
+`, ['mapped', 'reduced']);
+});
+
 test('Math mapper recognition keeps shadowed methods and other callback signatures separate', async t => {
   await rejects(t, [
     ['shadowed Math', 'class Ops { round(n: number): number { return n + 1; } }\n'
       + 'export function f(Math: Ops): number[] { return [1].map(Math.round); }', /a callback must be/u],
-    ['a binary method sees the index', 'export function f(): number[] { return [2, 3].map(Math.pow); }', /a callback must be/u],
-    ['a variadic method sees the index', 'export function f(): number[] { return Array.from([2, 3], Math.max); }', /a callback must be/u],
+    ['a variadic mapper sees the array', '// @ts-expect-error third argument is an array\n'
+      + 'export function f(): number[] { return [2, 3].map(Math.max); }', /a callback must be/u],
+    ['a variadic reducer sees the array', '// @ts-expect-error fourth argument is an array\n'
+      + 'export function f(): number { return [2, 3].reduce(Math.min, 2); }', /a callback must be/u],
     ['a missing element', 'export function f(): number[] { return Array.from({length: 3}, Math.abs); }', /a callback must be/u],
-    ['a reducer receives the accumulator first', 'export function f(): number { return [1, 2].reduce(Math.abs, -3); }', /a callback must be/u],
   ]);
 });
 
