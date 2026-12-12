@@ -467,6 +467,58 @@ export async function errors(): Promise<string> {
   'errors: 1 2 catchearly recoverearly 3 failedearly 4 result5 5 6 7 8 after2 9 10 11 12 13 14 15 16',
 ]));
 
+test('selected import groups preserve positions, pending loads and rejection order', t => traces(t, LOG + `
+type Path = './first.js' | './second.js';
+function choose(path: Path, log: Log): Path { log.put(path); return path; }
+async function load(left: Path, right: Path, log: Log): Promise<void> {
+  const pending = import(choose(left, log));
+  const group = Promise.all([pending, 4, import(choose(right, log)), pending, import('./first.js')]);
+  const handler = group.then(([a, n, b, again, fixed]): number => {
+    a.bump();
+    log.put('handler' + again.count + '/' + (a === again) + '/' + (b === fixed));
+    return b.count + n;
+  }).then(n => { log.put('immediate' + n); return n; });
+  const values = await group;
+  values[2].bump();
+  log.put('index' + values[0].count + '/' + values[2].count + '/' + (values[0] === values[4]));
+  const [first, , second] = values;
+  const [copy] = await group;
+  log.put('again' + first.count + '/' + second.count + '/' + (copy === values[3]));
+  log.put('result' + await handler);
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 31);
+  await load('./second.js', './first.js', log);
+  await load('./first.js', './second.js', log);
+  await clock;
+  return log.text;
+}
+async function fail(path: Path, log: Log): Promise<void> {
+  const pending = import(path);
+  const group = Promise.all([pending, Promise.reject<number>('early')]);
+  const recovery = group.then(values => { log.put('wrong' + values[0].count); return 0; },
+    e => { log.put('recover' + String(e)); return 7; });
+  try { await group; } catch (e) { log.put('caught' + String(e)); }
+  log.put('result' + await recovery);
+  const retry = Promise.all([pending, import(path)]);
+  await retry.then(values => log.put('late' + values[1].count + '/' + (values[0] === values[1])));
+}
+export async function errors(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 16);
+  await fail('./second.js', log);
+  await clock;
+  return log.text;
+}
+`, {
+  'first.ts': 'export let count = 10; export function bump(): void { count++; }',
+  'second.ts': 'export let count = 20; export function bump(): void { count++; }',
+}, ['run', 'errors'], [
+  'run: ./second.js ./first.js 1 2 3 4 5 6 7 8 9 10 11 12 handler21/true/true index21/11/false 13 immediate14 again21/11/true 14 result14 15 ./first.js ./second.js 16 17 18 19 20 21 22 23 24 handler12/true/false index12/22/true 25 immediate25 again12/22/true 26 result25 27 28 29 30 31',
+  'errors: 1 2 recoverearly caughtearly 3 result7 4 5 6 7 8 9 10 11 12 late22/true 13 14 15 16',
+]));
+
 test('named import group results support indexed namespace reads and async handlers', t => traces(t, LOG + `
 export async function run(): Promise<string> {
   const log = new Log();
@@ -554,6 +606,10 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /missing export in dynamic import alternative/u],
   ['an escaping selected namespace', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); return m; }",
     /selected module namespace object used as a value/u],
+  ['an escaping selected namespace in a group', "export async function f(path: './entry.js'): Promise<number> { const [m] = await Promise.all([import(path)]); return m; }",
+    /selected module namespace object used as a value/u],
+  ['a computed selected group index', "export async function f(path: './entry.js'): Promise<number> { const values = await Promise.all([import(path)]); const i = 0; return values[i].N; }",
+    /import group result supports destructuring and literal index reads only/u],
   ['a top-level import inside an expression', "export const x = (await import('./entry.js')).N; export const N = 1;",
     /import\(\) at the top level/u],
   ['spread in an import group', `${USE}const [m, n] = await Promise.all([import('./entry.js'), ...[2]]); return m.N + n!; }\nexport const N = 1;`,

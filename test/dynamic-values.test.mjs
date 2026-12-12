@@ -4,6 +4,54 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('dynamic arrays keep own symbols distinct from indexed elements across aliases', async t => {
+  await compareStrings(t, `
+type Data = Record<PropertyKey, unknown>;
+export function copies(): string {
+  const items: unknown[] = [1, 2, 3];
+  const data = items as unknown as Data;
+  const k = Symbol('length');
+  const value: Data = { label: 'first' };
+  data[k] = value;
+  const copy = items.slice(1);
+  items.push(4);
+  delete data[0];
+  const nested = data[k] as Data;
+  nested.label = 'changed';
+  return [String(items.pop()), JSON.stringify(items), JSON.stringify(copy), String(value.label),
+    String(data[k] === value), String(Object.hasOwn(items, k)), String(k in copy),
+    String(Object.getOwnPropertySymbols(copy).length), Object.keys(data).join(',')].join('|');
+}
+export function symbols(): string {
+  const data: Data = JSON.parse('[10,20]');
+  const alias = data;
+  const a = Symbol('0');
+  const b = Symbol('0');
+  const c = Symbol.for('length');
+  data[a] = 'one';
+  alias[b] = undefined;
+  data[c] = data;
+  alias[a] = 'changed';
+  const keys = Object.getOwnPropertySymbols(alias);
+  const out = [String(Array.isArray(data)), String(data.length), String(data[0]), String(data[a]),
+    String(keys.length), String(keys[0] === a), String(keys[1] === b), String(keys[2] === c),
+    String(b in data), String(Object.hasOwn(data, b)), String(alias.hasOwnProperty(a)),
+    String(alias[Symbol.for('length')] === data), String(Symbol('0') in data),
+    Object.keys(data).join(','), JSON.stringify(Object.values(data)), JSON.stringify(Object.entries(data)),
+    JSON.stringify(data)];
+  delete alias[a];
+  out.push(String(data[a] === undefined), String(a in data), String(Object.hasOwn(alias, a)));
+  data.length = 1;
+  data[a] = 'new';
+  const after = Object.getOwnPropertySymbols(data);
+  out.push(String(after[0] === b), String(after[1] === c), String(after[2] === a),
+    String(alias[a]), String(alias.length), JSON.stringify(alias));
+  delete data[c];
+  return out.join('|');
+}
+`, ['symbols', 'copies']);
+});
+
 const PARSED = `function describe(value: unknown): string {
   if (typeof value === 'string') return 's:' + value;
   if (typeof value === 'number') return 'n:' + String(value);

@@ -12875,7 +12875,7 @@ module.exports = {
     // Keep the QuickJS original alive while compiled code can still observe it.
     // The engine must not itself keep a discarded Rust reason alive.
     enum WeakData {
-        Array(::std::sync::Weak<::std::sync::RwLock<Vec<Option<Data>>>>),
+        Array(::std::sync::Weak<data::Array>),
         Object(::std::sync::Weak<::std::sync::RwLock<data::Object>>),
     }
 
@@ -12992,7 +12992,7 @@ module.exports = {
             };
             while let Some((object, value)) = pending.pop() {
                 let length = match &value {
-                    Data::Array(items) => items.read().unwrap().len() as f64,
+                    Data::Array(_) => value.walk_length() as f64,
                     _ => -1.0,
                 };
                 let mut fields = Vec::new();
@@ -37852,7 +37852,7 @@ pub mod __tsr_dyn {
     //! static shape (`unknown`, `object`, `Record<string, unknown>`, `JSON.parse` results).
     //! A value is `undefined`, `null`, a boolean, a number, a string, an array, a plain object
     //! or a built-in function read from a prototype (`value.toString`). Arrays and objects are
-    //! shared handles (`Arc<RwLock<..>>`): copying a value aliases them, `===` compares
+    //! shared handles: copying a value aliases them, `===` compares
     //! identity, and a change through one alias is seen by all. An array element is a slot
     //! that may be a hole. Objects keep JavaScript's own-property order: integer keys
     //! ascending, then the other keys in insertion order. The built-in prototypes are modelled
@@ -37869,13 +37869,18 @@ pub mod __tsr_dyn {
         Bool(bool),
         Number(f64),
         Text(Vec<u16>),
-        /// The elements; `None` is a hole.
-        Array(Arc<RwLock<Vec<Option<Value>>>>),
+        Array(Arc<Array>),
         Object(Arc<RwLock<Object>>),
         /// A built-in function: its row in `BUILTINS`.
         Function(u16),
         /// A caught built-in error, symbol or bigint behind an unknown binding.
         Reason(Arc<Thrown>),
+    }
+
+    pub struct Array {
+        // Only indexed elements participate in length, holes and array copies.
+        slots: RwLock<Vec<Option<Value>>>,
+        symbols: RwLock<Vec<(u64, Value)>>,
     }
 
     /// The own properties of a plain object, in insertion order.
@@ -37894,15 +37899,15 @@ pub mod __tsr_dyn {
         Symbol(u64),
     }
 
-    impl Object {
-        fn insert_symbol(&mut self, id: u64, item: Value) {
-            if let Some((_, existing)) = self.symbols.iter_mut().find(|(key, _)| *key == id) {
-                *existing = item;
-            } else {
-                self.symbols.push((id, item));
-            }
+    fn insert_symbol(entries: &mut Vec<(u64, Value)>, id: u64, item: Value) {
+        if let Some((_, existing)) = entries.iter_mut().find(|(key, _)| *key == id) {
+            *existing = item;
+        } else {
+            entries.push((id, item));
         }
+    }
 
+    impl Object {
         fn get(&self, key: &[u16]) -> Option<&Value> {
             self.index.get(key).map(|&at| &self.values[at])
         }
@@ -38308,11 +38313,11 @@ pub mod __tsr_dyn {
         }
 
         pub fn array(items: Vec<Value>) -> Self {
-            Self::Array(Arc::new(RwLock::new(items.into_iter().map(Some).collect())))
+            Self::slots(items.into_iter().map(Some).collect())
         }
 
         fn slots(items: Vec<Option<Value>>) -> Self {
-            Self::Array(Arc::new(RwLock::new(items)))
+            Self::Array(Arc::new(Array { slots: RwLock::new(items), symbols: RwLock::default() }))
         }
 
         /// An object literal: each key set in turn (a repeated key keeps its first position).
@@ -38329,7 +38334,7 @@ pub mod __tsr_dyn {
             for (key, item) in entries {
                 match key {
                     PropertyKey::Text(key) => object.insert(&key, item),
-                    PropertyKey::Symbol(id) => object.insert_symbol(id, item),
+                    PropertyKey::Symbol(id) => insert_symbol(&mut object.symbols, id, item),
                 }
             }
             Self::Object(Arc::new(RwLock::new(object)))
@@ -38341,38 +38346,39 @@ pub mod __tsr_dyn {
             self
         }
 
-        pub fn symbol_keys(&self) -> Result<Vec<u64>, Thrown> {
+        fn read_symbols<T>(&self, visit: impl FnOnce(&[(u64, Value)]) -> T) -> Result<T, Thrown> {
             match self {
-                Self::Object(object) => Ok(read(object).symbols.iter().map(|(key, _)| *key).collect()),
+                Self::Object(object) => Ok(visit(&read(object).symbols)),
+                Self::Array(array) => Ok(visit(&read(&array.symbols))),
                 Self::Undefined | Self::Null => Err(not_object()),
-                _ => Ok(Vec::new()),
+                _ => Ok(visit(&[])),
             }
         }
 
+        pub fn symbol_keys(&self) -> Result<Vec<u64>, Thrown> {
+            self.read_symbols(|entries| entries.iter().map(|(key, _)| *key).collect())
+        }
+
         pub fn get_symbol(&self, id: u64) -> Result<Value, Thrown> {
-            match self {
-                Self::Object(object) => Ok(read(object).symbols.iter()
-                    .find(|(key, _)| *key == id)
-                    .map_or(Self::Undefined, |(_, value)| value.clone())),
-                Self::Undefined | Self::Null => Err(not_object()),
-                _ => Ok(Self::Undefined),
-            }
+            self.read_symbols(|entries| entries.iter()
+                .find(|(key, _)| *key == id)
+                .map_or(Self::Undefined, |(_, value)| value.clone()))
         }
 
         pub fn set_symbol(&self, id: u64, item: Value) -> Result<(), Thrown> {
             match self {
-                Self::Object(object) => {
-                    write(object).insert_symbol(id, item);
-                    Ok(())
-                }
-                Self::Undefined | Self::Null => Err(not_object()),
-                _ => panic!("symbol writes require a plain dynamic object"),
+                Self::Object(object) => insert_symbol(&mut write(object).symbols, id, item),
+                Self::Array(array) => insert_symbol(&mut write(&array.symbols), id, item),
+                Self::Undefined | Self::Null => return Err(not_object()),
+                _ => panic!("symbol writes require a plain dynamic object or array"),
             }
+            Ok(())
         }
 
         pub fn delete_symbol(&self, id: u64) -> Result<bool, Thrown> {
             match self {
                 Self::Object(object) => write(object).symbols.retain(|(key, _)| *key != id),
+                Self::Array(array) => write(&array.symbols).retain(|(key, _)| *key != id),
                 Self::Undefined | Self::Null => return Err(not_object()),
                 _ => {}
             }
@@ -38380,11 +38386,7 @@ pub mod __tsr_dyn {
         }
 
         pub fn has_own_symbol(&self, id: u64) -> Result<bool, Thrown> {
-            match self {
-                Self::Object(object) => Ok(read(object).symbols.iter().any(|(key, _)| *key == id)),
-                Self::Undefined | Self::Null => Err(not_object()),
-                _ => Ok(false),
-            }
+            self.read_symbols(|entries| entries.iter().any(|(key, _)| *key == id))
         }
 
         pub fn has_symbol(&self, id: u64) -> Result<bool, Thrown> {
@@ -38408,7 +38410,7 @@ pub mod __tsr_dyn {
                     for (key, item) in entries {
                         slots[array_index(&key).expect("validated array index") as usize] = Some(item);
                     }
-                    *write(items) = slots;
+                    *write(&items.slots) = slots;
                 }
                 Self::Object(object) => {
                     let mut next = Object::default();
@@ -38529,7 +38531,7 @@ pub mod __tsr_dyn {
                     }
                 }
                 Self::Array(items) => {
-                    let items = read(items);
+                    let items = read(&items.slots);
                     if let Some(index) = array_index(key) {
                         return Ok(items
                             .get(index as usize)
@@ -38595,7 +38597,7 @@ pub mod __tsr_dyn {
                 Self::Array(items) => {
                     if let Some(index) = array_index(key) {
                         let index = index as usize;
-                        let mut items = write(items);
+                        let mut items = write(&items.slots);
                         if index >= items.len() {
                             dense(index + 1);
                             items.resize_with(index + 1, || None);
@@ -38604,7 +38606,7 @@ pub mod __tsr_dyn {
                     } else if is(key, "length") {
                         let length = array_length(&item)?;
                         dense(length);
-                        write(items).resize_with(length, || None);
+                        write(&items.slots).resize_with(length, || None);
                     } else {
                         unsupported("setting the named property", key);
                     }
@@ -38668,7 +38670,7 @@ pub mod __tsr_dyn {
                 Self::Array(items) => {
                     if let Some(index) = array_index(key) {
                         // The element becomes a hole.
-                        if let Some(slot) = write(items).get_mut(index as usize) {
+                        if let Some(slot) = write(&items.slots).get_mut(index as usize) {
                             *slot = None;
                         }
                     } else if is(key, "length") {
@@ -38708,7 +38710,7 @@ pub mod __tsr_dyn {
                 Self::Undefined | Self::Null => return Err(not_object()),
                 Self::Object(object) => read(object).get(key).is_some(),
                 Self::Array(items) => {
-                    let items = read(items);
+                    let items = read(&items.slots);
                     array_index(key).is_some_and(|index| matches!(items.get(index as usize), Some(Some(_))))
                         || is(key, "length")
                 }
@@ -38804,7 +38806,7 @@ pub mod __tsr_dyn {
                         .map(|at| (object.keys[at].clone(), object.values[at].clone()))
                         .collect()
                 }
-                Self::Array(items) => read(items)
+                Self::Array(items) => read(&items.slots)
                     .iter()
                     .enumerate()
                     .filter_map(|(index, item)| Some((number_text(index as f64), item.clone()?)))
@@ -38819,9 +38821,9 @@ pub mod __tsr_dyn {
             })
         }
 
-        fn elements(&self) -> &Arc<RwLock<Vec<Option<Value>>>> {
+        fn elements(&self) -> &RwLock<Vec<Option<Value>>> {
             match self {
-                Self::Array(items) => items,
+                Self::Array(items) => &items.slots,
                 other => panic!("expected an array, got {}", other.type_of()),
             }
         }
@@ -38830,7 +38832,7 @@ pub mod __tsr_dyn {
         pub fn push(&self, item: Value) -> f64 {
             match self {
                 Self::Array(items) => {
-                    let mut items = write(items);
+                    let mut items = write(&items.slots);
                     items.push(Some(item));
                     items.len() as f64
                 }
@@ -38841,7 +38843,7 @@ pub mod __tsr_dyn {
         /// `array.pop()`: the last element (`undefined` for a hole or an empty array).
         pub fn pop(&self) -> Value {
             match self {
-                Self::Array(items) => write(items).pop().flatten().unwrap_or(Value::Undefined),
+                Self::Array(items) => write(&items.slots).pop().flatten().unwrap_or(Value::Undefined),
                 other => panic!("pop of a dynamically typed {} is unsupported", other.type_of()),
             }
         }
@@ -38993,7 +38995,7 @@ pub mod __tsr_dyn {
             let mut items: Vec<Option<Value>> = read(self.elements()).clone();
             for other in others {
                 match &other {
-                    Self::Array(more) => items.extend(read(more).iter().cloned()),
+                    Self::Array(more) => items.extend(read(&more.slots).iter().cloned()),
                     _ => items.push(Some(other)),
                 }
             }
@@ -39006,7 +39008,7 @@ pub mod __tsr_dyn {
         /// a hole is `undefined`).
         pub fn iterate(&self, index: usize) -> Option<Value> {
             match self {
-                Self::Array(items) => read(items).get(index).map(|slot| slot.clone().unwrap_or(Value::Undefined)),
+                Self::Array(items) => read(&items.slots).get(index).map(|slot| slot.clone().unwrap_or(Value::Undefined)),
                 other => panic!(
                     "for...of over a dynamically typed {} is unsupported (only arrays)",
                     other.type_of()
@@ -39241,7 +39243,7 @@ pub mod __tsr_dyn {
                 Value::Text(value) => json_quote(self.out, value),
                 Value::Array(items) => {
                     self.enter(key, value.identity(), "Array")?;
-                    let length = read(items).len();
+                    let length = read(&items.slots).len();
                     self.out.push(91);
                     for index in 0..length {
                         if index > 0 {
@@ -39336,7 +39338,7 @@ pub mod __tsr_dyn {
     ) -> Result<Value, Thrown> {
         let value = holder.get(&key)?;
         let keys: Vec<Vec<u16>> = match &value {
-            Value::Array(items) => (0..read(items).len()).map(|index| number_text(index as f64)).collect(),
+            Value::Array(items) => (0..read(&items.slots).len()).map(|index| number_text(index as f64)).collect(),
             Value::Object(_) => value.keys()?,
             _ => Vec::new(),
         };

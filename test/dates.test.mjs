@@ -27,6 +27,34 @@ export function formatted(): string {
 }`, ['formatted']);
 });
 
+test('invalid Date.toISOString throws a catchable RangeError directly and through calls', async t => {
+  await compareStrings(t, `
+const trace: string[] = [];
+function receiver(d: Date): Date { trace.push('receiver'); return d; }
+function iso(d: Date): string { return receiver(d).toISOString(); }
+function through(d: Date): string { return 'value:' + iso(d); }
+export function formatted(): string {
+  for (const time of [NaN, Infinity, -Infinity, 8640000000000001, -8640000000000001, 0, -8.64e15, 8.64e15]) {
+    const d = new Date(time);
+    try {
+      trace.push(through(d));
+    } catch (e) {
+      trace.push(e instanceof RangeError ? 'range' : 'other', String(e), d.toJSON() ?? 'null');
+    }
+    try {
+      receiver(d).toISOString();
+      trace.push('valid');
+    } catch (e) {
+      trace.push(e instanceof RangeError ? e.name + ':' + e.message : 'other');
+      d.setTime(123);
+      trace.push(iso(d));
+    }
+  }
+  return trace.join('|');
+}
+`, ['formatted']);
+});
+
 test('Date.toJSON returns an ISO string or null, including in nested JSON', async t => {
   await compareStrings(t, `
 function serialize(date: Date): string | null {
@@ -673,10 +701,16 @@ test('legacy date strings, ISO fallbacks and invalid inputs match Node', async t
     cases.push(year, year + '/02/03', '02/03/' + year, 'Jan ' + year, year + '-02-03', year + '-02-03 ');
   }
   await matchesNodeIn(t, `
+function iso(date: Date): string {
+  return date.toISOString();
+}
 export function parsed(): string {
   const out: string[] = [];
   for (const text of ${JSON.stringify(cases)}) {
-    out.push(String(Date.parse(text)) + '/' + new Date(text).getTime());
+    const d = new Date(text);
+    out.push(String(Date.parse(text)) + '/' + d.getTime());
+    try { out.push(iso(d)); }
+    catch (e) { out.push(e instanceof RangeError ? e.message : String(e)); }
   }
   return out.join('|');
 }`, ['UTC', 'America/New_York', 'Australia/Lord_Howe', 'Asia/Kolkata'].map(TZ => ({ TZ })));

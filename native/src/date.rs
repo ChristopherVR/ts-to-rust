@@ -196,7 +196,8 @@ pub mod __tsr_date {
             .collect()
         }
 
-        /// `toISOString()`: a RangeError (a panic here) for an invalid date.
+        /// Unchecked path for modules without handlers. When errors are
+        /// catchable the emitter converts `to_json()`'s None to a RangeError.
         pub fn to_iso_string(&self) -> ::std::vec::Vec<u16> {
             self.to_json().expect("RangeError: Invalid time value")
         }

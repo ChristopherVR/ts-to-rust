@@ -2137,7 +2137,8 @@ impl<'m> Emitter<'m> {
                         | Expr::RegExpCall { .. }
                         | Expr::WeakCall { .. }
                         | Expr::DateCall {
-                            op: DateOp::SetTime
+                            op: DateOp::ToIsoString
+                                | DateOp::SetTime
                                 | DateOp::SetUtcFullYear
                                 | DateOp::SetUtcMonth
                                 | DateOp::SetUtcDate
@@ -4569,6 +4570,7 @@ impl<'m> Emitter<'m> {
         args: &[Expr],
         format: Option<&crate::ir::DateFormat>,
         scope: &Scopes,
+        propagate: bool,
     ) -> Result<(Scalar, String)> {
         use DateOp as D;
         let locale = matches!(
@@ -4853,6 +4855,18 @@ impl<'m> Emitter<'m> {
                     D::SetUtcMilliseconds => (Scalar::F64, "set_utc_milliseconds"),
                     _ => unreachable!("static Date operations are rendered above"),
                 };
+                // toJSON captures the same instant as toISOString and reports
+                // an invalid date as None. Convert that to a catchable error.
+                if op == D::ToIsoString && self.catches {
+                    return Ok((
+                        result,
+                        self.checked_number_text(
+                            format!("{receiver}.to_json()"),
+                            "Invalid time value",
+                            propagate,
+                        )?,
+                    ));
+                }
                 if op == D::ToJson && args.len() == 2 {
                     let key = self.expression(&args[1], scope)?.rust;
                     return Ok((result, format!("{receiver}.to_json_with_key({key})")));
@@ -4971,7 +4985,11 @@ impl<'m> Emitter<'m> {
             bare = value;
         }
         let direct = match bare {
-            Expr::NumberRadixValue { .. } => self.catches && self.current_fallible.get(),
+            Expr::DateCall {
+                op: DateOp::ToIsoString,
+                ..
+            }
+            | Expr::NumberRadixValue { .. } => self.catches && self.current_fallible.get(),
             Expr::NumberFormat { op, digits, .. } => {
                 self.catches
                     && self.current_fallible.get()
@@ -9314,7 +9332,7 @@ impl<'m> Emitter<'m> {
                 (Scalar::F64, rust)
             }
             Expr::DateCall { op, args, format } => {
-                self.date_call(*op, args, format.as_deref(), scope)?
+                self.date_call(*op, args, format.as_deref(), scope, propagate)?
             }
             Expr::Dyn {
                 op,
@@ -10366,6 +10384,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::ArraySlice { .. }
             | Expr::DictLiteral { .. }
             | Expr::DictKeys { .. }
+            | Expr::Dyn { op: DynOp::Keys, .. }
             | Expr::DictValues { .. }
             | Expr::DictEntries { .. }
             | Expr::ArraySplice { .. }

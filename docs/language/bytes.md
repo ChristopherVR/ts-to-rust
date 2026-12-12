@@ -74,6 +74,7 @@ An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (l
 - `new ArrayBuffer(length)` (zero-filled, with the same length conversion as typed arrays and the `ArrayBuffer` range error message), `byteLength` and `slice(start?, end?)` (a copy).
 - `new Uint8Array(buffer)` and `new DataView(buffer)` view the whole buffer and share its bytes. A `const` view of a `const` buffer local (or a parameter) is the buffer under another name: writes through any view show through the others and the buffer, as in JavaScript (`const out = new ArrayBuffer(n); const view = new DataView(out); const bytes = new Uint8Array(out); ...; return out;`). Elsewhere the view takes the buffer: a fresh buffer (`new Uint8Array(build())`), or a local at its last use.
 - `const view = new DataView(new ArrayBuffer(n))` owns its fresh buffer.
+- `new Uint8Array(values).buffer` and `Uint8Array.of(...values).buffer` transfer the whole backing store. A `const` local initialized by either constructor can transfer its buffer at its last use. Borrowed windows may hide bytes outside the view, so they cannot transfer their buffer.
 - `x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength)` is a copy of the bytes `x` views.
 - A type assertion of owned bytes (`as ArrayBuffer`, `as Uint8Array`) keeps them owned.
 

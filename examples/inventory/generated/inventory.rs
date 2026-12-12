@@ -343,10 +343,10 @@ pub fn inventory_value_on(this: &Inventory, day: self::__tsr_date::Date) -> f64 
     cents
 }
 
-pub fn inventory_report(this: &Inventory, day: self::__tsr_date::Date) -> ::std::vec::Vec<::core::primitive::u16> {
+pub fn inventory_report(this: &Inventory, day: self::__tsr_date::Date) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     let mut lines: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
     for item in this.with(|o| o.ref_items().clone()).values() {
-        let extra: ::std::vec::Vec<::core::primitive::u16> = if item.with(|o| ::core::matches!(o, ItemTsrObject::Book { .. })) { self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![44, 32, 34, 97, 117, 116, 104, 111, 114, 34, 58, 32, 34], (item.with(|o| o.ref_author().clone())).as_slice()), [34].as_slice()) } else { if item.with(|o| ::core::matches!(o, ItemTsrObject::Perishable { .. })) { self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![44, 32, 34, 98, 101, 115, 116, 66, 101, 102, 111, 114, 101, 34, 58, 32, 34], (self::__tsr_text_ops::slice((item.with(|o| o.ref_best_before().clone()).to_iso_string()).as_slice(), 0_f64, 10_f64)).as_slice()), [34].as_slice()) } else { ::std::vec![] } };
+        let extra: ::std::vec::Vec<::core::primitive::u16> = if item.with(|o| ::core::matches!(o, ItemTsrObject::Book { .. })) { self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![44, 32, 34, 97, 117, 116, 104, 111, 114, 34, 58, 32, 34], (item.with(|o| o.ref_author().clone())).as_slice()), [34].as_slice()) } else { if item.with(|o| ::core::matches!(o, ItemTsrObject::Perishable { .. })) { self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![44, 32, 34, 98, 101, 115, 116, 66, 101, 102, 111, 114, 101, 34, 58, 32, 34], (self::__tsr_text_ops::slice((item.with(|o| o.ref_best_before().clone()).to_json().ok_or_else(|| self::__tsr_error::Error::new("RangeError", "Invalid time value".encode_utf16().collect()))?).as_slice(), 0_f64, 10_f64)).as_slice()), [34].as_slice()) } else { ::std::vec![] } };
         lines.push(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![32, 32, 32, 32, 123, 32, 34, 115, 107, 117, 34, 58, 32, 34], (item.with(|o| o.ref_sku().clone())).as_slice()), [34, 44, 32, 34, 99, 97, 116, 101, 103, 111, 114, 121, 34, 58, 32, 34].as_slice()), (item_get_category_dyn(item)).as_slice()), [34, 44, 32, 34, 113, 117, 97, 110, 116, 105, 116, 121, 34, 58, 32].as_slice()), (self::__tsr_int_ops::number_text(item.with(|o| *o.ref_quantity()))).as_slice()), [44, 32].as_slice()), (self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![34, 112, 114, 105, 99, 101, 34, 58, 32], (format_cents(item_price_on_dyn(item, day.clone()))).as_slice()), extra.as_slice()), [32, 125].as_slice())).as_slice()));
     }
     let history: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = {
@@ -354,13 +354,13 @@ pub fn inventory_report(this: &Inventory, day: self::__tsr_date::Date) -> ::std:
     for __tsr_item_0 in this.with(|o| o.ref_movements().clone()).as_slice().iter() {
             let m = __tsr_item_0;
             let __tsr_value_0: ::std::vec::Vec<::core::primitive::u16> = {
-                self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![32, 32, 32, 32, 34], (m.at.to_iso_string()).as_slice()), [32].as_slice()), m.sku.as_slice()), [32].as_slice()), (if m.change > 0_f64 { ::std::vec![43] } else { ::std::vec![] }).as_slice()), (self::__tsr_int_ops::number_text(m.change)).as_slice()), [34].as_slice())
+                self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![32, 32, 32, 32, 34], (m.at.to_json().ok_or_else(|| self::__tsr_error::Error::new("RangeError", "Invalid time value".encode_utf16().collect()))?).as_slice()), [32].as_slice()), m.sku.as_slice()), [32].as_slice()), (if m.change > 0_f64 { ::std::vec![43] } else { ::std::vec![] }).as_slice()), (self::__tsr_int_ops::number_text(m.change)).as_slice()), [34].as_slice())
             };
             __tsr_out_0.push(__tsr_value_0);
         }
     __tsr_out_0
 };
-    ::std::vec![::std::vec![123], self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![32, 32, 34, 97, 115, 79, 102, 34, 58, 32, 34], (day.to_iso_string()).as_slice()), [34, 44].as_slice()), self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![32, 32, 34, 116, 111, 116, 97, 108, 86, 97, 108, 117, 101, 34, 58, 32], (format_cents(inventory_value_on(this, day.clone()))).as_slice()), [44].as_slice()), ::std::vec![32, 32, 34, 105, 116, 101, 109, 115, 34, 58, 32, 91], lines.as_slice().join([44, 10].as_slice()), ::std::vec![32, 32, 93, 44], ::std::vec![32, 32, 34, 109, 111, 118, 101, 109, 101, 110, 116, 115, 34, 58, 32, 91], history.as_slice().join([44, 10].as_slice()), ::std::vec![32, 32, 93], ::std::vec![125]].as_slice().join([10].as_slice())
+    ::core::result::Result::Ok(::std::vec![::std::vec![123], self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![32, 32, 34, 97, 115, 79, 102, 34, 58, 32, 34], (day.to_json().ok_or_else(|| self::__tsr_error::Error::new("RangeError", "Invalid time value".encode_utf16().collect()))?).as_slice()), [34, 44].as_slice()), self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![32, 32, 34, 116, 111, 116, 97, 108, 86, 97, 108, 117, 101, 34, 58, 32], (format_cents(inventory_value_on(this, day.clone()))).as_slice()), [44].as_slice()), ::std::vec![32, 32, 34, 105, 116, 101, 109, 115, 34, 58, 32, 91], lines.as_slice().join([44, 10].as_slice()), ::std::vec![32, 32, 93, 44], ::std::vec![32, 32, 34, 109, 111, 118, 101, 109, 101, 110, 116, 115, 34, 58, 32, 91], history.as_slice().join([44, 10].as_slice()), ::std::vec![32, 32, 93], ::std::vec![125]].as_slice().join([10].as_slice()))
 }
 
 pub fn format_cents(cents: f64) -> ::std::vec::Vec<::core::primitive::u16> {
@@ -404,7 +404,7 @@ pub fn simulate() -> ::core::result::Result<::std::vec::Vec<::core::primitive::u
     if let ::core::result::Result::Err(error) = __tsr_outcome_4 {
         log.push(self::__tsr_text_ops::concat(::std::vec![101, 114, 114, 111, 114, 32], ({ let __tsr_reason = error.clone(); self::__tsr_error::text(&__tsr_reason.value.as_deref().and_then(|value| value.downcast_ref::<JsError>()).map_or_else(|| __tsr_reason.name.clone(), |object| object.with(|o| o.ref_name().clone())), &__tsr_reason.value.as_deref().and_then(|value| value.downcast_ref::<JsError>()).map_or_else(|| __tsr_reason.message.clone(), |object| object.with(|o| o.ref_message().clone()))) }).as_slice()));
     }
-    ::core::result::Result::Ok(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![], (log.as_slice().join([10].as_slice())).as_slice()), [10].as_slice()), (inventory_report(&inventory, utc(2026_f64, 3_f64, 2_f64, ::core::option::Option::Some(18_f64)))).as_slice()))
+    ::core::result::Result::Ok(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![], (log.as_slice().join([10].as_slice())).as_slice()), [10].as_slice()), (inventory_report(&inventory, utc(2026_f64, 3_f64, 2_f64, ::core::option::Option::Some(18_f64)))?).as_slice()))
 }
 
 fn item_price_on_dyn(this: &Item, __tsr_a0: self::__tsr_date::Date) -> f64 {
@@ -1435,7 +1435,8 @@ pub mod __tsr_date {
             .collect()
         }
 
-        /// `toISOString()`: a RangeError (a panic here) for an invalid date.
+        /// Unchecked path for modules without handlers. When errors are
+        /// catchable the emitter converts `to_json()`'s None to a RangeError.
         pub fn to_iso_string(&self) -> ::std::vec::Vec<u16> {
             self.to_json().expect("RangeError: Invalid time value")
         }

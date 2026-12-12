@@ -3661,8 +3661,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       item => expression(item.specifier, locals).ir, item => ({ ...load(item), value: moduleId(item.target) })) };
   }
 
-  // Keep a unit slot for each namespace. Promise.all still attaches a
-  // reaction per position, including repeated references to one import.
+  // Keep a unit for static namespaces and the module ID for runtime choices.
+  // Promise.all attaches a reaction per position, including repeated imports.
   function importGroup(node, locals) {
     const fields = [];
     const items = node.arguments[0].elements.map((item, index) => {
@@ -3842,6 +3842,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     node = stripParens(node);
     const module = namespaceOf(node);
     if (!module.choices) return moduleId(module.declarations.find(ts.isSourceFile));
+    if (ts.isElementAccessExpression(node)) {
+      // groupBinding validated this literal position when it linked the
+      // namespace. Read its original ID even if the path has since changed.
+      const tuple = expression(node.expression, locals);
+      const field = tupleOf(tuple.type)?.[Number(node.argumentExpression.text)];
+      if (field?.type !== 'f64') fail(node, 'selected import group slot is unavailable here');
+      return { kind: 'field', input: tuple.ir, name: field.name };
+    }
     const local = locals.get(checker.getSymbolAtLocation(node));
     if (!local) fail(node, 'selected module namespace is unavailable here');
     return { kind: 'variable', name: local.name };
@@ -4934,6 +4942,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           || elementOf(member) || numericTyped(member))) {
         return { type: 'f64', ir: { kind: 'union', op: 'length', value: input.ir, type: 'f64' } };
       }
+    }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'buffer'
+        && freshByteStorage(node.expression)) {
+      // The constructor allocated all the bytes. Moving the view at its last
+      // use therefore returns the complete backing store without a copy.
+      const input = expression(node.expression, locals);
+      if (input.type !== 'typed<u8>') fail(node, 'the backing buffer needs an owned Uint8Array');
+      return owned(input, node.expression);
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'byteLength' && !q(node)
         && !symbols.has(targetSymbol(node))) {
@@ -11243,7 +11259,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { bytes: buffer.expression, relative: false, offset, length };
   }
 
-  // `x.buffer`: the buffer of a typed array, read only by the DataView idioms.
+  // A borrowed view or subarray may cover only a window of its buffer.
+  function freshByteStorage(node) {
+    let source = stripParens(node);
+    if (ts.isIdentifier(source)) {
+      const decl = checker.getSymbolAtLocation(source)?.valueDeclaration;
+      if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)
+          || !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer) return false;
+      source = stripParens(decl.initializer);
+    }
+    if (isTypedConstructor(source) && source.expression.text === 'Uint8Array') {
+      const args = source.arguments ?? [];
+      return !args.length || args.length === 1 && !isArrayBuffer(typeAt(args[0])) && !isBufferRead(args[0]);
+    }
+    return ts.isCallExpression(source) && ts.isPropertyAccessExpression(source.expression)
+      && ts.isIdentifier(source.expression.expression) && source.expression.expression.text === 'Uint8Array'
+      && builtin(source.expression.expression) && source.expression.name.text === 'of';
+  }
+
+  // `x.buffer` can also name the backing store in DataView window idioms.
   function isBufferRead(node) {
     node = stripParens(node);
     return ts.isPropertyAccessExpression(node) && node.name.text === 'buffer';
@@ -11260,7 +11294,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (args.length > 1) fail(node, 'typed arrays over a shared buffer (offset and length arguments) are unsupported');
     if (!args.length) return { type, ir: { kind: 'typednew', type, length: { kind: 'literal', type: 'f64', value: '0' } } };
     if (ts.isSpreadElement(args[0])) fail(args[0], 'spread arguments are unsupported');
-    if (!isBufferRead(args[0]) && isArrayBuffer(checker.getTypeAtLocation(args[0]))) {
+    if (isArrayBuffer(checker.getTypeAtLocation(args[0]))) {
       // A Uint8Array over a whole ArrayBuffer shares its bytes: a borrowed buffer is viewed in
       // place, an owned one is given to the array (a fresh buffer, or a local at its last use).
       if (type !== 'typed<u8>') fail(node, 'only a Uint8Array can view an ArrayBuffer');
@@ -11677,6 +11711,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isOmittedExpression(item) || skip.has(position)) return;
       if (item.dotDotDotToken || !fields[position]) fail(item, 'tuple destructuring supports names, nested patterns and defaults, without rest');
       const read = { type: fields[position].type, ir: { kind: 'field', input: source, name: fields[position].name } };
+      if (hasImportChoices && ts.isIdentifier(item.name) && namespaceImports.get(checker.getSymbolAtLocation(item.name))?.choices) {
+        // A computed import is typed as any, but this tuple field carries
+        // exactly the module ID needed for subsequent reads and comparisons.
+        const local = bindLocal(item.name, { type: read.type, mutable: false }, locals);
+        statements.push({ kind: 'let', name: local.name, type: read.type, mutable: false, value: read.ir });
+        return;
+      }
       // The tuple has already been evaluated. A unit slot always contains
       // undefined, so evaluate its default once at this binding, even on a
       // repeated await. Namespace slots were skipped above and null stays null.
@@ -12584,7 +12625,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
       if (!call.selectedCall && !call.patternCall && call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
-          && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
+          && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host'
+          && !(call.ir.kind === 'datecall' && (call.ir.op.startsWith('set') || call.ir.op === 'toisostring'))
           && !(call.ir.kind === 'dyn' && ['push', 'pop', 'parse'].includes(call.ir.op))
           && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall') {
         fail(update, 'only calls to module functions can be statements');

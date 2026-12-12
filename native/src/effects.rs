@@ -996,9 +996,12 @@ impl<'a> Effects<'a> {
                 }
                 self.expressions(args);
             }
+            Expr::DateCall { op, args, .. } => {
+                self.fatal |= self.range_errors && *op == crate::ir::DateOp::ToIsoString;
+                self.expressions(args);
+            }
             Expr::Extremum { args, .. }
             | Expr::MathCall { args, .. }
-            | Expr::DateCall { args, .. }
             | Expr::SymbolCall { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
             | Expr::RecordLiteral { fields: args, .. } => self.expressions(args),

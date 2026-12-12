@@ -4327,6 +4327,22 @@ test('package Blob construction converts mixed inputs after options and preserve
   ['--compile-package', 'data']);
 });
 
+test('package fresh byte storage flows through a helper as an ArrayBuffer', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function describe(): string;',
+    'index.js': `
+      function encode(input) { return new Uint8Array(input).buffer; }
+      function encodeView(input) { const bytes = new Uint8Array(input); return bytes.buffer; }
+      exports.describe = function() {
+        var raw = encode([11, 22, -1]);
+        var copy = encodeView(new Uint8Array([4, 5]));
+        return String(raw.byteLength) + "/" + new Uint8Array(raw).join(",") + "/" + new Uint8Array(copy).join(",");
+      };`,
+  } }], "import { describe } from 'data'; export function main(): string { return describe(); }",
+  ['--compile-package', 'data']);
+});
+
 test('package Blob parts retain raw buffers, views and strings in the same field', async t => {
   await matchesNode(t, [{ data: {
     'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
@@ -4437,6 +4453,24 @@ test('sloppy string writes are ignored while strict functions throw on the same 
   } }], "import { run } from 'writers'; export function main(): string { return run(); }",
   // Bundling the package into the strict entry would change loose().
   ['--compile-package', 'writers'], {}, ['writers']);
+});
+
+test('mixed byteLength reads preserve missing properties and nullish errors', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.inspect = function() {
+        try { return String(this.data.byteLength); }
+        catch (e) { return e.name + ":" + e.message; }
+      };
+      exports.run = function() {
+        return [new Reader([1, 2]).inspect(), new Reader("hi").inspect(), new Reader(Buffer.alloc(3)).inspect(),
+          new Reader(new Uint8Array(4)).inspect(), new Reader(null).inspect(), new Reader(undefined).inspect()].join("|");
+      };`,
+  } }], "import { run } from 'data'; export function main(): string { return run(); }",
+  ['--compile-package', 'data']);
 });
 
 test('mixed indexed assignments preserve aliases, the unconverted value and operand order', async t => {

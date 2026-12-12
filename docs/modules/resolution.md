@@ -43,7 +43,9 @@ async function label(path: './first.js' | './second.js'): Promise<string> {
 }
 ```
 
-For a runtime choice, use a named namespace as above, read a member directly with `(await import(path)).label` or use a named `.then` parameter. A member must exist on every alternative and give the same compiled result type. Named namespaces support identity comparisons. Use the original namespace name for reads and calls. Destructuring, additional namespace aliases and `Promise.all` groups currently require constant paths.
+For a runtime choice, use a named namespace as above, read a member directly with `(await import(path)).label` or use a named `.then` parameter. A member must exist on every alternative and give the same compiled result type. Named namespaces support identity comparisons. Use the original namespace name for reads and calls. Destructuring exports from a namespace and creating additional namespace aliases currently require constant paths.
+
+`Promise.all` can mix runtime choices with constant imports and ordinary values. For example, `const [a, n, b] = await Promise.all([import(path), 4, import('./first.js')])` preserves the selection in each position. If `path` selects the first module, `a === b` is true and both names see the same mutations. You can also use literal indices such as `values[0].label` in a named group result. If TypeScript infers `any` for a handler that computes a result from a selected export, give it a return type such as `group.then(([a, n]): number => a.count + n)`.
 
 A namespace reads live bindings. These forms preserve the difference between reading a property later and taking a snapshot when the promise settles.
 

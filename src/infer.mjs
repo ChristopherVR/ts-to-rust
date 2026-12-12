@@ -3399,8 +3399,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (ts.isIdentifier(node.expression) && node.expression.text === 'Array' && builtinPath(node.expression)
             && node.arguments?.length === 1) {
           const length = typeOf(node.arguments[0], context);
-          if (length.length && length.every(fact => fact === 'number')) {
+          if (length.length && length.every(fact => fact === 'number' || fact === 'undefined')) {
             const element = elementSlot(node, sfx(node, context));
+            // The single non-numeric argument is an element, even for undefined.
+            if (length.includes('undefined')) add(element, ['undefined']);
             const facts = ['array:' + element];
             sharing.allocations.set(nodeId(node) + sfx(node, context), { node, facts });
             return facts;
@@ -4442,6 +4444,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return !member?.declarations?.some(ecmascript);
   }
 
+  // The generic library declaration permits SharedArrayBuffer even when a
+  // constructor copied elements into its own whole ArrayBuffer.
+  function ownsByteBuffer(input, s) {
+    if (!ts.isNewExpression(input) || !ts.isIdentifier(input.expression)
+        || input.expression.text !== 'Uint8Array' || !builtinPath(input.expression)) return false;
+    const facts = copyInputs.get(nodeId(input) + s)?.facts;
+    return !input.arguments?.length || facts?.length && facts.every(f => f === 'number'
+      || f.startsWith('array:') || f === 'lib:Uint8Array' || f === 'lib:Buffer');
+  }
+
   function property(node, context) {
     const key = node.name.text;
     if (key === 'length' && ts.isIdentifier(node.expression) && node.expression.text === 'arguments') {
@@ -4469,6 +4481,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     if (decl && model.variables.has(symbol)) return read(symbolSlot(symbol, decl));
     const receiver = typeOf(node.expression, context);
+    if (key === 'buffer' && receiver.length === 1 && receiver[0] === 'lib:Uint8Array') {
+      let input = strip(node.expression);
+      if (ts.isIdentifier(input)) {
+        const decl = checker.getSymbolAtLocation(input)?.valueDeclaration;
+        if (decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name)
+            && decl.parent.flags & ts.NodeFlags.Const && decl.initializer) input = strip(decl.initializer);
+      }
+      if (ownsByteBuffer(input, sfx(input, context))) return ['lib:ArrayBuffer'];
+    }
     if (key === 'subarray') {
       const test = viewTest(node, receiver);
       if (test !== undefined) {
@@ -4546,6 +4567,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (librariesOf(receiver).length) {
       matched = true;
       result.push(...libraryMember(receiver, key));
+    }
+    if (key === 'byteLength' && receiver.some(f => f.startsWith('array:'))
+        && receiver.every(f => f.startsWith('array:') || textFact(f) || isEmpty(f)
+          || f.startsWith('lib:') && INDEXED_LIBRARIES.has(f.slice(4)))) {
+      return librariesOf(receiver).length ? ['number', 'undefined'] : ['undefined'];
     }
     if (key === 'length' && (receiver.some(textFact) || arrayElement(receiver, true) !== undefined)) return ['number'];
     if (receiver.includes('match') && !matched) {
@@ -6749,7 +6775,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       keyedParameters.add(parameter);
       typeCache.clear();
     },
-    variable: (declaration, classRef, s = '') => resultFor(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration, s), classRef),
+    variable(declaration, classRef, s = '') {
+      const type = resultFor(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration, s), classRef);
+      if (type.text === 'Uint8Array' && declaration.initializer && declaration.parent.flags & ts.NodeFlags.Const
+          && ownsByteBuffer(strip(declaration.initializer), s)) return { ...type, text: 'Uint8Array<ArrayBuffer>' };
+      return type;
+    },
     // Whether a local's `false` values lower to `null` (see falseAsNull).
     falseIsNull: (declaration, s = '') => falseAsNull.has(find(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration, s))),
     binding: (info, classRef) => resultFor(symbolSlot(info.symbol, info.declaration), classRef),
@@ -7180,7 +7211,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const item = wrapper ? undefined : resultFor(element, classRef);
       if (item?.error) return;
       return { array: wrapper ? classRef(wrapper) : 'Array<' + item.text + '>', shared: !!wrapper,
-        views, text, indexed, empty, strings: text || elements.some(textFact) };
+        views, text, indexed, empty, byteLength: !indexed && node.name.text === 'byteLength', strings: text || elements.some(textFact) };
     },
     // Whether an `Object.create(proto)` call's argument may be `undefined` (a TypeError).
     createsFromUndefined: (node, s = '') => createsFromUndefined.has(nodeId(node) + s),

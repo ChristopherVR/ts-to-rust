@@ -79,6 +79,23 @@ test('ArrayBuffers and views over them match JavaScript', async t => {
   await compareStrings(t, readFileSync(new URL('./fixtures/array-buffers.ts', import.meta.url), 'utf8'), ['scratch', 'views', 'windows']);
 });
 
+test('fresh whole byte views transfer their backing store at last use', async t => {
+  await compareStrings(t, `
+    function build(): ArrayBuffer {
+      const a = new Uint8Array([0, 255, 256]);
+      a[0] = 65;
+      return a.buffer;
+    }
+    export function run(): string {
+      const b = build();
+      const c = new Uint8Array(new Uint8Array([11, 22]).buffer);
+      return [Object.prototype.toString.call(b), new Uint8Array(b).join(","),
+        c.join(","), String(Uint8Array.of(1, 2).buffer.byteLength),
+        String(new Uint8Array().buffer.byteLength)].join("/");
+    }
+  `, ['run']);
+});
+
 test('DataView bigint reads preserve every bit on owned and borrowed windows', async t => {
   await compareStrings(t, `
 function both(bytes: Uint8Array, little: boolean): string {
@@ -132,6 +149,8 @@ export function halves(): string {
 
 test('ArrayBuffer sharing the compiled code cannot reproduce fails closed', async t => {
   await rejects(t, [
+    ['a live view after extracting its buffer', 'export function f(): number { const a = new Uint8Array([1]); const b = a.buffer; a[0] = 2; return new Uint8Array(b)[0] ?? 0; }', /share|read more than once|used again/u],
+    ['partial backing store', 'export function f(a: Uint8Array): number { return a.subarray(1).buffer.byteLength; }', /unsupported/u],
     ['a Uint32Array over a buffer', 'export function f(): number { return new Uint32Array(new ArrayBuffer(8)).length; }', /only a Uint8Array can view an ArrayBuffer/u],
     // Stored and used again, a buffer nothing writes is stored as a copy (src/aliases.mjs);
     // one written afterwards would show the write through the stored view.

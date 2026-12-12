@@ -15,7 +15,7 @@ title: Dates
 - `Date.UTC(...)`: V8's MakeDay/MakeTime, including years 0-99 meaning 1900-1999 and its year and month range limits.
 - `getTime()`/`valueOf()` and the `getUTC*` getters.
 - `setTime` and the `setUTC*` setters, with their optional arguments and NaN rules.
-- `toISOString()`: extended `±YYYYYY` years; an invalid date is a RangeError, a panic here.
+- `toISOString()` supports extended `±YYYYYY` years. An invalid Date throws `RangeError: Invalid time value`. A `try` block can catch this error directly or through a function call, even when the caller discards the string. As with other built-in range errors, a module without a `try` statement panics on this failure.
 - `toJSON(key?)` and `JSON.stringify` of a Date produce the ISO representation for a valid date and `null` for an invalid one. This also applies to Dates inside arrays and records. The compiler declares `toJSON` as returning `string | null`, so a caller that needs a string must handle the invalid case, for example with `date.toJSON() ?? 'Invalid Date'`. The optional key is evaluated before reading the time.
 - `toUTCString()` and its legacy alias `toGMTString()` produce strings such as `Mon, 01 Jul 2024 00:00:00 GMT`, or `Invalid Date`.
 - A `Date` in a condition is always truthy, including an invalid date. The condition still evaluates its receiver.

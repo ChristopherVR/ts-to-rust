@@ -1126,7 +1126,7 @@ pub mod __tsr_js {
     // Keep the QuickJS original alive while compiled code can still observe it.
     // The engine must not itself keep a discarded Rust reason alive.
     enum WeakData {
-        Array(::std::sync::Weak<::std::sync::RwLock<Vec<Option<Data>>>>),
+        Array(::std::sync::Weak<data::Array>),
         Object(::std::sync::Weak<::std::sync::RwLock<data::Object>>),
     }
 
@@ -1243,7 +1243,7 @@ pub mod __tsr_js {
             };
             while let Some((object, value)) = pending.pop() {
                 let length = match &value {
-                    Data::Array(items) => items.read().unwrap().len() as f64,
+                    Data::Array(_) => value.walk_length() as f64,
                     _ => -1.0,
                 };
                 let mut fields = Vec::new();

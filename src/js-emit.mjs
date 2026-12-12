@@ -2074,8 +2074,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       let name = 'tsrReadArray' + arrayLikeHelpers.size;
       while (module.source.identifiers.has(name)) name += '_';
       const input = [array, ...views, ...(text ? ['string'] : []), ...empty].join(' | ');
-      const read = indexed ? '[index]' : '.length';
-      const result = !indexed ? 'number' : spec.strings ? 'number | string | undefined' : 'number | undefined';
+      const read = indexed ? '[index]' : spec.byteLength ? '.byteLength' : '.length';
+      const result = spec.byteLength ? 'number | undefined' : !indexed ? 'number' : spec.strings ? 'number | string | undefined' : 'number | undefined';
       let code = `function ${name}(value: ${input}${indexed ? ', index: number' : ''}): ${result} {\n`;
       const globals = [...views, ...(empty.length ? ['TypeError', ...(indexed ? ['String'] : [])] : [])];
       for (const global of globals) {
@@ -2083,15 +2083,16 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed in a mixed array read');
       }
       for (const base of empty) {
-        const key = indexed ? '" + String(index) + "' : 'length';
+        const key = indexed ? '" + String(index) + "' : read.slice(1);
         code += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading '${key}')");\n`;
       }
-      if (text) code += `  if (typeof value === "string") return value${read};\n`;
+      if (text) code += `  if (typeof value === "string") return ${spec.byteLength ? 'undefined' : 'value' + read};\n`;
       for (const view of views) {
         const test = view === 'Buffer' ? 'Buffer.isBuffer(value)' : 'value instanceof ' + view;
         code += `  if (${test}) return value${read};\n`;
       }
-      arrayLikeHelpers.set(key, { module, name, text: code + `  return value${spec.shared ? '.items' : ''}${read};\n}\n` });
+      const fallback = spec.byteLength ? 'undefined' : `value${spec.shared ? '.items' : ''}${read}`;
+      arrayLikeHelpers.set(key, { module, name, text: code + `  return ${fallback};\n}\n` });
     }
     return arrayLikeHelpers.get(key).name;
   }
@@ -3617,7 +3618,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         && !types.holdsEmptyElements(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
-      const mixed = (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) && node.name.text === 'length')
+      const mixed = (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) && ['length', 'byteLength'].includes(node.name.text))
         && !node.questionDotToken && !isWriteTarget(node) && !ts.isDeleteExpression(node.parent)
         && types.mixedArrayAccess(node, env.s, classRef);
       if (mixed) {

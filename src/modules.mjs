@@ -550,17 +550,18 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (ts.isBinaryExpression(access) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(access.operatorToken.kind)) {
       return commonJs;
     }
-    if (!selection && !group && !commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
+    if (!group && !commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
       const all = access.parent;
       const head = all.expression;
       if (ts.isPropertyAccessExpression(head) && head.name.text === 'all' && ts.isIdentifier(head.expression)
           && head.expression.text === 'Promise' && all.arguments.length === 1 && all.arguments[0] === access
           && checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
         // Each import visits the group independently. All aliases and consumers
-        // share the same set of namespace positions, filled before lowering.
+        // skip the same statically linked slots when destructuring. Runtime
+        // choices have a module ID in the tuple and need a real binding.
         const slots = importGroups.get(all) ?? new Set();
         const index = access.elements.indexOf(operand);
-        slots.add(index);
+        if (!selection) slots.add(index);
         return dynamicUse(call, all, { slots, index });
       }
     }

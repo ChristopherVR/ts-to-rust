@@ -247,6 +247,10 @@ export function createPromiseLowering(ctx) {
 
   // Whether a body returns promises (then every returned value is adopted as a promise).
   function adopts(fnNode) {
+    // A computed import contributes any to the tuple, so even arithmetic
+    // on a selected export can be typed as any. A declared primitive handler
+    // result is checked by lowering its returns and needs no adoption job.
+    if (ctx.importGroups.has(fnNode.parameters[0]) && returnTypeOf(fnNode).flags & ts.TypeFlags.Primitive) return false;
     if (!ts.isBlock(fnNode.body)) return isPromiseType(ctx.typeAt(fnNode.body)) || isThenable(ctx.typeAt(fnNode.body));
     let adopt = false;
     for (const statement of returnsOf(fnNode.body)) {

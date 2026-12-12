@@ -55,7 +55,9 @@ alias[key] = 2;
 // data[key] is 2, Object.keys(data) is ['label']
 ```
 
-Symbol reads, assignment, deletion, `in`, `Object.hasOwn` and `Object.getOwnPropertySymbols` use symbol identity. Deleting a key and then assigning it again puts it last. String enumeration and JSON skip symbol entries. This support covers own keys on plain objects. Inherited symbol protocols and adding symbol properties to dynamic arrays are unsupported.
+On plain objects and dynamic arrays, symbol reads, assignment, deletion, `in`, `Object.hasOwn`, `hasOwnProperty` and `Object.getOwnPropertySymbols` use symbol identity. Deleting a key and then assigning it again puts it last. String enumeration and JSON skip symbol entries. Inherited symbol protocols are unsupported.
+
+Array aliases share symbol properties. Writing a symbol leaves the array length unchanged, even for `Symbol('0')` or `Symbol.for('length')`. Shortening an array preserves these properties. Methods such as `slice` that copy elements into a new array leave the symbol keys on the original.
 
 A dynamic value TypeScript is told is a record, class or array type (`data as Config`, a local or callback parameter declared with such a type, a property of one) stays dynamic: it is a view of the same object, not a copy. Reading a property reads the object at that moment, so a missing property is `undefined` and reading through it throws JavaScript's `TypeError` (`config.child.id` with no `child`); a change through any alias is seen through all of them. A read TypeScript types as a primitive is read out as one (a value of another kind panics, as for any narrowed read). Such a view can be passed and returned only where a dynamic value is expected (`unknown`, `Record<string, unknown>`); calling its methods, `instanceof` of a class, and passing it as the static record type fail at conversion.
 

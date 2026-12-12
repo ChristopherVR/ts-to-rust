@@ -259,6 +259,8 @@ A parameter that only ever holds a record of functions (`walkDOM(node, ctx, { en
 
 ### Other values
 
+Byte views allocated by `new Uint8Array(elements)` can transfer their whole `.buffer` directly or from a `const` local at its last use. On mixed inputs, `.byteLength` reads the byte count of views and Buffers, gives `undefined` for ordinary arrays and strings, and throws a `TypeError` on nullish values.
+
 For ordinary lists of arrays and primitive values, `Array.prototype.concat.apply([], rows)` copies elements into a fresh array. It flattens one level and keeps scalar entries in order. Lists mixing array rows with typed arrays or other objects still need support for object identity and spreadability.
 
 A `Blob` constructor in package code can mix strings, whole `ArrayBuffer` values, byte views and ordinary arrays in a parts literal. The compiler preserves the order of parts and options, then converts array parts to comma-separated text and copies the bytes of each view. The inferred results of `text()`, `arrayBuffer()` and `bytes()` can flow through `await` and promise handlers.
