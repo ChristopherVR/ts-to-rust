@@ -749,7 +749,7 @@ export function createGeneratorLowering(ctx) {
   // objects (outside for...of and spread, which read them directly): an iterator over a copy
   // of the values, exact only while nothing can change the collection (JavaScript's iterators
   // see changes made while they are alive). Undefined for other calls.
-  // An object literal with its own `next()` (and `return()`) method, and a
+  // An object literal with its own `next()` and optional `return()` and `throw()`, and a
   // `[Symbol.iterator]() { return this; }`, where an iterator of `type` is expected: each
   // request calls its method (owned function values, which share the locals they change).
   function objectIterator(node, locals, type) {
@@ -765,8 +765,8 @@ export function createGeneratorLowering(ctx) {
       const fnNode = ts.isMethodDeclaration(property) ? property
         : ts.isPropertyAssignment(property) && (ts.isArrowFunction(property.initializer) || ts.isFunctionExpression(property.initializer))
           ? property.initializer : undefined;
-      if (!['next', 'return', symbol].includes(name) || !fnNode || methods.has(name)) {
-        fail(property, `an iterator object literal has only next(), return() and [Symbol.${key}]() methods (state lives in locals)`);
+      if (!['next', 'return', 'throw', symbol].includes(name) || !fnNode || methods.has(name)) {
+        fail(property, `an iterator object literal has only next(), return(), throw() and [Symbol.${key}]() methods (state lives in locals)`);
       }
       if (fnNode.asteriskToken || (!parts.async || name === symbol) && fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
         fail(property, `an iterator's ${name === symbol ? '[Symbol.' + key + ']' : name}() must be a plain method`);
@@ -785,12 +785,15 @@ export function createGeneratorLowering(ctx) {
       const fnNode = methods.get(name);
       if (!fnNode) return undefined;
       const [param, extra] = fnNode.parameters;
-      const input = name === 'next' ? parts.sent : parts.returns;
+      const input = name === 'throw' ? 'error' : name === 'next' ? parts.sent : parts.returns;
       if (extra || param && (param.dotDotDotToken || !ts.isIdentifier(param.name))) {
         fail(extra ?? param, `an iterator's ${name}() takes at most one named parameter`);
       }
       if (param && (input === 'unit' || input === 'void')) {
         fail(param, `declare the iterator's ${name === 'next' ? 'TNext' : 'TReturn'} type to receive a ${name}() argument`);
+      }
+      if (param && name === 'throw' && (param.initializer || !(ctx.typeAt(param.name).flags & (F.Unknown | F.Any)))) {
+        fail(param, 'an iterator throw() reason must be unknown or any without a default');
       }
       const fnType = param ? `fn<${output};${input}>` : `fn<${output}>`;
       if (!parts.async) return ctx.ownedClosure(fnNode, locals, fnType);
@@ -803,7 +806,7 @@ export function createGeneratorLowering(ctx) {
     };
     const next = method('next');
     const close = method('return');
-    return { type, ir: { kind: 'genmethods', type, next, return: close ?? null } };
+    return { type, ir: { kind: 'genmethods', type, next, return: close ?? null, throw: method('throw') } };
   }
 
   // `entries()` of an array, Map or Set: an iterator over copies of its `[key, value]` tuples

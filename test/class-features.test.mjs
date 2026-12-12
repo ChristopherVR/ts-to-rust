@@ -229,6 +229,24 @@ export function speciesResults(): string {
   const tail = source.slice(1);
   return mapped.join(',') + ':' + filtered.join(',') + ':' + tail.join(',') + ':' + (made - before);
 }
+let visits = 0;
+function visit(list: PlainResults): PlainResults { visits++; return list; }
+export function arrayMethodResults(): string {
+  const list = new PlainResults();
+  list.push(4, 1, 3, 2, 5);
+  const alias = visit(list).sort((a, b) => a - b).copyWithin(1, 0, 4);
+  const out = [String(alias === list), String(visits), alias.join(',')];
+  const reversed = list.reverse();
+  out.push(String(reversed === list), reversed.join(','));
+  out.push(list.reverse().fill(8, -2).join(','), list.copyWithin(-3, 0, -1).join(','));
+  const removed = list.splice(-4, 2, 6, 7);
+  out.push(removed.join(','), list.join(','), list.splice(2).join(','), list.join(','));
+  const words = new Words();
+  words.push('a', 'b', 'c', 'd');
+  words.copyWithin(0, 1);
+  out.push(words.describe(), words.copyWithin(1, 3, 1).describe(), words.splice(0, 1).join(','));
+  return out.join('|');
+}
 class Words extends Array<string> {
   tag = 'p';
   describe(): string { return this.tag + ':' + this.join(','); }
@@ -476,7 +494,7 @@ test('generic classes, private members, super accessors, static blocks and class
 test('class features fail closed where they would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(2, 1); return l.sort().length; }', /sort of a L as a value is unsupported/u],
+    ['class L extends Array<number> { constructor() { super(); } }\nexport function f(): number { const l = new L(); l.push(2, 1); return l.splice(1).length; }', /splice of a L makes its result with the class.s constructor/u],
     ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l.length += 2; return l.length; }', /compound assignment of the length of a L is unsupported/u],
     ['class L extends Array<number> {}\nexport function f(): number { return new L(3).length; }', /with arguments is unsupported/u],
     ['let n = 0;\nclass L extends Array<number> { constructor() { super(); n++; } }\nexport function f(): number { const l = new L(); l.push(1); return l.map(x => x).length + n; }', /makes its result with the class's constructor \(Symbol.species\)/u],

@@ -2906,8 +2906,98 @@ test('aliased package tag tests distinguish strings and byte inputs across loops
   `, ['--compile-package', 'tags']);
 });
 
+test('cross-module prototype inheritance imports constructors as values under fresh names', async t => {
+  await matchesNode(t, [{ workers: {
+    'package.json': JSON.stringify({ name: 'workers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(n: number): number;',
+    'base.js': `
+      function Worker(n) { this.n = n; }
+      Worker.prototype.read = function() { return this.n; };
+      module.exports = Worker;
+    `,
+    'child.js': `
+      var Base = require('./base');
+      var Worker = 10;
+      var tsrClass_Worker = 1;
+      function Child(n) { Base.call(this, n + Worker); }
+      Child.prototype = Object.create(Base.prototype);
+      Child.prototype.constructor = Child;
+      Child.prototype.total = function() { return this.read() + tsrClass_Worker; };
+      module.exports = Child;
+    `,
+    'index.js': `
+      var Child = require('./child');
+      function run(n) { var child = new Child(n); return child.total() + child.read(); }
+      exports.run = run;
+    `,
+  } }], `
+    import { run } from 'workers';
+    export function main(): number { return run(3); }
+  `, ['--compile-package', 'workers']);
+});
+
+test('package labels narrow inputs before reassignment on separate paths', async t => {
+  await matchesNode(t, [{ labels: {
+    'package.json': JSON.stringify({ name: 'labels', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function decode(input: string | Uint8Array, kind: number): number;',
+    'index.js': `
+      exports.kind = function(value) {
+        if (typeof value === "string") return "text";
+        return "bytes";
+      };
+      function decode(input, kind) {
+        var label = exports.kind(input);
+        if (label === "bytes") {
+          input = new Uint8Array(7);
+        } else if ("text" === label) {
+          input = input.slice(0, input.charCodeAt(0) - 64);
+        }
+        return input.length + kind;
+      }
+      exports.decode = decode;
+    `,
+  } }], `
+    import { decode } from 'labels';
+    export function main(): string {
+      return decode("Cobalt", 1) + "/" + decode(new Uint8Array([1, 2]), 2);
+    }
+  `, ['--compile-package', 'labels']);
+});
+
+test('load-time package feature flags select ordinary and typed output arrays', async t => {
+  await matchesNode(t, [{ encoder: {
+    'package.json': JSON.stringify({ name: 'encoder', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function encode(n: number): string;',
+    'flags.js': `
+      exports.typed = typeof Uint8Array !== 'undefined';
+      exports.fallback = typeof Uint8Array === 'undefined';
+    `,
+    'index.js': `
+      var flags = require('./flags');
+      function encode(n) {
+        var a, b;
+        if (flags.typed) a = new Uint8Array(2);
+        else a = [0, 0];
+        if (flags.fallback) b = new Uint8Array(2);
+        else b = [0, 0];
+        var i = 0;
+        a[i++] = n;
+        b[i++] = n;
+        return a[0] + "/" + b[1] + "/" + i;
+      }
+      exports.encode = encode;
+    `,
+  } }], `
+    import { encode } from 'encoder';
+    export function main(): string { return encode(257) + ":" + encode(-1); }
+  `, ['--compile-package', 'encoder']);
+});
+
 test('package tag guards reject stale flags, changed inputs and ambiguous labels', t => {
-  for (const [update, fallback] of [['text = true;', 'bytes'], ['input = new Uint8Array(2);', 'bytes'], ['', 'text']]) {
+  for (const [update, fallback, label] of [
+    ['text = true;', 'bytes'], ['input = new Uint8Array(2);', 'bytes'], ['', 'text'],
+    ['input = new Uint8Array(2);', 'bytes', true], ['text = "text";', 'bytes', true],
+  ]) {
     const { write, compile } = workspace(t, [{ tags: {
       'package.json': JSON.stringify({ name: 'tags', main: 'index.js', types: 'index.d.ts' }),
       'index.d.ts': 'export function first(input: string | Uint8Array): number;',
@@ -2917,9 +3007,9 @@ test('package tag guards reject stale flags, changed inputs and ambiguous labels
           return '${fallback}';
         }
         function first(input) {
-          var text = kind(input) === 'text';
+          var text = kind(input)${label ? '' : " === 'text'"};
           ${update}
-          if (text) return input.charCodeAt(0);
+          if (text${label ? " === 'text'" : ''}) return input.charCodeAt(0);
           return 0;
         }
         exports.first = first;

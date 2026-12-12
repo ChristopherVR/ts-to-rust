@@ -96,6 +96,35 @@ export function trace(): string {
 `, ['trace']);
 });
 
+test('yield* sends thrown reasons to custom iterators and resumes or completes', async t => {
+  await compareStrings(t, `
+function feed(): IterableIterator<string, string> {
+  let n = 0;
+  return {
+    next(): IteratorResult<string, string> { return { done: false, value: 'next ' + n }; },
+    throw(reason: unknown): IteratorResult<string, string> {
+      n++;
+      if (reason === undefined) return { done: false, value: 'missing' };
+      if (typeof reason === 'number') return { done: false, value: 'caught ' + (reason + 1) };
+      if (reason instanceof Error) return { done: true, value: reason.message };
+      throw reason;
+    },
+    return(): IteratorResult<string, string> { throw new Error('unexpected close'); },
+    [Symbol.iterator]() { return this; }
+  };
+}
+function* outer(): Generator<string, string> { return 'done ' + (yield* feed()); }
+export function trace(): string {
+  const it = outer();
+  const log = it.next().value + it.throw(undefined).value + it.throw(3).value + it.next().value + it.throw(new Error('end')).value;
+  const other = outer();
+  other.next();
+  try { other.throw('again'); } catch (e) { return log + String(e); }
+  return 'missed';
+}
+`, ['trace']);
+});
+
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
 test('generator objects are Send and Sync', t => {
   const { root, run, write, compile } = workspace(t, 'ts-rust-generators-');
@@ -155,10 +184,10 @@ test('generator features outside the supported subset fail at conversion', async
       + 'return(v: number): IteratorResult<number> { return { value: v, done: true }; }\n'
       + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { for (const x of new It()) return x; return 0; }',
     /an iterator's return\(\) is called without arguments: its parameters must be optional/u],
-    ['an object literal iterator with a throw() method', 'export function f(): IterableIterator<number> {\n'
+    ['an iterator throw() handler assuming a numeric reason', 'export function f(): IterableIterator<number> {\n'
       + 'return { next(): IteratorResult<number> { return { value: 1, done: true }; },\n'
-      + 'throw(): IteratorResult<number> { return { value: undefined, done: true }; }, [Symbol.iterator]() { return this; } }; }',
-    /an iterator object literal has only next\(\), return\(\) and \[Symbol.iterator\]\(\) methods/u],
+      + 'throw(n: number): IteratorResult<number> { return { value: n, done: false }; }, [Symbol.iterator]() { return this; } }; }',
+    /an iterator throw\(\) reason must be unknown or any/u],
     ['an object literal iterator using this', 'export function f(): Iterator<number> {\n'
       + 'return { next(): IteratorResult<number> { return this.next(); } }; }', /`this`/u],
     ['an iterator over an array changed later', 'export function f(): number { const xs = [1]; const it = xs.values(); xs.push(2); return [...it].length; }',

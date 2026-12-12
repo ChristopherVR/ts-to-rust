@@ -2469,15 +2469,19 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function stableHelper(callee) {
     if (ts.isIdentifier(callee)) return !runtimeAssigned(model.valueAt(callee));
     return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
-      && moduleOfNode(callee)?.namespaces.has(checker.getSymbolAtLocation(callee.expression))
+      && (moduleOfNode(callee)?.namespaces.has(checker.getSymbolAtLocation(callee.expression))
+        || callee.expression.text === 'exports' && !refOf(callee.expression)
+          && moduleOfNode(callee)?.exports.get(callee.name.text)?.value === functionAt(callee))
       && !runtimeAssigned(model.valueAt(callee.expression)) && !writtenKeys().has(callee.name.text);
   }
   function tagComparison(condition, ref) {
     if (!ref.symbol || !ts.isBinaryExpression(condition)
         || ![K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(condition.operatorToken.kind)) return;
     const left = strip(condition.left), right = strip(condition.right);
-    const [value, literal] = ts.isStringLiteralLike(left) ? [right, left] : [left, right];
+    const [operand, literal] = ts.isStringLiteralLike(left) ? [right, left] : [left, right];
     if (!ts.isStringLiteralLike(literal)) return;
+    const value = ts.isIdentifier(operand) ? guardAlias(operand, ref) : operand;
+    if (!value) return;
     if (ts.isTypeOfExpression(value) && sameRef(refOf(value.expression), ref)) return literal.text;
     if (!ts.isCallExpression(value) || value.arguments.length !== 1 || !sameRef(refOf(value.arguments[0]), ref)) return;
     const callee = strip(value.expression);
@@ -2500,8 +2504,21 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const input = ref.symbol.valueDeclaration;
     if (!ts.isParameter(input) && (!ts.isVariableDeclaration(input) || input.end > decl.pos)) return;
     const writes = writesIn(fn.body);
-    if (writes.get(symbol)?.some(site => site !== decl)
-        || writes.get(ref.symbol)?.some(site => site !== ref.symbol.valueDeclaration)) return;
+    if (writes.get(symbol)?.some(site => site !== decl)) return;
+    const changes = writes.get(ref.symbol)?.filter(site => site !== input);
+    if (changes?.length) {
+      // Ignore writes after the test and inside mutually exclusive arms.
+      // Later loop iterations can see a write from an earlier one.
+      const skipped = [];
+      for (let child = node; child !== block; child = child.parent) {
+        const parent = child.parent;
+        if (ts.isIterationStatement(parent, false) || ts.isIfStatement(parent)
+            && child === parent.expression && assigns(child, ref)) return;
+        if (ts.isIfStatement(parent) && child === parent.elseStatement) skipped.push(parent.thenStatement);
+      }
+      if (changes.some(site => site.end > decl.pos && site.pos < node.pos
+          && !skipped.some(arm => site.pos >= arm.pos && site.end <= arm.end))) return;
+    }
     return strip(decl.initializer);
   }
   // The facts left when `condition` evaluates to `truth`.
@@ -2514,7 +2531,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return truth ? list.filter(fact => !isEmpty(fact) && fact !== 'false' && fact !== "''") : list.filter(fact => !truthyOnly(fact));
     }
     if (ref.symbol && (ts.isIdentifier(condition) || ts.isBinaryExpression(condition)
-        && (ts.isCallExpression(strip(condition.left)) || ts.isCallExpression(strip(condition.right))))) {
+        && (ts.isStringLiteralLike(strip(condition.left)) || ts.isStringLiteralLike(strip(condition.right))))) {
       const comparison = ts.isIdentifier(condition) ? guardAlias(condition, ref) : condition;
       const kind = comparison && tagComparison(comparison, ref);
       if (kind && primitiveTags.has(kind)) {
@@ -3697,6 +3714,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     node = strip(node);
     const feature = bufferFeature(node);
     if (feature !== undefined) return { value: feature };
+    // A required module's immutable boolean export was evaluated during
+    // initialization. Only the selected allocation can reach later reads.
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
+        && moduleOfNode(node)?.namespaces.has(checker.getSymbolAtLocation(node.expression))) {
+      const info = model.variables.get(model.valueAt(node));
+      if (typeof info?.constant?.value === 'boolean' && !info.mutableState && stableHelper(node)) {
+        return { value: info.constant.value };
+      }
+    }
     if (context?.spec?.count !== undefined) {
       if (countRead(node, context.spec.fn)) return { value: context.spec.count };
       if (ts.isBinaryExpression(node) && (countRead(strip(node.left), context.spec.fn) || countRead(strip(node.right), context.spec.fn))) {

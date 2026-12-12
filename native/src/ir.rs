@@ -175,6 +175,8 @@ pub(crate) enum Mutation {
     Splice,
     /// `array.fill(value, start, end)` (`start` and `end` as JavaScript defaults them).
     Fill,
+    /// `array.copyWithin(target, start, end)` including overlapping ranges.
+    CopyWithin,
     /// `array[index] = value`: an index at the end appends; one beyond it, or one that is not
     /// an array index, panics (JavaScript would make a hole or a plain property).
     SetIndex,
@@ -1781,14 +1783,14 @@ pub(crate) enum Expr {
     GenFromArray {
         input: Box<Expr>,
     },
-    /// An iterator written by hand as an object literal: its `next()` and `return()` methods
-    /// (owned function values taking nothing, returning an iterator result).
+    /// An iterator literal's owned methods, each taking at most one argument.
     GenMethods {
         #[serde(rename = "type")]
         ty: Scalar,
         next: Box<Expr>,
         #[serde(rename = "return")]
         ret: Option<Box<Expr>>,
+        throw: Option<Box<Expr>>,
     },
     /// `entries()` of an array, Map or Set as an iterator over (copied) `[key, value]` tuple
     /// records of type `entry` (`[index, element]`, `[key, value]`, `[value, value]`).

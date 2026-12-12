@@ -111,6 +111,7 @@ pub mod __tsr_agen {
     struct Methods<U, T, R, N> {
         next: Method<N, U>,
         ret: Option<Method<R, U>>,
+        throw: Option<Method<Error, U>>,
         map: fn(U) -> Step<T, R>,
     }
 
@@ -130,16 +131,17 @@ pub mod __tsr_agen {
 
         fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error> {
             let map = self.map;
-            let result = match how {
-                Resume::Next(sent) => (self.next)(sent)?,
-                Resume::Return(value) => match &self.ret {
+            let result = match (how, &self.throw) {
+                (Resume::Next(sent), _) => (self.next)(sent)?,
+                (Resume::Return(value), _) => match &self.ret {
                     Some(ret) => ret(value)?,
                     None => {
                         settle(Ok(Step::Done(value)));
                         return Ok(());
                     }
                 },
-                Resume::Throw(_) => {
+                (Resume::Throw(error), Some(throw)) => throw(error)?,
+                (Resume::Throw(_), None) => {
                     let missing = || {
                         Error::new(
                             "TypeError",
@@ -240,9 +242,15 @@ pub mod __tsr_agen {
         pub fn from_methods<U: Clone + Send + 'static>(
             next: Method<N, U>,
             ret: Option<Method<R, U>>,
+            throw: Option<Method<Error, U>>,
             map: fn(U) -> Step<T, R>,
         ) -> Self {
-            Self(Arc::new(Methods { next, ret, map }))
+            Self(Arc::new(Methods {
+                next,
+                ret,
+                throw,
+                map,
+            }))
         }
 
         pub fn forwarded_return(&self) -> bool {

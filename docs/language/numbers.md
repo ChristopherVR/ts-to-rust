@@ -6,7 +6,7 @@ title: Numbers and operators
 
 ## `number`
 
-TypeScript `number` maps to `f64`, including signed zero, infinities and NaN from runtime arithmetic, and the `NaN` and `Infinity` globals (also in module constants; other constant arithmetic must stay finite). Booleans do not coerce into numbers.
+TypeScript `number` maps to `f64`, including signed zero, infinities and NaN from runtime arithmetic, and the `NaN` and `Infinity` globals (also in module constants; other constant arithmetic must stay finite).
 
 - Numeric radix literals (`0x`, `0o`, `0b`) support exact integers through 2^53.
 - Operations with equal operands such as `x / x` and `x === x` stay as written (they test for NaN) and still pass Clippy.
@@ -19,7 +19,11 @@ The compiler recognizes `Number.EPSILON`, `Number.MIN_VALUE`, `Number.MAX_VALUE`
 
 `Number()` and `Number(null)` give positive zero. `Number(undefined)` gives NaN. A number's `valueOf()` preserves the original value, including negative zero.
 
-`Number.isFinite`, `Number.isInteger`, `Number.isSafeInteger` and `Number.isNaN` evaluate their argument once and return `false` for nonnumbers, including missing optional values and nonnumeric members of a union. For example, `Number.isFinite('12')` and `Number.isNaN('NaN')` both return `false`. The global `isFinite` and `isNaN` currently require a number.
+`Number.isFinite`, `Number.isInteger`, `Number.isSafeInteger` and `Number.isNaN` evaluate their argument once and return `false` for nonnumbers, including missing optional values and nonnumeric members of a union. For example, `Number.isFinite('12')` and `Number.isNaN('NaN')` both return `false`.
+
+The global `isFinite` and `isNaN` first convert the argument to a number, as unary `+` does. TypeScript declares a numeric parameter for both globals. For a statically typed string, use `isFinite(+text)` or `isNaN(Number(text))`. With a dynamic string such as `JSON.parse('"12"')`, `isFinite` returns `true`.
+
+These conversions and `Number(value)` support strings, booleans, numbers, Dates and their unions, including optional and nullable values. A Date converts to its timestamp. Arrays of numbers, booleans or strings convert through their comma-separated text, so `+['42']` gives `42` and `Number([1, 2])` gives NaN. Class instances use the number hint for primitive conversion. Only explicit `Number(value)` supports a `bigint` argument.
 
 ## Formatting numbers
 

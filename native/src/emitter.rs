@@ -3659,6 +3659,9 @@ impl<'m> Emitter<'m> {
             };
             self.bind_local(&mut inner, name, local)?;
             let emitted = self.emitted_name(name, &inner);
+            if *param_ty == Scalar::error() {
+                self.caught.borrow_mut().insert(emitted.to_owned());
+            }
             let underscore = if used.contains(name.as_str()) {
                 ""
             } else {
@@ -5397,11 +5400,10 @@ impl<'m> Emitter<'m> {
                 (Scalar::Text, match_arms(arms))
             }
             UnionOp::Number => {
-                if members
-                    .iter()
-                    .any(|member| member.union_object_element().is_some())
-                    || members.contains(&Scalar::host(crate::types::Host::Buffer))
-                {
+                if members.iter().any(|member| {
+                    !matches!(*member, Scalar::F64 | Scalar::Bool | Scalar::Text)
+                        && *member != Scalar::date()
+                }) {
                     return invalid(format!("{union_type} has no number conversion"));
                 }
                 if members.contains(&Scalar::Text) {
@@ -5413,7 +5415,8 @@ impl<'m> Emitter<'m> {
                     Scalar::Bool => {
                         format!("if {} {{ 1.0_f64 }} else {{ 0.0_f64 }}", take(name, member))
                     }
-                    _ => format!("self::{module}::to_number({name}.as_slice())"),
+                    Scalar::Text => format!("self::{module}::to_number({name}.as_slice())"),
+                    _ => format!("{name}.time()"),
                 });
                 (Scalar::F64, match_arms(arms))
             }
@@ -10093,6 +10096,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::DictValues { .. }
             | Expr::DictEntries { .. }
             | Expr::ArraySplice { .. }
+            | Expr::Mutate { op: crate::ir::Mutation::Splice, .. }
             | Expr::MapLiteral { .. }
             | Expr::SetFrom { .. }
             | Expr::MapCopy { .. }

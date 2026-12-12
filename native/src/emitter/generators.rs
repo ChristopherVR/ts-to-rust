@@ -165,7 +165,12 @@ impl Emitter<'_> {
                     format!("{GEN}::Gen::<{element}>::from_vec({items})"),
                 )
             }
-            Expr::GenMethods { ty, next, ret } => {
+            Expr::GenMethods {
+                ty,
+                next,
+                ret,
+                throw,
+            } => {
                 let (yields, returns, sent, is_async) = any_parts(*ty)?;
                 let mut convert = "::core::convert::identity";
                 let mut method = |value: &Expr, input: Scalar| -> Result<String> {
@@ -217,17 +222,23 @@ impl Emitter<'_> {
                     ))
                 };
                 let next = method(next, sent)?;
-                let ret = match ret {
-                    Some(ret) => format!("::core::option::Option::Some({})", method(ret, returns)?),
-                    None => "::core::option::Option::None".to_owned(),
+                let mut optional = |value: Option<&Expr>, input| -> Result<String> {
+                    Ok(match value {
+                        Some(value) => {
+                            format!("::core::option::Option::Some({})", method(value, input)?)
+                        }
+                        None => "::core::option::Option::None".to_owned(),
+                    })
                 };
+                let ret = optional(ret.as_deref(), returns)?;
+                let throw = optional(throw.as_deref(), Scalar::error())?;
                 let made = if is_async {
                     format!(
-                        "{AGEN}::AsyncGen::<{yields}, {returns}, {sent}>::from_methods({next}, {ret}, {convert})"
+                        "{AGEN}::AsyncGen::<{yields}, {returns}, {sent}>::from_methods({next}, {ret}, {throw}, {convert})"
                     )
                 } else {
                     format!(
-                        "{GEN}::Gen::<{yields}, {returns}, {sent}>::from_methods({next}, {ret})"
+                        "{GEN}::Gen::<{yields}, {returns}, {sent}>::from_methods({next}, {ret}, {throw})"
                     )
                 };
                 (*ty, made)

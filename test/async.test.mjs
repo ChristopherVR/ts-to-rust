@@ -1369,6 +1369,54 @@ export async function trace(): Promise<string> {
 `, ['trace']);
 });
 
+test('async yield* awaits custom throw handlers and preserves rethrown reasons', async t => {
+  await compare(t, LOG + `
+function feed(log: Log): AsyncIterableIterator<string, string> {
+  return {
+    async next(): Promise<IteratorResult<string, string>> { return { done: false, value: 'next' }; },
+    throw: async (reason: unknown): Promise<IteratorResult<string, string>> => {
+      log.put('throw ' + String(reason));
+      await 0;
+      if (typeof reason === 'number') return { done: false, value: 'again ' + reason };
+      if (reason instanceof Error) return { done: true, value: reason.message };
+      throw reason;
+    },
+    async return(): Promise<IteratorResult<string, string>> { throw new Error('unexpected close'); },
+    [Symbol.asyncIterator]() { return this; }
+  };
+}
+async function* outer(log: Log): AsyncGenerator<string, string> {
+  return 'done ' + (yield* feed(log));
+}
+async function* fromSync(): AsyncGenerator<string, void> {
+  const iter: IterableIterator<string> = {
+    next(): IteratorResult<string> { return { done: false, value: 'next' }; },
+    throw(): IteratorResult<string> { return { done: false, value: 'recovered' }; },
+    [Symbol.iterator]() { return this; }
+  };
+  yield* iter;
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const it = outer(log);
+  await it.next();
+  const pending = it.throw(7);
+  queueMicrotask(() => log.put('tick'));
+  log.put((await pending).value);
+  log.put((await it.next()).value);
+  log.put((await it.throw(new Error('end'))).value);
+  const other = outer(log);
+  await other.next();
+  try { await other.throw(false); } catch (e) { log.put(typeof e + String(e)); }
+  const sync = fromSync();
+  await sync.next();
+  const recovered = await sync.throw(9);
+  if (!recovered.done) log.put(recovered.value);
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('unsupported async forms fail closed', t => {
   rejects(t, `export function feed(): AsyncIterableIterator<number> {
     return {

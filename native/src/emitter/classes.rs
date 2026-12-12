@@ -1292,6 +1292,15 @@ impl<'m> Emitter<'m> {
                             relative(end)
                         ),
                     ),
+                    (Mutation::CopyWithin, [target, start, end]) => (
+                        Scalar::Void,
+                        format!(
+                            "let target = {}; let start = {}; let count = {}.saturating_sub(start).min(v.len() - target); let copy = v[start..start + count].to_vec(); v[target..target + count].clone_from_slice(&copy);",
+                            relative(target),
+                            relative(start),
+                            relative(end)
+                        ),
+                    ),
                     (Mutation::SetIndex, [index, value]) => (
                         Scalar::Void,
                         format!(
@@ -1349,6 +1358,7 @@ impl<'m> Emitter<'m> {
                 | Mutation::Unshift
                 | Mutation::Splice
                 | Mutation::Fill
+                | Mutation::CopyWithin
                 | Mutation::SetIndex
                 | Mutation::SetLength
         )

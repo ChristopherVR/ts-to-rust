@@ -27,6 +27,42 @@ export function conversions(): string {
 `, ['conversions']);
 });
 
+test('global numeric tests and unary plus use the same conversions as Number', async t => {
+  await compareStrings(t, `
+function check(value: string | boolean | number | null | undefined): string {
+  // @ts-expect-error The TypeScript globals only declare a number parameter.
+  return Number(value) + ':' + (1 / Number(value)) + ':' + isFinite(value) + ':' + isNaN(value);
+}
+function plus(value: string | boolean | number): number { return +value; }
+function timestamp(value: Date | string | number): number { return Number(value); }
+function nullable(value: string | null): number { return Number(value); }
+function optional(value?: string): number { return Number(value); }
+class Counter {
+  count = 0;
+  valueOf(): string { this.count++; return this.count === 1 ? '1' : 'bad'; }
+}
+export function converted(): string {
+  const out = [check(null), check(undefined), check(false), check(true), check(-0), check(NaN), check(-Infinity)];
+  for (const text of [' ', '  3.5e1', '0b101', '0x2a', '1_2', '-0', 'NaN', 'Infinity', '42px']) {
+    out.push(check(text), String(1 / +text), String(plus(text)));
+  }
+  const empty: number[] = [];
+  const counter = new Counter();
+  out.push(String(timestamp('42')), String(timestamp(-1)), String(timestamp(new Date(123))), String(timestamp(new Date(NaN))));
+  out.push(String(nullable(null)), String(optional()), String(+empty), String(Number([1, 2])), String(+['42']));
+  // @ts-expect-error The runtime converts each object once with the number hint.
+  out.push(String(isFinite(counter)), String(isNaN(counter)), String(counter.count));
+  // @ts-expect-error JavaScript uses the date's time value.
+  out.push(String(isFinite(new Date(0))), String(isNaN(new Date(NaN))));
+  for (const text of ['null', 'true', '"NaN"', '"1.5"', '[2]', '{}']) {
+    const value = JSON.parse(text);
+    out.push(String(isNaN(value)), String(isFinite(value)), String(+value));
+  }
+  return out.join('|');
+}
+`, ['converted']);
+});
+
 test('Number predicates check the held type without coercion and evaluate arguments once', async t => {
   await compareStrings(t, `
 function check(value: string | number | boolean | undefined): string {

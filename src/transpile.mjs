@@ -4657,13 +4657,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if ((node.operator === K.MinusToken || node.operator === K.TildeToken) && arg.type === 'bigint') {
         return { type: 'bigint', ir: { kind: 'unary', op: node.operator === K.MinusToken ? '-' : '~', value: arg.ir } };
       }
-      // `+x` is ToNumber: a number as it is, a boolean as 0 or 1 (`+!dict`).
-      if (node.operator === K.PlusToken && arg.type === 'f64') return arg;
-      // `+date` is its time value (valueOf).
-      if (node.operator === K.PlusToken && arg.type === 'date') return { type: 'f64', ir: { kind: 'datecall', op: 'gettime', args: [arg.ir] } };
-      if (node.operator === K.PlusToken && arg.type === 'bool') {
-        return { type: 'f64', ir: { kind: 'conditional', test: arg.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
-      }
+      if (node.operator === K.PlusToken) return toNumber(arg, node.operand);
       fail(node, 'unsupported unary operator or coercion');
     }
     const loose = node => ts.isBinaryExpression(node)
@@ -5119,23 +5113,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (value.type === 'bigint') {
           return target.text === 'BigInt' ? value : { type: 'f64', ir: { kind: 'bigintnumber', value: value.ir } };
         }
-        if (target.text === 'Number') {
-          if (value.type === 'undefined' || value.type === 'unit' || value.type === 'nullunit') {
-            const result = numberIr('f64', value.null || value.type === 'nullunit' ? '0' : 'NaN');
-            return { type: 'f64', ir: value.ir
-              ? { kind: 'bind', name: '__tsr_number' + chainCount++, value: value.ir, then: result } : result };
-          }
-          // ToNumber: strings by StringToNumber, booleans as 0 or 1.
-          if (value.type === 'f64') return value;
-          if (value.type === 'text') return { type: 'f64', ir: { kind: 'textop', op: 'tonumber', input: value.ir, args: [] } };
-          if (value.type === 'bool') {
-            return { type: 'f64', ir: { kind: 'conditional', test: value.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
-          }
-          // A Date's time value (valueOf).
-          if (value.type === 'date') return { type: 'f64', ir: { kind: 'datecall', op: 'gettime', args: [value.ir] } };
-          const primitive = objectPrimitive(value, node.arguments[0], 'number');
-          if (primitive) return primitiveNumber(primitive, node);
-        }
+        if (target.text === 'Number') return toNumber(value, node.arguments[0]);
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'decode') {
         const decoder = staticDecoder(target.expression);
@@ -7732,6 +7710,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const param = gathers && index >= restIndex ? undefined : fnNode.parameters[index];
       if (!param) return { name: '__tsr_arg' + index };
+      if (paramType === 'error') {
+        return { name: bindLocal(param.name, { type: 'caught', caught: true }, scope).name };
+      }
       if (param.dotDotDotToken) {
         // `(...xs: T[]) =>`: the last parameter of a function type with a rest parameter.
         if (index !== fnNode.parameters.length - 1 || index !== signature.params.length - 1
@@ -8076,7 +8057,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const test = ir => ({ kind: 'numbertest', op, value: ir });
         if (value.type === 'f64') return { type: 'bool', ir: test(value.ir) };
         // Global isNaN and isFinite coerce their arguments. Number methods never do.
-        if (!global.startsWith('Number.')) fail(node, global + ' requires one number');
+        if (!global.startsWith('Number.')) return { type: 'bool', ir: test(toNumber(value, node.arguments[0]).ir) };
         const base = nullishOf(value.type) ?? definedOf(value.type) ?? value.type;
         if (base === 'f64') return presentTest(value, value.type, test);
         if (unionOf(base)?.includes('f64')) {
@@ -9554,6 +9535,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'text', ir: value.ir ? { kind: 'bind', name, value: value.ir, then: result } : result };
   }
 
+  // Unary + and the global numeric tests use ToNumber. Only explicit Number()
+  // accepts a bigint, handled before reaching this conversion.
+  function toNumber(value, node, empty = undefined) {
+    const { type, ir } = value;
+    if (type === DYN) return { type: 'f64', ir: { kind: 'dyn', op: 'number', args: [ir] } };
+    if (type === 'undefined' || type === 'unit' || type === 'nullunit') {
+      const result = numberIr('f64', value.null || type === 'nullunit' ? '0' : 'NaN');
+      return { type: 'f64', ir: ir ? { kind: 'bind', name: '__tsr_number' + chainCount++, value: ir, then: result } : result };
+    }
+    const inner = nullishOf(type);
+    const defined = inner ? optionalOf(inner) : definedOf(type);
+    if (defined) {
+      // T | null | undefined has two layers. The outer empty value is undefined,
+      // the inner one null. A single layer uses the declared type to tell them apart.
+      const declared = typeAt(node);
+      const nullable = empty === 'null' || (!inner && declared.isUnion() && declared.types.some(t => t.flags & ts.TypeFlags.Null));
+      const name = '__tsr_number' + chainCount++;
+      const then = toNumber({ type: defined, ir: { kind: 'variable', name } }, node, inner ? 'null' : undefined).ir;
+      return { type: 'f64', ir: { kind: 'bytefallback', left: { kind: 'optionalchain', input: ir, name, then },
+        right: numberIr('f64', nullable ? '0' : 'NaN') } };
+    }
+    if (type === 'date') return { type: 'f64', ir: { kind: 'datecall', op: 'gettime', args: [ir] } };
+    if (['text', 'f64', 'bool', 'optionaltext', 'nullish<text>'].includes(elementOf(type))) {
+      return primitiveNumber({ type: 'text', ir: { kind: 'arrayjoin', input: ir,
+        separator: { kind: 'textliteral', units: [44] } } }, node);
+    }
+    return primitiveNumber(objectPrimitive(value, node, 'number') ?? value, node);
+  }
+
   // ToNumber of a value converted to a primitive (a number, string or boolean).
   function primitiveNumber(primitive, node) {
     if (primitive.type === 'f64') return primitive;
@@ -9561,8 +9571,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (primitive.type === 'bool') {
       return { type: 'f64', ir: { kind: 'conditional', test: primitive.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
     }
-    if (unionOf(primitive.type)) return { type: 'f64', ir: { kind: 'union', op: 'number', value: primitive.ir, type: 'f64' } };
-    fail(node, 'converting this object to a number needs its conversion to return a number, string or boolean');
+    if (unionOf(primitive.type)?.every(t => ['f64', 'text', 'bool', 'date'].includes(t))) {
+      return { type: 'f64', ir: { kind: 'union', op: 'number', value: primitive.ir, type: 'f64' } };
+    }
+    fail(node, 'unsupported numeric conversion of ' + primitive.type);
   }
 
   // A value tested only for truthiness: ECMAScript ToBoolean of numbers, strings and optional
@@ -12449,7 +12461,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   // The class extending Array whose instances a node evaluates to.
   function arrayClassAt(node) {
+    // Unlike sort and fill, lib.es5 types reverse() as T[] even though it
+    // returns the same object. Preserve the subclass for a chained call.
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ['sort', 'reverse', 'fill', 'copyWithin'].includes(node.expression.name.text)
+        && isLibrary(checker.getSymbolAtLocation(node.expression.name))) {
+      return arrayClassAt(node.expression.expression);
+    }
     let type = checker.getTypeAtLocation(node);
+    if (ts.isIdentifier(node) && checker.isArrayType(type)) {
+      const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      const init = decl && ts.isVariableDeclaration(decl) && (decl.parent.flags & ts.NodeFlags.Const) && decl.initializer;
+      if (init && ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression)
+          && init.expression.name.text === 'reverse' && decl.end <= node.pos) return arrayClassAt(init);
+    }
     if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
     const info = type?.symbol && type.flags & ts.TypeFlags.Object && classBySymbol.get(type.symbol);
     return info?.items ? info : undefined;
@@ -12480,10 +12505,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (classOf(object.type) !== info.root.name) fail(receiver, `expected a ${info.tsName}`);
     return object;
   }
-  // `list.pop()`, `list.shift()`, `list.push(x)` and `list.unshift(x)` as values (also as
-  // statements), and `list.splice(...)`, `list.fill(...)`, `list.sort(...)` and
-  // `list.reverse()` as statements, of an instance of a class extending Array: changes of its
-  // elements field in place. `statement` is set for an expression statement.
+  // Mutating Array methods change the subclass's elements field in place.
+  // `statement` is set for an expression statement.
   function arrayClassCall(node, locals, statement) {
     if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || q(node.expression) || q(node)) return undefined;
     const name = node.expression.name.text;
@@ -12510,37 +12533,50 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return change(name, [], elementRead(info.items.type));
       case 'unshift':
         return change('unshift', values(args, element), 'f64');
-      default:
-    }
-    if (!statement) {
-      fail(node, `${name} of a ${info.tsName} as a value is unsupported (it returns ${name === 'splice' ? 'a new array made with the class\'s constructor' : 'the object'}); call it as a statement`);
-    }
-    switch (name) {
       case 'splice': {
-        if (!args.length) return { type: 'void', ir: undefined };
+        if (!statement && info.speciesEffects && !info.plainArraySpecies) {
+          fail(node, `splice of a ${info.tsName} makes its result with the class's constructor (Symbol.species), which here has effects`);
+        }
+        if (!args.length) fail(node, 'splice needs a start index');
         const [start, count, ...items] = args;
         return change('splice', [number(start), { kind: 'literal', type: 'bool', value: String(Boolean(count)) },
-          count ? number(count) : numberIr('f64', '0'), ...values(items, element)], 'void');
+          count && !isUndefined(count) ? number(count) : numberIr('f64', '0'), ...values(items, element)], info.items.type);
+      }
+      default:
+    }
+    // Methods returning `this` can be chained. Keep the receiver through the
+    // mutation, including both the snapshot and write-back of sort/reverse.
+    const held = '__tsr_list' + chainCount++;
+    target.object = { kind: 'variable', name: held };
+    const self = (op, values) => {
+      const mutation = change(op, values, 'void').ir;
+      return { type: statement ? 'void' : object.type, ir: { kind: 'bind', name: held, value: object.ir,
+        ...(statement ? { then: mutation } : { effects: [mutation], then: target.object }) } };
+    };
+    const limit = end => end && !isUndefined(end) ? number(end) : numberIr('f64', 'Infinity');
+    switch (name) {
+      case 'copyWithin': {
+        if (args.length < 2 || args.length > 3) fail(node, 'copyWithin takes a target, start and optional end');
+        const [to, start, end] = args;
+        return self('copywithin', [number(to), number(start), limit(end)]);
       }
       case 'fill': {
         if (!args.length || args.length > 3) fail(node, 'fill takes a value and an optional start and end');
         const [value, start, end] = args;
-        return change('fill', [...values([value], element), start ? number(start) : numberIr('f64', '0'),
-          end && !isUndefined(end) ? number(end) : numberIr('f64', 'Infinity')], 'void');
+        return self('fill', [...values([value], element), start && !isUndefined(start) ? number(start) : numberIr('f64', '0'), limit(end)]);
       }
       case 'sort': case 'reverse': {
         // V8 sorts a copy of the elements and writes them back: a comparator reading the list
         // sees it unchanged, as it does here.
         if (name === 'reverse' && args.length) fail(node, 'reverse takes no arguments');
         if (args.length > 1) fail(node, 'sort takes at most a comparator');
-        if (!isPure(receiver)) fail(receiver, `${name} of a ${info.tsName} needs the object held by a name`);
         const ir = { kind: 'arraysort', input: { kind: 'load', target } };
         if (name === 'reverse') ir.reverse = true;
         else if (args.length) ir.callback = lowerCallback(args[0], locals, { element, result: 'f64', owner: 'sort' });
         else if (!['text', 'f64', 'bool'].includes(element)) {
           fail(node, 'sort without a comparator compares strings; supported for string, number and boolean arrays');
         }
-        return { type: 'void', statements: [{ kind: 'store', target, value: ir }] };
+        return self('writeback', [ir]);
       }
       default:
         fail(node, `${name} of a ${info.tsName} is unsupported`);
@@ -12588,7 +12624,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const info = arrayClassAt(node);
     if (!info) return undefined;
     if (ts.isPropertyAccessExpression(parent) && (ARRAY_MUTATORS.has(parent.name.text) || parent.name.text === 'push')) {
-      fail(parent, `${parent.name.text} of a ${info.tsName} must be called (as a statement, or pop, shift, push or unshift as a value)`);
+      fail(parent, `${parent.name.text} of a ${info.tsName} must be called`);
     }
     if (SPECIES_METHODS.has(parent.name?.text) && info.speciesEffects && !info.plainArraySpecies) {
       fail(parent, `${parent.name.text} of a ${info.tsName} makes its result with the class's constructor (Symbol.species), which here has effects (its own constructor or a field initializer); copy the elements first ([...list].${parent.name.text}(...))`);

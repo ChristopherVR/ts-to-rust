@@ -31,8 +31,12 @@ pub mod __tsr_gen {
     /// it is called with (which it ignores).
     pub type Method<A, T, R> = Arc<dyn Fn(A) -> Result<Step<T, R>, Error> + Send + Sync>;
 
-    /// The `next()` and (optional) `return()` methods of an iterator written by hand.
-    type Methods<T, R, N> = (Method<N, T, R>, Option<Method<R, T, R>>);
+    /// The `next()`, `return()` and `throw()` methods of an iterator written by hand.
+    type Methods<T, R, N> = (
+        Method<N, T, R>,
+        Option<Method<R, T, R>>,
+        Option<Method<Error, T, R>>,
+    );
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -222,10 +226,12 @@ pub mod __tsr_gen {
             })))
         }
 
-        /// An iterator written by hand (an object literal with its own `next()` and, if it
-        /// has one, `return()` method). It has no `throw()` method: `yield*` closes it and
-        /// throws a TypeError, as IteratorClose and `yield*` do.
-        pub fn from_methods(next: Method<N, T, R>, ret: Option<Method<R, T, R>>) -> Self {
+        /// An iterator literal with its own `next()` and optional `return()` and `throw()`.
+        pub fn from_methods(
+            next: Method<N, T, R>,
+            ret: Option<Method<R, T, R>>,
+            throw: Option<Method<Error, T, R>>,
+        ) -> Self {
             Self(Arc::new(Mutex::new(Inner {
                 state: State::Done,
                 channel: Arc::new(Mutex::new(Channel {
@@ -233,14 +239,14 @@ pub mod __tsr_gen {
                     resume: None,
                     forwarded: false,
                 })),
-                methods: Some((next, ret)),
+                methods: Some((next, ret, throw)),
             })))
         }
 
         pub fn forwarded_return(&self) -> bool {
             let inner = lock(&self.0);
             match &inner.methods {
-                Some((_, ret)) => ret.is_none(),
+                Some((_, ret, _)) => ret.is_none(),
                 None => lock(&inner.channel).forwarded,
             }
         }
@@ -314,13 +320,16 @@ pub mod __tsr_gen {
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().methods.clone(),
                 Err(TryLockError::WouldBlock) => None,
             };
-            if let Some((next, ret)) = methods {
+            if let Some((next, ret, throw)) = methods {
                 return match (how, ret) {
                     (Resume::Next(sent), _) => next(sent),
                     (Resume::Return(value), Some(ret)) => ret(value),
                     // No `return()` method: done with the value given.
                     (Resume::Return(value), None) => Ok(Step::Done(value)),
-                    (Resume::Throw(_), ret) => {
+                    (Resume::Throw(error), ret) => {
+                        if let Some(throw) = throw {
+                            return throw(error);
+                        }
                         if let Some(ret) = ret {
                             ret(R::default())?;
                         }

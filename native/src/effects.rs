@@ -648,10 +648,15 @@ impl<'a> Effects<'a> {
                     self.expression(value);
                 }
             }
-            Expr::GenMethods { next, ret, .. } => {
+            Expr::GenMethods {
+                next, ret, throw, ..
+            } => {
                 self.expression(next);
                 if let Some(ret) = ret {
                     self.expression(ret);
+                }
+                if let Some(throw) = throw {
+                    self.expression(throw);
                 }
             }
             Expr::GenFromArray { input }

@@ -561,6 +561,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     else if (!reachable.has(declarationOf.get(info.symbol))) missingClasses.add(info);
     return info.module === module ? info.name : `import('${specifierFrom(module.file, info.module.file)}').${info.name}`;
   };
+  // A type-only import expression would be a dynamic import at runtime.
+  // Track reachability as for annotations, then use a static value binding.
+  function classValue(info, classRef) {
+    const typeName = classRef(info);
+    return env.classValue ? env.classValue(info) : typeName;
+  }
   const typed = (result, node, what) => {
     if (result.error) jsFail(node, `cannot infer the type of ${what}: ${result.error}`);
     return result.text;
@@ -692,6 +698,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   function moduleEnv(module, imports) {
     const factories = new Map();
+    const classNames = new Map();
     const names = new Set();
     function fresh(base) {
       let name = base;
@@ -727,11 +734,14 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       importMethod(method) {
         imports.add(JSON.stringify([method.module.file, method.name, method.name]));
       },
-      // A shared collection's handle class created in another module than the one declaring it
-      // is imported.
-      wrapper(info) {
-        if (info.module !== module) imports.add(JSON.stringify([info.module.file, info.name, info.name]));
-        return info.name;
+      classValue(info) {
+        if (info.module === module) return info.name;
+        if (!classNames.has(info)) {
+          const local = fresh('tsrClass_' + info.name);
+          imports.add(JSON.stringify([info.module.file, info.name, local]));
+          classNames.set(info, local);
+        }
+        return classNames.get(info);
       },
       // A constant property of a function declared in another module is imported.
       constant(info, key, base) {
@@ -1019,7 +1029,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
             out.add(collectionWrapper(wrapper, items));
             declaredWrappers.add(wrapper);
           }
-          const init = wrapper ? `new ${classRef(wrapper)}(${info.constant.text})` : info.constant.text;
+          const init = wrapper ? `new ${classValue(wrapper, classRef)}(${info.constant.text})` : info.constant.text;
           out.add(`${binding} ${info.name}${annotation} = ${init};\n`, info.declaration.getStart(source));
           return;
         }
@@ -1397,7 +1407,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const failure = info.failures?.find(item => item.staticKey === undefined || liveMember(item.staticKey));
     if (failure) jsFail(failure.node, failure.message);
     const at = node => (node.getSourceFile() === source ? node : info.decl).getStart(source);
-    const heritage = info.base ? ' extends ' + classRef(info.base) : info.extendsError ? ' extends Error' : '';
+    const heritage = info.base ? ' extends ' + classValue(info.base, classRef) : info.extendsError ? ' extends Error' : '';
     out.add(`export class ${info.name}${heritage} {\n`, info.decl.getStart(source));
     const assigned = types.definitelyAssigned(info);
     // An array-like hierarchy (`this[i] = node`): numeric index storage, where an index never
@@ -2141,7 +2151,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       if (ts.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.constructorProperty(node)) {
         if (!isPureRead(node.expression)) jsFail(node, 'a constructor read from a property needs a plain receiver');
-        edits.push({ pos: node.getStart(source), end: node.end, text: classRef(types.constructorProperty(node)) });
+        edits.push({ pos: node.getStart(source), end: node.end, text: classValue(types.constructorProperty(node), classRef) });
         return;
       }
       const relay = types.methodRelay(env.s);
@@ -2232,7 +2242,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       if (ts.isObjectLiteralExpression(node) && types.recordClass(node)) {
         const info = types.recordClass(node);
         const values = node.properties.map(property => ts.isShorthandPropertyAssignment(property) ? property.name : property.initializer);
-        const name = `${classRef(info)}.${recordFactory(info, node)}(`;
+        const name = `${classValue(info, classRef)}.${recordFactory(info, node)}(`;
         if (!values.length) {
           edits.push({ pos: node.getStart(source), end: node.end, text: name + ')' });
           return;
@@ -2323,7 +2333,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       // `list || []` whose `[]` is an empty instance of the array-like class `list` holds.
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.BarBarToken && types.emptyFallback(node, env.s)) {
-        edits.push({ pos: node.right.getStart(source), end: node.right.end, text: `new ${classRef(types.emptyFallback(node, env.s))}()` });
+        edits.push({ pos: node.right.getStart(source), end: node.right.end, text: `new ${classValue(types.emptyFallback(node, env.s), classRef)}()` });
         visit(node.left);
         return;
       }
@@ -2370,7 +2380,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           const name = implied.access.expression.text;
           edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
           edits.push({ pos: node.end, end: node.end, after: true,
-            text: negated ? ` || !(${name} instanceof ${classRef(implied.info)}))` : ` && ${name} instanceof ${classRef(implied.info)})` });
+            text: negated ? ` || !(${name} instanceof ${classValue(implied.info, classRef)}))` : ` && ${name} instanceof ${classValue(implied.info, classRef)})` });
         }
       }
       // `a && b` whose `a` is always falsy is `a`: `b` never runs.
@@ -2798,7 +2808,13 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const decl = target && specializedAt(target);
         if (decl) {
           const name = env.name(decl, types.calleeVariant(node, env.s) ?? '', target);
-          if (name !== target.text) edits.push({ pos: target.getStart(source), end: target.end, text: name });
+          // A directly exported local function is emitted as a declaration.
+          // Its CommonJS exports object no longer exists in the typed module.
+          const localExport = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+            && callee.expression.text === 'exports' && decl.getSourceFile() === source
+            && moduleOf(decl).exports.get(target.text)?.value === decl && !usesThis(decl);
+          if (localExport) edits.push({ pos: callee.getStart(source), end: callee.end, text: name });
+          else if (name !== target.text) edits.push({ pos: target.getStart(source), end: target.end, text: name });
           if (types.methodRelay(types.calleeVariant(node, env.s))) {
             edits.push({ pos: node.arguments[0].getStart(source), end: node.arguments[2].getStart(source), text: '' });
             visit(node.arguments[2]);
@@ -2860,8 +2876,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node) || ts.isNewExpression(node)) {
         const wrapper = types.sharedAllocation(node, env.s);
         if (wrapper) {
-          classRef(wrapper);
-          const name = env.wrapper ? env.wrapper(wrapper) : classRef(wrapper);
+          const name = classValue(wrapper, classRef);
           if (wrapper.inherits && isObjectCreate(node) && !isObjectCreateNull(node)) {
             // `Object.create(proto)`: an empty dictionary whose prototype is `proto`.
             const proto = node.arguments[0];

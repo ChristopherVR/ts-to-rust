@@ -771,6 +771,15 @@ export function buildModel(program, pkg, { errors } = {}) {
       const state = heap.modules.get(module.file);
       if (state?.status !== 'done') continue;
       const exportsObject = state.module.props.get('exports')?.value;
+      // A call through exports.f becomes a direct call in the typed
+      // module. Its local name must be visible at each such call site.
+      const shadowed = new Set();
+      (function visit(node) {
+        if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
+            && node.expression.text === 'exports' && module.exports.has(node.name.text)
+            && checker.resolveName(node.name.text, node, ts.SymbolFlags.Value, false)) shadowed.add(node.name.text);
+        ts.forEachChild(node, visit);
+      })(module.source);
       for (const exported of module.exports.values()) {
         const value = exported.value;
         if (exported.symbol || ts.isIdentifier(value) || ts.isPropertyAccessExpression(value)) continue;
@@ -787,7 +796,7 @@ export function buildModel(program, pkg, { errors } = {}) {
             && prop.value instanceof JsFunction && prop.value.node === value && !usesThis(value, true)
             && ts.isIdentifierText(exported.name, ts.ScriptTarget.Latest)) {
           let name = exported.name;
-          if (checker.resolveName(name, module.source, ts.SymbolFlags.Value, false)
+          if (shadowed.has(name) || checker.resolveName(name, module.source, ts.SymbolFlags.Value, false)
               || ts.stringToToken(name) !== undefined) {
             name = 'tsrExport_' + name;
             while (module.source.identifiers.has(name)) name += 'X';
