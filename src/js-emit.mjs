@@ -1815,6 +1815,30 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
 
   // Validate the actual chunks before handing the narrowed list to the host.
   // With inferred totalLength Node reads every length before checking types.
+  function flattenHelper(node, spec, typed, classRef) {
+    const module = moduleOf(node);
+    const item = typed(spec.item, node, 'concat.apply input');
+    const result = typed(spec.result, node, 'concat.apply result');
+    const row = spec.row && spec.scalar ? classValue(spec.row, classRef) : undefined;
+    const key = JSON.stringify([module.file, 'flatten', item, result, row]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrFlatten' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      const append = 'for (const value of part' + (spec.row ? '.items' : '') + ') output.push(value);';
+      const test = row ? 'part instanceof ' + row : 'Array.isArray(part)';
+      const body = !spec.array ? 'output.push(part);' : !spec.scalar ? append
+        : 'if (' + test + ') { ' + append + ' } else output.push(part);';
+      const text = `function ${name}(list: Array<${item}>): Array<${result}> {
+  const output: Array<${result}> = [];
+  for (const part of list) { ${body} }
+  return output;
+}
+`;
+      arrayLikeHelpers.set(key, { name, module, text });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
+
   function concatHelper(node, spec, typed) {
     const module = moduleOf(node);
     const input = typed(spec.item, node, 'Buffer.concat element');
@@ -1892,8 +1916,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const arms = empty.map(base => [`value === ${base}`, JSON.stringify(base)]);
         for (const tag of primitives) arms.push([`typeof value === "${tag}"`, tag === 'string' ? 'value' : 'String(value)']);
         for (const view of views) {
-          if (view === 'Blob' || view === 'ArrayBuffer') jsFail(node, 'a Blob or ArrayBuffer part needs a distinct type');
-          arms.push([view === 'Buffer' ? 'Buffer.isBuffer(value)' : 'value instanceof Uint8Array', 'new Uint8Array(value)']);
+          if (view === 'Blob') jsFail(node, 'a Blob part needs a distinct type');
+          arms.push([view === 'Buffer' ? 'Buffer.isBuffer(value)' : 'value instanceof ' + view, 'new Uint8Array(value)']);
         }
         if (array) arms.push([undefined, 'value' + (shared ? '.items' : '') + '.join(",")']);
         const [, last] = arms.pop();
@@ -2624,6 +2648,17 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         return;
       }
       if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
+        const flatten = ts.isCallExpression(node) && types.flattenInput(node, env.s, classRef);
+        if (flatten) {
+          const list = node.arguments[1];
+          const helper = flattenHelper(node, flatten, typed, classRef);
+          const wrapper = types.sharedAllocation(node, env.s);
+          const prefix = wrapper ? 'new ' + classValue(wrapper, classRef) + '(' : '';
+          edits.push({ pos: node.getStart(source), end: list.getStart(source), text: prefix + helper + '(' });
+          if (wrapper) edits.push({ pos: node.end, end: node.end, text: ')', after: true });
+          visit(list);
+          return;
+        }
         const concat = ts.isCallExpression(node) && types.concatInput(node, env.s, classRef);
         if (concat) {
           edits.push({ pos: node.expression.getStart(source), end: node.expression.end, text: concatHelper(node, concat, typed) });

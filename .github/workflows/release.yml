@@ -1,38 +1,14 @@
 name: Release
-# Pushing a tag vX.Y.Z publishes ts-to-rust X.Y.Z to crates.io and creates a GitHub release
-# whose notes are CHANGELOG.md's "## X.Y.Z" section. Needs the CARGO_REGISTRY_TOKEN repository
-# secret (docs/contributing.md, "Releasing").
 on:
   push:
-    tags: ['v*']
+    branches: [main]
 permissions:
   contents: read
-concurrency:
-  group: release
-  cancel-in-progress: false
+
+# Each main push has its own release number. A shared concurrency group
+# could discard pending pushes while another release was still running.
 jobs:
-  verify:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Tag matches Cargo.toml and CHANGELOG.md
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "ts-to-rust") | .version')
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::tag $TAG does not match Cargo.toml version $version (expected v$version)"
-            exit 1
-          fi
-          if ! grep -qx "## $version" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no '## $version' section"
-            exit 1
-          fi
   ci:
-    needs: verify
     uses: ./.github/workflows/compiler.yml
   publish:
     needs: ci
@@ -43,26 +19,43 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Release notes from CHANGELOG.md
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.14.1
+          package-manager-cache: false
+      - name: Prepare and verify the versioned release commit
         env:
-          TAG: ${{ github.ref_name }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          awk -v heading="## ${TAG#v}" '
-            $0 == heading { found = 1; next }
-            found && /^## / { exit }
-            found { print }
-          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
-            echo "::error::CHANGELOG.md's section for ${TAG#v} is empty"
-            exit 1
+          version=$(node scripts/prepare-release.mjs "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" "$BEFORE" "$RUNNER_TEMP/notes.md")
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          cargo package --locked
+      - name: Push immutable tag and check crates.io for a previous attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "HEAD:refs/tags/$TAG"
+          curl --fail --silent --show-error --retry 4 https://index.crates.io/ts/-t/ts-to-rust -o "$RUNNER_TEMP/versions"
+          checksum=$(jq -r --arg v "$VERSION" 'select(.vers == $v) | .cksum' "$RUNNER_TEMP/versions")
+          if [[ -n "$checksum" ]]; then
+            echo "$checksum  target/package/ts-to-rust-$VERSION.crate" | sha256sum --check
+            echo "ALREADY_PUBLISHED=true" >> "$GITHUB_ENV"
           fi
       - name: Publish to crates.io
+        if: env.ALREADY_PUBLISHED != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --locked
-      - name: Create the GitHub release
+      - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "ts-to-rust ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "ts-to-rust $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" --verify-tag

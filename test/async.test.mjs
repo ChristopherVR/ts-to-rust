@@ -3065,12 +3065,70 @@ export async function empty(): Promise<string> {
 `, ['exhausted', 'early', 'rejected', 'thrown', 'delegated', 'consume', 'forwarded', 'empty']);
 });
 
+test('async yield* resumes stored sync generators and waits for promised cleanup before queued requests', async t => {
+  await compare(t, LOG + `
+async function finish(log: Log, mode: number): Promise<number> {
+  log.put('finish');
+  await 0;
+  log.put('settle');
+  if (mode === 3) throw new Error('cleanup');
+  return 8;
+}
+function* source(log: Log, mode: number): Generator<number, Promise<number>> {
+  try {
+    log.put('start');
+    yield 1;
+    yield 2;
+  } finally {
+    log.put('inner');
+    if (mode >= 2) return finish(log, mode);
+  }
+  return finish(log, mode);
+}
+async function* delegate(log: Log, mode: number): AsyncGenerator<number, number> {
+  const cursor = source(log, mode);
+  const alias = (cursor);
+  cursor.next();
+  try { return yield* alias; }
+  finally { log.put('outer'); }
+}
+async function ticks(log: Log): Promise<void> {
+  for (let i = 0; i < 10; i++) { await 0; log.put('tick' + i); }
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  for (let mode = 0; mode < 4; mode++) {
+    const it = delegate(log, mode);
+    const clock = ticks(log);
+    const first = it.next();
+    const last = mode === 0 ? it.next() : it.return(7);
+    const queued = it.next();
+    log.put('yield' + (await first).value);
+    try { log.put('done' + (await last).value); }
+    catch (error) { log.put(String(error)); }
+    log.put((await queued).done ? 'closed' : 'open');
+    await clock;
+  }
+  return log.text;
+}
+`, ['run']);
+});
+
 test('a typed return cannot pass a plain value to a promise-taking custom iterator method', t => {
   rejects(t, `
     export async function* values(it: IterableIterator<number, Promise<number>>): AsyncGenerator<number, number> {
       return yield* it;
     }
   `, /promised completion needs a direct sync generator call/);
+});
+
+test('a const alias of an iterator parameter does not prove a sync generator origin', t => {
+  rejects(t, `
+    export async function* values(it: IterableIterator<number, Promise<number>>): AsyncGenerator<number, number> {
+      const alias = it;
+      return yield* alias;
+    }
+  `, /promised completion needs a direct sync generator call/u);
 });
 
 test('async generators and for await match Node', async t => {

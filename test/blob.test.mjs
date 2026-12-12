@@ -25,6 +25,19 @@ test('global and node:buffer Blob declarations work without the DOM library', as
     (await blob.arrayBuffer()).byteLength, await blob.slice(1).text()].join('/'));
 });
 
+test('Blob snapshots a tagged union of raw buffers and byte views', async t => {
+  await matchesNode(t, `
+    function snapshot(data: ArrayBuffer | Uint8Array<ArrayBuffer>): Blob {
+      return new Blob([data, "!"]);
+    }
+    export async function run(): Promise<string> {
+      const first = snapshot(new ArrayBuffer(2));
+      const second = snapshot(new Uint8Array([65, 66]));
+      return [(await first.bytes()).join(","), await second.text()].join("/");
+    }
+  `);
+});
+
 test('Blob snapshots native-endian typed array bytes including binary16, signed zero and subnormal values', async t => {
   await matchesNode(t, `/// <reference lib="esnext.float16" />
     export async function run(): Promise<string> {

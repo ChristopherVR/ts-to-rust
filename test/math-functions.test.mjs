@@ -187,6 +187,50 @@ test('Math functions match V8 bit for bit', async t => {
   await compareStrings(t, SOURCE, ['trigonometry', 'hyperbolic', 'exponentials', 'pairs', 'powers', 'integers', 'spreads', 'defaults']);
 });
 
+test('Math defaults accept binary methods and fixed numeric signatures for variadic methods', async t => {
+  await compareStrings(t, `
+type Pair = (x: number, y: number) => number;
+type Triple = (x: number, y: number, z: number) => number;
+function power(x: number, y: number, op: Pair = (Math.pow)): number { return op(x, y); }
+function product(op: Pair = Math.imul): number { return op(2147483647, 3); }
+function angle(op: Pair = Math.atan2): number { return op(-0, -0); }
+function smallest(op: Pair = Math.min): number { return 1 / op(0, -0); }
+function largest(op: Triple = Math.max): number { return op(4, NaN, Infinity); }
+function norm(op: Triple = Math.hypot): number { return op(3, 4, 12); }
+function empty(lo: () => number = Math.min, hi: () => number = Math.max, dist: () => number = Math.hypot): string {
+  return [lo(), hi(), dist()].join(',');
+}
+export function defaults(): string {
+  return [power(2, 3), power(2, 3, (a, b) => a + b), 1 / power(-0, 3), power(NaN, 0),
+    product(), angle(), smallest(), largest(), norm(), norm((x, y, z) => x + y + z)].join('|') + ':' + empty();
+}
+`, ['defaults']);
+});
+
+test('Math defaults preserve the full rest argument sequence', async t => {
+  await compareStrings(t, `
+function low(op: (...values: number[]) => number = Math.min): string {
+  return [op(), op(4), 1 / op(0, 0, -0), op(-Infinity, NaN)].join(',');
+}
+function high(op = Math.max): string {
+  return [op(), op(3, 20, -4), 1 / op(-0, 0)].join(',');
+}
+function norm(op: (first: number, ...others: number[]) => number = Math.hypot): string {
+  return [op(-3), op(3, 4, 12), op(NaN, Infinity), op(1e308, 1e308)].join(',');
+}
+export function defaults(): string { return low() + ':' + high() + ':' + norm(); }
+`, ['defaults']);
+});
+
+test('Math defaults reject mismatched arity and array parameters without a rest declaration', async t => {
+  await rejects(t, [
+    ['binary default with extra argument', 'function f(op: (a: number, b: number, c: number) => number = Math.imul): number { return op(2, 3, 4); }\n'
+      + 'export function run(): number { return f(); }', /does not match the parameter/u],
+    ['array as one argument', '// @ts-expect-error\nfunction f(op: (a: number[]) => number = Math.max): number { return op([1, 2]); }\n'
+      + 'export function run(): number { return f(); }', /does not match the parameter/u],
+  ]);
+});
+
 test('unary Math methods map numbers directly in arrays and from calls', async t => {
   const unary = ['abs', 'ceil', 'floor', 'round', 'sign', 'sqrt', 'trunc', 'clz32', 'fround',
     'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',

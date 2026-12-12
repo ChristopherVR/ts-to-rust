@@ -4256,6 +4256,25 @@ test('Buffer.concat validates shared lists after totalLength runs', async t => {
   } }], "import { run } from 'pieces'; export function main(): string { return run(); }", ['--compile-package', 'pieces']);
 });
 
+test('concat.apply flattens ordinary rows once into independent storage', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function describe(): string;',
+    'index.js': `
+      function flatten(rows) { return Array.prototype.concat.apply([], rows); }
+      function mixed(rows) { return Array.prototype.concat.apply([], rows).join("-"); }
+      exports.describe = function() {
+        var row = [1, 2];
+        var rows = [row, [3], row];
+        var result = flatten(rows);
+        row.push(4);
+        result.push(5);
+        return result.join(",") + "/" + flatten(rows).join(",") + "/" + mixed([[1], 2, [], 3]);
+      };`,
+  } }], "import { describe } from 'data'; export function main(): string { return describe(); }",
+  ['--compile-package', 'data']);
+});
+
 test('package Blob snapshots views and exposes independent binary results', async t => {
   await matchesNode(t, [{ chunks: {
     'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),
@@ -4303,6 +4322,25 @@ test('package Blob construction converts mixed inputs after options and preserve
         var last = new Source(undefined, a).make();
         return [first.type, String(first.size), await first.text(), await second.text(),
           await third.text(), await empty.text(), await last.text()].join("|");
+      };`,
+  } }], "import { describe } from 'data'; export async function main(): Promise<string> { return await describe(); }",
+  ['--compile-package', 'data']);
+});
+
+test('package Blob parts retain raw buffers, views and strings in the same field', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function describe(): Promise<string>;',
+    'index.js': `
+      function Source(part) { this.part = part; }
+      Source.prototype.make = function() {
+        return new Blob(["<", this.part, ">"]);
+      };
+      exports.describe = async function() {
+        var first = new Source(new ArrayBuffer(2)).make();
+        var second = new Source(new Uint8Array([65, 66])).make();
+        var third = new Source("hi").make();
+        return [String(first.size), await first.text(), await second.text(), await third.text()].join("|");
       };`,
   } }], "import { describe } from 'data'; export async function main(): Promise<string> { return await describe(); }",
   ['--compile-package', 'data']);

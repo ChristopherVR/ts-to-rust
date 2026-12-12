@@ -1114,7 +1114,7 @@ export function createHost(ctx) {
       return bind(ir);
     };
     const part = (value, node) => {
-      const item = ctx.consumeShared(value);
+      const item = ctx.consumeShared(options ? ctx.blobBytes(value) : value);
       if (item.type === buffer) return item.ir;
       if (item.type === 'typed<u8>' || item.type === 'bytes') return bytes(item.ir);
       const members = ctx.unionOf(item.type);

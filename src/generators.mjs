@@ -256,6 +256,21 @@ export function createGeneratorLowering(ctx) {
     return { type, ir: { kind: 'genasyncfrom', input: value.ir } };
   }
 
+  // Trace only the provenance of a stored iterator. Delegation still uses
+  // the original handle, including any earlier next() calls on that handle.
+  function fromGeneratorCall(node) {
+    const owner = enclosingGenerator(node);
+    let source = ctx.stripParens(node);
+    while (ts.isIdentifier(source)) {
+      const decl = checker.getSymbolAtLocation(source)?.valueDeclaration;
+      if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)
+          || !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer
+          || decl.end > source.pos || enclosingGenerator(decl) !== owner) return false;
+      source = ctx.stripParens(decl.initializer);
+    }
+    return ts.isCallExpression(source) && isGenerator(checker.getResolvedSignature(source)?.declaration);
+  }
+
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
@@ -275,9 +290,8 @@ export function createGeneratorLowering(ctx) {
       if (returns !== 'void' && completion) {
         // A hand-written return method could inspect the raw argument, which
         // is not a promise. Only a generator can carry it opaquely.
-        const source = ctx.stripParens(node.expression);
-        if (!ts.isCallExpression(source) || !isGenerator(checker.getResolvedSignature(source)?.declaration)) {
-          fail(node.expression, 'yield* with a typed return and a promised completion needs a direct sync generator call');
+        if (!fromGeneratorCall(node.expression)) {
+          fail(node.expression, 'yield* with a typed return and a promised completion needs a direct sync generator call or a local const alias of one');
         }
       }
       inner = { ...inner, yields: awaited(inner.yields), returns: completion ?? inner.returns, async: true };

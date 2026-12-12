@@ -34,7 +34,14 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 
 ## Custom string patterns
 
-A class can implement the pattern argument of a string method. Each call passes the original string to the corresponding instance method, including when a subclass overrides it.
+Pass a class instance as a string pattern to invoke its instance method, or pass the class itself to invoke a static method. Both forms support inherited methods and overrides. Each hook receives the original string first.
+
+```ts
+class Pattern {
+  static [Symbol.search](text: string): number { return text.indexOf('!'); }
+}
+'abc!'.search(Pattern); // 3
+```
 
 | String call | Method invoked |
 | --- | --- |
@@ -43,7 +50,7 @@ A class can implement the pattern argument of a string method. Each call passes 
 | `text.replace(pattern, replacement)` | `pattern[Symbol.replace](text, replacement)` |
 | `text.split(pattern, limit)` | `pattern[Symbol.split](text, limit)` |
 
-The replacement string or callback goes directly to the method. The method decides how to interpret `$&` and other replacement syntax. An omitted split limit is `undefined`. Declare these methods with ordinary fixed or optional parameters. Generic methods, rest parameters and static pattern methods are unsupported.
+The replacement string or callback goes directly to the method. The method decides how to interpret `$&` and other replacement syntax. Even when the split limit is omitted, the hook receives `undefined` as its second argument. Declare these methods with ordinary fixed or optional parameters. Generic methods, rest parameters and function-valued pattern fields are unsupported. Static hooks follow the usual class restrictions on `this`.
 
 ## Conversions
 

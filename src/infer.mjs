@@ -936,6 +936,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const emptyResolutions = new Map();
   const copyInputs = new Map();
   const concatInputs = new Map();
+  const flattenInputs = new Map();
   const fulfillmentSlot = (node, context) => slot('fulfill:' + nodeId(node) + sfx(node, context), 'fulfillment');
   const isAsync = fn => fn.modifiers?.some(m => m.kind === K.AsyncKeyword);
   const arraySlots = new Map();
@@ -4708,6 +4709,30 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       }
       return ['string'];
     }
+    // concat.apply([], rows) spreads the ordinary arrays exactly one level.
+    // Scalar elements pass through. Object elements would also have to preserve
+    // identity and observable Symbol.isConcatSpreadable lookups.
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'apply' && node.arguments.length === 2
+        && strip(callee.expression).getText().replace(/\s+/gu, '') === 'Array.prototype.concat'
+        && builtinPath(callee.expression) && ts.isArrayLiteralExpression(strip(node.arguments[0]))
+        && !strip(node.arguments[0]).elements.length && !ts.isSpreadElement(node.arguments[1])) {
+      const list = typeOf(node.arguments[1], context);
+      const element = arrayElement(list);
+      if (element !== undefined && list.every(f => f.startsWith('array:'))
+          && read(element).every(f => f.startsWith('array:') || PRIMITIVES.includes(f) || isEmpty(f))) {
+        const s = sfx(node, context);
+        const out = elementSlot(node, s);
+        for (const fact of read(element)) {
+          const row = arrayElement([fact]);
+          add(out, row === undefined ? [fact] : read(row));
+        }
+        const facts = ['array:' + out];
+        collectionUse(node.arguments[1], list, context);
+        sharing.allocations.set(nodeId(node) + s, { node, facts });
+        flattenInputs.set(nodeId(node) + s, { element, out });
+        return facts;
+      }
+    }
     // `String.fromCharCode.apply(null, list)` over an array or typed array: the lowering spreads
     // the list (`String.fromCharCode(...list)`), and the call returns what the built-in does.
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'apply' && node.arguments.length === 2
@@ -5584,6 +5609,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     emptyResolutions.clear();
     copyInputs.clear();
     concatInputs.clear();
+    flattenInputs.clear();
     receivers.clear();
     definiteReads.clear();
     deadCode.clear();
@@ -7065,6 +7091,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The handle class a collection literal creates, or a collection use goes through.
     sharedAllocation: (node, s = '') => wrappers.get(sharedKindOf(sharing.allocations.get(nodeId(node) + s)?.facts)),
     sharedUse: (node, s = '') => wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip(node)) + s))),
+    flattenInput(node, s, classRef) {
+      const input = flattenInputs.get(nodeId(node) + s);
+      if (!input) return;
+      const { element, out } = input;
+      const facts = read(element);
+      const arrays = facts.filter(f => f.startsWith('array:'));
+      const row = wrappers.get(sharedKindOf(arrays));
+      return { item: resultFor(element, classRef), result: resultFor(out, classRef),
+        row, array: arrays.length > 0, scalar: arrays.length !== facts.length };
+    },
     concatInput(node, s, classRef) {
       const element = concatInputs.get(nodeId(node) + s);
       if (element === undefined) return;

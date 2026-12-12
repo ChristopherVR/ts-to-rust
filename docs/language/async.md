@@ -263,7 +263,9 @@ An array or sync iterator goes through an async-from-sync iterator, which awaits
 
 This includes the final `{ done: true, value: promise }` from a sync iterator. A `for await` loop waits for that promise even though it discards the value. Rejection from the final `next()` ends the loop without calling `return()` again. Rejection during cleanup propagates on `break`, while a throw from the loop body keeps its original error.
 
-In an async generator, `yield* source()` evaluates to the fulfilled completion value of a sync generator. For example, `function* source(): Generator<number, Promise<number>>` can supply the result of `return yield* source()` in an `AsyncGenerator<number, number>`. An early `return(7)` carries 7 through the sync generator's `finally` unless cleanup overrides it. When the outer generator returns a value and the sync iterator returns a promise, use a direct sync generator call. A custom iterator could inspect the plain return argument even though its declared parameter expects a promise.
+In an async generator, `yield* source()` evaluates to the fulfilled completion value of a sync generator. For example, `function* source(): Generator<number, Promise<number>>` can supply the result of `return yield* source()` in an `AsyncGenerator<number, number>`. An early `return(7)` carries 7 through the sync generator's `finally` unless cleanup overrides it.
+
+When the outer generator returns a value and the sync iterator returns a promise, call the sync generator directly or store its result in a local `const`. You can use further `const` aliases in the same generator. For example, `const it = source(); it.next(); return yield* it;` resumes after the first yield. A parameter or a mutable binding could hold a custom iterator whose `return` method inspects the plain argument even though its declared parameter expects a promise.
 
 Both `for await` and async `yield*` call a class's `[Symbol.asyncIterator]()` once. It can be an async generator method, or a factory returning an async generator, a separate iterator instance or `this`. The returned object receives every request, so a factory can start a fresh cursor for each loop.
 

@@ -74,20 +74,13 @@ A `package` job on `ubuntu-24.04` lists the crates.io package (`cargo package --
 
 ## Releasing
 
-Releases are published by [`.github/workflows/release.yml`](https://github.com/ChristopherVR/ts-to-rust/blob/main/.github/workflows/release.yml) when a tag `vX.Y.Z` is pushed. It checks that the tag matches `version` in `Cargo.toml` and that `CHANGELOG.md` has a `## X.Y.Z` section, runs the compiler CI above, publishes the crate with `cargo publish --locked`, and creates a GitHub release whose notes are that changelog section.
+Every push to `main` starts the [release workflow](https://github.com/ChristopherVR/ts-to-rust/blob/main/.github/workflows/release.yml). It runs the compiler tests on Linux and Windows and checks the crate package. After those checks pass it builds a versioned crate, pushes a tag, publishes to crates.io and creates a GitHub release. Pull requests run compiler CI without publishing.
 
-One-time setup:
+The first workflow run published `0.1.0`. Each subsequent run uses its run number minus one as the patch number in the `0.1` series. Failed runs can leave gaps. Each push gets a separate run even while a previous release is in progress. A push containing multiple commits produces one release. Its notes list the commits in that push.
 
-1. On crates.io, sign in with GitHub and create an API token (Account Settings, API Tokens) with the `publish-new` and `publish-update` scopes, limited to the crate `ts-to-rust`.
-2. In the GitHub repository, add it as a repository secret named `CARGO_REGISTRY_TOKEN` (Settings, Secrets and variables, Actions, New repository secret).
+`scripts/prepare-release.mjs` creates a detached commit on top of the pushed revision. It updates both manifests, both lockfiles and the changelog in that commit. The tag points to that exact source. The development branch keeps its base version, so publishing does not cause another push to `main`. Do not bump versions or push release tags manually.
 
-Each release:
-
-1. Update `version` in `Cargo.toml` (and `package.json`), run `cargo check` to update `Cargo.lock`, and run `npm run bundle`.
-2. Add a `## X.Y.Z` section to `CHANGELOG.md`.
-3. Merge to `main`, then tag that commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-
-A version on crates.io cannot be replaced; if publishing fails after `cargo publish` succeeded, create the GitHub release by hand rather than re-running the workflow.
+The repository secret `CARGO_REGISTRY_TOKEN` must allow publishing updates to `ts-to-rust`. To recover from a transient error, rerun the failed job on the original workflow run. The run number and release commit stay the same. An existing tag cannot be overwritten. When crates.io already lists the version, the job verifies the package checksum before continuing to the GitHub release.
 
 ## Adding a construct
 

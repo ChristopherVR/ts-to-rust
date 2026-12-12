@@ -1286,6 +1286,64 @@ test('classes implement string pattern protocols in JavaScript evaluation order'
   await compareStrings(t, PATTERNS, ['patterns', 'order']);
 });
 
+test('static string patterns preserve inheritance, direct calls and argument effects', async t => {
+  await compareStrings(t, `
+class Pattern {
+  static [Symbol.search](text: string): number { return text.length; }
+  [Symbol.search](text: string): number { return text.indexOf('x'); }
+  static [Symbol.replace](text: string, value: string): string { return value + text; }
+  static [Symbol.split](text: string, limit?: number): string[] {
+    return [text, String(limit), String(arguments.length)];
+  }
+  static [Symbol.match](text: string): RegExpMatchArray | null { return /[0-9]+/.exec(text); }
+}
+class Child extends Pattern {}
+class Special extends Pattern {
+  static [Symbol.search](text: string): number { return text.indexOf('!'); }
+}
+class Ignore {
+  static [Symbol.replace](): string { return 'ok'; }
+  static [Symbol.search](): number { throw new Error('bad pattern'); }
+}
+class Events {
+  log = '';
+  value(text: string): string { this.log += text; return text; }
+}
+export function patterns(): string {
+  return [String('abx'.search(Pattern)), String('abx'.search(new Pattern())), String('abx'.search(Child)),
+    String('a!'.search(Special)), String(Child[Symbol.search]('abcd')), 'x'.replace(Child, '$&'),
+    'ab'.split(Child).join(','), 'ab'.split(Child, 1).join(','), Pattern[Symbol.split]('x').join(','),
+    'a123'.match(Child)?.[0] ?? '-', 'a'.match(Pattern)?.[0] ?? '-'].join('|');
+}
+export function order(): string {
+  const events = new Events();
+  const result = events.value('a').replace(Ignore, events.value('b'));
+  try { events.value('c').search(Ignore); }
+  catch (e) { return events.log + result + (e instanceof Error ? e.message : 'wrong'); }
+  return 'missed';
+}
+`, ['patterns', 'order']);
+});
+
+test('static string patterns await the class between the input and ignored replacement', async t => {
+  await compareAwaited(t, `
+class Events {
+  log = '';
+  add(text: string): void { this.log += text; }
+  value(text: string): string { this.add(text); return text; }
+}
+export async function order(): Promise<string> {
+  const e = new Events();
+  const result = e.value('a').replace((await import('./pattern.js').finally(() => e.add('b'))).Pattern, e.value('c'));
+  try {
+    return e.value('d').replace((await import('./pattern.js').finally(() => { throw new Error('rejected'); })).Pattern, e.value('e'));
+  } catch (error) { return e.log + result + String(error); }
+}
+`, ['order'], {
+    'pattern.ts': `export class Pattern { static [Symbol.replace](text: string): string { return text + '!'; } }`,
+  });
+});
+
 test('symbol features outside the supported subset fail at conversion', async t => {
   await rejects(t, [
     ['a detached record hook', 'export function f(): number { const value = { n: 2, [Symbol.toPrimitive]() { return this.n; } }; '
@@ -1306,8 +1364,8 @@ test('symbol features outside the supported subset fail at conversion', async t 
       /aliases of one Symbol.for key need the same required field type/u],
     ['another well-known symbol as a member name', 'class A { static get [Symbol.species]() { return A; } }\nexport function f(): number { return 1; }',
       /the well-known symbol Symbol.species is unsupported as a member name/u],
-    ['a static string pattern', 'class A { static [Symbol.search](s: string): number { return s.length; } }\nexport function f(): number { return 1; }',
-      /\[Symbol.search\] must be an instance method/u],
+    ['a string pattern field', 'class A { static [Symbol.search] = (s: string): number => s.length; }\nexport function f(): number { return 1; }',
+      /\[Symbol.search\] must be a method/u],
     ['a toString only a subclass defines', 'class A { n = 1; }\nclass B extends A { toString(): string { return "b"; } }\n'
       + 'export function f(a: A): string { return String(a); }',
       /converting this A to a primitive needs toString\(\) on A or a base class/u],

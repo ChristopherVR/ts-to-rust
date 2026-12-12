@@ -445,6 +445,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
     consumeShared: value => consumeShared(value),
+    blobBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
     staticDecoder: node => staticDecoder(node),
@@ -7908,15 +7909,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return `fn<${[result, ...params].join(';')}>`;
   }
 
-  // The default of a function-typed parameter: a module function, a built-in `Math` function of
-  // one number (wrapped in a closure), or an arrow function that uses no locals.
+  // Wrap numeric Math defaults in a closure matching the parameter's signature.
   function functionDefault(node, type, locals) {
     const initializer = stripParens(node);
     const method = mathReference(initializer);
-    if (mathMethods.has(method)) {
-      if (type !== 'fn<f64;f64>') fail(node, `Math.${initializer.name.text} does not match the parameter's function type`);
-      const name = '__tsr_value';
-      return { kind: 'closure', type, params: [{ name }], body: mathBody(method, [name]) };
+    const variadic = extrema.has(method) || method === 'hypot';
+    if (mathMethods.has(method) || binaryMathMethods.has(method) || variadic) {
+      const { params, result } = fnOf(type);
+      const rest = variadic && restSignature(checker.getTypeAtLocation(node.parent.name));
+      const fixed = rest ? params.slice(0, -1) : params;
+      if (result !== 'f64' || fixed.some(t => t !== 'f64') || rest && params.at(-1) !== arrayOf('f64')
+          || !variadic && params.length !== (mathMethods.has(method) ? 1 : 2)) {
+        fail(node, `Math.${method} does not match the parameter's function type`);
+      }
+      const names = params.map((_, i) => '__tsr_value' + i);
+      const closure = { kind: 'closure', type, params: names.map(name => ({ name })) };
+      if (!rest) return { ...closure, body: mathBody(method, names) };
+      const typeOfArray = arrayOf('f64');
+      const items = names.map(name => ({ kind: 'variable', name }));
+      const tail = items.pop();
+      const input = !items.length ? tail : { kind: 'arrayconcat', type: typeOfArray,
+        parts: [{ kind: 'arrayliteral', type: typeOfArray, items }, tail] };
+      return { ...closure, body: [{ kind: 'return', value: spreadMathCall(method, input) }] };
     }
     if (isFunctionValue(initializer)) {
       if (closureCaptures(initializer, locals).reads.size) fail(node, 'a default function value cannot use parameters or locals');
@@ -8908,6 +8922,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return bindings.reduceRight((then, binding) => ({ ...binding, then }), converted);
   }
 
+  function spreadMathCall(name, input) {
+    if (name === 'hypot') return { kind: 'mathcall', name: 'hypotSpread', args: [input] };
+    // Fold from the identity with JavaScript min/max (NaN wins, -0 is below +0).
+    const accumulator = '__tsr_extremum';
+    const element = '__tsr_item';
+    const callback = { type: 'f64', accumulator, element, body: mathBody(name, [accumulator, element]) };
+    return { kind: 'arraycallback', op: 'reduce', input, callback,
+      initial: numberIr('f64', name === 'min' ? 'Infinity' : '-Infinity') };
+  }
+
   function builtinCall(node, locals) {
     const target = node.expression;
     if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
@@ -8917,15 +8941,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = target.name.text;
       // Expand in source order. In particular, hypot scales and compensates
       // the whole sequence, so folding the spreads separately changes rounding.
-      const input = mathSpread(node.arguments, locals);
-      if (name === 'hypot') return { type: 'f64', ir: { kind: 'mathcall', name: 'hypotSpread', args: [input] } };
-      // `Math.min(...xs)`: a fold from the identity (`Infinity` for min) with the same pairwise
-      // JavaScript min/max (NaN wins, -0 is below +0), which is associative.
-      const variable = name => ({ kind: 'variable', name });
-      const callback = { type: 'f64', accumulator: '__tsr_extremum', element: '__tsr_item',
-        body: [{ kind: 'return', value: { kind: 'extremum', op: name, args: [variable('__tsr_extremum'), variable('__tsr_item')] } }] };
-      return { type: 'f64', ir: { kind: 'arraycallback', op: 'reduce', input, callback,
-        initial: numberIr('f64', name === 'min' ? 'Infinity' : '-Infinity') } };
+      return { type: 'f64', ir: spreadMathCall(name, mathSpread(node.arguments, locals)) };
     }
     if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
         && target.expression.text === 'Array' && builtin(target.expression) && target.name.text === 'isArray') {
@@ -10131,8 +10147,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     sticky: 'sticky', hasIndices: 'hasindices' };
   function stringProtocol(pattern, name) {
     if (!pattern || !STRING_PROTOCOLS.has(name)) return undefined;
+    return patternMember(pattern, WELL_KNOWN_KEYS.get(name));
+  }
+
+  function patternMember(pattern, key) {
+    const target = stripParens(pattern);
+    const ctor = (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && classBySymbol.get(targetSymbol(target));
+    if (ctor) return staticHook(ctor, key);
     const info = classAtValue(pattern);
-    const key = WELL_KNOWN_KEYS.get(name);
     return info && (info.members.get(key) ?? inheritedMember(info, key));
   }
 
@@ -10142,9 +10164,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const [pattern, extra] = node.arguments;
     const receiver = node.expression.expression;
     if (member.binding.generic || member.binding.rest || node.arguments.some(ts.isSpreadElement)) {
-      fail(node, 'a string pattern needs an instance method with fixed parameters');
+      fail(node, 'a string pattern needs a method with fixed parameters');
     }
-    const fn = dispatch(member, 'method');
+    const fn = member.static ? member.binding : dispatch(member, 'method');
     // A method may ignore arguments, but the caller still evaluates all of them.
     const bindings = [];
     const bind = arg => {
@@ -10155,12 +10177,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: value.type, ir: { kind: 'variable', name } };
     };
     const input = bind(receiver);
-    const object = bind(pattern);
+    if (member.static) {
+      // Await a dynamically imported class between the input and any extra argument.
+      const imported = afterImport(pattern, locals, undefined);
+      if (imported) bindings.push(imported);
+    }
+    const object = member.static ? undefined : bind(pattern);
     const values = [input];
     if (extra) values.push(fn.params.length >= 2 ? expression(extra, locals) : bind(extra));
     const args = callArguments(fn, node, values.slice(0, fn.params.length), locals);
-    const call = { kind: 'call', name: callName(fn, values.length), args: [object.ir, ...args] };
-    return { type: fn.result, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), call) };
+    // String.prototype.split always passes the limit, even when it is undefined.
+    const count = member.key === '@@split' ? 2 : values.length;
+    const call = { kind: 'call', name: callName(fn, count), args: object ? [object.ir, ...args] : args };
+    return { type: fn.result, patternCall: true, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), call) };
   }
 
   function regexpExpression(node, locals) {
@@ -12554,7 +12583,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isCallExpression(update)) {
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
-      if (!call.selectedCall && call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
+      if (!call.selectedCall && !call.patternCall && call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
           && !(call.ir.kind === 'dyn' && ['push', 'pop', 'parse'].includes(call.ir.op))
           && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall') {
@@ -15030,7 +15059,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         info.plainArraySpecies = true;
         continue;
       }
-      if ((STRING_PROTOCOLS.has(wellKnown) || ['dispose', 'asyncDispose'].includes(wellKnown))
+      if (STRING_PROTOCOLS.has(wellKnown) && !ts.isMethodDeclaration(member)) {
+        fail(member, `[Symbol.${wellKnown}] must be a method`);
+      }
+      if (['dispose', 'asyncDispose'].includes(wellKnown)
           && !(ts.isMethodDeclaration(member) && !staticKeyword)) {
         fail(member, `[Symbol.${wellKnown}] must be an instance method`);
       }
@@ -15295,8 +15327,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (key === '@@hasInstance') {
       const receiver = stripParens(node.expression);
       const info = (ts.isIdentifier(receiver) || ts.isPropertyAccessExpression(receiver)) && classBySymbol.get(targetSymbol(receiver));
-      return instanceHook(info);
+      return staticHook(info, key);
     }
+    if (key && STRING_PROTOCOLS.has(key.slice(2))) return patternMember(node.expression, key);
     if (key && key.startsWith('@@')) {
       const info = classAtValue(node.expression);
       return info && (info.members.get(key) ?? inheritedMember(info, key));
@@ -15639,9 +15672,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'bool', ir: { kind: 'bind', name: local, value: value.ir, then: check({ kind: 'variable', name: local }) } };
   }
 
-  function instanceHook(info) {
+  function staticHook(info, key) {
     for (let current = info; current; current = current.base) {
-      const hook = current.statics?.get('@@hasInstance');
+      const hook = current.statics?.get(key);
       if (hook) return hook;
     }
     return undefined;
@@ -15674,7 +15707,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
     // GetMethod on the right happens after evaluating the left operand.
     // TypeScript requires a boolean result and accepts one operand.
-    const method = instanceHook(info);
+    const method = staticHook(info, '@@hasInstance');
     const record = !info && safeValueType(typeAt(right));
     const hook = recordOf(record) && recordHook(record, Symbol.hasInstance);
     if (method || hook) {
