@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
+import { matchesNodeIn } from './support/host.mjs';
 
 // A union of primitives and one array type (`string | readonly string[]`) is an enum told
 // apart by `typeof` and `Array.isArray`, as JavaScript tells the values apart.
@@ -80,7 +81,8 @@ export function changed(): string { const xs = ['a']; const n = g(xs); xs.push('
 // `mtime`): `new Date(u)` by the member held, `u != 0` converting a string to a number (a Date
 // is never equal to a number), truthiness, `typeof` and `+date` as its time value.
 test('unions of primitives and a Date match JavaScript', async t => {
-  await compareStrings(t, `
+  // (`new Date(string)` may read local time: built with the host crates, in two time zones.)
+  await matchesNodeIn(t, `
 function stamp(m: Date | string | number | undefined): number {
   if (m != 0) return Math.floor(+new Date(m || 1700000000000) / 1000);
   return -1;
@@ -93,7 +95,7 @@ export function main(): string {
   return [String(stamp(0)), String(stamp(1700000123456)), String(stamp(d)), String(stamp('2020-01-02T03:04:05Z')),
     String(stamp('0')), String(stamp('')), String(stamp(undefined)), kind(d), kind('5'), kind(5), kind(''), kind(0)].join(',');
 }
-`, ['main']);
+`, [{ TZ: 'UTC' }, { TZ: 'America/New_York' }]);
 });
 
 // A union of a string and a typed array (`'' | Uint8Array`, from `com && strToU8(com)`): `&&`

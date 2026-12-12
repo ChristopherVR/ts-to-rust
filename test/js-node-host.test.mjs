@@ -101,7 +101,7 @@ test('host state of the machine that runs the program fails closed at load time'
     ['exports.x = Promise.resolve(1);', /the host function Promise\.resolve cannot run at load time/u],
     ['exports.x = new Map();', /the host function Map cannot run at load time/u],
     ['exports.x = Function("return this")();', /Function\(\) compiles source text at run time/u],
-    ['exports.x = new Uint8Array(2).buffer;', /the member buffer of a host Uint8Array is unsupported/u],
+    ['exports.x = new DataView(new ArrayBuffer(2)).getUint8;', /the member getUint8 of a host DataView is unsupported/u],
   ];
   for (const [line, message] of cases) {
     const root = project(t, { bad: { 'package.json': manifest('bad'), 'index.js': `'use strict';\n${line}\n` } });

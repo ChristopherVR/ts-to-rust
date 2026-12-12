@@ -789,6 +789,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function recordType(type) {
     if (pendingRecords.has(type)) {
+      // A namespace that holds itself (`path.posix` of `node:path`) is no record.
+      if (type.symbol && type.symbol.flags & ts.SymbolFlags.ValueModule) return undefined;
       // A field holding a record of the type being built: it refers to the record by name.
       const pending = pendingRecords.get(type);
       pending.name ??= recordName(type);

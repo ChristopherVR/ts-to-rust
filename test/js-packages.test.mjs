@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { runRust } from './support/host.mjs';
 
 const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const fixtures = fileURLToPath(new URL('./fixtures/js-packages/', import.meta.url));
@@ -72,6 +73,14 @@ async function matchesNode(t, packages, source, flags) {
   const names = Object.keys(js);
   const lines = names.map(name => String(js[name]()));
   success(compile(...flags));
+  // A program that needs host crates (local time, for one) builds with Cargo.
+  const deps = join(root, 'generated.deps.toml');
+  if (existsSync(deps)) {
+    const crates = readFileSync(deps, 'utf8').split('[dependencies]\n')[1].trim().split('\n').filter(Boolean);
+    const output = success(runRust(readFileSync(join(root, 'generated.rs'), 'utf8'), crates, names, root));
+    assert.deepEqual(output.split(/\r?\n/u), names.map((name, index) => `${name}: ${lines[index]}`));
+    return readFileSync(join(root, 'generated.rs'), 'utf8');
+  }
   write('main.rs', [
     '#[allow(dead_code, unused_imports)]',
     'mod generated;',
@@ -743,14 +752,19 @@ test('typed arrays, ArrayBuffers and text codecs evaluate at load time as in Nod
   const real = require(join(root, 'node_modules', 'tables', 'index.js'));
   const value = key => exported.props.get(key).value;
   for (const key of ['base', 'reverse', 'crc', 'wrap', 'floats', 'copy', 'sorted', 'mapped', 'sum', 'text', 'tds', 'encoded', 'decoded']) {
-    assert.equal(materialize(value(key), heap).text, materialize(real[key], heap).text, key);
+    // (Node's typed arrays are written as the literals of their elements.)
+    const item = real[key];
+    const expected = !ArrayBuffer.isView(item) ? materialize(item, heap).text
+      : item.every(x => Object.is(x, 0)) ? `new ${item.constructor.name}(${item.length})`
+        : `new ${item.constructor.name}([${Array.from(item, x => materialize(x, heap).text).join(', ')}])`;
+    assert.equal(materialize(value(key), heap).text, expected, key);
   }
   assert.match(materialize(value('base'), heap).text, /^new Uint16Array\(\[3, 4, 5, 7, 9, 13, 17, 258, 33\]\)$/u);
   assert.equal(materialize(value('te'), heap).text, 'new TextEncoder()');
   assert.equal(materialize(value('td'), heap).text, 'new TextDecoder()');
   assert.equal(materialize(value('strict'), heap).text, 'new TextDecoder("utf-16le", { fatal: true })');
   assert.equal(materialize(value('window'), heap).error, 'a typed array sharing its buffer');
-  assert.equal(value('mt').nodeBuiltin, 'queueMicrotask');
+  assert.equal(value('mt').hostGlobal, 'queueMicrotask');
   assert.deepEqual(value('holes'), real.holes);
   assert.equal(materialize(value('holes'), heap).error, 'an array with holes');
 });
