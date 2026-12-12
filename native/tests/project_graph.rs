@@ -3837,3 +3837,79 @@ fn global_recovery_does_not_hide_unrelated_syntax_errors() {
         assert_eq!(report["sources"][0]["status"], "syntax-error", "{source}");
     }
 }
+
+#[test]
+fn native_literal_string_result_checks_branches_and_emits_utf16() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function classify(tag: number): 'left' | 'A𝄞Z' | '\uD800' {
+                if (tag === 0) return 'left';
+                return tag === 1 ? 'A𝄞Z' : '\uD800';
+            }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            assert_eq!(classify(0.0), [108, 101, 102, 116]);
+            assert_eq!(classify(1.0), [65, 0xd834, 0xdd1e, 90]);
+            assert_eq!(classify(2.0), [0xd800]);
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_literal_string_result_does_not_widen_unproven_returns() {
+    for (annotation, expression, diagnostic) in [
+        ("'yes' | 'no'", "'maybe'", "return is not proven"),
+        (
+            "'yes' | 'no'",
+            "flag ? 'yes' : 'maybe'",
+            "return is not proven",
+        ),
+        ("'yes' | 'no'", "value", "return is not proven"),
+        ("'yes' | 42", "'yes'", "string literal"),
+        ("'yes' | string", "'yes'", "string literal"),
+    ] {
+        let source = format!(
+            "export function f(flag: boolean, value: string): {annotation} {{ return {expression}; }}"
+        );
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", &source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

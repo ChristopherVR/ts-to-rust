@@ -467,7 +467,7 @@ pub(super) fn lower(
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok((
-                *result,
+                result.ty,
                 json!({"kind": "call", "name": binding.ir_name, "args": values}),
             ))
         }

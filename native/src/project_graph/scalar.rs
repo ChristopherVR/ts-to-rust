@@ -42,8 +42,80 @@ enum Shape {
     Decoder(decoders::Decoder),
     Function {
         params: Vec<(String, Ty)>,
-        result: Ty,
+        result: ReturnType,
     },
+}
+
+#[derive(Clone)]
+struct ReturnType {
+    ty: Ty,
+    text_literals: Option<BTreeSet<Vec<u16>>>,
+}
+
+impl ReturnType {
+    fn parse(node: Node<'_>, source: &str) -> Result<Self> {
+        let inner = single_child(node)?;
+        if inner.kind() != "union_type" {
+            return Ok(Self {
+                ty: annotation(node, source)?,
+                text_literals: None,
+            });
+        }
+        let mut literals = BTreeSet::new();
+        let mut arms = vec![inner];
+        let mut count = 0;
+        while let Some(arm) = arms.pop() {
+            count += 1;
+            if count > 256 {
+                return fail(node, "native scalar return union limit exceeded");
+            }
+            match arm.kind() {
+                "union_type" => arms.extend(children(arm).into_iter().rev()),
+                "literal_type" => {
+                    let literal = single_child(arm)?;
+                    if literal.kind() != "string" {
+                        return fail(arm, "return union must have only string literal members");
+                    }
+                    literals.insert(string_units(literal, source)?);
+                }
+                _ => return fail(arm, "return union must have only string literal members"),
+            }
+        }
+        Ok(Self {
+            ty: Ty::Text,
+            text_literals: Some(literals),
+        })
+    }
+
+    fn check(&self, node: Node<'_>, actual: Ty, value: &Value) -> Result<()> {
+        if actual != self.ty {
+            return fail(
+                node,
+                "return expression does not match its scalar annotation",
+            );
+        }
+        if let Some(literals) = &self.text_literals
+            && !is_text_union_member(value, literals)
+        {
+            return fail(
+                node,
+                "return is not proven to be a member of its string literal union",
+            );
+        }
+        Ok(())
+    }
+}
+
+fn is_text_union_member(value: &Value, literals: &BTreeSet<Vec<u16>>) -> bool {
+    match value["kind"].as_str() {
+        Some("textliteral") => serde_json::from_value::<Vec<u16>>(value["units"].clone())
+            .is_ok_and(|units| literals.contains(&units)),
+        Some("conditional") => {
+            is_text_union_member(&value["yes"], literals)
+                && is_text_union_member(&value["no"], literals)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -494,7 +566,7 @@ impl Frontend<'_> {
                     }
                     let block = field(declaration.node, "body")?;
                     let mut body =
-                        FunctionBody::new(source, &imported, *result).lower(block, &mut locals)?;
+                        FunctionBody::new(source, &imported, result).lower(block, &mut locals)?;
                     let referenced: BTreeSet<String> =
                         references(&body).into_iter().map(str::to_owned).collect();
                     for parameter in &mut ir_params {
@@ -505,7 +577,7 @@ impl Frontend<'_> {
                         }
                     }
                     mark_unused_locals(&mut body, &referenced);
-                    json!({"kind": "function", "name": symbol.ir_name, "params": ir_params, "result": result.name(),
+                    json!({"kind": "function", "name": symbol.ir_name, "params": ir_params, "result": result.ty.name(),
                         "body": body, "exported": exported})
                 }
             };
@@ -561,7 +633,7 @@ impl Frontend<'_> {
                     .map(|param| json!({"kind":"variable", "name":param["name"]}))
                     .collect();
                 let call = json!({"kind":"call", "name":symbol.ir_name, "args":args});
-                json!({"kind":"function", "name":name, "params":params, "result":result.name(),
+                json!({"kind":"function", "name":name, "params":params, "result":result.ty.name(),
                     "body":[{"kind":"return","value":call}], "exported":true})
             }
             Shape::Decoder(_) => return Err("decoder bindings cannot be exported".into()),
@@ -623,14 +695,14 @@ fn mark_unused_locals(body: &mut [Value], referenced: &BTreeSet<String>) {
 struct FunctionBody<'a> {
     source: &'a str,
     globals: &'a Symbols,
-    result: Ty,
+    result: &'a ReturnType,
     locals: usize,
     counters: BTreeSet<String>,
     updated: BTreeSet<String>,
 }
 
 impl<'a> FunctionBody<'a> {
-    fn new(source: &'a str, globals: &'a Symbols, result: Ty) -> Self {
+    fn new(source: &'a str, globals: &'a Symbols, result: &'a ReturnType) -> Self {
         Self {
             source,
             globals,
@@ -643,14 +715,7 @@ impl<'a> FunctionBody<'a> {
 
     fn lower(mut self, block: Node<'_>, locals: &mut Symbols) -> Result<Vec<Value>> {
         if block.kind() != "statement_block" {
-            let (actual, value) = self.expression(block, locals)?;
-            if actual != self.result {
-                return fail(
-                    block,
-                    "return expression does not match its scalar annotation",
-                );
-            }
-            return Ok(vec![json!({"kind": "return", "value": value})]);
+            return Ok(vec![self.return_value(block, locals)?]);
         }
         let items = children(block);
         if !items
@@ -673,6 +738,12 @@ impl<'a> FunctionBody<'a> {
         expressions::lower(node, self.source, locals, self.globals, 0)
     }
 
+    fn return_value(&self, node: Node<'_>, locals: &Symbols) -> Result<Value> {
+        let (actual, value) = self.expression(node, locals)?;
+        self.result.check(node, actual, &value)?;
+        Ok(json!({"kind": "return", "value": value}))
+    }
+
     fn statements(
         &mut self,
         items: Vec<Node<'_>>,
@@ -690,13 +761,9 @@ impl<'a> FunctionBody<'a> {
                 return fail(statement, "native scalar block statement limit exceeded");
             }
             match statement.kind() {
-                "return_statement" => body.push(lower_return(
-                    statement,
-                    self.source,
-                    locals,
-                    self.globals,
-                    self.result,
-                )?),
+                "return_statement" => {
+                    body.push(self.return_value(single_child(statement)?, locals)?)
+                }
                 "if_statement" | "while_statement" => {
                     let is_if = statement.kind() == "if_statement";
                     let condition = field(statement, "condition")?;
@@ -893,28 +960,6 @@ fn byte_binding_pattern(pattern: Node<'_>) -> Result<Vec<Node<'_>>> {
     Ok(result)
 }
 
-fn lower_return(
-    statement: Node<'_>,
-    source: &str,
-    locals: &Symbols,
-    globals: &Symbols,
-    result: Ty,
-) -> Result<Value> {
-    if statement.kind() != "return_statement" {
-        return fail(statement, "guarded branch must contain only a return");
-    }
-
-    let value = single_child(statement)?;
-    let lowered = expressions::lower(value, source, locals, globals, 0)?;
-    if lowered.0 != result {
-        return fail(
-            value,
-            "return expression does not match its scalar annotation",
-        );
-    }
-    Ok(json!({"kind": "return", "value": lowered.1}))
-}
-
 fn parse_declaration<'a>(
     node: Node<'a>,
     source: &str,
@@ -987,8 +1032,8 @@ fn function_declaration<'a>(
             "async and generic functions are outside the native scalar boundary",
         );
     }
-    let result = annotation(field(node, "return_type")?, source)?;
-    if matches!(result, Ty::Bytes | Ty::DataView) {
+    let result = ReturnType::parse(field(node, "return_type")?, source)?;
+    if matches!(result.ty, Ty::Bytes | Ty::DataView) {
         return fail(
             node,
             "returning byte views needs explicit ownership semantics",
