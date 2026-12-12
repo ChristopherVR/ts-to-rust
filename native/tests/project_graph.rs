@@ -4604,3 +4604,82 @@ fn native_defaults_positional_boolean_parameters() {
     "#),
     );
 }
+
+#[test]
+fn native_projects_private_stateless_module_regex_tests() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            const PREFIX = /^(?:[A-Z]|\u{1D11E})/u;
+            const SUFFIX = /end$/i;
+            export function sample(text: string): boolean {
+                return PREFIX.test(text) && SUFFIX.test(text);
+            }
+        "#,
+        ),
+    ]);
+    let result = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let rust = String::from_utf8(result.stdout).unwrap();
+    run_rust_probe(
+        &fixture,
+        &(rust
+            + r#"
+        fn main() {
+            for _ in 0..2 {
+                assert!(sample(vec![65, 101, 78, 100]));
+                assert!(sample(vec![0xd834, 0xdd1e, 101, 110, 100]));
+                assert!(!sample(vec![97, 101, 110, 100]));
+                assert!(!sample(vec![0xd834, 101, 110, 100]));
+            }
+        }
+    "#),
+    );
+    for (source, message) in [
+        (
+            "const R = /a/g; export function check(v: string): boolean { return R.test(v); }",
+            "global or sticky",
+        ),
+        (
+            "const R = /a/y; export function check(v: string): boolean { return R.test(v); }",
+            "global or sticky",
+        ),
+        ("export const R = /a/;", "private and inferred"),
+        ("const R = /a/; export { R };", "cannot be exported"),
+        (
+            "const R = /a/; export function check(R: string): boolean { return R.test('a'); }",
+            "only direct calls",
+        ),
+        (
+            "const R = /a/; export function check(v: number): boolean { return R.test(v); }",
+            "requires a typed string",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let result = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{source}");
+        assert!(result.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(message),
+            "{source}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}

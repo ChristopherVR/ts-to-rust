@@ -42,6 +42,7 @@ enum Shape {
     TypeOnly,
     Value(Option<Ty>),
     Decoder(decoders::Decoder),
+    RegexTest(Value),
     Function {
         params: Vec<Parameter>,
         result: ReturnType,
@@ -580,7 +581,7 @@ impl Frontend<'_> {
             };
             if matches!(
                 declaration.shape,
-                Shape::Function { .. } | Shape::Decoder(_)
+                Shape::Function { .. } | Shape::Decoder(_) | Shape::RegexTest(_)
             ) {
                 insert(
                     &mut imported,
@@ -599,7 +600,7 @@ impl Frontend<'_> {
                 .ok_or("missing registered declaration")?;
             let exported = declaration.public && dependency_id.is_none();
             let ir = match &symbol.shape {
-                Shape::Decoder(_) | Shape::TypeOnly => continue,
+                Shape::Decoder(_) | Shape::RegexTest(_) | Shape::TypeOnly => continue,
                 Shape::Value(_) => {
                     let value = self
                         .constants
@@ -655,6 +656,9 @@ impl Frontend<'_> {
         for (public, symbol, node) in forwarded {
             match symbol.shape {
                 Shape::Decoder(_) => return fail(node, "decoder bindings cannot be exported"),
+                Shape::RegexTest(_) => {
+                    return fail(node, "regular expression bindings cannot be exported");
+                }
                 Shape::TypeOnly => {
                     return fail(node, "type-only bindings cannot be exported as values");
                 }
@@ -704,6 +708,9 @@ impl Frontend<'_> {
                     "body":[{"kind":"return","value":call}], "exported":true})
             }
             Shape::Decoder(_) => return Err("decoder bindings cannot be exported".into()),
+            Shape::RegexTest(_) => {
+                return Err("regular expression bindings cannot be exported".into());
+            }
             Shape::TypeOnly => return Err("type-only bindings cannot be exported as values".into()),
         })
     }
@@ -1070,6 +1077,14 @@ fn parse_declaration<'a>(
                                 );
                             }
                             Shape::Decoder(decoders::parse(value, source)?)
+                        } else if value.kind() == "regex" {
+                            if public || ty.is_some() {
+                                return fail(
+                                    value,
+                                    "regular expression bindings must be private and inferred",
+                                );
+                            }
+                            Shape::RegexTest(regex::private_test_literal(value, source)?)
                         } else {
                             Shape::Value(ty)
                         },

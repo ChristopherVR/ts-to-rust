@@ -203,11 +203,24 @@ pub(super) fn lower(
                 let data_view_read = dataview_numeric_read(method);
                 let direct =
                     children(target) == [receiver, property] && !super::has_token(target, "?.");
-                if method == "test" && receiver.kind() == "regex" {
+                let test_regex = if method != "test" {
+                    None
+                } else if receiver.kind() == "regex" {
+                    Some(super::regex::literal(receiver, source)?)
+                } else if receiver.kind() == "identifier"
+                    && let Some(binding) = locals
+                        .get(receiver_name)
+                        .or_else(|| globals.get(receiver_name))
+                    && let Shape::RegexTest(regex) = &binding.shape
+                {
+                    Some(regex.clone())
+                } else {
+                    None
+                };
+                if let Some(regex) = test_regex {
                     if !direct {
                         return fail(target, "expected a direct regular expression test call");
                     }
-                    let regex = super::regex::literal(receiver, source)?;
                     let input_node = single_child(args_node)?;
                     let (ty, input) = visit(input_node)?;
                     if ty != Ty::Text {
