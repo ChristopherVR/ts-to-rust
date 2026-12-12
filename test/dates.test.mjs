@@ -117,6 +117,44 @@ export function regional(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+test('Buddhist, ROC and Japanese calendar dates match Node across the Julian cutover and eras', async t => {
+  const boundaries = ['-000543-01-01', '0000-03-01', '0645-04-01', '0650-02-18', '1500-03-10',
+    '1582-10-15', '1868-10-23', '1912-01-01', '1912-07-30', '1926-12-25', '1989-01-08', '2019-05-01'];
+  const instants = boundaries.flatMap(date => [Date.parse(date) - 1, Date.parse(date)]);
+  await matchesNodeIn(t, `
+export function eras(): string {
+  const out: string[] = [];
+  for (const t of [-8.64e15, ${instants.join(', ')}, 0, Date.UTC(2024, 1, 29), Date.UTC(2118, 0), 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(d.toLocaleDateString('th-TH', { timeZone: 'UTC', dateStyle: 'full' }),
+      d.toLocaleString('th-TH-u-nu-thai', { timeZone: 'UTC', dateStyle: 'short', timeStyle: 'short' }),
+      d.toLocaleDateString('ar-EG', { calendar: 'buddhist', timeZone: 'UTC', year: '2-digit', era: 'short' }),
+      d.toLocaleDateString('zh-TW-u-ca-roc', { timeZone: 'UTC', dateStyle: 'long' }),
+      d.toLocaleDateString('en', { calendar: 'roc', timeZone: 'UTC', year: '2-digit', era: 'short' }),
+      d.toLocaleDateString('ja-JP-u-ca-japanese', { timeZone: 'UTC', dateStyle: 'long' }),
+      d.toLocaleDateString('ja-JP', { calendar: 'japanese', timeZone: 'UTC' }),
+      d.toLocaleDateString('en-US-u-ca-japanese', { timeZone: 'UTC', dateStyle: 'full' }));
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
+test('Japanese and ROC era transitions follow local midnight in the requested zone', async t => {
+  await matchesNodeIn(t, `
+export function midnight(): string {
+  const out: string[] = [];
+  for (const t of [Date.UTC(1911, 11, 31, 16), Date.UTC(1989, 0, 7, 15), Date.UTC(2019, 3, 30, 15), Date.UTC(2019, 4, 1, 4)]) {
+    for (const delta of [-1, 0]) {
+      const d = new Date(t + delta);
+      out.push(d.toLocaleString('ja-JP-u-ca-japanese', { timeZone: 'Asia/Tokyo', dateStyle: 'full', timeStyle: 'medium' }),
+        d.toLocaleDateString('en', { calendar: 'japanese', dateStyle: 'short' }),
+        d.toLocaleString('zh-TW', { calendar: 'roc', timeZone: '+08', dateStyle: 'short', timeStyle: 'short' }));
+    }
+  }
+  return out.join('|');
+}`, [{ TZ: 'Asia/Tokyo' }, { TZ: 'America/New_York' }]);
+});
+
 test('Date numbering systems preserve native digits, localized text, widths and era years', async t => {
   const locales = ['ar', 'ar-AE', 'ar-EG', 'ar-MA', 'bn', 'bn-IN', 'bn-BD', 'hi', 'hi-IN', 'en-IN',
     'hi-IN-u-nu-deva', 'en-US-u-hc-h23-nu-arab', 'zh-CN-u-nu-hanidec', 'en-GB-u-nu-mathsans'];
@@ -365,8 +403,8 @@ test('Date operations requiring other locales or options fail at conversion', as
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
     ['default Persian calendar', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR"); }', /Unsupported Date calendar/u],
-    ['default Buddhist calendar', 'export function f(d: Date): string { return d.toLocaleDateString("th-TH"); }', /Unsupported Date calendar/u],
-    ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP-u-ca-japanese"); }', /Unsupported Date calendar/u],
+    ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-hebrew"); }', /Unsupported Date calendar/u],
+    ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "chinese" }); }', /Unsupported Date calendar/u],
     ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],
     ['unavailable locale', 'export function f(d: Date): string { return d.toLocaleString(["zz-ZZ"]); }', /Unsupported Date locale/u],
     ['empty list', 'export function f(d: Date): string { return d.toLocaleString([]); }', /literal locale/u],

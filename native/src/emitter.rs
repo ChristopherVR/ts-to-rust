@@ -4627,6 +4627,18 @@ impl<'m> Emitter<'m> {
                     || format!("{module}::LATIN_DIGITS"),
                     |digits| format!("&{digits:?}"),
                 );
+                let calendar = if let Some(calendar) = &format.calendar {
+                    let eras = &calendar.eras;
+                    if eras.is_empty() || eras.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+                        return invalid("Date calendar needs an ordered list of eras");
+                    }
+                    format!(
+                        "::core::option::Option::Some(&{module}::Calendar {{ eras: &{eras:?}, negative: {:?}, first: {:?} }})",
+                        calendar.negative, calendar.first
+                    )
+                } else {
+                    "::core::option::Option::None".to_owned()
+                };
                 let to_zone = match &format.zone {
                     DateZone::Local => format!("{LOCAL}::local"),
                     DateZone::Fixed { minutes: 0 } => "::core::convert::identity".to_owned(),
@@ -4670,7 +4682,9 @@ impl<'m> Emitter<'m> {
                     .join(", ");
                 (
                     Scalar::Text,
-                    format!("{module}::format_locale({time}, {to_zone}, &[{parts}], {digits})"),
+                    format!(
+                        "{module}::format_locale({time}, {to_zone}, &[{parts}], {digits}, {calendar})"
+                    ),
                 )
             }
             D::NewLocal => (
@@ -5346,6 +5360,7 @@ impl<'m> Emitter<'m> {
             (true, _)
                 if member.union_object_element().is_some()
                     || member.is_class()
+                    || member == Scalar::bigint()
                     || member.func_signature().is_some()
                     || member.promised().is_some()
                     || member == Scalar::host(crate::types::Host::Buffer)
@@ -5421,6 +5436,8 @@ impl<'m> Emitter<'m> {
                             Scalar::F64 => "a number",
                             Scalar::Bool => "a boolean",
                             Scalar::Text => "a string",
+                            _ if ty == Scalar::bigint() => "a bigint",
+                            _ if ty == Scalar::symbol() => "a symbol",
                             _ if ty.promised().is_some() => "a promise",
                             _ if ty.func_signature().is_some() => "a function",
                             _ if ty.is_class() => "an object",
@@ -5486,6 +5503,7 @@ impl<'m> Emitter<'m> {
                     Scalar::F64 => format!("self::{module}::truthy({})", take(name, member)),
                     Scalar::Bool => take(name, member),
                     Scalar::Text => format!("!{name}.is_empty()"),
+                    _ if member == Scalar::bigint() => format!("!{name}.is_zero()"),
                     // An array is an object: always truthy.
                     _ => "true".to_owned(),
                 });
@@ -9687,11 +9705,47 @@ fn union_module(output: &str) -> String {
                 format!("            (Self::{variant}(a), Self::{variant}(b)) => a == b,\n")
             })
             .collect();
+        // A closure union holds the original bigint, symbol and class handles.
+        // Use type parameters so the generated program only links the helpers
+        // for types it actually mentions.
+        if output.contains("OrFunction") || output.contains("__tsr_union::FunctionOr") {
+            for extra in 0..8_usize {
+                let mut parts = members.clone();
+                let mut params = Vec::new();
+                for (bit, variant, parameter) in [
+                    (1, "BigInt", "I"),
+                    (2, "Symbol", "S"),
+                    (0, "Function", "F"),
+                    (4, "Object", "O"),
+                ] {
+                    if bit == 0 || extra & bit != 0 {
+                        parts.push((variant, parameter));
+                        params.push(parameter);
+                    }
+                }
+                let mixed = parts
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join("Or");
+                if !output.contains(&format!("__tsr_union::{mixed}<"))
+                    && !output.contains(&format!("__tsr_union::{mixed}::"))
+                {
+                    continue;
+                }
+                let params = params.join(", ");
+                let fields: String = parts
+                    .iter()
+                    .map(|(variant, ty)| format!("        {variant}({ty}),\n"))
+                    .collect();
+                module.push_str(&format!(
+                    "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {mixed}<{params}> {{\n{fields}    }}\n"
+                ));
+            }
+        }
         // Buffers and class handles have identity. Owned vectors never compare by
         // contents. In mixed unions Array holds typed elements and List ordinary ones.
         for (suffix, params, bounds) in [
-            ("Function", "F", "F: PartialEq"),
-            ("FunctionOrObject", "F, O", "F: PartialEq, O: PartialEq"),
             ("Buffer", "B", "B: PartialEq"),
             ("BufferOrArray", "B, A", "B: PartialEq, A"),
             ("BufferOrList", "B, T", "B: PartialEq, T"),
@@ -9715,7 +9769,6 @@ fn union_module(output: &str) -> String {
             let mut equal = equal.clone();
             for variant in suffix.split("Or") {
                 let ty = match variant {
-                    "Function" => "F",
                     "Buffer" => "B",
                     "Array" => "::std::vec::Vec<A>",
                     "List" => "::std::vec::Vec<T>",
@@ -9723,7 +9776,7 @@ fn union_module(output: &str) -> String {
                     _ => unreachable!(),
                 };
                 variants.push_str(&format!("        {variant}({ty}),\n"));
-                if matches!(variant, "Buffer" | "Function" | "Object") {
+                if matches!(variant, "Buffer" | "Object") {
                     equal.push_str(&format!(
                         "                (Self::{variant}(a), Self::{variant}(b)) => a == b,\n"
                     ));
@@ -10275,6 +10328,7 @@ fn loop_control(body: &[Stmt], target: fn(&Stmt) -> bool) -> bool {
             body,
             handler,
             finally,
+            ..
         } => {
             loop_control(body, target)
                 || handler
@@ -10321,6 +10375,7 @@ fn jumps_to(body: &[Stmt], label: &str, is_break: bool) -> bool {
             body,
             handler,
             finally,
+            ..
         } => {
             jumps_to(body, label, is_break)
                 || handler

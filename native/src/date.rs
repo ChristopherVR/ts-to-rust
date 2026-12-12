@@ -263,21 +263,62 @@ pub mod __tsr_date {
         out.push(digits[(value % 10) as usize]);
     }
 
-    pub fn format_locale(instant: f64, to_zone: fn(f64) -> f64, parts: &[Part], digits: &[char; 10]) -> Vec<u16> {
+    pub struct Calendar {
+        pub eras: &'static [(i32, i32, bool, &'static str)],
+        pub negative: &'static str,
+        pub first: &'static str,
+    }
+
+    // ICU's Buddhist, ROC and Japanese calendars switch to Gregorian dates
+    // on 1582-10-15. Count four-year Julian cycles from March 1 of year 0.
+    fn julian_date(days: i64) -> (i64, i64, i64) {
+        let n = days + 719_470;
+        let cycle_day = n.rem_euclid(1461);
+        let year_in_cycle = (cycle_day / 365).min(3);
+        let year = n.div_euclid(1461) * 4 + year_in_cycle;
+        let day = cycle_day - 365 * year_in_cycle;
+        let month = (5 * day + 2) / 153;
+        (year + i64::from(month >= 10), (month + 2) % 12, day - (153 * month + 2) / 5 + 1)
+    }
+
+    pub fn format_locale(instant: f64, to_zone: fn(f64) -> f64, parts: &[Part], digits: &[char; 10], calendar: Option<&Calendar>) -> Vec<u16> {
         if instant.is_nan() {
             return "Invalid Date".encode_utf16().collect();
         }
         let time = to_zone(instant);
-        let [year, month, day, hour, minute, second, ms, weekday] =
+        let [mut year, mut month, mut day, hour, minute, second, ms, weekday] =
             Date::fields_at(time).map(|n| n as i64);
-        // ISO year 0 is 1 BC, ISO year -1 is 2 BC.
-        let era_year = if year > 0 { year } else { 1 - year };
+        let (era_year, era) = if let Some(calendar) = calendar {
+            let days = (time as i64).div_euclid(86_400_000);
+            if days < -141_427 {
+                (year, month, day) = julian_date(days);
+            }
+            let index = calendar.eras.partition_point(|era| i64::from(era.0) <= days).saturating_sub(1);
+            let (_, origin, reverse, name) = calendar.eras[index];
+            let delta = year - i64::from(origin);
+            (if reverse { -delta } else { delta }, Some(name))
+        } else {
+            // ISO year 0 is 1 BC, ISO year -1 is 2 BC.
+            (if year > 0 { year } else { 1 - year }, None)
+        };
         let mut out = String::new();
         for part in parts {
             let mut number = |n: i64, two| decimal(&mut out, digits, n, if two { 2 } else { 1 });
             match *part {
                 Part::Literal(text) => out.push_str(text),
-                Part::Year(two) => number(if two { era_year % 100 } else { era_year }, two),
+                Part::Year(two) => {
+                    if let Some(calendar) = calendar {
+                        if era_year == 1 && !calendar.first.is_empty() {
+                            out.push_str(calendar.first);
+                            continue;
+                        }
+                        if era_year < 0 {
+                            out.push_str(calendar.negative);
+                        }
+                    }
+                    let n = era_year.abs();
+                    decimal(&mut out, digits, if two { n % 100 } else { n }, if two { 2 } else { 1 });
+                }
                 Part::Month(two) => number(month + 1, two),
                 Part::Day(two) => number(day, two),
                 Part::H11(two) => number(hour % 12, two),
@@ -320,7 +361,7 @@ pub mod __tsr_date {
                     }
                     out.push_str(suffix);
                 }
-                Part::Era(names) => out.push_str(names[usize::from(year > 0)]),
+                Part::Era(names) => out.push_str(era.unwrap_or(names[usize::from(year > 0)])),
             }
         }
         out.encode_utf16().collect()

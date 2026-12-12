@@ -357,6 +357,7 @@ impl<'a> Effects<'a> {
                     body,
                     handler,
                     finally,
+                    ..
                 } => {
                     self.has_try = true;
                     self.throws = true;

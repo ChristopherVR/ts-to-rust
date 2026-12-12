@@ -93,6 +93,35 @@ A non-null assertion (`xs[i]!`, `bytes[i]!`) unwraps; where JavaScript would con
 
 Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)` of an optional string, number or boolean gives `"undefined"` when the value is missing.
 
+## Resource disposal
+
+With the TypeScript `ESNext.Disposable` library, use a local `using` declaration to run a class’s zero-argument `[Symbol.dispose]()` method when control leaves the enclosing block. In an async function, `await using` calls `[Symbol.asyncDispose]()` and waits for its `Promise<void>`. You can also call either method directly.
+
+~~~ts
+class Log { text = ''; }
+class Entry {
+  constructor(public log: Log, public label: string) {}
+  [Symbol.dispose](): void {
+    const log = this.log;
+    log.text += this.label;
+  }
+}
+export function example(): string {
+  const log = new Log();
+  {
+    using first = new Entry(log, 'a');
+    using second = new Entry(log, 'b');
+  }
+  return log.text; // 'ba'
+}
+~~~
+
+Resources are acquired once, from left to right, and disposed in reverse order. Cleanup runs on normal completion, `return`, `break`, `continue` and exceptions. If an initializer throws, previously acquired resources still get disposed. A return expression runs before cleanup. Inherited methods and overrides dispatch on the acquired instance.
+
+A cleanup failure propagates to the enclosing handler. If cleanup fails while another exception is pending, the handler sees a `SuppressedError` with Node’s name and message. Access to its nested `error` and `suppressed` values is unsupported.
+
+Synchronous `using` skips null and undefined resources. `await using` requires a non-nullable class instance with its own or inherited async disposer. Async fallback to a synchronous method, module-level declarations, loop-header declarations and arbitrary structural disposable objects are outside this subset.
+
 ## Symbols
 
 `symbol` values are ids from a counter, compared by identity: `Symbol()` and `Symbol(description)` (the description converted with ToString; a module constant is created once), `===`, `typeof` (`"symbol"`).
@@ -111,6 +140,7 @@ Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)`
 - For a key computed at run time, use a [symbol dictionary](records.md#dictionaries), such as `const items: Record<symbol, string> = {}; items[Symbol.for(name)] = value;`. The registry accepts computed strings and `Symbol.keyFor` retrieves the registered name.
 - A fresh function-local `Symbol()` can key a record created in that call. Declare both constants directly in the function body and access the literal through its own binding, as in `const key = Symbol(); const item = { [key]: 1 }; return item[key];`.
 - `[Symbol.iterator]()` and `[Symbol.asyncIterator]()` methods of classes make them iterable (see [Generators and iteration](generators.md)).
+- `[Symbol.dispose]()` and `[Symbol.asyncDispose]()` let classes participate in [resource disposal](#resource-disposal) through `using` and `await using`.
 - `[Symbol.match]`, `[Symbol.search]`, `[Symbol.replace]` and `[Symbol.split]` methods let a class [act as a string pattern](strings.md#custom-string-patterns).
 - Class members that decide how an instance converts, as in JavaScript (ToPrimitive):
   - `[Symbol.toPrimitive](hint: string)`, called with `"string"` by `String(x)` and template literals, `"number"` by `Number(x)`, and `"default"` when the instance is an operand of `+` with a string;

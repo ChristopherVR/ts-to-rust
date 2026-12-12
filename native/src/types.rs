@@ -487,13 +487,18 @@ impl Scalar {
             .chain(typed)
             .filter(|member| members.contains(member))
             .collect();
-        let mut rest = members.iter().filter(|member| !ordered.contains(member));
         // An owned closure and an optional class handle may both be held by
         // the same union, e.g. a then getter returning a function or an object.
         if let Some(function) = members.iter().find(|ty| ty.func_signature().is_some()) {
+            for extra in [Self::bigint(), Self::symbol()] {
+                if members.contains(&extra) {
+                    ordered.push(extra);
+                }
+            }
+            let mut rest = members.iter().filter(|member| !ordered.contains(member));
             if ordered
                 .iter()
-                .any(|ty| !matches!(*ty, Self::F64 | Self::Bool | Self::Text))
+                .any(|ty| *ty == date || *ty == buffer || ty.typed().is_some())
                 || rest.next() != Some(function)
             {
                 return None;
@@ -506,6 +511,7 @@ impl Scalar {
             ordered.extend(object);
             return (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
         }
+        let mut rest = members.iter().filter(|member| !ordered.contains(member));
         if let Some(&last) = rest.next() {
             if rest.next().is_some() || members.contains(&date) {
                 return None;
@@ -568,6 +574,8 @@ impl Scalar {
             Self::F64 => Some("Number"),
             Self::Bool => Some("Boolean"),
             Self::Text => Some("String"),
+            _ if member == Self::bigint() => Some("BigInt"),
+            _ if member == Self::symbol() => Some("Symbol"),
             _ if member == Self::date() => Some("Date"),
             _ if member == Self::host(Host::Buffer) => Some("Buffer"),
             _ if member.element().is_some()
@@ -1201,6 +1209,11 @@ impl fmt::Display for Scalar {
                     .iter()
                     .find(|member| member.func_signature().is_some())
                 {
+                    for extra in [Self::bigint(), Self::symbol()] {
+                        if members.contains(&extra) {
+                            params.push(extra.to_string());
+                        }
+                    }
                     params.push(function.to_string());
                 }
                 if let Some(last) = members.last() {

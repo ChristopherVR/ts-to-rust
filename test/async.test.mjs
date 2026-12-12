@@ -983,6 +983,11 @@ export async function alternatives(): Promise<string> {
   const item = new Alternatives(log, 0);
   for (let i = 0; i <= 4; i++) {
     item.mode = i;
+    const stored = item.then;
+    log.put(typeof stored);
+    if (typeof stored === 'bigint') log.put(String(stored + 3n));
+    if (typeof stored === 'symbol') log.put(String(stored));
+    if (typeof stored === 'function') stored(n => log.put('saved' + n));
     resolve(item).then(x => {
       if (typeof x === 'number') log.put('number ' + x);
       else log.put(x === item ? 'same' : 'different');
@@ -1135,14 +1140,91 @@ export async function values(): Promise<string> {
 `, ['values']);
 });
 
+test('mixed then getters preserve exact bigints and symbol identity across promise jobs', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void) => void;
+type Choice = Handler | bigint | symbol;
+class Slot { constructor(public saved: Choice) {} }
+class Source {
+  constructor(readonly log: Log, readonly id: symbol, public mode: number) {}
+  get then(): Choice {
+    const mode = this.mode;
+    this.log.put('read' + mode);
+    if (mode < 0) throw new Error('lookup');
+    if (mode === 0) return 0n;
+    if (mode === 1) return 90071992547409931234567890123456789n;
+    if (mode === 2) return this.id;
+    if (mode === 3) return Symbol('key');
+    return ok => { this.log.put('call' + mode + '/' + this.mode); ok(mode); };
+  }
+}
+function observe(item: Source, log: Log): void {
+  Promise.resolve<Source | number>(item).then(x => {
+    if (typeof x === 'number') log.put('value' + x);
+    else log.put(x === item ? 'same' : 'other');
+  }, e => log.put('reject ' + String(e)));
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const id: symbol = Symbol('key');
+  const item = new Source(log, id, 0);
+  if (item.then) log.put('unexpected');
+  item.mode = 1;
+  const slot = new Slot(item.then);
+  const large = slot.saved;
+  log.put(String(large === 90071992547409931234567890123456789n));
+  observe(item, log);
+  item.mode = 2;
+  slot.saved = item.then;
+  const saved = slot.saved;
+  log.put(String(saved === id));
+  observe(item, log);
+  item.mode = 3;
+  const other = item.then;
+  log.put(String(other === saved) + '/' + String(other === item.then));
+  item.mode = 4;
+  const handler = item.then;
+  observe(item, log);
+  queueMicrotask(() => log.put('tick'));
+  item.mode = -1;
+  observe(item, log);
+  try { slot.saved = item.then; }
+  catch (e) { log.put('caught ' + String(e)); }
+  await 0;
+  log.put(typeof large + '/' + typeof saved + '/' + typeof handler);
+  if (typeof large === 'bigint') log.put(String(large + 2n));
+  if (typeof saved === 'symbol') log.put(String(saved === id));
+  log.put(String(slot.saved === id));
+  if (typeof handler === 'function') handler(n => log.put('saved' + n));
+  await 0;
+  return log.text;
+}
+class SymbolSource {
+  constructor(readonly id: symbol) {}
+  get then(): Handler | symbol { return this.id; }
+}
+class BigSource {
+  get then(): Handler | bigint { return -17n; }
+}
+export async function single(): Promise<string> {
+  const id: symbol = Symbol.for('shared');
+  const item = new SymbolSource(id);
+  const x = item.then;
+  const n = new BigSource().then;
+  await 0;
+  return String(x === Symbol.for('shared')) + '/' + String(n === -17n);
+}
+`, ['trace', 'single']);
+});
+
 test('mixed then getters reject direct reads of unrepresentable combinations', t => {
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | bigint {
-        return 4n;
+      get then(): ((ok: (n: number) => void) => void) | number[] {
+        return [4];
       }
     }
-    export function run(): boolean { return new Source().then === 4n; }
+    export function run(): boolean { return Array.isArray(new Source().then); }
   `, /can only be read by promise resolution/);
   rejects(t, `
     class Source {

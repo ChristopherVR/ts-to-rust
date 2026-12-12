@@ -1794,6 +1794,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const uncheckedElements = new Set();
   // Typed array element accesses: the typed array kinds of their receiver.
   const typedElements = new Map();
+  const typedStores = new Map();
   const readerCalls = new Map();
   const isUnchecked = (node, context) => {
     node = strip(node);
@@ -3269,15 +3270,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // The string alternatives of + and the relational operators have
   // different dispatch rules. Delay the choice until both operands ran.
   const primitiveOperations = new Map();
+  const primitiveTypes = facts => [...new Set(facts.map(f => textFact(f) ? 'string' : f === 'false' ? 'boolean' : f))].sort();
   function primitiveOperation(node, context, left, right) {
     const addition = [K.PlusToken, K.PlusEqualsToken].includes(node.operatorToken.kind);
     const scalar = facts => facts.length && facts.every(f => PRIMITIVES.includes(f) || isEmpty(f));
     if (!scalar(left) || !scalar(right) || !left.some(textFact) && !right.some(textFact)) return;
     if (addition && (left.every(textFact) || right.every(textFact))) return;
     if (!addition && left.every(textFact) && right.every(textFact)) return;
-    const type = facts => [...new Set(facts.map(f => textFact(f) ? 'string' : f === 'false' ? 'boolean' : f))].sort();
     primitiveOperations.set(nodeId(node) + sfx(node, context), {
-      left: type(left), right: type(right), operator: addition ? '+' : node.operatorToken.getText(),
+      left: primitiveTypes(left), right: primitiveTypes(right), operator: addition ? '+' : node.operatorToken.getText(),
     });
     return addition ? ['number', 'string'] : ['boolean'];
   }
@@ -3285,13 +3286,23 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function binary(node, context) {
     const operator = node.operatorToken.kind;
     if (operator === K.EqualsToken) {
-      const value = typeOf(node.right, context);
+      let value = typeOf(node.right, context);
+      assignTo(node.left, value, context);
+      const target = strip(node.left);
+      const store = ts.isElementAccessExpression(target) && typedStores.get(nodeId(target) + sfx(node, context));
+      if (store) {
+        // Conversion belongs to the write. The expression still evaluates to
+        // the original value, even when an out-of-range read gave undefined.
+        if (isUnchecked(node.right, context)) {
+          storedElements.add(nodeId(strip(node.right)) + sfx(node, context));
+          if (!value.includes('undefined')) value = [...value, 'undefined'];
+        }
+        if (value.length && value.every(fact => isEmpty(fact) || PRIMITIVES.includes(fact))) {
+          store.type = primitiveTypes(value).join(' | ');
+        }
+      }
       flowsFrom(node.right, value, node);
       assignmentFacts.set(nodeId(node) + sfx(node, context), value);
-      assignTo(node.left, value, context);
-      // A typed array element given `undefined` stores ToNumber(undefined), NaN.
-      if (value.includes('undefined') && value.includes('number') && ts.isElementAccessExpression(strip(node.left))
-          && typedElements.has(nodeId(strip(node.left)) + sfx(node, context))) nanOperands.add(nodeId(node.right) + sfx(node, context));
       return value;
     }
     if (ts.isAssignmentOperator(operator)) {
@@ -4027,7 +4038,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       } else if (element !== undefined) add(element, value);
       else if (librariesOf(object).length && librariesOf(object).every(name => INDEXED_LIBRARIES.has(name))) {
         // A typed array element write (the kind names the array for the lowering).
-        typedElements.set(nodeId(target) + sfx(target, context), [...new Set(librariesOf(object))]);
+        const id = nodeId(target) + sfx(target, context);
+        const kinds = [...new Set(librariesOf(object))];
+        typedElements.set(id, kinds);
+        if (kinds.length === 1 && object.every(fact => isEmpty(fact) || fact === 'lib:' + kinds[0])) {
+          typedStores.set(id, { kind: kinds[0], missing: [...new Set(object.filter(isEmpty))].sort() });
+        }
       } else note(target, 'element assignment to a value that is not an array');
       return;
     }
@@ -4260,6 +4276,20 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           });
         }
       }
+    }
+    // Character constructors convert each primitive input to a number.
+    // Missing elements become NaN (a zero code unit or an invalid code point).
+    if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+        && callee.expression.text === 'String' && ['fromCharCode', 'fromCodePoint'].includes(callee.name.text)
+        && builtinPath(callee) && !node.arguments.some(ts.isSpreadElement)) {
+      for (const arg of node.arguments) {
+        const values = typeOf(arg, context);
+        if (isUnchecked(arg, context)) nanOperands.add(nodeId(arg) + sfx(arg, context));
+        else if (values.some(fact => fact !== 'number') && values.every(fact => isEmpty(fact) || PRIMITIVES.includes(fact))) {
+          numberOperands.add(nodeId(arg) + sfx(arg, context));
+        }
+      }
+      return ['string'];
     }
     // `String.fromCharCode.apply(null, list)` over an array or typed array: the lowering spreads
     // the list (`String.fromCharCode(...list)`), and the call returns what the built-in does.
@@ -5104,6 +5134,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     emptyAnds.clear();
     uncheckedElements.clear();
     typedElements.clear();
+    typedStores.clear();
     readerCalls.clear();
     listArguments.clear();
     numberOperands.clear();
@@ -6248,6 +6279,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         empty: [...new Set(receiver.filter(isEmpty))], text: receiver.some(textFact),
         array: receiver.some(f => f.startsWith('array:')), wrapper: wrappers.get(sharedKindOf(receiver)) };
     },
+    typedStore: (node, s = '') => typedStores.get(nodeId(node) + s),
     typedElementKind: (node, s = '') => {
       const kinds = typedElements.get(nodeId(node) + s);
       return kinds?.length === 1 ? kinds[0] : undefined;

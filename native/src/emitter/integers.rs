@@ -629,6 +629,7 @@ impl<'a> Collected<'a> {
                 body,
                 handler,
                 finally,
+                ..
             } => {
                 self.block(body);
                 if let Some(handler) = handler {

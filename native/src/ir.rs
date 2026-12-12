@@ -581,10 +581,20 @@ pub(crate) enum DateZone {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct DateCalendar {
+    /// Inclusive local epoch day, year origin, reverse count and localized label.
+    pub eras: Vec<(i32, i32, bool, String)>,
+    pub negative: String,
+    pub first: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DateFormat {
     pub zone: DateZone,
     pub parts: Vec<DatePart>,
     pub digits: Option<[char; 10]>,
+    pub calendar: Option<DateCalendar>,
 }
 
 /// `Date` operations; the local-time ones read the host time zone
@@ -2097,6 +2107,9 @@ pub(crate) enum Stmt {
     /// or both.
     Try {
         body: Vec<Stmt>,
+        /// A using declaration combines two abrupt error completions.
+        #[serde(default)]
+        disposal: bool,
         #[serde(rename = "catch", default)]
         handler: Option<Catch>,
         #[serde(default)]

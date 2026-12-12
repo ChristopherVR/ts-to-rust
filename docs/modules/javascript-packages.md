@@ -124,6 +124,10 @@ A package can store a type check in a local flag such as `var binary = kind(inpu
 
 An immutable boolean exported by a required module can select a branch during inference. For example, a feature check for `Uint8Array` can choose a typed output array while keeping the ordinary array fallback for environments where the check is false. A class extending another module’s constructor imports that constructor under a fresh name to avoid collisions with local bindings.
 
+A typed array assignment such as `saved = dst[key()] = src[i]` evaluates the receiver, key and right operand in order. If the receiver is missing, the write throws after evaluating the right operand. The expression gives back the original value, so reading outside `src` can store zero in an integer array while leaving `saved` undefined.
+
+Direct `String.fromCharCode` and `String.fromCodePoint` calls convert primitive arguments to numbers. An out-of-range typed array read produces a zero code unit in the former and a `RangeError` in the latter.
+
 Numeric compound assignments to a local or a field of a stable receiver read the old value before evaluating the right operand. A missing numeric value converts to `NaN`. Bitwise operations then apply JavaScript integer conversion.
 
 For typed array updates such as `counts[next()]++` and `counts[i] += f()`, the receiver and index run once. The update uses the original element even if `f()` changes it. The compound expression returns the numeric result before storage converts it to the element type. An out-of-bounds update reads `undefined` and stores nothing. These rules also apply with `noUncheckedIndexedAccess`.

@@ -1,5 +1,107 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
+
+test('await using waits for asynchronous disposers in reverse order and propagates their failures', async t => {
+  await compareAwaited(t, `/// <reference lib="esnext.disposable" />
+class Log { text = ''; append(s: string): void { this.text += s; } }
+class Handle {
+  constructor(public log: Log, public key: string) {}
+  [Symbol.dispose](): void { this.log.append('sync'); }
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.log.append('start' + this.key);
+    await Promise.resolve();
+    this.log.append('end' + this.key);
+    if (this.key === 'bad') throw new Error('cleanup');
+  }
+}
+export async function clean(): Promise<string> {
+  const log = new Log();
+  {
+    await using a = new Handle(log, 'A');
+    await using b = new Handle(log, 'B');
+    log.append('body');
+  }
+  try {
+    await using c = new Handle(log, 'bad');
+  } catch (e) { log.append(e instanceof Error ? e.message : '?'); }
+  try {
+    await using c = new Handle(log, 'bad');
+    throw new Error('body');
+  } catch (e) { log.append(e instanceof Error ? e.name : '?'); }
+  const d = new Handle(log, 'D');
+  await d[Symbol.asyncDispose]();
+  return log.text;
+}`, ['clean']);
+});
+
+test('using declarations acquire once and dispose in reverse order on every scope exit', async t => {
+  await compareStrings(t, `/// <reference lib="esnext.disposable" />
+class Log { text = ''; append(s: string): void { this.text += s; } }
+class Resource {
+  constructor(public log: Log, public id: string, public fails: boolean = false) {
+    log.text += '+' + id;
+  }
+  [Symbol.dispose](): void {
+    this.log.append('-' + this.id);
+    if (this.fails) throw new Error('close ' + this.id);
+  }
+}
+class Child extends Resource {
+  [Symbol.dispose](): void { this.log.append('child'); super[Symbol.dispose](); }
+}
+function leave(log: Log): string {
+  using a = new Resource(log, 'a'), b = new Resource(log, 'b');
+  return log.text;
+}
+function maybe(log: Log, use: boolean): void {
+  using resource = use ? new Resource(log, 'maybe') : null;
+  log.text += '!';
+}
+function open(log: Log): Resource { log.text += '?'; throw new Error('open'); }
+export function order(): string {
+  const log = new Log();
+  using nothing = null;
+  using absent = undefined;
+  const before = leave(log);
+  maybe(log, false);
+  maybe(log, true);
+  { using child: Resource = new Child(log, 'sub'); }
+  for (let i = 0; i < 3; i++) {
+    using x = new Resource(log, String(i));
+    if (i === 0) continue;
+    break;
+  }
+  const explicit = new Resource(log, 'z');
+  explicit[Symbol.dispose]();
+  return before + ':' + log.text;
+}
+export function failure(): string {
+  const log = new Log();
+  try {
+    using a = new Resource(log, 'a');
+    using failed = open(log);
+  } catch (e) { log.text += e instanceof Error ? e.message : '?'; }
+  try {
+    using b = new Resource(log, 'b', true);
+  } catch (e) { log.text += e instanceof Error ? e.message : '?'; }
+  try {
+    using c = new Resource(log, 'c', true);
+    throw new Error('body');
+  } catch (e) { log.text += e instanceof Error ? e.name + ':' + e.message : '?'; }
+  return log.text;
+}`, ['order', 'failure']);
+});
+
+test('unsupported resource declarations fail before replacing generated output', async t => {
+  await rejects(t, [
+    ['static disposer', 'class File { static [Symbol.dispose](): void {} } export function f(): number { return 1; }',
+      /\[Symbol.dispose\] must be an instance method/],
+    ['async fallback to a synchronous disposer', 'class File { [Symbol.dispose](): void {} } export async function f(): Promise<void> { await using file = new File(); }',
+      /using needs a class instance with a zero-argument \[Symbol.asyncDispose\]/],
+    ['nullable async resource', 'class File { async [Symbol.asyncDispose](): Promise<void> {} } export async function f(flag: boolean): Promise<void> { await using file = flag ? new File() : null; }',
+      /await using needs a non-nullable async resource/],
+  ], '/// <reference lib="esnext.disposable" />\n');
+});
 
 test('Object.prototype.toString reads the tag once and bypasses primitive conversion', async t => {
   await compareStrings(t, `

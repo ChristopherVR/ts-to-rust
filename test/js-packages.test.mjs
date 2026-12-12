@@ -3551,6 +3551,72 @@ test('mixed reader searches distinguish text, byte offsets and ordinary array el
   ['--compile-package', 'searches']);
 });
 
+test('character code calls convert mixed primitives and missing typed elements in argument order', async t => {
+  await matchesNode(t, [{ chars: {
+    'package.json': JSON.stringify({ name: 'chars', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function invalid(known) {
+        var value = known ? "65" : undefined;
+        try { return String.fromCodePoint(value); }
+        catch (e) { return e.name + ":" + e.message; }
+      }
+      function code(state, flag) {
+        state.count++;
+        return flag ? "65" : 65 + state.count;
+      }
+      function read(index) {
+        var data = new Uint8Array([97]);
+        return String.fromCharCode(data[index]).charCodeAt(0);
+      }
+      exports.run = function() {
+        var state = { count: 0 };
+        var text = String.fromCharCode(code(state, true), code(state, false));
+        return text + ":" + state.count + ":" + read(0) + ":" + read(2) + ":" + String.fromCodePoint("128578") + invalid(false) + invalid(true);
+      };`,
+  } }], "import { run } from 'chars'; export function main(): string { return run(); }",
+  ['--compile-package', 'chars']);
+});
+
+test('typed stores preserve the assigned value and evaluate the key and value before a missing receiver throws', async t => {
+  await matchesNode(t, [{ stores: {
+    'package.json': JSON.stringify({ name: 'stores', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function key(state) { state.trace += "k"; return 0; }
+      function value(state, fail) {
+        state.trace += "v";
+        if (fail) throw new Error("stop");
+        return 65538;
+      }
+      function write(mode, fail) {
+        var state = { trace: "" };
+        var list = mode === 0 ? null : mode === 1 ? undefined : new Uint16Array(1);
+        var result = 0;
+        try { result = list[key(state)] = value(state, fail); }
+        catch (e) { return state.trace + "/" + e.name + "/" + e.message; }
+        return state.trace + "/" + result + "/" + list[0];
+      }
+      function mixed(flag) {
+        var data = new Uint8Array(1);
+        var value = flag ? "260" : -1;
+        var saved = data[0] = value;
+        return typeof saved + "/" + saved + "/" + data[0];
+      }
+      function copy(index) {
+        var source = new Uint16Array([17]);
+        var dest = new Uint16Array([9]);
+        var result = dest[0] = source[index];
+        return String(result) + "/" + dest[0];
+      }
+      exports.run = function() {
+        return write(0, false) + ":" + write(1, false) + ":" + write(2, false) + ":" + write(0, true)
+          + ":" + copy(0) + ":" + copy(1) + ":" + mixed(true) + ":" + mixed(false);
+      };`,
+  } }], "import { run } from 'stores'; export function main(): string { return run(); }",
+  ['--compile-package', 'stores']);
+});
+
 test('typed updates evaluate computed indices once and return untruncated values', async t => {
   await matchesNode(t, [{ counters: {
     'package.json': JSON.stringify({ name: 'counters', main: 'index.js', types: 'index.d.ts' }),

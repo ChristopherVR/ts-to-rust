@@ -385,6 +385,7 @@ impl Emitter<'_> {
                 body,
                 handler,
                 finally,
+                ..
             } => {
                 finally
                     .as_deref()
@@ -454,6 +455,7 @@ impl Emitter<'_> {
             body,
             handler,
             finally,
+            disposal,
         } = node
         else {
             return invalid("expected a try statement");
@@ -589,7 +591,40 @@ impl Emitter<'_> {
             );
         }
         self.output.borrow_mut().insert_str(header, &opening);
-        self.finally_block(finally, scope, result, depth, in_loop)?;
+        if *disposal && used & ERROR != 0 {
+            // A failing disposer replaces a normal completion. If both the
+            // body and the disposer throw, the result is a SuppressedError.
+            let start = self.output.borrow().len();
+            let cleanup = format!("'__tsr_dispose_{id}");
+            let errors = self.region(&cleanup, id, false, || {
+                self.block(finally, scope, result, depth, in_loop)
+            })?;
+            if errors & ERROR != 0 {
+                self.output.borrow_mut().insert_str(start, &format!(
+                    "{pad}let __tsr_disposal_{id}: ::core::result::Result<(), {ERROR_TYPE}> = {cleanup}: {{\n"
+                ));
+                self.line(depth + 1, "::core::result::Result::Ok(())");
+                self.line(depth, "};");
+                self.line(
+                    depth,
+                    &format!("let {outcome} = match ({outcome}, __tsr_disposal_{id}) {{"),
+                );
+                self.line(depth + 1, "(::core::result::Result::Err(_), ::core::result::Result::Err(_)) => ::core::result::Result::Err(self::__tsr_error::Error::new(\"SuppressedError\", \"An error was suppressed during disposal\".encode_utf16().collect())),");
+                self.line(depth + 1, "(_, ::core::result::Result::Err(error)) => ::core::result::Result::Err(error),");
+                self.line(
+                    depth + 1,
+                    "(prior, ::core::result::Result::Ok(())) => prior,",
+                );
+                self.line(depth, "};");
+            } else {
+                self.output
+                    .borrow_mut()
+                    .insert_str(start, &format!("{pad}{{\n"));
+                self.line(depth, "}");
+            }
+        } else {
+            self.finally_block(finally, scope, result, depth, in_loop)?;
+        }
         if self.leaves(finally) {
             // The finally block's own completion overrides the recorded one.
             self.labeled_jumps.borrow_mut().remove(&id);

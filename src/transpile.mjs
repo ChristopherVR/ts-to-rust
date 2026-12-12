@@ -77,24 +77,29 @@ function splitTypes(inner) {
   parts.push(inner.slice(start));
   return parts;
 }
+const CALLABLE_PRIMITIVES = ['f64', 'bool', 'text', 'bigint', 'symbol'];
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
   if (members.length === 2 && promisedOf(members[0]) && members[1].startsWith('class<')) return members;
-  const extra = members.filter(member => !UNION_ORDER.includes(member));
-  if (extra[0]?.startsWith('func<')) {
-    if (members.length < 2 || extra.length > 2 || extra.length === 2 && !extra[1].startsWith('class<')
-        || members.some(member => !extra.includes(member) && !['f64', 'bool', 'text'].includes(member))) return;
+  if (members.some(member => member.startsWith('func<'))) {
+    const extra = members.filter(member => !CALLABLE_PRIMITIVES.includes(member));
+    if (members.length < 2 || !extra[0].startsWith('func<') || extra.length > 2
+        || extra.length === 2 && !extra[1].startsWith('class<')) return;
     return members;
   }
+  const extra = members.filter(member => !UNION_ORDER.includes(member));
   const typed = members.filter(numericTyped);
   if (members.length < 2 || extra.length > 1 || typed.length > 1
       || (members.includes('host<buffer>') || typed.length || extra.length) && members.includes('date')) return undefined;
   if (extra.length && (members.at(-1) !== extra[0] || !heldObject(extra[0]))) return undefined;
   return members;
 };
-const unionType = members => `union<${[...UNION_ORDER.filter(member => members.includes(member)),
-  ...members.filter(member => !UNION_ORDER.includes(member))].join(';')}>`;
+const unionType = members => {
+  const order = members.some(member => member?.startsWith('func<')) ? CALLABLE_PRIMITIVES : UNION_ORDER;
+  return `union<${[...order.filter(member => members.includes(member)),
+    ...members.filter(member => !order.includes(member))].join(';')}>`;
+};
 // Array.isArray and array literals select the ordinary array when both occur.
 const unionArray = type => unionOf(type)?.findLast(member => member.startsWith('array<') || member.startsWith('typed<'));
 // The object (class handle) member of a union, if it has one.
@@ -122,6 +127,7 @@ const ASYNC_ITERATOR_KEY = '@@asyncIterator';
 // Class member keys of the well-known symbols a class may define.
 const STRING_PROTOCOLS = new Set(['match', 'search', 'replace', 'split']);
 const WELL_KNOWN_KEYS = new Map([['iterator', ITERATOR_KEY], ['asyncIterator', ASYNC_ITERATOR_KEY],
+  ['dispose', '@@dispose'], ['asyncDispose', '@@asyncDispose'],
   ['toPrimitive', '@@toPrimitive'], ['toStringTag', '@@toStringTag'], ['hasInstance', '@@hasInstance'],
   ...Array.from(STRING_PROTOCOLS, name => [name, '@@' + name])]);
 // `typed<u8>`, `typed<i8>`, `typed<u16>`, `typed<i16>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
@@ -547,7 +553,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (member?.kind === 'method' && !member.static && !member.binding.generic) return dispatch(member, 'method');
       if (member?.kind === 'accessor' && member.get && !member.static) {
         const getter = dispatch(member, 'get');
-        const callable = unionOf(getter.result)?.find(funcOf);
+        const callable = unionAt(getter.result)?.members.find(funcOf);
         if (callable) {
           // Keep the complete getter result for ordinary reads. Only promise
           // resolution extracts the callable and ignores other alternatives.
@@ -555,10 +561,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const lookup = object => {
             const name = '__tsr_then_choice' + chainCount++;
             const input = { kind: 'variable', name };
-            return { kind: 'bind', name, value: { kind: 'call', name: getter.name, args: [object] },
-              then: { kind: 'conditional', test: { kind: 'union', op: 'is', value: input, type: callable },
-                yes: { kind: 'some', value: { kind: 'union', op: 'get', value: input, type: callable } },
-                no: { kind: 'undefined', type } } };
+            const value = { kind: 'call', name: getter.name, args: [object] };
+            const then = { kind: 'conditional', test: { kind: 'union', op: 'is', value: input, type: callable },
+              yes: { kind: 'some', value: { kind: 'union', op: 'get', value: input, type: callable } },
+              no: { kind: 'undefined', type } };
+            if (unionOf(getter.result)) return { kind: 'bind', name, value, then };
+            return { kind: 'optionalchain', name, then,
+              input: nullishOf(getter.result) ? { kind: 'nullish', op: 'flatten', value } : value };
           };
           return { ...funcOf(callable), type, optionalLookup: true, lookup };
         }
@@ -912,7 +921,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function symbolAccess(node) {
     if (!ts.isElementAccessExpression(node)) return undefined;
     const key = stripParens(node.argumentExpression);
-    const name = wellKnownSymbol(key) && (STRING_PROTOCOLS.has(key.name.text) || key.name.text === 'toPrimitive')
+    const name = wellKnownSymbol(key) && (STRING_PROTOCOLS.has(key.name.text) || ['toPrimitive', 'dispose', 'asyncDispose'].includes(key.name.text))
       ? WELL_KNOWN_KEYS.get(key.name.text) : symbolField(key);
     return name && !symbolDictionary(node.expression) ? name : undefined;
   }
@@ -1477,14 +1486,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         defined = defined.filter(part => !libraryType(part, 'Uint8ClampedArray'));
       }
       const instances = defined.map(part => classInstance(part) ?? unionRecordMembers.get(part.symbol));
-      if (!empty && defined.length > 1 && defined.some(part => part.getCallSignatures().length)) {
+      if (defined.length > 1 && defined.some(part => part.getCallSignatures().length)) {
         const functions = defined.filter(part => part.getCallSignatures().length);
         const callable = functions.length === 1 && toFunc(valueType(functions[0]));
         if (funcOf(callable || undefined)?.params.some(funcOf)) {
           const others = [...new Set(defined.filter(part => part !== functions[0]).map(valueType))];
-          if (others.every(type => ['f64', 'bool', 'text'].includes(type) || classOf(type))) {
+          if (others.every(type => CALLABLE_PRIMITIVES.includes(type) || classOf(type))) {
             const union = unionType([callable, ...others]);
-            if (unionOf(union)) return union;
+            if (unionOf(union)) return empty ? optionalOf(union) : union;
           }
         }
       }
@@ -1976,7 +1985,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const inner = nullishOf(value.type);
     if (!inner) return value;
     const declared = checker.getTypeAtLocation(node);
-    const narrowed = valueType(declared);
+    let narrowed = valueType(declared);
+    if (fnOf(narrowed) && unionOf(inner)?.includes(toFunc(narrowed))) narrowed = toFunc(narrowed);
     if (narrowed === inner || unionOf(inner)?.includes(heldMember(narrowed))) {
       const present = { type: inner, ir: { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } } };
       return narrowed === inner ? present : narrowUnion(present, node);
@@ -4925,7 +4935,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return { type: 'text', ir: { kind: 'textconcat', left: toText(left, node.left), right: toText(right, node.right) } };
       }
-      if (left.type === 'bigint' || right.type === 'bigint') {
+      if ((left.type === 'bigint' || right.type === 'bigint')
+          && !(strictEquality.has(operator) && (unionAt(left.type) ?? unionAt(right.type))?.members.includes('bigint'))) {
         // Exact integers: arithmetic, `**`, bitwise operators and shifts of two bigints (`>>>`
         // is a TypeError), and comparisons with a bigint or a number by mathematical value.
         const op = arithmetic.get(operator) ?? (operator === K.AsteriskAsteriskToken ? '**' : undefined)
@@ -8792,6 +8803,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (id.startsWith('SystemV/')) fail(options, 'Date locale options do not support SystemV time zones');
     return { kind: 'named', id };
   }
+  // Discover the ordered Japanese era boundaries once per compilation using
+  // English long names (which distinguish historical eras with similar names).
+  // The first era extends back to the earliest representable instant in ICU.
+  let japaneseEras;
+  function japaneseEraStarts() {
+    if (japaneseEras) return japaneseEras;
+    const format = new Intl.DateTimeFormat('en', { calendar: 'japanese', timeZone: 'UTC', era: 'long', year: 'numeric' });
+    const year = new Intl.DateTimeFormat('en', { calendar: 'buddhist', timeZone: 'UTC', year: 'numeric' });
+    const read = (formatter, day, type) => formatter.formatToParts(day * 86400000).find(p => p.type === type).value;
+    const eras = [];
+    for (let start = -100000000; start <= 100000000;) {
+      const label = read(format, start, 'era');
+      const origin = Number(read(year, start, 'year')) - 543 - Number(read(format, start, 'year'));
+      eras.push([start, origin, false]);
+      let last = start, next = 100000001;
+      while (next - last > 1) {
+        const middle = Math.floor((last + next) / 2);
+        if (read(format, middle, 'era') === label) last = middle;
+        else next = middle;
+      }
+      start = next;
+    }
+    japaneseEras = eras;
+    return eras;
+  }
+
   // Resolve a literal format once with the compiler's ICU. The runtime supplies
   // calendar fields in the requested zone, so always probe component widths in UTC.
   function dateLocale(node, method) {
@@ -8855,7 +8892,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const format = new Intl.DateTimeFormat(tags, config);
     if (format.format(sample) !== expected) fail(node, 'Unsupported Date locale options');
     const resolved = format.resolvedOptions();
-    if (resolved.calendar !== 'gregory') fail(node, 'Unsupported Date calendar: ' + resolved.calendar);
+    if (!['gregory', 'buddhist', 'roc', 'japanese'].includes(resolved.calendar)) {
+      fail(node, 'Unsupported Date calendar: ' + resolved.calendar);
+    }
     // Ask ICU for the ten glyphs instead of assuming a contiguous code point
     // range. Han decimal numerals are non-contiguous, and some digits span
     // two UTF-16 code units. Only the numeric fields use this table.
@@ -8874,6 +8913,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return fields;
     };
     const localize = number => number.replace(/\d/gu, digit => digits[Number(digit)]);
+    let calendar, reference;
+    if (resolved.calendar !== 'gregory' && shape.some(p => [...date, 'era'].includes(p.type))) {
+      // Capture the localized era labels and first-year form independently
+      // of how the requested formatter pads, abbreviates or omits the year.
+      const eraIndex = shape.findIndex(p => p.type === 'era');
+      const yearIndex = shape.findIndex(p => p.type === 'year');
+      const starts = resolved.calendar === 'buddhist' ? [[-100000000, -543, false]]
+        : resolved.calendar === 'roc' ? [[-100000000, 1912, true], [Date.UTC(1912, 0) / 86400000, 1911, false]]
+          : japaneseEraStarts();
+      const eras = starts.map(([day, origin, reverse]) => [day, origin, reverse,
+        eraIndex < 0 ? '' : normalize(probe(day * 86400000)[eraIndex].value)]);
+      const first = yearIndex >= 0 && resolved.calendar === 'japanese'
+        ? normalize(probe(Date.UTC(2019, 4, 1))[yearIndex].value) : '';
+      const negative = yearIndex >= 0 && resolved.calendar !== 'roc'
+        ? [...normalize(probe(-8.64e15)[yearIndex].value)].filter(c => !digits.includes(c)).join('') : '';
+      calendar = { eras, first: [...first].some(c => !digits.includes(c)) ? first : '', negative };
+      reference = new Intl.DateTimeFormat('en', { calendar: resolved.calendar, timeZone: 'UTC',
+        year: 'numeric', month: 'numeric', day: 'numeric' });
+    }
     const parts = shape.map(({ type, value }, index) => {
       const name = t => normalize(probe(t)[index].value);
       if (type === 'timeZoneName') {
@@ -8939,6 +8997,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const hour = d.getUTCHours(), minute = d.getUTCMinutes(), second = d.getUTCSeconds();
       const values = { year: year > 0 ? year : 1 - year, month: d.getUTCMonth() + 1, day: d.getUTCDate(),
         h11: hour % 12, h12: hour % 12 || 12, h23: hour, h24: hour || 24, minute, second };
+      if (reference) {
+        for (const { type, value } of reference.formatToParts(t)) {
+          if (date.includes(type)) values[type] = Number(value);
+        }
+      }
       const observed = probe(t);
       for (const [i, part] of parts.entries()) {
         if (shape[i].type === 'timeZoneName') continue; // UTC probe, actual zone checked separately.
@@ -8946,12 +9009,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         switch (part.kind) {
           case 'number': {
             const n = values[part.field];
-            text = localize(String(part.two ? n % 100 : n).padStart(part.two ? 2 : 1, '0'));
+            text = (n < 0 ? calendar.negative : '') + localize(String(Math.abs(part.two ? n % 100 : n)).padStart(part.two ? 2 : 1, '0'));
+            if (part.field === 'year' && n === 1 && calendar?.first) text = calendar.first;
             break;
           }
           case 'fraction': text = localize(String(d.getUTCMilliseconds()).padStart(3, '0').slice(0, part.digits)); break;
-          case 'era': text = part.names[Number(year > 0)]; break;
-          case 'month': text = part.names[d.getUTCMonth()]; break;
+          case 'era': text = calendar ? calendar.eras.findLast(([day]) => day * 86400000 <= t)[3] : part.names[Number(year > 0)]; break;
+          case 'month': text = part.names[values.month - 1]; break;
           case 'weekday': text = part.names[d.getUTCDay()]; break;
           case 'period': text = part.names[Number(hour >= 12)]; break;
           case 'flexible': text = part.names[hour][2 * Number(minute !== 0) + Number(second !== 0)]; break;
@@ -8962,7 +9026,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     for (let i = 0; i < 24; i++) check(Date.UTC(2024, i % 12, i + 1, i, i % 2 ? 59 : 30, 59, 9));
     for (const t of [0, Date.UTC(-1, 0), -62167219200000, -8.64e15, 8.64e15]) check(t);
-    return { zone, parts, digits: resolved.numberingSystem === 'latn' ? undefined : digits };
+    if (calendar) {
+      for (const [day] of calendar.eras.slice(1)) {
+        check(day * 86400000 - 1);
+        check(day * 86400000);
+      }
+    }
+    return { zone, parts, digits: resolved.numberingSystem === 'latn' ? undefined : digits, calendar };
   }
   // Capture the handle, not the time. Evaluating the right operand (including
   // a property getter) can mutate the Date or replace the original reference.
@@ -9970,7 +10040,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return outcomes.get(tag);
     };
     const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
-      : funcOf(type) ? 'function' : 'object';
+      : type === 'bigint' || type === 'symbol' ? type : funcOf(type) ? 'function' : 'object';
     const name = '__tsr_typeof' + chainCount++;
     const input = value.ir.kind === 'variable' ? value.ir : { kind: 'variable', name };
     const choose = (test, yes, no) => yes === no ? yes : yes === TRUE && no === FALSE ? test
@@ -11449,6 +11519,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isElementAccessExpression(left) && !q(left) && assignment.has(operatorToken.kind)) {
       const changed = elementWrite(left, assignment.get(operatorToken.kind), right, locals);
       if (changed) return changed;
+      const base = stripParens(left.expression);
+      const binding = ts.isIdentifier(base) && locals.get(checker.getSymbolAtLocation(base));
+      const view = nullishOf(binding?.type) ?? definedOf(binding?.type);
+      if (numericTyped(view)) failShared(base, shareableKind(view), 'writing through an optional typed array needs a shared view');
     }
     const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
     if (operatorToken.kind === K.AsteriskAsteriskEqualsToken && local?.mutable && local.type === 'bigint' && !local.cell) {
@@ -12004,16 +12078,52 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function lowerList(statements, locals, result, inLoop) {
-    const lowered = [];
+    const root = [];
+    let lowered = root;
     if (currentFunction && statements.some(ts.isFunctionDeclaration)) statements = hoistDeclarations(statements);
     for (const statement of statements) {
+      if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Using) {
+        const list = statement.declarationList;
+        const async = (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.AwaitUsing;
+        const method = async ? 'asyncDispose' : 'dispose';
+        if (!ts.isBlock(statement.parent)) fail(statement, 'using needs a local block');
+        for (const decl of list.declarations) {
+          if (!ts.isIdentifier(decl.name) || !decl.initializer) fail(decl, 'using needs a named resource');
+          // Install cleanup only after acquisition succeeds. Each resource owns
+          // the remaining statements, so the last one acquired is disposed first.
+          lowered.push(...declarationsIr({ flags: ts.NodeFlags.Const, declarations: [decl] }, locals));
+          const local = locals.get(checker.getSymbolAtLocation(decl.name));
+          const type = typeAt(decl.name);
+          if (async && checker.getNonNullableType(type) !== type) {
+            fail(decl, 'await using needs a non-nullable async resource');
+          }
+          if (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) continue;
+          const info = classInstance(checker.getNonNullableType(type));
+          const member = info?.members.get('@@' + method);
+          if (!local || !member || member.kind !== 'method' || member.binding.generic || member.binding.params.length) {
+            fail(decl, `using needs a class instance with a zero-argument [Symbol.${method}]() method`);
+          }
+          const fn = dispatch(member, 'method');
+          if (async && fn.result !== 'promise<void>') fail(decl, 'an async disposer must return Promise<void>');
+          const value = { kind: 'variable', name: local.name };
+          const optional = definedOf(local.type);
+          const receiver = optional ? { kind: 'unwrap', value } : value;
+          const invoke = { kind: 'call', name: callName(fn, 0), args: [receiver] };
+          const call = { kind: 'expr', value: async ? { kind: 'await', value: invoke, fresh: true } : invoke };
+          const cleanup = optional ? { kind: 'if', test: { kind: 'isundefined', value, negate: true }, yes: [call] } : call;
+          const body = [];
+          lowered.push({ kind: 'try', disposal: true, body, finally: [cleanup] });
+          lowered = body;
+        }
+        continue;
+      }
       const ir = statementsIr(statement, locals, result, inLoop);
       lowered.push(...ir);
       const exits = ir.some(item => ['return', 'throw', 'rethrow', 'break', 'continue', 'breakto', 'continueto']
         .includes(item.kind));
       if (exits) break;
     }
-    return lowered;
+    return root;
   }
 
   // How a writable window's name is used.
@@ -12064,6 +12174,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const statements = ts.isBlock(child) ? child.statements : [child];
       return lowerList(statements, nested, result, nestedInLoop);
     };
+    if (ts.isBlock(node)) return [{ kind: 'if', test: TRUE, yes: block(node) }];
     if (ts.isVariableStatement(node)) {
       ensureModifiers(node, []);
       if (host.moduleBinding(node)) return [];
@@ -13718,7 +13829,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         info.plainArraySpecies = true;
         continue;
       }
-      if (STRING_PROTOCOLS.has(wellKnown) && !(ts.isMethodDeclaration(member) && !staticKeyword)) {
+      if ((STRING_PROTOCOLS.has(wellKnown) || ['dispose', 'asyncDispose'].includes(wellKnown))
+          && !(ts.isMethodDeclaration(member) && !staticKeyword)) {
         fail(member, `[Symbol.${wellKnown}] must be an instance method`);
       }
       if (iteratorKey && !(ts.isMethodDeclaration(member) && !staticKeyword)) {
@@ -14722,7 +14834,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let bare = stripParens(receiver);
     while (ts.isNonNullExpression(bare)) bare = stripParens(bare.expression);
     const local = ts.isIdentifier(bare) && locals.get(checker.getSymbolAtLocation(bare));
-    if (local) return local.cell ? undefined : sharedCollectionOf(definedOf(local.type) ?? local.type);
+    if (local) return local.cell ? undefined : sharedCollectionOf(nullishOf(local.type) ?? definedOf(local.type) ?? local.type);
     return sharedCollectionAt(receiver);
   }
 

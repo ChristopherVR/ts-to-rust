@@ -77,7 +77,7 @@ A class getter can switch between a function and a non-callable value such as a 
 
 You can test `typeof source.then === "function"` directly. This reads the getter once and propagates any exception to the caller. A later `Promise.resolve(source)` reads it again.
 
-For a getter returning a handler alongside numbers, strings, booleans or an instance of one class hierarchy, you can save the actual result in a local or class field. Use `typeof` to narrow the saved value. An alias of a saved closure keeps its identity and captures. A fresh closure from another read compares unequal. A saved instance still reflects mutations to the original object.
+For a getter returning a handler alongside numbers, strings, booleans, bigints, symbols or an instance of one class hierarchy, you can save the actual result in a local or class field. The type may also include `null` and `undefined`. Use `typeof` to narrow the saved value. Bigints retain their exact value. Two fresh symbols with the same description compare unequal, while a saved `Symbol.for("key")` still matches another lookup of that key. An alias of a saved closure keeps its identity and captures. A fresh closure from another read compares unequal. A saved instance still reflects mutations to the original object.
 
 ```ts
 // source.then has type Handler | number
@@ -269,6 +269,6 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 ## Not supported
 
 - Class-based async iterators outside `for await` and iterator literals with additional properties.
-- Recursive thenable definitions and ambient declarations with no implementation or interop binding. Mixed class getters need a single callable signature. For combinations that cannot be stored, such as a handler mixed with a bigint, symbol, record or array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
+- Recursive thenable definitions and ambient declarations with no implementation or interop binding. Mixed class getters need a single callable signature. For combinations that cannot be stored, such as a handler mixed with a record or array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

@@ -1899,13 +1899,22 @@ function ${name}(target: ${snapshot}, rhs: number): number {
     }
     return arrayLikeHelpers.get(key).name;
   }
-  function storeHelper(node, kind) {
+  function storeHelper(node, { kind, missing, type = 'number' }) {
     const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
-    const key = JSON.stringify([module.file, 'store', kind]);
+    const key = JSON.stringify([module.file, 'store', kind, missing, type]);
     if (!arrayLikeHelpers.has(key)) {
-      const name = `store${kind}Builtin${arrayLikeHelpers.size}`;
-      arrayLikeHelpers.set(key, { name, module, text: `export function ${name}(list: ${kind}, index: number, value: number): number {
-  list[index] = value;
+      let name = `store${kind}Builtin${arrayLikeHelpers.size}`;
+      while (module.source.identifiers.has(name)) name += '_';
+      const receiver = [kind, ...missing].join(' | ');
+      const convert = type !== 'number';
+      for (const global of [...(convert ? ['Number'] : []), ...(missing.length ? ['TypeError', 'String'] : [])]) {
+        const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed in a typed array write');
+      }
+      const checks = missing.map(base =>
+        `  if (list === ${base}) throw new TypeError("Cannot set properties of ${base} (setting '" + String(index) + "')");\n`).join('');
+      arrayLikeHelpers.set(key, { name, module, text: `export function ${name}(list: ${receiver}, index: number, value: ${type}): ${type} {
+${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
   return value;
 }
 ` });
@@ -2768,7 +2777,7 @@ function ${name}(target: ${snapshot}, rhs: number): number {
       // `(list[i] = v)` of a typed array whose value is used: a helper that stores `v` and returns
       // it (the assigned number, not the element it converts to).
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken && ts.isElementAccessExpression(strip(node.left))
-          && types.typedElementKind(strip(node.left), env.s)) {
+          && types.typedStore(strip(node.left), env.s)) {
         // Unused: a statement, a `for` head, or a comma operand whose value is unused.
         const unusedValue = expression => {
           let outer = expression;
@@ -2777,9 +2786,10 @@ function ${name}(target: ${snapshot}, rhs: number): number {
           return ts.isExpressionStatement(parent) || ts.isForStatement(parent) && (parent.incrementor === outer || parent.initializer === outer)
             || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.CommaToken && (parent.left === outer || unusedValue(parent));
         };
-        if (!unusedValue(node)) {
-          const target = strip(node.left);
-          const name = storeHelper(node, types.typedElementKind(target, env.s));
+        const target = strip(node.left);
+        const store = types.typedStore(target, env.s);
+        if (store.missing.length || (store.type && store.type !== 'number') || !unusedValue(node)) {
+          const name = storeHelper(node, store);
           edits.push({ pos: node.getStart(source), end: target.getStart(source), text: `${name}(` });
           visit(target.expression);
           edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ', ' });
@@ -2847,6 +2857,8 @@ function ${name}(target: ${snapshot}, rhs: number): number {
         return;
       }
       if (ts.isExpression(node) && types.isNumberOperand(node, env.s)) {
+        const number = checker.resolveName('Number', node, ts.SymbolFlags.Value, false);
+        if (number?.valueDeclaration?.getSourceFile() === source) jsFail(node, 'Number is shadowed at a numeric conversion');
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: 'Number(' });
         // (It wraps every edit inside the operand: its parenthesis closes last.)
         edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
