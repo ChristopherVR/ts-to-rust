@@ -263,12 +263,12 @@ pub mod __tsr_host_localtime {
                 .map(|at| path[at + 10..].to_vec())
         };
         let mut found = tail(&real);
-        if found.as_deref().is_none_or(|id| id == b"posixrules") {
-            if let Ok(link) = ::std::fs::read_link(TZDEFAULT) {
-                let link = link.as_os_str().as_bytes();
-                if !link.is_empty() {
-                    found = tail(link);
-                }
+        if found.as_deref().is_none_or(|id| id == b"posixrules")
+            && let Ok(link) = ::std::fs::read_link(TZDEFAULT)
+        {
+            let link = link.as_os_str().as_bytes();
+            if !link.is_empty() {
+                found = tail(link);
             }
         }
         match found.map(|id| skip_zone_prefix(&id)) {
@@ -449,14 +449,14 @@ pub mod __tsr_host_localtime {
         };
         let mut minutes = 0;
         let mut seconds = 0;
-        if let Some(mut after) = rest.strip_prefix(b":") {
-            if let Some(value) = scan_unsigned_short(&mut after) {
-                minutes = value;
-                if let Some(mut after) = after.strip_prefix(b":") {
-                    if let Some(value) = scan_unsigned_short(&mut after) {
-                        seconds = value;
-                    }
-                }
+        if let Some(mut after) = rest.strip_prefix(b":")
+            && let Some(value) = scan_unsigned_short(&mut after)
+        {
+            minutes = value;
+            if let Some(mut after) = after.strip_prefix(b":")
+                && let Some(value) = scan_unsigned_short(&mut after)
+            {
+                seconds = value;
             }
         }
         sign * (seconds.min(59) + minutes.min(59) * 60 + hours.min(24) * 3600) * 1000
