@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.2
+
+- Catch invalid ISO dates, preserve dynamic array symbols and group runtime imports (89c52a2)
+
+Built from main commit 89c52a2d08428285b93f6235d9d4de569722cc21.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
