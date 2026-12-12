@@ -459,9 +459,14 @@ impl Frontend<'_> {
                         if children(item) != [declaration] {
                             return fail(item, "unsupported export declaration modifier");
                         }
-                        parse_declaration(declaration, source, true, &mut declarations)?;
+                        if declaration.kind() == "interface_declaration" {
+                            register_interface(declaration, source, &mut imported)?;
+                        } else {
+                            parse_declaration(declaration, source, true, &mut declarations)?;
+                        }
                     }
                 }
+                "interface_declaration" => register_interface(item, source, &mut imported)?,
                 _ => parse_declaration(item, source, false, &mut declarations)?,
             }
             if declarations.len()
@@ -1098,6 +1103,24 @@ fn function_declaration<'a>(
     })
 }
 
+fn register_interface(node: Node<'_>, source: &str, bindings: &mut Symbols) -> Result<()> {
+    let name = field(node, "name")?;
+    let spelling = checked_name(name, source, "type_identifier")?;
+    if matches!(spelling, "Uint8Array" | "DataView") {
+        return fail(name, "interface shadows a native scalar type");
+    }
+    // Keep a type-only marker for value and collision checks; interface members have no runtime.
+    insert(
+        bindings,
+        spelling,
+        Symbol {
+            ir_name: spelling.to_owned(),
+            shape: Shape::TypeOnly,
+        },
+        name,
+    )
+}
+
 fn children_of_import(node: Node<'_>) -> Result<Vec<Node<'_>>> {
     let group = single_child(node)?;
     if group.kind() != "named_imports" {
@@ -1255,8 +1278,12 @@ fn annotation(node: Node<'_>, source: &str) -> Result<Ty> {
 }
 
 fn identifier<'a>(node: Node<'_>, source: &'a str) -> Result<&'a str> {
+    checked_name(node, source, "identifier")
+}
+
+fn checked_name<'a>(node: Node<'_>, source: &'a str, kind: &str) -> Result<&'a str> {
     let name = text(node, source)?;
-    if node.kind() != "identifier"
+    if node.kind() != kind
         || name.starts_with(INTERNAL)
         || name.len() > 128
         || !name.bytes().enumerate().all(|(index, character)| {

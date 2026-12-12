@@ -1469,6 +1469,80 @@ fn native_type_only_default_imports_erase_modules_and_keep_value_checks() {
 }
 
 #[test]
+fn native_module_interfaces_are_erased_without_value_bindings() {
+    let dependency = r#"
+        interface DecoderBase {
+            run(kind: 'text', callback: (value: string) => void): void;
+            run(kind: 'bytes', callback: (value: Uint8Array) => void): void;
+        }
+        export interface Decoder<T> extends DecoderBase { context?: T; }
+        export const limit = 3;
+    "#;
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        ("other.ts", dependency),
+        (
+            "main.ts",
+            "import { limit } from './other.js'; export const count = limit * 14;",
+        ),
+    ]);
+    let result = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let rust = String::from_utf8(result.stdout).unwrap();
+    assert!(!rust.contains("Decoder"));
+    run_rust_probe(&fixture, &(rust + "fn main() { assert_eq!(COUNT, 42.0); }"));
+
+    for (main, error) in [
+        (
+            "import { Decoder } from './other.js'; export const count = 42;",
+            "dependency does not export Decoder",
+        ),
+        (
+            "interface Local { count: number } export function value(): number { return Local; }",
+            "not a scalar value",
+        ),
+        (
+            "interface Local { count: number } export { Local };",
+            "cannot be exported as values",
+        ),
+        (
+            "interface Local { count: number } export function value(input: Local): number { return 0; }",
+            "expected an explicit",
+        ),
+        (
+            "interface Uint8Array { value: number } export const count = 42;",
+            "shadows a native scalar type",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("other.ts", dependency),
+            ("main.ts", main),
+        ]);
+        let result = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{main}");
+        assert!(result.stdout.is_empty(), "{main}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(error),
+            "{main}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
         (

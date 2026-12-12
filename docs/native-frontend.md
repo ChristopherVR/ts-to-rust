@@ -101,6 +101,12 @@ The output is one Rust module with the entry's public exports. Dependency-only
 bindings remain private, and unreachable private declarations are validated
 before omission.
 
+At module scope, local interfaces and non-default interface exports are type-only: an
+interface declaration adds no runtime value or generated Rust. Its name still
+cannot be read as a value, and an interface does not extend the set of supported
+runtime type annotations. Named interface exports do not satisfy runtime
+imports; declaration merging and ambient declarations remain outside this path.
+
 ```sh
 target/debug/ts-to-rust-graph --root /path/to/repo --project tsconfig.json \
   --entry src/index.ts --output new-generated.rs
