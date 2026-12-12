@@ -45,7 +45,7 @@ The generated module is self-contained: the parts of the runtime a program uses 
 | `__tsr_async` | Promises, microtasks, timers and the event loop | `native/src/async_runtime.rs` |
 | `__tsr_gen` | Generator objects: resumable bodies, `next()`, `return()` | `native/src/generator_runtime.rs` |
 | `__tsr_date` | `Date` objects with V8's UTC semantics and ISO parsing | `native/src/date.rs` |
-| `__tsr_weak` | `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` over object handles | `native/src/weak.rs` |
+| `__tsr_weak` | `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` over object handles and non-registered symbols | `native/src/weak.rs`, `native/src/weak_symbol.rs` |
 | `__tsr_func` | Owned function values (`Func`) and shared cells (`Cell`) | `native/src/emitter.rs` |
 | `__tsr_js` | The QuickJS interop runtime (interop mode only) | `native/src/emitter/interop_runtime.rs` |
 | `__tsr_host_*` | The host platform layer: `atob`/`btoa`, Web Crypto, ... ([Host APIs](language/host-apis.md)) | `native/src/host/*.rs` |

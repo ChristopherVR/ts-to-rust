@@ -985,10 +985,18 @@ impl<'a> Effects<'a> {
                 self.fatal |= self.range_errors && *points && code_points_throw(args);
                 self.expressions(args);
             }
+            Expr::WeakCall {
+                args, symbolcheck, ..
+            } => {
+                if *symbolcheck {
+                    self.fatal = true;
+                    self.throws = true;
+                }
+                self.expressions(args);
+            }
             Expr::Extremum { args, .. }
             | Expr::MathCall { args, .. }
             | Expr::DateCall { args, .. }
-            | Expr::WeakCall { args, .. }
             | Expr::SymbolCall { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
             | Expr::RecordLiteral { fields: args, .. } => self.expressions(args),

@@ -32,11 +32,18 @@ pub mod __tsr_weak {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// An object weak collections and references can refer to without keeping it alive.
+    /// Keep the full symbol ID even on 32-bit targets and separate it from object addresses.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Identity {
+        Object(usize),
+        Symbol(u64),
+    }
+
+    /// An object or symbol weak collections and references can refer to.
     pub trait Target: Clone + Send + Sync + 'static {
         type Weak: Send + Sync + 'static;
         /// The object's identity, stable while a handle or weak handle to it exists.
-        fn address(&self) -> usize;
+        fn address(&self) -> Identity;
         fn downgrade(&self) -> Self::Weak;
         fn upgrade(weak: &Self::Weak) -> Option<Self>;
         fn alive(weak: &Self::Weak) -> bool;
@@ -45,8 +52,8 @@ pub mod __tsr_weak {
     impl<T: super::__tsr_object::Object + Send + Sync> Target for super::__tsr_object::Handle<T> {
         type Weak = super::__tsr_object::WeakHandle<T>;
 
-        fn address(&self) -> usize {
-            Self::address(self)
+        fn address(&self) -> Identity {
+            Identity::Object(Self::address(self))
         }
 
         fn downgrade(&self) -> Self::Weak {
@@ -73,7 +80,7 @@ pub mod __tsr_weak {
     }
 
     struct Table<V> {
-        entries: HashMap<usize, (Alive, V)>,
+        entries: HashMap<Identity, (Alive, V)>,
         /// The number of entries after the last sweep: the next one runs at twice as many.
         swept: usize,
     }
@@ -93,7 +100,7 @@ pub mod __tsr_weak {
             if self.entries.len() < 2 * self.swept.max(8) {
                 return Vec::new();
             }
-            let dead: Vec<usize> = self
+            let dead: Vec<Identity> = self
                 .entries
                 .iter()
                 .filter(|(_, (alive, _))| !alive())
@@ -234,6 +241,9 @@ pub mod __tsr_weak {
 
     /// `AddToKeptObjects(target)`.
     fn keep<K: Target>(target: &K) {
+        if matches!(target.address(), Identity::Symbol(_)) {
+            return;
+        }
         KEPT.with(|kept| kept.borrow_mut().push(Box::new(target.clone())));
     }
 
@@ -283,7 +293,7 @@ pub mod __tsr_weak {
         target: Alive,
         held: H,
         /// The unregister token's identity and liveness.
-        token: Option<(usize, Alive)>,
+        token: Option<(Identity, Alive)>,
     }
 
     type Cleanup<H> = Arc<dyn Fn(H) + Send + Sync>;

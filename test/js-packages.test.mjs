@@ -3414,6 +3414,23 @@ test('CommonJS export arrays skip invalid targets but never retry missing files'
   }
 });
 
+test('CommonJS exports can shadow private helpers called with surplus arguments', async t => {
+  await matchesNode(t, [{ codec: {
+    'package.json': JSON.stringify({ name: 'codec', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function encode(input: string): string;',
+    'index.js': `
+      function mode(flag) { return flag === ~~flag ? "integer" : (flag ? "yes" : "no"); }
+      function encode(value, size) { return value + ":" + size; }
+      function Writer() { this.prefix = "text"; }
+      Writer.prototype.tag = function() { return this.prefix; };
+      exports.encode = function(input) {
+        var writer = new Writer();
+        return writer.tag(input) + "/" + encode(input, input.length, true) + "/" + mode(true) + "/" + mode(false);
+      };`,
+  } }], "import { encode } from 'codec'; export function main(): string { return encode('abc'); }",
+  ['--compile-package', 'codec']);
+});
+
 test('nullable function calls evaluate arguments before reporting a missing callee', async t => {
   await matchesNode(t, [{ callbacks: {
     'package.json': JSON.stringify({ name: 'callbacks', main: 'index.js', types: 'index.d.ts' }),
@@ -3932,9 +3949,11 @@ test('arity overloads separate collection and receiver results inside and outsid
     `,
     'index.js': `
       function Shelf() { this.value = 0; }
+      function readItem(value, name) { return [value, name.length]; }
+      var adjust = function(value) { return value + 1; };
       Shelf.prototype.item = function(name, value) {
-        if (arguments.length === 1) return [this.value, name.length];
-        this.value = value;
+        if (arguments.length === 1) return readItem(this.value, name);
+        this.value = adjust(value);
         return this;
       };
       Shelf.prototype.read = function() { return this.item("key").length; };

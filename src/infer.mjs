@@ -3419,7 +3419,19 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const kind = fact => fact === 'false' ? 'boolean' : fact === "''" ? 'string' : fact === 'null' || fact === 'undefined' || PRIMITIVES.includes(fact) || fact === 'symbol' ? fact
           : /^(fn|ctor|method):/u.test(fact) ? 'function' : 'object';
         const a = new Set(left.map(kind));
-        if (left.length && right.length && pureCondition(node.left) && pureCondition(node.right)
+        // A numeric unary chain on a primitive local (e.g. mode === ~~mode)
+        // cannot run a conversion hook. Symbol and bigint coercions can throw.
+        const pureOperand = operand => {
+          if (pureCondition(operand)) return true;
+          let base = strip(operand);
+          while (ts.isPrefixUnaryExpression(base) && [K.TildeToken, K.PlusToken, K.MinusToken].includes(base.operator)) {
+            base = strip(base.operand);
+          }
+          if (!ts.isIdentifier(base)) return false;
+          const facts = readFacts.get(nodeId(base) + sfx(base, context));
+          return facts?.length && facts.every(fact => isEmpty(fact) || PRIMITIVES.includes(fact));
+        };
+        if (left.length && right.length && pureOperand(node.left) && pureOperand(node.right)
             && !right.some(fact => a.has(kind(fact)))) {
           foldedComparisons.add(nodeId(node) + sfx(node, context));
         }
@@ -6109,8 +6121,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The copies of a top-level function that matter: one per call string, and the shared copy
     // when the function is used as a value or has no direct calls.
     copiesOf,
-    // The copy of a top-level function a call made by the copy `s` runs, or undefined when the
-    // call does not name a top-level function.
+    // Every possible callee, when the argument list is passed directly.
+    directTargets: (call, s = '') => {
+      const targets = callTargets.get(nodeId(call) + s);
+      if (!targets?.complete || !targets.fns.size) return;
+      const callee = strip(call.expression);
+      if (ts.isPropertyAccessExpression(callee) && ['call', 'apply'].includes(callee.name.text)) return;
+      return [...targets.fns];
+    },
+    // The copy of a top-level function a call made by the copy `s` runs.
     calleeVariant: (call, s = '') => {
       const key = nodeId(call) + s;
       return callVariants.has(key) ? callVariants.get(key) : undefined;
@@ -6259,8 +6278,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     isDeadEverywhere: node => {
       if (!deadStatements.has(nodeId(node))) return false;
       // Walked in none of the copies that are lowered.
-      const fn = ts.findAncestor(node, ancestor => ts.isFunctionDeclaration(ancestor) && ts.isSourceFile(ancestor.parent));
-      const copies = fn && specializable(fn) ? copiesOf(fn) : [''];
+      // Arity-specialized methods and module functions assigned to variables
+      // also walk statements under copy suffixes, including nested callbacks.
+      const fn = ts.findAncestor(node, ancestor => isFunctionNode(ancestor)
+        && (methodCopies.has(ancestor) || specializable(ancestor)));
+      const copies = methodCopies.has(fn) ? [...methodCopies.get(fn).values()].map(copy => copy.suffix)
+        : fn ? copiesOf(fn) : [''];
       return !copies.some(suffix => walkedStatements.has(nodeId(node) + '|' + suffix));
     },
     builtinAlias,

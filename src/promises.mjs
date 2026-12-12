@@ -61,18 +61,22 @@ export function createPromiseLowering(ctx) {
   // Promise resolution only needs to distinguish a callable from a non-callable.
   // Keep ordinary reads of supported optional getters unchanged. For mixed
   // signatures with no value representation, use this projection only for lookup.
-  const projectedGetters = new WeakSet();
+  const projectedGetters = new WeakMap();
   function getterResult(decl, type) {
     if (!ts.isGetAccessorDeclaration(decl) || decl.name.text !== 'then' || !type?.isUnion()
         || decl.modifiers?.some(mod => mod.kind === K.StaticKeyword)) return;
     const functions = type.types.filter(part => part.getCallSignatures().length);
     const F = ts.TypeFlags;
     const plain = F.NumberLike | F.StringLike | F.BooleanLike | F.BigIntLike | F.ESSymbolLike | F.Null | F.Undefined;
-    if (functions.length !== 1 || !type.types.some(part => part.flags & plain)
-        || !type.types.every(part => part === functions[0] || part.flags & plain)) return;
+    const nonCallable = part => part.flags & plain || part.flags & F.Object
+      && !part.getCallSignatures().length && !part.getConstructSignatures().length;
+    if (functions.length !== 1 || !type.types.every(part => part === functions[0] || nonCallable(part))) return;
     const fn = ctx.valueType(functions[0]);
     if (!ctx.fnOf(fn)) return;
-    projectedGetters.add(decl);
+    const tag = part => part.flags & F.NumberLike ? 'number' : part.flags & F.StringLike ? 'string'
+      : part.flags & F.BooleanLike ? 'boolean' : part.flags & F.BigIntLike ? 'bigint'
+        : part.flags & F.ESSymbolLike ? 'symbol' : part.flags & F.Undefined ? 'undefined' : 'object';
+    projectedGetters.set(decl, new Set(type.types.filter(nonCallable).map(tag)));
     return `optional<${fn}>`;
   }
 
@@ -86,12 +90,13 @@ export function createPromiseLowering(ctx) {
         return [{ kind: 'if', test: test.ir, yes: branch(bare.whenTrue), no: branch(bare.whenFalse) }];
       }
       const type = ctx.typeAt(bare);
-      if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) fail(bare, 'a then getter branch needs a known callable or primitive type');
+      if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) fail(bare, 'a then getter branch needs a known callable or non-callable type');
       const value = ctx.expression(bare, locals);
       if (type.getCallSignatures().length || type.isUnion?.() && type.types.some(part => part.getCallSignatures().length)) {
         return [{ kind: 'return', value: ctx.coerce(ctx.returned(value, bare), result, bare) }];
       }
-      // The primitive is discarded, but producing it can run user code or throw.
+      // Only callability matters. Even an object with its own then method
+      // is discarded here, after its constructor and initializers run.
       const missing = { kind: 'undefined', type: result };
       if (!value.ir || ['literal', 'textliteral', 'void'].includes(value.ir.kind)) return [{ kind: 'return', value: missing }];
       return [{ kind: 'return', value: { kind: 'bind', name: ctx.receiverName(), value: value.ir, then: missing } }];
@@ -100,7 +105,25 @@ export function createPromiseLowering(ctx) {
   }
 
   function checkGetterRead(node, getter) {
-    if (projectedGetters.has(getter)) fail(node, 'a mixed callable and primitive then getter can only be read by promise resolution');
+    const tags = projectedGetters.get(getter);
+    if (!tags) return;
+    let parent = node.parent;
+    while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
+    if (!ts.isTypeOfExpression(parent)) fail(node, 'a mixed then getter can only be read by promise resolution or typeof');
+    return tags;
+  }
+
+  // The projection preserves exactly one bit. A typeof query is valid when
+  // all non-callable alternatives give the same answer to that query.
+  function getterTypeof(value, subject, emit) {
+    const answers = new Set([...value.thenTags].map(emit));
+    if (answers.size !== 1) fail(subject, 'typeof cannot distinguish these non-callable then getter alternatives');
+    const [no] = answers;
+    const yes = emit('function');
+    if (yes === no) return { kind: 'bind', name: ctx.receiverName(), value: value.ir, then: yes };
+    const test = { kind: 'isundefined', value: value.ir, negate: true };
+    if (yes.type === 'bool') return { ...test, negate: yes.value === 'true' };
+    return { kind: 'conditional', test, yes, no };
   }
 
   // `Promise<T>` → `promise<T>` (`promise<void>` for `Promise<void>`); '' when T has no promise.
@@ -1127,6 +1150,6 @@ export function createPromiseLowering(ctx) {
   }
 
   return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue,
-    getterResult, getterReturn, checkGetterRead,
+    getterResult, getterReturn, checkGetterRead, getterTypeof,
     defineThenable, returnedThenable, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
 }

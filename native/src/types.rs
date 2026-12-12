@@ -575,7 +575,7 @@ impl Scalar {
     }
 
     /// A weak collection or reference: `weakmap<K,V>`, `weakset<K>`, `weakref<K>`, or a
-    /// `FinalizationRegistry` (`finreg<H>`). Keys and targets are objects with identity
+    /// `FinalizationRegistry` (`finreg<H>`). Keys and targets are symbols or objects with identity
     /// (class or record handles, or `object` for any of them in a map or set); values and held
     /// values are owned values without a borrowed view. A held value cannot be a collection;
     /// a map's value can, as a `Map`'s can (the front end proves the copies unobservable).
@@ -595,7 +595,7 @@ impl Scalar {
             )
         };
         let plain = |ty: Self| owned(ty) && !ty.defined().unwrap_or(ty).is_collection();
-        let target = matches!(key.def(), Def::Class(_) | Def::Record(_));
+        let target = matches!(key.def(), Def::Class(_) | Def::Record(_) | Def::Symbol);
         let any = target || key.def() == Def::WeakObject;
         Some(Self::intern(match (kind, value) {
             ("weakmap", Some(value)) if any && owned(value) => Def::WeakMap(key, value),

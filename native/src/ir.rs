@@ -517,7 +517,7 @@ pub(crate) enum WeakOp {
     Unregister,
 }
 
-/// The numeric fields in a resolved English Date format.
+/// The numeric fields in a resolved Gregorian Date format.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DateField {
@@ -559,6 +559,7 @@ pub(crate) enum DateZone {
 pub(crate) struct DateFormat {
     pub zone: DateZone,
     pub parts: Vec<DatePart>,
+    pub digits: Option<[char; 10]>,
 }
 
 /// `Date` operations; the local-time ones read the host time zone
@@ -1371,6 +1372,9 @@ pub(crate) enum Expr {
     WeakCall {
         op: WeakOp,
         args: Vec<Expr>,
+        /// An insertion or reference construction that can reject a registered symbol.
+        #[serde(default)]
+        symbolcheck: bool,
         #[serde(rename = "type", default)]
         ty: Option<Scalar>,
     },

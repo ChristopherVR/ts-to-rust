@@ -41,7 +41,8 @@ The numeric offset uses the actual instant. For the name only, [V8 maps instants
 
 `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a literal locale or a nonempty array of literal locales. Node validates every entry and selects the first available locale. For example, `['zz-ZZ', 'fr-FR']` selects French. A list with no available locale fails at conversion. The compiler supports these resolved locales.
 
-- `en`, `en-US`, `en-GB`, `en-AU`, `en-CA`
+- `en`, `en-US`, `en-GB`, `en-AU`, `en-CA`, `en-IN`
+- `ar`, `ar-EG`, `ar-AE`, `ar-MA`, `bn`, `bn-BD`, `bn-IN`, `hi`, `hi-IN`
 - `de`, `de-DE`, `fr`, `fr-FR`, `es`, `es-ES`, `it`, `it-IT`, `pt`, `pt-BR`
 - `nl`, `nl-NL`, `sv`, `sv-SE`, `pl`, `pl-PL`, `ru`, `ru-RU`
 - `ja`, `ja-JP`, `ko`, `ko-KR`, `zh`, `zh-CN`, `zh-TW`
@@ -51,6 +52,8 @@ These methods use the host time zone by default. A literal `timeZone` selects a 
 Pass an object literal with literal values to customize the output. The compiler uses its Node.js version of `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation. Generated Rust fills in those fields at run time. Recompiling with a different version of ICU can change the formatting.
 
 - Use `dateStyle` or `timeStyle` for a preset. Only `toLocaleString` accepts both styles.
+- Use the locale's default digits or request a decimal numbering system with `numberingSystem` or a Unicode locale extension such as `'hi-IN-u-nu-deva'`. The compiler reads the ten digits from ICU. They apply to numeric fields, fractional seconds and numeric time zone offsets. For example, `numberingSystem: 'latn'` selects Latin digits while preserving Arabic month names in `'ar-EG'`.
+- Locale tags can also specify an hour cycle, as in `'en-US-u-hc-h23'`. Explicit options take precedence over the corresponding locale extensions. The resolved calendar must be Gregorian. You can specify `calendar: 'gregory'` to override a calendar extension.
 - For individual fields, use `weekday`, `era`, `year`, `month`, `day`, `hour`, `minute`, `second`, `fractionalSecondDigits` (1–3) and `timeZoneName`. You can also specify `hour12`, `hourCycle` and `formatMatcher`.
 - Use `dayPeriod` with `'long'`, `'short'` or `'narrow'` for a phrase such as “in the morning”. You can request it alone or with a 12-hour clock. The label depends on the displayed precision. In US English, 12:01 PM can display as “12 noon” with only the hour or “12:01 in the afternoon” with minutes.
 - For a regional zone, use an IANA name such as `'America/New_York'`. Node validates the name and normalizes aliases at conversion. The generated code looks up the offset at the date's instant using the bundled [time zone database](#local-time), including daylight saving transitions. An unavailable identifier raises a runtime error.
@@ -68,6 +71,9 @@ Invalid settings, including a preset combined with individual fields, fail at co
 | `d.toLocaleTimeString('en-US', { timeZone: 'UTC' })` | `12:00:00 AM` |
 | `d.toLocaleDateString('en-GB', { timeZone: 'UTC', dateStyle: 'full' })` | `Thursday, 1 January 1970` |
 | `d.toLocaleDateString('ja-JP', { timeZone: 'UTC', dateStyle: 'full' })` | `1970年1月1日木曜日` |
+| `d.toLocaleDateString('hi-IN-u-nu-deva', { timeZone: 'UTC', dateStyle: 'full' })` | `गुरुवार, १ जनवरी १९७०` |
+| `d.toLocaleDateString('bn-BD', { timeZone: 'UTC' })` | `১/১/১৯৭০` |
+| `d.toLocaleDateString('en-US', { timeZone: 'UTC', numberingSystem: 'arab' })` | `١/١/١٩٧٠` |
 | `d.toLocaleTimeString('en-US', { timeZone: '+12', dayPeriod: 'long' })` | `noon` |
 | `d.toLocaleTimeString('en-GB', { timeZone: 'America/New_York', timeZoneName: 'shortOffset' })` | `19:00:00 GMT-5` |
 | `d.toLocaleTimeString('fr-FR', { timeZone: '-03:30', timeStyle: 'full' })` | `20:30:00 UTC−03:30` |

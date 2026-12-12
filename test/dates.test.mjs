@@ -93,6 +93,63 @@ export function styles(): string {
 }`, ['styles']);
 });
 
+test('Date numbering systems preserve native digits, localized text, widths and era years', async t => {
+  const locales = ['ar', 'ar-AE', 'ar-EG', 'ar-MA', 'bn', 'bn-IN', 'bn-BD', 'hi', 'hi-IN', 'en-IN',
+    'hi-IN-u-nu-deva', 'en-US-u-hc-h23-nu-arab', 'zh-CN-u-nu-hanidec', 'en-GB-u-nu-mathsans'];
+  const cases = [
+    ['', {}],
+    ['Date', { dateStyle: 'short' }],
+    ['', { dateStyle: 'full', timeStyle: 'short' }],
+    ['Date', { year: 'numeric', month: '2-digit', day: 'numeric', era: 'long' }],
+    ['Time', { hour: '2-digit', minute: '2-digit', second: 'numeric', fractionalSecondDigits: 3 }],
+    ['Time', { hour: 'numeric', hour12: true, minute: 'numeric', dayPeriod: 'long' }],
+  ];
+  const calls = locales.flatMap(locale => cases.map(([method, options]) =>
+    `d.toLocale${method}String('${locale}', ${JSON.stringify({ ...options, timeZone: 'UTC' })})`));
+  await matchesNodeIn(t, `
+export function digits(): string {
+  const out: string[] = [];
+  for (const t of [0, -1, 43200007, Date.UTC(2024, 8, 3, 15, 4, 5, 678), Date.UTC(-1, 0),
+    -62167219200000, -8.64e15, 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(${calls.join(',\n      ')},
+      d.toLocaleString('ar-EG', { timeZone: 'UTC', numberingSystem: 'latn' }),
+      d.toLocaleString(['zz-ZZ', 'bn-IN-u-nu-latn'], { timeZone: '+05:45', numberingSystem: 'beng' }),
+      d.toLocaleDateString('ja-JP-u-ca-japanese', { calendar: 'gregory', timeZone: 'UTC', dateStyle: 'full' }));
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
+test('Date numbering systems format regional offsets across daylight saving changes', async t => {
+  await matchesNodeIn(t, `
+export function offsets(): string {
+  const out: string[] = [];
+  for (const t of [Date.UTC(1880, 0), 0, Date.UTC(2024, 2, 10, 6, 59, 59), Date.UTC(2024, 2, 10, 7)]) {
+    const d = new Date(t);
+    out.push(d.toLocaleTimeString('ar-EG', { timeZoneName: 'longOffset' }),
+      d.toLocaleTimeString('bn-BD', { timeZone: 'Asia/Kathmandu', timeZoneName: 'shortOffset' }),
+      d.toLocaleTimeString('en-GB', { timeZone: 'America/New_York', timeZoneName: 'longOffset', numberingSystem: 'mathbold' }));
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }, { TZ: 'America/New_York' }]);
+});
+
+test('Date numeric fields match Node across the installed ICU numbering systems', async t => {
+  const calls = Intl.supportedValuesOf('numberingSystem').map(system =>
+    `d.toLocaleString('en-GB', { numberingSystem: '${system}', timeZone: 'UTC', year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3 })`);
+  await matchesNodeIn(t, `
+export function systems(): string {
+  const out: string[] = [];
+  for (const t of [Date.UTC(1987, 5, 24, 3, 51, 0, 9), Date.UTC(2024, 11, 31, 23, 59, 59, 999)]) {
+    const d = new Date(t);
+    out.push(${calls.join(',\n      ')});
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
 test('Date day periods follow the local hour and the displayed precision around noon', async t => {
   await compareStrings(t, `
 export function periods(): string {
@@ -279,7 +336,9 @@ export function order(): string {
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
-    ['other locale', 'export function f(d: Date): string { return d.toLocaleTimeString("ar-EG"); }', /Unsupported Date locale/u],
+    ['other locale', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR"); }', /Unsupported Date locale/u],
+    ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP-u-ca-japanese"); }', /Unsupported Date calendar/u],
+    ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],
     ['unavailable locale', 'export function f(d: Date): string { return d.toLocaleString(["zz-ZZ"]); }', /Unsupported Date locale/u],
     ['empty list', 'export function f(d: Date): string { return d.toLocaleString([]); }', /literal locale/u],
     ['invalid later tag', 'export function f(d: Date): string { return d.toLocaleString(["en", "bad_tag"]); }', /Invalid Date locale/u],

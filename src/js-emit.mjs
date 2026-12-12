@@ -436,6 +436,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     // A newly used name makes the members of that name in reachable classes live.
     for (const declaration of reachable) if (declaration.kind === 'class') queue.push(declaration);
   }
+  function omittedStatement(node) {
+    return ts.isStatement(node) && (types.isDeadEverywhere(node) || types.isBuiltinDefault(node) || types.referenceError(node));
+  }
   function scan(node) {
     (function visit(child) {
       if (types.constructorAliases.has(child)) {
@@ -451,7 +454,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (model.tables.has(child)) return useTable(child, model.tables.get(child));
       // Statements dead in every copy (and the opening default of an unpassed parameter) lower
       // to nothing: what only they name is not reachable.
-      if (ts.isStatement(child) && (types.isDeadEverywhere(child) || types.isBuiltinDefault(child) || types.referenceError(child))) return;
+      if (omittedStatement(child)) return;
       if (regexBuilder(child) && !foldRegex(child).error) return;
       if (ts.isIdentifier(child)) {
         runtimeNames?.add(child);
@@ -924,7 +927,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       for (const root of nodes) {
         (function visit(child) {
-          if (types.constructorAliases.has(child) || foldedTables.has(child)) return;
+          if (types.constructorAliases.has(child) || foldedTables.has(child) || omittedStatement(child)) return;
           if (ts.isIdentifier(child)) used.set(checker.getSymbolAtLocation(child), true);
           ts.forEachChild(child, visit);
         })(root);
@@ -984,7 +987,11 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           env = { ...moduleScope, s };
           const target = errors ? new Output(source) : out;
           try {
-            emitFunction(decl, target, classRef, typed, name);
+            // CommonJS exports and lexical bindings live in separate namespaces.
+            // A public alias may reuse a private function's name.
+            const visible = !exportsUsed.some(item => item.name === name
+              && declarationOf.get(exportedSymbol(module, name)) !== declaration);
+            emitFunction(decl, target, classRef, typed, name, visible);
           } catch (error) {
             if (!errors || !(error instanceof JsError)) throw error;
             if (!errors.includes(error.message)) errors.push(error.message);
@@ -1311,7 +1318,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   function asyncPrefix(fn) {
     return fn.modifiers?.some(m => m.kind === K.AsyncKeyword) ? 'async ' : '';
   }
-  function emitFunction(fn, out, classRef, typed, name = fn.name.text) {
+  function emitFunction(fn, out, classRef, typed, name = fn.name.text, visible = true) {
+    const prefix = visible ? 'export ' : '';
     const defaults = types.defaultsCopy(fn, env.s, classRef);
     if (defaults) {
       const params = defaults.params.map((type, i) => `arg${i}: ${type ? typed(type, fn, 'defaults argument') : 'boolean'}`);
@@ -1348,7 +1356,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           entries.push(`...(${flag} ? { ${entry} } : {})`);
         }
       }
-      out.add(`export function ${name}(${params.join(', ')}): ${result} { ${checks.join(' ')} return { ${entries.join(', ')} }; }\n`,
+      out.add(`${prefix}function ${name}(${params.join(', ')}): ${result} { ${checks.join(' ')} return { ${entries.join(', ')} }; }\n`,
         fn.getStart(fn.getSourceFile()));
       return;
     }
@@ -1357,7 +1365,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const { params, returns } = signature(fn, classRef, typed);
     if (self) params.unshift(`__this: ${classRef(self)}`);
     else if (mode === 'param') params.unshift(`__this: ${typed(types.receiverType(fn, classRef, env.s), fn, 'the receiver this')}`);
-    out.add(`export ${asyncPrefix(fn)}function ${name}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
+    out.add(`${prefix}${asyncPrefix(fn)}function ${name}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
     const saved = env;
     env = { ...env, thisOf: mode ? fn : undefined, thisMode: mode, thisAliases: mode === 'module' ? receiverAliases(fn) : undefined };
     try {
@@ -3234,6 +3242,25 @@ function ${name}(target: ${snapshot}, rhs: number): number {
             && types.writesDictionary(inner.left, env.s) && name(inner.left.expression)
             && (ts.isIdentifier(inner.left.argumentExpression) || ts.isStringLiteral(inner.left.argumentExpression))) {
           chained.push({ statement: node, outer: node.expression, inner });
+        }
+      }
+      // A direct function or method may receive surplus arguments. Keep
+      // every argument observable by an override, rest parameter or arguments.
+      if (ts.isCallExpression(node) && node.arguments.length && !node.arguments.some(ts.isSpreadElement)) {
+        const targets = types.directTargets(node, env.s);
+        if (targets?.length && targets.every(fn => fn.parameters.length < node.arguments.length
+            && !fn.parameters.some(p => p.dotDotDotToken) && !readsArguments(fn))) {
+          const count = Math.max(...targets.map(fn => fn.parameters.length));
+          const unbound = child => ts.isIdentifier(child)
+            ? !checker.getSymbolAtLocation(child)?.valueDeclaration
+            : ts.forEachChild(child, unbound);
+          if (node.arguments.slice(count).every(arg => effectFree(arg) && !unbound(arg))) {
+            visit(node.expression);
+            for (const arg of node.arguments.slice(0, count)) visit(arg);
+            const pos = count ? node.arguments[count - 1].end : node.arguments.pos;
+            edits.push({ pos, end: node.arguments.end, text: '', after: true });
+            return;
+          }
         }
       }
       ts.forEachChild(node, visit);

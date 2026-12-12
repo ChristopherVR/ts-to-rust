@@ -5,7 +5,43 @@ use super::{Emitter, Result, Scopes, invalid};
 use crate::ir::{Expr, WeakOp};
 use crate::types::Scalar;
 
+const MAP_ERROR: &str = "Invalid value used as weak map key";
+const SET_ERROR: &str = "Invalid value used in weak set";
+
 impl Emitter<'_> {
+    fn check_weak_symbol(&self, key: Scalar, name: &str, message: &str) -> String {
+        if key != Scalar::symbol() {
+            return String::new();
+        }
+        self.weak_type_error(
+            &format!("{name}.key().is_some()"),
+            &format!("{message:?}.encode_utf16().collect::<::std::vec::Vec<_>>()"),
+        )
+    }
+
+    fn weak_type_error(&self, condition: &str, message: &str) -> String {
+        let reject = if self.current_fallible.get() || self.catching() {
+            self.throw_statement(&format!(
+                "::core::result::Result::Err(self::__tsr_error::Error::new(\"TypeError\", {message}))"
+            ))
+        } else {
+            format!(
+                "::std::panic!(\"TypeError: {{}}\", ::std::string::String::from_utf16_lossy(&{message}));"
+            )
+        };
+        format!("if {condition} {{ {reject} }}\n")
+    }
+
+    fn check_weak_token(&self, ty: Scalar, token: &str) -> String {
+        if ty != Scalar::symbol() {
+            return String::new();
+        }
+        self.weak_type_error(
+            &format!("{token}.key().is_some()"),
+            &format!("\"Invalid unregisterToken ('\".encode_utf16().chain({token}.text()).chain(\"')\".encode_utf16()).collect::<::std::vec::Vec<_>>()"),
+        )
+    }
+
     /// A weak collection or reference operation: its type and Rust expression.
     pub(super) fn weak_call(
         &self,
@@ -49,6 +85,9 @@ impl Emitter<'_> {
         // An object argument, borrowed: a key, a target or an unregister token.
         let object = |arg: &Expr, expected: Option<Scalar>| -> Result<String> {
             let ty = self.expression_type(arg, scope)?;
+            if ty == Scalar::symbol() && expected.is_none_or(|key| key == ty) {
+                return self.record_borrow(arg, scope);
+            }
             // `object` (a `WeakMap<object, V>` key) takes any object with identity.
             let any = expected.is_none_or(Scalar::is_weak_object);
             if expected.is_some_and(|expected| expected != ty && !any)
@@ -86,6 +125,13 @@ impl Emitter<'_> {
                         object(arg, Some(key))?
                     };
                     parts.push_str(&format!("let {name} = {rust}; "));
+                    if !map || index % 2 == 0 {
+                        adds.push_str(&self.check_weak_symbol(
+                            key,
+                            &name,
+                            if map { MAP_ERROR } else { SET_ERROR },
+                        ));
+                    }
                     if !map {
                         adds.push_str(&format!("{collection}.add({name}); "));
                     } else if index % 2 == 0 {
@@ -104,7 +150,13 @@ impl Emitter<'_> {
                 let Some(("weakref", key, _)) = ty.weak_parts() else {
                     return invalid(format!("new WeakRef needs a WeakRef type, got {ty}"));
                 };
-                (ty, format!("<{ty}>::new({})", object(&args[0], Some(key))?))
+                let target = object(&args[0], Some(key))?;
+                let name = self.fresh_local_name("__tsr_target", scope);
+                let check = self.check_weak_symbol(key, &name, "WeakRef: invalid target");
+                (
+                    ty,
+                    format!("{{ let {name} = {target}; {check}<{ty}>::new({name}) }}"),
+                )
             }
             WeakOp::NewRegistry => {
                 let ty = made.expect("a constructor's type");
@@ -167,16 +219,18 @@ impl Emitter<'_> {
                     return invalid("set needs a WeakMap");
                 };
                 // The key and value are evaluated before the map is changed.
-                let key = object(&args[1], Some(key))?;
+                let key_value = object(&args[1], Some(key))?;
                 let stored = self
                     .owned_value(&args[2], scope)?
                     .expect(value, "WeakMap value")?;
                 let key_name = self.fresh_local_name("__tsr_key", scope);
                 let held = self.fresh_local_name("__tsr_value", scope);
+                let map = self.fresh_local_name("__tsr_weak", scope);
+                let check = self.check_weak_symbol(key, &key_name, MAP_ERROR);
                 (
                     Scalar::Void,
                     format!(
-                        "{{ let {key_name} = {key}; let {held} = {stored}; {rust}.set({key_name}, {held}) }}"
+                        "{{ let {map} = &{rust}; let {key_name} = {key_value}; let {held} = {stored}; {check}{map}.set({key_name}, {held}) }}"
                     ),
                 )
             }
@@ -185,9 +239,15 @@ impl Emitter<'_> {
                 if kind != "weakset" {
                     return invalid("add needs a WeakSet");
                 }
+                let name = self.fresh_local_name("__tsr_key", scope);
+                let set = self.fresh_local_name("__tsr_weak", scope);
+                let value = object(&args[1], Some(key))?;
+                let check = self.check_weak_symbol(key, &name, SET_ERROR);
                 (
                     Scalar::Void,
-                    format!("{rust}.add({})", object(&args[1], Some(key))?),
+                    format!(
+                        "{{ let {set} = &{rust}; let {name} = {value}; {check}{set}.add({name}) }}"
+                    ),
                 )
             }
             WeakOp::Deref => {
@@ -211,16 +271,43 @@ impl Emitter<'_> {
                     .expect(held_ty, "held value")?;
                 let target_name = self.fresh_local_name("__tsr_target", scope);
                 let name = self.fresh_local_name("__tsr_held", scope);
+                let registry = self.fresh_local_name("__tsr_registry", scope);
+                let target_ty = self.expression_type(&args[1], scope)?;
+                let mut check = self.check_weak_symbol(
+                    target_ty,
+                    &target_name,
+                    "FinalizationRegistry.prototype.register: invalid target",
+                );
+                if target_ty == Scalar::symbol()
+                    && held_ty.defined().unwrap_or(held_ty) == target_ty
+                {
+                    let same = if held_ty == target_ty {
+                        format!("*{target_name} == {name}")
+                    } else {
+                        format!("::core::option::Option::Some(*{target_name}) == {name}")
+                    };
+                    check.push_str(&self.weak_type_error(
+                        &same,
+                        "\"FinalizationRegistry.prototype.register: target and holdings must not be same\".encode_utf16().collect::<::std::vec::Vec<_>>()",
+                    ));
+                }
                 let call = match args.get(3) {
-                    Some(token) => format!(
-                        "{rust}.register_token({target_name}, {name}, {})",
-                        object(token, None)?
-                    ),
-                    None => format!("{rust}.register({target_name}, {name})"),
+                    Some(token) => {
+                        let key = self.fresh_local_name("__tsr_token", scope);
+                        let value = object(token, None)?;
+                        let valid =
+                            self.check_weak_token(self.expression_type(token, scope)?, &key);
+                        format!(
+                            "let {key} = {value}; {check}{valid}{registry}.register_token({target_name}, {name}, {key})"
+                        )
+                    }
+                    None => format!("{check}{registry}.register({target_name}, {name})"),
                 };
                 (
                     Scalar::Void,
-                    format!("{{ let {target_name} = {target}; let {name} = {held}; {call} }}"),
+                    format!(
+                        "{{ let {registry} = &{rust}; let {target_name} = {target}; let {name} = {held}; {call} }}"
+                    ),
                 )
             }
             WeakOp::Unregister => {
@@ -228,9 +315,15 @@ impl Emitter<'_> {
                 if kind != "finreg" {
                     return invalid("unregister needs a FinalizationRegistry");
                 }
+                let registry = self.fresh_local_name("__tsr_registry", scope);
+                let token = self.fresh_local_name("__tsr_token", scope);
+                let value = object(&args[1], None)?;
+                let check = self.check_weak_token(self.expression_type(&args[1], scope)?, &token);
                 (
                     Scalar::Bool,
-                    format!("{rust}.unregister({})", object(&args[1], None)?),
+                    format!(
+                        "{{ let {registry} = &{rust}; let {token} = {value}; {check}{registry}.unregister({token}) }}"
+                    ),
                 )
             }
         })

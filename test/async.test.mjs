@@ -940,9 +940,11 @@ function read(item: Mixed, log: Log): void {
 export async function trace(): Promise<string> {
   const log = new Log();
   const item = new Mixed(log, 0);
+  log.put(typeof item.then === 'function' ? 'function' : 'plain');
   Promise.resolve(item).then(() => log.put('plain complete'));
   read(item, log);
   item.mode = 1;
+  log.put(typeof (item.then) !== 'function' ? 'plain' : 'function');
   Promise.resolve(item).then(() => log.put('call complete'));
   read(item, log);
   queueMicrotask(() => log.put('middle'));
@@ -990,7 +992,96 @@ export async function alternatives(): Promise<string> {
 `, ['trace', 'alternatives']);
 });
 
-test('mixed then getter projections cannot escape promise lookup', t => {
+test('mixed then getters evaluate object alternatives without assimilating those objects', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void) => void;
+class Alternative {
+  constructor(readonly log: Log, mode: number) {
+    log.put('construct' + mode);
+    if (mode < 0) throw new Error('constructor');
+  }
+  get then(): Handler {
+    this.log.put('unexpected lookup');
+    return ok => ok(99);
+  }
+}
+class Source {
+  constructor(readonly log: Log, public mode: number) {}
+  get then(): Handler | Alternative {
+    const n = this.mode;
+    this.log.put('get' + n);
+    if (n !== 1) return new Alternative(this.log, n);
+    return ok => { this.log.put('call' + n + '/' + this.mode); ok(12); };
+  }
+}
+function observe(item: Source, log: Log): void {
+  Promise.resolve<Source | number>(item).then(x => {
+    if (typeof x === 'number') log.put('value' + x);
+    else log.put(x === item ? 'same' : 'other');
+  }, e => log.put('failure ' + String(e)));
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const item = new Source(log, 0);
+  observe(item, log);
+  item.mode = 1;
+  observe(item, log);
+  queueMicrotask(() => log.put('tick'));
+  item.mode = -1;
+  observe(item, log);
+  item.mode = 2;
+  observe(item, log);
+  log.put('sync');
+  await 0;
+  log.put('after');
+  await 0;
+  return log.text;
+}
+export async function reads(): Promise<string> {
+  const log = new Log();
+  const item = new Source(log, 0);
+  log.put(typeof item.then);
+  if (typeof item.then === 'object') log.put('plain');
+  item.mode = 1;
+  log.put(typeof item.then);
+  if ('function' === typeof item.then) log.put('callable');
+  item.mode = -1;
+  try { log.put(typeof item.then); }
+  catch (e) { log.put('caught ' + String(e)); }
+  return log.text;
+}
+class Container {
+  constructor(readonly log: Log, public mode: number) {}
+  field(n: number): number {
+    this.log.put('field' + n);
+    if (this.mode < 0) throw new Error('init');
+    return n;
+  }
+  get then(): Handler | { a: number; b: number } | number[] {
+    if (this.mode === 1) return ok => ok(5);
+    if (this.mode === 2) return [this.field(3), this.field(4)];
+    return { a: this.field(1), b: this.field(2) };
+  }
+}
+export async function containers(): Promise<string> {
+  const log = new Log();
+  const item = new Container(log, 0);
+  for (let i = -1; i <= 2; i++) {
+    item.mode = i;
+    Promise.resolve<Container | number>(item).then(x => {
+      if (typeof x === 'number') log.put('number ' + x);
+      else log.put(x === item ? 'same' : 'different');
+    }, e => log.put(String(e)));
+  }
+  log.put('sync');
+  await 0;
+  await 0;
+  return log.text;
+}
+`, ['trace', 'reads', 'containers']);
+});
+
+test('mixed then getters reject direct reads that need the discarded value or its exact type', t => {
   rejects(t, `
     class Source {
       get then(): ((ok: (n: number) => void) => void) | number {
@@ -999,6 +1090,14 @@ test('mixed then getter projections cannot escape promise lookup', t => {
     }
     export function run(): boolean { return new Source().then === 4; }
   `, /can only be read by promise resolution/);
+  rejects(t, `
+    class Source {
+      get then(): ((ok: (n: number) => void) => void) | number | { id: number } {
+        return { id: 4 };
+      }
+    }
+    export function run(): string { return typeof new Source().then; }
+  `, /typeof cannot distinguish these non-callable then getter alternatives/);
 });
 
 test('optional then getters require a result type that can hold both outcomes', t => {

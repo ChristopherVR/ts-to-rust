@@ -1493,8 +1493,16 @@ pub mod __tsr_date {
         Era(&'static [&'static str; 2]),
     }
 
-    pub fn format_locale(instant: f64, to_zone: fn(f64) -> f64, parts: &[Part]) -> Vec<u16> {
-        use ::std::fmt::Write;
+    pub const LATIN_DIGITS: &[char; 10] = &['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+
+    fn decimal(out: &mut String, digits: &[char; 10], value: i64, width: u32) {
+        if value >= 10 || width > 1 {
+            decimal(out, digits, value / 10, width.saturating_sub(1));
+        }
+        out.push(digits[(value % 10) as usize]);
+    }
+
+    pub fn format_locale(instant: f64, to_zone: fn(f64) -> f64, parts: &[Part], digits: &[char; 10]) -> Vec<u16> {
         if instant.is_nan() {
             return "Invalid Date".encode_utf16().collect();
         }
@@ -1505,13 +1513,7 @@ pub mod __tsr_date {
         let era_year = if year > 0 { year } else { 1 - year };
         let mut out = String::new();
         for part in parts {
-            let mut number = |n: i64, two| {
-                if two {
-                    write!(out, "{n:02}").unwrap();
-                } else {
-                    write!(out, "{n}").unwrap();
-                }
-            };
+            let mut number = |n: i64, two| decimal(&mut out, digits, n, if two { 2 } else { 1 });
             match *part {
                 Part::Literal(text) => out.push_str(text),
                 Part::Year(two) => number(if two { era_year % 100 } else { era_year }, two),
@@ -1523,9 +1525,9 @@ pub mod __tsr_date {
                 Part::H24(two) => number((hour + 23) % 24 + 1, two),
                 Part::Minute(two) => number(minute, two),
                 Part::Second(two) => number(second, two),
-                Part::Fraction(digits) => {
-                    let fraction = ms / 10_i64.pow(3 - digits);
-                    write!(out, "{fraction:0width$}", width = digits as usize).unwrap();
+                Part::Fraction(width) => {
+                    let fraction = ms / 10_i64.pow(3 - width);
+                    decimal(&mut out, digits, fraction, width);
                 }
                 Part::MonthName(names) => out.push_str(names[month as usize]),
                 Part::Weekday(names) => out.push_str(names[weekday as usize]),
@@ -1543,12 +1545,14 @@ pub mod __tsr_date {
                     out.push_str(if offset > 0 { east } else { west });
                     let seconds = offset.abs();
                     let width = if long { 2 } else { 1 };
-                    write!(out, "{:0width$}", seconds / 3600).unwrap();
+                    decimal(&mut out, digits, seconds / 3600, width);
                     if long || seconds % 3600 != 0 {
-                        write!(out, ":{:02}", seconds / 60 % 60).unwrap();
+                        out.push(':');
+                        decimal(&mut out, digits, seconds / 60 % 60, 2);
                     }
                     if seconds % 60 != 0 {
-                        write!(out, ":{:02}", seconds % 60).unwrap();
+                        out.push(':');
+                        decimal(&mut out, digits, seconds % 60, 2);
                     }
                 }
                 Part::Era(names) => out.push_str(names[usize::from(year > 0)]),

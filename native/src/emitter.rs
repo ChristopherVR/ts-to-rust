@@ -643,7 +643,8 @@ impl<'m> Emitter<'m> {
             let module = union_module(&emitter.output.borrow());
             emitter.output.borrow_mut().push_str(&module);
         }
-        if emitter.output.borrow().contains("self::__tsr_object::") {
+        let weak = emitter.output.borrow().contains("self::__tsr_weak::");
+        if weak || emitter.output.borrow().contains("self::__tsr_object::") {
             if emitter.uses_global_name("__tsr_object") {
                 return invalid("module binding conflicts with the object helper");
             }
@@ -661,7 +662,6 @@ impl<'m> Emitter<'m> {
             )
             .expect("writing to a String cannot fail");
         }
-        let weak = emitter.output.borrow().contains("self::__tsr_weak::");
         // The interop runtime shares the event loop's job queue (and runs timers on it).
         if emitter.output.borrow().contains("self::__tsr_async::")
             || host_runtimes.contains("super::__tsr_async::")
@@ -703,6 +703,12 @@ impl<'m> Emitter<'m> {
                 .output
                 .borrow_mut()
                 .push_str(include_str!("weak.rs"));
+            if emitter.output.borrow().contains("self::__tsr_symbol::") {
+                emitter
+                    .output
+                    .borrow_mut()
+                    .push_str(include_str!("weak_symbol.rs"));
+            }
         }
         if emitter.output.borrow().contains("self::__tsr_gen::") || uses_agen {
             if emitter.uses_global_name("__tsr_gen") {
@@ -4617,6 +4623,10 @@ impl<'m> Emitter<'m> {
                     return invalid("Date locale methods require format parts");
                 };
                 let time = format!("{receiver}.time()");
+                let digits = format.digits.map_or_else(
+                    || format!("{module}::LATIN_DIGITS"),
+                    |digits| format!("&{digits:?}"),
+                );
                 let to_zone = match &format.zone {
                     DateZone::Local => format!("{LOCAL}::local"),
                     DateZone::Fixed { minutes: 0 } => "::core::convert::identity".to_owned(),
@@ -4650,7 +4660,7 @@ impl<'m> Emitter<'m> {
                     .join(", ");
                 (
                     Scalar::Text,
-                    format!("{module}::format_locale({time}, {to_zone}, &[{parts}])"),
+                    format!("{module}::format_locale({time}, {to_zone}, &[{parts}], {digits})"),
                 )
             }
             D::NewLocal => (
@@ -9204,7 +9214,7 @@ impl<'m> Emitter<'m> {
                 )?;
                 (ty, wrap(rust))
             }
-            Expr::WeakCall { op, args, ty } => self.weak_call(*op, args, *ty, scope)?,
+            Expr::WeakCall { op, args, ty, .. } => self.weak_call(*op, args, *ty, scope)?,
             Expr::MathCall { name, args } => {
                 let numbers = || {
                     args.iter()
