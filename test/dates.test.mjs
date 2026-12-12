@@ -167,6 +167,55 @@ export function eras(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+test('Hebrew dates match Node for common and leap years, signed years and extreme days', async t => {
+  await compareStrings(t, `
+export function hebrew(): string {
+  const out: string[] = [];
+  // Hebrew years 0 and 1, whole millennia, special letter combinations,
+  // and the exceptional year lengths at 88369 and 193151.
+  for (const day of [-100000000, -2092973, -2092592, -2092591, -2092590, -2092589, -2092588,
+      -1727710, -1362476, -266742, -266359, -261250, -260895, -237508, -200977, -157892, -155708,
+      -141090, 0, 4998, 98137, 98522, 98875, 30183905, 30183906, 34432090, 68455171, 68455172,
+      68455173, 68455174, 70956769, 100000000, NaN]) {
+    const d = new Date(day * 86400000);
+    out.push(d.toLocaleDateString('en-u-ca-hebrew', { timeZone: 'UTC' }),
+      d.toLocaleDateString('he-IL', { calendar: 'hebrew', timeZone: 'UTC', dateStyle: 'full' }),
+      d.toLocaleString('fr', { calendar: 'hebrew', timeZone: 'UTC' }),
+      d.toLocaleTimeString('fa-IR', { calendar: 'hebrew', timeZone: 'UTC' }));
+  }
+  return out.join('|');
+}
+export function months(): string {
+  const out: string[] = [];
+  // A full nineteen-year cycle covers each leap position and year length.
+  for (let i = 0; i < 6940; i++) {
+    const d = new Date(Date.UTC(2010, 8, 9 + i));
+    out.push(d.toLocaleDateString('en', { calendar: 'hebrew', timeZone: 'UTC', dateStyle: 'long' }),
+      d.toLocaleDateString('fr-u-ca-hebrew', { timeZone: 'UTC' }));
+  }
+  return out.join('|');
+}
+`, ['hebrew', 'months']);
+});
+
+test('Hebrew Adar and New Year transitions follow local midnight', async t => {
+  await matchesNodeIn(t, `
+export function transitions(): string {
+  const out: string[] = [];
+  for (const t of [Date.UTC(2023, 8, 15, 21), Date.UTC(2024, 1, 9, 22), Date.UTC(2024, 2, 10, 22),
+      Date.UTC(2024, 3, 8, 21), Date.UTC(2024, 9, 2, 21)]) {
+    for (const delta of [-1, 0]) {
+      const d = new Date(t + delta);
+      out.push(d.toLocaleString('he-u-ca-hebrew', { timeZone: 'Asia/Jerusalem', dateStyle: 'long', timeStyle: 'short' }),
+        d.toLocaleDateString('ja-JP', { calendar: 'hebrew', timeZone: 'Asia/Jerusalem' }),
+        d.toLocaleDateString('ar-EG', { calendar: 'hebrew', month: 'long', day: 'numeric' }));
+    }
+  }
+  return out.join('|');
+}
+`, [{ TZ: 'UTC' }, { TZ: 'Asia/Jerusalem' }]);
+});
+
 test('Persian calendar matches Node on local Nowruz, month boundaries and signed years', async t => {
   const instants = ['0622-03-22', '2024-03-20', '2024-09-22', '2025-03-20', '2025-03-21']
     .flatMap(date => [Date.parse(date), Date.parse(date) - 12600000]).flatMap(t => [t - 1, t]);
@@ -653,8 +702,8 @@ export function run(): string {
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
-    ['unavailable calendar override', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR", { calendar: "hebrew" }); }', /Unsupported Date calendar/u],
-    ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-hebrew"); }', /Unsupported Date calendar/u],
+    ['unavailable calendar override', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR", { calendar: "dangi" }); }', /Unsupported Date calendar/u],
+    ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic-umalqura"); }', /Unsupported Date calendar/u],
     ['non-tabular Islamic calendar', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic"); }', /Unsupported Date calendar/u],
     ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "chinese" }); }', /Unsupported Date calendar/u],
     ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],

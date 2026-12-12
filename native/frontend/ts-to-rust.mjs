@@ -15,6 +15,7 @@ import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/transpile.mjs
 import { dirname as dirname11, resolve as resolve11 } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 // scripts/bundle/typescript.mjs
 import { statSync } from "node:fs";
@@ -9061,7 +9062,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
           return ["number"];
         }
         if (recordsOf(object).length && dictionaryKey(node, index, context)) {
-          const present = index.every((fact) => fact === "string") && ownKeyGuarded(node);
+          const present = ownKeyGuarded(node, index.every((fact) => fact === "string"));
           if (present) presentReads.set(nodeId(node) + sfx(node, context), recordsOf(object));
           return recordsOf(object).flatMap((root2) => {
             const dict = makeDictionary(root2);
@@ -9286,11 +9287,12 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   const convertedKeys = /* @__PURE__ */ new Set();
   const arrayLikeCalls = /* @__PURE__ */ new Map();
   const presentReads = /* @__PURE__ */ new Map();
-  function ownKeyGuarded(node) {
+  function ownKeyGuarded(node, stringKey) {
     const object = strip2(node.expression);
     const key = strip2(node.argumentExpression);
-    if (!typescript_default.isIdentifier(object) || !typescript_default.isIdentifier(key)) return false;
+    if (!typescript_default.isIdentifier(key)) return false;
     const tests = (condition) => {
+      if (!stringKey || !typescript_default.isIdentifier(object)) return false;
       const tested2 = ownKeyTest(strip2(condition));
       return Boolean(tested2) && typescript_default.isIdentifier(strip2(tested2[0])) && typescript_default.isIdentifier(strip2(tested2[1])) && checker.getSymbolAtLocation(strip2(tested2[0])) === checker.getSymbolAtLocation(object) && checker.getSymbolAtLocation(strip2(tested2[1])) === checker.getSymbolAtLocation(key);
     };
@@ -9322,7 +9324,23 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     const block = statement.parent;
     const branch = typescript_default.isBlock(block) && block.statements[0] === statement ? block : statement;
     const test = branch.parent;
-    if (!typescript_default.isIfStatement(test) || test.thenStatement !== branch) return false;
+    if (typescript_default.isForInStatement(test) && test.statement === branch) {
+      const binding = typescript_default.isVariableDeclarationList(test.initializer) ? test.initializer.declarations[0].name : strip2(test.initializer);
+      if (!typescript_default.isIdentifier(binding) || checker.getSymbolAtLocation(binding) !== checker.getSymbolAtLocation(key)) return false;
+      const ref = refOf(object);
+      if (!sameRef(ref, refOf(test.expression)) || assigns(branch, ref) || ref.symbol === checker.getSymbolAtLocation(key)) return false;
+      if (ref.symbol) return !changedByClosure(ref.symbol);
+      if (ref.base !== "this") return false;
+      const owner = ownerOf(enclosingFunction(test));
+      if (!owner || model.findMember(owner, ref.key) || !declaringClass(owner, ref.key)) return false;
+      for (const { source } of model.modules.values()) {
+        for (const site of writesIn(source).get(ref.key) ?? []) {
+          if (!typescript_default.isBinaryExpression(site) || strip2(site.left).expression?.kind !== K4.ThisKeyword || ![...classes.values()].some((info) => info.decl === enclosingFunction(site))) return false;
+        }
+      }
+      return true;
+    }
+    if (!stringKey || !typescript_default.isIdentifier(object) || !typescript_default.isIfStatement(test) || test.thenStatement !== branch) return false;
     const same = (a, b) => typescript_default.isIdentifier(strip2(a)) && checker.getSymbolAtLocation(strip2(a)) === checker.getSymbolAtLocation(b);
     const conjuncts = (condition) => {
       condition = strip2(condition);
@@ -17053,7 +17071,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       return commonJs;
     }
     if (!typescript_default.isObjectBindingPattern(parent.name)) fail3(parent.name, usage2);
-    if (selection) fail3(parent.name, "bind a selected import namespace by name and read its members");
+    if (selection) return false;
     for (const element of parent.name.elements) {
       if (element.dotDotDotToken || element.initializer || !typescript_default.isIdentifier(element.name) || element.propertyName && !(typescript_default.isIdentifier(element.propertyName) || typescript_default.isStringLiteral(element.propertyName))) {
         fail3(element, "destructuring an import() result supports plain names only ({ a, b: c })");
@@ -25960,11 +25978,16 @@ function typeOnlyModule(source, checker) {
 function analyzeSource(source, program, project, options = {}) {
   const shared = /* @__PURE__ */ new Map();
   const reasonBindings = /* @__PURE__ */ new Set();
+  const indexedViews = /* @__PURE__ */ new Set();
   let dataReasons = Boolean(options.interopPackages?.length);
   for (; ; ) {
     try {
-      return analyzeSharing(source, program, project, options, new Set(shared.keys()), reasonBindings, dataReasons);
+      return analyzeSharing(source, program, project, options, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews);
     } catch (error) {
+      if (error?.indexedView && !indexedViews.has(error.indexedView)) {
+        indexedViews.add(error.indexedView);
+        continue;
+      }
       if (error === DATA_REASONS && !dataReasons) {
         dataReasons = true;
         continue;
@@ -25997,7 +26020,7 @@ function failShared(node, kind, message) {
     throw error;
   }
 }
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [] } = {}, sharedKinds, reasonBindings, dataReasons) {
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [] } = {}, sharedKinds, reasonBindings, dataReasons, indexedViews) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = (file) => isDateDeclarationFile(file) || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
   const regexUses = /* @__PURE__ */ new Map();
@@ -28092,6 +28115,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return false;
   }
+  const dictionaryFieldStability = /* @__PURE__ */ new Map();
+  function stableDictionaryField(access) {
+    if (!typescript_default.isPropertyAccessExpression(access) || access.expression.kind !== K16.ThisKeyword) return false;
+    const symbol = checker.getSymbolAtLocation(access.name);
+    if (!symbol?.declarations?.every(typescript_default.isPropertyDeclaration)) return false;
+    if (dictionaryFieldStability.has(symbol)) return dictionaryFieldStability.get(symbol);
+    let replaced = false;
+    function scan(node) {
+      if (replaced) return;
+      if (typescript_default.isPropertyAccessExpression(node) && node.name.text === access.name.text && isWriteTarget2(node) && checker.getSymbolAtLocation(node.name) === symbol) {
+        const owner = typescript_default.findAncestor(node, typescript_default.isFunctionLike);
+        if (node.expression.kind !== K16.ThisKeyword || !owner || !typescript_default.isConstructorDeclaration(owner)) replaced = true;
+      }
+      typescript_default.forEachChild(node, scan);
+    }
+    for (const module of modules.keys()) scan(module);
+    dictionaryFieldStability.set(symbol, !replaced);
+    return !replaced;
+  }
   function isJsonText(node) {
     node = stripParens3(node);
     if (typescript_default.isIdentifier(node)) {
@@ -28818,12 +28860,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const moduleId = (target) => numberIr("f64", String(modules.get(target)));
   function selectImport(choices, key, test, value) {
     const name = "__tsr_selection" + chainCount++;
-    const then = choices.slice(0, -1).reduceRight((no, item) => ({
-      kind: "conditional",
-      test: { kind: "binary", op: "===", left: { kind: "variable", name }, right: test(item) },
-      yes: value(item),
-      no
-    }), value(choices.at(-1)));
+    const then = choices.slice(0, -1).reduceRight((no, item) => {
+      const yes = value(item);
+      if (yes.kind === no.kind && isDeepStrictEqual(yes, no)) return no;
+      return {
+        kind: "conditional",
+        test: { kind: "binary", op: "===", left: { kind: "variable", name }, right: test(item) },
+        yes,
+        no
+      };
+    }, value(choices.at(-1)));
     return { kind: "bind", name, value: key, then };
   }
   function dynamicImport(call, locals) {
@@ -28881,7 +28927,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!decl.initializer || !typescript_default.isIdentifier(decl.name)) return false;
     const module = namespaceOf(decl.initializer);
     if (!module) return false;
-    if (module.choices) fail2(decl, "read a selected import through its original namespace name");
+    if (module.choices) return false;
     namespaceAliases.set(checker.getSymbolAtLocation(decl.name), module);
     return true;
   }
@@ -28993,6 +29039,47 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const local = locals.get(checker.getSymbolAtLocation(node));
     if (!local) fail2(node, "selected module namespace is unavailable here");
     return { kind: "variable", name: local.name };
+  }
+  function bindSelectedImport(decl, selection, imported, locals) {
+    const id = imported ? expression(decl.initializer, locals).ir : namespaceId(decl.initializer, locals);
+    if (typescript_default.isIdentifier(decl.name)) {
+      namespaceImports.set(checker.getSymbolAtLocation(decl.name), selection);
+      const local = bindLocal(decl.name, { type: "f64", mutable: false }, locals);
+      return [{ kind: "let", name: local.name, type: local.type, mutable: false, value: id }];
+    }
+    if (!typescript_default.isObjectBindingPattern(decl.name)) fail2(decl, "a selected import needs a namespace name or object pattern");
+    const name = "__tsr_namespace" + chainCount++;
+    const statements = [{ kind: "let", name, type: "f64", mutable: false, value: id }];
+    for (const field of decl.name.elements) {
+      const key = field.propertyName ?? field.name;
+      if (field.dotDotDotToken || !typescript_default.isIdentifier(field.name) || !(typescript_default.isIdentifier(key) || typescript_default.isStringLiteralLike(key))) {
+        fail2(field, "selected namespace destructuring needs plain export names");
+      }
+      let type;
+      const value = selectImport(selection.choices, { kind: "variable", name }, (item) => moduleId(item.target), (item) => {
+        const target = canonical(checker.getExportsOfModule(item.symbol).find((entry) => entry.name === key.text));
+        let read;
+        if (!target) {
+          if (!field.initializer) fail2(field, "missing export in dynamic import alternative " + item.specifier.text);
+          read = expression(field.initializer, locals);
+        } else {
+          selectedMembers.set(field.name, target);
+          try {
+            read = lowerExpression(field.name, locals);
+          } finally {
+            selectedMembers.delete(field.name);
+          }
+          read = elementDefault(field, read, locals);
+        }
+        type ??= read.type;
+        if (!read.ir || read.type !== type) fail2(field, "dynamic import alternatives must give matching binding types");
+        if (isCollection(type)) fail2(field, "read a selected collection through its namespace to preserve sharing");
+        return read.ir;
+      });
+      const local = bindLocal(field.name, { type, mutable: false, selectedExport: true }, locals);
+      statements.push({ kind: "let", name: local.name, type, mutable: false, value });
+    }
+    return statements;
   }
   function expression(node, locals) {
     const member = typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node) ? stripParens3(node.expression) : node;
@@ -30659,7 +30746,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: fn.result, ir: { kind: "call", name: callName(fn, node.arguments.length), args: callArguments(fn, node, args, locals) } };
       }
       const calleeNode = stripParens3(target);
-      const callable = fnOf(valueType(typeAt(target)) ?? "");
+      const selected = hasImportChoices && typescript_default.isIdentifier(calleeNode) && locals.get(targetSymbol(calleeNode));
+      const callable = fnOf(selected?.selectedExport ? selected.type : valueType(typeAt(target)) ?? "");
       if (!fn && callable && typescript_default.isPropertyAccessExpression(calleeNode) && !q(calleeNode) && !q(node)) {
         const member = memberAt(calleeNode);
         const holder = !member && valueType(checker.getNonNullableType(typeAt(calleeNode.expression)));
@@ -31248,10 +31336,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   const boxedRecords = /* @__PURE__ */ new Set();
   const holdsRecords = (type) => Boolean(recordOf(type) && !tupleOf(type) && !sharedRecordOf(type) || definedOf(type) && holdsRecords(definedOf(type)) || elementOf(type) && holdsRecords(elementOf(type)));
+  function shareIndexedLiteral(use) {
+    const seen = /* @__PURE__ */ new Set();
+    while (typescript_default.isIdentifier(use)) {
+      const decl = checker.getSymbolAtLocation(use)?.valueDeclaration;
+      if (!decl || seen.has(decl) || !typescript_default.isVariableDeclaration(decl) || !decl.initializer || !typescript_default.isIdentifier(decl.name) || !typescript_default.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & typescript_default.NodeFlags.Const) || !typescript_default.findAncestor(decl, typescript_default.isFunctionLike)) return;
+      seen.add(decl);
+      use = stripAssertions(decl.initializer);
+      if (typescript_default.isObjectLiteralExpression(use) && !indexedViews.has(decl) && indexedRecords.has(recordOf(valueType(checker.getTypeAtLocation(decl.name))))) {
+        throw Object.assign(new Error("an indexed literal needs a shared dynamic handle"), { indexedView: decl });
+      }
+    }
+  }
   function boxRecords(value, node) {
+    const table = indexedRecords.get(recordOf(value.type));
+    const bare = stripAssertions(node);
+    if (table && (!dynamic.boxable(table.value) || isCollection(table.value))) {
+      fail2(node, "a dynamic symbol index needs primitive values");
+    }
+    if (table && sharedRecordOf(value.type)) shareIndexedLiteral(bare);
     if (!holdsRecords(value.type)) return void 0;
     const shape = jsonShape(checker.getTypeAtLocation(node), value.type, node);
-    const table = indexedRecords.get(recordOf(value.type));
     const seen = /* @__PURE__ */ new Set();
     (function check(part) {
       if (["number", "bool", "text", "union", "dyn"].includes(part.t)) return;
@@ -31267,20 +31372,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       fail2(node, `a record holding ${part.t === "tuple" ? "a tuple" : part.t === "dict" ? "a dictionary" : "this value"} cannot become a dynamically typed value`);
     })(shape);
-    const bare = stripAssertions(node);
     if (elementOf(value.type)) value = owned(value, node);
-    else if (value.ir.kind === "variable") movedRecord(bare, node);
+    else if (value.ir.kind === "variable") movedRecord(bare, node, table);
     else if (!typescript_default.isObjectLiteralExpression(bare) && !typescript_default.isCallExpression(bare) && !typescript_default.isNewExpression(bare)) {
       fail2(node, "a record read from another value cannot become a dynamically typed value (JavaScript would share the object); copy it into a new object literal");
     }
     if (table) {
-      if (!dynamic.boxable(table.value) || isCollection(table.value)) {
-        fail2(node, "a dynamic symbol index needs primitive values");
-      }
       if (typescript_default.isIdentifier(bare)) {
         const symbol = checker.getSymbolAtLocation(bare);
         const initializer = symbol?.valueDeclaration?.initializer;
         if (!initializer || !typescript_default.isObjectLiteralExpression(stripAssertions(initializer))) {
+          shareIndexedLiteral(bare);
           fail2(node, "boxing an indexed record requires a fresh local without typed aliases");
         }
         indexIdentifiers();
@@ -31290,6 +31392,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const ref = typescript_default.isShorthandPropertyAssignment(parent) ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(use);
           if (ref !== symbol) continue;
           if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === use && typescript_default.findAncestor(use, typescript_default.isFunctionLike) === currentFunction) continue;
+          shareIndexedLiteral(bare);
           fail2(use, "a typed alias could outlive the dynamic symbol index conversion");
         }
       } else if (!typescript_default.isObjectLiteralExpression(bare)) {
@@ -31309,7 +31412,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return { type: DYN, ir: { kind: "dyn", op: "box", args: [value.ir], shape } };
   }
-  function movedRecord(identifier, node) {
+  function movedRecord(identifier, node, table) {
     const symbol = typescript_default.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier ? checker.getShorthandAssignmentValueSymbol(identifier.parent) : checker.getSymbolAtLocation(identifier);
     const declaration = symbol?.valueDeclaration;
     if (!declaration || typescript_default.isParameter(declaration) || !currentFunction || !(declaration.pos >= currentFunction.pos && declaration.end <= currentFunction.end)) {
@@ -31322,9 +31425,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (typescript_default.isIdentifier(child) && child.pos > node.pos && referenced2 === symbol) later = true;
       else typescript_default.forEachChild(child, scan);
     })(currentFunction);
+    if (later && table) shareIndexedLiteral(identifier);
     if (later) fail2(node, "a record that becomes a dynamically typed value cannot be used afterwards (JavaScript would share it)");
     for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
       if (typescript_default.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end) || typescript_default.isFunctionLike(parent) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+        if (table) shareIndexedLiteral(identifier);
         fail2(node, "a record declared outside a loop or closure cannot become a dynamically typed value inside it");
       }
     }
@@ -31981,6 +32086,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const source2 = checker.getNonNullableType(typeAt(access.expression));
     if (!symbolSignature(source2)) return void 0;
     const receiver = stripParens3(access.expression);
+    if (dynamic.isDynamicNode(receiver)) return void 0;
     const type = unshared(safeValueType(checker.getNonNullableType(typeAt(receiver))));
     const table = indexedRecords.get(recordOf(type));
     if (table) {
@@ -34095,17 +34201,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ["ethiopic", { kind: "alexandrian", starts: [[-1e8, -5776, false], [-716367, -276, false]] }],
     ["ethioaa", { kind: "alexandrian", starts: [[-1e8, -5776, false]] }],
     ["indian", { kind: "indian", starts: [[-1e8, 78, false]] }],
-    ["persian", { kind: "persian", starts: [[-1e8, 0, false]] }]
+    ["persian", { kind: "persian", starts: [[-1e8, 0, false]] }],
+    ["hebrew", { kind: "hebrew", starts: [[-1e8, 0, false]] }]
   ]);
+  function hebrewMonth(year, month) {
+    return month + (((7 * year + 1) % 19 + 19) % 19 < 7 ? 12 : 0);
+  }
   function calendarMonths(rule, reference, sample) {
     if (rule.samples) return rule.samples;
-    const count = rule.kind === "alexandrian" ? 13 : 12;
+    const hebrew = rule.kind === "hebrew";
+    const count = hebrew ? 25 : rule.kind === "alexandrian" ? 13 : 12;
+    const start = hebrew ? Date.UTC(2022, 8, 26) : sample;
     const samples = /* @__PURE__ */ new Map();
-    for (let i = 0; i < 367 && samples.size < count; i++) {
-      const t = sample + i * 864e5;
+    for (let i = 0; i < (hebrew ? 740 : 367) && samples.size < count; i++) {
+      const t = start + i * 864e5;
       const parts = reference.formatToParts(t);
-      if (parts.find((p) => p.type === "day")?.value === "3") {
-        samples.set(Number(parts.find((p) => p.type === "month")?.value), t);
+      if (Number(parts.find((p) => p.type === "day")?.value) === 3) {
+        const month = Number(parts.find((p) => p.type === "month")?.value);
+        samples.set(hebrew ? hebrewMonth(Number(parts.find((p) => p.type === "year")?.value), month) : month, t);
       }
     }
     rule.samples = Array.from({ length: count }, (_, i) => samples.get(i + 1));
@@ -34336,7 +34449,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       minimumIntegerDigits: 10
     }).format(123456789)];
     if (digits.length !== 10 || new Set(digits).size !== 10) fail2(node, "Unsupported Date numbering system");
-    const reference = rule && new Intl.DateTimeFormat("en", {
+    const hebrew = resolved.calendar === "hebrew";
+    const reference = rule && new Intl.DateTimeFormat(hebrew ? "fr" : "en", {
       calendar: resolved.calendar,
       timeZone: "UTC",
       year: "numeric",
@@ -34360,8 +34474,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return fields;
     };
     const localize = (number) => number.replace(/\d/gu, (digit) => digits[Number(digit)]);
+    const gematria = hebrew && shape.some((p) => ["day", "year"].includes(p.type) && /[א-ת]/u.test(p.value)) && new Intl.DateTimeFormat("he", { calendar: "hebrew", dateStyle: "long", timeZone: "UTC" });
     let calendar;
-    if (rule && shape.some((p) => [...date, "era"].includes(p.type))) {
+    if (rule && (hebrew || shape.some((p) => [...date, "era"].includes(p.type)))) {
       const eraIndex = shape.findIndex((p) => p.type === "era");
       const yearIndex = shape.findIndex((p) => p.type === "year");
       const starts = rule.starts ?? japaneseEraStarts();
@@ -34374,6 +34489,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const first = yearIndex >= 0 && resolved.calendar === "japanese" ? normalize2(probe(Date.UTC(2019, 4, 1))[yearIndex].value) : "";
       const negative = yearIndex >= 0 && resolved.calendar !== "roc" ? [...normalize2(probe(-864e13)[yearIndex].value)].filter((c) => !digits.includes(c)).join("") : "";
       calendar = { kind: rule.kind, eras, first: [...first].some((c) => !digits.includes(c)) ? first : "", negative };
+      if (hebrew) {
+        calendar.overflow = format.format(68455172 * 864e5);
+        calendar.gematria = !!gematria;
+      }
     }
     const parts = shape.map(({ type, value }, index) => {
       const name = (t) => normalize2(probe(t)[index].value);
@@ -34411,7 +34530,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         };
       }
       if (type === "literal") return { kind: "literal", value: normalize2(value) };
-      if (type === "month" && ![...value].every((char) => digits.includes(char))) {
+      if (type === "month" && (hebrew || ![...value].every((char) => digits.includes(char)))) {
         return { kind: "month", names: months ? months.map(name) : Array.from({ length: 12 }, (_, i) => name(Date.UTC(2024, i, 3))) };
       }
       if (type === "weekday") {
@@ -34447,6 +34566,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         for (const { type, value } of reference.formatToParts(t)) {
           if (date.includes(type)) values2[type] = Number(value);
         }
+        if (hebrew) values2.month = hebrewMonth(values2.year, values2.month);
       }
       const observed = probe(t);
       for (const [i, part] of parts.entries()) {
@@ -34454,6 +34574,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let text;
         switch (part.kind) {
           case "number": {
+            if (gematria && ["day", "year"].includes(part.field)) {
+              text = gematria.formatToParts(t).find((p) => p.type === part.field).value;
+              break;
+            }
             const n = values2[part.field];
             text = (n < 0 ? calendar.negative : "") + localize(String(Math.abs(part.two ? n % 100 : n)).padStart(part.two ? 2 : 1, "0"));
             if (part.field === "year" && n === 1 && calendar?.first) text = calendar.first;
@@ -36330,14 +36454,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const capability = !mutable && promises.withResolvers(decl, locals);
       if (capability) return capability;
       const imported = decl.initializer && awaitedImport(decl.initializer);
-      const module = !mutable && decl.initializer && typescript_default.isObjectBindingPattern(decl.name) && namespaceOf(decl.initializer);
+      const module = !mutable && decl.initializer && (typescript_default.isObjectBindingPattern(decl.name) || hasImportChoices && typescript_default.isIdentifier(decl.name)) && namespaceOf(decl.initializer);
       if (imported || module) {
-        if (module?.choices) fail2(decl, "read a selected import through its original namespace name");
-        if (dynamicImports.get(imported)?.choices) {
-          const value = expression(decl.initializer, locals);
-          const local2 = bindLocal(decl.name, { type: value.type, mutable: false }, locals);
-          return [{ kind: "let", name: local2.name, type: value.type, mutable: false, value: value.ir }];
-        }
+        const selection = imported ? dynamicImports.get(imported) : module;
+        if (selection.choices) return bindSelectedImport(decl, selection, imported, locals);
         const statements = imported ? [{ kind: "expr", value: expression(decl.initializer, locals).ir }] : [];
         if (typescript_default.isObjectBindingPattern(decl.name)) {
           for (const element of decl.name.elements) {
@@ -36494,7 +36614,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         reasonBindings.add(decl);
         if (!dataReasons) throw DATA_REASONS;
       }
-      let expr = reasonBindings.has(decl) ? dynamic.dataReason(stripParens3(decl.initializer), locals) : expression(decl.initializer, locals);
+      const indexedView = indexedViews.has(decl);
+      const sharedLiteral = indexedView && sharedRecordOf(valueType(checker.getTypeAtLocation(decl.name)));
+      let expr = sharedLiteral ? dynamic.dataReason(stripAssertions(decl.initializer), locals) : reasonBindings.has(decl) ? dynamic.dataReason(stripParens3(decl.initializer), locals) : expression(decl.initializer, locals);
+      if (indexedView && expr.type !== DYN) expr = dynamic.box(expr, decl.initializer);
       if (typescript_default.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (typescript_default.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
       if (typescript_default.isArrayBindingPattern(decl.name) && expr.type === "match" && !mutable) return matchPattern(decl.name, expr, locals);
@@ -37614,10 +37737,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const target = typescript_default.isIdentifier(list) && locals.get(referenced(list));
       if (target && !(target.mutable || target.cell)) fail2(list, "for...in needs a writable local");
       if (!target && (!typescript_default.isVariableDeclarationList(list) || list.declarations.length !== 1 || !typescript_default.isIdentifier(list.declarations[0].name) || list.declarations[0].type || !(list.flags & typescript_default.NodeFlags.BlockScoped))) fail2(list, "for...in requires a local name or one const or let binding");
-      if (!isPure(node.expression)) fail2(node.expression, "for...in requires a variable or property read");
+      const receiver = stripParens3(node.expression);
+      if (!isPure(receiver) && !stableDictionaryField(receiver)) {
+        fail2(node.expression, "for...in requires a variable or property read");
+      }
       const input = expression(node.expression, locals);
       if (!dictOf(input.type)) fail2(node.expression, "for...in requires a dictionary");
-      const again = expression(node.expression, locals);
       const bodyScope = new Map(locals);
       const mutable = !target && (list.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Let;
       const local = target ? { name: "__tsr_key" + chainCount++ } : bindLocal(list.declarations[0].name, { type: "text", mutable }, bodyScope);
@@ -37627,7 +37752,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         body.unshift(target.cell ? { kind: "expr", value: { kind: "cellset", cell: { kind: "variable", name: target.name }, value } } : { kind: "assign", name: target.name, op: "=", value });
       }
       generators.checkSuspendedLoop(node, input.ir);
-      const present = { kind: "dicthas", input: again.ir, key: { kind: "variable", name: local.name }, inherited: false };
+      const present = { kind: "dicthas", input: input.ir, key: { kind: "variable", name: local.name }, inherited: false };
       return [{ kind: "forof", name: local.name, mutable, input: { kind: "dictkeys", input: input.ir }, body: [{ kind: "if", test: present, yes: body }] }];
     }
     if (typescript_default.isForOfStatement(node)) {
@@ -37801,7 +37926,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const returnNode = stripParens3(node.expression);
       const member = typescript_default.isCallExpression(returnNode) ? stripParens3(returnNode.expression) : returnNode;
       const receiver = typescript_default.isPropertyAccessExpression(member) || typescript_default.isElementAccessExpression(member) ? member.expression : member;
-      const selected = hasImportChoices && (namespaceOf(receiver)?.choices || dynamicImports.get(awaitedImport(receiver))?.choices);
+      const selected = hasImportChoices && (namespaceOf(receiver)?.choices || typescript_default.isIdentifier(receiver) && locals.get(targetSymbol(receiver))?.selectedExport || dynamicImports.get(awaitedImport(receiver))?.choices);
       const adopted = selected ? void 0 : promises.returnedThenable(node.expression, locals, result);
       if (adopted) return [{ kind: "return", value: adopted }];
       if (truthyReturn) return [{ kind: "return", value: callbackReturn(node.expression, locals, result) }];
@@ -40398,6 +40523,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (typescript_default.isParenthesizedExpression(read.parent) || typescript_default.isNonNullExpression(read.parent)) read = read.parent;
     const parent = read.parent;
     if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent) && ["length", "size"].includes(parent.name.text)) return;
+    if (typescript_default.isForInStatement(parent) && parent.expression === read && dictOf(member.type) && stableDictionaryField(read)) return;
     if (keyOf(member.type) && typescript_default.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent) && ["get", "has"].includes(parent.name.text) && typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent) return;
     const consumer = typescript_default.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent) && ["join", "slice", "indexOf", "lastIndexOf", "includes", "at"].includes(parent.name.text) && typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent ? parent.parent.arguments : typescript_default.isElementAccessExpression(parent) && parent.expression === read && !(typescript_default.isBinaryExpression(parent.parent) && typescript_default.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent) && !typescript_default.isDeleteExpression(parent.parent) && !typescript_default.isPrefixUnaryExpression(parent.parent) && !typescript_default.isPostfixUnaryExpression(parent.parent) ? [parent.argumentExpression] : void 0;
     if (consumer) {

@@ -186,6 +186,83 @@ export async function errors(): Promise<string> {
   'errors: 1 2 3 4 5 6 7 8 9 10 11 cleanup 12 Error: lost 13 retryB9 14 15 16 17 18 19 20 21 22 read9 23 24 25 26 27',
 ]));
 
+test('selected namespace aliases stay live while defaults and destructured exports run in order', t => traces(t, LOG + `
+type Path = './one.js' | './two.js';
+function fallback(log: Log, fail: boolean): number {
+  log.put('fallback');
+  if (fail) throw new Error('missing');
+  return 17;
+}
+async function use(path: Path, log: Log): Promise<void> {
+  const pending = import(path);
+  const ns = await pending;
+  const alias = ns;
+  const another = (alias);
+  const { count: before, extra = another.bump(), count: after } = alias;
+  const { default: label, bump, count: snapshot } = await pending;
+  bump();
+  log.put(label + before + '/' + extra + '/' + after + '/' + snapshot + '/' + another.count);
+  const group = await Promise.all([pending, import(path)]);
+  const first = group[0];
+  const { count: old } = group[1];
+  first.bump();
+  log.put('same' + (first === another) + '/' + (ns === group[1]) + '/' + old + '/' + alias.count);
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 29);
+  await use('./two.js', log);
+  await use('./one.js', log);
+  await clock;
+  return log.text;
+}
+async function missing(path: Path, log: Log): Promise<number> {
+  const { extra = fallback(log, true), absent = fallback(log, false) } = await import(path);
+  log.put('absent' + absent);
+  return extra;
+}
+export async function errors(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 22);
+  try { await missing('./two.js', log); } catch (error) { log.put(String(error)); }
+  log.put('extra' + await missing('./one.js', log));
+  await clock;
+  return log.text;
+}
+`, {
+  'one.ts': "export default 'A'; export const extra = 0; export let count = 10; export function bump(): number { count++; return 7; }",
+  'two.ts': "export default 'B'; export let count = 20; export function bump(): number { count++; return 7; }",
+}, ['run', 'errors'], [
+  'run: 1 2 3 4 5 6 7 8 9 10 11 12 B20/7/21/21/22 13 14 15 16 17 18 19 20 21 sametrue/true/22/23 22 23 24 25 26 27 28 29 A10/0/10/10/11 sametrue/true/11/12',
+  'errors: 1 2 3 4 5 6 7 8 fallback 9 Error: missing 10 11 12 13 14 15 16 17 fallback absent17 18 extra0 19 20 21 22',
+]));
+
+test('selected namespace defaults await only undefined exports', t => traces(t, LOG + `
+async function fallback(log: Log): Promise<number> {
+  log.put('begin');
+  await 0;
+  log.put('end');
+  return 42;
+}
+async function read(path: './one.js' | './two.js', log: Log): Promise<number> {
+  const { value = await fallback(log) } = await import(path);
+  return value;
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 18);
+  const a = read('./one.js', log);
+  const b = read('./two.js', log);
+  log.put('b' + await b);
+  log.put('a' + await a);
+  await clock;
+  return log.text;
+}
+`, {
+  'one.ts': 'export let value: number | undefined = undefined;',
+  'two.ts': 'export let value: number | undefined = 0;',
+}, ['run'], ['run: 1 2 3 4 5 6 7 8 9 10 11 begin 12 end b0 13 14 a42 15 16 17 18']));
+
 test('finite import paths retain the original choice through mutations and throws', t => traces(t, LOG + `
 type Path = './one.js' | './two.js';
 async function label(path: Path): Promise<string> {
@@ -604,6 +681,12 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /import\(\) of a module that exports then is unsupported/u],
   ['a missing selected member', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); return m.N; }",
     /missing export in dynamic import alternative/u],
+  ['a missing selected binding without a default', "export async function f(path: './entry.js'): Promise<number> { const { N } = await import(path); return N; }",
+    /missing export in dynamic import alternative/u],
+  ['a rest binding from a selected namespace', "export async function f(path: './entry.js'): Promise<number> { const { ...rest } = await import(path); return rest.N; }",
+    /selected namespace destructuring needs plain export names/u],
+  ['an escaping selected alias', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); const alias = m; return alias; }",
+    /selected module namespace object used as a value/u],
   ['an escaping selected namespace', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); return m; }",
     /selected module namespace object used as a value/u],
   ['an escaping selected namespace in a group', "export async function f(path: './entry.js'): Promise<number> { const [m] = await Promise.all([import(path)]); return m; }",
@@ -629,6 +712,16 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
   ['a namespace that is a thenable', `export function then(): void {}\n${USE}await import('./entry.js'); return 1; }`,
     /import\(\) of a module that exports then is unsupported/u],
 ]));
+
+test('a selected export snapshot must have one compatible type', t => {
+  const { write, compile } = workspace(t);
+  write('entry.ts', "export async function f(path: './one.js' | './two.js'): Promise<number> { const { value } = await import(path); return value; }");
+  write('one.ts', 'export const value = 1;');
+  write('two.ts', "export const value = 'two';");
+  const result = compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /dynamic import alternatives must give matching binding types/u);
+});
 
 test('top-level await that changes when an import settles fails at conversion', async t => {
   const { write, compile } = workspace(t);

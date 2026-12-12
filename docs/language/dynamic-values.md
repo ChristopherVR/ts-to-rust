@@ -36,7 +36,7 @@ Every other type keeps its static representation: a dynamic value is only used w
 
 ## Identity and sharing
 
-Arrays and objects are shared handles (`Arc<RwLock<..>>`), as in JavaScript: assigning a dynamic value to another local, storing it in a field or passing it to a function aliases the same array or object, a change through one alias is seen through all of them, and `===` compares identity. `JSON.parse(JSON.stringify(x))` makes a new object.
+Arrays and objects are shared handles, as in JavaScript: assigning a dynamic value to another local, storing it in a field or passing it to a function aliases the same array or object, a change through one alias is seen through all of them, and `===` compares identity. `JSON.parse(JSON.stringify(x))` makes a new object.
 
 Objects keep JavaScript's own-property order: keys that are array indexes (`"0"` to `"4294967294"`, without leading zeros) first in ascending order, then the other keys in the order they were created. Setting an existing key keeps its position; deleting and setting it again moves it to the end.
 
@@ -44,16 +44,19 @@ Arrays have JavaScript's holes: writing past the end (`list[9] = x`), growing `l
 
 ## Records as dynamic values
 
-Plain dynamic objects can carry symbol keys. Use `Record<PropertyKey, unknown>` when both string and symbol keys are needed. A top-level [record with an open symbol index](records.md#dictionaries) can transfer its own entries when the index holds strings, numbers or booleans, including optional values. Use a fresh literal or a local initialized from a literal at its last typed use. Typed aliases, nested open indexes and collection-valued symbol entries cannot be transferred.
+Plain dynamic objects can carry symbol keys. Use `Record<PropertyKey, unknown>` when both string and symbol keys are needed. A top-level [record with an open symbol index](records.md#dictionaries) can become dynamic when the index holds strings, numbers or booleans, including optional values. For a local `const` initialized with an object literal, the original binding and its local `const` aliases can stay in use as typed views of the same object.
 
 ```ts
 const key = Symbol('count');
 const row: { label: string; [k: symbol]: number } = { label: 'A', [key]: 1 };
+const alias = row;
 const data: Record<PropertyKey, unknown> = row;
-const alias = data;
-alias[key] = 2;
-// data[key] is 2, Object.keys(data) is ['label']
+data[key] = 2;
+alias.label = 'B';
+// row[key] is 2, data.label is 'B', Object.keys(data) is ['label']
 ```
+
+Keep writes compatible with subsequent typed reads. If a record type also needs shared storage for named field writes, use a plain literal without spreads. Converting a record parameter, nested open indexes and collection-valued symbol entries remains unsupported.
 
 On plain objects and dynamic arrays, symbol reads, assignment, deletion, `in`, `Object.hasOwn`, `hasOwnProperty` and `Object.getOwnPropertySymbols` use symbol identity. Deleting a key and then assigning it again puts it last. String enumeration and JSON skip symbol entries. Inherited symbol protocols are unsupported.
 
@@ -61,7 +64,7 @@ Array aliases share symbol properties. Writing a symbol leaves the array length 
 
 A dynamic value TypeScript is told is a record, class or array type (`data as Config`, a local or callback parameter declared with such a type, a property of one) stays dynamic: it is a view of the same object, not a copy. Reading a property reads the object at that moment, so a missing property is `undefined` and reading through it throws JavaScript's `TypeError` (`config.child.id` with no `child`); a change through any alias is seen through all of them. A read TypeScript types as a primitive is read out as one (a value of another kind panics, as for any narrowed read). Such a view can be passed and returned only where a dynamic value is expected (`unknown`, `Record<string, unknown>`); calling its methods, `instanceof` of a class, and passing it as the static record type fail at conversion.
 
-A record (or an optional or array of records) becomes a dynamic value where one is expected: a new object with the record's properties in the order the program creates them (as `JSON.stringify` writes records), with its arrays and records becoming dynamic values in turn. As with arrays, the record must not be used afterwards (a fresh object literal or call result, or a local's last use, outside any loop or closure that does not declare it), so the dynamic object is its only reference, as in JavaScript. When a record becomes a dynamic object, [optional fields](records.md#optional-fields-and-spreads) retain their presence. An explicit `undefined` remains visible to `in` and `Object.keys`. Records holding tuples, dictionaries, dates, typed arrays, maps or sets, records whose property order the program does not fix, and class instances fail at conversion.
+A record (or an optional or array of records) becomes a dynamic value where one is expected: a new object with the record's properties in the order the program creates them (as `JSON.stringify` writes records), with its arrays and records becoming dynamic values in turn. Except for the typed views of open symbol indexes described above, the record must not be used afterwards (a fresh object literal or call result, or a local's last use, outside any loop or closure that does not declare it), so the dynamic object is its only reference, as in JavaScript. When a record becomes a dynamic object, [optional fields](records.md#optional-fields-and-spreads) retain their presence. An explicit `undefined` remains visible to `in` and `Object.keys`. Records holding tuples, dictionaries, dates, typed arrays, maps or sets, records whose property order the program does not fix, and class instances fail at conversion.
 
 ## Narrowing
 

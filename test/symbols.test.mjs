@@ -998,19 +998,66 @@ export function main(): string {
 `, ['main']);
 });
 
-test('dynamic boxing rejects live typed aliases and nested open symbol tables', async t => {
+test('dynamic boxing shares symbol and named updates with live typed aliases', async t => {
+  await compareStrings(t, `
+type Row = { n: number; [k: symbol]: string | undefined };
+type Data = Record<PropertyKey, unknown>;
+const a = Symbol('same'), b = Symbol('same'), c = Symbol.for('same');
+function keys(data: Data): string {
+  return Object.getOwnPropertySymbols(data).map(k => k === a ? 'a' : k === b ? 'b' : 'c').join();
+}
+export function main(): string {
+  const row: Row = { n: 1, [a]: 'initial', [b]: undefined };
+  const first = row;
+  first[c] = 'third';
+  const data: Data = row;
+  const second: Row = first;
+  const out = [String(data === first), String(row === second), keys(data), String(b in first)];
+  data.n = 4;
+  data[a] = 'updated';
+  out.push(String(row.n + 1), first[a] ?? '-', second[c] ?? '-');
+  delete second[a];
+  first.n = 5;
+  out.push(String(Object.hasOwn(data, a)), String(data.n));
+  row[a] = 'last';
+  delete data[b];
+  data[b] = 'new';
+  out.push(keys(data), first[b] ?? '-', String(data[a]), String(Object.getOwnPropertySymbols(second)[1] === a),
+    Object.keys(row).join(), JSON.stringify(data));
+  return out.join('|');
+}
+export function viaAlias(): string {
+  const row: Row = { n: 1 };
+  const alias = row;
+  const data: Data = alias;
+  row[a] = 'through original';
+  data[b] = 'through dynamic';
+  return [String(data[a]), alias[b] ?? '-', keys(data)].join('|');
+}
+type Snapshot = { label: string; [k: symbol]: string | undefined };
+export function copied(): string {
+  const initial: Snapshot = { label: 'init', [b]: 'before' };
+  const row: Snapshot = { ...initial, [a]: 'second' };
+  const data: Data = row;
+  data[b] = 'changed';
+  row[c] = 'last';
+  return [initial[b] ?? '-', row[b] ?? '-', keys(data), String(data[c])].join('|');
+}
+export function direct(): string {
+  const row: Row = { n: 1 };
+  const data: object = row;
+  return String(row.n + Object.keys(data).length);
+}
+`, ['main', 'viaAlias', 'copied', 'direct']);
+});
+
+test('dynamic boxing rejects escaping parameters and nested open symbol tables', async t => {
   await rejects(t, [
-    ['later use', `export function f(): number {
-      const row: Row = { n: 1 };
+    ['parameter', `function size(row: Row): number {
       const data: object = row;
       return row.n + Object.keys(data).length;
-    }`, /cannot be used afterwards/u],
-    ['surviving alias', `export function f(): number {
-      const row: Row = { n: 1 };
-      const alias = row;
-      const data: object = row;
-      return alias.n + Object.keys(data).length;
-    }`, /typed alias/u],
+    }
+    export function f(): number { return size({ n: 1 }); }`, /only a record local/u],
     ['nested table', `export function f(): number {
       const row: Row = { n: 1 };
       const holder = { row };

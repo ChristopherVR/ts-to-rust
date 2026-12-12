@@ -271,6 +271,7 @@ pub mod __tsr_date {
         Alexandrian,
         Indian,
         Persian,
+        Hebrew,
     }
 
     pub struct Calendar {
@@ -278,6 +279,8 @@ pub mod __tsr_date {
         pub eras: &'static [(i32, i32, bool, &'static str)],
         pub negative: &'static str,
         pub first: &'static str,
+        pub overflow: &'static str,
+        pub gematria: bool,
     }
 
     // ICU's Buddhist, ROC and Japanese calendars switch to Gregorian dates
@@ -299,6 +302,112 @@ pub mod __tsr_date {
         let day = elapsed - 354 * (year - 1) - (3 + 11 * year).div_euclid(30);
         let month = (2 * day / 59).min(11);
         (year, month, day - (59 * month + 1) / 2 + 1)
+    }
+
+    fn hebrew_leap(year: i64) -> bool {
+        (7 * year + 1).rem_euclid(19) < 7
+    }
+
+    // The mean lunar month is 29 days, 12 hours and 793 parts of an hour.
+    // Count months from year 1, then apply ICU's new-year postponements.
+    fn hebrew_start(year: i64) -> i64 {
+        const HOUR: i64 = 1080;
+        const DAY: i64 = 24 * HOUR;
+        let months = (235 * year - 234).div_euclid(19);
+        let parts = months * (12 * HOUR + 793) + 11 * HOUR + 204;
+        // ICU truncates the parts division and uses signed remainders for
+        // dates before the Hebrew epoch, unlike the month count above.
+        let day = months * 29 + parts / DAY;
+        let delay = match day % 7 {
+            2 | 4 | 6 => 1,
+            1 if parts % DAY > 15 * HOUR + 204 && !hebrew_leap(year) => 2,
+            0 if parts % DAY > 21 * HOUR + 589 && hebrew_leap(year - 1) => 1,
+            _ => 0,
+        };
+        day + delay - 2_092_590
+    }
+
+    fn hebrew_date(days: i64) -> Option<(i64, i64, i64)> {
+        // Estimate from the mean year, then locate the exact New Year.
+        let mut year = ((days + 2_092_590) * 98_496).div_euclid(35_975_351) + 1;
+        while days < hebrew_start(year) { year -= 1; }
+        while days >= hebrew_start(year + 1) { year += 1; }
+        let start = hebrew_start(year);
+        let leap = hebrew_leap(year);
+        let length = hebrew_start(year + 1) - start - if leap { 30 } else { 0 };
+        let heshvan = if length == 355 { 30 } else { 29 };
+        let kislev = if length == 353 { 29 } else { 30 };
+        let mut day = days - start;
+        // Common and leap years have separate label tables: Adar is
+        // replaced by Adar I and II, and later numeric months shift.
+        let mut month = if leap { 12 } else { 0 };
+        for size in [30, heshvan, kislev, 29, 30, if leap { 30 } else { 0 }, 29, 30, 29, 30, 29, 30, 29] {
+            if size == 0 { continue; }
+            if day < size { return Some((year, month, day + 1)); }
+            month += 1;
+            day -= size;
+        }
+        // ICU year 193151 has two extra days after Elul. Only a fragment
+        // of the localized format is emitted when the month overflows.
+        None
+    }
+
+    // Hebrew date styles spell out a number using the values of letters.
+    // ICU reorders several combinations and uses final pe after hundreds.
+    fn hebrew_group(out: &mut String, mut value: i64) {
+        let mut text = String::new();
+        while value >= 400 {
+            text.push('ת');
+            value -= 400;
+        }
+        match value {
+            298 => text.push_str("רחצ"),
+            304 if text.is_empty() => text.push_str("דש"),
+            344 => text.push_str("שדמ"),
+            _ => {
+                text.push_str(["", "ק", "ר", "ש"][(value / 100) as usize]);
+                match value % 100 {
+                    15 => text.push_str("טו"),
+                    16 => text.push_str("טז"),
+                    80 if !text.is_empty() => text.push('ף'),
+                    n => {
+                        text.push_str(["", "י", "כ", "ל", "מ", "נ", "ס", "ע", "פ", "צ"][(n / 10) as usize]);
+                        text.push_str(["", "א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט"][(n % 10) as usize]);
+                    }
+                }
+            }
+        }
+        let last = text.pop().unwrap_or('״');
+        if text.is_empty() {
+            out.push(last);
+            out.push('׳');
+        } else {
+            out.push_str(&text);
+            out.push('״');
+            out.push(last);
+        }
+    }
+
+    fn hebrew_number(out: &mut String, year: i64) {
+        let n = year.abs();
+        if year < 0 { out.push('−'); }
+        let thousands = n / 1000;
+        if thousands == 0 || (5001..6000).contains(&year) {
+            hebrew_group(out, n % 1000);
+        } else if n % 1000 == 0 {
+            match thousands {
+                1 => out.push_str("אלף"),
+                2 => out.push_str("אלפיים"),
+                _ => {
+                    hebrew_group(out, thousands);
+                    out.push_str(" אלפים");
+                }
+            }
+        } else {
+            hebrew_group(out, thousands);
+            if thousands > 10 && thousands != 100 { out.push('׳'); }
+            hebrew_group(out, n % 1000);
+        }
     }
 
     // ICU moves Nowruz a day earlier in these years. Found by comparing
@@ -371,6 +480,10 @@ pub mod __tsr_date {
                 CalendarKind::Alexandrian => alexandrian_date(days),
                 CalendarKind::Indian => indian_date(days, year),
                 CalendarKind::Persian => persian_date(days),
+                CalendarKind::Hebrew => match hebrew_date(days) {
+                    Some(date) => date,
+                    None => return calendar.overflow.encode_utf16().collect(),
+                },
             };
             let index = calendar.eras.partition_point(|era| i64::from(era.0) <= days).saturating_sub(1);
             let (_, origin, reverse, name) = calendar.eras[index];
@@ -385,6 +498,8 @@ pub mod __tsr_date {
             let mut number = |n: i64, two| decimal(&mut out, digits, n, if two { 2 } else { 1 });
             match *part {
                 Part::Literal(text) => out.push_str(text),
+                Part::Year(_) if calendar.is_some_and(|c| c.gematria) => hebrew_number(&mut out, era_year),
+                Part::Day(_) if calendar.is_some_and(|c| c.gematria) => hebrew_group(&mut out, day),
                 Part::Year(two) => {
                     if let Some(calendar) = calendar {
                         if era_year == 1 && !calendar.first.is_empty() {

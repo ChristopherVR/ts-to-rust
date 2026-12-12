@@ -146,6 +146,17 @@ class List {
 }
 class Table {
   entries: Record<string, number> = {};
+  scan(): string {
+    let seen = '';
+    for (const key in this.entries) {
+      seen += key + this.entries[key];
+      if (key === 'y') {
+        delete this.entries['x'];
+        this.entries['new'] = 4;
+      }
+    }
+    return seen + '/' + Object.keys(this.entries).join(',');
+  }
 }
 function upper(text: string): string { return text.toUpperCase(); }
 const twice = (m: string): string => m + m;
@@ -189,6 +200,7 @@ export function main(): string {
   table.entries['x'] = 1; table.entries['y'] = 2;
   delete table.entries['x'];
   table.entries['x'] = 3;
+  out.push(table.scan());
   out.push(Object.keys(table.entries).join(','));
   const list = new List();
   list[list.length++] = 'm';

@@ -458,6 +458,7 @@ Class discriminants and calls (the DOM's `nodeType`):
   statement under `if (hasOwn(d, k))` is present: `Object.prototype.hasOwnProperty.call(d, k)`,
   `Object.hasOwn(d, k)`, or a call of a function that only returns one of them over its
   parameters. (`k in d` also sees inherited keys and does not count.)
+- The first statement in `for (key in d)` can read `d[key]` as present when `d` is a stable local or a dictionary field initialized only in constructors. The key is assigned before the body runs, even for `var key` declared before the loop. Stored `undefined` remains observable.
 
 - A named group of a match (`m.groups.name`) is `string | undefined` (`undefined` when the
   group did not take part), so testing it against `undefined` is not folded. A dictionary

@@ -3547,7 +3547,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         }
         // A record read with a computed key is a dictionary; a missing key reads `undefined`.
         if (recordsOf(object).length && dictionaryKey(node, index, context)) {
-          const present = index.every(fact => fact === 'string') && ownKeyGuarded(node);
+          const present = ownKeyGuarded(node, index.every(fact => fact === 'string'));
           if (present) presentReads.set(nodeId(node) + sfx(node, context), recordsOf(object));
           // (A present key reads a stored value: `undefined` only if one is stored.)
           return recordsOf(object).flatMap(root => {
@@ -3811,11 +3811,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // and the read, so the key is still present. Own-key tests are
   // `Object.prototype.hasOwnProperty.call(d, k)`, `Object.hasOwn(d, k)` and calls of a function
   // whose body only returns one of them over its parameters. (`in` also sees inherited keys.)
-  function ownKeyGuarded(node) {
+  function ownKeyGuarded(node, stringKey) {
     const object = strip(node.expression);
     const key = strip(node.argumentExpression);
-    if (!ts.isIdentifier(object) || !ts.isIdentifier(key)) return false;
+    if (!ts.isIdentifier(key)) return false;
     const tests = condition => {
+      if (!stringKey || !ts.isIdentifier(object)) return false;
       const tested = ownKeyTest(strip(condition));
       return Boolean(tested) && ts.isIdentifier(strip(tested[0])) && ts.isIdentifier(strip(tested[1]))
         && checker.getSymbolAtLocation(strip(tested[0])) === checker.getSymbolAtLocation(object)
@@ -3848,7 +3849,30 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const block = statement.parent;
     const branch = ts.isBlock(block) && block.statements[0] === statement ? block : statement;
     const test = branch.parent;
-    if (!ts.isIfStatement(test) || test.thenStatement !== branch) return false;
+    // A for-in iteration checks that the key still exists immediately
+    // before entering the body. Only consume this fact at its first read.
+    if (ts.isForInStatement(test) && test.statement === branch) {
+      const binding = ts.isVariableDeclarationList(test.initializer)
+        ? test.initializer.declarations[0].name : strip(test.initializer);
+      if (!ts.isIdentifier(binding) || checker.getSymbolAtLocation(binding) !== checker.getSymbolAtLocation(key)) return false;
+      const ref = refOf(object);
+      if (!sameRef(ref, refOf(test.expression)) || assigns(branch, ref)
+          || ref.symbol === checker.getSymbolAtLocation(key)) return false;
+      if (ref.symbol) return !changedByClosure(ref.symbol);
+      if (ref.base !== 'this') return false;
+      const owner = ownerOf(enclosingFunction(test));
+      if (!owner || model.findMember(owner, ref.key) || !declaringClass(owner, ref.key)) return false;
+      // A callback on a previous iteration could replace the dictionary.
+      // Limit field receivers to properties only initialized in constructors.
+      for (const { source } of model.modules.values()) {
+        for (const site of writesIn(source).get(ref.key) ?? []) {
+          if (!ts.isBinaryExpression(site) || strip(site.left).expression?.kind !== K.ThisKeyword
+              || ![...classes.values()].some(info => info.decl === enclosingFunction(site))) return false;
+        }
+      }
+      return true;
+    }
+    if (!stringKey || !ts.isIdentifier(object) || !ts.isIfStatement(test) || test.thenStatement !== branch) return false;
     const same = (a, b) => ts.isIdentifier(strip(a)) && checker.getSymbolAtLocation(strip(a)) === checker.getSymbolAtLocation(b);
     const conjuncts = condition => {
       condition = strip(condition);

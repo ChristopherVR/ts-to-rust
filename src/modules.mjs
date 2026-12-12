@@ -653,7 +653,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       return commonJs;
     }
     if (!ts.isObjectBindingPattern(parent.name)) fail(parent.name, usage);
-    if (selection) fail(parent.name, 'bind a selected import namespace by name and read its members');
+    // Runtime choices are bound in order when the selected module ID is
+    // available. A default can even supply an export absent from one choice.
+    if (selection) return false;
     for (const element of parent.name.elements) {
       if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)
           || element.propertyName && !(ts.isIdentifier(element.propertyName) || ts.isStringLiteral(element.propertyName))) {

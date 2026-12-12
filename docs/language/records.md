@@ -52,6 +52,8 @@ A record whose fields hold records of its own type, directly or through other re
 
 ## Dictionaries
 
+A `for…in` loop over a dictionary field such as `this.entries` snapshots the keys, then checks each key before entering the body. Deleting an unvisited entry skips it. New keys are not added to the current iteration. The field must remain bound to the same dictionary.
+
 For a dictionary or `Map` storing `T | null`, a missing key reads as `undefined`. A key set to `null` still exists and reads as `null`. Strict comparisons and string conversion distinguish these cases.
 
 `Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order). Array-index keys (`"0"` to `"4294967294"`) are kept apart, ordered by number, so writing or reading one by a number (`list[i] = node`) formats no string.
@@ -64,7 +66,7 @@ For a dictionary or `Map` storing `T | null`, a missing key reads as `undefined`
 - Object rest such as `const { [tag]: value, ...rest } = row` copies all other entries in order. Computed keys run once. When no named fields remain, rest can produce a standalone symbol dictionary.
 - Spread and rest are shallow. Named fields and symbol entries can hold shareable arrays, typed arrays, dictionaries, Maps and Sets. For example, after `const copy: Row = { ...row }`, `copy.items.push(1)` also updates `row.items`. Replacing `copy.items` gives the copy its own value. The same rule applies to a collection read through `copy[key]`.
 - Use matching symbol index value types. A field introduced by a conditional literal spread needs to be optional or already initialized. A conditional choice between two records of the same type can also initialize required fields.
-- A fresh record with an open symbol index holding primitive values can become a [dynamic object](dynamic-values.md#records-as-dynamic-values) at its last typed use. Symbol identities, ordering and present `undefined` values survive the conversion. Nested open indexes, collection-valued symbol entries and surviving typed aliases are unsupported.
+- A fresh record with an open symbol index holding primitive values can become a [dynamic object](dynamic-values.md#records-as-dynamic-values). Local `const` bindings initialized with a literal and their `const` aliases can stay live as typed views. Changes through any view preserve symbol identities, insertion order and present `undefined` values. Nested open indexes and collection-valued symbol entries are unsupported in this conversion.
 - Reading an inherited `Object.prototype` name panics.
 - `Object.create(null)` typed as a dictionary is an empty one.
 - A standalone symbol dictionary can combine spreads with computed entries, such as `{ ...first, [key]: value, ...second }`. Sources must be symbol dictionaries with the same value type. The copy preserves symbol identity, insertion order and references to nested collections.

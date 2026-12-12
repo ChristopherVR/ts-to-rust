@@ -4670,15 +4670,21 @@ impl<'m> Emitter<'m> {
                 let mut months = 12;
                 let calendar = if let Some(calendar) = &format.calendar {
                     let eras = &calendar.eras;
-                    if matches!(calendar.kind, CalendarKind::Alexandrian) {
-                        months = 13;
-                    }
+                    months = match calendar.kind {
+                        CalendarKind::Alexandrian => 13,
+                        CalendarKind::Hebrew => 25,
+                        _ => 12,
+                    };
                     if eras.is_empty() || eras.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
                         return invalid("Date calendar needs an ordered list of eras");
                     }
                     format!(
-                        "::core::option::Option::Some(&{module}::Calendar {{ kind: {module}::CalendarKind::{:?}, eras: &{eras:?}, negative: {:?}, first: {:?} }})",
-                        calendar.kind, calendar.negative, calendar.first
+                        "::core::option::Option::Some(&{module}::Calendar {{ kind: {module}::CalendarKind::{:?}, eras: &{eras:?}, negative: {:?}, first: {:?}, overflow: {:?}, gematria: {} }})",
+                        calendar.kind,
+                        calendar.negative,
+                        calendar.first,
+                        calendar.overflow,
+                        calendar.gematria
                     )
                 } else {
                     "::core::option::Option::None".to_owned()
@@ -8660,21 +8666,31 @@ impl<'m> Emitter<'m> {
                 let test = self
                     .expression(test, scope)?
                     .expect(Scalar::Bool, "conditional test")?;
-                let yes = self.expression(yes, scope)?;
-                let no = self
+                let yes_value = self.expression(yes, scope)?;
+                let no_value = self
                     .expression(no, scope)?
-                    .expect(yes.ty, "conditional branch")?;
+                    .expect(yes_value.ty, "conditional branch")?;
+                // Like the tail of a bind, a branch returns a function
+                // pointer cast directly. Parentheses here are redundant.
+                let tail = |arm: &Expr, value: String| {
+                    if matches!(arm, Expr::FnRef { .. } | Expr::Closure { .. }) {
+                        integers::unparen(&value).to_owned()
+                    } else {
+                        value
+                    }
+                };
+                let yes = tail(yes, yes_value.rust);
+                let no = tail(no, no_value);
                 // A test that is itself a block is bound first (Clippy's blocks_in_conditions).
                 let rust = if test.starts_with('{') {
                     let name = self.fresh_pattern_name("__tsr_test");
                     format!(
-                        "{{ let {name}: bool = {test}; if {name} {{ {} }} else {{ {no} }} }}",
-                        yes.rust
+                        "{{ let {name}: bool = {test}; if {name} {{ {yes} }} else {{ {no} }} }}"
                     )
                 } else {
-                    wrap(format!("if {test} {{ {} }} else {{ {no} }}", yes.rust))
+                    wrap(format!("if {test} {{ {yes} }} else {{ {no} }}"))
                 };
-                (yes.ty, rust)
+                (yes_value.ty, rust)
             }
             Expr::Call { name, args } => {
                 if scope.get(name).is_some() {

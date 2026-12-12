@@ -399,6 +399,61 @@ test('declared dictionary interfaces can hold instances of a private class', asy
     }`, ['--compile-package', 'store']);
 });
 
+test('a for-in key supplies a present entry to the first dictionary read', async t => {
+  await matchesNode(t, [{ store: {
+    'package.json': JSON.stringify({ name: 'store', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `interface Entry { value: number }
+      export declare class Store { count(): number; forEach(cb: (key: string, item: Entry) => void): void; }`,
+    'index.js': `
+      function Entry(value) { this.value = value; }
+      function Store() {
+        this.files = Object.create(null);
+        this.files["a"] = new Entry(2);
+        this.files["b"] = new Entry(5);
+      }
+      Store.prototype.count = function() {
+        var n = 0;
+        this.forEach(function(name, item) { if (name && item) n++; });
+        return n;
+      };
+      Store.prototype.forEach = function(cb) {
+        var key, item;
+        for (key in this.files) {
+          item = this.files[key];
+          cb(key, item);
+        }
+      };
+      exports.Store = Store;`,
+  } }], `import { Store } from 'store';
+    export function main(): string {
+      const out: string[] = [];
+      const store = new Store();
+      out.push(String(store.count()));
+      store.forEach((name, entry) => { out.push(name + ':' + entry.value); });
+      return out.join(',');
+    }`, ['--compile-package', 'store']);
+});
+
+test('for-in preserves stored undefined and reads after deleting a dictionary entry', async t => {
+  await matchesNode(t, [{ store: {
+    'package.json': JSON.stringify({ name: 'store', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      exports.run = function() {
+        var d = Object.create(null);
+        d["one"] = 1;
+        d["two"] = undefined;
+        var out = "";
+        for (var key in d) {
+          var first = d[key];
+          delete d[key];
+          out += key + ":" + String(first) + "/" + String(d[key]) + ";";
+        }
+        return out;
+      };`,
+  } }], "import { run } from 'store'; export function main(): string { return run(); }", ['--compile-package', 'store']);
+});
+
 test('a directly exported anonymous function receives default import declaration evidence', async t => {
   await matchesNode(t, [{ decorate: {
     'package.json': JSON.stringify({ name: 'decorate', main: 'index.js', types: 'index.d.ts' }),

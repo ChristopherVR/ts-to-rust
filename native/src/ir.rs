@@ -592,6 +592,7 @@ pub(crate) enum CalendarKind {
     Alexandrian,
     Indian,
     Persian,
+    Hebrew,
 }
 
 #[derive(Debug, Deserialize)]
@@ -603,6 +604,10 @@ pub(crate) struct DateCalendar {
     pub eras: Vec<(i32, i32, bool, String)>,
     pub negative: String,
     pub first: String,
+    #[serde(default)]
+    pub overflow: String,
+    #[serde(default)]
+    pub gematria: bool,
 }
 
 #[derive(Debug, Deserialize)]
