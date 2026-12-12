@@ -276,15 +276,67 @@ export function reduced(): string {
 `, ['mapped', 'reduced']);
 });
 
+test('variadic Math callbacks convert the source and receive every positional argument', async t => {
+  await compareStrings(t, `
+const events: string[] = [];
+function source(x: number): number[] { events.push('source'); return [x]; }
+function seed(): number { events.push('seed'); return 4; }
+function show(values: number[]): string {
+  return values.map(x => Object.is(x, -0) ? '-0' : String(x)).join(',');
+}
+function check(xs: number[]): string {
+  // @ts-expect-error map supplies an array as the third argument
+  const hi = xs.map(Math.max);
+  // @ts-expect-error reduce supplies an array as the fourth argument
+  const lo = xs.reduce(Math.min, 2);
+  return [show(hi), show(xs.map(Math.min as (x: number) => number)), show(xs.map(Math.hypot as (x: number) => number)),
+    show([lo, xs.reduce(Math.max as (a: number, b: number) => number, -3),
+      xs.reduce(Math.hypot as (a: number, b: number) => number, 4)])].join('/');
+}
+export function mapped(): string {
+  const single = source(3).reduce(Math.hypot as (a: number, b: number) => number, seed());
+  return [check([]), check([3]), check([-3]), check([-0]), check([NaN]), check([2, 3]),
+    check([Infinity, NaN]), String(single), events.join(',')].join('|');
+}
+`, ['mapped']);
+});
+
+test('typed arrays store Math mapper results and reducers see the original numeric view', async t => {
+  await compareStrings(t, `
+export function mapped(): string {
+  const xs = new Uint8Array([1, 2, 20, 40]);
+  const view = xs.subarray(1, 4);
+  const rounded = new Float32Array([2.5, -1.5, -0.25, NaN]).map(Math.round);
+  const ys = view.map(Math.pow);
+  const zs = view.map(Math.max as (x: number) => number);
+  const one = xs.subarray(2, 3);
+  return [Array.from(ys).join(','), Array.from(zs).join(','), Array.from(xs).join(','),
+    Array.from(Uint16Array.from(view, Math.pow)).join(','), Array.from(Float64Array.from(view, Math.max)).join(','),
+    Array.from(rounded).join(','), String(1 / (rounded[2] ?? 1)),
+    String(one.reduce(Math.hypot as (a: number, b: number) => number, 2)),
+    String(view.reduce(Math.min as (a: number, b: number) => number, 2))].join('|');
+}
+`, ['mapped']);
+});
+
+test('Math predicates and length-only Array.from use JavaScript truthiness and missing elements', async t => {
+  await compareStrings(t, `
+export function mapped(): string {
+  const xs = [0, -0, NaN, -2, Infinity];
+  return [xs.filter(Math.abs).join(','), String(xs.some(Math.sign)), String(xs.every(Math.floor)),
+    String(xs.findIndex(Math.abs)), String(xs.find(Math.abs)), xs.filter(Math.pow).join(','),
+    Array.from({ length: 3 }, Math.abs).join(','), Array.from({ length: 3 }, Math.pow).join(','),
+    Array.from({ length: 3 }, Math.imul).join(','), Array.from({ length: 3 }, Math.hypot).join(',')].join('|');
+}
+`, ['mapped']);
+});
+
 test('Math mapper recognition keeps shadowed methods and other callback signatures separate', async t => {
   await rejects(t, [
     ['shadowed Math', 'class Ops { round(n: number): number { return n + 1; } }\n'
       + 'export function f(Math: Ops): number[] { return [1].map(Math.round); }', /a callback must be/u],
-    ['a variadic mapper sees the array', '// @ts-expect-error third argument is an array\n'
-      + 'export function f(): number[] { return [2, 3].map(Math.max); }', /a callback must be/u],
-    ['a variadic reducer sees the array', '// @ts-expect-error fourth argument is an array\n'
-      + 'export function f(): number { return [2, 3].reduce(Math.min, 2); }', /a callback must be/u],
-    ['a missing element', 'export function f(): number[] { return Array.from({length: 3}, Math.abs); }', /a callback must be/u],
+    ['a string element', '// @ts-expect-error Math.abs expects a number\n'
+      + 'export function f(): number[] { return ["2"].map(Math.abs); }', /a callback must be/u],
   ]);
 });
 

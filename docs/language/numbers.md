@@ -120,7 +120,9 @@ You can pass a unary `Math` method or `Math.pow`, `Math.atan2` or `Math.imul` di
 
 - In `map`, a unary method receives the element and a binary method also uses its index. For example, `[-2.5, 1.5].map(Math.round)` returns `[-2, 2]` and `[5, 6, 7].map(Math.pow)` returns `[1, 6, 49]`.
 - In `reduce`, a unary method uses only the accumulator. A binary method uses the accumulator and current element. For example, `[3, 2].reduce(Math.pow, 2)` computes `(2 ** 3) ** 2`, giving `64`. An empty array returns the initial value unchanged.
-- `Array.from` and typed array `from` pass exactly the element and index, so they also accept `Math.min`, `Math.max` and `Math.hypot`. For example, `Array.from([3, -1, 4], Math.min)` returns `[0, -1, 2]`. Ordinary `map` and `reduce` also pass the source array, which a variadic method would try to convert to a number. Use an arrow to choose the arguments, as in `xs.reduce((a, b) => Math.min(a, b), Infinity)`.
+- `Array.from` and typed array `from` pass exactly the element and index. For example, `Array.from([3, -1, 4], Math.min)` returns `[0, -1, 2]`. A length-only source passes `undefined` as each element. `Math.random` ignores both arguments and draws a fresh value each time.
+- `map` and `reduce` also pass the source array. Direct `Math.min`, `Math.max` and `Math.hypot` callbacks convert it to a number, producing NaN for multiple elements. TypeScript normally rejects this extra argument. To select just two arguments, use `xs.reduce((a, b) => Math.min(a, b), Infinity)`.
+- Numeric predicates such as `xs.filter(Math.abs)` use JavaScript truthiness. Zero and NaN are false.
 
 Numeric function parameters can default to unary methods such as `Math.round` or binary methods such as `Math.pow`, `Math.atan2` and `Math.imul`. The parameter's signature must match the method's arity. For `Math.min`, `Math.max` and `Math.hypot`, use any fixed number of numeric arguments or a numeric rest parameter. For example, `op: (...xs: number[]) => number = Math.hypot` accepts both `op()` and `op(3, 4, 12)`, giving `0` and `13`. See [Functions](functions.md#function-values).
 

@@ -4258,6 +4258,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   let superArgumentCount;
   function lowerExpression(node, locals) {
+    if (indexedViews.has(node)) return dynamic.dataReason(node, locals);
     const position = argumentParameter(node);
     if (position && position.parent === currentFunction && locals.has(checker.getSymbolAtLocation(position.name))) {
       return lowerExpression(position.name, locals);
@@ -6482,27 +6483,53 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     || definedOf(type) && holdsRecords(definedOf(type)) || elementOf(type) && holdsRecords(elementOf(type)));
   // An indexed record cannot be copied while a typed alias can still observe it.
   // Lower the originating literal as one dynamic handle before any aliases form.
-  function shareIndexedLiteral(use) {
+  const indexedBinding = use => ts.isShorthandPropertyAssignment(use.parent)
+    ? checker.getShorthandAssignmentValueSymbol(use.parent) : checker.getSymbolAtLocation(use);
+  function shareIndexedLiteral(use, nested = false) {
     const seen = new Set();
     while (ts.isIdentifier(use)) {
-      const decl = checker.getSymbolAtLocation(use)?.valueDeclaration;
+      const decl = indexedBinding(use)?.valueDeclaration;
       if (!decl || seen.has(decl) || !ts.isVariableDeclaration(decl) || !decl.initializer
           || !ts.isIdentifier(decl.name) || !ts.isVariableDeclarationList(decl.parent)
           || !(decl.parent.flags & ts.NodeFlags.Const) || !ts.findAncestor(decl, ts.isFunctionLike)) return;
       seen.add(decl);
       use = stripAssertions(decl.initializer);
-      if (ts.isObjectLiteralExpression(use) && !indexedViews.has(decl)
+      if (!nested && ts.isObjectLiteralExpression(use) && !indexedViews.has(decl)
           && indexedRecords.has(recordOf(valueType(checker.getTypeAtLocation(decl.name))))) {
         throw Object.assign(new Error('an indexed literal needs a shared dynamic handle'), { indexedView: decl });
       }
     }
+    if (nested && (ts.isObjectLiteralExpression(use) || ts.isArrayLiteralExpression(use)) && !indexedViews.has(use)) {
+      throw Object.assign(new Error('a nested indexed literal needs a shared dynamic handle'), { indexedView: use });
+    }
+  }
+  // A JSON shape omits symbol keys. For a container of indexed records build the
+  // dynamic object graph at creation, before any child is copied into a field.
+  function nestedSymbolIndex(type, node) {
+    const seen = new Set();
+    let nested = false;
+    function visit(part) {
+      if (seen.has(part)) return;
+      seen.add(part);
+      if (definedOf(part)) return visit(definedOf(part));
+      if (elementOf(part)) return visit(elementOf(part));
+      if (!recordOf(part)) return;
+      const table = indexedRecords.get(recordOf(part));
+      if (table) {
+        if (!dynamic.boxable(table.value) || isCollection(table.value)) {
+          fail(node, 'a dynamic symbol index needs primitive values');
+        }
+        if (part !== type) nested = true;
+      }
+      recordFields(part).forEach(field => visit(field.type));
+    }
+    visit(type);
+    return nested;
   }
   function boxRecords(value, node) {
     const table = indexedRecords.get(recordOf(value.type));
     const bare = stripAssertions(node);
-    if (table && (!dynamic.boxable(table.value) || isCollection(table.value))) {
-      fail(node, 'a dynamic symbol index needs primitive values');
-    }
+    if (nestedSymbolIndex(value.type, node)) shareIndexedLiteral(bare, true);
     if (table && sharedRecordOf(value.type)) shareIndexedLiteral(bare);
     if (!holdsRecords(value.type)) return undefined;
     const shape = jsonShape(checker.getTypeAtLocation(node), value.type, node);
@@ -6530,7 +6557,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // The static record carries a shared symbol table. A surviving typed
       // alias would keep updating that table instead of the dynamic object.
       if (ts.isIdentifier(bare)) {
-        const symbol = checker.getSymbolAtLocation(bare);
+        const symbol = indexedBinding(bare);
         const initializer = symbol?.valueDeclaration?.initializer;
         if (!initializer || !ts.isObjectLiteralExpression(stripAssertions(initializer))) {
           shareIndexedLiteral(bare);
@@ -7183,6 +7210,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       let source = host.copyBuffer(expression(node.arguments[0], locals));
       if (node.arguments.length === 2) {
+        if ((numericTyped(source.type) || source.type === 'bytes') && mathReference(stripAssertions(node.arguments[1]))) {
+          source = { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: source.ir } };
+        }
         const element = elementOf(source.type);
         if (!element) fail(node.arguments[0], `${target.expression.text}.from with a mapping function needs an array source`);
         const callback = lowerCallback(node.arguments[1], locals, { element, result: 'f64', owner: 'from' });
@@ -7757,20 +7787,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || !Object.hasOwn(CALLBACK_OPS, target.name.text)) return undefined;
     const receiverType = typeAt(target.expression);
     const op = CALLBACK_OPS[target.name.text];
+    const math = node.arguments.length && mathReference(stripAssertions(node.arguments[0]));
     let input;
+    let typedMap;
     if (!checker.isArrayType(receiverType) && !checker.isTupleType(receiverType)) {
       // A typed array's elements as numbers, for the methods that only read them: the callback
       // reads a copy, which it cannot tell apart while nothing changes the typed array.
-      const typed = ['some', 'every', 'find', 'findindex', 'foreach', 'reduce'].includes(op)
+      const typed = (['some', 'every', 'find', 'findindex', 'foreach', 'reduce'].includes(op) || op === 'map' && math)
         && safeValueType(receiverType);
       if (typed !== 'bytes' && !numericTyped(typed)) return undefined;
+      if (op === 'map') typedMap = typed === 'bytes' ? 'typed<u8>' : typed;
       let root = stripParens(target.expression);
       while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression)) root = stripParens(root.expression.expression);
       const symbol = ts.isIdentifier(root) && checker.getSymbolAtLocation(root);
-      if (!symbol) fail(target.expression, 'a typed array callback method needs the array held by a name');
+      if (!symbol && !typedMap) fail(target.expression, 'a typed array callback method needs the array held by a name');
       for (const arg of node.arguments) {
         (function scan(child) {
-          if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+          if (symbol && ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
             fail(child, 'a typed array callback cannot use the array it iterates');
           }
           ts.forEachChild(child, scan);
@@ -7804,10 +7837,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN }[op];
     if (op !== 'foreach' && !callType) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
-    const result = op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : op === 'reduce' ? callType
+    const result = typedMap ? 'f64' : op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : op === 'reduce' ? callType
       : op === 'foreach' ? 'optionalnumber' : 'bool';
     if (!result) fail(node, 'unsupported callback result');
-    const callback = lowerCallback(node.arguments[0], locals, { element, result, reduce,
+    // A variadic Math callback sees the array itself as its last argument.
+    // Bind a computed receiver once, before evaluating a reducer's seed.
+    const bindings = [];
+    const variadic = (extrema.has(math) || math === 'hypot') && element === 'f64';
+    if (variadic && input.ir.kind !== 'variable') input = bindMathValue(input, bindings);
+    const callback = lowerCallback(node.arguments[0], locals, { element, result, reduce, source: input.ir,
       truthy: result === 'bool' && op !== 'map' && op !== 'reduce' && op !== 'flatmap', void: op === 'foreach',
       spread: op === 'flatmap' });
     if (op === 'foreach') return { type: 'void', ir: { kind: 'foreach', input: input.ir, callback } };
@@ -7825,7 +7863,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: guarded, ir: { kind: 'arraycallback', op: 'map', input: ir,
         callback: { element: name, type: narrowed, body: [{ kind: 'return', value: read.ir }] } } };
     }
-    return { type: callType, ir };
+    const mapped = typedMap ? { kind: 'typednew', type: typedMap, source: ir } : ir;
+    return { type: typedMap ?? callType, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), mapped) };
   }
 
   function mathReference(node) {
@@ -7839,25 +7878,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function lowerCallback(fnNode, locals, { element, result, reduce, truthy, void: isVoid, index: indexType = 'f64',
-    owner = 'array', skipElement = false, spread = false }) {
+    owner = 'array', skipElement = false, spread = false, source }) {
     fnNode = stripParens(fnNode);
     const roles = reduce ? ['accumulator', 'element', 'index'] : owner === 'Set' ? ['element']
       : owner === 'sort' ? ['element', 'other'] : ['element', 'index'];
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
     const supplied = reduce ? 4 : owner === 'sort' || owner === 'from' || skipElement ? 2 : 3;
-    if ((owner === 'array' || owner === 'from') && !skipElement && element === 'f64' && result === 'f64') {
-      const method = mathReference(fnNode);
-      // Only from() supplies exactly two arguments. A variadic method on map
-      // or reduce would also convert the source array, which is unavailable here.
-      if (mathMethods.has(method) || binaryMathMethods.has(method)
-          || owner === 'from' && (extrema.has(method) || method === 'hypot')) {
-        const names = roles.slice(0, mathMethods.has(method) ? 1 : 2).map(role => {
+    if ((owner === 'array' || owner === 'from') && element === 'f64' && (result === 'f64' || truthy)) {
+      const method = mathReference(stripAssertions(fnNode));
+      const variadic = extrema.has(method) || method === 'hypot';
+      if (mathMethods.has(method) || binaryMathMethods.has(method) || variadic || method === 'random') {
+        const count = variadic ? roles.length : method === 'random' ? 0 : mathMethods.has(method) ? 1 : 2;
+        const args = roles.slice(0, count).map(role => {
+          if (skipElement && role === 'element') return numberIr('f64', 'NaN');
           const name = '__tsr_' + role;
           callback[role] = name;
-          return name;
+          return { kind: 'variable', name };
         });
-        callback.body = mathBody(method, names);
+        if (variadic && source) {
+          // ToNumber(array) parses the comma-joined text. Only a singleton
+          // can be numeric here, and String(-0) loses the sign.
+          args.push({ kind: 'conditional', test: { kind: 'binary', op: '===',
+            left: { kind: 'arraylength', input: source }, right: numberIr('f64', '1') },
+            yes: { kind: 'binary', op: '+', left: { kind: 'variable', name: callback.element }, right: numberIr('f64', '0') },
+            no: numberIr('f64', 'NaN') });
+        }
+        const value = numericMathCall(method, args);
+        callback.body = [{ kind: 'return', value: truthy ? { kind: 'truthy', value } : value }];
         return callback;
       }
     }
@@ -12322,6 +12370,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let expr = sharedLiteral ? dynamic.dataReason(stripAssertions(decl.initializer), locals)
         : reasonBindings.has(decl) ? dynamic.dataReason(stripParens(decl.initializer), locals) : expression(decl.initializer, locals);
       if (indexedView && expr.type !== DYN) expr = dynamic.box(expr, decl.initializer);
+      // Collection bindings otherwise take the source array's storage before
+      // the dynamic destination type is considered.
+      if (decl.type && elementOf(expr.type) && valueType(checker.getTypeAtLocation(decl.name)) === DYN
+          && nestedSymbolIndex(expr.type, decl.initializer)) expr = dynamic.box(expr, decl.initializer);
       if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && expr.type === 'match' && !mutable) return matchPattern(decl.name, expr, locals);

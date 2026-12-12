@@ -29,6 +29,22 @@ test('Math.random gives distinct doubles in [0, 1) with 53 random bits', async t
   await compareStrings(t, SOURCE, ['samples']);
 });
 
+test('Math.random as a mapper samples separately for each element', async t => {
+  await compareStrings(t, `
+export function mapped(): string {
+  const xs = Array.from({ length: 32 }, Math.random);
+  const ys = xs.map(Math.random);
+  const zs = new Float64Array(32).map(Math.random);
+  const seen = new Set<number>();
+  for (const value of [...xs, ...ys, ...zs]) {
+    if (value < 0 || value >= 1) return 'out of range';
+    seen.add(value);
+  }
+  return String(seen.size > 90);
+}
+`, ['mapped']);
+});
+
 test('Math.random in module data computed at load time fails closed', async t => {
   await rejects(t, [
     ['module constant', 'const R = Math.random();\nexport function f(): number { return R; }\n', /module initializer only supports/u],

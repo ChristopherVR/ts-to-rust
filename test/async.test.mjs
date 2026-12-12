@@ -3114,6 +3114,58 @@ export async function run(): Promise<string> {
 `, ['run']);
 });
 
+test('async yield* follows generator arguments and reassigned handles through cleanup and rejection', async t => {
+  await compare(t, LOG + `
+type Cursor = Generator<number, Promise<number>>;
+async function finish(log: Log, n: number): Promise<number> {
+  log.put('wait' + n);
+  await 0;
+  if (n === 3) throw new Error('cleanup');
+  log.put('done' + n);
+  return n * 10;
+}
+function* source(log: Log, n: number): Cursor {
+  try { log.put('start' + n); yield n; yield n + 10; }
+  finally {
+    log.put('close' + n);
+    if (n >= 2) return finish(log, n);
+  }
+  return finish(log, n);
+}
+async function* delegate(input: Cursor, log: Log, mode: number): AsyncGenerator<number, number> {
+  let active = input;
+  if (mode >= 2) active = source(log, mode);
+  const shared = active;
+  active.next();
+  try { return yield* shared; }
+  finally { log.put('outer'); }
+}
+async function* pass(input: Cursor, log: Log, mode: number): AsyncGenerator<number, number> {
+  return yield* delegate(input, log, mode);
+}
+async function ticks(log: Log): Promise<void> {
+  for (let i = 0; i < 14; i++) { await 0; log.put('tick' + i); }
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  for (let mode = 0; mode < 4; mode++) {
+    const original = source(log, 1);
+    const it = mode === 0 ? delegate(source(log, 0), log, mode) : pass(original, log, mode);
+    const clock = ticks(log);
+    const first = it.next();
+    const last = mode === 0 ? it.next() : it.return(7);
+    const queued = it.next();
+    log.put('yield' + (await first).value);
+    try { log.put('result' + (await last).value); }
+    catch (error) { log.put(String(error)); }
+    log.put((await queued).done ? 'closed' : 'open');
+    await clock;
+  }
+  return log.text;
+}
+`, ['run']);
+});
+
 test('a typed return cannot pass a plain value to a promise-taking custom iterator method', t => {
   rejects(t, `
     export async function* values(it: IterableIterator<number, Promise<number>>): AsyncGenerator<number, number> {
@@ -3127,6 +3179,57 @@ test('a const alias of an iterator parameter does not prove a sync generator ori
     export async function* values(it: IterableIterator<number, Promise<number>>): AsyncGenerator<number, number> {
       const alias = it;
       return yield* alias;
+    }
+  `, /promised completion needs a direct sync generator call/u);
+});
+
+test('a custom iterator at one call prevents treating a delegate parameter as a generator', t => {
+  rejects(t, `
+    type Cursor = IterableIterator<number, Promise<number>>;
+    function* source(): Generator<number, Promise<number>> { yield 1; return Promise.resolve(2); }
+    async function* delegate(it: Cursor): AsyncGenerator<number, number> { return yield* it; }
+    export async function* values(it: Cursor): AsyncGenerator<number, number> {
+      yield* delegate(source());
+      return yield* delegate(it);
+    }
+  `, /promised completion needs a direct sync generator call/u);
+});
+
+test('an unknown reassignment prevents treating a stored delegate as a generator', t => {
+  rejects(t, `
+    type Cursor = IterableIterator<number, Promise<number>>;
+    function* source(): Generator<number, Promise<number>> { yield 1; return Promise.resolve(2); }
+    export async function* values(it: Cursor, replace: boolean): AsyncGenerator<number, number> {
+      let active: Cursor = source();
+      if (replace) active = it;
+      return yield* active;
+    }
+  `, /promised completion needs a direct sync generator call/u);
+});
+
+test('an exported alias leaves a delegate open to unknown callers', t => {
+  rejects(t, `
+    function* source(): Generator<number, Promise<number>> { yield 1; return Promise.resolve(2); }
+    async function* delegate(it: IterableIterator<number, Promise<number>>): AsyncGenerator<number, number> {
+      return yield* it;
+    }
+    export { delegate as exposed };
+    export async function* values(): AsyncGenerator<number, number> {
+      return yield* delegate(source());
+    }
+  `, /promised completion needs a direct sync generator call/u);
+});
+
+test('a delegate used as a function value cannot rely on its direct calls alone', t => {
+  rejects(t, `
+    function* source(): Generator<number, Promise<number>> { yield 1; return Promise.resolve(2); }
+    async function* delegate(it: IterableIterator<number, Promise<number>>): AsyncGenerator<number, number> {
+      return yield* it;
+    }
+    export async function* values(): AsyncGenerator<number, number> {
+      const alias = delegate;
+      yield* delegate(source());
+      return yield* alias(source());
     }
   `, /promised completion needs a direct sync generator call/u);
 });

@@ -44,7 +44,7 @@ Arrays have JavaScript's holes: writing past the end (`list[9] = x`), growing `l
 
 ## Records as dynamic values
 
-Plain dynamic objects can carry symbol keys. Use `Record<PropertyKey, unknown>` when both string and symbol keys are needed. A top-level [record with an open symbol index](records.md#dictionaries) can become dynamic when the index holds strings, numbers or booleans, including optional values. For a local `const` initialized with an object literal, the original binding and its local `const` aliases can stay in use as typed views of the same object.
+Plain dynamic objects can carry symbol keys. Use `Record<PropertyKey, unknown>` when both string and symbol keys are needed. A [record with an open symbol index](records.md#dictionaries) can become dynamic when the index holds strings, numbers or booleans, including optional values. For a local `const` initialized with an object literal, the original binding and its local `const` aliases can stay in use as typed views of the same object.
 
 ```ts
 const key = Symbol('count');
@@ -56,7 +56,9 @@ alias.label = 'B';
 // row[key] is 2, data.label is 'B', Object.keys(data) is ['label']
 ```
 
-Keep writes compatible with subsequent typed reads. If a record type also needs shared storage for named field writes, use a plain literal without spreads. Converting a record parameter, nested open indexes and collection-valued symbol entries remains unsupported.
+Plain object and array literals can also hold these records as children. Local `const` bindings and their aliases retain identity throughout the conversion. For example, if `const pair = { left: row, right: row }` becomes a dynamic object, writing through `pair.left` also changes `pair.right` and `row`. A symbol property explicitly set to `undefined` stays present.
+
+Keep writes compatible with subsequent typed reads. Use plain literals without spreads for nested containers and for records that need shared storage for named field writes. Converting a record parameter or collection-valued symbol entries remains unsupported.
 
 On plain objects and dynamic arrays, symbol reads, assignment, deletion, `in`, `Object.hasOwn`, `hasOwnProperty` and `Object.getOwnPropertySymbols` use symbol identity. Deleting a key and then assigning it again puts it last. String enumeration and JSON skip symbol entries. Inherited symbol protocols are unsupported.
 

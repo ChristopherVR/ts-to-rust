@@ -256,19 +256,77 @@ export function createGeneratorLowering(ctx) {
     return { type, ir: { kind: 'genasyncfrom', input: value.ir } };
   }
 
+  // Only private, directly called module functions have a closed set of
+  // arguments. Passing the function as a value would add unknown callers.
+  function generatorArguments(param) {
+    const fn = param.parent;
+    if (!ts.isFunctionDeclaration(fn) || !fn.name || !ts.isSourceFile(fn.parent)
+        || !ts.isExternalModule(fn.parent) || param.dotDotDotToken) return false;
+    const symbol = checker.getSymbolAtLocation(fn.name);
+    const module = checker.getSymbolAtLocation(fn.parent);
+    if (!symbol || !module || checker.getExportsOfModule(module).some(item =>
+      (item.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(item) : item) === symbol)) return false;
+    const index = fn.parameters.indexOf(param);
+    let calls = 0;
+    function unknown(node) {
+      if (ts.isTypeNode(node)) return false;
+      if (ts.isIdentifier(node) && node !== fn.name && ctx.referenced(node) === symbol) {
+        let callee = node;
+        while (ts.isParenthesizedExpression(callee.parent)) callee = callee.parent;
+        const call = callee.parent;
+        if (!ts.isCallExpression(call) || call.expression !== callee || call.arguments.some(ts.isSpreadElement)
+            || checker.getResolvedSignature(call)?.declaration !== fn) return true;
+        calls++;
+        const input = call.arguments[index] ?? param.initializer;
+        return !input || !fromGeneratorCall(input);
+      }
+      return ts.forEachChild(node, unknown);
+    }
+    return !unknown(fn.parent) && calls > 0;
+  }
+
+  // Check every possible assignment, including writes in nested functions.
+  // A pattern, loop target or compound assignment isn't a plain rebind.
+  function generatorWrites(owner, decl, symbol) {
+    let assigned = false;
+    function unknown(node) {
+      if (ts.isTypeNode(node)) return false;
+      if (ts.isIdentifier(node) && node !== decl.name && ts.isAssignmentTarget(node) && ctx.referenced(node) === symbol) {
+        let left = node;
+        while (ts.isParenthesizedExpression(left.parent)) left = left.parent;
+        const write = left.parent;
+        assigned = true;
+        return !ts.isBinaryExpression(write) || write.left !== left || write.operatorToken.kind !== K.EqualsToken
+          || !fromGeneratorCall(write.right);
+      }
+      return ts.forEachChild(node, unknown);
+    }
+    return !unknown(owner) && (ts.isParameter(decl) || Boolean(decl.initializer) || assigned);
+  }
+
   // Trace only the provenance of a stored iterator. Delegation still uses
   // the original handle, including any earlier next() calls on that handle.
+  const generatorBindings = new Map();
   function fromGeneratorCall(node) {
-    const owner = enclosingGenerator(node);
-    let source = ctx.stripParens(node);
-    while (ts.isIdentifier(source)) {
-      const decl = checker.getSymbolAtLocation(source)?.valueDeclaration;
-      if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)
-          || !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer
-          || decl.end > source.pos || enclosingGenerator(decl) !== owner) return false;
-      source = ctx.stripParens(decl.initializer);
-    }
-    return ts.isCallExpression(source) && isGenerator(checker.getResolvedSignature(source)?.declaration);
+    const source = ctx.stripParens(node);
+    if (ts.isCallExpression(source)) return isGenerator(checker.getResolvedSignature(source)?.declaration);
+    if (ts.isConditionalExpression(source)) return fromGeneratorCall(source.whenTrue) && fromGeneratorCall(source.whenFalse);
+    if (!ts.isIdentifier(source)) return false;
+    const symbol = checker.getSymbolAtLocation(source);
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !(ts.isParameter(decl) || ts.isVariableDeclaration(decl)
+        && ts.isVariableStatement(decl.parent.parent) && decl.parent.flags & ts.NodeFlags.BlockScoped)
+        || !ts.isIdentifier(decl.name)) return false;
+    const owner = ts.getContainingFunction(decl);
+    if (!owner) return false;
+    if (generatorBindings.has(decl)) return generatorBindings.get(decl);
+    generatorBindings.set(decl, false); // Cyclic aliases cannot prove their own origin.
+    const known = (!decl.initializer || fromGeneratorCall(decl.initializer))
+      && (!ts.isParameter(decl) || generatorArguments(decl))
+      && (ts.isVariableDeclaration(decl) && decl.parent.flags & ts.NodeFlags.Const
+        ? Boolean(decl.initializer) : generatorWrites(owner, decl, symbol));
+    generatorBindings.set(decl, known);
+    return known;
   }
 
   // The iterator (or array) a `yield*` delegates to.
@@ -291,7 +349,7 @@ export function createGeneratorLowering(ctx) {
         // A hand-written return method could inspect the raw argument, which
         // is not a promise. Only a generator can carry it opaquely.
         if (!fromGeneratorCall(node.expression)) {
-          fail(node.expression, 'yield* with a typed return and a promised completion needs a direct sync generator call or a local const alias of one');
+          fail(node.expression, 'yield* with a typed return and a promised completion needs a direct sync generator call or a binding whose assignments and arguments all come from sync generators');
         }
       }
       inner = { ...inner, yields: awaited(inner.yields), returns: completion ?? inner.returns, async: true };

@@ -1051,19 +1051,70 @@ export function direct(): string {
 `, ['main', 'viaAlias', 'copied', 'direct']);
 });
 
-test('dynamic boxing rejects escaping parameters and nested open symbol tables', async t => {
+test('dynamic boxing preserves nested symbol indexes and shared child identity', async t => {
+  await compareStrings(t, `
+type Row = { name: string; [k: symbol]: number | undefined };
+type Data = Record<PropertyKey, unknown>;
+const a = Symbol('key'), b = Symbol('key'), c = Symbol.for('key');
+function order(d: Data): string {
+  return Object.getOwnPropertySymbols(d).map(k => k === a ? 'a' : k === b ? 'b' : 'c').join();
+}
+export function nested(): string {
+  const row: Row = { name: 'first', [a]: undefined, [b]: 1 };
+  const holder = { row, inner: { same: row } };
+  const alias = holder;
+  const data: Data = alias;
+  const child = data.row as Data;
+  const inner = data.inner as Data;
+  const out = [String(child === inner.same), String(child === row), order(child), String(a in child),
+    String(child[a] === undefined), JSON.stringify(data)];
+  child.name = 'changed';
+  holder.inner.same[c] = 3;
+  delete child[b];
+  row[b] = 4;
+  out.push(order(child), String(child[b]), String(child[c]), alias.row.name, JSON.stringify(holder));
+  return out.join('|');
+}
+export function inline(): string {
+  const holder: { child: Row } = { child: { name: 'inline', [c]: 1, [a]: undefined } };
+  const data: Data = holder;
+  const row = data.child as Data;
+  row[c] = 2;
+  return [String(holder.child[c]), order(row), String(Object.hasOwn(row, a)), JSON.stringify(data)].join('|');
+}
+export function children(): string {
+  const row: Row = { name: 'pair', [b]: undefined };
+  const list: Row[] = [row, row, { name: 'separate', [a]: 2 }];
+  const data: unknown[] = list;
+  const first = data[0] as Data;
+  const third = data[2] as Data;
+  first[c] = 5;
+  return [String(first === data[1]), String(first === third), String(row[c]), order(first), order(third),
+    String(Object.hasOwn(first, b)), JSON.stringify(list)].join('|');
+}
+export function shorthand(): string {
+  const row: Row = { name: 'only', [a]: 7 };
+  const holder = { row };
+  const data: Data = holder;
+  const child = data.row as Data;
+  return [order(child), String(child[a]), JSON.stringify(data)].join('|');
+}
+`, ['nested', 'inline', 'children', 'shorthand']);
+});
+
+test('dynamic boxing rejects escaping parameters and nested collection-valued symbol tables', async t => {
   await rejects(t, [
     ['parameter', `function size(row: Row): number {
       const data: object = row;
       return row.n + Object.keys(data).length;
     }
     export function f(): number { return size({ n: 1 }); }`, /only a record local/u],
-    ['nested table', `export function f(): number {
-      const row: Row = { n: 1 };
+    ['nested collection table', `export function f(): number {
+      const row: { n: number; [key: symbol]: number[] } = { n: 1 };
       const holder = { row };
       const data: object = holder;
       return Object.keys(data).length;
-    }`, /nested records with an open symbol index/u],
+    }`, /a dynamic symbol index needs primitive values/u],
   ], 'type Row = { n: number; [k: symbol]: string };\n');
 });
 

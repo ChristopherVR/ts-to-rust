@@ -23726,15 +23726,60 @@ function createGeneratorLowering(ctx) {
     const type = generatorType({ yields, returns, sent: returns && parts.sent, async: true });
     return { type, ir: { kind: "genasyncfrom", input: value.ir } };
   }
-  function fromGeneratorCall(node) {
-    const owner = enclosingGenerator(node);
-    let source = ctx.stripParens(node);
-    while (typescript_default.isIdentifier(source)) {
-      const decl = checker.getSymbolAtLocation(source)?.valueDeclaration;
-      if (!decl || !typescript_default.isVariableDeclaration(decl) || !typescript_default.isIdentifier(decl.name) || !(decl.parent.flags & typescript_default.NodeFlags.Const) || !decl.initializer || decl.end > source.pos || enclosingGenerator(decl) !== owner) return false;
-      source = ctx.stripParens(decl.initializer);
+  function generatorArguments(param) {
+    const fn = param.parent;
+    if (!typescript_default.isFunctionDeclaration(fn) || !fn.name || !typescript_default.isSourceFile(fn.parent) || !typescript_default.isExternalModule(fn.parent) || param.dotDotDotToken) return false;
+    const symbol = checker.getSymbolAtLocation(fn.name);
+    const module = checker.getSymbolAtLocation(fn.parent);
+    if (!symbol || !module || checker.getExportsOfModule(module).some((item) => (item.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(item) : item) === symbol)) return false;
+    const index = fn.parameters.indexOf(param);
+    let calls = 0;
+    function unknown(node) {
+      if (typescript_default.isTypeNode(node)) return false;
+      if (typescript_default.isIdentifier(node) && node !== fn.name && ctx.referenced(node) === symbol) {
+        let callee = node;
+        while (typescript_default.isParenthesizedExpression(callee.parent)) callee = callee.parent;
+        const call = callee.parent;
+        if (!typescript_default.isCallExpression(call) || call.expression !== callee || call.arguments.some(typescript_default.isSpreadElement) || checker.getResolvedSignature(call)?.declaration !== fn) return true;
+        calls++;
+        const input = call.arguments[index] ?? param.initializer;
+        return !input || !fromGeneratorCall(input);
+      }
+      return typescript_default.forEachChild(node, unknown);
     }
-    return typescript_default.isCallExpression(source) && isGenerator(checker.getResolvedSignature(source)?.declaration);
+    return !unknown(fn.parent) && calls > 0;
+  }
+  function generatorWrites(owner, decl, symbol) {
+    let assigned = false;
+    function unknown(node) {
+      if (typescript_default.isTypeNode(node)) return false;
+      if (typescript_default.isIdentifier(node) && node !== decl.name && typescript_default.isAssignmentTarget(node) && ctx.referenced(node) === symbol) {
+        let left = node;
+        while (typescript_default.isParenthesizedExpression(left.parent)) left = left.parent;
+        const write = left.parent;
+        assigned = true;
+        return !typescript_default.isBinaryExpression(write) || write.left !== left || write.operatorToken.kind !== K14.EqualsToken || !fromGeneratorCall(write.right);
+      }
+      return typescript_default.forEachChild(node, unknown);
+    }
+    return !unknown(owner) && (typescript_default.isParameter(decl) || Boolean(decl.initializer) || assigned);
+  }
+  const generatorBindings = /* @__PURE__ */ new Map();
+  function fromGeneratorCall(node) {
+    const source = ctx.stripParens(node);
+    if (typescript_default.isCallExpression(source)) return isGenerator(checker.getResolvedSignature(source)?.declaration);
+    if (typescript_default.isConditionalExpression(source)) return fromGeneratorCall(source.whenTrue) && fromGeneratorCall(source.whenFalse);
+    if (!typescript_default.isIdentifier(source)) return false;
+    const symbol = checker.getSymbolAtLocation(source);
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !(typescript_default.isParameter(decl) || typescript_default.isVariableDeclaration(decl) && typescript_default.isVariableStatement(decl.parent.parent) && decl.parent.flags & typescript_default.NodeFlags.BlockScoped) || !typescript_default.isIdentifier(decl.name)) return false;
+    const owner = typescript_default.getContainingFunction(decl);
+    if (!owner) return false;
+    if (generatorBindings.has(decl)) return generatorBindings.get(decl);
+    generatorBindings.set(decl, false);
+    const known = (!decl.initializer || fromGeneratorCall(decl.initializer)) && (!typescript_default.isParameter(decl) || generatorArguments(decl)) && (typescript_default.isVariableDeclaration(decl) && decl.parent.flags & typescript_default.NodeFlags.Const ? Boolean(decl.initializer) : generatorWrites(owner, decl, symbol));
+    generatorBindings.set(decl, known);
+    return known;
   }
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
@@ -23751,7 +23796,7 @@ function createGeneratorLowering(ctx) {
       const completion = asyncCompletion(inner);
       if (returns !== "void" && completion) {
         if (!fromGeneratorCall(node.expression)) {
-          fail3(node.expression, "yield* with a typed return and a promised completion needs a direct sync generator call or a local const alias of one");
+          fail3(node.expression, "yield* with a typed return and a promised completion needs a direct sync generator call or a binding whose assignments and arguments all come from sync generators");
         }
       }
       inner = { ...inner, yields: awaited(inner.yields), returns: completion ?? inner.returns, async: true };
@@ -29324,6 +29369,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   let superArgumentCount;
   function lowerExpression(node, locals) {
+    if (indexedViews.has(node)) return dynamic.dataReason(node, locals);
     const position = argumentParameter(node);
     if (position && position.parent === currentFunction && locals.has(checker.getSymbolAtLocation(position.name))) {
       return lowerExpression(position.name, locals);
@@ -31336,24 +31382,47 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   const boxedRecords = /* @__PURE__ */ new Set();
   const holdsRecords = (type) => Boolean(recordOf(type) && !tupleOf(type) && !sharedRecordOf(type) || definedOf(type) && holdsRecords(definedOf(type)) || elementOf(type) && holdsRecords(elementOf(type)));
-  function shareIndexedLiteral(use) {
+  const indexedBinding = (use) => typescript_default.isShorthandPropertyAssignment(use.parent) ? checker.getShorthandAssignmentValueSymbol(use.parent) : checker.getSymbolAtLocation(use);
+  function shareIndexedLiteral(use, nested = false) {
     const seen = /* @__PURE__ */ new Set();
     while (typescript_default.isIdentifier(use)) {
-      const decl = checker.getSymbolAtLocation(use)?.valueDeclaration;
+      const decl = indexedBinding(use)?.valueDeclaration;
       if (!decl || seen.has(decl) || !typescript_default.isVariableDeclaration(decl) || !decl.initializer || !typescript_default.isIdentifier(decl.name) || !typescript_default.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & typescript_default.NodeFlags.Const) || !typescript_default.findAncestor(decl, typescript_default.isFunctionLike)) return;
       seen.add(decl);
       use = stripAssertions(decl.initializer);
-      if (typescript_default.isObjectLiteralExpression(use) && !indexedViews.has(decl) && indexedRecords.has(recordOf(valueType(checker.getTypeAtLocation(decl.name))))) {
+      if (!nested && typescript_default.isObjectLiteralExpression(use) && !indexedViews.has(decl) && indexedRecords.has(recordOf(valueType(checker.getTypeAtLocation(decl.name))))) {
         throw Object.assign(new Error("an indexed literal needs a shared dynamic handle"), { indexedView: decl });
       }
     }
+    if (nested && (typescript_default.isObjectLiteralExpression(use) || typescript_default.isArrayLiteralExpression(use)) && !indexedViews.has(use)) {
+      throw Object.assign(new Error("a nested indexed literal needs a shared dynamic handle"), { indexedView: use });
+    }
+  }
+  function nestedSymbolIndex(type, node) {
+    const seen = /* @__PURE__ */ new Set();
+    let nested = false;
+    function visit(part) {
+      if (seen.has(part)) return;
+      seen.add(part);
+      if (definedOf(part)) return visit(definedOf(part));
+      if (elementOf(part)) return visit(elementOf(part));
+      if (!recordOf(part)) return;
+      const table = indexedRecords.get(recordOf(part));
+      if (table) {
+        if (!dynamic.boxable(table.value) || isCollection(table.value)) {
+          fail2(node, "a dynamic symbol index needs primitive values");
+        }
+        if (part !== type) nested = true;
+      }
+      recordFields(part).forEach((field) => visit(field.type));
+    }
+    visit(type);
+    return nested;
   }
   function boxRecords(value, node) {
     const table = indexedRecords.get(recordOf(value.type));
     const bare = stripAssertions(node);
-    if (table && (!dynamic.boxable(table.value) || isCollection(table.value))) {
-      fail2(node, "a dynamic symbol index needs primitive values");
-    }
+    if (nestedSymbolIndex(value.type, node)) shareIndexedLiteral(bare, true);
     if (table && sharedRecordOf(value.type)) shareIndexedLiteral(bare);
     if (!holdsRecords(value.type)) return void 0;
     const shape = jsonShape(checker.getTypeAtLocation(node), value.type, node);
@@ -31379,7 +31448,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (table) {
       if (typescript_default.isIdentifier(bare)) {
-        const symbol = checker.getSymbolAtLocation(bare);
+        const symbol = indexedBinding(bare);
         const initializer = symbol?.valueDeclaration?.initializer;
         if (!initializer || !typescript_default.isObjectLiteralExpression(stripAssertions(initializer))) {
           shareIndexedLiteral(bare);
@@ -31964,6 +32033,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       let source2 = host.copyBuffer(expression(node.arguments[0], locals));
       if (node.arguments.length === 2) {
+        if ((numericTyped(source2.type) || source2.type === "bytes") && mathReference(stripAssertions(node.arguments[1]))) {
+          source2 = { type: arrayOf("f64"), ir: { kind: "typedtoarray", input: source2.ir } };
+        }
         const element = elementOf(source2.type);
         if (!element) fail2(node.arguments[0], `${target.expression.text}.from with a mapping function needs an array source`);
         const callback = lowerCallback(node.arguments[1], locals, { element, result: "f64", owner: "from" });
@@ -32465,17 +32537,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!typescript_default.isPropertyAccessExpression(target) || q(target) || !Object.hasOwn(CALLBACK_OPS, target.name.text)) return void 0;
     const receiverType = typeAt(target.expression);
     const op = CALLBACK_OPS[target.name.text];
+    const math = node.arguments.length && mathReference(stripAssertions(node.arguments[0]));
     let input;
+    let typedMap;
     if (!checker.isArrayType(receiverType) && !checker.isTupleType(receiverType)) {
-      const typed = ["some", "every", "find", "findindex", "foreach", "reduce"].includes(op) && safeValueType(receiverType);
+      const typed = (["some", "every", "find", "findindex", "foreach", "reduce"].includes(op) || op === "map" && math) && safeValueType(receiverType);
       if (typed !== "bytes" && !numericTyped(typed)) return void 0;
+      if (op === "map") typedMap = typed === "bytes" ? "typed<u8>" : typed;
       let root2 = stripParens3(target.expression);
       while (typescript_default.isCallExpression(root2) && typescript_default.isPropertyAccessExpression(root2.expression)) root2 = stripParens3(root2.expression.expression);
       const symbol = typescript_default.isIdentifier(root2) && checker.getSymbolAtLocation(root2);
-      if (!symbol) fail2(target.expression, "a typed array callback method needs the array held by a name");
+      if (!symbol && !typedMap) fail2(target.expression, "a typed array callback method needs the array held by a name");
       for (const arg of node.arguments) {
         (function scan(child) {
-          if (typescript_default.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+          if (symbol && typescript_default.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
             fail2(child, "a typed array callback cannot use the array it iterates");
           }
           typescript_default.forEachChild(child, scan);
@@ -32504,12 +32579,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (element === DYN && (op === "map" ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN }[op];
     if (op !== "foreach" && !callType) fail2(node, "unsupported result type: " + typeName(checker.getTypeAtLocation(node)));
-    const result = op === "map" ? elementOf(callType) : op === "flatmap" ? callType : op === "reduce" ? callType : op === "foreach" ? "optionalnumber" : "bool";
+    const result = typedMap ? "f64" : op === "map" ? elementOf(callType) : op === "flatmap" ? callType : op === "reduce" ? callType : op === "foreach" ? "optionalnumber" : "bool";
     if (!result) fail2(node, "unsupported callback result");
+    const bindings = [];
+    const variadic = (extrema.has(math) || math === "hypot") && element === "f64";
+    if (variadic && input.ir.kind !== "variable") input = bindMathValue(input, bindings);
     const callback = lowerCallback(node.arguments[0], locals, {
       element,
       result,
       reduce,
+      source: input.ir,
       truthy: result === "bool" && op !== "map" && op !== "reduce" && op !== "flatmap",
       void: op === "foreach",
       spread: op === "flatmap"
@@ -32532,7 +32611,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         callback: { element: name, type: narrowed, body: [{ kind: "return", value: read.ir }] }
       } };
     }
-    return { type: callType, ir: ir2 };
+    const mapped = typedMap ? { kind: "typednew", type: typedMap, source: ir2 } : ir2;
+    return { type: typedMap ?? callType, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), mapped) };
   }
   function mathReference(node) {
     return typescript_default.isPropertyAccessExpression(node) && !q(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "Math" && builtin(node.expression) && node.name.text;
@@ -32550,22 +32630,40 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     index: indexType = "f64",
     owner = "array",
     skipElement = false,
-    spread = false
+    spread = false,
+    source: source2
   }) {
     fnNode = stripParens3(fnNode);
     const roles = reduce ? ["accumulator", "element", "index"] : owner === "Set" ? ["element"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
     const supplied = reduce ? 4 : owner === "sort" || owner === "from" || skipElement ? 2 : 3;
-    if ((owner === "array" || owner === "from") && !skipElement && element === "f64" && result === "f64") {
-      const method = mathReference(fnNode);
-      if (mathMethods.has(method) || binaryMathMethods.has(method) || owner === "from" && (extrema.has(method) || method === "hypot")) {
-        const names = roles.slice(0, mathMethods.has(method) ? 1 : 2).map((role) => {
+    if ((owner === "array" || owner === "from") && element === "f64" && (result === "f64" || truthy)) {
+      const method = mathReference(stripAssertions(fnNode));
+      const variadic = extrema.has(method) || method === "hypot";
+      if (mathMethods.has(method) || binaryMathMethods.has(method) || variadic || method === "random") {
+        const count = variadic ? roles.length : method === "random" ? 0 : mathMethods.has(method) ? 1 : 2;
+        const args = roles.slice(0, count).map((role) => {
+          if (skipElement && role === "element") return numberIr("f64", "NaN");
           const name = "__tsr_" + role;
           callback[role] = name;
-          return name;
+          return { kind: "variable", name };
         });
-        callback.body = mathBody(method, names);
+        if (variadic && source2) {
+          args.push({
+            kind: "conditional",
+            test: {
+              kind: "binary",
+              op: "===",
+              left: { kind: "arraylength", input: source2 },
+              right: numberIr("f64", "1")
+            },
+            yes: { kind: "binary", op: "+", left: { kind: "variable", name: callback.element }, right: numberIr("f64", "0") },
+            no: numberIr("f64", "NaN")
+          });
+        }
+        const value = numericMathCall(method, args);
+        callback.body = [{ kind: "return", value: truthy ? { kind: "truthy", value } : value }];
         return callback;
       }
     }
@@ -36618,6 +36716,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const sharedLiteral = indexedView && sharedRecordOf(valueType(checker.getTypeAtLocation(decl.name)));
       let expr = sharedLiteral ? dynamic.dataReason(stripAssertions(decl.initializer), locals) : reasonBindings.has(decl) ? dynamic.dataReason(stripParens3(decl.initializer), locals) : expression(decl.initializer, locals);
       if (indexedView && expr.type !== DYN) expr = dynamic.box(expr, decl.initializer);
+      if (decl.type && elementOf(expr.type) && valueType(checker.getTypeAtLocation(decl.name)) === DYN && nestedSymbolIndex(expr.type, decl.initializer)) expr = dynamic.box(expr, decl.initializer);
       if (typescript_default.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (typescript_default.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
       if (typescript_default.isArrayBindingPattern(decl.name) && expr.type === "match" && !mutable) return matchPattern(decl.name, expr, locals);
