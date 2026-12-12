@@ -422,6 +422,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
   const host = createHost({ checker, fail, isDefaultLibrary, unionOf, expression: (node, locals) => expression(node, locals),
+    isUndefined: node => ts.isIdentifier(node) && isUndefined(node),
     errorValue: (node, locals) => promises.errorValue(node, locals, 'throw'),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
@@ -3796,6 +3797,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // signal that has not aborted still throws when reading undefined.name.
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
         && q(node.expression) && host.isSignalReason(node.expression)) return optionalChain(node, locals);
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'code'
+        && libraryResult(typeAt(node.expression), 'DOMException')) {
+      const reason = rejectionReason(node.expression, locals);
+      if (reason) return { type: 'f64', ir: { kind: 'errorpart', value: reason, part: 'domcode' } };
+    }
     if (ts.isPropertyAccessExpression(node) && ['name', 'message'].includes(node.name.text)
         && !primitivePart(node.expression)) {
       const reason = rejectionReason(node.expression, locals);
@@ -3823,6 +3829,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (host.isSignalReason(node)) {
       return readReason(node, locals, host.signalReason(node, locals));
+    }
+    if (ts.isNewExpression(node)) {
+      const dom = host.domException(node, locals);
+      if (dom) return { type: 'error', ir: { kind: 'newerror', ...dom } };
     }
     // Object.keys accepts `object`, which normally asks for a dynamic literal.
     // A literal with fixed symbol keys needs its concrete record representation.
@@ -11551,6 +11561,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const local = reasonLocal(node, locals);
     if (local) return { kind: 'variable', name: local.name };
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
+    if (ts.isNewExpression(node)) {
+      const dom = host.domException(node, locals);
+      if (dom) return { kind: 'newerror', ...dom };
+    }
     if (!ts.isPropertyAccessExpression(node) || node.name.text !== 'reason' || q(node)
         || !libraryResult(typeAt(node.expression), 'PromiseRejectedResult')) return undefined;
     const input = expression(node.expression, locals);
@@ -14007,7 +14021,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'bool', ir: { kind: 'errorpart', value: reason, part: 'iserror' } };
     }
     if (reason) {
-      const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
+      const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'DOMException'];
       if (ts.isIdentifier(right) && errors.includes(right.text) && builtin(right)) {
         return { type: 'bool', ir: withReason(reason, name => ({ kind: 'caughtis', name, builtin: right.text })) };
       }

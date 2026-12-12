@@ -72,7 +72,9 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       }
       item.staticState = item.statics.length > 0 || item.inherited.size > 0;
       item.increments = new Map();
-      for (const [key, member] of item.inherited) {
+      const numericTargets = new Map(item.inherited);
+      if (baseOf(item)) for (const member of item.statics) numericTargets.set(member.name.text, member);
+      for (const [key, member] of numericTargets) {
         if (checker.getTypeAtLocation(member.name).flags & ts.TypeFlags.Number) {
           item.increments.set(key, fresh('__tsr_step_' + key));
         }
@@ -136,7 +138,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     const moved = new Set(lowered.map(item => item.statement));
     // Uses of the classes in the functions, outside the classes that move.
     const outside = (node, visit = outside) => {
-      const updated = inheritedUpdate(node, visit);
+      const updated = visit === outside && inheritedUpdate(node, visit);
       if (updated) return updated;
       const owner = staticOwner(node);
       if (owner?.name) return `${owner.envVar}.${node.name.text}`;
@@ -193,25 +195,45 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     // The compiler's ordinary accessors accept simple writes. Expand a
     // compound operation only for these stable environment references, and
     // read the old value before any effects of the right operand.
-    function inheritedUpdate(node, visit) {
-      const binary = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
-        && ![K.EqualsToken, K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(node.operatorToken.kind);
+    function inheritedUpdate(node, visit, throughSuper) {
+      const statement = ts.isExpressionStatement(node);
+      if (statement) node = node.expression;
+      const binary = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind);
+      const logical = binary && [K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(node.operatorToken.kind);
+      if (statement !== logical) return undefined;
       const step = (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
         && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken);
       const access = binary ? node.left : step ? node.operand : undefined;
       if (!access || !ts.isPropertyAccessExpression(access)) return undefined;
       const receiver = access.expression;
-      const owner = receiver.kind === K.ThisKeyword ? itemOf(checker.getTypeAtLocation(receiver).symbol) : staticOwner(access);
       const key = access.name.text;
-      if (!owner?.name || !owner.inherited.has(key)
-          || owner.inherited.get(key) !== checker.getSymbolAtLocation(access.name)?.valueDeclaration) return undefined;
-      const target = emitNode(access, visit);
+      let owner;
+      let target;
+      let read;
+      if (receiver.kind === K.SuperKeyword) {
+        const pair = throughSuper?.(access);
+        if (!pair) return undefined;
+        ({ owner, target, read } = pair);
+      } else {
+        if (binary && node.operatorToken.kind === K.EqualsToken) return undefined;
+        owner = receiver.kind === K.ThisKeyword ? itemOf(checker.getTypeAtLocation(receiver).symbol) : staticOwner(access);
+        if (!owner?.name || !owner.inherited.has(key)
+            || owner.inherited.get(key) !== checker.getSymbolAtLocation(access.name)?.valueDeclaration) return undefined;
+        target = read = emitNode(access, visit);
+      }
       if (binary) {
         const op = node.operatorToken.getText(file).slice(0, -1);
-        return `${target} = ${target} ${op} (${emitNode(node.right, visit)})`;
+        const right = emitNode(node.right, visit);
+        if (logical) {
+          // Skipping the right operand must also skip creation of an own field.
+          const old = fresh('__tsr_previous');
+          const test = op === '??' ? `${old} == null` : op === '||' ? `!${old}` : old;
+          return `${fresh('__tsr_update')}: { const ${old} = ${read}; if (${test}) { ${target} = ${right}; } }`;
+        }
+        return op ? `${target} = ${read} ${op} (${right})` : `${target} = ${right}`;
       }
       const helper = owner.increments.get(key);
-      if (helper) return `${target.slice(0, -key.length)}${helper}(${node.operator === K.PlusPlusToken ? 1 : -1}, ${ts.isPostfixUnaryExpression(node)})`;
+      if (helper) return `${target.slice(0, -key.length)}${helper}(${read}, ${node.operator === K.PlusPlusToken ? 1 : -1}, ${ts.isPostfixUnaryExpression(node)})`;
       return undefined;
     }
 
@@ -245,19 +267,23 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         if (crossed && (place === 'member' || place === 'static')) return 'nested';
         return place;
       };
-      const superField = (node, place) => {
+      const superField = (node, place, update = false) => {
         if (!base?.staticState || !ts.isPropertyAccessExpression(node) || node.expression.kind !== K.SuperKeyword) return undefined;
         const key = node.name.text;
         if (!base.inherited.has(key) && !base.statics.some(member => member.name.text === key)) return undefined;
-        // A write through super targets the subclass, unlike a read.
-        if (written(node)) fail(node, 'assign an inherited static field through the subclass name or this');
-        return `${envText(base, place)}.${key}`;
+        const read = `${envText(base, place)}.${key}`;
+        // Even after shadowing, a compound super assignment still reads
+        // from the base. Only the write goes to the current class.
+        if (update) return { owner: item, read, target: `${envText(item, place)}.${key}` };
+        if (written(node)) fail(node, 'unsupported write through a local static super field');
+        return read;
       };
       const rewrite = (node, inClass) => {
         if (ts.isPropertyAccessExpression(node) && node.expression.kind === K.SuperKeyword && placeOf(node) === 'static') {
           return superField(node, 'static');
         }
-        const updated = inheritedUpdate(node, child => rewrite(child, inClass));
+        const updated = inheritedUpdate(node, child => rewrite(child, inClass),
+          access => placeOf(access) === 'static' && superField(access, 'static', true));
         if (updated) return updated;
         const owner = staticOwner(node);
         if (owner?.name) return `${envAt(owner, node, inClass)}.${node.name.text}`;
@@ -364,9 +390,10 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           inherited.push(`#${slot} = false; #${slot}_value?: ${type};
             get ${key}(): ${type} { return this.#${slot} ? this.#${slot}_value as ${type} : this.${parent}.${key}; }
             set ${key}(value: ${type}) { this.#${slot}_value = value; this.#${slot} = true; }`);
-          const helper = item.increments.get(key);
-          if (helper) inherited.push(`${helper}(delta: number, post: boolean): number {
-            const old = this.${key}; const next = old + delta; this.${key} = next; return post ? old : next;
+        }
+        for (const [key, helper] of item.increments) {
+          inherited.push(`${helper}(old: number, delta: number, post: boolean): number {
+            const next = old + delta; this.${key} = next; return post ? old : next;
           }`);
         }
         text = `class ${item.envClass} { ${fields} constructor(${parameters}) { ${assigned} } ${inherited.join('\n')} ${methods} }\n` + text;
@@ -415,9 +442,14 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         else inspectConstruction();
       }
       const initial = node => {
+        const full = ready.size === item.statics.length;
+        const updated = inheritedUpdate(node, initial, access => {
+          if (!full) fail(access, 'a local static block can write through super only after all fields are initialized');
+          return superField(access, 'function', true);
+        });
+        if (updated) return updated;
         const inherited = superField(node, 'function');
         if (inherited) return inherited;
-        const full = ready.size === item.statics.length;
         const construct = ts.isNewExpression(node) && node.expression;
         const test = ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword && node.right;
         const target = construct || test;

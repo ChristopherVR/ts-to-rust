@@ -1157,7 +1157,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const parts = [];
     let trailingOptional = !env.copy;
     const relay = types.methodRelay(env.s);
-    const params = fn.parameters.slice(relay?.fn === fn ? 2 : 0, env.copy?.count).reverse().map(parameter => {
+    const parameters = env.copy ? fn.parameters : types.methodParameters(fn);
+    const params = parameters.slice(relay?.fn === fn ? 2 : 0, env.copy?.count).reverse().map(parameter => {
       if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) jsFail(parameter, 'only plain named parameters are supported');
       const split = ts.isFunctionDeclaration(fn) && splitParameter(parameter, env.s, classRef);
       if (split) {
@@ -1175,7 +1176,11 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         for (const field of split) parts.push(`${field.name}: ${field.type}`);
         continue;
       }
-      const name = parameter.name.text;
+      let name = parameter.name.text;
+      if (parameter.parent !== fn) {
+        name = 'tsrIgnored' + parts.length;
+        while (fn.getSourceFile().identifiers.has(name)) name += 'X';
+      }
       parts.push(optional ? `${name}?: ${type.replace(/ \| undefined$/u, '')}` : `${name}: ${type}`);
     }
     let returns = '';
@@ -2446,6 +2451,19 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         return;
       }
       // `a === b` of pure operands that never share a type is always false (`!==` true).
+      if (ts.isPropertyAccessExpression(node) && node.name.text === 'subarray') {
+        const test = types.viewTest(node, env.s);
+        if (test !== undefined) {
+          if (test === 'mixed') {
+            const symbol = checker.resolveName('Uint8Array', node, ts.SymbolFlags.Value, false);
+            if (symbol?.valueDeclaration?.getSourceFile() === source) jsFail(node, 'Uint8Array is shadowed at a subarray test');
+            edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+            edits.push({ pos: node.expression.end, end: node.end, text: ' instanceof Uint8Array)' });
+            visit(node.expression);
+          } else edits.push({ pos: node.getStart(source), end: node.end, text: String(test) });
+          return;
+        }
+      }
       if (types.isAbsentMethodTest(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.end, text: 'false' });
         return;

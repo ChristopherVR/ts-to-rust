@@ -178,7 +178,11 @@ function sequence(start: number) {
 
 Initializers and blocks can use `this.count` or `Counter.count` to read and update earlier fields. Each static block has its own local scope. A block after the last field can also call static methods. Before that point, constructing the class, testing `instanceof`, calling its methods or capturing static state in a closure fails at conversion. Static fields need identifier names. Static accessors and `#private` static names are unsupported.
 
-When one local class extends another, `Child.count` follows changes to `Base.count` until the child declares or writes its own field. Even assigning `undefined` creates a separate value. A further subclass follows the nearest value in the chain. Static initializers and methods can read `super.count`. Use `Child.count` or `this.count` for writes after the child's fields have initialized. Call a static method of a local base with static fields through the declaring class. Inherited calls that would bind the method to a different class are unsupported.
+When one local class extends another, `Child.count` follows changes to `Base.count` until the child declares or writes its own field. Even assigning `undefined` creates a separate value. A further subclass follows the nearest value in the chain.
+
+Static initializers and methods can read `super.count`. Static methods and blocks after the last field can also write through `super`. A statement such as `super.count += 2` reads the base value and writes the sum to the child, even when the child already has its own value. Numeric `++` and `--` support prefix and postfix results. Logical assignments (`??=`, `||=`, `&&=`) skip both the right operand and the write when their condition fails.
+
+Call a static method of a local base with static fields through the declaring class. Inherited calls that would bind the method to a different class are unsupported.
 
 In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 

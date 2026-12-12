@@ -819,6 +819,58 @@ export function run(): string {
 }` });
 });
 
+test('local static super updates read from the base and write to the subclass', t => {
+  matchesNode(t, { 'entry.ts': `
+let effects = 0;
+function fallback(): string { effects++; return 'child'; }
+function family(start: number): string {
+  class Base {
+    static count = start;
+    static label = 'base';
+    static extra: string | undefined = undefined;
+    static active = false;
+  }
+  class Child extends Base {
+    static { super.count = 50; super.label += '!'; }
+    static accumulate(): void { super.count += ++Base.count; }
+    static take(): number { return super.count++; }
+    static drop(): number { return --super.count; }
+    static assign(n: number): void { super.count = n; }
+    static fallback(): void { super.extra ??= fallback(); }
+    static disable(): void { super.active &&= false; }
+    static enable(): void { super.active ||= true; }
+  }
+  class Leaf extends Child {
+    static count = 100;
+    static take(): number { return super.count--; }
+  }
+  const out = [String(Base.count), String(Child.count), Child.label, Base.label];
+  Base.extra = 'visible';
+  Child.fallback();
+  Base.extra = 'later';
+  out.push(Child.extra ?? '-');
+  Base.extra = undefined;
+  Child.fallback();
+  out.push(Child.extra ?? '-', Base.extra ?? '-', String(effects));
+  Child.disable();
+  Base.active = true;
+  out.push(String(Child.active));
+  Child.disable();
+  Child.enable();
+  out.push(String(Child.active), String(Base.active));
+  Base.active = false;
+  Child.enable();
+  out.push(String(Child.active), String(Base.active));
+  Child.accumulate();
+  out.push(String(Base.count), String(Child.count), String(Child.take()), String(Child.count));
+  Child.assign(85);
+  out.push(String(Child.count), String(Child.drop()), String(Child.count), String(Leaf.take()),
+    String(Leaf.count), String(Child.count), String(Base.count));
+  return out.join(',');
+}
+export function run(): string { return family(4) + '|' + family(12); }` });
+});
+
 test('a static block cannot indirectly read the outer class expression binding during initialization', t => {
   const { write, compile, reference } = workspace(t);
   write('entry.ts', `export function run(): number {
@@ -925,8 +977,8 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /cannot be constructed or tested before all static fields are initialized/u],
     ['export function f(): number { class C { static { this.x = 2; } static x = 1; } return C.x; }',
       /before its initialization|only earlier static fields/u],
-    ['export function f(): number { class Base { static x = 1; } class Child extends Base { static { super.x = 2; } } return Child.x; }',
-      /assign an inherited static field through the subclass name or this/u],
+    ['export function f(): number { class Base { static x = 1; } class Child extends Base { static { super.x = 2; } static y = 0; } return Child.x; }',
+      /can write through super only after all fields are initialized/u],
     ['export function f(): number { class C { static x = 1; static read = () => C.x; } C.x++; return C.read(); }',
       /cannot capture local static state before all fields are initialized/u],
   ]) {

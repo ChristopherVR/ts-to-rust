@@ -2906,6 +2906,71 @@ test('aliased package tag tests distinguish strings and byte inputs across loops
   `, ['--compile-package', 'tags']);
 });
 
+test('subarray feature tests select typed windows and ordinary array fallbacks', async t => {
+  await matchesNode(t, [{ windows: {
+    'package.json': JSON.stringify({ name: 'windows', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function read(src, dst) {
+        if (src.subarray && dst.subarray) {
+          dst.set(src.subarray(1, 3), 0);
+          return "view" + dst[0];
+        }
+        dst[0] = src[1];
+        return "copy" + dst[0];
+      }
+      function missing(data) {
+        return data[5];
+      }
+      function probe(flag) {
+        var data = flag ? new Uint8Array([1, 2, 3]) : [4, 5, 6];
+        if (data.subarray) return data.subarray(1)[0];
+        return data[0];
+      }
+      function tail(src) {
+        if (!src.subarray) return src.slice(1)[0];
+        return src.subarray(1)[0];
+      }
+      exports.run = function() {
+        var bytes = new Uint8Array([1, 2, 3]), other = new Uint8Array(2);
+        var list = [4, 5, 6], target = [0, 0];
+        return read(bytes, other) + ":" + read(bytes, target) + ":" + read(list, other)
+          + ":" + tail(list) + ":" + tail(bytes) + ":" + probe(true) + ":" + probe(false) + ":" + (missing(bytes) === undefined);
+      };
+    `,
+  } }], `
+    import { run } from 'windows';
+    export function main(): string { return run(); }
+  `, ['--compile-package', 'windows']);
+});
+
+test('virtual calls pass arguments through shorter base and sibling methods', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Base() { this.count = 0; }
+      Base.prototype.read = function() { return -1; };
+      Base.prototype.next = function() { return this.read(++this.count, ++this.count); };
+      function First() { Base.call(this); }
+      First.prototype = Object.create(Base.prototype);
+      First.prototype.constructor = First;
+      First.prototype.read = function(i) { return i; };
+      function Pair() { Base.call(this); }
+      Pair.prototype = Object.create(Base.prototype);
+      Pair.prototype.constructor = Pair;
+      Pair.prototype.read = function(i, j) { return i * 10 + (j === undefined ? 9 : j); };
+      exports.run = function() {
+        var base = new Base(), first = new First(), pair = new Pair();
+        return base.next() + ":" + base.count + "/" + first.next() + ":" + first.count + "/" + pair.next() + "/" + pair.read(5) + "/" + first.read(3);
+      };
+    `,
+  } }], `
+    import { run } from 'readers';
+    export function main(): string { return run(); }
+  `, ['--compile-package', 'readers']);
+});
+
 test('load-time helper selection preserves lexical constants and distinct call types', async t => {
   await matchesNode(t, [{ selected: {
     'package.json': JSON.stringify({ name: 'selected', main: 'index.js', types: 'index.d.ts' }),

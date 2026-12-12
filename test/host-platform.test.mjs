@@ -370,6 +370,63 @@ export async function promises(): Promise<string> {
   await matchesNode(t, source);
 });
 
+test('DOMException locals retain their type and identity without async runtime support', async t => {
+  await matchesNode(t, `
+export function direct(): string {
+  const original = new DOMException('description', 'TypeError');
+  const alias = original;
+  return [typeof DOMException, String(original instanceof DOMException), String(original instanceof TypeError),
+    String(alias === original), String(alias === new DOMException('description', 'TypeError')),
+    original.name, original.message, String(new DOMException(undefined, undefined))].join('|');
+}
+`);
+});
+
+test('DOMException identity and legacy codes survive catches, aborts and promise rejection', async t => {
+  const names = ['IndexSizeError', 'DOMStringSizeError', 'HierarchyRequestError', 'WrongDocumentError',
+    'InvalidCharacterError', 'NoDataAllowedError', 'NoModificationAllowedError', 'NotFoundError', 'NotSupportedError',
+    'InUseAttributeError', 'InvalidStateError', 'SyntaxError', 'InvalidModificationError', 'NamespaceError',
+    'InvalidAccessError', 'ValidationError', 'TypeMismatchError', 'SecurityError', 'NetworkError', 'AbortError',
+    'URLMismatchError', 'QuotaExceededError', 'TimeoutError', 'InvalidNodeTypeError', 'DataCloneError', 'Custom'];
+  await matchesNode(t, `
+function describe(signal: AbortSignal): string {
+  const reason = signal.reason;
+  if (reason instanceof DOMException) return reason.name + ':' + reason.code + ':' + (reason instanceof Error);
+  return 'other';
+}
+export function codes(): string {
+  const out = [typeof DOMException, describe(AbortSignal.abort()), describe(AbortSignal.abort(new TypeError('plain'))),
+    describe(AbortSignal.abort({name: 'AbortError'})), describe(new AbortController().signal)];
+  ${names.map(name => `out.push(describe(AbortSignal.abort(new DOMException('stop', '${name}'))));`).join('\n  ')}
+  const custom = new DOMException('custom', 'TypeError');
+  out.push(String(custom === AbortSignal.abort(custom).reason));
+  const unguarded = AbortSignal.abort().reason;
+  out.push(String(unguarded.code), String('code' in unguarded), String(Object.hasOwn(unguarded, 'message')),
+    String(Object.hasOwn(unguarded, 'code')), String(AbortSignal.abort(new Error('ordinary')).reason.code));
+  try { throw custom; }
+  catch (e) {
+    out.push(String(e === custom));
+    out.push(String(e instanceof TypeError), String(e instanceof Error));
+    if (e instanceof DOMException) out.push(e.name, e.message, String(e.code));
+  }
+  try { atob('%'); }
+  catch (e) { if (e instanceof DOMException) out.push(e.name, String(e.code)); }
+  return out.join('|');
+}
+export async function rejected(): Promise<string> {
+  const results = await Promise.allSettled([Promise.reject<number>(new DOMException('bad', 'SyntaxError'))]);
+  const out: string[] = [];
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      out.push(String(result.reason instanceof SyntaxError));
+      if (result.reason instanceof DOMException) out.push(result.reason.message, String(result.reason.code));
+    }
+  }
+  return out.join('|');
+}
+`);
+});
+
 test('AbortSignal.reason preserves undefined, the default error and custom reason identity', async t => {
   await matchesNode(t, `
 function optional(signal?: AbortSignal): string {
@@ -530,6 +587,7 @@ export async function timeout(): Promise<string> {
   await new Promise<void>(resolve => setTimeout(() => resolve(), 300));
   late.abort();
   log.put(String(signal.reason.name) + ':' + String(signal.reason === second.reason));
+  if (signal.reason instanceof DOMException) log.put(String(signal.reason.code));
   log.put(check(first));
   log.put(check(second));
   log.put(check(AbortSignal.any([early.signal, signal])));

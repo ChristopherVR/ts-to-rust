@@ -101,7 +101,7 @@ pub mod __tsr_host_abort {
     }
 
     fn default_reason() -> Error {
-        Error::new(
+        Error::dom_exception(
             "AbortError",
             "This operation was aborted".encode_utf16().collect(),
         )
@@ -177,7 +177,7 @@ pub mod __tsr_host_abort {
         let signal = AbortSignal::default();
         let target = signal.clone();
         super::__tsr_async::set_background_timeout(delay, move || {
-            let reason = Error::new(
+            let reason = Error::dom_exception(
                 "TimeoutError",
                 "The operation was aborted due to timeout"
                     .encode_utf16()

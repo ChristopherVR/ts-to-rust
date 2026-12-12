@@ -372,6 +372,91 @@ export async function helpers(): Promise<string> {
   }`, /assigning to a method is unsupported/u);
 });
 
+test('thenable spread getters run once on the source in property order and stop on a throw', async t => {
+  await compare(t, LOG + `
+function mark(log: Log, n: number): number { log.put('mark' + n); return n; }
+export async function named(): Promise<string> {
+  const log = new Log();
+  const source = {
+    n: mark(log, 1),
+    set first(value: number) { log.put('set'); this.n = value; },
+    get first(): number { log.put('first'); return ++this.n; },
+    get second(): number { log.put('second'); return ++this.n; },
+    then(ok: (n: number) => void) { ok(this.n + this.first + this.second); }
+  };
+  const item = { start: mark(log, 2), ...source, end: mark(log, 3) };
+  source.first = 7;
+  const other = { ...source };
+  item.first = 10;
+  const a = await item;
+  const b = await other;
+  return log.text + [a, b, source.n, item.n, other.n].join(',');
+}
+export async function inline(): Promise<string> {
+  const log = new Log();
+  const item = {
+    ...{
+      get count(): number { log.put('get'); return ++this.n; },
+      n: mark(log, 4)
+    },
+    tail: mark(log, 5),
+    then(ok: (n: number) => void) { ok(this.count + this.n); }
+  };
+  return log.text + await item;
+}
+export async function failure(): Promise<string> {
+  const log = new Log();
+  const source = {
+    get first(): number { log.put('first'); throw new Error('stop'); },
+    get later(): number { return mark(log, 2); }
+  };
+  try {
+    const item = { ...source, last: mark(log, 3), then(ok: (n: number) => void) { ok(this.first); } };
+    await item;
+  } catch (e) { log.put(String(e)); }
+  return log.text;
+}
+export async function callable(): Promise<string> {
+  const log = new Log();
+  const source = {
+    n: 1,
+    get then(): (ok: (value: number) => void) => void {
+      log.put('getter' + this.n);
+      return ok => { log.put('job' + this.n); ok(++this.n); };
+    }
+  };
+  const item = { ...source, tail: mark(log, 2) };
+  source.n = 8;
+  const a = await item;
+  const b = await item;
+  const other = {
+    ...{ get then() {
+      log.put('inline');
+      return (ok: (n: number) => void) => ok(11);
+    } }
+  };
+  const c = await other;
+  const fallback = { then(ok: (n: number) => void) { ok(14); } };
+  const d = await { ...source, ...fallback };
+  const e = await { ...fallback, ...source };
+  return log.text + [a,b,c,d,e,source.n,item.n].join(',');
+}
+export async function repeated(): Promise<string> {
+  const source = {
+    n: 1,
+    get then() {
+      const saved = this.n;
+      return (ok: (value: number) => void) => ok(saved);
+    }
+  };
+  const copy = { ...source };
+  source.n = 2;
+  const values = await Promise.all([copy, copy, source]);
+  return values.join(',');
+}
+`, ['named', 'inline', 'failure', 'callable', 'repeated']);
+});
+
 test('optional spreads on thenables distinguish absence from an explicit undefined', async t => {
   await compare(t, `
 interface Patch { n?: number | undefined }

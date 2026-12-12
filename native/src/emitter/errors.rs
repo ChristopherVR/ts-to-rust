@@ -735,6 +735,7 @@ impl Emitter<'_> {
 
     fn error_part(&self, caught: &str, part: CaughtPart) -> Result<(Scalar, String)> {
         let text = match part {
+            CaughtPart::DomCode => return Ok((Scalar::F64, format!("{caught}.dom_code()"))),
             CaughtPart::Data => {
                 return Ok((
                     Scalar::dynamic(),
@@ -867,6 +868,9 @@ impl Emitter<'_> {
                         ),
                         None => return invalid(format!("{class} does not extend Error")),
                     },
+                    (None, Some(builtin)) if builtin == "DOMException" => {
+                        format!("{caught}.is_dom_exception()")
+                    }
                     (None, Some(builtin)) => {
                         const BUILTINS: [&str; 6] = [
                             "TypeError",

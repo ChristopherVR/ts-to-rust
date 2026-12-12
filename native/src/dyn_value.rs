@@ -615,6 +615,7 @@ pub mod __tsr_dyn {
                     if reason.reason().is_none() {
                         if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
+                        if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
                     }
                 }
                 Self::Function(row) => {
@@ -747,7 +748,8 @@ pub mod __tsr_dyn {
         pub fn has(&self, key: &[u16]) -> Result<bool, Thrown> {
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
-                Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack"),
+                Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
+                    || is(key, "code") && reason.is_dom_exception(),
                 _ => {
                     return Err(type_error(joined(&[
                         &units("Cannot use 'in' operator to search for '"),
@@ -772,7 +774,8 @@ pub mod __tsr_dyn {
                         || is(key, "length")
                 }
                 Self::Text(text) => self.text_own(text, key),
-                Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || is(key, "message") && !reason.message.is_empty()),
+                Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack")
+                    || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }

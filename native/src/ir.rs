@@ -1886,6 +1886,7 @@ pub(crate) struct DetachedParam {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CaughtPart {
+    DomCode,
     Data,
     DataText,
     ImplicitText,

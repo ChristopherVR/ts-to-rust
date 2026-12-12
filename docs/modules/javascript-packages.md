@@ -125,7 +125,7 @@ An immutable boolean exported by a required module can select a branch during in
 
 A numeric index or `length` read can select between a shared array, a typed array, a Buffer and a string. The shared array keeps its identity when another reference changes its contents. The index runs once, even if the receiver is null or undefined. Missing elements read as `undefined` and numeric operators such as `^` convert numeric strings as in JavaScript.
 
-A reader can distinguish ordinary arrays from typed views with `Array.isArray` or `instanceof`. On a field holding a Buffer or Uint8Array, `subarray(start, end)` keeps the byte view’s kind. The bounds can be omitted. If the same field can hold ordinary arrays, strings, `null` or `undefined`, a missing receiver throws before the bounds run. An ordinary array or string throws after evaluating the bounds. Storing a window as owned bytes requires that copying it cannot change observable behavior.
+A reader can distinguish ordinary arrays from typed views with `Array.isArray` or `instanceof`. A boolean test of `src.subarray` on a non-null local also distinguishes a byte view from a string or ordinary array. This includes paired tests such as `if (src.subarray && dst.subarray)` before a copy. Returning an indexed typed array read directly preserves `undefined` outside the array. On a field holding a Buffer or Uint8Array, `subarray(start, end)` keeps the byte view’s kind. The bounds can be omitted. If the same field can hold ordinary arrays, strings, `null` or `undefined`, a missing receiver throws before the bounds run. An ordinary array or string throws after evaluating the bounds. Storing a window as owned bytes requires that copying it cannot change observable behavior.
 
 ## Step 3: type inference
 
@@ -303,6 +303,8 @@ See [Configuration reference](../configuration.md#ts-to-rust-infer-inference-cov
 `@xmldom/xmldom` 0.9.12 compiles from its unmodified source for a program that builds a DOM (`createDocument`, `createElementNS`, `setAttribute(NS)`, `appendChild`, text and comment nodes), navigates it and serializes it with `XMLSerializer`: the Rust builds clippy-clean and prints what Node prints with the real package (`test/js-packages.test.mjs`).
 
 Its whole module initialization evaluates at compile time (a test compares the evaluated exports, prototypes, statics and property attributes with what Node builds). `DOMException`'s `number | string` argument is a primitive union narrowed by constant-argument evidence, and `childNodes || []` an empty `NodeList` (see [Constant-argument evidence and dead code](#constant-argument-evidence-and-dead-code)); the collections xmldom shares by reference (the serializer's `buf` captured by its callbacks, the namespace lists stored in walk contexts, `NamedNodeMap`'s nested buckets and an element's `_nsMap`) are handles.
+
+A prototype method and its overrides share an argument list even when some implementations omit trailing parameters. For example, a base `read()` can dispatch to `read(offset, length)`. Calls evaluate arguments in order, including any that the selected method ignores.
 
 A constructor can acquire a prototype method from another module, for example `Counter.prototype.add = require('./add')`. The compiled method passes the receiver to a helper in the defining module. The helper sees that module’s imports, constants and functions even when the constructor module declares the same names. A static property that no reachable code reads need not be representable as Rust data.
 

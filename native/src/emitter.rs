@@ -526,6 +526,7 @@ impl<'m> Emitter<'m> {
             || emitter.interop.is_some()
             || dynamic_values
             || host_runtimes.contains("super::__tsr_error::")
+            || emitter.output.borrow().contains("self::__tsr_error::")
             || emitter.output.borrow().contains("self::__tsr_async::")
             || emitter.output.borrow().contains("self::__tsr_func::")
             || emitter.output.borrow().contains("self::__tsr_gen::")
@@ -9877,6 +9878,9 @@ pub mod __tsr_error {
         Undefined,
     }
 
+    // DOMException accepts arbitrary names, including the names of built-in errors.
+    struct DomException;
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
@@ -9954,6 +9958,29 @@ pub mod __tsr_error {
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
             Self { identity: ::std::sync::Arc::new(()), name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
+        }
+
+        pub fn dom_exception(name: &str, message: ::std::vec::Vec<u16>) -> Self {
+            Self::object(name.encode_utf16().collect(), message, DomException)
+        }
+
+        pub fn is_dom_exception(&self) -> bool {
+            self.value.as_deref().is_some_and(|value| value.is::<DomException>())
+        }
+
+        pub fn dom_code(&self) -> f64 {
+            // Indexes are the legacy DOMException codes. The obsolete codes
+            // 2, 6 and 16 are unused. Empty and unknown names both give zero.
+            const NAMES: [&str; 26] = [
+                "", "IndexSizeError", "", "HierarchyRequestError", "WrongDocumentError",
+                "InvalidCharacterError", "", "NoModificationAllowedError", "NotFoundError",
+                "NotSupportedError", "InUseAttributeError", "InvalidStateError", "SyntaxError",
+                "InvalidModificationError", "NamespaceError", "InvalidAccessError", "",
+                "TypeMismatchError", "SecurityError", "NetworkError", "AbortError",
+                "URLMismatchError", "QuotaExceededError", "TimeoutError", "InvalidNodeTypeError",
+                "DataCloneError",
+            ];
+            NAMES.iter().position(|name| name.encode_utf16().eq(self.name.iter().copied())).unwrap_or(0) as f64
         }
 
         /// A `RangeError` of a built-in string operation: an invalid `repeat` count (given as

@@ -53,6 +53,7 @@ const HOST_GLOBALS = new Map([
   ['performance', { typeof: 'object', interface: 'Performance' }],
   ['AbortController', { typeof: 'function' }],
   ['AbortSignal', { typeof: 'function' }],
+  ['DOMException', { typeof: 'function' }],
   ['process', { typeof: 'object', interface: 'Process' }],
   ['URL', { typeof: 'function' }],
   ['URLSearchParams', { typeof: 'function' }],
@@ -1291,9 +1292,10 @@ export function createHost(ctx) {
         || !libraryDeclared(checker.getSymbolAtLocation(node.expression))) return undefined;
     const args = node.arguments ?? [];
     if (args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'DOMException takes a message and a name');
-    const name = args[1] && strip(args[1]);
+    const name = args[1] && !ctx.isUndefined(strip(args[1])) && strip(args[1]);
     if (name && !ts.isStringLiteralLike(name)) fail(name, 'the DOMException name must be a string literal');
-    const message = args[0] ? lower(args[0], locals, 'text', 'the DOMException message') : { kind: 'textliteral', units: [] };
+    const message = args[0] && !ctx.isUndefined(strip(args[0]))
+      ? lower(args[0], locals, 'text', 'the DOMException message') : { kind: 'textliteral', units: [] };
     // The emitter takes any name with this prefix (it checks the built-in errors' names).
     return { name: 'DOMException:' + (name ? name.text : 'Error'), message };
   }

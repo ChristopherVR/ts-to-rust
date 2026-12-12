@@ -53,7 +53,7 @@ Host tasks run in the order their operations started (see [Host tasks](async.md#
 - `InvalidCharacterError: Invalid character` for a character outside the alphabet (or above U+00FF for `btoa`), misplaced or excess padding;
 - `InvalidCharacterError: The string to be decoded is not correctly encoded.` when one character is left over.
 
-The decision order matches Node.js (simdutf) on 200,000 random inputs. A `catch` sees the error's `name` and `message`; `instanceof DOMException` is not supported.
+The decision order matches Node.js (simdutf) on 200,000 random inputs. A `catch` can test `error instanceof DOMException` and read the error's `name`, `message` and `code`.
 
 ## URI coding
 
@@ -116,9 +116,24 @@ export function cancellation(): string {
 
 `AbortSignal.any(signals)` creates a distinct signal from an array of signals. If any inputs have already aborted, it takes the reason of the first aborted input in array order. Otherwise the first future abort wins, including a timeout. Nested combinations work even when intermediate signals go out of scope. Changing the input array later has no effect. `AbortSignal.any([])` never aborts.
 
-`new DOMException(message, name)` with a literal name is an error value: it can be thrown and rejected with, and a `catch` sees its `name` and `message` (`instanceof DOMException` is not supported).
-
 The compiler rejects `addEventListener`, `removeEventListener` and `onabort`.
+
+## `DOMException`
+
+`new DOMException(message?, name?)` accepts a string message and a literal name. The defaults are an empty message and `"Error"`. You can store the exception in a local, throw it, reject a promise with it or use it as an abort reason. A reference to the same exception keeps its identity.
+
+Use `instanceof DOMException` to narrow a caught value, rejection reason or abort reason before reading `name`, `message` or the legacy numeric `code`. This also works for DOM exceptions created by base64 conversion, Web Crypto and cancellation. A DOM exception is an `Error` in Node.js. A name such as `"SyntaxError"` gives it code 12 and leaves `instanceof SyntaxError` false. Unrecognized names give code 0.
+
+```ts
+export function decode(text: string): string {
+  try {
+    return atob(text);
+  } catch (error) {
+    if (error instanceof DOMException) return error.name + ' (' + error.code + ')';
+    throw error;
+  }
+}
+```
 
 ## Node.js Buffer
 

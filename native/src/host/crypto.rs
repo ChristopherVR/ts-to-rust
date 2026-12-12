@@ -12,7 +12,7 @@ pub mod __tsr_host_crypto {
     use ::std::vec::Vec;
 
     fn dom_exception(name: &str, message: &str) -> Error {
-        Error::new(name, message.encode_utf16().collect())
+        Error::dom_exception(name, message.encode_utf16().collect())
     }
 
     /// The global `crypto` object.

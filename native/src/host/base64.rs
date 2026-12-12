@@ -11,7 +11,7 @@ pub mod __tsr_host_base64 {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     fn invalid(message: &str) -> Error {
-        Error::new("InvalidCharacterError", message.encode_utf16().collect())
+        Error::dom_exception("InvalidCharacterError", message.encode_utf16().collect())
     }
 
     /// `btoa(data)`: the base64 encoding of a string of code units up to U+00FF.

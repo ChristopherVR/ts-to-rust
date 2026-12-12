@@ -38463,6 +38463,7 @@ pub mod __tsr_dyn {
                     if reason.reason().is_none() {
                         if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
+                        if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
                     }
                 }
                 Self::Function(row) => {
@@ -38595,7 +38596,8 @@ pub mod __tsr_dyn {
         pub fn has(&self, key: &[u16]) -> Result<bool, Thrown> {
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
-                Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack"),
+                Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
+                    || is(key, "code") && reason.is_dom_exception(),
                 _ => {
                     return Err(type_error(joined(&[
                         &units("Cannot use 'in' operator to search for '"),
@@ -38620,7 +38622,8 @@ pub mod __tsr_dyn {
                         || is(key, "length")
                 }
                 Self::Text(text) => self.text_own(text, key),
-                Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || is(key, "message") && !reason.message.is_empty()),
+                Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack")
+                    || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }
@@ -39645,6 +39648,9 @@ pub mod __tsr_error {
         Undefined,
     }
 
+    // DOMException accepts arbitrary names, including the names of built-in errors.
+    struct DomException;
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
@@ -39722,6 +39728,29 @@ pub mod __tsr_error {
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
             Self { identity: ::std::sync::Arc::new(()), name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
+        }
+
+        pub fn dom_exception(name: &str, message: ::std::vec::Vec<u16>) -> Self {
+            Self::object(name.encode_utf16().collect(), message, DomException)
+        }
+
+        pub fn is_dom_exception(&self) -> bool {
+            self.value.as_deref().is_some_and(|value| value.is::<DomException>())
+        }
+
+        pub fn dom_code(&self) -> f64 {
+            // Indexes are the legacy DOMException codes. The obsolete codes
+            // 2, 6 and 16 are unused. Empty and unknown names both give zero.
+            const NAMES: [&str; 26] = [
+                "", "IndexSizeError", "", "HierarchyRequestError", "WrongDocumentError",
+                "InvalidCharacterError", "", "NoModificationAllowedError", "NotFoundError",
+                "NotSupportedError", "InUseAttributeError", "InvalidStateError", "SyntaxError",
+                "InvalidModificationError", "NamespaceError", "InvalidAccessError", "",
+                "TypeMismatchError", "SecurityError", "NetworkError", "AbortError",
+                "URLMismatchError", "QuotaExceededError", "TimeoutError", "InvalidNodeTypeError",
+                "DataCloneError",
+            ];
+            NAMES.iter().position(|name| name.encode_utf16().eq(self.name.iter().copied())).unwrap_or(0) as f64
         }
 
         /// A `RangeError` of a built-in string operation: an invalid `repeat` count (given as

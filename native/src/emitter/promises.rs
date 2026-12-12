@@ -634,15 +634,15 @@ impl Emitter<'_> {
                     "URIError",
                 ];
                 // `new DOMException(message, name)` names any error (see src/host.mjs).
-                let name = match name.strip_prefix("DOMException:") {
-                    Some(name) => name,
-                    None if ERRORS.contains(&name.as_str()) => name.as_str(),
+                let (constructor, name) = match name.strip_prefix("DOMException:") {
+                    Some(name) => ("dom_exception", name),
+                    None if ERRORS.contains(&name.as_str()) => ("new", name.as_str()),
                     None => return invalid(format!("unsupported error constructor {name}")),
                 };
                 let message = self
                     .expression(message, scope)?
                     .expect(Scalar::Text, "error message")?;
-                Ok(format!("{ERROR}::new({name:?}, {message})"))
+                Ok(format!("{ERROR}::{constructor}({name:?}, {message})"))
             }
             Expr::CaughtError { name } => match scope.emitted(name) {
                 Some(emitted) if self.caught.borrow().contains(emitted) => {

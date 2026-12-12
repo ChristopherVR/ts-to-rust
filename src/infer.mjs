@@ -840,6 +840,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
   }
 
+  // Overrides can omit unused trailing parameters. Keep a representative
+  // for every position, including ones introduced only by sibling classes.
+  const virtualParameters = new Map();
+  function methodParameters(fn) {
+    const positions = virtualParameters.get(fn);
+    return positions && positions.length > fn.parameters.length
+      ? [...fn.parameters, ...positions.slice(fn.parameters.length)] : fn.parameters;
+  }
   // Overriding methods share parameter and result slots with the method they override, so a
   // call through a base-typed handle and a direct call agree.
   for (const info of classes.values()) {
@@ -848,8 +856,18 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const base = model.findMember(info.base, key);
       if (!base || base.kind !== 'method') continue;
       unify(returnSlot(base.fn), returnSlot(member.fn));
-      base.fn.parameters.forEach((parameter, index) => {
-        if (member.fn.parameters[index]) unify(paramSlot(parameter), paramSlot(member.fn.parameters[index]));
+      let root = base;
+      while (root.owner.base) {
+        const parent = model.findMember(root.owner.base, key);
+        if (parent?.kind !== 'method') break;
+        root = parent;
+      }
+      const positions = virtualParameters.get(root.fn) ?? [...root.fn.parameters];
+      virtualParameters.set(root.fn, positions);
+      virtualParameters.set(member.fn, positions);
+      member.fn.parameters.forEach((parameter, index) => {
+        if (positions[index]) unify(paramSlot(parameter), paramSlot(positions[index]));
+        else positions.push(parameter);
       });
     }
   }
@@ -1461,9 +1479,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         changed = true;
       }
     }
+    const parameters = methodParameters(fn);
     args.forEach((argument, index) => {
       const value = typeOf(argument, context);
-      const parameter = fn.parameters[index];
+      const parameter = parameters[index];
       if (callback) add(callbackPosition(fn, suffixes[0], index), value);
       if (TRACE) tracing = argument;
       if (parameter && !parameter.dotDotDotToken) {
@@ -1474,7 +1493,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       }
     });
     // A parameter without an argument is `undefined`.
-    fn.parameters.forEach((parameter, index) => {
+    parameters.forEach((parameter, index) => {
       if (index >= args.length && !parameter.initializer && !parameter.dotDotDotToken) {
         for (const s of suffixes) {
           add(paramSlot(parameter, s), ['undefined']);
@@ -1753,8 +1772,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     let outer = node;
     while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
     const parent = outer.parent;
-    return ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === outer
-      && ts.isIdentifier(strip(parent.left));
+    return ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === outer
+      || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === outer
+        && ts.isIdentifier(strip(parent.left));
   }
   // Whether only the truthiness of `node`'s value is used: a test of `if`, a loop or `?:`, the
   // operand of `!`, or an operand of `&&`/`||` that is itself a test.
@@ -2541,6 +2561,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         extraNarrowings++;
         return list.filter(fact => TYPEOF[kind](fact) === positive);
       }
+    }
+    if (ts.isPropertyAccessExpression(condition) && sameRef(refOf(condition.expression), ref)
+        && viewTest(condition, list) !== undefined) {
+      return list.filter(fact => fact.startsWith('lib:') === truth);
     }
     if (ts.isCallExpression(condition)) return narrowByCall(condition, truth, ref, list);
     if (!ts.isBinaryExpression(condition)) return list;
@@ -3660,6 +3684,19 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // A duck-typing helper can reject an input at the first missing method.
   // Only fold the call in a test position: x && ... returns x for falsy x.
   const absentMethodTests = new Set();
+  const viewTests = new Map();
+  // In a boolean context the built-in subarray method distinguishes
+  // typed views (including Buffer) from arrays and strings.
+  function viewTest(node, receiver) {
+    if (!ts.isPropertyAccessExpression(node) || node.name.text !== 'subarray' || node.questionDotToken
+        || !ts.isIdentifier(node.expression) || !testPosition(node) || !receiver.length) return;
+    if (!receiver.every(fact => fact.startsWith('array:') || textFact(fact)
+        || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
+    const views = librariesOf(receiver);
+    if (!views.length) return false;
+    if (receiver.every(fact => fact.startsWith('lib:'))) return true;
+    if (views.every(name => name === 'Uint8Array' || name === 'Buffer')) return 'mixed';
+  }
   function rejectsMissingMethod(fn, call, context) {
     if (fn.parameters.length !== 1 || call.arguments.length !== 1 || !testPosition(call)
         || fn.asteriskToken || isAsync(fn) || fn.body?.statements?.length !== 1) return false;
@@ -3727,6 +3764,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     node = strip(node);
     const feature = bufferFeature(node);
     if (feature !== undefined) return { value: feature };
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'subarray') {
+      const test = viewTests.get(nodeId(node) + sfx(node, context));
+      if (typeof test === 'boolean') return { value: test };
+    }
+    if (ts.isBinaryExpression(node) && [K.AmpersandAmpersandToken, K.BarBarToken].includes(node.operatorToken.kind)) {
+      const left = conditionConstant(node.left, context, seen);
+      if (!left) return;
+      if (Boolean(left.value) === (node.operatorToken.kind === K.BarBarToken)) return left;
+      return conditionConstant(node.right, context, seen);
+    }
     // A required module's immutable boolean export was evaluated during
     // initialization. Only the selected allocation can reach later reads.
     if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
@@ -3963,6 +4010,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     if (decl && model.variables.has(symbol)) return read(symbolSlot(symbol, decl));
     const receiver = typeOf(node.expression, context);
+    if (key === 'subarray') {
+      const test = viewTest(node, receiver);
+      if (test !== undefined) {
+        viewTests.set(nodeId(node) + sfx(node, context), test);
+        return ['boolean'];
+      }
+    }
     noteReceiver(node, receiver);
     const result = [];
     let matched = false;
@@ -4913,6 +4967,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     deadCode.clear();
     tagTests.clear();
     absentMethodTests.clear();
+    viewTests.clear();
     methodCalls.clear();
     dictionaryWrites.clear();
     foldedComparisons.clear();
@@ -6065,6 +6120,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The typed array kind of a list argument (`Uint8Array`), or `array`.
     listArgumentKind: (node, s = '') => listArguments.get(nodeId(node) + s),
     isNumberOperand: (node, s = '') => numberOperands.has(nodeId(node) + s),
+    viewTest: (node, s) => viewTests.get(nodeId(node) + s),
     isAbsentMethodTest: (node, s = '') => ts.isCallExpression(node) && absentMethodTests.has(nodeId(node) + s),
     isTagTest: (node, s = '') => ts.isCallExpression(node) && tagTests.has(nodeId(node) + s),
     isPureCondition: (node, s = '') => pureCondition(node) || tagTests.has(nodeId(node) + s)
@@ -6090,6 +6146,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (id === undefined) return;
       return read(id).length ? resultFor(id, classRef) : { text: 'never' };
     },
+    methodParameters,
     methodCopies: fn => methodCopies.get(fn),
     methodCall: (node, s = '') => methodCalls.get(nodeId(node) + s),
     isFoldedComparison: (node, s = '') => foldedComparisons.has(nodeId(node) + s),

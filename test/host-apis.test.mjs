@@ -270,6 +270,7 @@ export async function unknownAlgorithm(): Promise<string> {
     await crypto.subtle.digest('MD5', new Uint8Array(1));
     return 'digested';
   } catch (error) {
+    if (error instanceof DOMException) return error.name + ':' + error.code + ':' + error.message;
     return (error as Error).name + ': ' + (error as Error).message;
   }
 }
