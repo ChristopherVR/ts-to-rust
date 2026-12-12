@@ -221,7 +221,26 @@ function makeScaled(k: number): number {
 }
 ```
 
-Local decorators cannot use `this`, the decorated value, class or method replacements, or legacy `experimentalDecorators`. The other restrictions on local classes still apply.
+A local method decorator can return an anonymous function that calls the original method on `this`. For example, `new Item().price(4)` in `total` below returns `10`.
+
+```ts
+function twice(method: (n: number) => number) {
+  return function (this: unknown, n: number): number {
+    return 2 * method.call(this, n);
+  };
+}
+function total(): number {
+  class Item {
+    extra = 1;
+    @twice price(n: number): number { return n + this.extra; }
+  }
+  return new Item().price(4);
+}
+```
+
+Static and instance methods can be wrapped, including overrides. Each wrapper calls the next through `method.call(this, ...)` or `method.apply(this, args)`. A wrapper with a single rest parameter can forward it or read its length or elements at fixed indices. The original method must be synchronous and non-generic, with a fixed number of required parameters. A replacement arrow cannot use `this`.
+
+Local decorators cannot replace a class or accessor, use the decorated value outside the supported method calls, or use legacy `experimentalDecorators`. Only method replacement functions can use `this`. The other restrictions on local classes still apply.
 
 ## Error classes
 

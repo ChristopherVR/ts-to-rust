@@ -188,7 +188,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   const packages = allowlistedPackages(program, project, allowPackages);
   const numbers = new Map();
   const pending = new Set();
-  const namespaceImports = new Set();
+  // Dynamic namespace bindings retain the source module even if a structural
+  // type annotation names a different module with matching exports.
+  const namespaceImports = new Map();
   const dependencies = new Map();
   // `import('...')` calls: each is loaded after the static graph (see `dynamicImport`).
   const dynamicCalls = [];
@@ -371,7 +373,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         const symbol = checker.getSymbolAtLocation(statement.name);
         if (!symbol) fail(statement, 'unresolved CommonJS import');
         visitDependency(reference.expression, statement, true);
-        namespaceImports.add(symbol);
+        namespaceImports.set(symbol, undefined);
       } else if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)
           && isHostModule?.(statement.moduleSpecifier.text)) {
         // A Node.js built-in module the host platform layer provides (src/host.mjs): its
@@ -401,7 +403,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         if (bindings && ts.isNamespaceImport(bindings)) {
           const symbol = checker.getSymbolAtLocation(bindings.name);
           if (!symbol) fail(bindings, 'unresolved module namespace');
-          namespaceImports.add(symbol);
+          namespaceImports.set(symbol, undefined);
         }
         visitDependency(statement.moduleSpecifier, statement);
       } else if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
@@ -449,6 +451,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   // (`(await import(...)).name`) or nothing (`await import(...);`). A namespace object is a
   // live view with its own identity, so it is not a value of the compiled program.
   function dynamicUse(call, reference = call) {
+    if (reference !== call) storedImports.set(reference, call);
     const usage = 'import() is supported as `const m = await import(...)` (then m.name), '
       + '`const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`';
     let operand = reference;
@@ -466,6 +469,46 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       fail(call, 'import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts');
     }
     const access = operand.parent;
+    // These consumers preserve the fulfilled namespace. Keep each operation
+    // as a real promise expression so callbacks, failures and jobs are retained.
+    if (ts.isCallExpression(access) && access.arguments.length === 1 && access.arguments[0] === operand) {
+      const head = access.expression;
+      if (ts.isPropertyAccessExpression(head) && head.name.text === 'resolve' && ts.isIdentifier(head.expression)
+          && head.expression.text === 'Promise' && !head.questionDotToken && !access.questionDotToken
+          && checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+        return dynamicUse(call, access);
+      }
+    }
+    if (ts.isPropertyAccessExpression(access) && access.expression === operand && !access.questionDotToken
+        && ts.isCallExpression(access.parent) && access.parent.expression === access && !access.parent.questionDotToken) {
+      const method = access.name.text;
+      const chain = access.parent;
+      if (method === 'finally' || method === 'then' && !chain.arguments.length) return dynamicUse(call, chain);
+      const [callback] = chain.arguments;
+      if (method === 'catch') {
+        // A recovery value could replace the namespace. Only a rejection
+        // handler that never returns can preserve its static identity here.
+        if (callback) {
+          const signature = checker.getTypeAtLocation(callback).getCallSignatures()[0];
+          if (!signature || !(checker.getReturnTypeOfSignature(signature).flags & ts.TypeFlags.Never)) {
+            fail(callback, 'an import catch callback must throw instead of replacing the namespace');
+          }
+        }
+        return dynamicUse(call, chain);
+      }
+      if (method === 'then' && chain.arguments.length === 1 && ts.isArrowFunction(callback)
+          && !callback.modifiers?.some(mod => mod.kind === K.AsyncKeyword) && callback.parameters.length === 1) {
+        const parameter = callback.parameters[0];
+        if (ts.isIdentifier(parameter.name) && !parameter.dotDotDotToken && !parameter.initializer
+            && ts.isIdentifier(callback.body) && checker.getSymbolAtLocation(parameter.name) === checker.getSymbolAtLocation(callback.body)) {
+          return dynamicUse(call, chain);
+        }
+      }
+    }
+    if (ts.isVoidExpression(access) || ts.isExpressionStatement(access)) return commonJs;
+    if (ts.isBinaryExpression(access) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(access.operatorToken.kind)) {
+      return commonJs;
+    }
     if (!commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
       const group = access.parent;
       const head = group.expression;
@@ -479,13 +522,13 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         const binding = decl.name.elements[access.elements.indexOf(operand)];
         if (binding && !ts.isOmittedExpression(binding)) {
           if (!ts.isIdentifier(binding.name) || binding.initializer || binding.dotDotDotToken) fail(binding, usage);
-          namespaceImports.add(checker.getSymbolAtLocation(binding.name));
+          namespaceImports.set(checker.getSymbolAtLocation(binding.name), moduleSymbol);
         }
         importGroups.add(decl);
         return false;
       }
     }
-    if (reference === call && ts.isVariableDeclaration(access) && access.initializer === operand
+    if (ts.isVariableDeclaration(access) && access.initializer === operand
         && ts.isIdentifier(access.name) && access.parent.flags & ts.NodeFlags.Const
         && ts.isVariableStatement(access.parent.parent) && ts.isBlock(access.parent.parent.parent)) {
       // Keep one real promise, but link each use of the resolved namespace to the
@@ -495,7 +538,6 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         if (ts.isTypeNode(node)) return;
         if (ts.isIdentifier(node) && node !== access.name && checker.getSymbolAtLocation(node) === binding) {
           dynamicUse(call, node);
-          storedImports.set(node, call);
         }
         ts.forEachChild(node, uses);
       })(access.parent.parent.parent);
@@ -507,8 +549,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (!callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) fail(access, usage);
       const parameter = callback.parameters[0];
       if (parameter) {
-        if (!ts.isIdentifier(parameter.name) || parameter.type) fail(parameter, 'an import callback needs one inferred namespace name');
-        namespaceImports.add(checker.getSymbolAtLocation(parameter.name));
+        if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.initializer) {
+          fail(parameter, 'an import callback needs one namespace name');
+        }
+        namespaceImports.set(checker.getSymbolAtLocation(parameter.name), moduleSymbol);
       }
       return false;
     }
@@ -526,7 +570,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (!list || !(list.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(list.parent)) fail(call, usage);
     if (ts.isIdentifier(parent.name)) {
       if (commonJs) defaultOnly(parent.name);
-      namespaceImports.add(checker.getSymbolAtLocation(parent.name));
+      namespaceImports.set(checker.getSymbolAtLocation(parent.name), moduleSymbol);
       return commonJs;
     }
     if (!ts.isObjectBindingPattern(parent.name)) fail(parent.name, usage);

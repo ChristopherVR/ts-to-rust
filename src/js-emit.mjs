@@ -1790,6 +1790,29 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     return arrayLikeHelpers.get(key).name;
   }
 
+  // Array indexes are canonical decimal property names. Number(" ") and
+  // Number("01") would otherwise incorrectly select elements zero and one.
+  function mixedIndexHelper(node) {
+    const module = moduleOf(node);
+    const key = JSON.stringify([module.file, 'mixedIndex']);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrArrayIndex';
+      while (module.source.identifiers.has(name)) name += '_';
+      for (const global of ['Number', 'String', 'NaN']) {
+        const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed at a mixed array index');
+      }
+      const text = `function ${name}(key: number | string | undefined): number {
+  if (typeof key === "number") return key;
+  if (key === undefined) return NaN;
+  const n = Number(key);
+  return String(n) === key ? n : NaN;
+}
+`;
+      arrayLikeHelpers.set(key, { module, name, text });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   // Evaluate arguments once before dispatch. Buffer.from uses an encoding
   // for strings, while a typed array constructor reads them as lengths.
   function copyInputHelper(node, spec) {
@@ -1799,7 +1822,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const { typed, array, views, text, empty, encoding } = spec;
       const copy = typed ? 'new ' + typed : 'Buffer.from';
       let name = 'tsrCopyBytes' + arrayLikeHelpers.size;
-      while (module.source.identifiers.has(name)) name += '_';
+      while (module.source.identifiers.has(name) || module.source.identifiers.has(name + 'At')) name += '_';
       for (const global of [typed ?? 'Buffer', ...views, ...((!typed || spec.set) && empty.length ? ['TypeError'] : []),
         ...(typed && text && !spec.set || spec.offset ? ['RangeError'] : []), ...(spec.convert || typed && (text || spec.boolean) ? ['Number'] : [])]) {
         const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
@@ -1819,18 +1842,14 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       // byteLength and leave validation to Buffer.from at runtime.
       if (spec.set && text) {
         // set() treats a string as an array-like sequence of UTF-16 units.
-        arms.push(['typeof value === "string"', `{
-    const result = ${copy}(value.length);
+        arms.push(['typeof value === "string"', `const result = ${copy}(value.length);
     for (let i = 0; i < value.length; i++) result[i] = Number(value.charAt(i));
-    return result;
-  }`]);
+    return result`]);
       } else if (text && typed) {
         // V8's RangeError names the original string, including leading zeros.
-        arms.push(['typeof value === "string"', `{
-    const length = Number(value);
+        arms.push(['typeof value === "string"', `const length = Number(value);
     if (length <= -1 || length > 9007199254740991) throw new RangeError("Invalid typed array length: " + value);
-    return ${copy}(length);
-  }`]);
+    return ${copy}(length)`]);
       } else if (text) arms.push(['typeof value === "string"', `return Buffer.from(value${encoding ? ', encoding as Parameters<typeof Buffer.byteLength>[1]' : ''})`]);
       if (spec.number) arms.push(['typeof value === "number"', `return ${copy}(value)`]);
       if (spec.boolean) arms.push(['typeof value === "boolean"', `return ${copy}(Number(value))`]);
@@ -1843,8 +1862,16 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         arms.push([undefined, `return ${copy}(value${items}${convert})`]);
       }
       const [, last] = arms.pop();
-      for (const [test, action] of arms) code += `  if (${test}) ${action};\n`;
-      arrayLikeHelpers.set(key, { module, name, text: code + `  ${last};\n}\n` });
+      for (const [test, action] of arms) code += `  if (${test}) { ${action}; }\n`;
+      code += `  ${last};\n}\n`;
+      if (spec.passTarget) {
+        // The offset may mutate the source. Pass all three arguments before
+        // making a snapshot, and use the same offset for validation and set.
+        code += `function ${name}At(target: ${typed}, value: ${input}, offset: number): void {
+  target.set(${name}(value${spec.offset ? ', offset' : ''}), offset);
+}\n`;
+      }
+      arrayLikeHelpers.set(key, { module, name, text: code });
     }
     return arrayLikeHelpers.get(key).name;
   }
@@ -1940,7 +1967,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const stringOnly = method === 'charCodeAt' || method === 'substring';
       const checked = !slice && (stringOnly ? array || views.length : array || spec.text);
       const globals = [...views, ...(checked || empty.length ? ['TypeError'] : [])];
-      if (!search && bounds.some(types => types.some(t => t !== 'number'))) globals.push('Number');
+      if (!search && method !== 'toString' && bounds.some(types => types.some(t => t !== 'number'))) globals.push('Number');
       for (const global of globals) {
         const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
         if (symbol?.valueDeclaration?.getSourceFile() === module.source) {
@@ -1957,6 +1984,26 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           text += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading '${method}')");\n`;
         }
         text += '  return value;\n}\n';
+      }
+      if (method === 'toString') {
+        // String and array receivers ignore all arguments. A Buffer uses
+        // the encoding and byte range after evaluating every argument.
+        const args = ['encoding', 'start', 'end'].slice(0, arity);
+        const params = args.map((arg, i) => arg + ': ' + bounds[i].join(' | '));
+        text += `function ${name}(${['value: ' + input, ...params].join(', ')}): string {\n`;
+        const arms = [];
+        if (spec.text) arms.push(['typeof value === "string"', 'value']);
+        if (views.includes('Buffer')) {
+          if (args.length) args[0] = 'encoding as Parameters<typeof Buffer.byteLength>[1]';
+          arms.push(['Buffer.isBuffer(value)', `value.toString(${args.join(', ')})`]);
+        }
+        if (views.includes('Uint8Array')) arms.push(['value instanceof Uint8Array', 'value.join(",")']);
+        if (array) arms.push([undefined, wrapper ? 'value.items.join(",")' : 'value.join(",")']);
+        const [, last] = arms.pop();
+        for (const [test, result] of arms) text += `  if (${test}) return ${result};\n`;
+        const helper = { name, module, present, text: text + `  return ${last};\n}\n` };
+        arrayLikeHelpers.set(key, helper);
+        return helper;
       }
       if (search) {
         const result = method === 'includes' ? 'boolean' : 'number';
@@ -2321,14 +2368,34 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           mixedReceivers.add(node.arguments[0]);
           const helper = copyInputHelper(node, input);
           if (input.set) {
+            const receiver = strip(node.expression).expression;
+            if (input.missing.length) {
+              const name = localName(checker.getSymbolAtLocation(receiver)) ?? receiver.text;
+              if (checker.resolveName('TypeError', node, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === source) {
+                jsFail(node, 'TypeError is shadowed at a nullable typed array set');
+              }
+              const checks = input.missing.map(base =>
+                `if (${name} === ${base}) throw new TypeError("Cannot read properties of ${base} (reading 'set')"); `).join('');
+              edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '{ ' + checks });
+              edits.push({ pos: node.end, end: node.parent.end, text: '; }', after: true, outermost: true });
+            }
             const argument = node.arguments[0];
-            visit(node.expression);
-            edits.push({ pos: argument.getStart(source), end: argument.getStart(source), text: helper + '(' });
-            // Only a literal or local offset can be repeated for the nullish
-            // input check. A negative offset throws before reading the source.
-            const offset = input.offset && strip(node.arguments[1]);
-            const name = offset && (ts.isIdentifier(offset) ? localName(checker.getSymbolAtLocation(offset)) ?? offset.text : offset.text);
-            edits.push({ pos: argument.end, end: argument.end, text: offset ? ', ' + name + ')' : ')', after: true });
+            if (input.passTarget) {
+              edits.push({ pos: node.getStart(source), end: receiver.getStart(source), text: helper + 'At(' });
+              visit(receiver);
+              edits.push({ pos: receiver.end, end: argument.getStart(source), text: ', ', after: true });
+            } else {
+              // Fields must be mutated in place. Only simple offsets are safe
+              // here because the source copy precedes the final offset read.
+              const offset = node.arguments[1] && strip(node.arguments[1]);
+              if (offset && !ts.isNumericLiteral(offset) && !ts.isIdentifier(offset)) {
+                jsFail(offset, 'a mixed typed array set on a field needs a literal or local offset');
+              }
+              const end = input.offset ? ', ' + (localName(checker.getSymbolAtLocation(offset)) ?? offset.text) + ')' : ')';
+              visit(node.expression);
+              edits.push({ pos: argument.getStart(source), end: argument.getStart(source), text: helper + '(' });
+              edits.push({ pos: argument.end, end: argument.end, text: end, after: true });
+            }
           } else edits.push({ pos: node.getStart(source), end: node.expression.end, text: helper });
           for (const arg of node.arguments) visit(arg);
           return;
@@ -3048,6 +3115,10 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       if (ts.isOmittedExpression(node) && ts.isArrayLiteralExpression(node.parent) && onlyElementReads(node.parent)) {
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: 'undefined' });
         return;
+      }
+      if (ts.isExpression(node) && types.isMixedIndexKey(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: mixedIndexHelper(node) + '(' });
+        edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
       }
       if (ts.isExpression(node) && types.isNumberOperand(node, env.s)) {
         const number = checker.resolveName('Number', node, ts.SymbolFlags.Value, false);

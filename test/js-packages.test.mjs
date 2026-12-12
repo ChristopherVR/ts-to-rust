@@ -2445,6 +2445,65 @@ test('typed array set copies string code units or byte views at the requested of
   ['--compile-package', 'chunks']);
 });
 
+test('typed array fields accept mixed set inputs with literal and local offsets', async t => {
+  await matchesNode(t, [{ chunks: {
+    'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader() { this.dst = new Uint8Array(4); }
+      Reader.prototype.put = function(chunk, pos) {
+        this.dst.set("12", 0);
+        try { this.dst.set(chunk, pos); } catch (e) { return String(e.name); }
+        return this.dst.join(",");
+      };
+      exports.run = function() {
+        var r = new Reader();
+        return [r.put("34", 2), r.put(null, -1), r.put(null, 1)].join("|");
+      };`,
+  } }], "import { run } from 'chunks'; export function main(): string { return run(); }",
+  ['--compile-package', 'chunks']);
+});
+
+test('typed array set evaluates an offset once before copying a shared source', async t => {
+  await matchesNode(t, [{ chunks: {
+    'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data, bytes) { this.data = data; this.bytes = bytes; this.calls = 0; }
+      Reader.prototype.offset = function() { this.calls++; this.bytes[0] = 9; return 1; };
+      Reader.prototype.put = function() {
+        var result = new Uint8Array(4);
+        try { result.set(this.data, this.offset()); }
+        catch (e) { return e.name + ":" + this.calls; }
+        return result.join(",") + ":" + this.calls;
+      };
+      exports.run = function() {
+        var bytes = [1, 2];
+        return [new Reader(bytes, bytes).put(), new Reader("42", bytes).put(), new Reader(null, bytes).put()].join("|");
+      };`,
+  } }], "import { run } from 'chunks'; export function main(): string { return run(); }",
+  ['--compile-package', 'chunks']);
+});
+
+test('a nullish typed array set receiver throws before arguments run', async t => {
+  await matchesNode(t, [{ chunks: {
+    'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Worker() { this.calls = 0; }
+      Worker.prototype.offset = function() { this.calls++; return 1; };
+      Worker.prototype.write = function(flag) {
+        var output = flag ? new Uint8Array(3) : null;
+        try {
+          output.set("12", this.offset());
+          return output.join(",") + ":" + this.calls;
+        } catch (e) { return e.name + ":" + e.message + ":" + this.calls; }
+      };
+      exports.run = function() { return new Worker().write(false) + "|" + new Worker().write(true); };`,
+  } }], "import { run } from 'chunks'; export function main(): string { return run(); }",
+  ['--compile-package', 'chunks']);
+});
+
 test('String.fromCharCode.apply accepts mixed arrays, byte views and empty argument lists', async t => {
   await matchesNode(t, [{ units: {
     'package.json': JSON.stringify({ name: 'units', main: 'index.js', types: 'index.d.ts' }),
@@ -3732,6 +3791,31 @@ test('nullish property conditions evaluate the receiver and throw before either 
   ['--compile-package', 'headers']);
 });
 
+test('mixed reader toString preserves Buffer decoding, ordinary joins and argument order', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.encoding = function(label) { this.calls++; return label; };
+      Reader.prototype.read = function(label) {
+        try {
+          return this.data.toString(this.encoding(label), 1, 3) + "/" + this.data.toString() + "/" + this.calls;
+        } catch (e) { return e.name + ":" + e.message + "/" + this.calls; }
+      };
+      exports.run = function() {
+        var a = [10, 20];
+        var r = new Reader(a);
+        a[0] = 4;
+        return [r.read("invalid"), new Reader("text").read("hex"),
+          new Reader(new Uint8Array([65, 66])).read("invalid"), new Reader(Buffer.from("ABCD")).read("hex"),
+          new Reader(Buffer.from("x")).read("invalid"), new Reader(null).read("hex"),
+          new Reader(undefined).read("utf8")].join("|");
+      };`,
+  } }], "import { run } from 'readers'; export function trace(): string { return run(); }",
+  ['--compile-package', 'readers']);
+});
+
 test('mixed reader searches distinguish text, byte offsets and ordinary array elements', async t => {
   await matchesNode(t, [{ searches: {
     'package.json': JSON.stringify({ name: 'searches', main: 'index.js', types: 'index.d.ts' }),
@@ -3896,6 +3980,25 @@ test('optional compound arithmetic reads the target before the right operand and
       };`,
   } }], "import { run } from 'arithmetic'; export function main(): string { return run(); }",
   ['--compile-package', 'arithmetic']);
+});
+
+test('mixed array lookup keys use canonical numeric strings and evaluate once', async t => {
+  await matchesNode(t, [{ tables: {
+    'package.json': JSON.stringify({ name: 'tables', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.key = function() { this.calls++; return 0; };
+      Reader.prototype.read = function() {
+        var table = [10, 20];
+        return String(table[this.data[this.key()]]) + ":" + this.calls;
+      };
+      exports.run = function() {
+        return [new Reader("1").read(), new Reader(" ").read(), new Reader("").read(),
+          new Reader([0]).read(), new Reader(new Uint8Array([1])).read()].join("|");
+      };`,
+  } }], "import { run } from 'tables'; export function main(): string { return run(); }",
+  ['--compile-package', 'tables']);
 });
 
 test('optional numeric indexes preserve missing reads, nested lookups and index effects', async t => {

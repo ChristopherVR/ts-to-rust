@@ -8638,6 +8638,10 @@ impl<'m> Emitter<'m> {
                     .zip(*params)
                     .filter(|(_, param)| param.mutable)
                     .filter_map(|(arg, _)| match arg {
+                        Expr::Unwrap { value } => match value.as_ref() {
+                            Expr::Variable { name } => Some(name.as_str()),
+                            _ => None,
+                        },
                         Expr::Variable { name } => Some(name.as_str()),
                         _ => None,
                     })
@@ -8701,6 +8705,15 @@ impl<'m> Emitter<'m> {
                         }
                         if param.mutable {
                             // Shared with the callee, which changes it in place.
+                            if let Expr::Unwrap { value } = arg
+                                && let Expr::Variable { name } = value.as_ref()
+                                && param.ty.typed().is_some()
+                                && scope.get(name).is_some_and(|local| local.mutable
+                                    && !local.borrowed && local.ty.defined() == Some(param.ty))
+                            {
+                                let emitted = self.emitted_name(name, scope);
+                                return Ok(format!("{emitted}.as_mut().expect(\"missing typed array\").as_mut_slice()"));
+                            }
                             let Expr::Variable { name } = arg else {
                                 return invalid("a changed argument must be a local");
                             };

@@ -908,6 +908,113 @@ test('well-known symbol members of classes match JavaScript', async t => {
   await compareStrings(t, MEMBERS, ['conversions', 'instances']);
 });
 
+test('Symbol.toPrimitive accepts records, zero arguments and effectful operands', async t => {
+  await compareStrings(t, `
+let trace = '';
+let current = 'first';
+class Box {
+  [Symbol.toPrimitive](hint: string): string { trace += 'convert:' + hint + ';'; return current; }
+}
+class Plain { n = 0; }
+class Constant { [Symbol.toPrimitive](): number { trace += 'zero;'; return 9; } }
+function left(): Box { trace += 'left;'; return new Box(); }
+function right(): string { trace += 'right;'; current = 'second'; return '!'; }
+function plain(): Plain { trace += 'plain;'; return new Plain(); }
+export function main(): string {
+  const row = { name: 'r', [Symbol.toStringTag]: 'Custom',
+    [Symbol.toPrimitive](hint: string): string { trace += hint + ';'; return hint === 'number' ? '17' : hint; } };
+  const constant = { [Symbol.toPrimitive]: () => false };
+  return [left() + right(), String(new Constant()), String(plain()), String(row), String(Number(row)),
+    \`\${row}\`, row + '!', row[Symbol.toPrimitive]('direct'), String(constant), Object.prototype.toString.call(row),
+    String(Object.getOwnPropertySymbols(row)[1] === Symbol.toPrimitive), trace].join('|');
+}
+`, ['main']);
+});
+
+test('awaited import class tests and static calls suspend in operand order', async t => {
+  await compareAwaited(t, `
+import { Probe } from './match.js';
+function left(p: Probe): Probe { p.put('left'); return p; }
+function fail(p: Probe): Probe { p.put('fail'); throw new Error('left'); }
+export async function ordered(): Promise<string> {
+  const p = new Probe();
+  queueMicrotask(() => p.put('tick'));
+  const a = left(p) instanceof (await import('./match.js')).Match;
+  p.put(String(a));
+  const b = (await import('./match.js').finally(() => p.put('import'))).Match[Symbol.hasInstance](left(p));
+  p.put(String(b));
+  const c = left(p) instanceof (await import('./match.js').finally(() => p.put('plain'))).Probe;
+  p.put(String(c));
+  const d = (await import('./match.js').finally(() => p.put('static'))).Match.check(left(p));
+  p.put(String(d));
+  const probe = new (await import('./match.js').finally(() => p.put('construct'))).Probe();
+  p.put(String(probe instanceof Probe));
+  p.put((await import('./match.js').finally(() => p.put('read'))).Match.label);
+  p.put((await import('./match.js').finally(() => p.put('get'))).Match.description);
+  const result = ((await import('./match.js').finally(() => p.put('function'))).test)(left(p));
+  p.put(String(result));
+  return p.text;
+}
+export async function rejected(): Promise<string> {
+  const p = new Probe();
+  try {
+    const a = left(p) instanceof (await import('./match.js').finally(() => { throw new Error('test'); })).Match;
+    p.put(String(a));
+  } catch (e) { p.put(String(e)); }
+  try {
+    const b = (await import('./match.js').finally(() => { throw new Error('call'); })).Match[Symbol.hasInstance](left(p));
+    p.put(String(b));
+  } catch (e) { p.put(String(e)); }
+  try {
+    const c = fail(p) instanceof (await import('./match.js').finally(() => p.put('unexpected'))).Match;
+    p.put(String(c));
+  } catch (e) {
+    p.put(String(e));
+    const custom = e instanceof (await import('./match.js').finally(() => p.put('error'))).Failure;
+    p.put(String(custom));
+  }
+  await 0;
+  return p.text;
+}
+`, ['ordered', 'rejected'], {
+    'match.ts': `
+export class Probe {
+  text = '';
+  put(s: string): void { this.text += s + ' '; }
+}
+export class Failure extends Error {}
+export class Match {
+  static readonly label = 'field';
+  static get description(): string { return 'getter'; }
+  static [Symbol.hasInstance](p: Probe): boolean { p.put('hook'); return true; }
+  static check(p: Probe): boolean { p.put('method'); return true; }
+}
+export function test(p: Probe): boolean { p.put('test'); return true; }`,
+  });
+});
+
+test('Symbol.hasInstance dispatches records and inherited statics in operand order', async t => {
+  await compareStrings(t, `
+let trace = '';
+class Box { constructor(public n: number) {} }
+class Match {
+  static [Symbol.hasInstance](box: Box): boolean { trace += 'm'; return box.n > 0; }
+}
+class Derived extends Match {}
+class Direct { static [Symbol.hasInstance](): string { trace += 'z'; return 'value'; } }
+function left(n: number): Box { trace += 'l'; return new Box(n); }
+function right() {
+  trace += 'r';
+  return { [Symbol.hasInstance](box: Box): boolean { trace += 'h'; return box.n > 0; } };
+}
+export function main(): string {
+  const checks = [left(0) instanceof Match, left(1) instanceof Derived, left(NaN) instanceof Derived,
+    left(3) instanceof right(), left(-1) instanceof right()];
+  return checks.join(',') + '/' + Direct[Symbol.hasInstance]() + '/' + Derived[Symbol.hasInstance](left(5)) + '/' + right()[Symbol.hasInstance](left(4)) + '/' + trace;
+}
+`, ['main']);
+});
+
 const PATTERNS = `
 class Pattern {
   constructor(public prefix: string) {}
@@ -974,8 +1081,9 @@ test('symbol features outside the supported subset fail at conversion', async t 
       /converting this A to a primitive needs toString\(\) on A or a base class/u],
     ['a static toStringTag', 'class A { static readonly [Symbol.toStringTag] = "A"; }\nexport function f(): number { return 1; }',
       /\[Symbol.toStringTag\] must be an instance getter or readonly field/u],
-    ['an object added to a string before an impure operand', 'class A { toString(): string { return "a"; } }\n'
-      + 'let n = 0;\nfunction bump(): string { n += 1; return String(n); }\nexport function f(): string { return new A() + bump(); }',
-      /an object added to a string needs a pure right operand/u],
+    ['an object-valued conversion', 'class A { [Symbol.toPrimitive](): A { return this; } }\n'
+      + 'export function f(): string { return String(new A()); }', /must return a string, number or boolean/u],
+    ['an incompatible conversion hint', 'class A { [Symbol.toPrimitive](hint: number): number { return hint; } }\n'
+      + 'export function f(): string { return String(new A()); }', /one string hint/u],
   ]);
 });

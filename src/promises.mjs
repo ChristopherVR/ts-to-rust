@@ -776,6 +776,11 @@ export function createPromiseLowering(ctx) {
     const input = ctx.expression(access.expression, locals);
     const value = promisedOf(input.type);
     if (!value) fail(access.expression, 'expected a promise');
+    // An identity arrow on an import promise returns the same namespace,
+    // but still creates a new promise and consumes one reaction job.
+    if (ctx.storedImports.has(node) && (method === 'then' || !node.arguments.length)) {
+      return { type: input.type, ir: { kind: 'promisethen', type: input.type, input: input.ir } };
+    }
     if (method === 'finally') {
       if (node.arguments.length !== 1) fail(node, 'finally takes one callback');
       const ret = returnTypeOf(plainFunction(node.arguments[0], 'a finally callback'));
@@ -787,7 +792,7 @@ export function createPromiseLowering(ctx) {
       const callback = detached(node.arguments[0], locals, [], result, 'a finally callback');
       return { type: input.type, ir: { kind: 'promisefinally', input: input.ir, callback } };
     }
-    const type = valueType(ctx.typeAt(node));
+    const type = ctx.storedImports.has(node) ? input.type : valueType(ctx.typeAt(node));
     if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     const result = promisedOf(type);
     const [first, second, ...rest] = node.arguments;
@@ -827,6 +832,16 @@ export function createPromiseLowering(ctx) {
     };
     return { type: result, ir: { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
       test: { kind: 'union', op: 'is', value: input, type: pending }, yes: branch(pending), no: branch(direct) } } };
+  }
+
+  function tupleItem(element, locals) {
+    const item = isThenable(ctx.typeAt(element)) ? assimilate(element, locals, true) : ctx.expression(element, locals);
+    if (!item) fail(element, 'unsupported thenable');
+    if (item.type === 'undefined') {
+      const type = item.null ? 'nullunit' : 'unit';
+      return { type, ir: ctx.coerce(item, type, element) };
+    }
+    return promisedOf(item.type) ? item : ctx.owned(item, element);
   }
 
   // `Promise.resolve`, `Promise.reject`, `Promise.all`, `Promise.race`, `Promise.any`.
@@ -909,12 +924,7 @@ export function createPromiseLowering(ctx) {
         if (!ts.isArrayLiteralExpression(literal) || literal.elements.some(ts.isSpreadElement)) {
           fail(arg, `Promise.${name} of a tuple needs an array literal`);
         }
-        const items = literal.elements.map(element => {
-          const item = isThenable(ctx.typeAt(element)) ? assimilate(element, locals, true) : ctx.expression(element, locals);
-          if (!item) fail(element, 'unsupported thenable');
-          if (settled && item.type === 'undefined') return ctx.coerce(item, item.null ? 'nullunit' : 'unit', element);
-          return promisedOf(item.type) ? item.ir : ctx.owned(item, element).ir;
-        });
+        const items = literal.elements.map(element => tupleItem(element, locals).ir);
         return { type, ir: { kind: 'promisealltuple', type, items, settled } };
       }
       const element = settled ? ctx.settledType(ctx.elementOf(result))
@@ -1200,6 +1210,6 @@ export function createPromiseLowering(ctx) {
   }
 
   return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue,
-    getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler,
+    getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, tupleItem,
     defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
 }

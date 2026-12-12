@@ -1072,7 +1072,7 @@ impl Emitter<'_> {
             let value = item_ty.promised().unwrap_or(item_ty);
             let method = if settled {
                 format!("settled({})", self.settled_mapper(field.ty, value)?)
-            } else if value == field.ty {
+            } else if value == field.ty || value == Scalar::Void && field.ty == Scalar::unit() {
                 "erased()".to_owned()
             } else {
                 return invalid("Promise.all tuple element type");

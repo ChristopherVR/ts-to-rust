@@ -606,7 +606,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!dataReasons) throw DATA_REASONS;
       return dynamic.dataReason(node, locals);
     },
-    namespaceImports,
+    namespaceImports, storedImports,
     tupleOf: type => tupleOf(type), arrayElements, definedOf, scheduler: node => host.isGlobalFunction(node),
     settledType: type => settledTypes.get(type),
     checker, fail, isDefaultLibrary, hasFn, elementOf, domException: (node, locals) => host.domException(node, locals),
@@ -881,7 +881,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function symbolField(key) {
-    if (wellKnownSymbol(key) && key.name.text === 'toStringTag') return internSymbolField(Symbol.toStringTag);
+    if (wellKnownSymbol(key) && ['toStringTag', 'toPrimitive', 'hasInstance'].includes(key.name.text)) {
+      return internSymbolField(Symbol[key.name.text]);
+    }
     if (!ts.isIdentifier(key)) return undefined;
     const type = checker.getTypeAtLocation(key);
     if (!(type.flags & ts.TypeFlags.UniqueESSymbol) || canonical(checker.getSymbolAtLocation(key)) !== type.symbol) return undefined;
@@ -925,7 +927,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function symbolAccess(node) {
     if (!ts.isElementAccessExpression(node)) return undefined;
     const key = stripParens(node.argumentExpression);
-    const name = wellKnownSymbol(key) && (STRING_PROTOCOLS.has(key.name.text) || ['toPrimitive', 'dispose', 'asyncDispose'].includes(key.name.text))
+    const classHook = wellKnownSymbol(key) && ['toPrimitive', 'hasInstance'].includes(key.name.text)
+      && checker.getNonNullableType(checker.getTypeAtLocation(node.expression)).symbol?.flags & ts.SymbolFlags.Class;
+    const name = wellKnownSymbol(key) && (classHook || STRING_PROTOCOLS.has(key.name.text) || ['dispose', 'asyncDispose'].includes(key.name.text))
       ? WELL_KNOWN_KEYS.get(key.name.text) : symbolField(key);
     return name && !symbolSignature(checker.getNonNullableType(typeAt(node.expression))) ? name : undefined;
   }
@@ -3540,6 +3544,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return call && dynamicImports.has(call) ? call : storedImports.get(call);
   }
 
+  // Static linking removes the namespace read, but resolving a class or an
+  // export through it must still suspend before using that binding.
+  function afterImport(member, locals, ir) {
+    member = stripParens(member);
+    if (!(ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member))
+        || q(member) || !awaitedImport(member.expression)) return ir;
+    const promise = expression(stripParens(member.expression).expression, locals);
+    const name = '__tsr_import_promise' + chainCount++;
+    return { kind: 'bind', name, value: promise.ir,
+      effects: [{ kind: 'await', value: { kind: 'variable', name }, fresh: true }], then: ir };
+  }
+
   // Only the promise's timing needs a runtime value. The namespace is linked statically.
   function dynamicImport(call) {
     const { target, loaded, height } = dynamicImports.get(call);
@@ -3560,12 +3576,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
       if (namespaceAliases.has(symbol)) return namespaceAliases.get(symbol);
-      if (namespaceImports.has(symbol)) return checker.getTypeAtLocation(node).symbol;
+      if (namespaceImports.has(symbol)) return namespaceImports.get(symbol) ?? checker.getTypeAtLocation(node).symbol;
       if (!(symbol?.flags & ts.SymbolFlags.Alias)) return undefined;
     } else if (!(ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
-        && ts.isStringLiteralLike(node.argumentExpression)) || q(node) || !namespaceOf(node.expression)) return undefined;
-    const target = canonical(checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name ?? node.argumentExpression));
+        && ts.isStringLiteralLike(node.argumentExpression)) || q(node)) return undefined;
+    const target = ts.isIdentifier(node) ? canonical(checker.getSymbolAtLocation(node))
+      : namespaceMember(node, namespaceOf(node.expression));
     return target?.declarations?.some(decl => ts.isSourceFile(decl) && modules.has(decl)) ? target : undefined;
+  }
+
+  function namespaceMember(node, module) {
+    if (!module) return undefined;
+    const key = node.name ?? node.argumentExpression;
+    // With a structural annotation the checker's property may belong to a
+    // different module. Look up the runtime namespace's own export instead.
+    if (checker.getTypeAtLocation(node.expression).symbol !== module) {
+      return canonical(checker.getExportsOfModule(module).find(item => item.name === key.text));
+    }
+    return canonical(checker.getSymbolAtLocation(key));
   }
 
   function namespaceAlias(decl) {
@@ -3591,13 +3619,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return canonical(symbol);
     }
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression))
-        && !q(node) && namespaceOf(node.expression)) {
-      return canonical(checker.getSymbolAtLocation(node.name ?? node.argumentExpression));
-    }
-    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression))
-        && !q(node) && awaitedImport(node.expression)) {
+        && !q(node)) {
       const call = awaitedImport(node.expression);
-      return dynamicImports.get(call).commonJs ? commonJsDefault(call) : canonical(checker.getSymbolAtLocation(node.name ?? node.argumentExpression));
+      if (!call) return namespaceMember(node, namespaceOf(node.expression));
+      return dynamicImports.get(call).commonJs ? commonJsDefault(call)
+        : namespaceMember(node, checker.getSymbolAtLocation(call.arguments[0]));
     }
   }
 
@@ -3682,14 +3708,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ? { ...value.ir, op: value.ir.op + 'nullable' } : { ...value.ir, nullable: true } };
       }
     }
-    const member = ts.isCallExpression(node) ? node.expression : node;
-    if ((ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member))
-        && !q(member) && awaitedImport(member.expression)) {
-      // Read live exports and evaluate call arguments in the awaiting continuation.
-      const promise = expression(stripParens(member.expression).expression, locals);
-      const name = '__tsr_import_promise';
-      value = { type: value.type, ir: { kind: 'bind', name, value: promise.ir,
-        effects: [{ kind: 'await', value: { kind: 'variable', name }, fresh: true }], then: value.ir } };
+    const member = ts.isCallExpression(node) || ts.isNewExpression(node) ? stripParens(node.expression) : node;
+    if (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) {
+      const ir = afterImport(member, locals, value.ir);
+      if (ir !== value.ir) value = { ...value, ir };
     }
     // An optional dynamic value (an optional property) reads as the value, `undefined` when unset.
     if (value?.type === optionalOf(DYN)) value = { type: DYN, ir: dynamic.fromOptional(value.ir) };
@@ -5135,8 +5157,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
         // JavaScript evaluates both operands before converting either; the left one converts first.
-        if (classOf(left.type) && !isPure(node.right)) fail(node.right, 'an object added to a string needs a pure right operand');
-        if ((nullishOf(left.type) ?? definedOf(left.type) ?? left.type) === 'date' && right.ir.kind !== 'textliteral') {
+        if ((classOf(left.type) || recordOf(left.type) || (nullishOf(left.type) ?? definedOf(left.type) ?? left.type) === 'date')
+            && right.ir.kind !== 'textliteral') {
           return { type: 'text', ir: dateOperands(left, right, (a, b) =>
             ({ kind: 'textconcat', left: toText(a, node.left), right: toText(b, node.right) })) };
         }
@@ -5468,7 +5490,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && target.expression.text === 'JSON' && builtin(target.expression)) {
         return jsonCall(node, target.name.text, locals);
       }
-      let fn = funcs.get(targetSymbol(target));
+      let fn = funcs.get(targetSymbol(stripParens(target)));
       const gathers = fn?.rest || fn?.generic && fn.declaration.parameters.at(-1)?.dotDotDotToken;
       // A function value whose type ends with a rest parameter gathers its arguments too.
       const valueParams = !fn && !isLibrary(checker.getSymbolAtLocation(target)) && restSignature(typeAt(target)) && (() => {
@@ -6541,7 +6563,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // The callee changes this array or dictionary in place: pass a mutable local.
         const symbol = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument);
         const local = symbol && locals.get(symbol);
-        if (!local || local.type !== type || (local.parameter && !local.changes) || local.loopBorrow) {
+        // A guard can narrow an owned optional typed array before lending
+        // its contents to a mutating function. Keep the original storage.
+        const narrowed = local && numericTyped(type) && definedOf(local.type) === type
+          && args[index].type === type && !local.parameter && !local.cell;
+        if (!local || local.type !== type && !narrowed || (local.parameter && !local.changes) || local.loopBorrow) {
           fail(argument, 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
         }
         if (iterating.has(symbol)) fail(argument, keyOf(type) ? 'a Map or Set cannot change while it is iterated'
@@ -6556,7 +6582,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             ts.forEachChild(child, scan);
           })(other);
         });
-        return { kind: 'variable', name: local.name };
+        const binding = { kind: 'variable', name: local.name };
+        return narrowed ? { kind: 'unwrap', value: binding } : binding;
       }
       if (isCollection(definedOf(type) ?? type)) {
         if (definedOf(type) || fn.optional[index]) {
@@ -10207,6 +10234,30 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(node, 'only strings, numbers and booleans convert to strings here');
   }
 
+  // Well-known record methods are ordinary owned functions. Reading the
+  // callable once also preserves a receiver with side effects.
+  function recordHook(type, identity) {
+    const key = symbolFields.get(identity);
+    const field = key && recordFields(type)?.find(field => field.name === key);
+    if (!field) return undefined;
+    const signature = funcOf(field.type);
+    const read = input => {
+      const shared = sharedRecords.get(recordOf(type));
+      return shared ? { kind: 'load', target: { kind: 'field', object: input, field: shared.members.get(key).ir } }
+        : recordRead(field, input);
+    };
+    return { signature, read };
+  }
+
+  const primitiveResult = type => (unionOf(type) ?? [type]).every(t => ['text', 'f64', 'bool'].includes(t));
+  function hintArguments(signature, hint, node) {
+    if (!signature || signature.params.length > 1 || signature.params.length && signature.params[0] !== 'text') {
+      fail(node, '[Symbol.toPrimitive] must take no arguments or one string hint');
+    }
+    if (!primitiveResult(signature.result)) fail(node, '[Symbol.toPrimitive] must return a string, number or boolean');
+    return signature.params.length ? [hint] : [];
+  }
+
   // A tagged record uses Object.prototype.toString. ToPrimitive(object, hint)
   // of a class instance (not an Error): its `[Symbol.toPrimitive](hint)`,
   // else OrdinaryToPrimitive: `toString()` then `valueOf()` for "string", the other way round
@@ -10220,6 +10271,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       left: { kind: 'textconcat', left: text('[object '), right: tag }, right: text(']') } });
     if (recordOf(value.type)) {
       const fields = recordFields(value.type);
+      const hook = hint !== 'tag' && recordHook(value.type, Symbol.toPrimitive);
+      if (hook) {
+        const args = hintArguments(hook.signature, text(hint), node);
+        return { type: hook.signature.result, ir: { kind: 'callfunc', callee: hook.read(value.ir), args } };
+      }
       const tag = fields.find(field => field.name === symbolFields.get(Symbol.toStringTag));
       if (!tag) return undefined;
       if (hint !== 'tag' && fields.some(field => field.name === 'toString' || field.name === 'valueOf')) {
@@ -10264,7 +10320,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (found.kind !== 'method') fail(node, `${label(found.key)} must be a method to convert an object`);
       const fn = dispatch(found, 'method');
       if (fn.params.length !== args.length) fail(found.decl, `${label(found.key)} must take ${args.length} parameter${args.length === 1 ? '' : 's'}`);
-      if (!['text', 'f64', 'bool'].includes(fn.result) && !unionOf(fn.result)) {
+      if (!primitiveResult(fn.result)) {
         fail(found.decl, `${label(found.key)} must return a string, number or boolean to convert an object`);
       }
       return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [value.ir, ...args] } };
@@ -10272,8 +10328,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const toPrimitive = hint !== 'tag' && member('@@toPrimitive');
     if (toPrimitive) {
       const fn = toPrimitive.kind === 'method' && dispatch(toPrimitive, 'method');
-      if (fn && fn.params[0] !== 'text') fail(toPrimitive.decl, '[Symbol.toPrimitive] must take the hint as a string');
-      return call(toPrimitive, [text(hint)]);
+      return call(toPrimitive, hintArguments(fn, text(hint), toPrimitive.decl));
     }
     const order = hint === 'tag' ? [] : hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
     for (const key of order) {
@@ -10292,6 +10347,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     } else if (tag?.kind === 'field') {
       if (tag.type !== 'text') fail(tag.decl, '[Symbol.toStringTag] must be a string');
       tagText = { kind: 'load', target: { kind: 'field', object: value.ir, field: tag.ir } };
+    }
+    if (!tag && hint !== 'tag' && value.ir.kind !== 'variable') {
+      // The fallback tag itself is constant. Evaluating the object is not.
+      tagText = { kind: 'bind', name: '__tsr_plain' + chainCount++, value: value.ir, then: tagText };
     }
     return tagged(tagText);
   }
@@ -11067,7 +11126,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // `const [a, b] = pair` of a tuple record: each name reads its field (nested patterns and
   // defaults of optional elements too).
-  function tuplePattern(pattern, expr, mutable, locals) {
+  function tuplePattern(pattern, expr, mutable, locals, skip = new Set()) {
     const fields = tupleOf(expr.type);
     const statements = [];
     let source = expr.ir;
@@ -11078,7 +11137,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       source = { kind: 'variable', name };
     }
     pattern.elements.forEach((item, position) => {
-      if (ts.isOmittedExpression(item)) return;
+      if (ts.isOmittedExpression(item) || skip.has(position)) return;
       if (item.dotDotDotToken || !fields[position]) fail(item, 'tuple destructuring supports names, nested patterns and defaults, without rest');
       const read = { type: fields[position].type, ir: { kind: 'field', input: source, name: fields[position].name } };
       statements.push(...bindTarget(item.name, elementDefault(item, read, locals), mutable, locals));
@@ -11360,11 +11419,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (importGroups.has(decl)) {
         // Launch each import in source order. Promise.all registers a reaction on
         // every input, even if several positions reference the same promise.
-        const items = decl.initializer.expression.arguments[0].elements.map(item => {
+        const elements = decl.initializer.expression.arguments[0].elements;
+        const imports = new Set();
+        const fields = [];
+        const items = elements.map((item, index) => {
           const input = stripParens(item);
-          if (!dynamicImports.has(input) && !storedImports.has(input)) fail(item, 'an import group needs only import promises');
-          return expression(item, locals).ir;
+          if (ts.isSpreadElement(input) || ts.isOmittedExpression(input)) fail(item, 'an import group needs a fixed list of values');
+          if (dynamicImports.has(input) || storedImports.has(input)) imports.add(index);
+          const value = promises.tupleItem(item, locals);
+          const type = promisedOf(value.type) ?? value.type;
+          fields.push({ name: '_' + index, type: type === 'void' ? 'unit' : type });
+          return value.ir;
         });
+        if (imports.size !== elements.length) {
+          // Keep a unit slot for every import to preserve reaction order.
+          // Only ordinary results need a runtime binding after settlement.
+          const type = tupleFromFields(fields);
+          const value = { kind: 'promisealltuple', type: `promise<${type}>`, items, settled: false };
+          return tuplePattern(decl.name, { type, ir: { kind: 'await', value, fresh: true } }, false, locals, imports);
+        }
         const input = { kind: 'arrayliteral', type: 'array<promise<void>>', items };
         const value = { kind: 'promisecombine', op: 'all', type: 'promise<array<unit>>', input };
         return [{ kind: 'expr', value: { kind: 'await', value, fresh: true } }];
@@ -11643,7 +11716,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const pushed = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
         return { kind: 'let', name: local.name, type: local.type, mutable: pushed || reassignable, value: expr.ir };
       }
-      const declared = valueType(checker.getTypeAtLocation(decl.name));
+      // Namespace values are linked statically. Even an explicitly annotated
+      // import promise carries only its settlement at runtime.
+      const declared = dynamicImports.has(stored) || storedImports.has(stored)
+        ? expr.type : valueType(checker.getTypeAtLocation(decl.name));
       // A `const` (or a `let` nothing assigns again) annotated optional but given a defined value
       // is that value: TypeScript narrows every read of it to the defined type, and the optional
       // would only be unwrapped again.
@@ -11679,7 +11755,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A `let` that nothing assigns again (a hoisted `var` assigned once) is immutable.
       const changes = mutable && (!ts.isIdentifier(decl.name) || reassigned(decl.name));
       const local = bindLocal(decl.name, { type, mutable: changes }, locals);
-      return { kind: 'let', name: local.name, type, mutable: changes, value: coerce(expr, type, decl.initializer) };
+      const lendsArray = numericTyped(definedOf(type)) && pushedArrays.has(checker.getSymbolAtLocation(decl.name));
+      return { kind: 'let', name: local.name, type, mutable: changes || lendsArray, value: coerce(expr, type, decl.initializer) };
     });
   }
 
@@ -14635,6 +14712,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function memberAt(node, quiet = false) {
     if (forcedMember?.node === node) return forcedMember.member;
     const key = !node.name && symbolAccess(node);
+    if (key === '@@hasInstance') {
+      const receiver = stripParens(node.expression);
+      const info = (ts.isIdentifier(receiver) || ts.isPropertyAccessExpression(receiver)) && classBySymbol.get(targetSymbol(receiver));
+      return instanceHook(info);
+    }
     if (key && key.startsWith('@@')) {
       const info = classAtValue(node.expression);
       return info && (info.members.get(key) ?? inheritedMember(info, key));
@@ -14745,7 +14827,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (member.kind === 'accessor' && member.static) {
       if (!member.get) fail(node, 'reading a property that only has a setter is unsupported');
       staticReceiver(node.expression, member);
-      return { type: member.getBinding.result, ir: { kind: 'call', name: member.getBinding.name, args: [] } };
+      return { type: member.getBinding.result,
+        ir: afterImport(node.expression, locals, { kind: 'call', name: member.getBinding.name, args: [] }) };
     }
     if (member.kind === 'accessor') {
       if (!member.get) fail(node, 'reading a property that only has a setter is unsupported');
@@ -14757,7 +14840,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (member.kind === 'static') {
       staticReceiver(node.expression, member);
       if (isCollection(member.type)) staleCheck(node, member);
-      return narrowRead({ type: member.type, ir: { kind: 'load', target: { kind: 'static', name: member.irName } } }, node);
+      const read = { kind: 'load', target: { kind: 'static', name: member.irName } };
+      return narrowRead({ type: member.type, ir: afterImport(node.expression, locals, read) }, node);
     }
     const local = ctorFieldLocal(node.expression, member);
     if (local) return narrowRead({ type: member.type, ir: { kind: 'variable', name: local } }, node);
@@ -14808,8 +14892,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = argumentValues(binding, node, locals);
     if (member.static) {
       staticReceiver(callee.expression, member);
-      return { type: binding.result, ir: { kind: 'call', name: callName(binding, node.arguments.length),
-        args: callArguments(binding, node, args, locals) } };
+      const call = { kind: 'call', name: callName(binding, node.arguments.length),
+        args: callArguments(binding, node, args, locals) };
+      return { type: binding.result, ir: afterImport(callee.expression, locals, call) };
     }
     let fn;
     let receiver;
@@ -14954,6 +15039,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'bool', ir: { kind: 'bind', name: local, value: value.ir, then: check({ kind: 'variable', name: local }) } };
   }
 
+  function instanceHook(info) {
+    for (let current = info; current; current = current.base) {
+      const hook = current.statics?.get('@@hasInstance');
+      if (hook) return hook;
+    }
+    return undefined;
+  }
+
   function instanceOfIr(node, locals) {
     const right = stripParens(node.right);
     const reason = rejectionReason(node.left, locals);
@@ -14968,26 +15061,45 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
       if (!info) fail(node.right, 'instanceof on a caught error requires an error class');
       return { type: 'bool', ir: withReason(reason, name => {
-        if (!info.generic) return { kind: 'caughtis', name, class: info.name };
+        if (!info.generic) return afterImport(right, locals, { kind: 'caughtis', name, class: info.name });
         const tests = [...info.instances.values()].map(instance => ({ kind: 'caughtis', name, class: instance.name }));
-        return tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE;
+        const test = tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE;
+        return afterImport(right, locals, test);
       }) };
     }
     if (ts.isIdentifier(right) && (['Date', 'RegExp', 'Map', 'Set', 'Array', 'ArrayBuffer'].includes(right.text)
         || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
-    if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');
-    // `static [Symbol.hasInstance](value)` of the class or a base class decides instanceof.
-    let hasInstance;
-    for (let current = info; current && !hasInstance; current = current.base) hasInstance = current.statics?.get('@@hasInstance');
-    if (hasInstance) {
-      const fn = hasInstance.binding;
-      if (fn.params.length !== 1 || fn.result !== 'bool') fail(hasInstance.decl, '[Symbol.hasInstance] must take one value and return a boolean');
+    // GetMethod on the right happens after evaluating the left operand.
+    // TypeScript requires a boolean result and accepts one operand.
+    const method = instanceHook(info);
+    const record = !info && safeValueType(typeAt(right));
+    const hook = recordOf(record) && recordHook(record, Symbol.hasInstance);
+    if (method || hook) {
+      const fn = method ? method.binding : hook.signature;
+      if (!fn || fn.params.length !== 1 || fn.result !== 'bool') {
+        fail(node.right, '[Symbol.hasInstance] must take one value and return a boolean');
+      }
       const value = expression(node.left, locals);
-      return { type: 'bool', ir: { kind: 'call', name: fn.name, args: [coerce(value, fn.params[0], node.left)] } };
+      const name = '__tsr_instance_input' + chainCount++;
+      const args = [{ kind: 'variable', name }];
+      const input = coerce(value, fn.params[0], node.left);
+      const call = method ? { kind: 'call', name: fn.name, args }
+        : { kind: 'callfunc', callee: hook.read(expression(right, locals).ir), args };
+      return { type: 'bool', ir: { kind: 'bind', name, value: input, then: method ? afterImport(right, locals, call) : call } };
     }
+    if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');
     const value = expression(node.left, locals);
+    if (ts.isPropertyAccessExpression(right) && awaitedImport(right.expression)) {
+      const name = '__tsr_instance_input' + chainCount++;
+      const test = classInstanceTest(node, info, { type: value.type, ir: { kind: 'variable', name } });
+      return { type: 'bool', ir: { kind: 'bind', name, value: value.ir, then: afterImport(right, locals, test.ir) } };
+    }
+    return classInstanceTest(node, info, value);
+  }
+
+  function classInstanceTest(node, info, value) {
     const union = unionAt(value.type);
     if (union?.members.some(type => classOf(type) || recordOf(type))) {
       if (info.generic) fail(node.right, 'instanceof of a generic class on a union is unsupported');

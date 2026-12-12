@@ -6,6 +6,8 @@ title: Bytes and binary data
 
 ## Borrowed `Uint8Array` parameters
 
+After a null or undefined guard, a local holding an optional `Uint8Array` can pass its bytes to a function that changes them in place. The caller observes those writes through the same local.
+
 Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8ClampedArray` and `Uint8Array | ArrayBuffer`: compiled code only makes `Uint8Array`s) accept Rust byte slices (`&[u8]`).
 
 - Supported: read-only length, numeric indexing, relative read-only subarray windows, and fixed-position `const` destructuring of a byte binding.

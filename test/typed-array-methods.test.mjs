@@ -2,6 +2,19 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('a guarded optional typed array lends its contents to a mutating function', async t => {
+  await compareStrings(t, `
+    function write(out: Uint8Array, start: number): void { out.set([42, 255], start); }
+    function run(ok: boolean): string {
+      const out = ok ? new Uint8Array(3) : null;
+      if (out === null) return "none";
+      write(out, 1);
+      return out.join(",");
+    }
+    export function contents(): string { return run(false) + "/" + run(true); }
+  `, ['contents']);
+});
+
 const SOURCE = `
 export function reads(): string {
   const bytes = new Uint8Array([3, 1, 255, 0, 3, 128]);

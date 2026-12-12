@@ -212,6 +212,128 @@ export async function run(): Promise<string> {
   'other.ts': "export const then = 'B';",
 }, ['run'], ['run: 1 2 3 4 5 6 7 8 9 10 11 12 B1true 13 14 15']));
 
+test('import promise aliases and finally chains keep namespace identity and job order', t => traces(t, LOG + `
+import * as live from './counter.js';
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 17);
+  const pending = import('./counter.js');
+  const alias = pending;
+  const same = Promise.resolve(alias);
+  const next = same.finally(async () => {
+    log.put('cleanup');
+    live.bump();
+    await 0;
+    log.put('end');
+  });
+  log.put('identity' + (same === pending) + '/' + (next === pending));
+  const viewed = next.then(m => { m.bump(); log.put('view' + m.count); });
+  const before = await pending;
+  log.put('before' + before.count);
+  const current = await next.then();
+  log.put('same' + (current === before) + '/' + (current === live));
+  const copied = await pending.then(m => m).catch(e => { throw e; });
+  log.put('copy' + (copied === current));
+  await viewed;
+  await clock;
+  return log.text;
+}
+export async function errors(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 16);
+  const pending = import('./counter.js');
+  const failed = pending.finally(() => { log.put('cleanup'); throw new Error('lost'); });
+  try {
+    const m = await failed.catch(e => { log.put('rethrow'); throw e; });
+    log.put('wrong' + m.count);
+  }
+  catch (e) { log.put(String(e)); }
+  const ok = await pending;
+  log.put('retry' + ok.count);
+  try {
+    const n = await pending.finally(() => Promise.reject('later'));
+    log.put('wrong' + n.count);
+  } catch (e) { log.put(String(e)); }
+  await clock;
+  return log.text;
+}
+`, {
+  'counter.ts': 'export let count = 0; export function bump(): void { count++; }',
+}, ['run', 'errors'], [
+  'run: identitytrue/false 1 2 3 4 5 6 7 8 cleanup before1 9 end 10 11 12 view2 13 sametrue/true 14 15 16 copytrue 17',
+  'errors: 1 2 3 4 5 6 7 8 cleanup 9 rethrow 10 Error: lost 11 retry2 12 13 14 15 later 16',
+]));
+
+test('typed import aliases preserve the actual namespace, exports and live state', t => traces(t, `
+import * as a from './a.js';
+import * as b from './b.js';
+export async function run(): Promise<string> {
+  const p = import('./a.js');
+  const q: Promise<typeof b> = p;
+  const m = await q;
+  const n: typeof b = await p;
+  const alias: typeof b = a;
+  const same = Promise.resolve<typeof b>(p);
+  const [first, num, last]: [typeof b, number, typeof a] = await Promise.all([q, 3, import('./b.js')]);
+  const { x: before } = m;
+  const fromCallback = await q.then(view => view.x);
+  const fromTyped = await p.then((view: typeof b) => view.child.label);
+  const child: typeof b.child = m.child;
+  const direct = (await same).x;
+  const { x: snapshot } = await q;
+  m.bump();
+  return [String(m === a), String(m === b), String(n === a), String(first === a), String(last === b),
+    String(q === p), String(same === p), String(before), String(fromCallback), String(direct), String(snapshot),
+    String(m.x), String(alias.x), String(n['x']), String(first.x), String(last.x), String(num), String(b.x),
+    fromTyped, String(child === a.child), String(child === b.child), child.label, m.child.label].join('/');
+}
+`, {
+  'a.ts': "export let x = 1; export function bump(): void { x++; } export * as child from './child-a.js';",
+  'b.ts': "export let x = 7; export function bump(): void { x += 5; } export * as child from './child-b.js';",
+  'child-a.ts': "export const label: string = 'A';",
+  'child-b.ts': "export const label: string = 'B';",
+}, ['run'], ['run: true/false/true/true/true/true/true/1/1/1/1/2/2/2/2/7/3/7/A/true/false/A/A']));
+
+test('mixed import groups await values and promises in order and keep live namespaces', t => traces(t, LOG + `
+async function work(log: Log): Promise<number> {
+  log.put('start');
+  await 0;
+  log.put('end');
+  return 4;
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 18);
+  const pending = import('./counter.js');
+  const [a, n, b, text, again, x] = await Promise.all([
+    pending, work(log), import('./other.js'), Promise.resolve('ok'), pending, 3
+  ]);
+  a.bump();
+  log.put('result' + n + b.name + text + again.count + '/' + x + '/' + (a === again));
+  await clock;
+  return log.text;
+}
+export async function errors(): Promise<string> {
+  const log = new Log();
+  const pending = import('./counter.js');
+  const clock = ticks(log, 14);
+  try {
+    const [m, n] = await Promise.all([pending, Promise.reject<number>('early')]);
+    log.put('wrong' + m.count + n);
+  } catch (e) { log.put(String(e)); }
+  const after = await pending;
+  log.put('after' + after.count);
+  await clock;
+  return log.text;
+}
+`, {
+  'counter.ts': 'export let count = 0; export function bump(): void { count++; }',
+  'other.ts': "export const name = 'B';",
+}, ['run', 'errors'], [
+  'run: start 1 end 2 3 4 5 6 7 8 9 10 11 12 result4Bok1/3/true 13 14 15 16 17 18',
+  'errors: 1 2 early 3 4 5 6 7 after1 8 9 10 11 12 13 14',
+]));
+
 test('computed constant imports link and type-check newly discovered dependencies', t => traces(t, `
 const DIR = './';
 export async function run(): Promise<string> {
@@ -243,10 +365,12 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /dynamic import\(\) needs one string literal specifier/u],
   ['a top-level import inside an expression', "export const x = (await import('./entry.js')).N; export const N = 1;",
     /import\(\) at the top level/u],
-  ['mixed import group', `${USE}const [m, n] = await Promise.all([import('./entry.js'), 2]); return m.N + n; }\nexport const N = 1;`,
-    /an import group needs only import promises/u],
+  ['spread in an import group', `${USE}const [m, n] = await Promise.all([import('./entry.js'), ...[2]]); return m.N + n!; }\nexport const N = 1;`,
+    /an import group needs a fixed list of values/u],
   ['a promise escaping', `${USE}const p = import('./entry.js'); return String(p).length; }\nexport const N = 1;`,
     /import\(\) is supported as `const m = await import\(\.\.\.\)`/u],
+  ['a catch returning a substitute namespace', `${USE}const m = await import('./entry.js').catch(() => ({ N: 2 })); return m.N; }\nexport const N = 1;`,
+    /an import catch callback must throw/u],
   ['a namespace as a value', `function g(m: { N: number }): number { return m.N; }\n${USE}const m = await import('./entry.js'); return g(m); }\nexport const N = 1;`,
     /module namespace object used as a value is unsupported/u],
   ['a namespace that is a thenable', `export function then(): void {}\n${USE}await import('./entry.js'); return 1; }`,

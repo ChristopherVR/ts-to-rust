@@ -1072,6 +1072,83 @@ export function run(): string {
 ` });
 });
 
+test('local method replacements preserve receivers, field updates, exceptions and stacked calls', t => {
+  matchesNode(t, { 'hooks.ts': `
+export const trace: string[] = [];
+export function logged<This, Args extends unknown[], Result>(
+    method: (this: This, ...args: Args) => Result, context: ClassMethodDecoratorContext) {
+  trace.push('decorate:' + String(context.name));
+  return function (this: This, ...args: Args): Result {
+    trace.push('enter:' + String(context.name) + ':' + args.length);
+    const result = method.call(this, ...args);
+    trace.push('leave:' + String(context.name));
+    return result;
+  };
+}
+`, 'entry.ts': `
+import { logged, trace } from './hooks';
+function offset(n: number) {
+  trace.push('factory:' + n);
+  return (method: (x: number) => number, context: ClassMethodDecoratorContext) => {
+    trace.push('offset:' + String(context.name));
+    return function (this: unknown, x: number): number {
+      trace.push('before:' + n);
+      return method.call(this, x + n) + n;
+    };
+  };
+}
+function applied(method: (x: number) => number, c: ClassMethodDecoratorContext) {
+  return function (this: unknown, ...args: [number]): number {
+    trace.push('arg:' + args[0]);
+    return method.apply(this, args);
+  };
+}
+function run(n: number): void {
+  class Local {
+    count = 0;
+    constructor() { trace.push('construct'); }
+    @logged @offset(n) @applied add(x: number): number {
+      this.count += x;
+      if (x < 0) throw new Error('negative');
+      return this.count;
+    }
+    @logged same(): Local { return this; }
+  }
+  class Child extends Local { tag = n; }
+  const a = new Child();
+  const b = new Local();
+  trace.push(String(a.same() === a), String(a.add(1)), String(a.add(2)), String(b.add(1)));
+  try { b.add(-10); } catch (e) { trace.push(String(e)); }
+  trace.push('counts:' + a.count + ':' + b.count);
+}
+export function test(): string { run(2); run(4); return trace.join('|'); }
+` });
+});
+
+test('decorated local overrides call super and static wrappers run during class initialization', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function twice(method: (x: number) => number, context: ClassMethodDecoratorContext) {
+  trace.push('apply:' + String(context.name));
+  return function (this: unknown, x: number): number {
+    trace.push('call:' + String(context.name));
+    return 2 * method.call(this, x);
+  };
+}
+class Base { read(x: number): number { return x + 1; } }
+function make(n: number): void {
+  class Local extends Base {
+    static total = n;
+    @twice static put(x: number): number { this.total += x; return this.total; }
+    @twice override read(x: number): number { return super.read(x) + n; }
+    static { trace.push('init:' + this.put(1)); }
+  }
+  trace.push(String(Local.put(2)), String(new Local().read(3)));
+}
+export function run(): string { make(2); make(4); return trace.join('|'); }
+` });
+});
+
 test('local field captures initialize in order before the constructor body', t => {
   matchesNode(t, { 'entry.ts': `
 const trace: string[] = [];
@@ -1108,6 +1185,10 @@ test('decorators, mixins and classes in functions fail closed where they would d
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
   for (const [source, message] of [
+    ['function d(m: () => number) { return function (): number { return m.call(null); }; }\nexport function f(): number { class A { @d m(): number { return 1; } } return new A().m(); }',
+      /call a decorated local method with this as receiver/u],
+    ['function d(m: (x?: number) => number) { return function (this: unknown, ...args: [number?]): number { return m.apply(this, args); }; }\nexport function f(): number { class A { @d m(x?: number): number { return x ?? 1; } } return new A().m(); }',
+      /a replaced local method needs fixed, required parameters/u],
     ['function d(v: unknown, c: ClassDecoratorContext) { String(v); }\nexport function f(): number { @d class A { x = 1; } return new A().x; }',
       /cannot use the target/u],
     ['function d(v: unknown, c: ClassDecoratorContext) { return class {}; }\nexport function f(): number { @d class A {} return 1; }',

@@ -38,11 +38,13 @@ A namespace reads live bindings. These forms preserve the difference between rea
 - `const m = await import('./module.js')`, then members `m.name` (read live, as from a static `import * as m`).
 - `const { a, b: c, default: d } = await import('./module.js')` captures the values at that point, including mutable exports.
 - `(await import('./module.js')).name` and `(await import('./module.js')).f(args)` wait for the import before reading the member or evaluating arguments.
-- A local `const pending = import('./module.js')` can be awaited repeatedly. Both `pending.then(m => m.name)` and a direct `.then()` on the import can use the namespace in a callback.
-- `const [a, b] = await Promise.all([import('./a.js'), pending])` waits for a literal list of ES module imports or stored import promises. Reusing a promise preserves namespace identity.
+- A local `const pending = import('./module.js')` can be awaited repeatedly. A local `const` alias and `Promise.resolve(pending)` keep the same promise. Strict equality distinguishes them from a fresh import promise. Both `pending.then(m => m.name)` and a direct `.then()` on the import can use the namespace in a callback.
+- A compatible type annotation leaves the namespace tied to its original module. For example, if `other` has matching exports, `const q: Promise<typeof other> = pending` still reads the exports of `./module.js` when awaited. This also applies to typed callback parameters, namespace aliases and `Promise.all` bindings.
+- `pending.then()`, `pending.then(m => m)` and `pending.finally(callback)` create new promises that retain the namespace on fulfillment. An async cleanup delays the next reaction. Throwing or returning a rejected promise from cleanup rejects the new promise and leaves the original one unchanged. A synchronous `.catch` handler can log and rethrow.
+- `const [a, n, b] = await Promise.all([import('./a.js'), compute(), pending])` accepts a fixed list of ES module imports, stored import promises, ordinary promises and values. The inputs start in source order. The namespace bindings stay live and ordinary results bind in input order. A rejection can end the wait before an import finishes. You can still await a stored import afterward.
 - `await import('./module.js');` as a statement.
 
-Conversion fails for runtime specifiers, escaping import promises, mixed import groups, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
+Conversion fails for runtime specifiers, escaping import promises, spread elements in import groups, recovery callbacks that replace a namespace, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. Import groups require an immediately awaited array literal passed to `Promise.all` and a `const` array binding. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
 
 ### Top-level await
 

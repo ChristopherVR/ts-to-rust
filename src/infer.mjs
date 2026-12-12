@@ -1749,6 +1749,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const optionalNumeric = facts => facts.includes('undefined')
     && facts.every(fact => fact === 'number' || fact === 'undefined');
   const nanOperands = new Set();
+  const mixedIndexKeys = new Set();
   // `if` statements without `else` whose condition is always true.
   const alwaysTaken = new Set();
   // Element reads of `undefined` or `null` (see the ElementAccessExpression case): which one.
@@ -3208,11 +3209,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         // Compiled arrays and strings have no named "undefined" property.
         // Use a non-index for a missing numeric key, preserving evaluation of
         // both receiver and key. Dictionaries and writes need their real keys.
-        const missingIndex = inferredIndex.includes('undefined') && !model.inBounds(node)
-          && inferredIndex.every(fact => fact === 'number' || fact === 'undefined')
+        const mixedKey = inferredIndex.includes('number') && inferredIndex.some(textFact);
+        const missingIndex = (mixedKey || inferredIndex.includes('undefined')) && !model.inBounds(node)
+          && inferredIndex.every(fact => fact === 'number' || fact === 'undefined' || mixedKey && textFact(fact))
           && object.length && object.every(fact => fact.startsWith('array:') || textFact(fact)
             || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4))) && !writes(node);
-        if (missingIndex) nanOperands.add(nodeId(node.argumentExpression) + sfx(node, context));
+        if (missingIndex) (mixedKey ? mixedIndexKeys : nanOperands).add(nodeId(node.argumentExpression) + sfx(node, context));
         const index = missingIndex || inferredIndex.includes('undefined') && model.inBounds(node)
           ? ['number'] : inferredIndex;
         // A read of an element of `undefined` (or `null`) always throws a TypeError: it gives no
@@ -4497,22 +4499,24 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       // A reader can store several kinds of input in the same field. Only
       // the receivers that implement a method contribute to its result.
       const stringMethod = key === 'charCodeAt' || key === 'substring';
+      const stringify = key === 'toString';
       const window = key === 'slice' || key === 'subarray';
       const byteView = fact => fact === 'lib:Uint8Array' || fact === 'lib:Buffer';
       const needle = ['indexOf', 'lastIndexOf', 'includes'].includes(key) && node.arguments.length === 1
         && receiver.some(textFact) && receiver.some(f => byteView(f) || f.startsWith('array:'))
         && !ts.isSpreadElement(node.arguments[0]) && typeOf(node.arguments[0], context);
       const search = needle && needle.length > 0 && needle.every(textFact);
-      if ((window || stringMethod || search) && !node.questionDotToken && !callee.questionDotToken
-          && node.arguments.length <= (key === 'charCodeAt' ? 1 : 2) && !node.arguments.some(ts.isSpreadElement)
+      if ((window || stringMethod || search || stringify) && !node.questionDotToken && !callee.questionDotToken
+          && node.arguments.length <= (stringify ? 3 : key === 'charCodeAt' ? 1 : 2) && !node.arguments.some(ts.isSpreadElement)
           && new Set(receiver).size > 1
           && receiver.every(fact => byteView(fact) || fact.startsWith('array:') || textFact(fact) || isEmpty(fact))
-          && (search || stringMethod ? receiver.some(textFact) : key === 'slice' ? receiver.some(f => !isEmpty(f)) : receiver.some(byteView))) {
+          && (search || stringMethod ? receiver.some(textFact) : key === 'slice' || stringify ? receiver.some(f => !isEmpty(f)) : receiver.some(byteView))) {
         const id = nodeId(node) + sfx(node, context);
         const input = slot('reader-input:' + id, 'reader receiver');
         add(input, receiver.filter(fact => !isEmpty(fact)));
         const bounds = search ? [needle] : node.arguments.map(arg => typeOf(arg, context));
         readerCalls.set(id, { input, receiver, key, bounds, search });
+        if (stringify) return ['string'];
         if (search) return [key === 'includes' ? 'boolean' : 'number'];
         if (stringMethod) return [key === 'charCodeAt' ? 'number' : 'string'];
         if (key === 'subarray') return receiver.filter(byteView);
@@ -4585,18 +4589,19 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (argument.some(isEmpty)) convertedKeys.add(nodeId(node.arguments[0]) + sfx(node, context));
         return checkerFacts(node);
       }
-      if (librariesOf(receiver).length && receiver.every(fact => fact.startsWith('lib:'))) {
+      const nullableSet = key === 'set' && ts.isIdentifier(callee.expression) && ts.isExpressionStatement(node.parent)
+        && !node.questionDotToken && !callee.questionDotToken
+        && receiver.some(isEmpty) && receiver.every(fact => isEmpty(fact) || fact.startsWith('lib:') && TYPED_ARRAY_NAMES.includes(fact.slice(4)));
+      if (librariesOf(receiver).length && (nullableSet || receiver.every(fact => fact.startsWith('lib:')))) {
         const argumentFacts = node.arguments.map(argument => typeOf(argument, context));
         if (key === 'set' && librariesOf(receiver).every(name => TYPED_ARRAY_NAMES.includes(name)) && argumentFacts[0]) {
           const facts = argumentFacts[0];
-          const offset = node.arguments[1] && strip(node.arguments[1]);
           const targets = [...new Set(librariesOf(receiver))];
-          // The source copy must not precede an offset that can mutate it.
-          if (targets.length === 1 && node.arguments.length <= 2 && !ts.isSpreadElement(node.arguments[0])
-              && (!offset || ts.isNumericLiteral(offset) || ts.isIdentifier(offset))
+          if (targets.length === 1 && node.arguments.length <= 2 && !node.arguments.some(ts.isSpreadElement)
+              && (!node.arguments[1] || argumentFacts[1].every(fact => fact === 'number'))
               && (facts.some(textFact) || facts.some(isEmpty)) && facts.every(fact => textFact(fact) || isEmpty(fact) || fact.startsWith('array:')
                 || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) {
-            copyInputs.set(nodeId(node) + sfx(node, context), { facts, typed: targets[0], set: true });
+            copyInputs.set(nodeId(node) + sfx(node, context), { facts, typed: targets[0], set: true, missing: receiver.filter(isEmpty) });
           } else if (facts.some(isEmpty)) assertedArguments.add(nodeId(node.arguments[0]) + sfx(node, context));
         }
         node.arguments.forEach((argument, index) => collectionUse(argument, argumentFacts[index], context));
@@ -5212,6 +5217,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     narrowedReads.clear();
     narrowedArrays.clear();
     nanOperands.clear();
+    mixedIndexKeys.clear();
     alwaysTaken.clear();
     nothingReads.clear();
     failedConditions.clear();
@@ -6343,6 +6349,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // Whether the receiver of a property or element access may be `null` or `undefined` (in
     // some copy): JavaScript throws a TypeError there.
     mayBeEmpty: node => (receivers.get(node) ?? []).some(isEmpty),
+    isMixedIndexKey: (node, s = '') => mixedIndexKeys.has(nodeId(node) + s),
     isNanOperand: (node, s = '') => nanOperands.has(nodeId(node) + s),
     isAlwaysTaken: (node, s = '') => alwaysTaken.has(nodeId(node) + s),
     nothingRead: (node, s = '') => nothingReads.get(nodeId(node) + s),
@@ -6597,7 +6604,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     sharedAllocation: (node, s = '') => wrappers.get(sharedKindOf(sharing.allocations.get(nodeId(node) + s)?.facts)),
     sharedUse: (node, s = '') => wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip(node)) + s))),
     copyInput(node, s, classRef) {
-      const { facts, typed, set, codes } = copyInputs.get(nodeId(node) + s) ?? {};
+      const { facts, typed, set, codes, missing } = copyInputs.get(nodeId(node) + s) ?? {};
       if (!facts?.length) return;
       const empty = facts.filter(isEmpty).sort();
       const text = facts.some(textFact);
@@ -6617,7 +6624,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const item = !wrapper && arrays.length && resultFor(Number(arrays[0].slice(6)), classRef);
       if (item?.error) return;
       const array = arrays.length ? wrapper ? classRef(wrapper) : 'Array<' + item.text + '>' : undefined;
-      return { typed, set, codes, empty, text, number, boolean, views, array, convert, shared: !!wrapper,
+      return { typed, set, codes, empty, text, number, boolean, views, array, convert, shared: !!wrapper, missing,
+        passTarget: set && node.arguments.length === 2 && ts.isIdentifier(strip(node.expression).expression),
         offset: set && empty.length > 0 && node.arguments.length === 2, encoding: !typed && node.arguments.length === 2 };
     },
     mixedArrayRead(node, s, classRef) {
