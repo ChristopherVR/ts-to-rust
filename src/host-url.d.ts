@@ -2,7 +2,7 @@
 // a program whose libraries do not declare them (without the DOM library). Only what compiled
 // code supports is declared.
 
-type BlobPart = string | ArrayBuffer | Uint8Array<ArrayBuffer> | Blob;
+type BlobPart = string | ArrayBuffer | Uint8Array<ArrayBuffer> | DataView<ArrayBuffer> | Blob;
 
 interface BlobPropertyBag {
   endings?: 'native' | 'transparent';

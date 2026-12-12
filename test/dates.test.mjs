@@ -528,6 +528,54 @@ export function checks(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+test('Date format options select runtime zones, styles, clocks, precision and calendars', async t => {
+  await matchesNodeIn(t, `
+function show(t: number, locale: 'fr' | 'en-GB', timeZone: 'America/New_York' | '+05:30',
+    hour12: boolean, fractionalSecondDigits: 1 | 2 | 3,
+    calendar: 'persian' | 'gregory', month: 'long' | '2-digit' | undefined): string {
+  const d = new Date(t);
+  return [d.toLocaleString(locale, { timeZone, dateStyle: hour12 ? 'short' : 'long', timeStyle: 'short', hour12 }),
+    d.toLocaleDateString('en', { timeZone: 'UTC', calendar, year: 'numeric', month, day: '2-digit' }),
+    d.toLocaleTimeString('en', { timeZone, hour: '2-digit', minute: 'numeric', second: '2-digit',
+      fractionalSecondDigits, hour12 })].join('|');
+}
+export function choices(): string {
+  const out: string[] = [];
+  for (const t of [Date.UTC(2024, 2, 10, 6, 59, 59, 987), Date.UTC(2024, 2, 10, 7, 0, 0, 123), NaN]) {
+    out.push(show(t, 'fr', 'America/New_York', false, 1, 'persian', 'long'),
+      show(t, 'en-GB', '+05:30', true, 2, 'gregory', '2-digit'),
+      show(t, 'en-GB', 'America/New_York', true, 3, 'gregory', undefined));
+  }
+  return out.join('/');
+}`, [{ TZ: 'UTC' }]);
+});
+
+test('Date option expressions run in order even for invalid dates and invalid zone choices', async t => {
+  await matchesNodeIn(t, `
+const log: string[] = [];
+function tag(): 'en-GB' | 'bad_tag' { log.push('locale'); return 'en-GB'; }
+function zone(bad: boolean): 'UTC' | 'Asia/Unknown' { log.push('zone'); return bad ? 'Asia/Unknown' : 'UTC'; }
+function style(d: Date): 'short' | 'long' {
+  log.push('style');
+  if (d.getTime() === 0) d.setTime(86400000);
+  return 'long';
+}
+function format(t: number, bad: boolean): string {
+  const d = new Date(t);
+  try { return d.toLocaleDateString(tag(), { timeZone: zone(bad), dateStyle: style(d) }); }
+  catch (e) { return (e instanceof RangeError ? 'range:' : 'other:') + String(e); }
+}
+function conflict(t: number, year: 'numeric' | undefined): string {
+  const d = new Date(t);
+  try { return d.toLocaleDateString('en', { dateStyle: 'medium', year, timeZone: 'UTC' }); }
+  catch (e) { return (e instanceof TypeError ? 'type:' : 'other:') + String(e); }
+}
+export function checks(): string {
+  return [format(0, false), format(0, true), format(NaN, true), log.join(','),
+    conflict(0, undefined), conflict(0, 'numeric'), conflict(NaN, 'numeric')].join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
@@ -546,7 +594,7 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['SystemV zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "SystemV/PST8" }); }', /SystemV|Invalid Date locale options/u],
     ['regional name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Tokyo", timeZoneName: "long" }); }', /time zone names require/u],
     ['numeric zero name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+00:00", timeStyle: "full" }); }', /time zone names require/u],
-    ['dynamic hour', 'export function f(d: Date, b: boolean): string { return d.toLocaleString("en-GB", { hour12: b }); }', /literal values/u],
+    ['unbounded time zone', 'export function f(d: Date, zone: string): string { return d.toLocaleString("en-GB", { timeZone: zone }); }', /literal values/u],
     ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
     ['invalid month', 'export function f(d: Date): string { return d.toLocaleString("en-US", { month: "bad" as "long" }); }', /Invalid Date locale options/u],
     ['invalid period', 'export function f(d: Date): string { return d.toLocaleString("en", { dayPeriod: "bad" as "long" }); }', /Invalid Date locale options/u],

@@ -1070,6 +1070,14 @@ export function createHost(ctx) {
     const capture = ir => {
       if (ir.kind === 'variable') return ir;
       if (ir.kind === 'bytesubarray') return { ...ir, input: capture(ir.input), args: ir.args.map(bind) };
+      if (ir.kind === 'dataview') return { ...ir, input: capture(ir.input) };
+      if (ir.kind === 'bytewindow') {
+        // The DataView constructor checks bounds now. Retain the validated
+        // window dimensions, so later arguments can still write the backing bytes.
+        const window = { ...ir, input: capture(ir.input), offset: bind(ir.offset) };
+        if (ir.length) window.length = bind(ir.length);
+        return { ...window, length: bind({ kind: 'bytelength', input: window }) };
+      }
       if (ir.kind === 'byteview') return { ...ir, input: capture(ir.input) };
       return bind(ir);
     };
@@ -1080,8 +1088,11 @@ export function createHost(ctx) {
       const members = ctx.unionOf(item.type);
       if (options) {
         if (item.type === 'text') return host('blob.fromText', [item.ir, native], buffer).ir;
+        if (item.type === 'dataview' || item.type === 'typed<view>') {
+          return host('blob.fromView', [ctx.coerce(item, 'dataview', node)], buffer).ir;
+        }
         if (item.type === 'host<buffer>') return host('blob.fromBytes', [copyBuffer(item).ir], buffer).ir;
-        if (!members) fail(node, 'Blob parts must be strings, byte arrays, ArrayBuffers, Buffers or Blobs');
+        if (!members) fail(node, 'Blob parts must be strings, byte arrays, DataViews, ArrayBuffers, Buffers or Blobs');
         const variants = members.map(type => part({ type, ir: { kind: 'union', op: 'get', type, value: item.ir } }, node));
         return variants.reduceRight((no, yes, index) => ({ kind: 'conditional', yes, no,
           test: { kind: 'union', op: 'is', type: members[index], value: item.ir } }));

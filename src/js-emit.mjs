@@ -1810,6 +1810,63 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     return arrayLikeHelpers.get(key).name;
   }
 
+  // Validate the actual chunks before handing the narrowed list to the host.
+  // With inferred totalLength Node reads every length before checking types.
+  function concatHelper(node, spec, typed) {
+    const module = moduleOf(node);
+    const input = typed(spec.item, node, 'Buffer.concat element');
+    const key = JSON.stringify([module.file, 'concat', input, spec.length, spec.wrapper]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrConcat' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      for (const global of ['Buffer', 'Uint8Array', 'TypeError', 'String']) {
+        if (checker.resolveName(global, module.source, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === module.source) {
+          jsFail(node, global + ' is shadowed in Buffer.concat');
+        }
+      }
+      const checked = spec.views.join(' | ');
+      const length = spec.length ? ', total: number | undefined' : '';
+      const param = spec.wrapper ? `chunks: ${spec.wrapper}` : `list: Array<${input}>`;
+      let code = `function ${name}(${param}${length}): Buffer {\n`;
+      if (spec.wrapper) code += '  const list = chunks.items.slice();\n';
+      if (spec.bytesOnly) {
+        code += '  return Buffer.concat(list, total);\n}\n';
+        arrayLikeHelpers.set(key, { module, name, text: code });
+        return name;
+      }
+      if (spec.empty.length) {
+        code += '  ' + (spec.length ? 'if (total === undefined) ' : '') + 'for (const part of list) {\n';
+        for (const base of spec.empty) {
+          code += `    if (part === ${base}) throw new TypeError("Cannot read properties of ${base} (reading 'length')");\n`;
+        }
+        code += '  }\n';
+      }
+      code += `  const valid: Array<${checked}> = [];
+  let index = 0;
+  for (const part of list) {
+    const message = 'The "list[' + String(index) + ']" argument must be an instance of Buffer or Uint8Array. Received ';
+`;
+      for (const base of spec.empty) code += `    if (part === ${base}) throw new TypeError(message + "${base}");\n`;
+      if (spec.text) code += `    if (typeof part === "string") {
+      const short = part.length > 28 ? part.slice(0, 25) + "..." : part;
+      const quoted = short.includes("'") ? '"' + short.replaceAll('"', '\\\\"') + '"' : "'" + short + "'";
+      throw new TypeError(message + "type string (" + quoted + ")");
+    }
+`;
+      if (spec.number) code += `    if (typeof part === "number") throw new TypeError(message + "type number (" + (Object.is(part, -0) ? "-0" : String(part)) + ")");\n`;
+      if (spec.boolean) code += `    if (typeof part === "boolean") throw new TypeError(message + "type boolean (" + String(part) + ")");\n`;
+      const branches = spec.views.map(view => view === 'Buffer' ? 'Buffer.isBuffer(part!)' : 'part! instanceof Uint8Array');
+      code += '    ' + branches.map(test => `if (${test}) valid.push(part!);`).join(' else ');
+      if (spec.array) code += ' else throw new TypeError(message + "an instance of Array");';
+      code += `
+    index++;
+  }
+  return Buffer.concat(valid${spec.length ? ', total' : ''});
+}\n`;
+      arrayLikeHelpers.set(key, { module, name, text: code });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   // Convert non-byte parts only after all parts and the options have
   // evaluated. An option expression can still change a shared source.
   function blobHelper(node, parts, options, typed) {
@@ -2485,6 +2542,17 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         return;
       }
       if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
+        const concat = ts.isCallExpression(node) && types.concatInput(node, env.s, classRef);
+        if (concat) {
+          edits.push({ pos: node.expression.getStart(source), end: node.expression.end, text: concatHelper(node, concat, typed) });
+          const [list, limit] = node.arguments;
+          if (concat.wrapper) mixedReceivers.add(list);
+          for (const argument of node.arguments) visit(argument);
+          if (!concat.wrapper && (!limit || ts.isIdentifier(strip(limit)) || ts.isNumericLiteral(strip(limit)))) {
+            edits.push({ pos: list.end, end: list.end, text: '.slice()', after: true });
+          }
+          return;
+        }
         const input = types.copyInput(node, env.s, classRef);
         if (input?.codes) {
           const list = node.arguments[1];
@@ -3160,6 +3228,12 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ', ', after: true });
         visit(target.argumentExpression);
         edits.push({ pos: target.argumentExpression.end, end: node.end, text: `, ${delta}, ${ts.isPrefixUnaryExpression(node)})`, after: true });
+        return;
+      }
+      const copy = ts.isForInStatement(node) && types.instanceCopy(node, env.s);
+      if (copy) {
+        const assignments = copy.fields.map(key => `${copy.target.text}.${key} = this.${key};`);
+        edits.push({ pos: node.getStart(source), end: node.end, text: '{ ' + assignments.join(' ') + ' }' });
         return;
       }
       // `for (var k in a) o[k] = a[k];` over records: `o = { ...o, ...a };`.

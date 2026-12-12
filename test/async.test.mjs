@@ -1792,7 +1792,76 @@ export async function nullable(): Promise<string> {
 `, ['direct', 'nullable']);
 });
 
+test('mixed then getters retain shared DataView storage, identity and job order', async t => {
+  await compare(t, LOG + `
+type Choice = ((ok: (n: number) => void) => void) | number[] | DataView;
+class Source {
+  mode = 0;
+  constructor(public view: DataView, public log: Log) {}
+  get then(): Choice {
+    this.log.put('get' + this.mode);
+    if (this.mode === 1) return [7];
+    if (this.mode === 2) return ok => { this.log.put('run'); ok(this.view.getUint16(0)); };
+    return this.view;
+  }
+}
+function update(view: DataView): number {
+  view.setUint8(1, 9);
+  return 3;
+}
+function offset(view: DataView): number {
+  view.setUint8(1, 10);
+  return 0;
+}
+function replace(source: Source): number {
+  source.view = new DataView(new ArrayBuffer(4));
+  return 23;
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const view = new DataView(new ArrayBuffer(4));
+  const source = new Source(view, log);
+  const saved = source.then;
+  const plain = Promise.resolve<Source | number>(source);
+  log.put('alias' + (saved === source.then));
+  source.mode = 1;
+  const other = source.then;
+  log.put('array' + Array.isArray(other));
+  source.mode = 2;
+  const task = Promise.resolve<Source | number>(source);
+  if (saved instanceof DataView) {
+    log.put('size' + saved.byteLength);
+    saved.setUint8(0, update(view));
+    log.put('read' + view.getUint16(0));
+    log.put('changed' + saved.getUint16(offset(view)));
+    try { saved.setUint32(2, 100); } catch (e) { log.put('range' + (e instanceof RangeError)); }
+  }
+  queueMicrotask(() => log.put('tick'));
+  log.put('plain' + ((await plain) === source));
+  const value = await task;
+  if (typeof value === 'number') log.put('number' + value);
+  view.setUint16(0, 42, true);
+  if (saved instanceof DataView) log.put('later' + saved.getUint16(0, true));
+  source.view.setUint8(0, replace(source));
+  source.mode = 0;
+  log.put('old' + view.getUint8(0));
+  log.put('new' + source.view.getUint8(0));
+  log.put('changed' + (saved !== source.then));
+  return log.text;
+}
+`, ['run']);
+});
+
 test('mixed then getters reject direct reads of unrepresentable combinations', t => {
+  rejects(t, `
+    class Source {
+      get then(): ((ok: (n: number) => void) => void) | DataView {
+        const bytes = new Uint8Array(8);
+        return new DataView(bytes.buffer, 1, 2);
+      }
+    }
+    export function run(): boolean { return new Source().then instanceof DataView; }
+  `, /shared DataView needs a fresh whole ArrayBuffer/);
   rejects(t, `
     type One = (ok: (n: bigint) => void) => void;
     type Two = (ok: (s: string) => void) => void;
@@ -1803,7 +1872,7 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
   `, /unsupported result type/);
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number[] | DataView {
+      get then(): ((ok: (n: number) => void) => void) | number[] | Promise<number> {
         return [4];
       }
     }
@@ -1811,7 +1880,7 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
   `, /can only be read by promise resolution/);
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | DataView {
+      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | Promise<number> {
         return { id: 4 };
       }
     }

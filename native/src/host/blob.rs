@@ -43,6 +43,10 @@ pub mod __tsr_host_blob {
         create(::std::vec![bytes.into()], &[])
     }
 
+    pub fn from_view(bytes: &[u8]) -> Blob {
+        create(::std::vec![Arc::from(bytes)], &[])
+    }
+
     // @helper host_blob_endings
     pub fn native_endings(value: &[u16]) -> Result<bool, super::__tsr_error::Error> {
         let text = String::from_utf16_lossy(value);

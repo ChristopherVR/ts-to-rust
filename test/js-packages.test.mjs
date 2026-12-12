@@ -2333,6 +2333,38 @@ test('constructor-assigned receiver methods preserve per-instance state', async 
   } }], "import { run } from 'counter'; export function trace(): string { return run(5); }", ['--compile-package', 'counter']);
 });
 
+test('instance copy loops preserve shared fields and skip enumerable methods', async t => {
+  await matchesNode(t, [{ copies: {
+    'package.json': JSON.stringify({ name: 'copies', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Cell() { this.value = 0; }
+      function Box() {
+        this.cell = new Cell();
+        this.values = [];
+        this.label = "initial";
+        this.clone = function() {
+          var other = new Box();
+          for (var key in this) {
+            if (typeof this[key] !== "function") other[key] = this[key];
+          }
+          return other;
+        };
+      }
+      Box.prototype.describe = function() { return this.label + this.cell.value; };
+      exports.run = function() {
+        var first = new Box();
+        first.label = "source";
+        var second = first.clone();
+        second.cell.value = 9;
+        second.values.push(3);
+        var before = second.describe();
+        second.label = "copy";
+        return before + ":" + first.describe() + ":" + second.clone().describe() + ":" + first.values.length;
+      };`,
+  } }], "import { run } from 'copies'; export function main(): string { return run(); }", ['--compile-package', 'copies']);
+});
+
 test('constructor method lowering rejects captures and early reads', t => {
   for (const [prefix, body] of [
     ['var initial = 1;', 'return this.n + initial;'],
@@ -4074,6 +4106,70 @@ test('optional numeric indexes preserve missing reads, nested lookups and index 
       return [run(), run(0), run(1), run(2), run(9), run(-1), run(0.5), run(NaN)].join('|');
     }
   `, ['--compile-package', 'tables']);
+});
+
+test('Buffer.concat checks mixed chunks in Node order with and without a length', async t => {
+  await matchesNode(t, [{ chunks: {
+    'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Chunks() { this.items = []; }
+      Chunks.prototype.join = function(limit) {
+        try { return Buffer.concat(this.items, limit).toString("hex"); }
+        catch (e) { return e.name + ":" + e.message; }
+      };
+      exports.run = function() {
+        var c = new Chunks(), d = new Chunks();
+        c.items.push(-0);
+        d.items.push(true);
+        var b = new Chunks();
+        b.items.push([1, 2]);
+        var a = new Chunks();
+        a.items.push(Buffer.from("a"));
+        a.items.push(new Uint8Array([98]));
+        var valid = a.join(3);
+        a.items.push("can't");
+        var invalid = a.join(undefined);
+        a.items.push(null);
+        return c.join(1) + d.join(1) + b.join(2) + "/" + valid + "/" + invalid + "/" + a.join(undefined) + "/" + a.join(0);
+      };`,
+  } }], "import { run } from 'chunks'; export function main(): string { return run(); }", ['--compile-package', 'chunks']);
+});
+
+test('Buffer.concat uses a mutated homogeneous list after the length argument', async t => {
+  await matchesNode(t, [{ pieces: {
+    'package.json': JSON.stringify({ name: 'pieces', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function append(list) { list.push(Buffer.from("b")); return list.length; }
+      exports.run = function() {
+        var parts = [Buffer.from("a")];
+        return Buffer.concat(parts, append(parts)).toString("hex");
+      };`,
+  } }], "import { run } from 'pieces'; export function main(): string { return run(); }", ['--compile-package', 'pieces']);
+});
+
+test('Buffer.concat validates shared lists after totalLength runs', async t => {
+  await matchesNode(t, [{ pieces: {
+    'package.json': JSON.stringify({ name: 'pieces', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function append(list) {
+        list.push(new Uint8Array([66]));
+        return 2;
+      }
+      function read(list) {
+        try { return Buffer.concat(list).toString("hex"); }
+        catch (error) { return error.name + ":" + error.message; }
+      }
+      exports.run = function() {
+        var parts = [new Uint8Array([65])];
+        var first = Buffer.concat(parts, append(parts)).toString("hex");
+        var second = read(parts);
+        parts.push("not bytes");
+        return first + ":" + second + ":" + read(parts);
+      };`,
+  } }], "import { run } from 'pieces'; export function main(): string { return run(); }", ['--compile-package', 'pieces']);
 });
 
 test('package Blob snapshots views and exposes independent binary results', async t => {

@@ -51,9 +51,19 @@ Here `'zz-ZZ'` is well-formed but unavailable, so the fallback determines the fo
 
 The compiler accepts locales available to its Node.js installation when the runtime can represent the resolved format. This includes regional and script variants such as `fr-CA`, `es-MX`, `sr-Cyrl-RS` and `sr-Latn-RS`. To override a locale's default calendar, request `calendar: 'gregory'` or add `-u-ca-gregory` to the locale.
 
-These methods use the host time zone by default. A literal `timeZone` selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
+These methods use the host time zone by default. A `timeZone` option selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
 
-Pass an object literal with literal values to customize the output. The compiler uses `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation. It checks the pattern against ICU samples covering every month, weekday and hour, both eras and the Date limits. A mismatch fails at conversion. Generated Rust fills in those fields at run time. Recompiling with a different version of ICU can change the formatting.
+Pass an object literal to customize the output. Its properties can use literals, expressions with a finite union of literal values, and a boolean for `hour12`. Local names also work as shorthand properties. An optional value of `undefined` leaves the option unset.
+
+```ts
+function show(d: Date, timeZone: 'America/New_York' | '+05:30', hour12: boolean) {
+  return d.toLocaleString('en-GB', {
+    timeZone, hour12, timeStyle: 'short', dateStyle: hour12 ? 'short' : 'long',
+  });
+}
+```
+
+The compiler uses `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation for each combination. It checks each pattern against ICU samples covering every month, weekday and hour, both eras and the Date limits. A mismatch fails at conversion. More independent choices can increase compilation time and the size of the generated Rust. At run time, the program evaluates the locale and option expressions once, in source order, then selects the format. Recompiling with a different version of ICU can change the formatting.
 
 - Use `dateStyle` or `timeStyle` for a preset. Only `toLocaleString` accepts both styles.
 - Use the locale's default digits or request a decimal numbering system with `numberingSystem` or a Unicode locale extension such as `'hi-IN-u-nu-deva'`. The compiler reads the ten digits from ICU. They apply to numeric fields, fractional seconds and numeric time zone offsets. For example, `numberingSystem: 'latn'` selects Latin digits while preserving Arabic month names in `'ar-EG'`.
@@ -65,7 +75,7 @@ Pass an object literal with literal values to customize the output. The compiler
 - Use `timeZoneName: 'shortOffset'` or `'longOffset'` with any supported zone, including the host zone. The label reflects the offset at the instant being formatted, including daylight saving changes and historical offsets with seconds. Node supplies prefixes, signs, separators and suffixes. Finnish uses a period between hours and minutes. Persian puts the zone name after the number.
 - Other zone names and `timeStyle: 'long'` or `'full'` require `timeZone: 'UTC'` or a nonzero fixed offset. For example, Node can change the name of `'+00:00'` from a numeric label to “Greenwich Mean Time” depending on the year.
 
-Invalid settings, including a preset combined with individual fields, fail at conversion. This means a runtime `try` block cannot catch these errors.
+Invalid literal settings fail at conversion. With runtime option choices, an invalid selection raises the same catchable error as Node, such as a `RangeError` for an unknown zone or a `TypeError` for combining a date preset with individual fields. An invalid Date still evaluates all option expressions and returns `'Invalid Date'` without validating the selected settings.
 
 | Call on `const d = new Date(0)` | Result |
 | --- | --- |
@@ -165,6 +175,6 @@ Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse
 
 ## Not supported yet
 
-Locale methods reject omitted locales, unrestricted `string` inputs, lists without a guaranteed available locale, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject omitted locales, unrestricted `string` inputs, lists without a guaranteed available locale, options objects passed by reference and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.

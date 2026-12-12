@@ -5524,6 +5524,12 @@ function createHost(ctx) {
     const capture = (ir2) => {
       if (ir2.kind === "variable") return ir2;
       if (ir2.kind === "bytesubarray") return { ...ir2, input: capture(ir2.input), args: ir2.args.map(bind) };
+      if (ir2.kind === "dataview") return { ...ir2, input: capture(ir2.input) };
+      if (ir2.kind === "bytewindow") {
+        const window = { ...ir2, input: capture(ir2.input), offset: bind(ir2.offset) };
+        if (ir2.length) window.length = bind(ir2.length);
+        return { ...window, length: bind({ kind: "bytelength", input: window }) };
+      }
       if (ir2.kind === "byteview") return { ...ir2, input: capture(ir2.input) };
       return bind(ir2);
     };
@@ -5534,8 +5540,11 @@ function createHost(ctx) {
       const members = ctx.unionOf(item.type);
       if (options) {
         if (item.type === "text") return host("blob.fromText", [item.ir, native], buffer).ir;
+        if (item.type === "dataview" || item.type === "typed<view>") {
+          return host("blob.fromView", [ctx.coerce(item, "dataview", node)], buffer).ir;
+        }
         if (item.type === "host<buffer>") return host("blob.fromBytes", [copyBuffer(item).ir], buffer).ir;
-        if (!members) fail3(node, "Blob parts must be strings, byte arrays, ArrayBuffers, Buffers or Blobs");
+        if (!members) fail3(node, "Blob parts must be strings, byte arrays, DataViews, ArrayBuffers, Buffers or Blobs");
         const variants = members.map((type) => part({ type, ir: { kind: "union", op: "get", type, value: item.ir } }, node));
         return variants.reduceRight((no, yes, index) => ({
           kind: "conditional",
@@ -6799,6 +6808,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   const settlers = /* @__PURE__ */ new Map();
   const emptyResolutions = /* @__PURE__ */ new Map();
   const copyInputs = /* @__PURE__ */ new Map();
+  const concatInputs = /* @__PURE__ */ new Map();
   const fulfillmentSlot = (node, context) => slot("fulfill:" + nodeId(node) + sfx(node, context), "fulfillment");
   const isAsync = (fn) => fn.modifiers?.some((m) => m.kind === K4.AsyncKeyword);
   const arraySlots = /* @__PURE__ */ new Map();
@@ -7516,6 +7526,54 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   const alwaysTaken = /* @__PURE__ */ new Set();
   const nothingReads = /* @__PURE__ */ new Map();
   const nullishOrs = /* @__PURE__ */ new Set();
+  const instanceCopies = /* @__PURE__ */ new Map();
+  function instanceCopy(loop, context) {
+    if (loop.expression.kind !== K4.ThisKeyword || !typescript_default.isVariableDeclarationList(loop.initializer) || loop.initializer.declarations.length !== 1) return;
+    const [{ name, initializer }] = loop.initializer.declarations;
+    if (!typescript_default.isIdentifier(name) || initializer) return;
+    const symbol = checker.getSymbolAtLocation(name);
+    if (!symbol || symbol.declarations?.length !== 1) return;
+    const single = (body2) => typescript_default.isBlock(body2) ? body2.statements.length === 1 && body2.statements[0] : body2;
+    const guard = single(loop.statement);
+    if (!guard || !typescript_default.isIfStatement(guard) || guard.elseStatement) return;
+    const test = strip2(guard.expression);
+    if (!typescript_default.isBinaryExpression(test) || ![K4.ExclamationEqualsEqualsToken, K4.ExclamationEqualsToken].includes(test.operatorToken.kind) || !typescript_default.isTypeOfExpression(test.left) || !typescript_default.isStringLiteral(test.right) || test.right.text !== "function") return;
+    const keyed = (value) => typescript_default.isElementAccessExpression(value) && !value.questionDotToken && isSymbolAt(strip2(value.argumentExpression), symbol);
+    const source = (value) => keyed(value) && value.expression.kind === K4.ThisKeyword;
+    if (!source(strip2(test.left.expression))) return;
+    const body = single(guard.thenStatement);
+    if (!body || !typescript_default.isExpressionStatement(body)) return;
+    const assignment2 = strip2(body.expression);
+    if (!typescript_default.isBinaryExpression(assignment2) || assignment2.operatorToken.kind !== K4.EqualsToken || !keyed(assignment2.left) || !source(strip2(assignment2.right))) return;
+    const target = assignment2.left.expression;
+    if (!typescript_default.isIdentifier(target) || isSymbolAt(target, symbol)) return;
+    const decl = checker.getSymbolAtLocation(target)?.valueDeclaration;
+    if (!decl || !typescript_default.isVariableDeclaration(decl) || !decl.initializer || !typescript_default.isNewExpression(strip2(decl.initializer)) || decl.end > loop.pos || decl.parent.parent.parent !== loop.parent) return;
+    const fn = typescript_default.findAncestor(loop, isFunctionNode);
+    if (!fn || typescript_default.forEachChild(fn, function outside(child) {
+      if (child === loop) return;
+      return isSymbolAt(child, symbol) || typescript_default.forEachChild(child, outside);
+    })) return;
+    const from = typeOf(loop.expression, context);
+    const into = typeOf(target, context);
+    if (from.length !== 1 || into.length !== 1 || from[0] !== into[0]) return;
+    const [info] = classesOf(from);
+    if (!info || info.base || subclassesOf(info).length || [...info.members.values()].some((m) => m.kind !== "method")) return;
+    const fields = [];
+    for (const key of own.get(info)) {
+      if (info.members.has(key)) continue;
+      if (!definitelyAssigned(info).has(key)) return;
+      const values = read(propertySlot(info, key));
+      const callable = (f) => f.startsWith("fn:") || f.startsWith("ctor:") || f.startsWith("method:");
+      if (values.some(callable)) {
+        if (!values.every(callable)) return;
+      } else {
+        if (collectionFacts(values).length) sharing.aliased.push(collectionFacts(values));
+        fields.push(key);
+      }
+    }
+    return { target, fields };
+  }
   const copyLoops = /* @__PURE__ */ new Map();
   const emptyAnds = /* @__PURE__ */ new Map();
   function copyLoop(statement) {
@@ -9713,6 +9771,12 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       for (const argument of node.arguments) {
         const facts3 = typeOf(argument, context);
         if (buffer !== "isBuffer" || !facts3.includes("lib:Buffer")) collectionUse(argument, facts3, context);
+        if (buffer === "concat" && argument === node.arguments[0] && node.arguments.length <= 2 && !node.arguments.some(typescript_default.isSpreadElement) && facts3.length && facts3.every((fact) => fact.startsWith("array:"))) {
+          const element = arrayElement(facts3);
+          const limit = node.arguments[1] && strip2(node.arguments[1]);
+          if (limit && !typescript_default.isIdentifier(limit) && !typescript_default.isNumericLiteral(limit)) sharing.aliased.push(collectionFacts(facts3));
+          if (element !== void 0) concatInputs.set(nodeId(node) + sfx(node, context), element);
+        }
         if (buffer === "from" && argument === node.arguments[0] && node.arguments.length <= 2 && !node.arguments.some(typescript_default.isSpreadElement)) {
           copyInputs.set(nodeId(node) + sfx(node, context), { facts: facts3 });
         }
@@ -10368,6 +10432,11 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         return;
       case K4.ForInStatement:
       case K4.ForOfStatement: {
+        const instance = typescript_default.isForInStatement(statement) && instanceCopy(statement, context);
+        if (instance) {
+          instanceCopies.set(nodeId(statement) + sfx(statement, context), instance);
+          return;
+        }
         const copy = copyLoop(statement);
         if (copy) {
           const source = typeOf(copy.source, context);
@@ -10526,6 +10595,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     failures.clear();
     emptyResolutions.clear();
     copyInputs.clear();
+    concatInputs.clear();
     receivers.clear();
     definiteReads.clear();
     deadCode.clear();
@@ -10550,6 +10620,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     nullableCalls.clear();
     nullishOrs.clear();
     storedElements.clear();
+    instanceCopies.clear();
     copyLoops.clear();
     emptyAnds.clear();
     uncheckedElements.clear();
@@ -11583,6 +11654,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     nothingRead: (node, s = "") => nothingReads.get(nodeId(node) + s),
     isNullishOr: (node, s = "") => nullishOrs.has(nodeId(node) + s),
     isStoredElement: (node, s = "") => storedElements.has(nodeId(node) + s),
+    instanceCopy: (node, s = "") => instanceCopies.get(nodeId(node) + s),
     isCopyLoop: (node, s = "") => copyLoops.has(nodeId(node) + s),
     copyLoopMayBeEmpty: (node, s = "") => copyLoops.get(nodeId(node) + s) === true,
     emptyAnd: (node, s = "") => emptyAnds.get(nodeId(node) + s),
@@ -11833,6 +11905,27 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     // The handle class a collection literal creates, or a collection use goes through.
     sharedAllocation: (node, s = "") => wrappers.get(sharedKindOf(sharing.allocations.get(nodeId(node) + s)?.facts)),
     sharedUse: (node, s = "") => wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip2(node)) + s))),
+    concatInput(node, s, classRef) {
+      const element = concatInputs.get(nodeId(node) + s);
+      if (element === void 0) return;
+      const facts2 = read(element);
+      const views = [...new Set(librariesOf(facts2))].sort();
+      const wrapper = wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip2(node.arguments[0])) + s)));
+      const bytesOnly = facts2.length === views.length;
+      if (!views.length || bytesOnly && (!wrapper || node.arguments.length !== 2) || !views.every((v) => v === "Buffer" || v === "Uint8Array") || !facts2.every((f) => f.startsWith("lib:") || f.startsWith("array:") || isEmpty(f) || textFact(f) || f === "number" || f === "boolean" || f === "false")) return;
+      return {
+        item: resultFor(element, classRef),
+        bytesOnly,
+        length: node.arguments.length === 2,
+        views,
+        wrapper: wrapper && classRef(wrapper),
+        empty: facts2.filter(isEmpty),
+        text: facts2.some(textFact),
+        array: facts2.some((f) => f.startsWith("array:")),
+        number: facts2.includes("number"),
+        boolean: facts2.includes("boolean") || facts2.includes("false")
+      };
+    },
     copyInput(node, s, classRef) {
       const { facts: facts2, typed, set, codes, missing } = copyInputs.get(nodeId(node) + s) ?? {};
       if (!facts2?.length) return;
@@ -13581,6 +13674,67 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     }
     return arrayLikeHelpers.get(key).name;
   }
+  function concatHelper(node, spec, typed2) {
+    const module = moduleOf(node);
+    const input = typed2(spec.item, node, "Buffer.concat element");
+    const key = JSON.stringify([module.file, "concat", input, spec.length, spec.wrapper]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = "tsrConcat" + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += "_";
+      for (const global of ["Buffer", "Uint8Array", "TypeError", "String"]) {
+        if (checker.resolveName(global, module.source, typescript_default.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === module.source) {
+          jsFail(node, global + " is shadowed in Buffer.concat");
+        }
+      }
+      const checked = spec.views.join(" | ");
+      const length = spec.length ? ", total: number | undefined" : "";
+      const param = spec.wrapper ? `chunks: ${spec.wrapper}` : `list: Array<${input}>`;
+      let code = `function ${name}(${param}${length}): Buffer {
+`;
+      if (spec.wrapper) code += "  const list = chunks.items.slice();\n";
+      if (spec.bytesOnly) {
+        code += "  return Buffer.concat(list, total);\n}\n";
+        arrayLikeHelpers.set(key, { module, name, text: code });
+        return name;
+      }
+      if (spec.empty.length) {
+        code += "  " + (spec.length ? "if (total === undefined) " : "") + "for (const part of list) {\n";
+        for (const base of spec.empty) {
+          code += `    if (part === ${base}) throw new TypeError("Cannot read properties of ${base} (reading 'length')");
+`;
+        }
+        code += "  }\n";
+      }
+      code += `  const valid: Array<${checked}> = [];
+  let index = 0;
+  for (const part of list) {
+    const message = 'The "list[' + String(index) + ']" argument must be an instance of Buffer or Uint8Array. Received ';
+`;
+      for (const base of spec.empty) code += `    if (part === ${base}) throw new TypeError(message + "${base}");
+`;
+      if (spec.text) code += `    if (typeof part === "string") {
+      const short = part.length > 28 ? part.slice(0, 25) + "..." : part;
+      const quoted = short.includes("'") ? '"' + short.replaceAll('"', '\\\\"') + '"' : "'" + short + "'";
+      throw new TypeError(message + "type string (" + quoted + ")");
+    }
+`;
+      if (spec.number) code += `    if (typeof part === "number") throw new TypeError(message + "type number (" + (Object.is(part, -0) ? "-0" : String(part)) + ")");
+`;
+      if (spec.boolean) code += `    if (typeof part === "boolean") throw new TypeError(message + "type boolean (" + String(part) + ")");
+`;
+      const branches = spec.views.map((view) => view === "Buffer" ? "Buffer.isBuffer(part!)" : "part! instanceof Uint8Array");
+      code += "    " + branches.map((test) => `if (${test}) valid.push(part!);`).join(" else ");
+      if (spec.array) code += ' else throw new TypeError(message + "an instance of Array");';
+      code += `
+    index++;
+  }
+  return Buffer.concat(valid${spec.length ? ", total" : ""});
+}
+`;
+      arrayLikeHelpers.set(key, { module, name, text: code });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function blobHelper(node, parts, options, typed2) {
     const module = moduleOf(node);
     const key = JSON.stringify([module.file, "blob", parts, options]);
@@ -14267,6 +14421,17 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
         return;
       }
       if (typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node)) {
+        const concat = typescript_default.isCallExpression(node) && types.concatInput(node, env.s, classRef);
+        if (concat) {
+          edits.push({ pos: node.expression.getStart(source), end: node.expression.end, text: concatHelper(node, concat, typed2) });
+          const [list, limit] = node.arguments;
+          if (concat.wrapper) mixedReceivers.add(list);
+          for (const argument of node.arguments) visit(argument);
+          if (!concat.wrapper && (!limit || typescript_default.isIdentifier(strip2(limit)) || typescript_default.isNumericLiteral(strip2(limit)))) {
+            edits.push({ pos: list.end, end: list.end, text: ".slice()", after: true });
+          }
+          return;
+        }
         const input = types.copyInput(node, env.s, classRef);
         if (input?.codes) {
           const list = node.arguments[1];
@@ -14858,6 +15023,12 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
         edits.push({ pos: target.argumentExpression.end, end: node.end, text: `, ${delta}, ${typescript_default.isPrefixUnaryExpression(node)})`, after: true });
         return;
       }
+      const copy = typescript_default.isForInStatement(node) && types.instanceCopy(node, env.s);
+      if (copy) {
+        const assignments = copy.fields.map((key) => `${copy.target.text}.${key} = this.${key};`);
+        edits.push({ pos: node.getStart(source), end: node.end, text: "{ " + assignments.join(" ") + " }" });
+        return;
+      }
       if (typescript_default.isForInStatement(node) && types.isCopyLoop(node, env.s)) {
         const { target, source: from } = types.copyLoop(node);
         const guard2 = types.copyLoopMayBeEmpty(node, env.s) ? `if (${from.text}) ` : "";
@@ -15111,9 +15282,9 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
         const plainReceiver = receiver && (receiver.kind === K5.ThisKeyword || typescript_default.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)));
         if (!typescript_default.isIdentifier(operand2) && !plainReceiver) jsFail(node, "an optional numeric update needs a binding or a field of a name or `this`");
         const member = indexed ? (types.sharedUse(operand2.expression, env.s) ? ".items[" : "[") + operand2.argumentExpression.getText() + "]" : "." + (operand2.name?.text ?? "");
-        const copy = typescript_default.isIdentifier(operand2) ? localName(checker.getSymbolAtLocation(operand2)) ?? operand2.text : `${receiver.kind === K5.ThisKeyword ? "this" : receiver.text}${types.mayBeEmpty(operand2) ? "!" : ""}${member}`;
+        const copy2 = typescript_default.isIdentifier(operand2) ? localName(checker.getSymbolAtLocation(operand2)) ?? operand2.text : `${receiver.kind === K5.ThisKeyword ? "this" : receiver.text}${types.mayBeEmpty(operand2) ? "!" : ""}${member}`;
         const step = node.operator === K5.PlusPlusToken ? "+" : "-";
-        const update = ` = (${copy} ?? NaN) ${step} 1`;
+        const update = ` = (${copy2} ?? NaN) ${step} 1`;
         if (typescript_default.isPrefixUnaryExpression(node)) {
           edits.push({ pos: node.getStart(source), end: node.operand.getStart(source), text: "" });
           edits.push({ pos: node.operand.end, end: node.operand.end, text: update, after: true });
@@ -26222,7 +26393,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function valueType(type) {
     const plain = plainValueType(type);
-    const kind = plain === "bytes" ? "typed<u8>" : plain;
+    const kind = plain === "bytes" ? "typed<u8>" : plain === "dataview" ? "typed<view>" : plain;
     return kind && sharedCollections.has(kind) ? classType(sharedCollections.get(kind)) : plain;
   }
   function plainValueType(type) {
@@ -26340,18 +26511,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const others = [...new Set(defined.filter((part) => !functions.includes(part)).map(valueType))];
           if (!others.length) return empty ? optionalOf(handler) : handler;
           const objects = others.filter((type2) => !CALLABLE_PRIMITIVES.includes(type2)).sort();
+          const collection = (held) => held === "dataview" || held === "typed<view>" ? "typed<view>" : shareableKind(held);
           const shareable = (held) => {
             const record = recordOf(held);
-            return classOf(held) || CALLABLE_HANDLES.includes(held) || shareableKind(held) || record && !tupleRecords.has(record) && !unionRecordNames.has(record);
+            return classOf(held) || CALLABLE_HANDLES.includes(held) || collection(held) || record && !tupleRecords.has(record) && !unionRecordNames.has(record);
           };
           if (objects.every(shareable)) {
             for (const held of objects) {
               const record = recordOf(held);
               if (record) shareRecord(record);
-              else if (shareableKind(held)) {
+              else if (collection(held)) {
                 failShared(
                   functions[0].getCallSignatures()[0].declaration,
-                  shareableKind(held),
+                  collection(held),
                   "a collection in a callable union must preserve its identity"
                 );
               }
@@ -26572,6 +26744,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (iterator?.type === target) return iterator.ir;
     }
     const union2 = unionAt(target);
+    if (value.type === "dataview" && (sharing?.sharedCollection === "typed<view>" || union2?.members.some((member) => sharedCollectionOf(member)?.sharedCollection === "typed<view>"))) {
+      fail2(node, "a shared DataView needs a fresh whole ArrayBuffer (new DataView(new ArrayBuffer(size)))");
+    }
     if (union2 && sharedCollections.has(value.type)) {
       const type = classType(sharedCollections.get(value.type));
       if (union2.members.includes(type)) value = { type, ir: coerce(value, type, node) };
@@ -28270,7 +28445,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let at = node;
     while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent) || typescript_default.isAsExpression(at.parent) || typescript_default.isSatisfiesExpression(at.parent)) at = at.parent;
     const parent = at.parent;
-    if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at) return !CHANGING_METHODS2.has(parent.name.text);
+    if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at) {
+      if (sharedCollections.has("typed<view>") && typescript_default.isCallExpression(parent.parent) && typeAt(at).symbol?.name === "DataView") return false;
+      return !CHANGING_METHODS2.has(parent.name.text);
+    }
     if (typescript_default.isElementAccessExpression(parent) && parent.expression === at) {
       let use = parent;
       while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isNonNullExpression(use.parent)) use = use.parent;
@@ -29081,6 +29259,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const properties2 = ["buffer", "byteOffset", "byteLength"];
       if (args.length === 1 && !typescript_default.isSpreadElement(args[0]) && !isBufferRead(args[0]) && isArrayBuffer(checker.getTypeAtLocation(args[0]))) {
         const input2 = expression(args[0], locals);
+        const shared = sharedCollections.get("typed<view>");
+        if (shared && input2.type === "typed<u8>" && typescript_default.isNewExpression(stripParens3(args[0]))) {
+          return { type: classType(shared), ir: { kind: "objnew", class: shared.name, fields: [{ kind: "bufferview", input: input2.ir }] } };
+        }
         if (input2.type === "bytes") return { type: "dataview", ir: { kind: "dataview", input: input2.ir } };
         if (input2.type !== "typed<u8>") fail2(args[0], "expected an ArrayBuffer");
         return { type: "dataview", ir: { kind: "dataview", input: { kind: "byteview", input: input2.ir } } };
@@ -29719,22 +29901,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const getter = /^get(?:(Uint|Int)(8|16|32)|(Float)(16|32|64)|Big(Uint|Int)(64))$/u.exec(name);
         if (getter) {
           let input = expression(receiver, locals);
+          const shared = sharedCollectionOf(input.type)?.sharedCollection === "typed<view>";
+          const bound = shared ? bindViewArguments([input, ...args]) : [];
+          if (shared) input = consumeShared({ type: input.type, ir: bound[0].read });
           if (input.type === "typed<view>") input = { type: "dataview", ir: coerce(input, "dataview", receiver) };
           const float = Boolean(getter[3]);
           const bigint = Boolean(getter[5]);
           const width = Number(getter[2] ?? getter[4] ?? getter[6]) / 8;
           if (input.type !== "dataview" || args.length > (width === 1 ? 1 : 2) || args[0] && args[0].type !== "f64" || args[1] && args[1].type !== "bool")
             fail2(node, "DataView number reads require a numeric offset and optional boolean endianness");
-          return { type: bigint ? "bigint" : "f64", ir: {
+          const read = {
             kind: "dataviewread",
             input: input.ir,
-            index: args[0]?.ir ?? { kind: "literal", type: "f64", value: "0" },
-            little: args[1]?.ir ?? { kind: "literal", type: "bool", value: "false" },
+            index: bound[1]?.read ?? args[0]?.ir ?? { kind: "literal", type: "f64", value: "0" },
+            little: bound[2]?.read ?? args[1]?.ir ?? { kind: "literal", type: "bool", value: "false" },
             width,
             signed: (getter[1] ?? getter[5]) === "Int",
             ...float ? { float } : {},
             ...bigint ? { bigint } : {}
-          } };
+          };
+          return { type: bigint ? "bigint" : "f64", ir: bound.reduceRight((then, { name: name2, value }) => ({ kind: "bind", name: name2, value, then }), read) };
         }
         if ((name === "fromCharCode" || name === "fromCodePoint") && typescript_default.isIdentifier(receiver) && receiver.text === "String" && builtin(receiver) && args.every((arg) => arg.type === "f64")) {
           return { type: "text", ir: { kind: "textfromcodes", args: args.map((arg) => arg.ir), points: name === "fromCodePoint" } };
@@ -33101,9 +33287,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const arg = locales && stripAssertions(locales);
     const requested = arg && typescript_default.isArrayLiteralExpression(arg) ? arg.elements.map((e) => stripAssertions(e)) : [arg];
     const op = method.toLowerCase();
-    if (requested.length && requested.every((e) => e && typescript_default.isStringLiteralLike(e))) {
-      return { kind: "datecall", op, args: [receiver.ir], format: dateLocale(node, method, requested.map((e) => e.text)) };
-    }
     const date = "__tsr_locale_date" + chainCount++;
     const input = { kind: "variable", name: date };
     const bindings = [{ name: date, value: receiver.ir }];
@@ -33140,35 +33323,63 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fallback ||= available;
     }
     if (!fallback) fail2(node, "Unsupported Date locale: include an available fallback after the locale choices");
-    const format = ({ tag }) => ({ kind: "datecall", op, args: [input], format: dateLocale(node, method, [tag]) });
-    if (!candidates.length) dateLocale(node, method, ["en"]);
-    let result = candidates.length ? format(candidates.pop()) : literal("Invalid Date");
-    for (const candidate of candidates.reverse()) {
-      const yes = format(candidate);
-      if (result.format && JSON.stringify(yes.format) === JSON.stringify(result.format)) continue;
-      result = { kind: "conditional", test: candidate.test, yes, no: result };
+    const { config, fields } = dateLocaleOptions(node, locals, bindings);
+    if (bindings.length === 1) {
+      const format2 = dateLocale(node, method, requested.map((e) => e.text), config);
+      return { kind: "datecall", op, args: [receiver.ir], format: format2 };
     }
-    for (const { test, message } of errors.reverse()) {
-      const error = { kind: "newerror", name: "RangeError", message: literal(message) };
-      const invalidDate = { kind: "numbertest", op: "nan", value: { kind: "datecall", op: "gettime", args: [input] } };
-      result = { kind: "conditional", test, no: result, yes: {
+    const failure = (name, message) => {
+      const error = { kind: "newerror", name, message: literal(message) };
+      const test = { kind: "numbertest", op: "nan", value: { kind: "datecall", op: "gettime", args: [input] } };
+      return {
         kind: "conditional",
-        test: invalidDate,
+        test,
         yes: literal("Invalid Date"),
         no: { kind: "expect", value: { kind: "undefined", type: "optionaltext", annotated: true }, error }
-      } };
+      };
+    };
+    const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes : { kind: "conditional", test, yes, no };
+    function format({ tag }, options = config, index = 0) {
+      if (index === fields.length) {
+        if (fields.length) {
+          try {
+            (/* @__PURE__ */ new Date(0))[method](tag, options);
+          } catch (error) {
+            return failure(error.name, error.message);
+          }
+        }
+        return { kind: "datecall", op, args: [input], format: dateLocale(node, method, [tag], options) };
+      }
+      const { key, choices, name, optional } = fields[index];
+      const variable = { kind: "variable", name };
+      const left = optional ? { kind: "unwrap", value: variable } : variable;
+      let result2;
+      for (const choice of choices) {
+        const branch = format({ tag }, choice === void 0 ? options : { ...options, [key]: choice }, index + 1);
+        if (!result2) result2 = branch;
+        else {
+          const test = choice === void 0 ? { kind: "isundefined", value: variable, negate: false } : choice === true ? left : {
+            kind: "binary",
+            op: "===",
+            left,
+            right: typeof choice === "number" ? numberIr("f64", String(choice)) : literal(choice)
+          };
+          result2 = choose(test, branch, result2);
+        }
+      }
+      return result2;
+    }
+    let result = candidates.length ? format(candidates.pop()) : literal("Invalid Date");
+    for (const candidate of candidates.reverse()) {
+      result = choose(candidate.test, format(candidate), result);
+    }
+    for (const { test, message } of errors.reverse()) {
+      result = choose(test, failure("RangeError", message), result);
     }
     return bindings.reduceRight((then, binding) => ({ kind: "bind", ...binding, then }), result);
   }
-  function dateLocale(node, method, tags) {
+  function dateLocaleOptions(node, locals, bindings) {
     const [, options, ...more] = node.arguments;
-    let supported;
-    try {
-      supported = Intl.DateTimeFormat.supportedLocalesOf(tags);
-    } catch (error) {
-      fail2(node, "Invalid Date locale: " + error.message);
-    }
-    if (!supported.length) fail2(node, "Unsupported Date locale: " + tags.join(", "));
     const object = options && stripAssertions(options);
     if (more.length) fail2(node, "Date locale formatting takes at most two arguments");
     const date = ["year", "month", "day"];
@@ -33191,21 +33402,54 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       "numberingSystem"
     ];
     const config = /* @__PURE__ */ Object.create(null);
+    const fields = [];
+    const seen = /* @__PURE__ */ new Set();
     if (object && !(typescript_default.isIdentifier(object) && isUndefined(object))) {
       if (!typescript_default.isObjectLiteralExpression(object)) fail2(options, "Date locale options must be an object literal");
       for (const property2 of object.properties) {
-        const key = typescript_default.isPropertyAssignment(property2) && property2.name.text;
-        if (!keys.includes(key) || key in config) fail2(property2, "Unsupported or duplicate Date locale option");
-        const value = stripAssertions(property2.initializer);
+        const shorthand = typescript_default.isShorthandPropertyAssignment(property2);
+        const key = (typescript_default.isPropertyAssignment(property2) || shorthand) && property2.name.text;
+        if (!keys.includes(key) || seen.has(key)) fail2(property2, "Unsupported or duplicate Date locale option");
+        seen.add(key);
+        const value = stripAssertions(shorthand ? property2.name : property2.initializer);
+        if (value.kind !== K16.NullKeyword && isUndefined(value)) continue;
         if (key === "hour12" && [typescript_default.SyntaxKind.TrueKeyword, typescript_default.SyntaxKind.FalseKeyword].includes(value.kind)) {
           config[key] = value.kind === typescript_default.SyntaxKind.TrueKeyword;
         } else if (key === "fractionalSecondDigits" && typescript_default.isNumericLiteral(value)) {
           config[key] = Number(value.text);
         } else if (key !== "hour12" && key !== "fractionalSecondDigits" && typescript_default.isStringLiteralLike(value)) {
           config[key] = value.text;
-        } else fail2(value, "Date locale options require literal values of the expected type");
+        } else {
+          const type = checker.getTypeAtLocation(value);
+          const parts = type.isUnion() ? type.types : [type];
+          const optional = parts.some((t) => t.flags & typescript_default.TypeFlags.Undefined);
+          const present = parts.filter((t) => !(t.flags & typescript_default.TypeFlags.Undefined));
+          const expected = key === "hour12" ? "bool" : key === "fractionalSecondDigits" ? "f64" : "text";
+          const invalid = () => fail2(value, "Date locale options require literal values or finite choices of the expected type");
+          const choices = present.map((t) => {
+            if (expected === "bool" && t.flags & typescript_default.TypeFlags.BooleanLiteral) return t.intrinsicName === "true";
+            if (expected === "f64" && t.isNumberLiteral() || expected === "text" && t.isStringLiteral()) return t.value;
+            invalid();
+          });
+          if (expected === "bool") choices.sort();
+          if (optional) choices.push(void 0);
+          const local = shorthand && locals.get(checker.getShorthandAssignmentValueSymbol(property2));
+          const scope = local ? new Map(locals).set(checker.getSymbolAtLocation(value), local) : locals;
+          const arg = expression(value, scope);
+          if (arg.type !== (optional ? optionalOf(expected) : expected) || !present.length) invalid();
+          const name = "__tsr_locale_option" + chainCount++;
+          bindings.push({ name, value: arg.ir });
+          fields.push({ key, choices, name, optional });
+        }
       }
     }
+    return { config, fields };
+  }
+  function dateLocale(node, method, tags, values) {
+    const options = node.arguments[1];
+    const config = { ...values };
+    const date = ["year", "month", "day"];
+    const time = ["hour", "minute", "second"];
     const zone = dateZone(options, config.timeZone);
     const requestedZone = config.timeZone;
     config.timeZone = "UTC";
@@ -33333,7 +33577,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const d = new Date(t);
       const year = d.getUTCFullYear();
       const hour = d.getUTCHours(), minute = d.getUTCMinutes(), second = d.getUTCSeconds();
-      const values = {
+      const values2 = {
         year: year > 0 ? year : 1 - year,
         month: d.getUTCMonth() + 1,
         day: d.getUTCDate(),
@@ -33346,7 +33590,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       };
       if (reference) {
         for (const { type, value } of reference.formatToParts(t)) {
-          if (date.includes(type)) values[type] = Number(value);
+          if (date.includes(type)) values2[type] = Number(value);
         }
       }
       const observed = probe(t);
@@ -33355,7 +33599,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let text;
         switch (part.kind) {
           case "number": {
-            const n = values[part.field];
+            const n = values2[part.field];
             text = (n < 0 ? calendar.negative : "") + localize(String(Math.abs(part.two ? n % 100 : n)).padStart(part.two ? 2 : 1, "0"));
             if (part.field === "year" && n === 1 && calendar?.first) text = calendar.first;
             break;
@@ -33367,7 +33611,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             text = calendar ? calendar.eras.findLast(([day]) => day * 864e5 <= t)[3] : part.names[Number(year > 0)];
             break;
           case "month":
-            text = part.names[values.month - 1];
+            text = part.names[values2.month - 1];
             break;
           case "weekday":
             text = part.names[d.getUTCDay()];
@@ -34767,10 +35011,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       value: { kind: "typedwindow", name: array.name, args: args.map((arg) => arg.ir) }
     }];
   }
-  function changedAfter(symbol, position) {
+  function blobSnapshotEnd(decl) {
+    if (!typescript_default.isIdentifier(decl.name)) return Infinity;
+    indexIdentifiers();
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    let end = 0;
+    for (const use of identifiersByName.get(decl.name.text) ?? []) {
+      if (use === decl.name) continue;
+      const target = typescript_default.isShorthandPropertyAssignment(use.parent) ? checker.getShorthandAssignmentValueSymbol(use.parent) : checker.getSymbolAtLocation(use);
+      if (target !== symbol) continue;
+      const list = use.parent;
+      const call = list.parent;
+      if (!typescript_default.isArrayLiteralExpression(list) || !typescript_default.isNewExpression(call) || call.arguments?.[0] !== list || !host.isBlobConstructor(call.expression)) return Infinity;
+      for (let at = call.parent; at && at !== currentFunction; at = at.parent) {
+        if (typescript_default.isFunctionLike(at) || typescript_default.isIterationStatement(at, false)) return Infinity;
+      }
+      end = Math.max(end, call.end);
+    }
+    return end || Infinity;
+  }
+  function changedAfter(symbol, position, until = Infinity) {
     let found = false;
     (function scan(node) {
-      if (found) return;
+      if (found || node.pos >= until) return;
       if (node.pos >= position) {
         if (changedLocals(node).includes(symbol)) found = true;
         if (typescript_default.isCallExpression(node)) {
@@ -35313,7 +35576,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return [];
         }
       }
-      if (!mutable && typescript_default.isIdentifier(decl.name) && typescript_default.isNewExpression(initializer) && typescript_default.isIdentifier(initializer.expression) && initializer.expression.text === "DataView" && builtin(initializer.expression) && initializer.arguments?.length === 1 && typescript_default.isNewExpression(stripParens3(initializer.arguments[0])) && isArrayBuffer(checker.getTypeAtLocation(initializer.arguments[0]))) {
+      if (!mutable && typescript_default.isIdentifier(decl.name) && typescript_default.isNewExpression(initializer) && typescript_default.isIdentifier(initializer.expression) && !sharedCollections.has("typed<view>") && initializer.expression.text === "DataView" && builtin(initializer.expression) && initializer.arguments?.length === 1 && typescript_default.isNewExpression(stripParens3(initializer.arguments[0])) && isArrayBuffer(checker.getTypeAtLocation(initializer.arguments[0]))) {
         const buffer = expression(initializer.arguments[0], locals);
         if (buffer.type !== "typed<u8>") fail2(initializer.arguments[0], "expected an ArrayBuffer");
         const written2 = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
@@ -35358,8 +35621,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (ir2.kind === "byteview" && ir2.input?.kind === "variable") viewed.add(ir2.input.name);
           Object.values(ir2).forEach(scan);
         })(expr.ir);
+        const until = expr.type === "dataview" ? blobSnapshotEnd(decl) : Infinity;
         for (const [symbol, local2] of locals) {
-          if (typeof symbol !== "symbol" && viewed.has(local2.name) && (changedAfter(symbol, decl.end) || local2.reassignable && assignedAfter(symbol, decl))) {
+          if (typeof symbol !== "symbol" && viewed.has(local2.name) && (changedAfter(symbol, decl.end, until) || local2.reassignable && assignedAfter(symbol, decl))) {
             fail2(decl, "a view of a typed array that changes later would show the change in JavaScript; copy it with slice()");
           }
         }
@@ -35839,6 +36103,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return void 0;
   }
+  function bindViewArguments(values) {
+    return values.map(({ type, ir: ir2 }) => {
+      const name = "__tsr_view_arg" + chainCount++;
+      return { name, type, value: ir2, read: { kind: "variable", name } };
+    });
+  }
   function typedChange(update, locals) {
     const hosted = host.update(update, locals, changeableLocal);
     if (hosted) return hosted;
@@ -35856,8 +36126,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (inline && dataViewWindow(view)) fail2(view, "DataView writes through a window of the bytes are unsupported");
         if (inline && expression(view, locals).type !== "dataview") fail2(view, "unsupported DataView");
         const backing = viewLocal?.viewOf || inline ? viewBacking(view) : view;
-        target = changeableLocal(backing, "DataView write", locals);
-        if (!target || !["typed<u8>", "typed<view>"].includes(target.local.type)) {
+        const shared = handleAt(view, locals)?.sharedCollection === "typed<view>" && expression(view, locals);
+        if (!shared) target = changeableLocal(backing, "DataView write", locals);
+        if (!shared && (!target || !["typed<u8>", "typed<view>"].includes(target.local.type))) {
           fail2(view, "DataView writes need a DataView over the whole buffer of a local Uint8Array");
         }
         const setter = /^set(?:(Big)?(Uint|Int)(8|16|32|64)|(Float)(16|32|64))$/u.exec(method);
@@ -35872,16 +36143,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (index.type !== "f64" || value.type !== (bigint ? "bigint" : "f64") || little.type !== "bool") {
           fail2(update, `${method} takes a numeric offset, a ${bigint ? "bigint" : "number"} value and a boolean endianness`);
         }
-        return [{
-          kind: "dataviewwrite",
-          name: target.local.name,
-          index: index.ir,
-          value: value.ir,
-          little: little.ir,
-          width,
-          bigint,
-          ...float ? { float } : {}
-        }];
+        const write = { kind: "dataviewwrite", width, bigint, ...float ? { float } : {} };
+        if (shared) {
+          const bound = bindViewArguments([shared, index, value, little]);
+          const steps = bound.map(({ name: name2, type, value: value2 }) => ({ kind: "let", name: name2, type, mutable: false, value: value2 }));
+          const field = { kind: "field", object: bound[0].read, field: "items" };
+          const name = "__tsr_view" + chainCount++;
+          return [
+            ...steps,
+            { kind: "let", name, type: "typed<view>", mutable: true, value: { kind: "load", target: field } },
+            { ...write, name, index: bound[1].read, value: bound[2].read, little: bound[3].read },
+            { kind: "store", target: field, value: { kind: "move", name } }
+          ];
+        }
+        return [{ ...write, name: target.local.name, index: index.ir, value: value.ir, little: little.ir }];
       }
       target = changeableLocal(receiver, method, locals);
     }
@@ -38511,6 +38786,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const matches = (member) => {
       member = unshared(member);
       if (name === "Date") return member === "date";
+      if (name === "DataView") return member === "typed<view>" || member === "dataview";
       if (name === "RegExp") return member === "regexp";
       if (name === "Map") return mapOf(member);
       if (name === "Set") return setOf(member);
@@ -38577,7 +38853,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }) };
     }
     if (host.isBlobConstructor(right)) return builtinInstanceTest(node.left, "Blob", locals);
-    if (typescript_default.isIdentifier(right) && (["Date", "RegExp", "Map", "Set", "Array", "ArrayBuffer"].includes(right.text) || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
+    if (typescript_default.isIdentifier(right) && (["Date", "RegExp", "Map", "Set", "Array", "ArrayBuffer", "DataView"].includes(right.text) || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
     let info = (typescript_default.isIdentifier(right) || typescript_default.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && typescript_default.isIdentifier(right) && right.text === "Error" && builtin(right) && errorRoot) info = errorRoot;
     const method = instanceHook(info);

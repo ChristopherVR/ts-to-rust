@@ -928,6 +928,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const settlers = new Map();
   const emptyResolutions = new Map();
   const copyInputs = new Map();
+  const concatInputs = new Map();
   const fulfillmentSlot = (node, context) => slot('fulfill:' + nodeId(node) + sfx(node, context), 'fulfillment');
   const isAsync = fn => fn.modifiers?.some(m => m.kind === K.AsyncKeyword);
   const arraySlots = new Map();
@@ -1778,6 +1779,64 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // `for (var k in a) o[k] = a[k];` (fflate's `mrg`, "Walmart object spread"): the source
   // and target identifiers, or undefined. Over records it is `o = { ...o, ...a }`: for...in
   // visits a plain object's own keys in the order a spread copies them.
+  // In a method, copying this[k] into a second instance of the same
+  // closed class needs correlated keys. TypeScript's keyof this can also
+  // name fields of derived classes, so emit the proven data fields directly.
+  const instanceCopies = new Map();
+  function instanceCopy(loop, context) {
+    if (loop.expression.kind !== K.ThisKeyword || !ts.isVariableDeclarationList(loop.initializer)
+        || loop.initializer.declarations.length !== 1) return;
+    const [{ name, initializer }] = loop.initializer.declarations;
+    if (!ts.isIdentifier(name) || initializer) return;
+    const symbol = checker.getSymbolAtLocation(name);
+    if (!symbol || symbol.declarations?.length !== 1) return;
+    const single = body => ts.isBlock(body) ? body.statements.length === 1 && body.statements[0] : body;
+    const guard = single(loop.statement);
+    if (!guard || !ts.isIfStatement(guard) || guard.elseStatement) return;
+    const test = strip(guard.expression);
+    if (!ts.isBinaryExpression(test) || ![K.ExclamationEqualsEqualsToken, K.ExclamationEqualsToken].includes(test.operatorToken.kind)
+        || !ts.isTypeOfExpression(test.left) || !ts.isStringLiteral(test.right) || test.right.text !== 'function') return;
+    const keyed = value => ts.isElementAccessExpression(value) && !value.questionDotToken
+      && isSymbolAt(strip(value.argumentExpression), symbol);
+    const source = value => keyed(value) && value.expression.kind === K.ThisKeyword;
+    if (!source(strip(test.left.expression))) return;
+    const body = single(guard.thenStatement);
+    if (!body || !ts.isExpressionStatement(body)) return;
+    const assignment = strip(body.expression);
+    if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== K.EqualsToken
+        || !keyed(assignment.left) || !source(strip(assignment.right))) return;
+    const target = assignment.left.expression;
+    if (!ts.isIdentifier(target) || isSymbolAt(target, symbol)) return;
+    const decl = checker.getSymbolAtLocation(target)?.valueDeclaration;
+    if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isNewExpression(strip(decl.initializer))
+        || decl.end > loop.pos || decl.parent.parent.parent !== loop.parent) return;
+    const fn = ts.findAncestor(loop, isFunctionNode);
+    if (!fn || ts.forEachChild(fn, function outside(child) {
+      if (child === loop) return;
+      return isSymbolAt(child, symbol) || ts.forEachChild(child, outside);
+    })) return;
+    const from = typeOf(loop.expression, context);
+    const into = typeOf(target, context);
+    if (from.length !== 1 || into.length !== 1 || from[0] !== into[0]) return;
+    const [info] = classesOf(from);
+    if (!info || info.base || subclassesOf(info).length || [...info.members.values()].some(m => m.kind !== 'method')) return;
+    const fields = [];
+    for (const key of own.get(info)) {
+      if (info.members.has(key)) continue;
+      if (!definitelyAssigned(info).has(key)) return;
+      const values = read(propertySlot(info, key));
+      const callable = f => f.startsWith('fn:') || f.startsWith('ctor:') || f.startsWith('method:');
+      if (values.some(callable)) {
+        if (!values.every(callable)) return;
+      } else {
+        // The two fields now hold the same collection. Writes through
+        // either instance must remain visible through the other one.
+        if (collectionFacts(values).length) sharing.aliased.push(collectionFacts(values));
+        fields.push(key);
+      }
+    }
+    return { target, fields };
+  }
   const copyLoops = new Map();
   const emptyAnds = new Map();
   function copyLoop(statement) {
@@ -4377,6 +4436,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       for (const argument of node.arguments) {
         const facts = typeOf(argument, context);
         if (buffer !== 'isBuffer' || !facts.includes('lib:Buffer')) collectionUse(argument, facts, context);
+        if (buffer === 'concat' && argument === node.arguments[0] && node.arguments.length <= 2
+            && !node.arguments.some(ts.isSpreadElement) && facts.length && facts.every(fact => fact.startsWith('array:'))) {
+          const element = arrayElement(facts);
+          // The first argument retains the list while totalLength runs.
+          // Reading the list's storage before that call would snapshot too early.
+          const limit = node.arguments[1] && strip(node.arguments[1]);
+          if (limit && !ts.isIdentifier(limit) && !ts.isNumericLiteral(limit)) sharing.aliased.push(collectionFacts(facts));
+          if (element !== undefined) concatInputs.set(nodeId(node) + sfx(node, context), element);
+        }
         if (buffer === 'from' && argument === node.arguments[0] && node.arguments.length <= 2
             && !node.arguments.some(ts.isSpreadElement)) {
           copyInputs.set(nodeId(node) + sfx(node, context), { facts });
@@ -5144,6 +5212,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         walkStatement(statement.statement, context);
         return;
       case K.ForInStatement: case K.ForOfStatement: {
+        const instance = ts.isForInStatement(statement) && instanceCopy(statement, context);
+        if (instance) {
+          instanceCopies.set(nodeId(statement) + sfx(statement, context), instance);
+          return;
+        }
         // `for (k in a) o[k] = a[k]` of records: a spread of `a` into `o` (see copyLoop).
         const copy = copyLoop(statement);
         if (copy) {
@@ -5303,6 +5376,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     failures.clear();
     emptyResolutions.clear();
     copyInputs.clear();
+    concatInputs.clear();
     receivers.clear();
     definiteReads.clear();
     deadCode.clear();
@@ -5327,6 +5401,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     nullableCalls.clear();
     nullishOrs.clear();
     storedElements.clear();
+    instanceCopies.clear();
     copyLoops.clear();
     emptyAnds.clear();
     uncheckedElements.clear();
@@ -6479,6 +6554,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     nothingRead: (node, s = '') => nothingReads.get(nodeId(node) + s),
     isNullishOr: (node, s = '') => nullishOrs.has(nodeId(node) + s),
     isStoredElement: (node, s = '') => storedElements.has(nodeId(node) + s),
+    instanceCopy: (node, s = '') => instanceCopies.get(nodeId(node) + s),
     isCopyLoop: (node, s = '') => copyLoops.has(nodeId(node) + s),
     copyLoopMayBeEmpty: (node, s = '') => copyLoops.get(nodeId(node) + s) === true,
     emptyAnd: (node, s = '') => emptyAnds.get(nodeId(node) + s),
@@ -6727,6 +6803,21 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The handle class a collection literal creates, or a collection use goes through.
     sharedAllocation: (node, s = '') => wrappers.get(sharedKindOf(sharing.allocations.get(nodeId(node) + s)?.facts)),
     sharedUse: (node, s = '') => wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip(node)) + s))),
+    concatInput(node, s, classRef) {
+      const element = concatInputs.get(nodeId(node) + s);
+      if (element === undefined) return;
+      const facts = read(element);
+      const views = [...new Set(librariesOf(facts))].sort();
+      const wrapper = wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip(node.arguments[0])) + s)));
+      const bytesOnly = facts.length === views.length;
+      if (!views.length || bytesOnly && (!wrapper || node.arguments.length !== 2)
+          || !views.every(v => v === 'Buffer' || v === 'Uint8Array')
+          || !facts.every(f => f.startsWith('lib:') || f.startsWith('array:') || isEmpty(f) || textFact(f)
+            || f === 'number' || f === 'boolean' || f === 'false')) return;
+      return { item: resultFor(element, classRef), bytesOnly, length: node.arguments.length === 2, views, wrapper: wrapper && classRef(wrapper),
+        empty: facts.filter(isEmpty), text: facts.some(textFact), array: facts.some(f => f.startsWith('array:')),
+        number: facts.includes('number'), boolean: facts.includes('boolean') || facts.includes('false') };
+    },
     copyInput(node, s, classRef) {
       const { facts, typed, set, codes, missing } = copyInputs.get(nodeId(node) + s) ?? {};
       if (!facts?.length) return;

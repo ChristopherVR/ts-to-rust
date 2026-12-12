@@ -20,6 +20,8 @@ enum Param {
     Text,
     /// Bytes, borrowed as `&[u8]`.
     Bytes,
+    /// A DataView's visible window, borrowed as `&[u8]`.
+    DataView,
     Number,
     Bool,
     /// A compile-time integer (a literal the front end computed), such as key usage bits.
@@ -274,7 +276,7 @@ macro_rules! op {
     };
 }
 
-use Param::{Bits, Bool, Bytes, Number, Text, Value};
+use Param::{Bits, Bool, Bytes, DataView, Number, Text, Value};
 
 const OPS: &[Op] = &[
     op!(
@@ -1140,6 +1142,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "blob.fromView",
+        BLOB,
+        "from_view",
+        None,
+        [DataView],
+        Returns::Type(blob),
+        false
+    ),
+    op!(
         "blob.fromBytes",
         BLOB,
         "from_bytes",
@@ -1676,6 +1687,9 @@ impl Emitter<'_> {
             Param::Bytes => self
                 .expression(arg, scope)?
                 .expect(Scalar::Bytes, "host byte argument"),
+            Param::DataView => self
+                .expression(arg, scope)?
+                .expect(Scalar::DataView, "host DataView argument"),
             Param::Number => self
                 .expression(arg, scope)?
                 .expect(Scalar::F64, "host number argument"),
