@@ -6263,3 +6263,32 @@ export function main(): string {
 }
 `, ['--compile-package', '@xmldom/xmldom']);
 });
+
+test('symbol sentinel unions in JS package callbacks infer and match JavaScript', async t => {
+  await matchesNode(t, [{ sentinel: {
+    'package.json': JSON.stringify({ name: 'sentinel', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function scan(items: string[], target: string): number;\n',
+    'index.js': [
+      "'use strict';",
+      "function walk(items, callbacks) {",
+      "\tfor (var i = 0; i < items.length; i++) {",
+      "\t\tvar res = callbacks.enter(items[i], i);",
+      "\t\tif (res === walk.STOP) return i;",
+      "\t}",
+      "\treturn -1;",
+      "}",
+      "walk.STOP = Symbol('walk.STOP');",
+      "function scan(items, target) {",
+      "\treturn walk(items, {",
+      "\t\tenter: function (item) { return item === target ? walk.STOP : true; },",
+      "\t});",
+      "}",
+      "exports.scan = scan;",
+    ].join('\n'),
+  } }], `
+import { scan } from 'sentinel';
+export function main(): string {
+  return String(scan(['a', 'b', 'c'], 'b')) + ',' + String(scan(['a', 'b'], 'z'));
+}
+`, ['--compile-package', 'sentinel']);
+});

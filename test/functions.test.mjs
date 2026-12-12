@@ -283,3 +283,203 @@ test('changed parameters fail closed where sharing would be lost', t => {
     assert.match(result.stderr, message, source);
   }
 });
+
+test('fixed-length tuple spreads into function, method, constructor and closure calls', async t => {
+  await compareStrings(t, `
+    function sum3(a: number, b: number, c: number): number { return a * 100 + b * 10 + c; }
+    function format(tag: string, n: number, ok: boolean, tail: string): string {
+      return tag + ':' + String(n) + ':' + String(ok) + ':' + tail;
+    }
+    class Box {
+      readonly label: string;
+      constructor(a: string, b: number) { this.label = a + '=' + String(b); }
+      combine(x: number, y: number, z: number): number { return x + y * 2 + z * 3; }
+    }
+    class Logger {
+      readonly items: string[] = [];
+      rec(tag: string, v: string): string { this.items.push(tag); return v; }
+      makeMix(): [number, boolean] { this.items.push('tup'); return [42, true]; }
+    }
+    export function run(): string {
+      const log = new Logger();
+      const rgb: [number, number, number] | null = [2, 5, 7];
+      const s = rgb ? sum3(...rgb) : -1;
+      const f = format(log.rec('first', 'k'), ...log.makeMix(), log.rec('last', 'end'));
+      const pair: [string, number] = ['box', 9];
+      const box = new Box(...pair);
+      const m = box.combine(1, ...([2, 3] as [number, number]));
+      const sub: (a: number, b: number) => number = (a, b) => a - b;
+      const c = sub(...([10, 4] as [number, number]));
+      return [String(s), f, box.label, String(m), String(c), log.items.join(',')].join('|');
+    }
+  `, ['run']);
+});
+
+test('variadic tuple spread into fixed parameters fails closed', t => {
+  const { write, compile } = workspace(t);
+  write('entry.ts', 'function add(a: number, b?: number): number { return a + (b ?? 0); }\nexport function f(xs: [number, ...number[]]): number { return add(...xs); }');
+  const result = compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /require a tuple/u);
+});
+
+test('logical && with non-empty literal union LHS and Record<K, Fn> owned function values', async t => {
+  await compareStrings(t, `
+    type Op = (x: number) => number;
+    function inc(x: number): number { return x + 1; }
+    function dbl(x: number): number { return x * 2; }
+    type Name = 'inc' | 'dbl';
+    const OPS: Readonly<Record<Name, Op>> = { inc, dbl };
+    function normalize(name: string): Name | undefined {
+      return name === 'inc' || name === 'dbl' ? name : undefined;
+    }
+    export function lookup(name: string): Op | undefined {
+      const canonical = normalize(name);
+      return canonical && OPS[canonical];
+    }
+    export function run(): string {
+      const a = lookup('inc')?.(10);
+      const b = lookup('dbl')?.(10);
+      const c = lookup('other')?.(10);
+      return [String(a), String(b), String(c)].join('|');
+    }
+  `, ['run']);
+});
+
+test('structural record widening, narrowed array indexing, hyphenated dictionary constants and default data arrays', async t => {
+  await compareStrings(t, `
+    interface Full { algo: string; count: number; hash: string; }
+    interface Swatch { hex: string; label?: string; }
+    interface Column { name: string; base: Swatch; variants: readonly Swatch[]; }
+    interface Stop { offset: number; color: string; }
+    const NAMES = ['a', 'b'] as const;
+    const LOCALES = { en: { hi: 'hello' } as Record<string, string>, 'zh-CN': { hi: 'ni hao' } as Record<string, string> } as const;
+    function describe(opts: Omit<Full, 'hash'>): string {
+      return opts.algo + ':' + String(opts.count);
+    }
+    function build(names: readonly string[] = NAMES): readonly Column[] {
+      return names.map(name => ({
+        name,
+        base: { hex: '#fff' },
+        variants: [{ hex: '#eee', label: name }],
+      }));
+    }
+    function firstColor(stops: readonly Stop[]): string {
+      if (stops.length !== 2 || stops[0]?.offset !== 0 || stops[1]?.offset !== 1) return 'none';
+      return stops[0].color + '-' + stops[1].color;
+    }
+    export function run(): string {
+      const full: Full = { algo: 'SHA-256', count: 3, hash: 'abc' };
+      const cols = build();
+      const custom = build(['x']);
+      return [
+        describe(full),
+        cols.map(c => c.name + ':' + c.base.hex + ':' + String(c.base.label) + ':' + (c.variants[0]?.label ?? '')).join(','),
+        custom.map(c => c.name).join(','),
+        firstColor([{ offset: 0, color: 'red' }, { offset: 1, color: 'blue' }]),
+        firstColor([{ offset: 0, color: 'red' }]),
+        LOCALES['zh-CN']?.hi ?? '',
+      ].join('|');
+    }
+  `, ['run']);
+});
+
+test('re-exported module data constants and optional function parameters compile cleanly', async t => {
+  const { root, write, compile, run } = workspace(t);
+  write('inner.ts', `
+    export const ITEMS = ['one', 'two'] as const;
+    export function apply(x: number, f?: (n: number) => number): number {
+      return f ? f(x) : x + 1;
+    }
+  `);
+  write('entry.ts', `
+    export { ITEMS, apply } from './inner';
+  `);
+  success(compile());
+  write('main.rs', [
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'fn main() {',
+    '    let mut mul = |n: f64| n * 3.0;',
+    '    println!("{}:{}:{}", generated::ITEMS.len(), generated::apply(5.0, None), generated::apply(5.0, Some(&mut mul)));',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])).trim(), '2:6:15');
+});
+
+test('top-level destructuring, Boolean/String/Number callbacks, data-array ?? fallback, and closure-shared collections', async t => {
+  await compareStrings(t, `
+    const MESSAGES: Readonly<Record<'too-large' | 'ok', string>> = { 'too-large': 'big', ok: 'good' };
+    const { 'too-large': tooLarge, ok } = MESSAGES;
+    const DEFAULT_TAGS: readonly string[] = ['x', 'y'];
+    function pickTags(tags?: readonly string[]): string {
+      const active = tags ?? DEFAULT_TAGS;
+      return active.join(',');
+    }
+    export function run(): string {
+      const nonEmpty = 'a--b_c_'.split(/[-_]/).filter(Boolean);
+      const strs = [1, 2, 3].map(String);
+      const nums = ['4', '5'].map(Number);
+      const openSet = new Set<string>(['b', 'a']);
+      const scores = new Map<string, number>([['a', 1], ['b', 2]]);
+      const lowest = (): string | undefined => {
+        let best: string | undefined;
+        let bestScore = Infinity;
+        for (const k of openSet) {
+          const s = scores.get(k) ?? Infinity;
+          if (s < bestScore) { bestScore = s; best = k; }
+        }
+        return best;
+      };
+      const order: string[] = [];
+      while (openSet.size > 0) {
+        const cur = lowest();
+        if (!cur) break;
+        openSet.delete(cur);
+        scores.set(cur, 99);
+        order.unshift(cur);
+      }
+      return [
+        tooLarge + ':' + ok,
+        nonEmpty.join('.'),
+        strs.join('.'),
+        nums.map(n => String(n * 2)).join('.'),
+        pickTags(),
+        pickTags(['z']),
+        order.join(','),
+      ].join('|');
+    }
+  `, ['run']);
+});
+
+test('private module data in modules without top-level code compiles alongside top-level init loops', async t => {
+  const { root, write, compile, run } = workspace(t);
+  write('table.ts', `
+    export const TABLE = new Uint32Array(4);
+    for (let i = 0; i < 4; i++) TABLE[i] = i * 10;
+  `);
+  write('entry.ts', `
+    import { TABLE } from './table';
+    const INDEX = new Map<string, number>([['a', 1], ['b', 3]]);
+    export function lookup(k: string): number {
+      const i = INDEX.get(k);
+      return i === undefined ? -1 : TABLE[i]!;
+    }
+  `);
+  success(compile());
+  write('main.rs', [
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'fn main() {',
+    '    let a: Vec<u16> = "a".encode_utf16().collect();',
+    '    let b: Vec<u16> = "b".encode_utf16().collect();',
+    '    let c: Vec<u16> = "c".encode_utf16().collect();',
+    '    println!("{}:{}:{}", generated::lookup(a), generated::lookup(b), generated::lookup(c));',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])).trim(), '10:30:-1');
+});

@@ -176,6 +176,8 @@ pub(crate) struct Emitter<'m> {
     callbacks: RefCell<Vec<CallbackFrame>>,
     /// Function-typed parameters that callers pass failing function values to.
     fallible_params: HashSet<(&'m str, usize)>,
+    /// Private data constants re-exported via `pub use self::...` aliases.
+    reexported_constants: HashSet<&'m str>,
     /// String parameters passed by reference (see `lent_text_params`).
     lent_text: HashSet<(&'m str, usize)>,
     /// Closures (by address) whose bodies can fail.
@@ -314,8 +316,17 @@ impl<'m> Emitter<'m> {
 
     pub(crate) fn compile(module: &'m Module) -> Result<String> {
         let mut globals = HashMap::new();
+        let mut reexported_constants = HashSet::new();
         let mut has_exports = false;
         for item in &module.items {
+            if let Item::Constant {
+                exported: true,
+                value: Expr::Variable { name: original },
+                ..
+            } = item
+            {
+                reexported_constants.insert(original.as_str());
+            }
             let (name, exported, global) = match item {
                 Item::Constant {
                     name, exported, ty, ..
@@ -443,6 +454,7 @@ impl<'m> Emitter<'m> {
             callbacks: RefCell::new(Vec::new()),
             fallible_params: failing.params,
             lent_text: lent_text_params(module),
+            reexported_constants,
             fallible_closures: failing.closures,
             function_locals: RefCell::default(),
             captured: RefCell::default(),
@@ -1046,10 +1058,16 @@ impl<'m> Emitter<'m> {
                             }
                             _ => format!("|| {value}"),
                         };
+                        let vis = if *exported {
+                            visibility(true)
+                        } else if self.reexported_constants.contains(name.as_str()) {
+                            "#[doc(hidden)]\npub "
+                        } else {
+                            ""
+                        };
                         writeln!(
                             self.output.borrow_mut(),
-                            "\n{allow}{}static {emitted}: ::std::sync::LazyLock<{ty}> = ::std::sync::LazyLock::new({init});",
-                            visibility(*exported)
+                            "\n{allow}{vis}static {emitted}: ::std::sync::LazyLock<{ty}> = ::std::sync::LazyLock::new({init});"
                         )
                         .expect("writing to a String cannot fail");
                     }
@@ -3932,7 +3950,7 @@ impl<'m> Emitter<'m> {
                         return invalid("incompatible optional function argument");
                     }
                     if function.kind == FunctionKind::Parameter {
-                        Ok(rust)
+                        Ok(format!("{rust}.map(|f| f as {})", inner.parameter()))
                     } else {
                         // Take a snapshot of the function pointer before later arguments
                         // run, then lend the copy for the duration of the call.

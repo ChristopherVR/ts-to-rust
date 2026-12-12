@@ -6609,12 +6609,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // Both empty values: JavaScript tells them apart (`=== null`, String()), so the type keeps both.
     const both = has('null') && has('undefined');
     const kinds = new Set(rest.map(fact => fact.replace(/:.*/u, '')));
+    const isUnionPrimitive = fact => PRIMITIVES.includes(fact) || fact === 'symbol';
     const record = rest.find(fact => fact.startsWith('record:'));
-    const mixedRecord = record && rest.length > 1 && rest.every(fact => fact === record || PRIMITIVES.includes(fact))
+    const mixedRecord = record && rest.length > 1 && rest.every(fact => fact === record || isUnionPrimitive(fact))
       && recordInfo(Number(record.slice(7))).dict === undefined;
     if (kinds.has('method')) return { error: 'method value' };
     if (kinds.has('ctor')) return { error: 'constructor function value' };
-    // Numbers, strings and booleans together are a primitive union (`number | string`).
+    // Numbers, strings, booleans and symbols together are a primitive union (`number | string`).
     // Also with a Date (`Date | string | number`, a declared option), or with one typed array
     // (`com && strToU8(com)`: `string | Uint8Array`).
     const typedFacts = [...new Set(rest.filter(fact => fact === 'lib:Blob' || fact === 'lib:ArrayBuffer'
@@ -6628,11 +6629,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const handle = kinds.has('class') && !arrays.length && lowestCommonClass(classesOf(rest));
     const objects = typedFacts.length + arrays.length + (handle ? 1 : 0);
     if (rest.length > 1 && arrays.length <= 1 && compatibleViews
-        && (objects > 1 || rest.some(fact => PRIMITIVES.includes(fact)))
-        && rest.every(fact => PRIMITIVES.includes(fact) || fact === 'lib:Date' || typedFacts.includes(fact)
+        && (objects > 1 || rest.some(isUnionPrimitive))
+        && rest.every(fact => isUnionPrimitive(fact) || fact === 'lib:Date' || typedFacts.includes(fact)
           || fact.startsWith('array:') || handle && fact.startsWith('class:'))
         && !(objects && has('lib:Date'))) {
-      const parts = [...(has('lib:Date') ? ['Date'] : []), ...typedFacts.map(fact => fact.slice(4)), ...PRIMITIVES.filter(has)];
+      const parts = [...(has('lib:Date') ? ['Date'] : []), ...typedFacts.map(fact => fact.slice(4)),
+        ...PRIMITIVES.filter(has), ...(has('symbol') ? ['symbol'] : [])];
       if (handle) parts.push(classRef(handle));
       if (arrays.length && sharedKinds().has(arrays[0])) {
         const wrapper = wrappers.get(arrays[0]);
@@ -6754,7 +6756,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (new Set(rest).size > 1) return { error: 'conflicting types: ' + [...new Set(rest)].sort().join(' | ') };
       text = rest[0].slice(4);
     } else text = rest[0] === 'regexp' ? 'RegExp' : rest[0] === 'match' ? 'RegExpExecArray' : rest[0];
-    if (mixedRecord) text = [...PRIMITIVES.filter(has), text].join(' | ');
+    if (mixedRecord) text = [...PRIMITIVES.filter(has), ...(has('symbol') ? ['symbol'] : []), text].join(' | ');
     if (reset) text = `{ array: boolean; entries: ${text} }`;
     if (both) text = rest.length ? text + ' | null | undefined' : 'null | undefined';
     else if (rest.length && empty.length) text += ' | ' + empty[0];
