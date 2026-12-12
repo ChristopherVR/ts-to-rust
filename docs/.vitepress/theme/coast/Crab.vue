@@ -7,11 +7,11 @@
       <path d="M24 9h2v2h-2v1h-2v1h2v1h2v2h-2v-1h-2v-1h-2v-3h2v-1h2zm13 0h-2v2h2v1h2v1h-2v1h-2v2h2v-1h2v-1h2v-3h-2v-1h-2z"/>
       <path fill="#f3592d" d="M31 7h2v4h-1v3h-1v3h-1v1h-2v-4h1v-3h1V8h1z"/>
     </g>
-    <path fill="#134946" opacity=".55" d="M12 80h81v3h-6v2H17v-2H7v-2h5z"/>
-    <!-- Feet -->
-    <path d="M72 62h13v3h5v4h3v10h-7v-4h-4v7h-8v-6h-2v6H30V62z"/>
-    <path fill="#e34026" d="M77 65h7v2h4v3h2v6h-2v-4h-5v-2h-6zm-6 5h7v3h2v6h-3v-5h-6zm-8 4h6v6h-3v-4h-3z"/>
-    <path fill="#ff823b" d="M82 65h2v2h4v2h-6zm-5 9h2v3h-2z"/>
+    <path fill="#134946" opacity=".55" d="M12 80h85v3H88v2H17v-2H7v-2h5z"/>
+    <!-- Legs behind the shell -->
+    <path d="M79 60h10v4h6v5h3v11h-6v-7h-4v8h-6v-7h-3z"/>
+    <path fill="#ab302c" d="M85 63h3v3h5v5h3v7h-2v-6h-5v-4h-4z"/>
+    <path fill="#c33626" d="M82 70h4v9h-2v-6h-2z"/>
     <g class="shell">
       <path d="M40 34h6v-3h8v-2h11v3h5v3h5v3h4v5h3v5h3v7h2v6h-2v5h-4v4h-6v3h-8v3H42v-3h-7v-3h-5v-5h-4V49h2v-6h3v-4h4v-3h5z"/>
       <path fill="#ff692d" d="M41 36h7v-3h8v-2h7v3h6v3h5v3h3v4h3v5h3v7h2v4h-2v5h-4v3h-5v3h-8v3H43v-3h-7v-3h-4v-5h-4V50h2v-6h3v-4h4v-2h4z"/>
@@ -36,7 +36,7 @@
         <path fill="#e84324" d="M14 8h2v5h-2z"/>
       </g>
     </defs>
-    <path d="M47 72h30v3H47z"/>
+    <path d="M47 71h31v4H47z"/>
     <g class="typing left">
       <use href="#typing-claw" transform="translate(61 60) scale(-1 1)"/>
     </g>
