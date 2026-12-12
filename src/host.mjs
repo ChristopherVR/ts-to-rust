@@ -935,6 +935,17 @@ export function createHost(ctx) {
     fail(node, `expected an AbortSignal, got ${value.type}`);
   }
 
+  // Like a rejection reason, signal.reason is declared as any but retains the
+  // original thrown value for comparisons, narrowing and forwarding.
+  const isSignalReason = node => ts.isPropertyAccessExpression(node) && node.name.text === 'reason'
+    && interfaceAt(node.expression) === 'AbortSignal';
+
+  function signalReason(node, locals) {
+    const signal = maybeSignal(node.expression, locals);
+    if (signal.optional && !node.questionDotToken) fail(node, 'an optional signal needs ?.reason');
+    return host(signal.optional ? 'signalReasonOptional' : 'signalReason', [signal.ir], 'error').ir;
+  }
+
   // `signal?.throwIfAborted()`: a host call for its effect on a receiver that may be undefined.
   function optionalCall(node, locals) {
     if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
@@ -1297,5 +1308,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { assignment, moduleBinding, isGlobal, isGlobalFunction, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { assignment, moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

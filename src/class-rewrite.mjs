@@ -56,25 +56,59 @@ function receiverProperties(node, checker) {
   });
 }
 
+// Reuse method bodies only within the same block, where references to
+// captured locals resolve to the original bindings. Snapshot data separately
+// at each spread, without rerunning the source's initializers.
+function methodSource(spread, checker) {
+  const name = ts.skipParentheses(spread.expression);
+  if (!ts.isIdentifier(name)) return;
+  const decl = checker.getSymbolAtLocation(name)?.valueDeclaration;
+  if (!decl || !ts.isVariableDeclaration(decl) || !(decl.parent.flags & ts.NodeFlags.Const)
+      || !decl.initializer || decl.type || decl.end > spread.pos) return;
+  const block = decl.parent.parent.parent;
+  if (!ts.isBlock(block) || ts.findAncestor(spread, n => ts.isBlock(n) || ts.isFunctionLike(n)) !== block) return;
+  const literal = ts.skipParentheses(decl.initializer);
+  if (!ts.isObjectLiteralExpression(literal)) return;
+  const methods = [];
+  for (const prop of literal.properties) {
+    if (!prop.name || !ts.isIdentifier(prop.name)) return;
+    if (ts.isMethodDeclaration(prop) || prop.name.text === 'then' && ts.isPropertyAssignment(prop)
+        && (ts.isFunctionExpression(prop.initializer) || ts.isArrowFunction(prop.initializer))) methods.push(prop);
+    else if (prop.name.text === 'then' || !(ts.isShorthandPropertyAssignment(prop) || ts.isPropertyAssignment(prop))
+        || checker.getTypeAtLocation(prop.name).getCallSignatures().length) return;
+  }
+  if (methods.length) return { literal, methods, name };
+}
+
 // A thenable with state needs one shared receiver per evaluation. Put the
 // declaration in the enclosing block so local-class lowering handles captures.
 // Field initializers stay at the expression site, in source order.
-function receiverLiteral(node, checker, fresh, edits) {
-  const properties = receiverProperties(node, checker);
+function receiverLiteral(node, checker, fresh, edits, namedSpreads, asSource) {
+  const copied = new Set();
+  const all = receiverProperties(node, checker).flatMap(prop => {
+    const named = namedSpreads.get(prop);
+    if (!named) return [prop];
+    for (const method of named.methods) copied.add(method);
+    return [prop, ...named.methods];
+  });
+  // A later method replaces a copied method with the same name. Its
+  // definition has no side effects at the spread site.
+  const properties = all.filter((prop, index) => !copied.has(prop)
+    || all.findLastIndex(other => receiverKey(other, checker) === prop.name.text) === index);
   const then = properties.find(p => receiverKey(p, checker) === 'then');
-  if (!then) return;
-  const method = ts.isPropertyAssignment(then) ? then.initializer : then;
-  const getter = ts.isGetAccessorDeclaration(method);
-  if (!getter && (!(ts.isMethodDeclaration(method) || ts.isFunctionExpression(method) || ts.isArrowFunction(method))
+  if (!then && !asSource) return;
+  const method = then && ts.isPropertyAssignment(then) ? then.initializer : then;
+  const getter = method && ts.isGetAccessorDeclaration(method);
+  if (method && !getter && (!(ts.isMethodDeclaration(method) || ts.isFunctionExpression(method) || ts.isArrowFunction(method))
       || !method.parameters.length || method.asteriskToken || method.typeParameters || ts.isFunctionExpression(method) && method.name)) return;
   const usesReceiver = child => child.kind === K.ThisKeyword || ts.forEachChild(child, usesReceiver);
   // An arrow's lexical this cannot become the new class's receiver.
-  if (ts.isArrowFunction(method) && usesReceiver(method)) return;
-  if (!getter && node.properties.length === 1 && node.properties[0] === then && ts.isIdentifier(then.name) && !usesReceiver(method)
+  if (method && ts.isArrowFunction(method) && usesReceiver(method)) return;
+  if (!asSource && !getter && node.properties.length === 1 && node.properties[0] === then && ts.isIdentifier(then.name) && !usesReceiver(method)
       && !method.modifiers?.some(mod => mod.kind === K.AsyncKeyword)) return;
   const type = checker.getTypeAtLocation(node);
   const awaited = checker.getAwaitedType(type);
-  if (!awaited || awaited === type) return;
+  if (!asSource && (!awaited || awaited === type)) return;
   let statement = node;
   while (!ts.isBlock(statement.parent)) {
     if (ts.isSourceFile(statement.parent) || ts.isFunctionLike(statement.parent)) return;
@@ -95,6 +129,17 @@ function receiverLiteral(node, checker, fresh, edits) {
   }
   for (const prop of properties) {
     if (ts.isSpreadAssignment(prop)) {
+      const named = namedSpreads.get(prop);
+      if (named) {
+        for (const field of named.literal.properties) {
+          if (named.methods.includes(field)) continue;
+          const key = field.name.text;
+          if (!valid(key)) return;
+          const type = checker.getTypeAtLocation(field.name);
+          fields.set(key, argument(`${named.name.getText()}.${key}`, render(checker.getBaseTypeOfLiteralType(type))));
+        }
+        continue;
+      }
       // Snapshot at the argument site. A later initializer may mutate the
       // source, and even a field overwritten later must be read now.
       const source = checker.getTypeAtLocation(prop.expression);
@@ -169,13 +214,27 @@ export function rewriteClasses(program, entry, host, fail, originals) {
   const checker = program.getTypeChecker();
   const files = projectModules(program, checker, entry);
   const found = { decorators: false, mixins: false };
-  const receivers = [];
+  const receivers = new Set();
+  const namedSpreads = new Map();
+  const methodSources = new Set();
   for (const file of files) {
     if (!/@|\baccessor\b|\bclass\b|then/u.test(file.text)) continue;
     (function visit(node) {
-      if (ts.isObjectLiteralExpression(node) && node.properties.some(p =>
-        receiverKey(p, checker) === 'then' || ts.isSpreadAssignment(p)
-          && ts.isObjectLiteralExpression(ts.skipParentheses(p.expression)))) receivers.push(node);
+      if (ts.isObjectLiteralExpression(node) && (node.properties.some(p => receiverKey(p, checker) === 'then')
+          || node.properties.some(ts.isSpreadAssignment) && checker.getTypeAtLocation(node).getProperty('then'))) {
+        receivers.add(node);
+        for (const prop of node.properties) {
+          if (!ts.isSpreadAssignment(prop)) continue;
+          const source = methodSource(prop, checker);
+          if (!source) continue;
+          const type = checker.getTypeAtLocation(node);
+          const awaited = checker.getAwaitedType(type);
+          if (!awaited || awaited === type) continue;
+          namedSpreads.set(prop, source);
+          methodSources.add(source.literal);
+          receivers.add(source.literal);
+        }
+      }
       if (ts.isDecorator(node) || node.kind === K.AccessorKeyword) found.decorators = true;
       const moduleConstant = node.parent && ts.isVariableDeclaration(node.parent) && ts.isVariableStatement(node.parent.parent?.parent)
         && ts.isSourceFile(node.parent.parent.parent.parent);
@@ -186,7 +245,7 @@ export function rewriteClasses(program, entry, host, fail, originals) {
       ts.forEachChild(node, visit);
     })(file);
   }
-  if (!found.decorators && !found.mixins && !receivers.length) return undefined;
+  if (!found.decorators && !found.mixins && !receivers.size) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -207,7 +266,7 @@ export function rewriteClasses(program, entry, host, fail, originals) {
   const replaced = new Set();
   for (const literal of receivers) {
     if (ts.findAncestor(literal.parent, parent => replaced.has(parent))) continue;
-    if (receiverLiteral(literal, checker, fresh, edits.get(literal.getSourceFile()))) replaced.add(literal);
+    if (receiverLiteral(literal, checker, fresh, edits.get(literal.getSourceFile()), namedSpreads, methodSources.has(literal))) replaced.add(literal);
   }
   if (replaced.size) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));

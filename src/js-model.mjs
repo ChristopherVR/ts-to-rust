@@ -166,6 +166,12 @@ export function buildModel(program, pkg, { errors } = {}) {
   }
 
   function valueAt(node) {
+    if (ts.isIdentifier(node) && node.parent && ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) node = node.parent;
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+      const ns = modules.get(fileOf.get(node.getSourceFile()))?.namespaces.get(checker.getSymbolAtLocation(node.expression));
+      const item = modules.get(ns?.target)?.exports.get(node.name.text);
+      if (item?.derived && item.symbol && functions.has(item.symbol)) return item.symbol;
+    }
     const symbol = ts.isPropertyAccessExpression(node) ? checker.getSymbolAtLocation(node.name) : checker.getSymbolAtLocation(node);
     return resolve(symbol);
   }
@@ -757,12 +763,24 @@ export function buildModel(program, pkg, { errors } = {}) {
         continue;
       }
       if (!(exportsObject instanceof JsObject) || exportsObject.builtin) continue;
-      if (module.exports.size && exportsObject === state.exports) continue;
+      const extend = module.exports.size && exportsObject === state.exports;
       for (const key of ownKeys(exportsObject)) {
         if (typeof key === 'symbol' || module.exports.has(key)) continue;
         const prop = exportsObject.props.get(key);
         if (!prop.enumerable) continue;
         const value = prop.value;
+        // A module can install helpers from a table during initialization.
+        // Keep the selected body in its lexical module and let each call
+        // contribute argument types as for a direct exports.f assignment.
+        if (value instanceof JsFunction && value.node.getSourceFile() === module.source
+            && (ts.isFunctionExpression(value.node) || ts.isArrowFunction(value.node))
+            && ts.isPropertyAssignment(value.node.parent)
+            && !ts.findAncestor(value.node.parent, isFunctionLike) && !usesThis(value.node, true)
+            && ts.isIdentifierText(key, ts.ScriptTarget.Latest)) {
+          module.exports.set(key, { name: key, value: value.node, node: value.node.parent, derived: true });
+          continue;
+        }
+        if (extend) continue;
         module.exports.set(key, { name: key, value: declaredFunction(value) ? value.node.name : site, node: site, derived: true });
       }
     }

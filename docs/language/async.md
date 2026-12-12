@@ -41,14 +41,15 @@ export async function twice(): Promise<number> {
 
 A structural interface such as `interface Task<T> { then(ok: (value: T) => void): void }` can describe a class instance or a local object literal. A class method sees the original instance, even after the value passes through a parameter or an alias. A callback can resolve with another thenable. Its getter runs only if the resolution is accepted.
 
-An inline object literal spread can supply `then` or helper methods. The copied methods use the destination as their receiver. A spread can also supply a non-callable `then` field before a later method replaces it.
+An inline object literal spread can supply `then` or helper methods. You can also spread a local `const` initialized with an object literal in the same block. For a named source, let TypeScript infer its type and use plain identifier keys, data fields and methods. The spread reads the current fields once. Copied methods keep their captured locals and use the destination as their receiver. A later method can replace a copied method. A spread can also supply a non-callable `then` field before a later method replaces it.
 
 ```ts
-const item = {
-  ...{ n: 1, then(ok: (value: number) => void) { ok(++this.n); } },
-  n: 10
+const source = {
+  n: 1,
+  then(ok: (value: number) => void) { ok(++this.n); }
 };
-const value = await item; // 11
+const item = { ...source, n: 10 };
+const value = await item; // 11, source.n is still 1
 ```
 
 A class thenable's rejection callback can receive an instance of a compiled class extending `Error`. A catch binding narrowed with `instanceof` sees the same instance, including changes to its fields.
@@ -211,6 +212,6 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 ## Not supported
 
 - Class-based async iterators outside `for await` and iterator literals with additional properties.
-- A `then` getter that can alternate between callable and non-callable values, recursive literal definitions and ambient declarations with no implementation or interop binding. Stateful literals cannot spread methods from a named source or spread accessors. They cannot use runtime-dependent field names or a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
+- A `then` getter that can alternate between callable and non-callable values, recursive literal definitions and ambient declarations with no implementation or interop binding. Stateful literals cannot spread accessors, copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

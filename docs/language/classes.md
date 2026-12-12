@@ -164,7 +164,7 @@ function kennel(suffix: string) {
 
 The class compiles once, at module level. What differs between the classes one declaration makes is an environment object made each time the declaration runs: the values of the function's variables the class uses, and the environments of the other classes of the function it constructs, tests or extends. Each object keeps its class's environment, so methods read the variables from it, and `a instanceof Dog` is true only for objects made by the same run of the declaration (or of a subclass declared with it), as in JavaScript: `kennel('!').isDog(kennel('?').make('rex'))` is `false`.
 
-Local classes without inheritance can have initialized static fields and static blocks. Each run of the declaration evaluates the initializers and blocks once in source order. All instances and static methods from that run share the fields, even after the function returns. A later call starts with fresh state.
+Local classes can have initialized static fields and static blocks. Each run of the declaration evaluates the initializers and blocks once in source order. All instances and static methods from that run share the fields, even after the function returns. A later call starts with fresh state.
 
 ```ts
 function sequence(start: number) {
@@ -176,11 +176,13 @@ function sequence(start: number) {
 }
 ```
 
-Initializers and blocks can use `this.count` or `Counter.count` to read and update earlier fields. Each static block has its own local scope. A block after the last field can also call static methods. Before that point, constructing the class, testing `instanceof`, calling its methods or capturing static state in a closure fails at conversion. Static fields need identifier names. Static accessors, `#private` static names and combining local static fields with inheritance are unsupported.
+Initializers and blocks can use `this.count` or `Counter.count` to read and update earlier fields. Each static block has its own local scope. A block after the last field can also call static methods. Before that point, constructing the class, testing `instanceof`, calling its methods or capturing static state in a closure fails at conversion. Static fields need identifier names. Static accessors and `#private` static names are unsupported.
+
+When one local class extends another, `Child.count` follows changes to `Base.count` until the child declares or writes its own field. Even assigning `undefined` creates a separate value. A further subclass follows the nearest value in the chain. Static initializers and methods can read `super.count`. Use `Child.count` or `this.count` for writes after the child's fields have initialized. Call a static method of a local base with static fields through the declaring class. Inherited calls that would bind the method to a different class are unsupported.
 
 In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 
-Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, instance methods and accessors can use captures, including in arrow functions. Static methods can use captures when the class has static fields. Instance field initializers cannot use captures. Local classes cannot be generic, decorated or passed as values. The function can construct the class, extend it with another local class when neither has static fields, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, instance methods and accessors can use captures, including in arrow functions. Static methods can use captures when the class has static fields. Instance field initializers cannot use captures. Local classes cannot be generic, decorated or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
 
 ## Error classes
 

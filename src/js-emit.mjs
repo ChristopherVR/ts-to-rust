@@ -455,8 +455,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (regexBuilder(child) && !foldRegex(child).error) return;
       if (ts.isIdentifier(child)) {
         runtimeNames?.add(child);
-        const symbol = checker.getSymbolAtLocation(child);
-        if (symbol) mark(model.resolve(symbol));
+        const symbol = model.valueAt(child);
+        if (symbol) mark(symbol);
         if (ts.isPropertyAccessExpression(child.parent) && child.parent.name === child && types.mayReachMember(child.parent)) {
           use(child.text);
         }
@@ -3166,7 +3166,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const inferred = types.variable(declaration, classRef, env.s);
       const type = typed(inferred, declaration, 'variable ' + symbol.name);
       edits.push({ pos: declaration.name.end, end: declaration.name.end,
-        text: inLoopHead ? '' : ': ' + type + (declaration.initializer ? '' : ' = undefined') });
+        text: inLoopHead ? '' : ': ' + type + (declaration.initializer || types.assignedBeforeUse(declaration, symbol) ? '' : ' = undefined') });
     }
     if (flags === 0) {
       const keyword = list.getFirstToken(source);

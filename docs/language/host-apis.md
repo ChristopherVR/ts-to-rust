@@ -96,9 +96,21 @@ See [Callback arguments](async.md#callback-arguments) for extra arguments and sp
 
 ## `AbortController` and `AbortSignal`
 
-`new AbortController()` creates a controller whose `signal` property returns the same shared signal each time. Read `signal.aborted` or call `signal.throwIfAborted()` to check for cancellation. Optional signals support `signal?.aborted` and `signal?.throwIfAborted()`.
+`new AbortController()` creates a controller whose `signal` property returns the same shared signal each time. Read `signal.aborted` or call `signal.throwIfAborted()` to check for cancellation. Optional signals support `signal?.aborted`, `signal?.reason` and `signal?.throwIfAborted()`.
 
 `controller.abort(reason?)` and `AbortSignal.abort(reason?)` accept the same reasons as `throw`, including primitives, supported data objects, errors and DOM exceptions. Omitting the reason or passing `undefined` selects Node.js's default `AbortError: This operation was aborted`. An explicit `null` stays `null`. Later calls still evaluate their arguments. The signal keeps the first reason and `throwIfAborted()` throws that value.
+
+`signal.reason` is `undefined` until the signal aborts. Afterward it returns the original value, preserving object identity across reads, `throwIfAborted()`, and signals combined with `AbortSignal.any()`. A local saved before cancellation stays `undefined`. Use `signal.aborted` to test for cancellation because a reason can be falsy. You can narrow a reason with `typeof`, inspect error names and messages, read data properties, or pass it on to another controller.
+
+```ts
+export function cancellation(): string {
+  const source = new AbortController();
+  const combined = AbortSignal.any([source.signal]);
+  source.abort();
+  const same = combined.reason === source.signal.reason;
+  return String(same) + ' ' + String(combined.reason?.name); // "true AbortError"
+}
+```
 
 `AbortSignal.timeout(ms)` aborts with `TimeoutError: The operation was aborted due to timeout`. Like Node.js's unref'd timer, it does not keep the program running.
 
@@ -106,7 +118,7 @@ See [Callback arguments](async.md#callback-arguments) for extra arguments and sp
 
 `new DOMException(message, name)` with a literal name is an error value: it can be thrown and rejected with, and a `catch` sees its `name` and `message` (`instanceof DOMException` is not supported).
 
-The compiler rejects `signal.reason`, `addEventListener`, `removeEventListener` and `onabort`.
+The compiler rejects `addEventListener`, `removeEventListener` and `onabort`.
 
 ## Node.js Buffer
 

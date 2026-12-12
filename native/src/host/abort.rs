@@ -124,6 +124,21 @@ pub mod __tsr_host_abort {
         signal.0.reason.get().is_some()
     }
 
+    /// Read the stored thrown value. Cloning Error keeps its JavaScript identity.
+    pub fn reason(signal: AbortSignal) -> Error {
+        reason_optional(Some(signal))
+    }
+
+    pub fn reason_optional(signal: Option<AbortSignal>) -> Error {
+        signal
+            .as_ref()
+            .and_then(|signal| signal.0.reason.get())
+            .map_or_else(
+                || Error::primitive(Primitive::Undefined, "undefined".encode_utf16().collect()),
+                |reason| (**reason).clone(),
+            )
+    }
+
     /// `signal.throwIfAborted()`.
     pub fn throw_if_aborted(signal: AbortSignal) -> Result<(), Error> {
         signal.0.reason.get().map_or(Ok(()), |e| Err((**e).clone()))

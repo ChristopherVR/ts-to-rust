@@ -780,6 +780,45 @@ export function run(): string {
 }` });
 });
 
+test('local subclass static values follow their base until the first own write', t => {
+  matchesNode(t, { 'entry.ts': `
+function family(start: number) {
+  class Base {
+    static n = start;
+    static label: string | undefined = 'base';
+    constructor(public id: number) {}
+    base(): number { return Base.n; }
+  }
+  class Child extends Base {
+    static seed = this.n + 1;
+    static advance(): number { this.n += 2; return Child.n; }
+    static reset(): void { Child.n = super.n; }
+    value(): number { return Child.n + this.id; }
+  }
+  class Leaf extends Child {}
+  class Other extends Base { static n = super.n * 3; }
+  class Sibling extends Base {
+    static { this.n++; }
+  }
+  const child = new Child(1);
+  return {
+    bump: () => Child.advance(),
+    base: () => ++Base.n,
+    leaf: () => Leaf.n++,
+    reset: () => { Child.reset(); return Child.n; },
+    ordered: () => { Child.n += ++Base.n; return Child.n; },
+    label: () => { Child.label = undefined; Base.label = 'changed'; return Leaf.label ?? '-'; },
+    read: () => [child.base(), child.value(), Leaf.n, Other.n, Child.seed, Sibling.n].join(','),
+  };
+}
+export function run(): string {
+  const a = family(4);
+  const b = family(10);
+  return [a.read(), String(a.base()), a.read(), String(a.bump()), String(a.base()), a.read(), String(a.leaf()), a.read(),
+    a.label(), String(a.reset()), a.read(), b.read(), String(b.base()), b.read(), String(b.ordered()), b.read()].join('|');
+}` });
+});
+
 test('a static block cannot indirectly read the outer class expression binding during initialization', t => {
   const { write, compile, reference } = workspace(t);
   write('entry.ts', `export function run(): number {
@@ -886,9 +925,10 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /cannot be constructed or tested before all static fields are initialized/u],
     ['export function f(): number { class C { static { this.x = 2; } static x = 1; } return C.x; }',
       /before its initialization|only earlier static fields/u],
+    ['export function f(): number { class Base { static x = 1; } class Child extends Base { static { super.x = 2; } } return Child.x; }',
+      /assign an inherited static field through the subclass name or this/u],
     ['export function f(): number { class C { static x = 1; static read = () => C.x; } C.x++; return C.read(); }',
       /cannot capture local static state before all fields are initialized/u],
-    ['export function f(): number { class C { static n = 1; } class D extends C {} return D.n; }', /class declarations in functions are unsupported here/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

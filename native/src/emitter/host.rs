@@ -725,6 +725,24 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "signalReason",
+        ABORT,
+        "reason",
+        None,
+        [Value(abort_signal)],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
+        "signalReasonOptional",
+        ABORT,
+        "reason_optional",
+        None,
+        [Value(optional_signal)],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
         "abortReason",
         ABORT,
         "abort_reason",

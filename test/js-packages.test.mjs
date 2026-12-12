@@ -2906,6 +2906,54 @@ test('aliased package tag tests distinguish strings and byte inputs across loops
   `, ['--compile-package', 'tags']);
 });
 
+test('load-time helper selection preserves lexical constants and distinct call types', async t => {
+  await matchesNode(t, [{ selected: {
+    'package.json': JSON.stringify({ name: 'selected', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'helpers.js': `
+      var suffix = "!";
+      var fast = { convert: function(x) { return x + x; }, label: function(x) { return x + suffix; } };
+      var slow = { convert: function(x) { return x; } };
+      exports.install = function(useFast) {
+        var source = useFast ? fast : slow;
+        for (var key in source) exports[key] = source[key];
+      };
+      exports.install(true);
+    `,
+    'index.js': `
+      var helpers = require('./helpers');
+      exports.run = function() {
+        return helpers.label(helpers.convert("a")) + helpers.convert(3);
+      };
+    `,
+  } }], `
+    import { run } from 'selected';
+    export function main(): string { return run(); }
+  `, ['--compile-package', 'selected']);
+});
+
+test('uninitialized locals distinguish dominating assignments from observable undefined', async t => {
+  await matchesNode(t, [{ counters: {
+    'package.json': JSON.stringify({ name: 'counters', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(n: number): string;',
+    'index.js': `
+      function Counter() { this.bits = 1; }
+      exports.run = function(n) {
+        var counter = new Counter();
+        var bits, maybe;
+        if (n > 0) maybe = n;
+        bits = counter.bits;
+        while (bits < n) { bits += 2; }
+        counter.bits = bits;
+        return counter.bits + ":" + (maybe === undefined ? "empty" : String(maybe));
+      };
+    `,
+  } }], `
+    import { run } from 'counters';
+    export function main(): string { return run(0) + "/" + run(4); }
+  `, ['--compile-package', 'counters']);
+});
+
 test('independent private state containers keep their payload types across modules', async t => {
   const side = (name, property, n) => `
     var Stream = require('./stream');

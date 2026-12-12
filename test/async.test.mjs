@@ -319,6 +319,59 @@ export async function trace(): Promise<string> {
 `, ['trace']);
 });
 
+test('named thenable spreads snapshot fields but bind methods to each destination', async t => {
+  await compare(t, LOG + `
+function mark(log: Log, n: number): number { log.put('mark' + n); return n; }
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const step = 2;
+  const source = {
+    n: mark(log, 1),
+    read() { return this.n += step; },
+    then(ok: (n: number) => void) { log.put('then' + this.n); ok(this.read()); }
+  };
+  const first = { ...source };
+  source.n = 5;
+  const second = { ...source, tail: mark(log, 3) };
+  const pending = Promise.resolve(second);
+  second.n = 10;
+  const result = await pending;
+  const a = await first;
+  const b = await source;
+  const c = await second;
+  const override = { ...source, then(ok: (n: number) => void) { ok(this.n * 2); } };
+  const d = await override;
+  return log.text + [result, a, b, c, d, source.n, first.n, second.n].join(',');
+}
+export async function helpers(): Promise<string> {
+  const log = new Log();
+  const offset = 3;
+  const helpers = {
+    value: mark(log, 4),
+    offset,
+    read() { return this.value + this.offset; }
+  };
+  const item = {
+    ...helpers,
+    value: mark(log, 8),
+    then(ok: (n: number) => void) { ok(this.read()); }
+  };
+  helpers.value = 12;
+  const a = await item;
+  const fn = { value: 7, then: function(ok: (n: number) => void) { ok(this.value); } };
+  const b = await { ...fn, value: 9 };
+  const onlyMethod = { then(ok: (n: number) => void) { ok(offset); } };
+  const c = await { ...onlyMethod };
+  return log.text + a + '/' + helpers.read() + '/' + b + '/' + c;
+}
+`, ['trace', 'helpers']);
+  rejects(t, `export async function invalid(): Promise<number> {
+    const source = { then(ok: (v: number) => void) { ok(1); } };
+    source.then = ok => ok(2);
+    return await { ...source };
+  }`, /assigning to a method is unsupported/u);
+});
+
 test('optional spreads on thenables distinguish absence from an explicit undefined', async t => {
   await compare(t, `
 interface Patch { n?: number | undefined }

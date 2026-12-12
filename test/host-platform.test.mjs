@@ -370,6 +370,54 @@ export async function promises(): Promise<string> {
   await matchesNode(t, source);
 });
 
+test('AbortSignal.reason preserves undefined, the default error and custom reason identity', async t => {
+  await matchesNode(t, `
+function optional(signal?: AbortSignal): string {
+  try { return String(signal?.reason) + ':' + String(signal?.reason.name); }
+  catch (error) { return String(error); }
+}
+function caughtSame(signal: AbortSignal): boolean {
+  try { signal.throwIfAborted(); return false; }
+  catch (error) { return error === signal.reason; }
+}
+export function defaults(): string {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const before = signal.reason;
+  const combined = AbortSignal.any([signal]);
+  const out = [typeof signal.reason, String(signal.reason === undefined), String(signal.reason?.message), optional(), optional(signal)];
+  out.push(String(signal.reason ?? 'pending'), String(!signal.reason), String(before == null));
+  try { out.push(String(signal.reason.name)); } catch (e) { out.push(String(e)); }
+  controller.abort();
+  const first = signal.reason;
+  controller.abort('ignored');
+  out.push(first ? 'aborted' : 'running', String(first ?? 'missing'));
+  out.push(String(before), String(first === signal.reason), String(signal.reason === combined.reason),
+    String(first === AbortSignal.abort().reason), String(first.name), String(signal.reason.message),
+    String(caughtSame(combined)), String(signal.reason instanceof Error), optional(signal));
+  return out.join('|');
+}
+export function primitive(): string {
+  const signal = AbortSignal.abort(-0);
+  const reason = signal.reason;
+  const out = [typeof reason, String(signal.reason === 0), String(AbortSignal.abort(null).reason === null),
+    String(AbortSignal.abort(false).reason === false), String(AbortSignal.abort('quit').reason === 'quit')];
+  if (typeof reason === 'number') out.push(String(1 / reason));
+  out.push(String(reason ?? 10), String(signal.reason || 10), String(!signal.reason));
+  const error = AbortSignal.abort(new TypeError('invalid'));
+  out.push(String(error.reason instanceof TypeError), String(error.reason), String(caughtSame(error)));
+  return out.join('|');
+}
+export function forwarded(): string {
+  const source = AbortSignal.abort(new Error('custom'));
+  const target = new AbortController();
+  target.abort(source.reason);
+  try { throw target.signal.reason; }
+  catch (error) { return String(error === source.reason) + ':' + String(error); }
+}
+`);
+});
+
 test('AbortController.abort and AbortSignal.abort preserve custom reasons, including through any', async t => {
   await matchesNode(t, `
 function report(signal: AbortSignal): string {
@@ -397,8 +445,10 @@ export function objectReason(): string {
   const signal = AbortSignal.abort(reason);
   const combined = AbortSignal.any([signal]);
   reason.code = 8;
+  const saved = combined.reason;
+  const reads = [String(saved === signal.reason), String(saved === reason), String(combined.reason.code), JSON.stringify(saved)];
   try { combined.throwIfAborted(); return 'running'; }
-  catch (error) { return String((error as { code: number }).code); }
+  catch (error) { return reads.join('|') + ':' + String((error as { code: number }).code); }
 }
 `);
 });
@@ -479,6 +529,7 @@ export async function timeout(): Promise<string> {
   log.put(check(signal));
   await new Promise<void>(resolve => setTimeout(() => resolve(), 300));
   late.abort();
+  log.put(String(signal.reason.name) + ':' + String(signal.reason === second.reason));
   log.put(check(first));
   log.put(check(second));
   log.put(check(AbortSignal.any([early.signal, signal])));

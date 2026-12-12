@@ -4609,6 +4609,33 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     })(statement);
     return ok;
   }
+  // An uninitialized local need not seed undefined into a cycle such as
+  // bits = state.bits; bits += 1; state.bits = bits. A plain assignment
+  // in the function body dominates later reads, except inside closures.
+  const initialWrites = new Map();
+  function assignedBeforeUse(decl, symbol) {
+    if (initialWrites.has(symbol)) return initialWrites.get(symbol);
+    initialWrites.set(symbol, false);
+    if (!ts.isVariableStatement(decl.parent.parent)) return false;
+    const block = decl.parent.parent.parent;
+    if (!ts.isBlock(block) || !isFunctionNode(block.parent) || symbol.declarations.length !== 1) return false;
+    const statement = block.statements.find(st => ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression)
+      && st.expression.operatorToken.kind === K.EqualsToken && ts.isIdentifier(st.expression.left)
+      && checker.getSymbolAtLocation(st.expression.left) === symbol && st.pos >= decl.end);
+    if (!statement) return false;
+    let safe = true;
+    (function visit(node, nested = false) {
+      if (!safe) return;
+      if (ts.isIdentifier(node) && node !== decl.name && node !== statement.expression.left && (nested || node.pos < statement.end)) {
+        const ref = ts.isShorthandPropertyAssignment(node.parent)
+          ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+        if (ref === symbol) safe = false;
+      }
+      ts.forEachChild(node, child => visit(child, nested || isFunctionNode(node)));
+    })(block);
+    initialWrites.set(symbol, safe);
+    return safe;
+  }
   function declareList(list, context) {
     for (const declaration of list.declarations) {
       if (!ts.isIdentifier(declaration.name)) {
@@ -4622,7 +4649,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         flowsFrom(declaration.initializer, value, declaration);
         assignmentFacts.set(nodeId(declaration) + sfx(declaration, context), value);
         add(target, value);
-      } else add(target, ['undefined']);
+      } else if (!assignedBeforeUse(declaration, symbol)) add(target, ['undefined']);
       if (usedOutsideItsBlock(symbol)) add(target, ['undefined']);
     }
   }
@@ -4802,8 +4829,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (!node) return;
       (function visit(child) {
         if (ts.isIdentifier(child)) {
-          const symbol = checker.getSymbolAtLocation(child);
-          if (symbol) mark(model.resolve(symbol));
+          const symbol = model.valueAt(child);
+          if (symbol) mark(symbol);
           for (const info of model.constructorTables.get(child)?.choices.values() ?? []) mark(info.symbol);
         } else if (ts.isBinaryExpression(child)) {
           const info = model.requiredInstanceClass(child);
@@ -5986,6 +6013,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // A local or parameter some nested function assigns.
     changedByClosure: symbol => changedByClosure(model.resolve(symbol)),
     // A hoisted `var` proved assigned before every read outside its block (see provesAssigned).
+    assignedBeforeUse,
     isProvedAssigned: declaration => ts.isIdentifier(declaration.name) && assignedVars.has(checker.getSymbolAtLocation(declaration.name)),
     isDefiniteRead: (node, s = '') => definiteReads.has(nodeId(node) + s),
     // The type a definite read has: what its field stores.

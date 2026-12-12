@@ -18,7 +18,7 @@ import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 
 const K = ts.SyntaxKind;
-const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic or used as values. Static fields need initializers and a class without inheritance. See Classes in functions in docs/language/classes.md)';
+const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic or used as values. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
@@ -3792,6 +3792,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           left: left ?? primitive, right: right ?? primitive } };
       }
     }
+    // signal?.reason.name skips the whole read for a missing signal. A present
+    // signal that has not aborted still throws when reading undefined.name.
+    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+        && q(node.expression) && host.isSignalReason(node.expression)) return optionalChain(node, locals);
     if (ts.isPropertyAccessExpression(node) && ['name', 'message'].includes(node.name.text)
         && !primitivePart(node.expression)) {
       const reason = rejectionReason(node.expression, locals);
@@ -3816,6 +3820,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isIdentifier(node) && locals.get(checker.getSymbolAtLocation(node))?.caught) {
       return caughtValue(node, locals);
+    }
+    if (host.isSignalReason(node)) {
+      return readReason(node, locals, host.signalReason(node, locals));
     }
     // Object.keys accepts `object`, which normally asks for a dynamic literal.
     // A literal with fixed symbol keys needs its concrete record representation.
@@ -4352,15 +4359,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!field) fail(node, 'unknown record field ' + node.name.text);
       const read = recordRead(field, input.ir);
       if (field.name === 'reason' && settledTypes.has(input.type)) {
-        const value = { kind: 'unwrap', value: read };
-        const primitive = primitivePart(node);
-        if (primitive) return { type: primitive.type, ir: { kind: 'errorpart', value, part: primitive.part } };
-        const type = valueType(checker.getTypeAtLocation(node));
-        if (errorRoot && classOf(type) === errorRoot.name) {
-          return { type, ir: withReason(value, name => ({ kind: 'caughtobject', name, type })) };
-        }
-        if (reasonView(node, locals)) return { type: DYN, ir: { kind: 'errorpart', value, part: 'data' } };
-        return { type: 'error', ir: value };
+        return readReason(node, locals, { kind: 'unwrap', value: read });
       }
       if (field.name === 'value' && settledTypes.has(input.type)) {
         if (nullishOf(field.type)) return narrowNullish({ type: field.type, ir: read }, node);
@@ -4414,6 +4413,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (local) {
         const read = { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
           : { kind: 'variable', name: local.name } };
+        if (local.type === 'error') return readReason(node, locals, read.ir);
         if (local.type === 'unit') return { type: 'undefined', ir: null };
         if (local.type === 'nullunit') return { type: 'undefined', ir: null, null: true };
         // A closure can invalidate narrowing by assigning the binding. Merely
@@ -9833,6 +9833,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const value = expression(node, locals);
     if (value.type === 'bool') return value;
+    if (value.type === 'error') return dynamic.truthy({ type: DYN, ir: { kind: 'errorpart', value: value.ir, part: 'data' } });
     if (value.type === DYN) return dynamic.truthy(value);
     if (unionOf(value.type)) return { type: 'bool', ir: { kind: 'union', op: 'truthy', value: value.ir, type: 'bool' } };
     if (unionOf(definedOf(value.type))) {
@@ -11536,18 +11537,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return local?.caught ? local : undefined;
   }
 
-  // A catch binding or a discriminated PromiseRejectedResult's reason, before narrowing.
+  function reasonLocal(node, locals) {
+    if (!ts.isIdentifier(node)) return undefined;
+    const local = locals.get(checker.getSymbolAtLocation(node));
+    return local?.type === 'error' && !local.caught ? local : undefined;
+  }
+
+  // A catch binding, promise rejection or abort reason, before narrowing.
   function rejectionReason(node, locals) {
     const caught = caughtBase(node, locals);
     if (caught) return { kind: 'caughterror', name: caught.name };
     node = stripParens(node);
+    const local = reasonLocal(node, locals);
+    if (local) return { kind: 'variable', name: local.name };
+    if (host.isSignalReason(node)) return host.signalReason(node, locals);
     if (!ts.isPropertyAccessExpression(node) || node.name.text !== 'reason' || q(node)
         || !libraryResult(typeAt(node.expression), 'PromiseRejectedResult')) return undefined;
     const input = expression(node.expression, locals);
     if (settledTypes.has(input.type)) return { kind: 'unwrap', value: { kind: 'field', name: 'reason', input: input.ir } };
   }
 
-  // A settled reason needs a local for the same tests and downcast as catch.
+  function readReason(node, locals, value) {
+    const primitive = primitivePart(node);
+    if (primitive) return { type: primitive.type, ir: { kind: 'errorpart', value, part: primitive.part } };
+    const type = valueType(checker.getTypeAtLocation(node));
+    if (errorRoot && classOf(type) === errorRoot.name) {
+      return { type, ir: withReason(value, name => ({ kind: 'caughtobject', name, type })) };
+    }
+    if (reasonView(node, locals)) return { type: DYN, ir: { kind: 'errorpart', value, part: 'data' } };
+    return { type: 'error', ir: value };
+  }
+
+  // A stored reason needs a local for the same tests and downcast as catch.
   // Bind it once even when a generic class has several runtime variants.
   function withReason(value, read) {
     if (value.kind === 'caughterror') return read(value.name);
@@ -11566,13 +11587,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if ((ts.isPropertyAccessExpression(bare) || ts.isElementAccessExpression(bare))
         && reasonView(bare.expression, locals)) return !primitivePart(bare);
-    if (!caughtBase(bare, locals) && !(ts.isPropertyAccessExpression(bare) && bare.name.text === 'reason'
-        && libraryResult(typeAt(bare.expression), 'PromiseRejectedResult'))) return false;
+    const stored = reasonLocal(bare, locals) || host.isSignalReason(bare)
+      || ts.isPropertyAccessExpression(bare) && bare.name.text === 'reason' && libraryResult(typeAt(bare.expression), 'PromiseRejectedResult');
+    if (!stored && !caughtBase(bare, locals)) return false;
     if (primitivePart(bare) || objectOf(valueType(typeAt(bare)))) return false;
     let child = node;
     while (ts.isParenthesizedExpression(child.parent) || ts.isAsExpression(child.parent) || ts.isTypeAssertionExpression(child.parent)
         || ts.isNonNullExpression(child.parent)) child = child.parent;
     const parent = child.parent;
+    if (stored && ts.isBinaryExpression(parent) && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken,
+      K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(parent.operatorToken.kind)) return true;
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === child) return true;
     if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InKeyword && parent.right === child) return true;
     return ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)
