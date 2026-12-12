@@ -138,7 +138,11 @@ For typed array updates such as `counts[next()]++` and `counts[i] += f()`, the r
 
 For a local that can hold a string or an instance of a class without a `length` member, reading `length` gives the string length or `undefined`, respectively. A chain such as `data instanceof Packed || data instanceof Worker` can narrow the second test to primitive inputs, which fail the class test.
 
-A missing optional numeric index reads as `undefined` on ordinary arrays, typed arrays and strings. A lookup such as `bytes[order[index]]` can therefore miss at either step. The index expression runs once per lookup. This rule only covers reads. A write to the key `undefined` would create a named property.
+A missing optional numeric index reads as `undefined` on ordinary arrays, typed arrays and strings. A lookup such as `bytes[order[index]]` can therefore miss at either step. The index expression runs once per lookup. A write through a missing key creates an ordinary property named `"undefined"`. Subsequent reads and updates see that property without changing the length or overwriting element zero.
+
+For indexed writes and `++` or `--`, the compiler tracks this property on a local numeric array or typed array when the binding keeps a fresh allocation and only its length and elements are used. A private numeric array can have holes and grow past its end. Negative and fractional keys are named properties, and only integer indexes from 0 through 4294967294 extend its length. Typed arrays keep their fixed length. Numeric element writes use the array’s conversion rules, while a named property keeps the original number.
+
+A typed array allocated once in a constructor can also keep this property per instance. The compiler checks that the field stays bound to that array and that helpers borrowing it only use numeric indexes or read its length. Escaping aliases, compound assignment through missing keys and enumerating the added properties remain unsupported.
 
 A reader that accepts strings and byte sequences can search for a string with one-argument `indexOf`, `lastIndexOf` and `includes`. A string reports UTF-16 positions, a Buffer searches UTF-8 bytes, and an ordinary array compares elements without coercion. A string never matches a numeric Uint8Array element.
 

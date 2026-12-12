@@ -472,18 +472,19 @@ impl Scalar {
         {
             return Some(Self::intern(Def::Union(members.to_vec())));
         }
-        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text]
-            .into_iter()
-            .filter(|member| members.contains(member))
-            .collect();
+        let mut ordered: Vec<Self> = [
+            Self::F64,
+            Self::Bool,
+            Self::Text,
+            Self::bigint(),
+            Self::symbol(),
+        ]
+        .into_iter()
+        .filter(|member| members.contains(member))
+        .collect();
         // A callable union holds distinct shared handles for its object
         // alternatives, including built-ins, shared arrays and records.
         if let Some(function) = members.iter().find(|ty| ty.func_signature().is_some()) {
-            for extra in [Self::bigint(), Self::symbol()] {
-                if members.contains(&extra) {
-                    ordered.push(extra);
-                }
-            }
             let mut rest = members.iter().filter(|member| !ordered.contains(member));
             if rest.next() != Some(function) {
                 return None;
@@ -495,6 +496,19 @@ impl Scalar {
                     return None;
                 }
                 ordered.push(object);
+            }
+            return (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
+        }
+        // Exact primitive values can accompany class handles, including
+        // the original receiver of a non-callable then getter.
+        if ordered.contains(&Self::bigint()) || ordered.contains(&Self::symbol()) {
+            for member in members {
+                if !ordered.contains(member) {
+                    if !member.is_class() {
+                        return None;
+                    }
+                    ordered.push(*member);
+                }
             }
             return (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
         }
@@ -1257,12 +1271,12 @@ impl fmt::Display for Scalar {
                 if let Some(kind) = members.iter().find_map(|member| member.typed()) {
                     params.push(kind.rust().to_owned());
                 }
-                if let Some(function) = callable {
-                    for extra in [Self::bigint(), Self::symbol()] {
-                        if members.contains(&extra) {
-                            params.push(extra.to_string());
-                        }
+                for extra in [Self::bigint(), Self::symbol()] {
+                    if members.contains(&extra) {
+                        params.push(extra.to_string());
                     }
+                }
+                if let Some(function) = callable {
                     params.push(function.to_string());
                 }
                 params.extend(

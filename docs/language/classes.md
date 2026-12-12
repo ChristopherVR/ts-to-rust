@@ -268,6 +268,10 @@ A member decorator can call `context.addInitializer` as a statement with a synch
 - Field and auto-accessor initializers registered with `addInitializer` run after that member receives its value and before the next field or static block. Static initializers run once per declaration. Instance initializers run once per object, before the constructor's own statements.
 - Before the last field is ready, the initializer can read and write initialized data fields directly. It cannot call receiver methods, pass the receiver as a value or return early. After all fields are ready it can use the receiver normally. Throwing stops later initializers, as in JavaScript.
 
+Constructor parameter properties such as `constructor(public count: number)` follow TypeScript's initialization order. Method initializers run before the argument is copied to `this.count`. With native class fields (ES2022 or newer with `useDefineForClassFields` enabled), defining the property clears any earlier write. Field initializers then see `undefined` until another initializer writes the property. TypeScript copies the argument after the last initializer, before the constructor body.
+
+With downlevel fields, TypeScript copies the argument before the first ordinary field. When the last instance field is decorated, TypeScript repeats the copy after that field's initializers. Otherwise writes by field initializers survive into the constructor body. An exception skips all remaining copies and constructor statements.
+
 For example, each instance below records `6` in `copy` because the initializer updates `count` before the next field runs.
 
 ```ts
@@ -280,7 +284,7 @@ function read(): number {
 }
 ```
 
-Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. Inheriting static accessors from another local class and combining instance `addInitializer` callbacks with constructor parameter properties remain unsupported. The other restrictions on local classes still apply.
+Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. Inheriting static accessors from another local class remains unsupported. For classes with parameter properties, use direct field access in instance initializers and avoid early returns, even on the last field. The other restrictions on local classes still apply.
 
 ## Error classes
 

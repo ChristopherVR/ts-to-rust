@@ -1783,6 +1783,173 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     && facts.every(fact => fact === 'number' || fact === 'undefined');
   const nanOperands = new Set();
   const mixedIndexKeys = new Set();
+  // Arrays can also have an ordinary property named "undefined". Track it
+  // separately from indexed storage when a fresh local never escapes and
+  // its only uses are numeric lookups, updates and length reads.
+  const localIndexUses = new Map();
+  const fieldIndexUses = new Map();
+  const indexFields = new Map();
+  const numericKeys = new Set();
+  const nonNumericKeys = new Set();
+
+  // An initialized field can keep its named property on the owning object
+  // as long as the field always names that allocation. A callee may borrow
+  // the bytes for numeric lookups, but cannot retain or inspect the object.
+  function borrowsElements(call, argument) {
+    const index = call.arguments.indexOf(argument);
+    if (index < 0 || call.arguments.some(ts.isSpreadElement)) return false;
+    const targets = [...callTargets.values()].filter(site => site.call === call);
+    if (!targets.length) return false;
+    return targets.every(site => site.complete && site.fns.size && [...site.fns].every(fn => {
+      const parameter = fn.parameters[index];
+      if (!parameter || !ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || !fn.body || readsArguments(fn)) return false;
+      const symbol = checker.getSymbolAtLocation(parameter.name);
+      const escapes = node => {
+        if (ts.isIdentifier(node) && node.text === parameter.name.text) {
+          const parent = node.parent;
+          if (ts.isShorthandPropertyAssignment(parent)) return true;
+          if (checker.getSymbolAtLocation(node) === symbol) {
+            if (parent.expression !== node || enclosingFunction(node) !== fn) return true;
+            if (ts.isElementAccessExpression(parent)) return !numericKeys.has(parent) || nonNumericKeys.has(parent);
+            return !ts.isPropertyAccessExpression(parent) || parent.name.text !== 'length';
+          }
+        }
+        return ts.forEachChild(node, escapes);
+      };
+      return !escapes(fn.body);
+    }));
+  }
+
+  function fixedField(info, key) {
+    if (info.base || subclassesOf(info).length || info.members.has(key) || !definitelyAssigned(info).has(key)) return false;
+    if ([...instanceCopies.values()].some(copy => copy.info === info && copy.fields.includes(key))) return false;
+    let initialized = false;
+    for (const [node, facts] of receivers) {
+      if (!ts.isPropertyAccessExpression(node) || node.name.text !== key || !classesOf(facts).includes(info)) continue;
+      if (facts.length !== 1 || node.questionDotToken) return false;
+      const use = node.parent;
+      if (ts.isBinaryExpression(use) && use.left === node && use.operatorToken.kind === K.EqualsToken
+          && node.expression.kind === K.ThisKeyword && enclosingFunction(node) === info.decl
+          && ts.isExpressionStatement(use.parent) && use.parent.parent === info.decl.body
+          && ts.isNewExpression(strip(use.right)) && !initialized) {
+        initialized = true;
+      } else if (ts.isElementAccessExpression(use) && use.expression === node && !use.questionDotToken) {
+        if (nonNumericKeys.has(use) && !fieldIndexUses.has(use)) return false;
+      } else if (ts.isPropertyAccessExpression(use) && use.expression === node && use.name.text === 'length') {
+        continue;
+      } else if (!ts.isCallExpression(use) || !borrowsElements(use, node)) return false;
+    }
+    return initialized;
+  }
+  function noteIndex(access, object, index, context, write) {
+    if (!object.length) return;
+    if (model.inBounds(access)) {
+      numericKeys.add(access);
+      return;
+    }
+    const numeric = index.length > 0 && index.every(f => f === 'number' || f === 'undefined');
+    const missing = index.includes('undefined') || isUnchecked(access.argumentExpression, context);
+    if (!numeric || missing) nonNumericKeys.add(access);
+    else numericKeys.add(access);
+    if (object.length !== 1) return;
+    const field = access.expression;
+    if (ts.isPropertyAccessExpression(field) && numeric && missing && object[0].startsWith('lib:')
+        && INDEXED_LIBRARIES.has(object[0].slice(4))) {
+      if (!fieldIndexUses.has(access)) fieldIndexUses.set(access, new Map());
+      fieldIndexUses.get(access).set(sfx(access, context), write);
+    }
+    if (!ts.isIdentifier(field)) return;
+    const fact = object[0];
+    if (!(fact.startsWith('array:') || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
+    const symbol = checker.getSymbolAtLocation(access.expression);
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer
+        || !ts.isVariableStatement(decl.parent.parent) || !ts.isBlock(decl.parent.parent.parent)) return;
+    const fresh = strip(decl.initializer);
+    if (!ts.isNewExpression(fresh) && !ts.isArrayLiteralExpression(fresh)) return;
+    const suffix = sfx(access, context);
+    const key = nodeId(decl) + suffix;
+    if (!localIndexUses.has(key)) localIndexUses.set(key, { decl, symbol, fact, suffix, accesses: new Set() });
+    const local = localIndexUses.get(key);
+    if (!index.every(f => f === 'number' || f === 'undefined')) local.invalid = true;
+    const update = access.parent;
+    const numericStep = fact.startsWith('array:') && (ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+      && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken);
+    if (numericStep || missing) {
+      local.accesses.add(access);
+      if (write) local.written = true;
+    }
+  }
+  function canLower(use) {
+    if (!writes(use)) return true;
+    const parent = use.parent;
+    return ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken
+      || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent);
+  }
+  function indexStorage() {
+    const storage = new Map();
+    const remember = (access, suffix, spec) => {
+      storage.set(nodeId(access) + suffix, spec);
+      nanOperands.delete(nodeId(access.argumentExpression) + suffix);
+      const key = strip(access.argumentExpression);
+      if (ts.isElementAccessExpression(key)) storedElements.add(nodeId(key) + suffix);
+    };
+    const candidates = new Map();
+    for (const [access, uses] of fieldIndexUses) {
+      const field = access.expression;
+      const [info] = classesOf(receivers.get(field) ?? []);
+      if (!info) continue;
+      const key = field.name.text;
+      const id = propertySlot(info, key);
+      if (!candidates.has(id)) candidates.set(id, { info, key, uses: [], written: false });
+      const entry = candidates.get(id);
+      for (const [suffix, write] of uses) {
+        entry.uses.push({ access, suffix });
+        entry.written ||= write;
+      }
+    }
+    for (const { info, key, uses, written } of candidates.values()) {
+      if (!written || !fixedField(info, key) || uses.some(({ access }) => !canLower(access))) continue;
+      const names = [...own.get(info), ...info.members.keys()];
+      let name = 'tsrIndex_' + key;
+      while (names.some(n => n.startsWith(name))) name += '_';
+      const spec = { name, field: key };
+      if (!indexFields.has(info)) indexFields.set(info, []);
+      indexFields.get(info).push(spec);
+      for (const { access, suffix } of uses) remember(access, suffix, spec);
+    }
+    for (const local of localIndexUses.values()) {
+      if (!local.written || local.invalid) continue;
+      const { decl, symbol, suffix, fact, accesses } = local;
+      const fn = enclosingFunction(decl);
+      if (!fn || symbol.declarations?.length !== 1) continue;
+      const sparse = fact.startsWith('array:');
+      if (sparse && !read(Number(fact.slice(6))).every(f => f === 'number')) continue;
+      const fresh = strip(decl.initializer);
+      const sized = sparse && ts.isNewExpression(fresh);
+      if (sized && (fresh.arguments?.length !== 1 || ts.isSpreadElement(fresh.arguments[0]))) continue;
+      const unsafe = node => {
+        if (ts.isIdentifier(node) && node !== decl.name && node.text === decl.name.text) {
+          const use = node.parent;
+          const binding = ts.isShorthandPropertyAssignment(use)
+            ? checker.getShorthandAssignmentValueSymbol(use) : checker.getSymbolAtLocation(node);
+          if (binding !== symbol) return false;
+          if (enclosingFunction(node) !== fn || node.pos < decl.end || use.expression !== node) return true;
+          if (ts.isPropertyAccessExpression(use)) return use.name.text !== 'length' || writes(use);
+          if (!ts.isElementAccessExpression(use) || use.questionDotToken || ts.isDeleteExpression(use.parent)) return true;
+          if (sparse) accesses.add(use);
+          if (accesses.has(use)) return !canLower(use);
+        }
+        return ts.forEachChild(node, unsafe);
+      };
+      if (unsafe(fn.body)) continue;
+      const spec = { decl, sparse, sized, kind: fact.slice(4) };
+      storage.set(nodeId(decl) + suffix, spec);
+      for (const access of accesses) remember(access, suffix, spec);
+    }
+    return storage;
+  }
+
   // `if` statements without `else` whose condition is always true.
   const alwaysTaken = new Set();
   // Element reads of `undefined` or `null` (see the ElementAccessExpression case): which one.
@@ -1848,7 +2015,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         fields.push(key);
       }
     }
-    return { target, fields };
+    return { target, fields, info };
   }
   const copyLoops = new Map();
   const emptyAnds = new Map();
@@ -3317,9 +3484,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         // A hoisted `var i` is initially undefined. The loop proof
         // includes its numeric initializer, increment and lack of writes.
         const inferredIndex = typeOf(node.argumentExpression, context);
-        // Compiled arrays and strings have no named "undefined" property.
-        // Use a non-index for a missing numeric key, preserving evaluation of
-        // both receiver and key. Dictionaries and writes need their real keys.
+        noteIndex(node, object, inferredIndex, context, false);
+        // By default a missing key reads absent. indexStorage replaces this
+        // conversion when a write creates the named property "undefined".
         const mixedKey = inferredIndex.includes('number') && inferredIndex.some(textFact);
         const missingIndex = (mixedKey || inferredIndex.includes('undefined')) && !model.inBounds(node)
           && inferredIndex.every(fact => fact === 'number' || fact === 'undefined' || mixedKey && textFact(fact))
@@ -4230,6 +4397,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (ts.isElementAccessExpression(target)) {
       const object = typeOf(target.expression, context);
       const index = typeOf(target.argumentExpression, context);
+      noteIndex(target, object, index, context, true);
       const element = arrayElement(object);
       noteReceiver(target, object);
       mutates(object);
@@ -5434,6 +5602,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     narrowedArrays.clear();
     nanOperands.clear();
     mixedIndexKeys.clear();
+    localIndexUses.clear();
+    numericKeys.clear();
+    nonNumericKeys.clear();
+    fieldIndexUses.clear();
     alwaysTaken.clear();
     nothingReads.clear();
     failedConditions.clear();
@@ -6479,8 +6651,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const list = [...variants].filter(([suffix, owner]) => owner === fn && walkedVariants.has(suffix)).map(([suffix]) => suffix);
     return valueUses.has(fn) || !list.length ? ['', ...list] : list;
   }
+  const indexedLocals = indexStorage();
   return {
     rounds,
+    indexStorage: (node, s = '') => indexedLocals.get(nodeId(node) + s),
+    indexFields: info => indexFields.get(info) ?? [],
     failures: [...failures.values()],
     argumentParameter,
     argumentList,

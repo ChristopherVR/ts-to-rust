@@ -1425,6 +1425,9 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const heritage = info.base ? ' extends ' + classValue(info.base, classRef) : info.extendsError ? ' extends Error' : '';
     out.add(`export class ${info.name}${heritage} {\n`, info.decl.getStart(source));
     const assigned = types.definitelyAssigned(info);
+    for (const { name, field } of types.indexFields(info)) {
+      out.add(`  ${name}Missing: number | undefined = undefined;\n` + indexOperations(name, undefined, field));
+    }
     // An array-like hierarchy (`this[i] = node`): numeric index storage, where an index never
     // written reads `undefined`.
     const index = types.indexType(info, classRef);
@@ -2233,6 +2236,85 @@ function ${name}(target: ${snapshot}, rhs: number): number {
       while (module.source.identifiers.has(name)) name += '_';
       arrayLikeHelpers.set(key, { name, module, text:
         `function ${name}(old: number, _next: number | undefined): number { return old; }\n` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
+  function indexOperations(name, kind, field) {
+    const prefix = field ? '  ' : '';
+    const define = field ? name : 'function ' + name;
+    const state = field ? '' : `state: ${name}, `;
+    const param = field ? '' : `, list: ${kind}`;
+    const list = field ? 'this.' + field : 'list';
+    const missing = field ? 'this.' + name + 'Missing' : 'state.missing';
+    const update = field ? 'this.' + name : name;
+    const args = field ? '' : 'state, ';
+    const tail = field ? '' : ', list';
+    return `${define}Read(${state}key: number | undefined${param}): number | undefined {
+  return key === undefined ? ${missing} : ${list}[key];
+}
+${define}Write(${state}key: number | undefined, value: number${param}): number {
+  if (key === undefined) ${missing} = value;
+  else ${list}[key] = value;
+  return value;
+}
+${define}Step(${state}key: number | undefined, delta: number, prefix: boolean${param}): number {
+  const old = ${update}Read(${args}key${tail}) ?? NaN;
+  ${update}Write(${args}key, old + delta${tail});
+  return prefix ? old + delta : old;
+}`.replace(/^/gmu, prefix) + '\n';
+  }
+  // A private numeric array with arbitrary keys can grow past its end.
+  // Track holes by absence and keep named properties out of the length.
+  function numericTable({ decl, sized }) {
+    const module = moduleOf(decl);
+    const key = JSON.stringify([module.file, 'numericTable', sized]);
+    if (!arrayLikeHelpers.has(key)) {
+      for (const global of ['String', 'Object', 'RangeError', 'NaN']) {
+        if (checker.resolveName(global, module.source, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === module.source) {
+          jsFail(decl, global + ' is shadowed in a numeric array update');
+        }
+      }
+      let name = 'tsrNumericTable' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      const init = sized ? `constructor(size: number) {
+    if (size !== (size >>> 0)) throw new RangeError("Invalid array length");
+    this.length = size >>> 0;
+  }` : `constructor(values: number[]) {
+    this.length = values.length;
+    for (let i = 0; i < values.length; i++) this.items[String(i)] = values[i]!;
+  }`;
+      const text = `class ${name} {
+  items: Record<string, number> = Object.create(null);
+  length: number;
+  ${init}
+  Read(key: number | undefined): number | undefined {
+    return this.items[String(key)];
+  }
+  Write(key: number | undefined, value: number): number {
+    this.items[String(key)] = value;
+    if (key !== undefined && key >= this.length && key < 4294967295 && key === (key >>> 0)) this.length = key + 1;
+    return value;
+  }
+  Step(key: number | undefined, delta: number, prefix: boolean): number {
+    const old = this.Read(key) ?? NaN;
+    this.Write(key, old + delta);
+    return prefix ? old + delta : old;
+  }
+}
+`;
+      arrayLikeHelpers.set(key, { name, module, text });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
+  function indexHelper(spec) {
+    const { decl, kind } = spec;
+    const module = moduleOf(decl);
+    const key = JSON.stringify([module.file, 'optionalIndex', decl.pos, kind]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrIndex' + arrayLikeHelpers.size;
+      while (['', 'State', 'Read', 'Write', 'Step'].some(s => module.source.identifiers.has(name + s))) name += '_';
+      const text = `class ${name} { missing: number | undefined = undefined; }\n` + indexOperations(name, kind);
+      arrayLikeHelpers.set(key, { name, module, text });
     }
     return arrayLikeHelpers.get(key).name;
   }
@@ -3196,6 +3278,60 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           edits.push({ pos: node.end, end: node.end, text: logical ? ')' : ' ?? NaN)', after: true });
         }
       }
+      if (ts.isVariableDeclaration(node)) {
+        const spec = types.indexStorage(node, env.s);
+        if (spec?.sparse) {
+          const init = strip(node.initializer);
+          const value = spec.sized ? init.arguments[0] : init;
+          visit(node.name);
+          edits.push({ pos: init.getStart(source), end: value.getStart(source), text: 'new ' + numericTable(spec) + '(' });
+          visit(value);
+          edits.push({ pos: value.end, end: init.end, text: ')', after: true });
+          return;
+        }
+      }
+      if (ts.isVariableStatement(node)) {
+        for (const decl of node.declarationList.declarations) {
+          const spec = types.indexStorage(decl, env.s);
+          if (!spec || spec.sparse) continue;
+          const name = indexHelper(spec);
+          const pos = node.getStart(source);
+          edits.push({ pos, end: pos, text: `const ${name}State = new ${name}();\n` });
+        }
+      }
+      // The local binding is stable. Evaluate the key and the RHS once
+      // before borrowing the list, since either can update its elements.
+      const indexed = ts.isElementAccessExpression(node) && !isWriteTarget(node) ? node
+        : ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken ? node.left
+        : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand : undefined;
+      const storage = indexed && ts.isElementAccessExpression(indexed) && types.indexStorage(indexed, env.s);
+      if (storage) {
+        const key = indexed.argumentExpression;
+        const op = indexed === node ? 'read' : ts.isBinaryExpression(node) ? 'write' : 'step';
+        const name = storage.sparse ? '' : storage.name ?? indexHelper(storage);
+        const fn = name + op[0].toUpperCase() + op.slice(1);
+        let tail = '';
+        if (storage.field || storage.sparse) {
+          const owner = storage.sparse ? indexed.expression : indexed.expression.expression;
+          edits.push({ pos: node.getStart(source), end: owner.getStart(source), text: '' });
+          visit(owner);
+          edits.push({ pos: owner.end, end: key.getStart(source), text: '.' + fn + '(', after: true });
+        } else {
+          tail = ', ' + (localName(checker.getSymbolAtLocation(indexed.expression)) ?? indexed.expression.text);
+          edits.push({ pos: node.getStart(source), end: key.getStart(source), text: fn + '(' + name + 'State, ' });
+        }
+        visit(key);
+        if (op === 'write') {
+          edits.push({ pos: key.end, end: node.right.getStart(source), text: ', ', after: true });
+          visit(node.right);
+          edits.push({ pos: node.end, end: node.end, text: tail + ')', after: true });
+        } else {
+          const args = op === 'step' ? `, ${node.operator === K.PlusPlusToken ? 1 : -1}, ${ts.isPrefixUnaryExpression(node)}` : '';
+          edits.push({ pos: key.end, end: node.end, text: args + tail + ')', after: true });
+        }
+        return;
+      }
       // Evaluate the receiver and key once. Delay the RHS until after the read,
       // and return the numeric result before typed storage wraps or rounds it.
       if (ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstCompoundAssignment
@@ -4028,7 +4164,8 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       // A for-in/of head binds a fresh constant each iteration unless the body changes it.
       if (writes || !declaration.initializer && !inLoopHead) constant = false;
       const inferred = types.variable(declaration, classRef, env.s);
-      const type = typed(inferred, declaration, 'variable ' + symbol.name);
+      const spec = types.indexStorage(declaration, env.s);
+      const type = spec?.sparse ? numericTable(spec) : typed(inferred, declaration, 'variable ' + symbol.name);
       edits.push({ pos: declaration.name.end, end: declaration.name.end,
         text: inLoopHead ? '' : ': ' + type + (declaration.initializer || types.assignedBeforeUse(declaration, symbol) ? '' : ' = undefined') });
     }

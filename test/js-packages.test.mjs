@@ -4082,6 +4082,90 @@ test('mixed array lookup keys use canonical numeric strings and evaluate once', 
   ['--compile-package', 'tables']);
 });
 
+test('optional numeric writes and updates distinguish the undefined property from elements', async t => {
+  await matchesNode(t, [{ tables: {
+    'package.json': JSON.stringify({ name: 'tables', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(index?: number): string;',
+    'index.js': `
+      exports.run = function(index) {
+        var plain = [3, 9];
+        var bytes = new Uint8Array([1, 2]);
+        var first = plain[index]++;
+        var assigned = bytes[index] = 256;
+        var before = bytes[index]++;
+        var after = --bytes[index];
+        return [String(first), String(plain[index]), String(plain.length), String(assigned),
+          String(before), String(after), String(bytes[index]), String(bytes[0])].join("/");
+      };`,
+  } }], `
+    import { run } from 'tables';
+    export function main(): string { return [run(), run(0), run(1), run(2), run(5), run(-1), run(1.5), run(NaN)].join('|'); }
+  `, ['--compile-package', 'tables']);
+});
+
+test('optional numeric writes keep sparse holes, non-index properties and length limits', async t => {
+  await matchesNode(t, [{ holes: {
+    'package.json': JSON.stringify({ name: 'holes', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(size: number, key?: number): string;',
+    'index.js': `
+      exports.run = function(size, key) {
+        try {
+          var cells = new Array(size);
+          cells[key] = 10;
+          var old = cells[key]++;
+          return [String(old), String(cells[key]), String(cells.length), String(cells[0]), String(cells[1])].join("/");
+        } catch (e) { return e.name + ":" + e.message; }
+      };`,
+  } }], `
+    import { run } from 'holes';
+    export function main(): string {
+      return [run(1), run(1, -0), run(1, 1), run(1, 9), run(1, -5), run(1, 0.25),
+        run(1, 4294967294), run(1, 4294967295), run(1, Infinity), run(-1), run(3.5)].join('|');
+    }
+  `, ['--compile-package', 'holes']);
+});
+
+test('optional nested index writes evaluate the key and value once before the store', async t => {
+  await matchesNode(t, [{ tables: {
+    'package.json': JSON.stringify({ name: 'tables', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      exports.run = function() {
+        var order = [1];
+        var bytes = new Uint16Array(2);
+        var codes = [4, 6];
+        var i = 0;
+        bytes[order[i++]] = i + 7;
+        bytes[order[i++]] = i + 7;
+        var old = bytes[order[i++]]++;
+        var after = --bytes[order[i++]];
+        var next = codes[i++ - 4]++;
+        return [String(bytes[1]), String(old), String(after), String(bytes[order[i]]),
+          String(next), String(codes[0]), String(i)].join("/");
+      };`,
+  } }], "import { run } from 'tables'; export function main(): string { return run(); }", ['--compile-package', 'tables']);
+});
+
+test('optional nested keys on typed fields keep separate properties per instance', async t => {
+  await matchesNode(t, [{ tables: {
+    'package.json': JSON.stringify({ name: 'tables', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Table() { this.data = new Uint16Array(2); }
+      function assign(t, order, key) { t.data[order[key]] = 65536; }
+      Table.prototype.at = function(key) { return this.data[key]; };
+      Table.prototype.next = function(key) { return ++this.data[key]; };
+      exports.run = function() {
+        var a = new Table(), b = new Table();
+        var order = [1];
+        assign(a, order, 0);
+        assign(b, order, 2);
+        return [String(a.at(order[0])), String(a.at(order[2])), String(b.next(order[3])),
+          String(b.at(order[2])), String(a.next(order[0]))].join("/");
+      };`,
+  } }], "import { run } from 'tables'; export function main(): string { return run(); }", ['--compile-package', 'tables']);
+});
+
 test('optional numeric indexes preserve missing reads, nested lookups and index effects', async t => {
   await matchesNode(t, [{ tables: {
     'package.json': JSON.stringify({ name: 'tables', main: 'index.js', types: 'index.d.ts' }),

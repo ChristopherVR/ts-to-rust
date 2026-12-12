@@ -1983,6 +1983,108 @@ export async function trace(): Promise<string> {
 `, ['trace']);
 });
 
+test('mixed then callback signatures preserve bigint precision and symbol identity during queued jobs', async t => {
+  await compare(t, LOG + `
+type Large = (ok: (n: bigint) => void, bad: (token: symbol) => void) => void;
+type Named = (ok: (s: string) => void, bad: (n: bigint) => void) => void;
+type Key = (ok: (token: symbol) => void, bad: (n: number) => void) => void;
+type Choice = Large | Named | Key | number;
+class Source {
+  mode = 0;
+  constructor(public log: Log, public key: symbol, public stored: Large) {}
+  get then(): Choice {
+    const m = this.mode;
+    this.log.put('read' + m);
+    if (m === 0) return 0;
+    if (m === 1) return this.stored;
+    if (m === 2 || m === 3) return (ok: (s: string) => void, bad: (n: bigint) => void) => {
+      this.log.put('named' + m);
+      if (m === 3) bad(9007199254740995n);
+      ok('text');
+    };
+    return (ok: (s: symbol) => void, bad: (n: number) => void) => {
+      this.log.put('key' + m);
+      if (m === 5) bad(404);
+      ok(this.key);
+    };
+  }
+}
+function observe(item: Source, log: Log): void {
+  Promise.resolve<Source | symbol | string | bigint>(item).then(x => {
+    if (typeof x === 'symbol') log.put('same' + (x === item.key));
+    else if (typeof x === 'bigint') log.put('big' + (x + 1n));
+    else if (typeof x === 'string') log.put('value' + x);
+    else log.put('plain' + (x === item));
+  }, e => {
+    if (typeof e === 'symbol') log.put('rejectSame' + (e === item.key));
+    else log.put('reject ' + typeof e + ' ' + String(e));
+  });
+}
+function show(log: Log, value: bigint | symbol | string): void {
+  log.put(typeof value + '/' + String(value) + '/' + (value ? 'yes' : 'no'));
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const id: symbol = Symbol('id');
+  const item = new Source(log, id, (ok, bad) => { log.put('stored'); ok(9007199254740993n); });
+  observe(item, log);
+  item.mode = 1;
+  const saved = item.then;
+  observe(item, log);
+  item.stored = (ok, bad) => { log.put('replacement'); bad(id); ok(0n); };
+  observe(item, log);
+  for (let i = 2; i <= 5; i++) { item.mode = i; observe(item, log); }
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  if (typeof saved === 'function') saved((x: symbol | string | bigint) => show(log, x),
+    (e: number | symbol | bigint) => log.put(String(e)));
+  show(log, 0n);
+  show(log, id);
+  show(log, '');
+  await 0;
+  return log.text;
+}
+`, ['run']);
+});
+
+test('direct await and stored handlers agree on the order of all five primitive callback types', async t => {
+  await compare(t, LOG + `
+type Value = symbol | bigint | string | number | boolean;
+type Basic = (ok: (value: string | boolean | number) => void) => void;
+type Exact = (ok: (value: symbol | bigint) => void) => void;
+class Source {
+  useExact = false;
+  constructor(public basic: Basic, public exact: Exact) {}
+  get then(): Exact | Basic { return this.useExact ? this.exact : this.basic; }
+}
+function read(value: Value, log: Log): void {
+  log.put(typeof value + ':' + String(value) + ':' + (value ? 'true' : 'false'));
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const key: symbol = Symbol('test');
+  const item = new Source(ok => ok(false), ok => ok(key));
+  read(await item, log);
+  item.basic = ok => ok(0);
+  read(await item, log);
+  item.basic = ok => ok('ready');
+  const saved = item.then;
+  read(await item, log);
+  item.useExact = true;
+  const first = await item;
+  log.put('same' + (first === key));
+  read(first, log);
+  item.exact = ok => { queueMicrotask(() => ok(0n)); };
+  queueMicrotask(() => log.put('tick'));
+  read(await item, log);
+  item.exact = ok => ok(12345678901234567890n);
+  read(await item, log);
+  saved((value: Value) => read(value, log));
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('mixed then getters reject direct reads of unrepresentable combinations', t => {
   rejects(t, `
     class Source {
@@ -1994,10 +2096,10 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
     export function run(): boolean { return new Source().then instanceof DataView; }
   `, /shared DataView needs a fresh whole ArrayBuffer/);
   rejects(t, `
-    type One = (ok: (n: bigint) => void) => void;
+    type One = (ok: (n: bigint, flag: boolean) => void) => void;
     type Two = (ok: (s: string) => void) => void;
     class Source {
-      get then(): One | Two | number { return (ok: (n: bigint) => void) => ok(1n); }
+      get then(): One | Two | number { return (ok: (n: bigint, flag: boolean) => void) => ok(1n, true); }
     }
     export function run(): string { return typeof new Source().then; }
   `, /unsupported result type/);

@@ -18,7 +18,7 @@ import { written } from './decorators.mjs';
 
 const K = ts.SyntaxKind;
 
-export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses, instanceHooks = new Set() }) {
+export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses, instanceHooks = new Map(), nativeFields = true }) {
   for (const file of files) {
     const found = [];
     (function visit(node, inFunction) {
@@ -381,8 +381,22 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       // effects still run in order, immediately after super and before user code.
       const deferred = new Map();
       const assignments = [];
-      if (item.hooks.size && ctor?.parameters.some(p => ts.isParameterPropertyDeclaration(p, ctor))) {
-        fail(ctor, 'local decorator initializers cannot run before constructor parameter properties');
+      // Hooks can observe undefined and each other's writes before tsc
+      // assigns the arguments to their corresponding parameter properties.
+      const properties = new Map();
+      const propertyFields = [];
+      const pending = [];
+      const copies = [];
+      if (item.hooks.size && ctor) for (const param of ctor.parameters) {
+        if (!ts.isParameterPropertyDeclaration(param, ctor)) continue;
+        if (!ts.isIdentifier(param.name)) fail(param, 'a parameter property needs an identifier');
+        const name = param.name.text;
+        const type = param.type ? emitNode(param.type, child => rewrite(child, true))
+          : checker.typeToString(checker.getTypeAtLocation(param.name), param, ts.TypeFormatFlags.NoTruncation);
+        const modifiers = ts.getModifiers(param).map(m => m.getText()).join(' ');
+        properties.set(name, { type });
+        propertyFields.push(`${modifiers} ${name}: ${type}${param.questionToken ? ' | undefined' : ''};`);
+        copies.push(`this.${name} = ${name};`);
       }
       const lastField = item.node.members.filter(m => memberPlace.get(m) === 'field').at(-1);
       function checkConstructorScope(node) {
@@ -395,23 +409,49 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         }
         ts.forEachChild(node, checkConstructorScope);
       }
+      let fieldsStarted = false;
+      const initializer = child => {
+        if (ts.isPropertyAccessExpression(child) && child.expression.kind === K.ThisKeyword
+            && (!fieldsStarted || nativeFields)) {
+          const property = properties.get(child.name.text);
+          if (property) {
+            if (!property.slot) {
+              property.slot = fresh('__tsr_pending_' + child.name.text);
+              pending.push(`let ${property.slot}: ${property.type} | undefined = undefined;`);
+            }
+            if (!fieldsStarted && written(child)) property.reset = true;
+            return property.slot;
+          }
+        }
+        return rewrite(child, true);
+      };
       if (item.captures.length || item.hooks.size) for (const member of item.node.members) {
         // The decorator pass positioned each initializer at its execution
         // point. Until the last field, only direct field operations are safe.
         if (item.hooks.has(member)) {
-          if (lastField && member.pos < lastField.pos) {
+          if (properties.size || lastField && member.pos < lastField.pos) {
             checkConstructorScope(member.body);
             memberPlace.set(member, 'ctor');
             deferred.set(member, '');
-            assignments.push(emitNode(member.body, child => rewrite(child, true)));
+            assignments.push(emitNode(member.body, initializer));
           } else assignments.push(`this.${member.name.text}();`);
           continue;
         }
-        if (memberPlace.get(member) !== 'field' || !member.initializer) continue;
+        if (memberPlace.get(member) !== 'field') continue;
+        // Downlevel emit also writes the arguments after method decorators
+        // and before field initializers. Native fields only reserve the keys.
+        if (!fieldsStarted) {
+          if (!nativeFields) assignments.push(...copies);
+          else for (const property of properties.values()) {
+            if (property.reset) assignments.push(`${property.slot} = undefined;`);
+          }
+        }
+        fieldsStarted = true;
+        if (!member.initializer) continue;
         const readsCapture = node => ts.isIdentifier(node) && item.captures.some(c => c.symbol === (
           ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
             : checker.getSymbolAtLocation(node))) || ts.forEachChild(node, readsCapture);
-        if (!assignments.length && !readsCapture(member.initializer)) continue;
+        if (!properties.size && !assignments.length && !readsCapture(member.initializer)) continue;
         if (!ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) {
           fail(member, 'a field initialized from a capture needs an identifier name');
         }
@@ -421,12 +461,18 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           : checker.typeToString(checker.getTypeAtLocation(member.name), member, ts.TypeFormatFlags.NoTruncation);
         const modifiers = (member.modifiers ?? []).map(m => m.getText() + ' ').join('');
         deferred.set(member, `${modifiers}${member.name.getText()}: ${type};`);
-        assignments.push(`this.${member.name.getText()} = ${emitNode(member.initializer, child => rewrite(child, true))};`);
+        assignments.push(`this.${member.name.getText()} = ${emitNode(member.initializer, initializer)};`);
       }
       // The constructor takes the environment first and keeps it once the object exists.
-      const keep = [`this.#__tsr_env_${item.name} = __tsr_env;`, ...assignments].join(' ');
+      // A decorated last field leaves an initializer queue in the constructor.
+      // In that case tsc repeats even downlevel parameter copies after it.
+      if (nativeFields || !fieldsStarted || [...item.hooks].some(m => instanceHooks.get(m.name.text).finalFieldDecorated)) {
+        assignments.push(...copies);
+      }
+      const keep = [`this.#__tsr_env_${item.name} = __tsr_env;`, ...pending, ...assignments].join(' ');
       function constructorText() {
-        const parameters = ctor.parameters.map(parameter => emitNode(parameter, child => rewrite(child, true)));
+        const parameters = ctor.parameters.map(parameter => emitNode(parameter, child =>
+          properties.size && parameter.modifiers?.includes(child) ? '' : rewrite(child, true)));
         parameters.unshift(`__tsr_env: ${item.envClass}`);
         const statements = ctor.body.statements;
         const superCall = heritageType && statements.find(statement => ts.isExpressionStatement(statement)
@@ -447,7 +493,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         .map(member => deferred.get(member) ?? emitNode(member, child => rewrite(child, true)));
       if (item.needsEnv) {
         if (!ctor) members.unshift(implicitConstructor());
-        members.unshift(`#__tsr_env_${item.name}!: ${item.envClass};`);
+        members.unshift(`#__tsr_env_${item.name}!: ${item.envClass};`, ...propertyFields);
         members.push(`static ${item.envOf}(value: ${item.name}): ${item.envClass} { return value.#__tsr_env_${item.name}; }`);
       }
       let topLevel = item.node;

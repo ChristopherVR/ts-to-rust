@@ -78,7 +78,7 @@ export function createPromiseLowering(ctx) {
         const union = ctx.unionAt(input);
         if (union && union.type !== input) return;
         for (const member of union?.members ?? [input]) {
-          if (!['f64', 'text', 'bool'].includes(member)) return;
+          if (!ctx.unionPrimitives.includes(member)) return;
           inputs[index].add(member);
         }
       }
@@ -105,7 +105,7 @@ export function createPromiseLowering(ctx) {
       const union = ctx.unionAt(arg);
       if (union && union.type !== arg) return;
       const members = union?.members ?? [arg];
-      if (members.every(member => ['text', 'bool', 'f64'].includes(member))) return { arg, members };
+      if (members.every(member => ctx.unionPrimitives.includes(member))) return { arg, members };
     };
     const outputs = to.params.map(input);
     const inputs = from.params.map(input);
@@ -659,13 +659,13 @@ export function createPromiseLowering(ctx) {
         const union = ctx.unionAt(input);
         if (input?.startsWith('class<') && input === `class<${ctx.errorRoot()?.name}>`) {
           settle.value = { kind: 'errorobject', value };
-        } else if (union && union.type === input && union.members.every(type => ['text', 'f64', 'bool'].includes(type))) {
+        } else if (union && union.type === input && union.members.every(type => ctx.unionPrimitives.includes(type))) {
           const reason = type => primitiveReason(type, { kind: 'union', op: 'get', type, value });
           settle.value = union.members.slice(0, -1).reduceRight((no, type) => ({
             kind: 'conditional', test: { kind: 'union', op: 'is', type, value }, yes: reason(type), no
           }), reason(union.members.at(-1)));
         } else {
-          if (input && !['text', 'f64', 'bool', 'bigint', 'symbol'].includes(input)) fail(node, 'unsupported then rejection type');
+          if (input && !ctx.unionPrimitives.includes(input)) fail(node, 'unsupported then rejection type');
           settle.value = primitiveReason(input, input ? value : { kind: 'void' });
         }
       } else {
@@ -730,7 +730,7 @@ export function createPromiseLowering(ctx) {
       const callback = binding.params[0];
       const input = (ctx.fnOf(callback) ?? ctx.funcOf(callback))?.params[0];
       const values = ctx.unionAt(input)?.members ?? [input];
-      if (values.every(value => ['text', 'f64', 'bool'].includes(value))) {
+      if (values.every(value => ctx.unionPrimitives.includes(value))) {
         inner = ctx.unionType([...values, ctx.valueType(ctx.typeAt(node))]);
       }
     }

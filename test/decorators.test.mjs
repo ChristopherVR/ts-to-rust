@@ -39,7 +39,8 @@ function workspace(t, options = {}) {
     for (const [path, text] of files) {
       if (!path.endsWith('.ts')) continue;
       const js = ts.transpileModule(text, { fileName: path, compilerOptions: { module: ts.ModuleKind.CommonJS,
-        target: ts.ScriptTarget.ES2022, experimentalDecorators: Boolean(options.experimentalDecorators) } }).outputText;
+        target: ts.ScriptTarget.ES2022, useDefineForClassFields: options.useDefineForClassFields,
+        experimentalDecorators: Boolean(options.experimentalDecorators) } }).outputText;
       writeFileSync(join(root, 'ref', path.replace(/\.ts$/u, '.js')), js);
     }
     const js = createRequire(join(root, 'ref', 'index.js'))('./entry.js');
@@ -1335,6 +1336,67 @@ export function run(): string {
 ` });
 });
 
+for (const useDefineForClassFields of [true, false]) {
+  test(`local decorator initializers and parameter properties with useDefineForClassFields=${useDefineForClassFields}`, t => {
+    matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function step(label: string, n: number): number { trace.push(label + ':' + n); return n; }
+function before(_v: unknown, c: ClassMethodDecoratorContext) {
+  c.addInitializer(function(this: any) { trace.push('method:' + String(this.count)); this.count = 17; });
+}
+function after(_v: unknown, c: ClassFieldDecoratorContext) {
+  c.addInitializer(function(this: any) { trace.push('field:' + String(this.count)); this.count = 41; });
+  c.addInitializer(function(this: any) { trace.push('write:' + String(this.count)); });
+}
+class Base { constructor(n: number) { step('super', n); } }
+function make(k: number): void {
+  class Local extends Base {
+    @before read(): number { return this.count + this.other; }
+    @after x = step('x', 2);
+    constructor(public count: number, private readonly other: number = 3) {
+      super(count);
+      trace.push('body:' + this.count + ':' + this.other);
+    }
+  }
+  const a = new Local(step('argument', k));
+  trace.push(String(a.read()), String(a.count));
+  class Nonfinal {
+    @after x = step('first', 4);
+    y = step('last', 5);
+    constructor(public count: number) { trace.push('nonfinal:' + this.count); }
+  }
+  trace.push(String(new Nonfinal(k).count));
+}
+export function run(): string { make(1); make(2); return trace.join('|'); }
+` }, { useDefineForClassFields });
+  });
+}
+
+test('throwing local initializers skip subsequent fields and constructor parameter properties', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function step(n: number): number { trace.push('step:' + n); return n; }
+function after(_v: unknown, c: ClassFieldDecoratorContext) {
+  c.addInitializer(function(this: any) {
+    trace.push(String(this.count));
+    if (this.x === 1) throw 'stopped';
+  });
+}
+function make(k: number): void {
+  class Local {
+    @after x = step(k);
+    y = step(3);
+    constructor(public count: number, readonly label?: string) { trace.push('body:' + this.count); }
+  }
+  try {
+    const a = new Local(5);
+    trace.push(String(a.count), String(a.label));
+  } catch (error) { trace.push(String(error)); }
+}
+export function run(): string { make(1); make(2); return trace.join('|'); }
+` });
+});
+
 test('local field captures initialize in order before the constructor body', t => {
   matchesNode(t, { 'entry.ts': `
 const trace: string[] = [];
@@ -1371,8 +1433,6 @@ test('decorators, mixins and classes in functions fail closed where they would d
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
   for (const [source, message] of [
-    ['function d(_v: unknown, c: ClassFieldDecoratorContext) { c.addInitializer(() => {}); }\nexport function f(): number { class A { @d x = 1; constructor(public n: number) {} } return new A(1).x; }',
-      /before constructor parameter properties/u],
     ['function d(_v: unknown, c: ClassFieldDecoratorContext) { c.addInitializer(async () => {}); }\nexport function f(): number { class A { @d x = 1; } return new A().x; }',
       /synchronous parameterless function/u],
     ['function dec(v: unknown) { return { init(this: unknown, v: number) { return this ? v : 0; } }; }\nexport function f(): number { class A { @dec accessor x = 1; } return new A().x; }',

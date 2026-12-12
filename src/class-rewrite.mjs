@@ -265,7 +265,7 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
     expression: `new ${name}(${args.join(', ')})` };
 }
 
-export function rewriteClasses(program, entry, host, fail, originals, instanceHooks = new Set()) {
+export function rewriteClasses(program, entry, host, fail, originals, instanceHooks = new Map()) {
   const checker = program.getTypeChecker();
   const files = projectModules(program, checker, entry);
   const found = { decorators: false, mixins: false };

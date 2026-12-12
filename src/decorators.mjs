@@ -27,7 +27,7 @@ const K = ts.SyntaxKind;
 // Unlike module decorators, local decorators cannot be evaluated once and
 // snapshotted. Specialize simple standard decorators on their fixed metadata,
 // leaving the actual calls in static blocks and field initializers.
-export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail, instanceHooks = new Set() }) {
+export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail, instanceHooks = new Map() }) {
   let changed = false;
   for (const file of files) {
     (function visit(node) {
@@ -41,6 +41,9 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
 
     function lower(node, name) {
       const calls = [];
+      const lastField = node.members.findLast(m => ts.isPropertyDeclaration(m)
+        && !m.modifiers?.some(mod => mod.kind === K.StaticKeyword));
+      const finalFieldDecorated = !!(lastField && ts.getDecorators(lastField)?.length);
       const after = [];
       const factories = [];
       // tsc applies static methods, instance methods, static fields, instance
@@ -236,7 +239,9 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
                 const at = ts.isPropertyDeclaration(target) ? target.end : node.members.pos;
                 const name = fresh('__tsr_member_init');
                 const early = node.members.some(m => ts.isPropertyDeclaration(m) && m.getStart(file) >= at
-                  && !!m.modifiers?.some(mod => mod.kind === K.StaticKeyword) === metadata.static);
+                  && !!m.modifiers?.some(mod => mod.kind === K.StaticKeyword) === metadata.static
+                  || !metadata.static && ts.isConstructorDeclaration(m)
+                    && m.parameters.some(p => ts.isParameterPropertyDeclaration(p, m)));
                 let body;
                 if (usesThis(init)) {
                   const hook = localMethodReplacement({ target, replacement: init, context, captures, render,
@@ -256,7 +261,7 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
                 if (metadata.static) {
                   text = early || !usesThis(init) ? `static { ${body} }` : `static ${name}(): void { ${body} } static { this.${name}(); }`;
                 } else {
-                  instanceHooks.add(name);
+                  instanceHooks.set(name, { finalFieldDecorated });
                   text = `${name}(): void { ${body} }`;
                 }
                 edits.get(file).push({ start: at, end: at, text: '\n' + text + '\n', order: 1 });

@@ -839,8 +839,102 @@ export function main(): string {
 `, ['main']);
 });
 
+test('open symbol index spreads share collection contents but isolate property replacements', async t => {
+  await compareStrings(t, `
+const key = Symbol('k');
+type Row = { title: string; list: number[]; [key]: number[]; [k: symbol]: number[] };
+export function main(): string {
+  const row: Row = { title: 'row', list: [1], [key]: [2] };
+  const other = Symbol('other');
+  row[other] = [3];
+  const copy: Row = { ...row };
+  const { title, ...rest } = row;
+  copy.list.push(4);
+  copy[key].push(5);
+  const more = rest[other]!;
+  more.push(6);
+  const before = [row.list.join(), row[key].join(), row[other]!.join(), String(copy.list === row.list),
+    String(copy[key] === row[key]), String(rest[other] === row[other])].join('|');
+  row.list = [7];
+  row[key] = [8];
+  delete row[other];
+  return [title, before, copy.list.join(), rest.list.join(), copy[key].join(), rest[key].join(),
+    String(other in row), String(other in copy), copy[other]!.join()].join('/');
+}
+`, ['main']);
+});
+
+test('open symbol index copies standalone dictionaries of collections shallowly', async t => {
+  await compareStrings(t, `
+type Dict = Record<symbol, number[]>;
+export function main(): string {
+  const key = Symbol('k');
+  const source: Dict = { [key]: [1] };
+  const copy: Dict = { ...source };
+  const old = copy[key]!;
+  old.push(2);
+  const before = source[key]!.join();
+  source[key] = [3];
+  return [before, copy[key]!.join(), source[key]!.join(), String(old === copy[key])].join('|');
+}
+`, ['main']);
+});
+
+test('open symbol index merges collection spreads in evaluation order and keeps identity through rest', async t => {
+  await compareStrings(t, `
+type Dict = Record<symbol, number[]>;
+const a = Symbol('a'), b = Symbol('b'), c = Symbol('c');
+function change(source: Dict): number[] {
+  const out = source[a]!;
+  out.push(4);
+  source[a] = [5];
+  delete source[b];
+  return out;
+}
+export function main(): string {
+  const first: Dict = { [a]: [1], [b]: [2] };
+  const second: Dict = { [b]: [3] };
+  const merged: Dict = { ...first, [c]: change(first), ...second };
+  const row: { name: string; [k: symbol]: number[] } = { name: 'row', ...merged };
+  const { name, ...rest } = row;
+  const alias = rest[a]!;
+  alias.push(6);
+  delete merged[c];
+  const keys = Object.getOwnPropertySymbols(rest).map(key => String(key)).join();
+  return [name, keys, first[a]!.join(), merged[a]!.join(), merged[b]!.join(), rest[c]!.join(),
+    String(rest[a] === rest[c]), String(merged[b] === second[b]), String(c in merged)].join('|');
+}
+`, ['main']);
+});
+
+test('open symbol index preserves optional collections, typed arrays, Maps and Sets across spreads', async t => {
+  await compareStrings(t, `
+type Row = { bytes: Uint8Array; seen?: Set<number>; [k: symbol]: Map<string, number> };
+export function main(): string {
+  const key = Symbol('map');
+  const row: Row = { bytes: new Uint8Array([1, 2]), seen: new Set<number>(), [key]: new Map<string, number>() };
+  const copy: Row = { ...row };
+  const bytes = copy.bytes;
+  bytes[0] = 7;
+  const seen = copy.seen!;
+  seen.add(1);
+  const map = copy[key]!;
+  map.set('x', 12);
+  const before = [row.bytes.join(), String(row.seen!.has(1)), String(row[key]!.get('x'))].join('|');
+  copy[key] = new Map<string, number>();
+  copy.seen = new Set<number>();
+  return [before, String(row[key]!.size), String(copy[key]!.size), String(row.seen!.size), String(copy.seen.size)].join('/');
+}
+`, ['main']);
+});
+
 test('open symbol index rejects copies that would share or lose symbol entries', async t => {
   await rejects(t, [
+    ['named properties cannot disappear into a dictionary', `export function f(): number {
+      const source: { items: number[]; [k: symbol]: number[] } = { items: [1] };
+      const dict: Record<symbol, number[]> = { ...source };
+      return Object.keys(dict).length;
+    }`, /only symbol dictionaries can be copied/u],
     ['different index signatures', `export function f(): string {
       const numeric: { title: string; [k: symbol]: number } = { title: 'one' };
       const other: { title: string; [k: symbol]: number | string } = { ...numeric };

@@ -5512,6 +5512,11 @@ impl<'m> Emitter<'m> {
                         "true",
                         "false"
                     ),
+                    _ if member == Scalar::bigint() => {
+                        let borrow = if borrowed { "" } else { "&" };
+                        format!("self::__tsr_bigint::to_text({borrow}{name}, 10.0)")
+                    }
+                    _ if member == Scalar::symbol() => format!("{name}.text()"),
                     _ => take(name, member),
                 });
                 (Scalar::Text, match_arms(arms))
@@ -9806,7 +9811,11 @@ fn union_module(output: &str) -> String {
         // for types it actually mentions.
         let callable = output.contains("OrFunction") || output.contains("__tsr_union::FunctionOr");
         let handles = output.contains("OrObject2");
-        if callable || handles {
+        let exact = output.contains("OrBigInt")
+            || output.contains("__tsr_union::BigIntOr")
+            || output.contains("OrSymbol")
+            || output.contains("__tsr_union::SymbolOr");
+        if callable || handles || exact {
             // Each shape has a fixed prefix followed by as many object
             // handles as the source union contains.
             let function = ("Function", "F");
@@ -9817,12 +9826,17 @@ fn union_module(output: &str) -> String {
                 &[bigint, function],
                 &[symbol, function],
                 &[bigint, symbol, function],
+                &[bigint],
+                &[symbol],
+                &[bigint, symbol],
                 &[],
                 &[("Buffer", "B")],
             ];
             for &prefix in prefixes {
-                let has_function = prefix.contains(&function);
-                if !(if has_function { callable } else { handles }) {
+                let has_extra = prefix.contains(&function)
+                    || prefix.contains(&bigint)
+                    || prefix.contains(&symbol);
+                if !has_extra && !handles {
                     continue;
                 }
                 let mut parts = members.clone();
@@ -9842,7 +9856,7 @@ fn union_module(output: &str) -> String {
                 // parameter. Stop when no longer union has this prefix.
                 for index in 0.. {
                     let prefix = format!("__tsr_union::{mixed}");
-                    if (has_function || index >= 2)
+                    if (has_extra || index >= 2)
                         && (output.contains(&format!("{prefix}<"))
                             || output.contains(&format!("{prefix}::")))
                     {
