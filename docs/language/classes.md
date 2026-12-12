@@ -186,7 +186,7 @@ Static methods can be inherited and overridden. In `Child.next()`, an inherited 
 
 In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 
-Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. Instance field initializers cannot use captures. Local classes cannot be generic or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, field initializers, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. An instance field that reads a capture and subsequent initialized fields need identifier names. Their initializers run in order before the constructor body, after `super()` in a subclass. A constructor local that would shadow a name there fails at conversion. Local classes cannot be generic or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
 
 ### Decorators on local classes
 
@@ -208,7 +208,20 @@ function make(): number {
 
 Use a module-level function declaration, either in the same file or imported by name. Its expression statements can read `context.kind`, `context.name` and, on members, `context.static` and `context.private`. Decorators on ordinary fields, methods, getters and setters need identifier names. A class decorator can register a synchronous parameterless arrow with `context.addInitializer` to run after the static fields and blocks. A decorator on an initialized field can return an arrow or anonymous function of one explicitly typed parameter. Stacked decorators apply bottom to top, and field initializers run top to bottom.
 
-Local decorators cannot use `this`, the decorated value, factories, class or method replacements, or legacy `experimentalDecorators`. The other restrictions on local classes still apply.
+A module-level factory can take explicit `number`, `string`, `boolean` or `bigint` arguments, run expression statements and return an anonymous function or arrow. Its parameters must keep their values. Factory calls run in source order before any decorator applies. Each call to `makeScaled` below evaluates `scale` once and each new object uses that call's factor.
+
+```ts
+function scale(factor: number) {
+  return (_value: undefined, _context: ClassFieldDecoratorContext) =>
+    (n: number) => n * factor;
+}
+function makeScaled(k: number): number {
+  class Item { @scale(k + 1) value = 5; }
+  return new Item().value + new Item().value;
+}
+```
+
+Local decorators cannot use `this`, the decorated value, class or method replacements, or legacy `experimentalDecorators`. The other restrictions on local classes still apply.
 
 ## Error classes
 

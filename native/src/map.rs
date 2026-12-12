@@ -173,6 +173,17 @@ pub mod __tsr_map {
             Self::default()
         }
 
+        /// Consume spread snapshots in order, skipping deleted entries.
+        pub fn from_snapshots(sources: impl IntoIterator<Item = Self>) -> Self {
+            let mut map = Self::new();
+            for source in sources {
+                for (key, value) in source.entries.into_iter().flatten() {
+                    map.set(key, value);
+                }
+            }
+            map
+        }
+
         /// `new Map([[key, value], ...])`: a later duplicate key replaces the value in place.
         pub fn from_entries(entries: Vec<(K, V)>) -> Self {
             let mut map = Self::new();

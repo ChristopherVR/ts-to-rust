@@ -1563,7 +1563,156 @@ export async function run(): Promise<string> {
 `, ['run']);
 });
 
+test('mixed then getters call the selected handler with distinct fulfillment types and arities', async t => {
+  await compare(t, LOG + `
+type Numeric = (ok: (value: number) => void) => void;
+type Textual = (ok: (value: string) => void, bad: (reason: string) => void) => void;
+type Flag = (ok: (value: boolean) => void, bad: (reason: number) => void) => void;
+type Choice = Numeric | Textual | Flag | number;
+class Slot { constructor(public value: Choice) {} }
+class Source {
+  mode = 0;
+  constructor(readonly log: Log) {}
+  get then(): Choice {
+    const mode = this.mode;
+    this.log.put('get' + mode);
+    if (mode < 0) throw new Error('lookup');
+    if (mode === 0) return 0;
+    if (mode === 1) return (ok: (n: number) => void) => {
+      this.log.put('one' + this.mode);
+      ok(this.mode + 10);
+    };
+    if (mode >= 5) return (ok: (b: boolean) => void, bad: (code: number) => void) => {
+      this.log.put('flag' + mode);
+      if (mode === 5) bad(404);
+      ok(true);
+    };
+    return (ok: (s: string) => void, bad: (reason: string) => void) => {
+      this.log.put('two' + mode + '/' + this.mode);
+      if (mode === 3) bad('rejected');
+      if (mode === 4) throw new Error('invoked');
+      ok('value' + this.mode);
+    };
+  }
+}
+function observe(item: Source, log: Log): void {
+  Promise.resolve<Source | number | string | boolean>(item).then(x => {
+    if (typeof x === 'number') log.put('number' + x);
+    else if (typeof x === 'string') log.put('string' + x);
+    else if (typeof x === 'boolean') log.put('boolean' + x);
+    else log.put(x === item ? 'same' : 'other');
+  }, e => log.put('error ' + String(e)));
+}
+function call(choice: Choice, log: Log): void {
+  if (typeof choice === 'function') {
+    choice((v: number | string | boolean) => log.put('saved' + v),
+      (s: number | string) => log.put('bad' + s));
+  }
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const item = new Source(log);
+  observe(item, log);
+  item.mode = 1;
+  const first = item.then;
+  const slot = new Slot(first);
+  log.put(slot.value === first ? 'alias' : 'copy');
+  log.put(slot.value === item.then ? 'same' : 'fresh');
+  observe(item, log);
+  item.mode = 2;
+  slot.value = item.then;
+  observe(item, log);
+  item.mode = 3;
+  observe(item, log);
+  item.mode = 4;
+  observe(item, log);
+  item.mode = 5;
+  const failure = item.then;
+  observe(item, log);
+  item.mode = 6;
+  observe(item, log);
+  Promise.resolve(item).then(() => log.put('discarded'));
+  item.mode = -1;
+  observe(item, log);
+  try { slot.value = item.then; } catch (e) { log.put(String(e)); }
+  item.mode = 7;
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  item.mode = 8;
+  call(first, log);
+  call(slot.value, log);
+  call(failure, log);
+  await 0;
+  return log.text;
+}
+`, ['run']);
+});
+
+test('then getter callback unions support direct await, nullable lookup and delayed rejection', async t => {
+  await compare(t, LOG + `
+type Resolve = (value: number) => void;
+type Reject = (reason: string) => void;
+type One = (ok: Resolve) => void;
+type Two = (ok: Resolve, bad: Reject) => void;
+class Always {
+  constructor(readonly log: Log, public mode: number) {}
+  get then(): One | Two {
+    this.log.put('read' + this.mode);
+    if (this.mode === 1) return (ok: Resolve) => ok(this.mode);
+    return (ok: Resolve, bad: Reject) => {
+      this.log.put('pair');
+      queueMicrotask(() => bad('later'));
+    };
+  }
+}
+class Maybe {
+  constructor(readonly log: Log, public mode: number) {}
+  get then(): One | Two | null {
+    this.log.put('maybe' + this.mode);
+    if (!this.mode) return null;
+    if (this.mode === 1) return (ok: Resolve) => ok(this.mode);
+    return (ok: Resolve, bad: Reject) => bad('pair');
+  }
+}
+export async function direct(): Promise<string> {
+  const log = new Log();
+  const item = new Always(log, 1);
+  const first = item.then;
+  log.put('await' + await item);
+  item.mode = 2;
+  first(n => log.put('saved' + n), e => log.put(e));
+  queueMicrotask(() => log.put('tick'));
+  try { await item; } catch (e) { log.put(String(e)); }
+  return log.text;
+}
+export async function nullable(): Promise<string> {
+  const log = new Log();
+  const item = new Maybe(log, 0);
+  const plain = Promise.resolve<Maybe | number>(item).then(x => log.put(x === item ? 'same' : 'other'));
+  item.mode = 1;
+  const one = Promise.resolve<Maybe | number>(item).then(x => {
+    if (typeof x === 'number') log.put('number' + x);
+  });
+  item.mode = 2;
+  const two = Promise.resolve<Maybe | number>(item).then(() => log.put('unexpected'), e => log.put(String(e)));
+  item.mode = 3;
+  await plain;
+  await one;
+  await two;
+  return log.text;
+}
+`, ['direct', 'nullable']);
+});
+
 test('mixed then getters reject direct reads of unrepresentable combinations', t => {
+  rejects(t, `
+    type One = (ok: (n: bigint) => void) => void;
+    type Two = (ok: (s: string) => void) => void;
+    class Source {
+      get then(): One | Two | number { return (ok: (n: bigint) => void) => ok(1n); }
+    }
+    export function run(): string { return typeof new Source().then; }
+  `, /unsupported result type/);
   rejects(t, `
     class Source {
       get then(): ((ok: (n: number) => void) => void) | number[] | DataView {

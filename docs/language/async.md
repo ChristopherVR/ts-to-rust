@@ -105,6 +105,26 @@ const called = Promise.resolve<Source | number>(source);
 // plain fulfills with source. called fulfills with 8.
 ```
 
+A class getter can return inline handlers with different signatures. For example, one branch can resolve a number and another can resolve a string or reject with a numeric code. The getter runs once per lookup. The queued job calls the selected handler, which sees any changes to captured objects made before the job starts.
+
+```ts
+type Numeric = (ok: (n: number) => void) => void;
+type Textual = (ok: (s: string) => void, bad: (code: number) => void) => void;
+class Source {
+  mode = 0;
+  get then(): Numeric | Textual | null {
+    if (this.mode === 0) return null;
+    if (this.mode === 1) return (ok: (n: number) => void) => ok(this.mode);
+    return (ok: (s: string) => void, bad: (code: number) => void) => {
+      if (this.mode < 0) bad(404);
+      else ok("ready");
+    };
+  }
+}
+```
+
+Use `Promise.resolve<Source | number | string>(source)` to include the receiver and both fulfillment types. To invoke a saved handler after narrowing, supply callbacks that accept all alternatives, such as `(value: number | string) => log.put(String(value))` and `(code: number) => log.put(String(code))`.
+
 If the function supplies a number, string or boolean, `Promise.resolve(source)` can infer both outcomes when the promise is discarded or followed directly by a zero-argument handler such as `.then(() => log.put("done"))`.
 
 Each resolution queues a fresh call. Class methods see the receiver's current fields and dispatch to overrides. A method may suspend or schedule its callback. The first resolve or reject wins, even when resolving to another thenable. A synchronous throw before settlement rejects the promise. The method's own return value is ignored. A record with a non-callable `then` field passes through as data.
@@ -275,6 +295,6 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 ## Not supported
 
 - Class-based async iterators outside `for await` and iterator literals with additional properties.
-- Recursive thenable definitions and ambient declarations with no implementation or interop binding. Mixed class getters need a single callable signature. For combinations that cannot be stored, such as a handler mixed with a `DataView` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
+- Recursive thenable definitions and ambient declarations with no implementation or interop binding. To combine several callable signatures in a class getter, return inline functions with a void result and one or two callbacks. Each callback takes one number, string, boolean or union of these and returns void. A previously stored function with a narrower signature cannot be widened automatically. For combinations that cannot be stored, such as a handler mixed with a `DataView` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

@@ -3556,6 +3556,68 @@ test('CommonJS export arrays skip invalid targets but never retry missing files'
   }
 });
 
+test('numeric record conversions do not discard custom valueOf or toString hooks', t => {
+  for (const hook of ['valueOf', 'toString']) {
+    const { write, compile } = workspace(t, [{ custom: {
+      'package.json': JSON.stringify({ name: 'custom', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(): number;',
+      'index.js': `exports.run = function() {
+        var item = { ${hook}: function() { return 17; } };
+        return item * 2;
+      };`,
+    } }]);
+    write('entry.ts', "import { run } from 'custom'; export function main(): number { return run(); }");
+    const result = compile('--compile-package', 'custom');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /TS2362/u);
+  }
+});
+
+test('numeric operations on mixed metadata convert plain records without replaying reads', async t => {
+  await matchesNode(t, [{ metadata: {
+    'package.json': JSON.stringify({ name: 'metadata', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.next = function() { this.calls++; return this.data; };
+      Reader.prototype.read = function() {
+        var i = this.next() | 0;
+        var n = this.next() * 2;
+        var b = this.data >>> 8;
+        var plus = this.next() + 2;
+        var less = this.next() < "22";
+        return [i, n, b, this.calls].join(":") + "/" + String(plus) + "/" + String(less);
+      };
+      exports.run = function() {
+        return [new Reader({ name: "entry" }).read(), new Reader("0x1234").read(), new Reader(-1).read(),
+          new Reader(true).read(), new Reader(null).read(), new Reader(undefined).read()].join("|");
+      };`,
+  } }], "import { run } from 'metadata'; export function main(): string { return run(); }",
+  ['--compile-package', 'metadata']);
+});
+
+test('mixed record reads distinguish absent primitive fields from nullish receiver errors', async t => {
+  await matchesNode(t, [{ metadata: {
+    'package.json': JSON.stringify({ name: 'metadata', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.next = function() { this.calls++; return this.data; };
+      Reader.prototype.read = function() {
+        try {
+          var name = this.next().name;
+          var flag = this.data.flag;
+          return String(name) + ":" + String(flag) + ":" + this.calls;
+        } catch (e) { return e.name + ":" + e.message + ":" + this.calls; }
+      };
+      exports.run = function() {
+        return [new Reader({ name: "archive", flag: false }).read(), new Reader("").read(),
+          new Reader(42).read(), new Reader(true).read(), new Reader(null).read(), new Reader(undefined).read()].join("|");
+      };`,
+  } }], "import { run } from 'metadata'; export function main(): string { return run(); }",
+  ['--compile-package', 'metadata']);
+});
+
 test('mixed string and class inputs keep missing length distinct from zero and narrow chained class tests', async t => {
   await matchesNode(t, [{ content: {
     'package.json': JSON.stringify({ name: 'content', main: 'index.js', types: 'index.d.ts' }),

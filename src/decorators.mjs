@@ -42,6 +42,7 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
     function lower(node, name) {
       const calls = [];
       const after = [];
+      const factories = [];
       // tsc applies static methods, instance methods, static fields, instance
       // fields, then the class. Each decorator list runs bottom to top.
       for (const field of [false, true]) for (const stat of [true, false]) {
@@ -58,22 +59,60 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
         }
       }
       apply(node, ts.getDecorators(node) ?? [], { kind: 'class', name });
+      if (factories.length) {
+        // Decorator expressions run in source order, before any application.
+        const statement = ts.isClassDeclaration(node) ? node : node.parent.parent.parent;
+        if (ts.isVariableStatement(statement) && (statement.declarationList.declarations.length !== 1
+            || !(statement.declarationList.flags & ts.NodeFlags.Const))) {
+          fail(node, 'a decorated local class expression needs its own const declaration');
+        }
+        const at = statement.getStart(file);
+        const text = factories.sort((a, b) => a.pos - b.pos).map(f => f.text).join('\n');
+        edits.get(file).push({ start: at, end: at, text: text + '\n' });
+      }
       if (calls.length) edits.get(file).push({ start: node.members.pos, end: node.members.pos, text: ` static { ${calls.join(' ')} } ` });
       if (after.length) edits.get(file).push({ start: node.members.end, end: node.members.end, text: ` static { ${after.join(' ')} } ` });
 
       function apply(target, decorators, metadata) {
         const initializers = [];
         for (const decorator of [...decorators].reverse()) {
-          const ref = decorator.expression;
+          const factory = ts.isCallExpression(decorator.expression) && decorator.expression;
+          const ref = factory ? factory.expression : decorator.expression;
           const symbol = ts.isIdentifier(ref) && checker.getSymbolAtLocation(ref);
           const original = symbol && (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
           const fn = original?.valueDeclaration;
           if (!fn || !ts.isFunctionDeclaration(fn) || !ts.isSourceFile(fn.parent) || !files.has(fn.parent)
               || !fn.body || fn.asteriskToken || fn.modifiers?.some(m => m.kind === K.AsyncKeyword)
-              || fn.parameters.length > 2 || fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.name.text === 'this')) {
+              || fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.name.text === 'this')) {
             fail(ref, 'a local decorator must name a module-level function with plain parameters');
           }
-          const [value, context] = fn.parameters.map(p => checker.getSymbolAtLocation(p.name));
+          const captures = new Map();
+          const evaluation = [];
+          let action = fn;
+          if (factory) {
+            const last = fn.body.statements.at(-1);
+            action = last && ts.isReturnStatement(last) && last.expression;
+            if (!action || !(ts.isArrowFunction(action) || ts.isFunctionExpression(action)) || action.name
+                || action.asteriskToken || action.modifiers?.length || factory.arguments.length !== fn.parameters.length
+                || factory.arguments.some(ts.isSpreadElement)) {
+              fail(ref, 'a local decorator factory needs explicit arguments and must return an anonymous function or arrow');
+            }
+            for (const [index, param] of fn.parameters.entries()) {
+              if (!param.type || ![K.NumberKeyword, K.StringKeyword, K.BooleanKeyword, K.BigIntKeyword].includes(param.type.kind)
+                  || param.questionToken) fail(param, 'a local decorator factory needs primitive parameters');
+              const arg = factory.arguments[index];
+              runtimeNodes.push(arg);
+              const variable = fresh('__tsr_factory_arg');
+              const parameter = fresh('__tsr_capture');
+              evaluation.push(`const ${variable}: ${param.type.getText()} = ${arg.getText()};`);
+              captures.set(checker.getSymbolAtLocation(param.name), { variable, parameter, type: param.type.getText() });
+            }
+          }
+          if (action.parameters.length > 2 || action.parameters.some(p => !ts.isIdentifier(p.name)
+              || p.initializer || p.dotDotDotToken || p.name.text === 'this')) {
+            fail(action, 'a local decorator needs at most two plain parameters');
+          }
+          const [value, context] = action.parameters.map(p => checker.getSymbolAtLocation(p.name));
           const render = part => {
             runtimeNodes.push(part);
             return emitNode(part, child => {
@@ -83,6 +122,11 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
               if (ts.isIdentifier(child)) {
                 const id = ts.isShorthandPropertyAssignment(child.parent) ? checker.getShorthandAssignmentValueSymbol(child.parent)
                   : checker.getSymbolAtLocation(child);
+                if (captures.has(id)) {
+                  if (written(child) || ts.isAssignmentTarget(child)) fail(child, 'a local decorator factory cannot change its captured parameters');
+                  const { parameter } = captures.get(id);
+                  return ts.isShorthandPropertyAssignment(child.parent) ? `${child.text}: ${parameter}` : parameter;
+                }
                 if (id && (id === value || id === context || id === original) || child.text === 'arguments') {
                   fail(child, 'local decorators can read only fixed context metadata and cannot use the target');
                 }
@@ -101,13 +145,26 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
               const at = afterImports(file);
               edits.get(file).push({ start: at, end: at, text: `\nimport { ${name} } from ${imported.parent.parent.parent.moduleSpecifier.getText()};\n` });
             }
+            const signature = [...captures.values()].map(c => `${c.parameter}: ${c.type}`);
+            if (params) signature.push(params);
             edits.get(fn.parent).push({ start: fn.parent.end, end: fn.parent.end,
-              text: `\n${remote ? 'export ' : ''}function ${name}(${params}): ${type} { ${body} }\n` });
-            return name;
+              text: `\n${remote ? 'export ' : ''}function ${name}(${signature.join(', ')}): ${type} { ${body} }\n` });
+            const args = [...captures.values()].map(c => c.variable);
+            if (!params) return `${name}(${args.join(', ')});`;
+            return name + '(' + (args.length ? args.join(', ') + ', ' : '');
           };
+          if (factory) {
+            const prefix = fn.body.statements.slice(0, -1).map(statement => {
+              if (!ts.isExpressionStatement(statement)) fail(statement, 'a local decorator factory can run expression statements before returning');
+              return render(statement);
+            });
+            if (prefix.length) evaluation.push(helper('', 'void', prefix.join('\n')));
+            factories.push({ pos: decorator.pos, text: evaluation.join('\n') });
+          }
           const effects = [];
-          for (const statement of fn.body.statements) {
-            const expr = ts.isExpressionStatement(statement) && statement.expression;
+          const statements = ts.isBlock(action.body) ? action.body.statements : [action.body];
+          for (const statement of statements) {
+            const expr = ts.isExpressionStatement(statement) ? statement.expression : statement === action.body && statement;
             if (expr && metadata.kind === 'class' && context && ts.isCallExpression(expr)
                 && ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === 'addInitializer'
                 && checker.getSymbolAtLocation(expr.expression.expression) === context && expr.arguments.length === 1) {
@@ -116,10 +173,11 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
                 fail(init, 'a local class initializer needs a synchronous parameterless arrow');
               }
               const body = render(init.body);
-              after.push(helper('', 'void', ts.isBlock(init.body) ? body.slice(1, -1) : body + ';') + '();');
-            } else if (expr) effects.push(render(statement));
-            else if (ts.isReturnStatement(statement) && statement === fn.body.statements.at(-1) && metadata.kind === 'field') {
-              const init = statement.expression;
+              after.push(helper('', 'void', ts.isBlock(init.body) ? body.slice(1, -1) : body + ';'));
+            } else if (ts.isExpressionStatement(statement)) effects.push(render(statement));
+            else if ((ts.isReturnStatement(statement) || statement === action.body)
+                && statement === statements.at(-1) && metadata.kind === 'field') {
+              const init = statement === action.body ? statement : statement.expression;
               if (!target.initializer || !init || !(ts.isArrowFunction(init) || ts.isFunctionExpression(init))
                   || init.name || init.modifiers?.length || init.asteriskToken || init.parameters.length !== 1
                   || !ts.isIdentifier(init.parameters[0].name) || !init.parameters[0].type || init.parameters[0].initializer
@@ -131,7 +189,7 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
                 ts.isBlock(init.body) ? body.slice(1, -1) : `return ${body};`));
             } else fail(statement, 'local decorators support expression statements and field initializer returns');
           }
-          if (effects.length) calls.push(helper('', 'void', effects.join('\n')) + '();');
+          if (effects.length) calls.push(helper('', 'void', effects.join('\n')));
           decoratorNodes.push(decorator);
           edits.get(file).push(blank(file.text, decorator.getStart(file), decorator.end));
           changed = true;
@@ -140,7 +198,7 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
         if (initializers.length) {
           const start = target.initializer.getStart(file);
           const end = target.initializer.end;
-          edits.get(file).push({ start, end: start, text: initializers.join('(') + '(' });
+          edits.get(file).push({ start, end: start, text: initializers.join('') });
           edits.get(file).push({ start: end, end, text: ')'.repeat(initializers.length) });
         }
       }

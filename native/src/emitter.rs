@@ -6909,6 +6909,23 @@ impl<'m> Emitter<'m> {
                 };
                 (*ty, rust)
             }
+            Expr::MapMerge { ty, parts } => {
+                let (Some(key), Some(value)) = (ty.map_key(), ty.map_value()) else {
+                    return invalid("a record spread requires a Map type");
+                };
+                if parts.is_empty() {
+                    return invalid("a record spread needs a source");
+                }
+                let sources = parts
+                    .iter()
+                    .map(|part| self.owned_value(part, scope)?.expect(*ty, "record spread"))
+                    .collect::<Result<Vec<_>>>()?;
+                let sources = sources.join(", ");
+                (
+                    *ty,
+                    format!("self::__tsr_map::Map::<{key}, {value}>::from_snapshots([{sources}])"),
+                )
+            }
             Expr::MapCopy { input } => {
                 let ty = self.expression_type(input, scope)?;
                 if ty.map_key().is_none() {
@@ -10265,6 +10282,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::ArraySplice { .. }
             | Expr::Mutate { op: crate::ir::Mutation::Splice, .. }
             | Expr::MapLiteral { .. }
+            | Expr::MapMerge { .. }
             | Expr::SetFrom { .. }
             | Expr::MapCopy { .. }
             // A Map read clones the stored value; the frontend allows it only where it is

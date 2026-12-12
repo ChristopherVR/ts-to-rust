@@ -373,8 +373,40 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         return envText(other, place);
       };
 
+      // A field that reads a capture needs the constructor's environment
+      // argument. Move it and subsequent initializers together so their side
+      // effects still run in order, immediately after super and before user code.
+      const deferred = new Map();
+      const assignments = [];
+      if (item.captures.length) for (const member of item.node.members) {
+        if (memberPlace.get(member) !== 'field' || !member.initializer) continue;
+        const readsCapture = node => ts.isIdentifier(node) && item.captures.some(c => c.symbol === (
+          ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
+            : checker.getSymbolAtLocation(node))) || ts.forEachChild(node, readsCapture);
+        if (!deferred.size && !readsCapture(member.initializer)) continue;
+        if (!ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) {
+          fail(member, 'a field initialized from a capture needs an identifier name');
+        }
+        if (ctor) {
+          (function check(node) {
+            if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+              const local = checker.resolveName(node.text, ctor.body, ts.SymbolFlags.Value, false)?.valueDeclaration;
+              if (local && local.getSourceFile() === file && local.pos >= ctor.pos && local.end <= ctor.end) {
+                fail(node, 'a constructor local would shadow a name in a captured field initializer');
+              }
+            }
+            ts.forEachChild(node, check);
+          })(member.initializer);
+        }
+        memberPlace.set(member, 'ctor');
+        const type = member.type ? emitNode(member.type, child => rewrite(child, true))
+          : checker.typeToString(checker.getTypeAtLocation(member.name), member, ts.TypeFormatFlags.NoTruncation);
+        const modifiers = (member.modifiers ?? []).map(m => m.getText() + ' ').join('');
+        deferred.set(member, `${modifiers}${member.name.getText()}: ${type};`);
+        assignments.push(`this.${member.name.getText()} = ${emitNode(member.initializer, child => rewrite(child, true))};`);
+      }
       // The constructor takes the environment first and keeps it once the object exists.
-      const keep = `this.#__tsr_env_${item.name} = __tsr_env;`;
+      const keep = [`this.#__tsr_env_${item.name} = __tsr_env;`, ...assignments].join(' ');
       function constructorText() {
         const parameters = ctor.parameters.map(parameter => emitNode(parameter, child => rewrite(child, true)));
         parameters.unshift(`__tsr_env: ${item.envClass}`);
@@ -394,7 +426,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       const heritage = (item.node.heritageClauses ?? []).map(clause => emitNode(clause, child => rewrite(child, true))).join(' ');
       const members = item.node.members.filter(member => !ts.isClassStaticBlockDeclaration(member)
         && (!item.staticState || !isStaticMember(member)))
-        .map(member => emitNode(member, child => rewrite(child, true)));
+        .map(member => deferred.get(member) ?? emitNode(member, child => rewrite(child, true)));
       if (item.needsEnv) {
         if (!ctor) members.unshift(implicitConstructor());
         members.unshift(`#__tsr_env_${item.name}!: ${item.envClass};`);

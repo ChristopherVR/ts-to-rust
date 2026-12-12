@@ -966,6 +966,7 @@ impl<'a> Effects<'a> {
                     self.expression(&entry.value);
                 }
             }
+            Expr::MapMerge { parts, .. } => self.expressions(parts),
             Expr::MapLiteral { entries, .. } => {
                 for entry in entries {
                     self.expression(&entry.key);

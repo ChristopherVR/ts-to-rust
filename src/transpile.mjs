@@ -540,6 +540,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const promises = createPromiseLowering({
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, unionType, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
+    handlerClosure: (node, locals, expected) => closureExpression(node, locals, expected, false, { handler: true }),
     thenBinding(node, element) {
       const owner = element ? classOfType(element, node) : classAtValue(node);
       if (!owner) {
@@ -967,17 +968,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   // A leading spread snapshots the map before later initializers run. Rest
   // removes the exact keys already evaluated by the destructuring pattern.
-  function copiedSymbols(table, snapshot, entries, excluded, dictionary = false) {
+  function copiedSymbols(table, snapshot, excluded, dictionary = false) {
     if (dictionary && !excluded.length) return snapshot;
     const value = { kind: 'objnew', class: table.name, fields: [snapshot] };
-    if (!entries.length && !excluded.length) return value;
+    if (!excluded.length) return value;
     const name = '__tsr_symbols_copy' + chainCount++;
     const object = { kind: 'variable', name };
     const target = { kind: 'field', object, field: 'items' };
-    const effects = [
-      ...entries.map(({ key, value }) => ({ kind: 'mutate', target, op: 'set', args: [key, value] })),
-      ...excluded.map(key => ({ kind: 'mutate', target, op: 'delete', args: [key] })),
-    ];
+    const effects = excluded.map(key => ({ kind: 'mutate', target, op: 'delete', args: [key] }));
     return { kind: 'bind', name, value, effects,
       then: dictionary ? { kind: 'mapcopy', input: { kind: 'load', target } } : object };
   }
@@ -1353,9 +1351,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!order?.[group]) fail(node, operation + ' cannot track the ' +
         (group === 'symbols' ? 'symbol' : 'property') + ' order of this record creation');
       if (order.source) trackRanks(recordOf(order.source.type), group, node, operation);
+      for (const { name, field, input, rank } of order.reads ?? []) {
+        trackRanks(name, group, node, operation);
+        for (const key of Object.keys(rank)) delete rank[key];
+        Object.assign(rank, readRank(name, field, input));
+      }
     }
   }
   function createdRank(order, field) {
+    if (order.positions) return order.positions.get(field) ?? absentRank;
     const group = keyGroup(field);
     const { source } = order;
     const keys = order[group];
@@ -1612,9 +1616,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const instances = defined.map(part => classInstance(part) ?? unionRecordMembers.get(part.symbol));
       if (defined.length > 1 && defined.some(part => part.getCallSignatures().length)) {
         const functions = defined.filter(part => part.getCallSignatures().length);
-        const callable = functions.length === 1 && toFunc(valueType(functions[0]));
+        const handler = functions.length === 1 ? valueType(functions[0]) : promises.commonHandler(functions);
+        const callable = toFunc(handler);
         if (funcOf(callable || undefined)?.params.some(funcOf)) {
-          const others = [...new Set(defined.filter(part => part !== functions[0]).map(valueType))];
+          const others = [...new Set(defined.filter(part => !functions.includes(part)).map(valueType))];
+          if (!others.length) return empty ? optionalOf(handler) : handler;
           const objects = others.filter(type => !CALLABLE_PRIMITIVES.includes(type)).sort();
           const shareable = held => {
             const record = recordOf(held);
@@ -4509,6 +4515,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return property.name.text;
       };
+      if (table && node.properties.some(ts.isSpreadAssignment)) {
+        return indexedSpread(node, type, fields, table, locals, plainName, plainValue);
+      }
       // Where a field's value comes from, for the presence facts above: a written value that may
       // be `undefined` is an explicit `undefined`; a copied field is whatever its source is.
       const written = value => ({ facts: mayBeUndefined(value.type) ? ['undefined'] : [], edges: [] });
@@ -4523,7 +4532,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { kind: 'move', name };
       };
       const entries = [];
-      let snapshot;
       let leadingSpread;
       for (const property of node.properties) {
         if (table && ts.isPropertyAssignment(property) && ts.isComputedPropertyName(property.name)) {
@@ -4535,9 +4543,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         if (ts.isSpreadAssignment(property)) {
           const spread = stripAssertions(property.expression);
-          if (table && (property !== node.properties[0] || ts.isConditionalExpression(spread))) {
-            fail(property, 'an indexed record supports a single leading spread');
-          }
           if (ts.isConditionalExpression(spread)) {
             // `...(test ? { a } : {})`: each field the branches name takes the branch's value.
             const branches = [stripAssertions(spread.whenTrue), stripAssertions(spread.whenFalse)];
@@ -4599,10 +4604,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           for (const sourceField of sourceFields) {
             const field = fieldOf(sourceField.name);
             if (!field) continue;
-            if (table && field.name === table.key) {
-              snapshot = capture(copySymbolMap(table, input));
-              continue;
-            }
             const read = { type: sourceField.type, ir: recordRead(sourceField, input.ir) };
             const previous = current.get(field.name);
             const key = presenceKey(input.type, sourceField.name);
@@ -4633,15 +4634,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         assign(name, { ir: table ? capture(ir) : ir, pure, origin: written(value) }, property);
       }
       if (table) {
-        // The map is captured at the spread. Named fields are loaded later,
-        // so a subsequent call must not be able to mutate the source.
-        const simple = ir => ir.kind === 'some' ? simple(ir.value)
-          : ['literal', 'variable', 'textliteral', 'undefined'].includes(ir.kind);
-        if (leadingSpread && sharedRecordOf(leadingSpread.type) && bindings.slice(1).some(({ value }) => !simple(value))) {
-          fail(node, 'a spread of an indexed record with mutable named fields needs a separate copy before further initializers');
-        }
-        const ir = snapshot ? copiedSymbols(table, snapshot, entries, [])
-          : { kind: 'objnew', class: table.name, fields: [{ kind: 'mapliteral', type: table.type, entries }] };
+        const ir = { kind: 'objnew', class: table.name, fields: [{ kind: 'mapliteral', type: table.type, entries }] };
         assign(table.key, { ir, pure: true }, node);
       }
       const groups = noteLiteralOrder(type, node, fields, plainName);
@@ -5698,6 +5691,114 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type, ir };
   }
 
+  // Materialize every spread at its source position. Records can be aliases
+  // of one another and key/value expressions may change either source.
+  function indexedSpread(node, type, fields, table, locals, plainName, plainValue) {
+    const facts = orderFacts(recordOf(type));
+    facts.dynamicNames = true;
+    const bindings = [], parts = [], reads = [];
+    const values = new Map(), positions = new Map();
+    const bind = value => {
+      const name = '__tsr_spread' + chainCount++;
+      bindings.push({ name, value });
+      return { kind: 'variable', name };
+    };
+    const choose = (test, yes, no) => test === TRUE ? yes : { kind: 'conditional', test, yes, no };
+    const both = (left, right) => left === TRUE ? right : right === TRUE ? left : { kind: 'binary', op: '&&', left, right };
+    const add = (left, right) => ({ kind: 'binary', op: '+', left, right });
+    const present = left => ({ kind: 'binary', op: '>=', left, right: initialRank });
+    const empty = () => ({ kind: 'mapliteral', type: table.type, entries: [] });
+    const map = (ir, guard) => parts.push({ kind: 'move', name: bind(choose(guard, ir, empty())).name });
+    const next = () => bind(add({ kind: 'literal', type: 'f64', value: '1' },
+      { kind: 'extremum', op: 'max', args: [initialRank, ...positions.values()] }));
+    const write = (key, value, guard, origin, position, site) => {
+      const field = fields.find(field => field.name === key);
+      if (!field || isCollection(definedOf(field.type) ?? field.type)) {
+        fail(site, 'an indexed record spread needs matching non-collection named fields');
+      }
+      const previous = values.get(key);
+      const ir = coerce(value, field.type, site);
+      if (guard !== TRUE && !previous && !mayBeUndefined(field.type)) {
+        fail(site, 'a conditional spread needs an optional or previously initialized field: ' + key);
+      }
+      const fallback = previous?.ir ?? { kind: 'undefined', type: field.type };
+      const own = previous?.own === TRUE || guard === TRUE ? TRUE : previous
+        ? bind({ kind: 'binary', op: '||', left: previous.own, right: guard }) : guard;
+      values.set(key, { ir: bind(choose(guard, ir, fallback)), own, origin: guard === TRUE ? origin
+        : joinOrigins(origin, previous?.origin ?? { facts: ['missing'], edges: [] }) });
+      const before = positions.get(key);
+      const rank = choose(guard, position, absentRank);
+      positions.set(key, bind(before ? choose(present(before), before, rank) : rank));
+    };
+    function source(spread, guard) {
+      spread = stripAssertions(spread);
+      if (ts.isObjectLiteralExpression(spread)) {
+        for (const property of spread.properties) propertyAt(property, guard);
+        return;
+      }
+      if (ts.isConditionalExpression(spread)) {
+        const yes = stripAssertions(spread.whenTrue), no = stripAssertions(spread.whenFalse);
+        if (ts.isObjectLiteralExpression(yes) || ts.isObjectLiteralExpression(no)
+            || valueType(typeAt(yes)) !== valueType(typeAt(no))) {
+          const test = bind(choose(guard, condition(spread.condition, locals).ir, FALSE));
+          source(yes, both(guard, test));
+          source(no, both(guard, { kind: 'unary', op: '!', value: test }));
+          return;
+        }
+      }
+      const input = expression(spread, locals);
+      if (symbolDictionary(spread) && unshared(input.type) === table.type) {
+        map({ kind: 'mapcopy', input: consumeShared(input).ir }, guard);
+        return;
+      }
+      const name = recordOf(input.type);
+      if (indexedRecords.get(name) !== table) fail(spread, 'a symbol index spread must preserve its index signature');
+      if (name !== recordOf(type)) facts.includes.add(name);
+      const held = guard === TRUE ? bind(input.ir) : { kind: 'unwrap', value: bind(choose(guard,
+        { kind: 'some', value: input.ir }, { kind: 'undefined', type: optionalOf(input.type) })) };
+      map(copySymbolMap(table, { type: input.type, ir: held }), guard);
+      const checked = checker.getNonNullableType(typeAt(spread));
+      // Each source contributes a block of positions after all prior keys.
+      // Fields already present retain their first position.
+      const offset = next();
+      for (const field of recordFields(input.type)) {
+        if (field.name === table.key) continue;
+        const optional = recordProperty(checked, field.name)?.flags & ts.SymbolFlags.Optional;
+        const copied = optional ? bind(both(guard, ownField(input.type, field, held))) : guard;
+        const rank = { ...initialRank };
+        reads.push({ name, field: field.name, input: held, rank });
+        write(field.name, { type: field.type, ir: recordRead(field, held) }, copied,
+          { facts: [], edges: mayBeUndefined(field.type) ? [presenceKey(input.type, field.name)] : [] }, add(offset, rank), spread);
+      }
+    }
+    function propertyAt(property, guard) {
+      if (ts.isSpreadAssignment(property)) return source(property.expression, guard);
+      if (ts.isPropertyAssignment(property) && ts.isComputedPropertyName(property.name)) {
+        const key = property.name.expression, value = property.initializer;
+        map({ kind: 'mapliteral', type: table.type, entries: [{
+          key: coerce(expression(key, locals), 'symbol', key),
+          value: coerce(owned(expression(value, locals), value), table.value, value),
+        }] }, guard);
+        return;
+      }
+      const { value } = plainValue(property);
+      write(plainName(property), value, guard, { facts: mayBeUndefined(value.type) ? ['undefined'] : [], edges: [] }, next(), property);
+    }
+    for (const property of node.properties) propertyAt(property, TRUE);
+    const merged = parts.length === 0 ? empty() : parts.length === 1 ? parts[0] : { kind: 'mapmerge', type: table.type, parts };
+    const items = fields.map(field => {
+      if (field.name === table.key) return { kind: 'objnew', class: table.name, fields: [merged] };
+      const value = values.get(field.name);
+      if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? { facts: ['missing'], edges: [] });
+      if (value) return value.ir;
+      if (mayBeUndefined(field.type)) return { kind: 'undefined', type: field.type };
+      fail(node, 'missing property ' + field.name);
+    });
+    let ir = recordLiteral(type, items, key => values.get(key)?.own ?? FALSE, { names: [], symbols: [], positions, reads });
+    for (const binding of bindings.reverse()) ir = { kind: 'bind', ...binding, then: ir };
+    return { type, ir };
+  }
+
   // The property order an object literal of a record creates: keys in source order of first
   // appearance. A leading spread of a record copies that record's keys first (its own order);
   // a later spread, a spread bringing keys the record does not have, or a key whose position
@@ -5886,13 +5987,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const shape = entry.shape;
       const edges = new Map();
       const seen = new Set();
-      let unknown;
+      let unknown, dynamicNames = false;
       (function gather(name) {
         if (seen.has(name)) return;
         seen.add(name);
         if (interopRecords.has(name)) unknown ??= entry.node;
         const facts = recordOrders.get(name);
         if (!facts) return;
+        dynamicNames ||= Boolean(facts.dynamicNames);
         unknown ??= operation === 'Object.getOwnPropertySymbols' ? facts.unknownSymbols : facts.unknownStrings;
         unknown ??= facts.unknown;
         for (const [from, to] of facts.edges) {
@@ -5934,8 +6036,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (incoming.get(next) === 0) ready.push(next);
         }
       }
-      const dynamic = order.length !== keys.length;
       const group = operation === 'Object.getOwnPropertySymbols' ? 'symbols' : 'names';
+      const dynamic = order.length !== keys.length || group === 'names' && dynamicNames;
       if (dynamic) trackRanks(shape.name, group, entry.node, operation);
       shape.fields = [...indexed, ...(dynamic ? keys : order)].map(key => shape.fields.find(field => field.field === key));
       if (!entry.items) {
@@ -8121,7 +8223,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (thisParameter) fail(thisParameter, '`this` is unsupported');
   }
 
-  function closureExpression(fnNode, locals, expected, allowAsync = false, { anyDynamic = false, immediateGenerator = false } = {}) {
+  function closureExpression(fnNode, locals, expected, allowAsync = false, { anyDynamic = false, immediateGenerator = false, handler = false } = {}) {
     rejectThis(fnNode);
     let type = expected;
     if (!type) {
@@ -8192,7 +8294,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const paramChecked = checker.getTypeAtLocation(param.name);
       // An `any` parameter where a dynamic value is passed is that dynamic value.
       const declared = anyDynamic && paramType === DYN && paramChecked.flags & ts.TypeFlags.Any ? DYN : valueType(paramChecked);
-      if (declared !== paramType && toFunc(declared) !== paramType) fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
+      // A shared then handler accepts callbacks for all the primitive
+      // alternatives. This branch only passes its own subset to each callback.
+      const accepts = handler && unionOf(funcOf(paramType)?.params[0]);
+      const callback = accepts && fnOf(declared);
+      const compatible = callback?.result === 'void' && callback.params.length === 1
+        && (unionOf(callback.params[0]) ?? callback.params).every(type => accepts.includes(type));
+      if (declared !== paramType && toFunc(declared) !== paramType && !compatible) {
+        fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
+      }
       // A parameter the body assigns (`code -= 0x10000`) is a mutable local copy of the argument.
       const assigned = !isCollection(paramType) && !hasFn(paramType) && ts.isBlock(fnNode.body)
         && parameterAssigned(fnNode.body, checker.getSymbolAtLocation(param.name));
@@ -11000,7 +11110,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const restFields = restType && recordFields(restType);
         const snapshot = table && copySymbolMap(table, { type: expr.type, ir: source });
         if (table && unshared(restType) === table.type) {
-          const ir = copiedSymbols(table, snapshot, [], excluded, true);
+          const ir = copiedSymbols(table, snapshot, excluded, true);
           // A const dictionary can still have its own entries assigned or deleted.
           statements.push(...bindTarget(item.name, { type: table.type, ir }, restType === table.type ? true : mutable, locals));
           continue;
@@ -11016,7 +11126,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fail(item, 'object rest of an object whose fields change is unsupported where a rest field holds an array, object or function (JavaScript shares it)');
         }
         const values = restFields.map(target => {
-          if (table && target.name === table.key) return copiedSymbols(table, snapshot, [], excluded);
+          if (table && target.name === table.key) return copiedSymbols(table, snapshot, excluded);
           const field = fields.find(candidate => candidate.name === target.name) ?? fail(item, 'unknown record field ' + target.name);
           if (mayBeUndefined(target.type)) notePresence(presenceKey(restType, target.name),
             { facts: [], edges: [presenceKey(expr.type, field.name)] });

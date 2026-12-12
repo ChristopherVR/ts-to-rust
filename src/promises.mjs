@@ -58,6 +58,33 @@ export function createPromiseLowering(ctx) {
       && member.types.some(t => t.getCallSignatures().length);
   }
 
+  // A call of a union of handlers supplies callbacks usable by every branch.
+  // Combine the primitive inputs of each callback. Shorter handlers ignore
+  // the additional argument.
+  function commonHandler(functions) {
+    const inputs = [new Set(), new Set()];
+    for (const fn of functions) {
+      const signature = ctx.fnOf(ctx.valueType(fn));
+      if (signature?.result !== 'void' || ![1, 2].includes(signature.params.length)) return;
+      for (const [index, param] of signature.params.entries()) {
+        const callback = ctx.funcOf(param);
+        if (callback?.result !== 'void' || callback.params.length !== 1) return;
+        const [input] = callback.params;
+        const union = ctx.unionAt(input);
+        if (union && union.type !== input) return;
+        for (const member of union?.members ?? [input]) {
+          if (!['f64', 'text', 'bool'].includes(member)) return;
+          inputs[index].add(member);
+        }
+      }
+    }
+    const params = inputs.filter(types => types.size).map(types => {
+      const value = types.size === 1 ? [...types][0] : ctx.unionType([...types]);
+      return `func<void;${value}>`;
+    });
+    return `fn<void;${params.join(';')}>`;
+  }
+
   // Promise resolution only needs to distinguish a callable from a non-callable.
   // Keep ordinary reads of supported optional getters unchanged. For mixed
   // signatures with no value representation, use this projection only for lookup.
@@ -70,8 +97,8 @@ export function createPromiseLowering(ctx) {
     const plain = F.NumberLike | F.StringLike | F.BooleanLike | F.BigIntLike | F.ESSymbolLike | F.Null | F.Undefined;
     const nonCallable = part => part.flags & plain || part.flags & F.Object
       && !part.getCallSignatures().length && !part.getConstructSignatures().length;
-    if (functions.length !== 1 || !type.types.every(part => part === functions[0] || nonCallable(part))) return;
-    const fn = ctx.valueType(functions[0]);
+    if (!functions.length || !type.types.every(part => functions.includes(part) || nonCallable(part))) return;
+    const fn = functions.length === 1 ? ctx.valueType(functions[0]) : commonHandler(functions);
     if (!ctx.fnOf(fn)) return;
     const tag = part => part.flags & F.NumberLike ? 'number' : part.flags & F.StringLike ? 'string'
       : part.flags & F.BooleanLike ? 'boolean' : part.flags & F.BigIntLike ? 'bigint'
@@ -81,9 +108,13 @@ export function createPromiseLowering(ctx) {
   }
 
   function getterReturn(node, locals, result) {
-    const stored = ctx.unionAt(result)?.members.some(ctx.funcOf) && ts.isGetAccessorDeclaration(ctx.currentFunction());
-    if (!stored && !projectedGetters.has(ctx.currentFunction())
-        || ts.findAncestor(node, ts.isFunctionLike) !== ctx.currentFunction()) return;
+    const getter = ctx.currentFunction();
+    if (!getter || !ts.isGetAccessorDeclaration(getter)) return;
+    const callable = ctx.unionAt(result)?.members.find(ctx.funcOf);
+    const projected = projectedGetters.has(getter);
+    const type = getter.name.text === 'then' && checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(getter));
+    const merged = type && type.isUnion() && type.types.filter(part => part.getCallSignatures().length).length > 1;
+    if (!callable && !merged && !projected || ts.findAncestor(node, ts.isFunctionLike) !== getter) return;
     function branch(expression) {
       const bare = ctx.stripParens(expression);
       if (ts.isConditionalExpression(bare)) {
@@ -92,8 +123,10 @@ export function createPromiseLowering(ctx) {
       }
       const type = ctx.typeAt(bare);
       if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) fail(bare, 'a then getter branch needs a known callable or non-callable type');
-      const value = ctx.expression(bare, locals);
-      if (stored || type.getCallSignatures().length || type.isUnion?.() && type.types.some(part => part.getCallSignatures().length)) {
+      const value = merged && (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare))
+        ? ctx.handlerClosure(bare, locals, ctx.fnFromFunc(callable ?? ctx.definedOf(result) ?? result))
+        : ctx.expression(bare, locals);
+      if (!projected || type.getCallSignatures().length || type.isUnion?.() && type.types.some(part => part.getCallSignatures().length)) {
         return [{ kind: 'return', value: ctx.coerce(ctx.returned(value, bare), result, bare) }];
       }
       // Only callability matters. Even an object with its own then method
@@ -569,8 +602,14 @@ export function createPromiseLowering(ctx) {
       const value = { kind: 'variable', name: argument };
       const settle = { kind: 'settle', name: resolver, reject };
       if (reject) {
+        const union = ctx.unionAt(input);
         if (input?.startsWith('class<') && input === `class<${ctx.errorRoot()?.name}>`) {
           settle.value = { kind: 'errorobject', value };
+        } else if (union && union.type === input && union.members.every(type => ['text', 'f64', 'bool'].includes(type))) {
+          const reason = type => primitiveReason(type, { kind: 'union', op: 'get', type, value });
+          settle.value = union.members.slice(0, -1).reduceRight((no, type) => ({
+            kind: 'conditional', test: { kind: 'union', op: 'is', type, value }, yes: reason(type), no
+          }), reason(union.members.at(-1)));
         } else {
           if (input && !['text', 'f64', 'bool', 'bigint', 'symbol'].includes(input)) fail(node, 'unsupported then rejection type');
           settle.value = primitiveReason(input, input ? value : { kind: 'void' });
@@ -580,7 +619,8 @@ export function createPromiseLowering(ctx) {
           // A callback accepting the receiver would need another fresh lookup
           // on each resolution. Do not treat a recursive thenable as plain data.
           if (input === ctx.valueType(source)) fail(node, 'recursive thenable assimilation is unsupported');
-          if (!input || !ctx.unionAt(inner)?.members.includes(input)) {
+          const accepted = ctx.unionAt(inner)?.members;
+          if (!input || !(ctx.unionAt(input)?.members ?? [input]).every(type => accepted?.includes(type))) {
             fail(node, 'an optional then getter needs a promise result including the receiver and callback value');
           }
           settle.value = ctx.coerce({ type: input, ir: value }, inner, node);
@@ -632,10 +672,13 @@ export function createPromiseLowering(ctx) {
       : awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
     if (binding?.optionalLookup && discarded && !ctx.unionAt(inner)) {
       // A discarded result has no uses typed as just the receiver. Infer
-      // the two possible runtime outcomes from the getter's signature.
+      // the receiver and possible callback values from the getter's signature.
       const callback = binding.params[0];
       const input = (ctx.fnOf(callback) ?? ctx.funcOf(callback))?.params[0];
-      if (['text', 'f64', 'bool'].includes(input)) inner = ctx.unionType([input, ctx.valueType(ctx.typeAt(node))]);
+      const values = ctx.unionAt(input)?.members ?? [input];
+      if (values.every(value => ['text', 'f64', 'bool'].includes(value))) {
+        inner = ctx.unionType([...values, ctx.valueType(ctx.typeAt(node))]);
+      }
     }
     if (!inner) fail(node, 'unsupported thenable result');
     if (binding) return boundThenable(node, ctx.expression(node, locals).ir, binding, `promise<${inner}>`, inner, defer);
@@ -1157,6 +1200,6 @@ export function createPromiseLowering(ctx) {
   }
 
   return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue,
-    getterResult, getterReturn, checkGetterRead, getterTypeof,
+    getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler,
     defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
 }

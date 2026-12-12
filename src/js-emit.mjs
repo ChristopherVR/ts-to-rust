@@ -1848,6 +1848,53 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return arrayLikeHelpers.get(key).name;
   }
+  function recordOperandHelper(node, spec, typed) {
+    const module = moduleOf(node);
+    const input = typed(spec.input, node, 'mixed record operand');
+    const key = JSON.stringify([module.file, 'recordOperand', input, spec.number]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrRecordOperand' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      for (const global of spec.number ? ['Number', 'NaN'] : []) {
+        const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed at a numeric conversion');
+      }
+      const output = spec.number ? 'number' : [...new Set(['string', ...spec.primitives, ...spec.empty])].join(' | ');
+      let code = `function ${name}(value: ${input}): ${output} {\n`;
+      for (const base of spec.empty) {
+        if (!spec.number && base === 'undefined') continue;
+        const result = spec.number ? base === 'null' ? '0' : 'NaN' : base;
+        code += `  if (value === ${base}) return ${result};\n`;
+      }
+      for (const type of spec.primitives) {
+        code += `  if (typeof value === "${type}") return ${spec.number ? 'Number(value)' : 'value'};\n`;
+      }
+      code += spec.number ? '  return NaN;\n' : spec.empty.includes('undefined')
+        ? '  return value === undefined ? undefined : "[object Object]";\n' : '  return "[object Object]";\n';
+      arrayLikeHelpers.set(key, { module, name, text: code + '}\n' });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
+  function mixedFieldHelper(node, spec, typed) {
+    const module = moduleOf(node);
+    const field = node.name.text;
+    const input = typed(spec.input, node, 'mixed record receiver');
+    const output = typed(spec.output, node, 'mixed record field');
+    const key = JSON.stringify([module.file, 'mixedField', field, input, output]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrReadField' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      let code = `function ${name}(value: ${input}): ${output} {\n`;
+      if (spec.empty.length && checker.resolveName('TypeError', module.source, ts.SymbolFlags.Value, false)
+          ?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, 'TypeError is shadowed in a mixed record read');
+      for (const base of spec.empty) {
+        code += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading '${field}')");\n`;
+      }
+      code += `  return typeof value === "object" ? value.${field} : undefined;\n}\n`;
+      arrayLikeHelpers.set(key, { module, name, text: code });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   // The ordinary array is a shared handle. Read its storage only after
   // evaluating the index, since the index expression can mutate an alias.
   function mixedReadHelper(node, spec) {
@@ -2195,6 +2242,12 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
     const splitArguments = [];
     const mixedReceivers = new Set();
     (function visit(node) {
+      const operand = ts.isExpression(node) && types.recordOperand(node, env.s, classRef);
+      if (operand) {
+        const helper = recordOperandHelper(node, operand, typed);
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: helper + '(' });
+        edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
+      }
       const reader = ts.isCallExpression(node) && types.readerCall(node, env.s, classRef);
       if (reader) {
         const { name, present } = readerHelper(node, reader, typed, classRef);
@@ -2788,6 +2841,14 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       }
       if (ts.isBinaryExpression(node) && types.primitiveInstance(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.end, text: 'false' });
+        return;
+      }
+      const fieldRead = ts.isPropertyAccessExpression(node) && types.mixedField(node, env.s, classRef);
+      if (fieldRead) {
+        const helper = mixedFieldHelper(node, fieldRead, typed);
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: helper + '(' });
+        visit(node.expression);
+        edits.push({ pos: node.expression.end, end: node.end, text: ')', after: true });
         return;
       }
       if (ts.isPropertyAccessExpression(node) && types.textLength(node, env.s)) {

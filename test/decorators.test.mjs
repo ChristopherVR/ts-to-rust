@@ -1030,6 +1030,80 @@ export function run(): string {
 ` });
 });
 
+test('local decorator factories evaluate before application and keep each declaration’s arguments', t => {
+  matchesNode(t, { 'deco.ts': `
+export const trace: string[] = [];
+export function tag(label: string) {
+  trace.push('factory:' + label);
+  return function (_value: unknown, ctx: ClassDecoratorContext): void {
+    trace.push('apply:' + label + ':' + String(ctx.name));
+    ctx.addInitializer(() => { trace.push('ready:' + label); });
+  };
+}
+export function scale(n: number) {
+  trace.push('scale:' + n);
+  return (_value: undefined, ctx: ClassFieldDecoratorContext) => {
+    trace.push('apply:' + String(ctx.name) + ':' + n);
+    return (x: number) => x * n;
+  };
+}
+`, 'entry.ts': `
+import { trace, tag, scale } from './deco';
+function arg(n: number): number { trace.push('arg:' + n); return n; }
+function plus(n: number) {
+  return (_value: undefined, _context: ClassFieldDecoratorContext) => (x: number) => x + n;
+}
+function make(n: number): void {
+  @tag('outer' + n) @tag('inner' + n)
+  class Local {
+    @scale(arg(n)) @plus(arg(n + 1)) x = arg(4);
+    y = arg(this.x + 1);
+    @scale(arg(n + 2)) static z = arg(2);
+    static { trace.push('block:' + this.z); }
+  }
+  trace.push('defined:' + n);
+  trace.push(String(new Local().x), String(new Local().y));
+}
+export function run(): string {
+  make(2);
+  make(3);
+  return trace.join('|');
+}
+` });
+});
+
+test('local field captures initialize in order before the constructor body', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function step(x: number): number { trace.push(String(x)); return x; }
+function ready(x: number) {
+  return (_value: unknown, context: ClassDecoratorContext) => context.addInitializer(() => { step(x); });
+}
+class Base {
+  first = step(0);
+  constructor() { step(1); }
+}
+function derived(k: number): number {
+  @ready(k + 10) class Child extends Base {
+    n = step(k);
+    b = step(this.n + 1);
+    constructor(n: number) { super(); step(n); }
+  }
+  return new Child(6).b;
+}
+function create(k: number): number {
+  const P = class {
+    a = step(1);
+    n = step(k);
+    b = step(this.n + 1);
+    constructor() { step(5); }
+  };
+  return new P().b;
+}
+export function run(): string { return create(2) + ':' + create(3) + ':' + derived(4) + ':' + trace.join(','); }
+` });
+});
+
 test('decorators, mixins and classes in functions fail closed where they would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
@@ -1063,7 +1137,8 @@ test('decorators, mixins and classes in functions fail closed where they would d
     ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T, n: number) { return class extends Base { k = n; }; }\nclass B {}\nfunction size(): number { return 3; }\nclass D extends M(B, size()) {}\nexport function f(): number { return new D().k; }',
       /arguments of a mixin other than its base must be literals, consts, or object and array literals/u],
     ['export function f(k: number): number { let j = k; class P { n(): number { return j; } } j += 1; return new P().n(); }', /class declarations in functions are unsupported here/u],
-    ['export function f(k: number): number { const P = class { n = k; }; return new P().n; }', /can use k from the function only in its constructor and instance methods/u],
+    ['function d(n: number) { return (v: undefined, c: ClassFieldDecoratorContext) => (x: number) => x + n++; }\nexport function f(): number { class P { @d(1) n = 1; } return new P().n; }',
+      /cannot change its captured parameters/u],
     ['export function f(k: number): number { class P { n(): number { return k; } } const K = P; return new K().n(); }', /class declarations in functions are unsupported here/u],
     ['export function f(): number { class C { static x = this.get(); static get(): number { return 1; } } return C.x; }',
       /only earlier static fields/u],

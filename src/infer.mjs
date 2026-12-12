@@ -1812,6 +1812,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   };
   const listArguments = new Map();
   const numberOperands = new Set();
+  const recordOperands = new Map();
   // Arguments a built-in method rejects with a TypeError when they are `undefined` or `null`
   // (`bytes.set(source)`): the lowering asserts them, as it asserts a receiver.
   const assertedArguments = new Set();
@@ -3366,8 +3367,24 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       assignTo(node.left, value, context);
       return value;
     }
-    const left = typeOf(node.left, context);
-    const right = typeOf(node.right, context);
+    const left = operand(node.left);
+    const right = operand(node.right);
+    function operand(side) {
+      const list = typeOf(side, context);
+      if (operator !== K.PlusToken && !NUMERIC_OPERATORS.has(operator)) return list;
+      if (!recordsOf(list).length || !list.every(fact => {
+        if (!fact.startsWith('record:')) return isEmpty(fact) || PRIMITIVES.includes(fact);
+        const info = recordInfo(Number(fact.slice(7)));
+        return info.dict === undefined && !info.errors && !info.origins.size
+          && !['toString', 'valueOf', '__proto__'].some(key => info.fields.has(key));
+      })) return list;
+      // Ordinary records without conversion hooks produce "[object Object]".
+      // Preserve that text for addition and comparison, and use NaN for math.
+      const number = ![K.PlusToken, K.LessThanToken, K.GreaterThanToken,
+        K.LessThanEqualsToken, K.GreaterThanEqualsToken].includes(operator);
+      recordOperands.set(nodeId(side) + sfx(node, context), { list, number });
+      return number ? ['number'] : list.map(fact => fact.startsWith('record:') ? 'string' : fact);
+    }
     if (operator === K.BarBarToken || operator === K.AmpersandAmpersandToken) logicalOperands.set(node, { left, right });
     // A numeric operand that may be `undefined` converts it to NaN, as JavaScript's ToNumber does:
     // the lowering reads `(x ?? NaN)`.
@@ -3384,6 +3401,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       || coerceText && textFact(fact));
     if ((NUMERIC_OPERATORS.has(operator) || operator === K.PlusToken) && numeric(left) && numeric(right)) {
       for (const [side, facts] of [[node.left, left], [node.right, right]]) {
+        if (recordOperands.has(nodeId(side) + sfx(node, context))) continue;
         if (facts.includes('boolean') || facts.includes('false') || facts.includes('null') || facts.some(textFact)) numberOperands.add(nodeId(side) + sfx(node, context));
         else if (facts.includes('undefined') || isUnchecked(side, context)) nanOperands.add(nodeId(side) + sfx(node, context));
       }
@@ -3850,6 +3868,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const foldedComparisons = new Set();
   const primitiveInstances = new Set();
   const textLengths = new Set();
+  const mixedFields = new Map();
   function pureCondition(node) {
     node = strip(node);
     if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isIdentifier(strip(node.arguments[0]))
@@ -4179,7 +4198,19 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const groupsOf = strip(node.expression);
     if (ts.isPropertyAccessExpression(groupsOf) && groupsOf.name.text === 'groups'
         && (factsAt(strip(groupsOf.expression)) ?? []).includes('match')) return ['string', 'undefined'];
-    for (const root of recordsOf(receiver)) {
+    // Boxing a primitive exposes its prototype and (for strings) length.
+    // Other named fields exist only on the record arm of a metadata union.
+    const roots = recordsOf(receiver);
+    if (roots.length && !writes(node) && !node.questionDotToken
+        && !(ts.isCallExpression(node.parent) && node.parent.expression === node)
+        && receiver.some(fact => PRIMITIVES.includes(fact))
+        && receiver.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact) || fact.startsWith('record:'))
+        && roots.every(root => recordInfo(root).dict === undefined)
+        && !(key in String.prototype || key in Number.prototype || key in Boolean.prototype)) {
+      mixedFields.set(nodeId(node) + sfx(node, context), receiver);
+      result.push('undefined');
+    }
+    for (const root of roots) {
       matched = true;
       result.push(...read(recordField(root, key)));
       if (recordInfo(root).dict !== undefined) result.push('undefined');
@@ -5177,6 +5208,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     foldedComparisons.clear();
     primitiveInstances.clear();
     textLengths.clear();
+    mixedFields.clear();
     narrowedReads.clear();
     narrowedArrays.clear();
     nanOperands.clear();
@@ -5194,6 +5226,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     readerCalls.clear();
     listArguments.clear();
     numberOperands.clear();
+    recordOperands.clear();
     assertedArguments.clear();
     evidenceIndexes.clear();
     emptyFallbacks.clear();
@@ -6344,6 +6377,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The typed array kind of a list argument (`Uint8Array`), or `array`.
     listArgumentKind: (node, s = '') => listArguments.get(nodeId(node) + s),
     isNumberOperand: (node, s = '') => numberOperands.has(nodeId(node) + s),
+    recordOperand(node, s, classRef) {
+      const spec = recordOperands.get(nodeId(node) + s);
+      if (!spec) return;
+      const facts = spec.list.map(canonicalFact);
+      const input = typeOfSlot(slot('mixed-field-input'), classRef, new Set(), facts);
+      return { input, number: spec.number, empty: facts.filter(isEmpty), primitives: primitiveTypes(facts.filter(fact => PRIMITIVES.includes(fact))) };
+    },
     primitiveOperation: (node, s) => primitiveOperations.get(nodeId(node) + s),
     viewTest: (node, s) => viewTests.get(nodeId(node) + s),
     isAbsentMethodTest: (node, s = '') => ts.isCallExpression(node) && absentMethodTests.has(nodeId(node) + s),
@@ -6380,6 +6420,18 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     methodCall: (node, s = '') => methodCalls.get(nodeId(node) + s),
     primitiveInstance: (node, s = '') => primitiveInstances.has(nodeId(node) + s),
     textLength: (node, s = '') => textLengths.has(nodeId(node) + s),
+    mixedField(node, s, classRef) {
+      const facts = mixedFields.get(nodeId(node) + s)?.map(canonicalFact);
+      if (!facts) return;
+      const roots = [...new Set(recordsOf(facts))];
+      if (roots.length !== 1) return;
+      const info = recordInfo(roots[0]);
+      const field = info.fields.get(node.name.text);
+      if (info.dict !== undefined || field === undefined) return;
+      const input = typeOfSlot(slot('mixed-field-input'), classRef, new Set(), facts);
+      const output = typeOfSlot(field, classRef, new Set(), ['undefined']);
+      return { input, output, empty: facts.filter(isEmpty).sort() };
+    },
     isFoldedComparison: (node, s = '') => foldedComparisons.has(nodeId(node) + s),
     // The type a read of a primitive union is narrowed to (`string`), or undefined.
     narrowedType(node, s, classRef) {

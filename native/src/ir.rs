@@ -1308,6 +1308,12 @@ pub(crate) enum Expr {
         #[serde(default)]
         input: Option<Box<Expr>>,
     },
+    /// Ordered snapshots of symbol properties in a record spread.
+    MapMerge {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        parts: Vec<Expr>,
+    },
     /// `new Map(map)` / `new Set(set)`: a copy.
     MapCopy {
         input: Box<Expr>,

@@ -785,13 +785,67 @@ export function main(): string {
 `, ['main']);
 });
 
+test('open symbol index merges ordered spread snapshots and only selected branches', async t => {
+  await compareStrings(t, `
+type Row = { id: string; name: string; note?: string | undefined; [key: symbol]: string };
+const a = Symbol('same'), b = Symbol('same'), c = Symbol.for('c');
+let trace = '';
+function mark(label: string, row: Row): Row { trace += label; return row; }
+function change(row: Row): string {
+  trace += '!';
+  delete row[a];
+  row[b] = 'changed';
+  return 'marker';
+}
+function select(flag: boolean): boolean { trace += '?'; return flag; }
+function show(row: Row): string {
+  return [Object.keys(row).join(), JSON.stringify(row),
+    Object.getOwnPropertySymbols(row).map(k => (k === a ? 'a' : k === b ? 'b' : 'c') + row[k]).join()].join('/');
+}
+function merge(flag: boolean): string {
+  const p: Row = { name: 'p', [a]: 'first', note: 'keep', id: '1', [b]: '2' };
+  const q: Row = { id: '2', [c]: '3', name: 'q', [b]: 'last' };
+  const alias = p;
+  const row: Row = { [b]: 'initial', ...mark('p', p), [c]: change(alias), ...mark('q', q),
+    ...(select(flag) ? mark('y', alias) : {}), ...(flag ? { [a]: 'again', note: undefined } : { [c]: 'end' }) };
+  delete row[b];
+  row[b] = 'new';
+  const chosen: Row = { ...(select(flag) ? mark('L', p) : mark('R', q)), ...q };
+  return [show(row), show(chosen), show(q), show(alias)].join('|');
+}
+export function main(): string { return merge(false) + merge(true) + trace; }
+`, ['main']);
+});
+
+test('open symbol index snapshots mutable named fields and standalone symbol dictionaries', async t => {
+  await compareStrings(t, `
+type Row = { n: number; marker?: number; [key: symbol]: number };
+const a = Symbol('a'), b = Symbol('b');
+function change(row: Row, dict: Record<symbol, number>): number {
+  row.n++;
+  row[a] = 8;
+  dict[b] = 9;
+  return 7;
+}
+export function main(): string {
+  const row: Row = { n: 1, [a]: 2 };
+  const dict: Record<symbol, number> = { [b]: 3 };
+  const snapshot: Row = { ...dict, ...row, marker: change(row, dict) };
+  const other: Row = { marker: 5, ...row, ...dict };
+  return [String(snapshot.n), String(snapshot[a]), String(snapshot[b]), String(snapshot.marker),
+    Object.keys(snapshot).join(), String(Object.getOwnPropertySymbols(snapshot)[0] === b),
+    String(other.n), String(other[a]), String(other[b]), Object.keys(other).join()].join('|');
+}
+`, ['main']);
+});
+
 test('open symbol index rejects copies that would share or lose symbol entries', async t => {
   await rejects(t, [
-    ['later spread', `export function f(): string {
-      const row: Row = { title: 'one' };
-      const other: Row = { [Symbol('other')]: 'two', ...row };
+    ['different index signatures', `export function f(): string {
+      const numeric: { title: string; [k: symbol]: number } = { title: 'one' };
+      const other: { title: string; [k: symbol]: number | string } = { ...numeric };
       return other.title;
-    }`, /single leading spread/u],
+    }`, /preserve its index signature/u],
     ['incompatible value types', `const key = Symbol('key');
       type Other = { title: string; [key]: number; [s: symbol]: number | string };
       export function f(): string {

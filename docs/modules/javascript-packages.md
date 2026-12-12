@@ -140,6 +140,8 @@ A missing optional numeric index reads as `undefined` on ordinary arrays, typed 
 
 A reader that accepts strings and byte sequences can search for a string with one-argument `indexOf`, `lastIndexOf` and `includes`. A string reports UTF-16 positions, a Buffer searches UTF-8 bytes, and an ordinary array compares elements without coercion. A string never matches a numeric Uint8Array element.
 
+A metadata field can hold a plain record, a primitive, `null` or `undefined`. Reading a record field such as `entry.name` returns `undefined` when the primitive lacks that property. Reading it from a nullish receiver throws a TypeError. The receiver runs once. Ordinary records without conversion hooks contribute `"[object Object]"` to addition and comparisons and convert to `NaN` for numeric operators. A custom `valueOf` or `toString` prevents this conversion.
+
 A numeric typed array constructor can copy an ordinary or shared array, another numeric typed array or a Buffer. String inputs specify a length. In contrast, `bytes.set(source, offset)` reads each UTF-16 code unit of a string as a separate numeric input. For a source that can be a string or nullish, the offset must be absent, a numeric literal or a numeric local. A negative integer offset raises a RangeError before a nullish source raises a TypeError.
 
 A `Buffer.from` input can be a string, a Buffer, a typed array or an ordinary or shared array of primitive elements. Both arguments run before the conversion. Strings use the encoding, arrays convert their elements to bytes, and a null or undefined input throws a TypeError.
