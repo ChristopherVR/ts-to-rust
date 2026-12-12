@@ -210,6 +210,36 @@ pub(super) fn lower(
                 let integer = dataview_integer(method);
                 let direct =
                     children(target) == [receiver, property] && !super::has_token(target, "?.");
+                if method == "replace" {
+                    if !direct {
+                        return fail(target, "expected a direct string replace call");
+                    }
+                    let [pattern, replacement] = children(args_node).try_into().map_err(|_| {
+                        located(
+                            args_node,
+                            "replace requires a regex literal and one string replacement",
+                        )
+                    })?;
+                    if pattern.kind() != "regex" {
+                        return fail(
+                            pattern,
+                            "native replace requires a regular expression literal",
+                        );
+                    }
+                    let (input_type, input) = visit(receiver)?;
+                    let regex = super::regex::literal(pattern, source)?;
+                    let (replacement_type, replacement) = visit(replacement)?;
+                    if input_type != Ty::Text || replacement_type != Ty::Text {
+                        return fail(
+                            node,
+                            "replace requires a typed string receiver and replacement",
+                        );
+                    }
+                    return Ok((
+                        Ty::Text,
+                        json!({"kind": "regexpcall", "op": "replace", "args": [input, regex, replacement]}),
+                    ));
+                }
                 if method == "join" && direct && receiver.kind() == "call_expression" {
                     let split = field(receiver, "function")?;
                     if split.kind() == "member_expression" {

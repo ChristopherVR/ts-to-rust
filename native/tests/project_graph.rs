@@ -4212,3 +4212,68 @@ fn native_literal_string_result_does_not_widen_unproven_returns() {
         );
     }
 }
+
+#[test]
+fn native_string_regex_replacement_preserves_ecmascript_utf16() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function once(s: string, replacement: string): string { return s.replace(/([ab])\1/i, replacement); }
+            export function all(s: string): string { return s.replace(/(.)/gu, '$1$&$$'); }
+            export function empty(s: string): string { return s.replace(/(?:)/gu, '-'); }
+            export function slash(s: string): string { return s.replace(/a\/b/, '!'); }
+        "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(r#"
+        fn main() {
+            let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(once(units("aA bb"), units("[$1][$&]")), units("[a][aA] bb"));
+            assert_eq!(once(units("zabb"), units("$1$$")), units("zab$"));
+            assert_eq!(all(vec![0xD83D, 0xDE42, 0xD800]), vec![0xD83D, 0xDE42, 0xD83D, 0xDE42, 36, 0xD800, 0xD800, 36]);
+            assert_eq!(empty(vec![0xD83D, 0xDE42, 0xD800]), vec![45, 0xD83D, 0xDE42, 45, 0xD800, 45]);
+            assert_eq!(slash(units("aa/b")), units("a!"));
+        }
+    "#);
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_string_regex_replacement_rejects_invalid_literals_and_unsupported_shapes() {
+    for source in [
+        "export function f(s: string): string { return s.replace(/x/ii, ''); }",
+        "export function f(s: string): string { return s.replace(/(/u, ''); }",
+        "export function f(s: string): string { return s.replace(/x/, 1); }",
+        "export function f(s: string): string { return s.replace(/x/, () => ''); }",
+        "export function f(s: string): string { return s.replace?.(/x/, ''); }",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+    }
+}

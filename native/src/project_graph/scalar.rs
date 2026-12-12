@@ -1,5 +1,6 @@
 mod decoders;
 mod expressions;
+mod regex;
 
 use super::config::{self, Config};
 use super::resolve::Resolver;
