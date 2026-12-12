@@ -3371,6 +3371,94 @@ test('mixed shared reads evaluate the index before a nullish receiver throws', a
   `, ['--compile-package', 'lookup']);
 });
 
+test('CommonJS exports select ordered arrays and the most specific wildcard', async t => {
+  await matchesNode(t, [{ entry: {
+    'package.json': JSON.stringify({ name: 'entry', exports: [
+      { browser: './browser.js' }, { types: './index.d.ts', default: './index.js' },
+    ] }),
+    'index.d.ts': 'export function run(n: number): number;',
+    'index.js': "var helper = require('helpers/math/add'); exports.run = function(n) { return helper.add(n); };",
+  }, helpers: {
+    'package.json': JSON.stringify({ name: 'helpers', exports: {
+      './*': './wrong.js',
+      './math/*': [{ browser: './wrong.js' }, { require: ['./lib/*.cjs', './wrong.js'] }],
+    } }),
+    'wrong.js': 'exports.add = function() { return 0; };',
+    'lib/add.cjs': 'exports.add = function(n) { return n + 2; };',
+  } }], "import { run } from 'entry'; export function main(): number { return run(40); }",
+  ['--compile-package', 'entry']);
+});
+
+test('CommonJS export arrays skip invalid targets but never retry missing files', t => {
+  for (const [first, expected] of [['../invalid.js', 42], ['./absent.js', undefined], ['./alias', undefined]]) {
+    const { root, write, compile } = workspace(t, [{ entry: {
+      'package.json': JSON.stringify({ name: 'entry', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(): number;',
+      'index.js': "var helper = require('helpers'); exports.run = function() { return helper.value(); };",
+    }, helpers: {
+      'package.json': JSON.stringify({ name: 'helpers', exports: [first, './real.js'] }),
+      'real.js': 'exports.value = function() { return 42; };',
+      'alias.js': 'exports.value = function() { return 1; };',
+    } }]);
+    write('entry.ts', "import { run } from 'entry'; export function main(): number { return run(); }");
+    const resolve = createRequire(join(root, 'entry.ts'));
+    const result = compile('--compile-package', 'entry');
+    if (expected === undefined) {
+      assert.throws(() => resolve('entry'), { code: 'MODULE_NOT_FOUND' });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /cannot resolve require/u);
+    } else {
+      assert.equal(resolve('entry').run(), expected);
+      success(result);
+    }
+  }
+});
+
+test('mixed reader searches distinguish text, byte offsets and ordinary array elements', async t => {
+  await matchesNode(t, [{ searches: {
+    'package.json': JSON.stringify({ name: 'searches', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.key = function() { this.calls++; return "x"; };
+      Reader.prototype.search = function() {
+        return this.data.indexOf(this.key()) + "/" + this.data.lastIndexOf(this.key())
+          + "/" + this.data.includes(this.key()) + "/" + this.calls;
+      };
+      exports.run = function() {
+        return [new Reader("éxx").search(), new Reader(Buffer.from("éxx")).search(),
+          new Reader(new Uint8Array([120, 120])).search(), new Reader(["x", "b", "x"]).search()].join("|");
+      };`,
+  } }], "import { run } from 'searches'; export function main(): string { return run(); }",
+  ['--compile-package', 'searches']);
+});
+
+test('optional numeric indexes preserve missing reads, nested lookups and index effects', async t => {
+  await matchesNode(t, [{ tables: {
+    'package.json': JSON.stringify({ name: 'tables', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(index?: number): string;',
+    'index.js': `
+      function Lookup() {
+        this.calls = 0;
+        this.bytes = new Uint8Array([42, 18]);
+        this.order = [1, 0, 7];
+      }
+      Lookup.prototype.key = function(index) { this.calls++; return index; };
+      Lookup.prototype.read = function(index) {
+        var first = this.order[this.key(index)];
+        var next = this.bytes[this.order[this.key(index)]];
+        return String(first) + ":" + String(next) + "/" + String(this.bytes[this.key(index)])
+          + "/" + String("ab"[this.key(index)]) + "/" + this.calls;
+      };
+      exports.run = function(index) { return new Lookup().read(index); };`,
+  } }], `
+    import { run } from 'tables';
+    export function main(): string {
+      return [run(), run(0), run(1), run(2), run(9), run(-1), run(0.5), run(NaN)].join('|');
+    }
+  `, ['--compile-package', 'tables']);
+});
+
 test('mixed readers dispatch string methods and preserve failures before or after argument effects', async t => {
   await matchesNode(t, [{ readers: {
     'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),

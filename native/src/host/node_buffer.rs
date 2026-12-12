@@ -278,6 +278,111 @@ pub mod __tsr_host_node_buffer {
         }))
     }
 
+    // Node checks byte bounds before rounding a UTF-16 search to whole units.
+    fn search(input: &[u8], needle: &[u8], offset: f64, reverse: bool, wide: bool) -> f64 {
+        let len = input.len();
+        let offset = if offset.is_nan() {
+            if reverse { len as f64 } else { 0.0 }
+        } else {
+            offset.trunc()
+        };
+        let offset = if offset < 0.0 {
+            len as f64 + offset
+        } else {
+            offset
+        };
+        let start = (offset as usize).min(len);
+        if needle.is_empty() {
+            return start as f64;
+        }
+        if needle.len() > len
+            || (reverse && offset < 0.0)
+            || (!reverse && start > len - needle.len())
+            || (wide && needle.len() < 2)
+        {
+            return -1.0;
+        }
+        let step = if wide { 2 } else { 1 };
+        let start = start / step * step;
+        let needle = &needle[..needle.len() / step * step];
+        let found = if reverse {
+            let end = (start + needle.len()).min(len);
+            input[..end]
+                .windows(needle.len())
+                .step_by(step)
+                .rposition(|w| w == needle)
+        } else {
+            input[start..]
+                .windows(needle.len())
+                .step_by(step)
+                .position(|w| w == needle)
+                .map(|i| i + start / step)
+        };
+        match found {
+            Some(i) => (i * step) as f64,
+            // For a binary needle Node compares its UTF-16 miss position
+            // (the number of complete units, in bytes) to the original length.
+            None if wide && len % 2 == 1 => (len - 1) as f64,
+            None => -1.0,
+        }
+    }
+
+    pub fn search_byte(buffer: Buffer, value: f64, offset: f64, _: &[u16], reverse: bool) -> f64 {
+        let view = &buffer.0;
+        search(
+            &data(view)[view.start..view.end],
+            &[byte(value)],
+            offset,
+            reverse,
+            false,
+        )
+    }
+
+    pub fn search_buffer(
+        buffer: Buffer,
+        value: Buffer,
+        offset: f64,
+        name: &[u16],
+        reverse: bool,
+    ) -> f64 {
+        let wide = matches!(encoding(name), Some(Encoding::Utf16Le));
+        // Release the needle lock first. The views can share the same storage.
+        let needle = bytes(value);
+        let view = &buffer.0;
+        search(
+            &data(view)[view.start..view.end],
+            &needle,
+            offset,
+            reverse,
+            wide,
+        )
+    }
+
+    pub fn search_text(
+        buffer: Buffer,
+        value: &[u16],
+        offset: f64,
+        name: &[u16],
+        reverse: bool,
+    ) -> Result<f64, Error> {
+        let format = checked_encoding(name)?;
+        let wide = matches!(format, Encoding::Utf16Le);
+        let needle = encode(value, format);
+        let view = &buffer.0;
+        let end = if wide {
+            view.end - (view.end - view.start) % 2
+        } else {
+            view.end
+        };
+        Ok(search(
+            &data(view)[view.start..end],
+            &needle,
+            offset,
+            reverse,
+            wide,
+        ))
+    }
+
     enum Encoding {
         Utf8,
         Utf16Le,

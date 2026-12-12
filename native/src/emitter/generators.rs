@@ -417,10 +417,22 @@ impl Emitter<'_> {
                 None => Ok(undefined(target)),
             }
         };
-        let how = match method {
-            "next" => format!("{GEN}::Resume::Next({})", argument(sent)?),
-            "return" => format!("{GEN}::Resume::Return({})", argument(returns)?),
-            "throw" => {
+        let mut request = "request";
+        let how = match (method, value) {
+            ("return", Some(value))
+                if is_async && self.expression_type(value, scope)?.promised().is_some() =>
+            {
+                let arg = self.owned_value(value, scope)?;
+                let inner = arg.ty.promised().expect("checked above");
+                if inner != returns && Some(inner) != returns.defined() {
+                    return invalid(format!("cannot return {} to {input_ty}", arg.ty));
+                }
+                request = "request_return";
+                arg.rust
+            }
+            ("next", _) => format!("{GEN}::Resume::Next({})", argument(sent)?),
+            ("return", _) => format!("{GEN}::Resume::Return({})", argument(returns)?),
+            ("throw", _) => {
                 let Some(error) = value else {
                     return invalid("throw() needs an error");
                 };
@@ -435,7 +447,7 @@ impl Emitter<'_> {
             } else {
                 "self::__tsr_gen::Step::into_option"
             };
-            let call = format!("{receiver}.request({how}, {map})");
+            let call = format!("{receiver}.{request}({how}, {map})");
             let rust = if propagate {
                 self.must_propagate(&call)?
             } else {
@@ -557,27 +569,12 @@ impl Emitter<'_> {
     /// `next(value)` sends (with `used`; otherwise a statement), or returning or throwing from
     /// the body when it is resumed by `return()` or `throw()`.
     fn resumed(&self, value: &str, returns: Scalar, used: bool) -> Result<String> {
-        let (_, _, _, is_async) = any_parts(self.body_type()?)?;
         let (returned, leave) = if returns == Scalar::Void {
             ("()", self.generator_return(None))
         } else {
             (
                 "__tsr_returned",
                 self.generator_return(Some("__tsr_returned")),
-            )
-        };
-        // An async generator awaits the value it is returned (AsyncGeneratorUnwrapYieldResumption).
-        let (returned, leave) = if !is_async {
-            (returned, leave)
-        } else if returns == Scalar::Void {
-            let awaited = self.must_propagate(&format!("{ASYNC}::wait_value(()).await"))?;
-            ("()", format!("{awaited}; {leave}"))
-        } else {
-            let awaited =
-                self.must_propagate(&format!("{ASYNC}::wait_value(__tsr_returned).await"))?;
-            (
-                "__tsr_returned",
-                format!("let __tsr_returned = {awaited}; {leave}"),
             )
         };
         let thrown = self.throw_statement("::core::result::Result::Err(__tsr_thrown)");
@@ -696,21 +693,13 @@ impl Emitter<'_> {
         // The inner result's returned value is not awaited again (ecma262 #2819, as in V8).
         let (returned, argument, done, leave) = self.delegated_return(returns, inner_returns);
         let close = request(format!("Return({argument})"))?;
-        let unwrap = if returns == Scalar::Void {
-            self.must_propagate(&format!("{ASYNC}::wait_value(()).await"))?
-        } else {
-            format!(
-                "let __tsr_returned = {}",
-                self.must_propagate(&format!("{ASYNC}::wait_value(__tsr_returned).await"))?
-            )
-        };
         let sent_pattern = if inner_sent == Scalar::unit() || sent == Scalar::unit() {
             "_"
         } else {
             "__tsr_sent"
         };
         let text = format!(
-            "{{ let __tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ __tsr_step = match {CO}.suspend(__tsr_value).await {{ {GEN}::Resume::Next({sent_pattern}) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => {{ {unwrap}; match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }} }}; }} }} }} }}"
+            "{{ let __tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ __tsr_step = match {CO}.delegate(__tsr_value).await {{ {GEN}::Resume::Next({sent_pattern}) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => {{ match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }} }}; }} }} }} }}"
         );
         Ok((inner_returns, text))
     }

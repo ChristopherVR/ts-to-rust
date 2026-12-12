@@ -1756,7 +1756,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   // Calling an absent method on a present receiver fails afterwards.
   function readerHelper(node, spec, typed, classRef) {
     const module = moduleOf(node);
-    const { key: method, views, empty, array, wrapper, bounds } = spec;
+    const { key: method, views, empty, array, wrapper, bounds, search, stringElements } = spec;
     const input = typed(spec.input, node, method + ' receiver');
     const arity = node.arguments.length;
     const label = strip(node.expression).getText();
@@ -1766,7 +1766,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const stringOnly = method === 'charCodeAt' || method === 'substring';
       const checked = !slice && (stringOnly ? array || views.length : array || spec.text);
       const globals = [...views, ...(checked || empty.length ? ['TypeError'] : [])];
-      if (bounds.some(types => types.some(t => t !== 'number'))) globals.push('Number');
+      if (!search && bounds.some(types => types.some(t => t !== 'number'))) globals.push('Number');
       for (const global of globals) {
         const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
         if (symbol?.valueDeclaration?.getSourceFile() === module.source) {
@@ -1783,6 +1783,23 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           text += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading '${method}')");\n`;
         }
         text += '  return value;\n}\n';
+      }
+      if (search) {
+        const result = method === 'includes' ? 'boolean' : 'number';
+        const miss = result === 'boolean' ? 'false' : '-1';
+        const invoke = '.' + method + '(needle)';
+        text += `function ${name}(value: ${input}, needle: string): ${result} {\n`;
+        text += `  if (typeof value === "string") return value${invoke};\n`;
+        if (views.includes('Buffer')) text += `  if (Buffer.isBuffer(value)) return value${invoke};\n`;
+        // A string cannot match a numeric Uint8Array element. Buffer
+        // instead searches a UTF-8 byte sequence and returns byte offsets.
+        if (stringElements) {
+          if (views.includes('Uint8Array')) text += `  if (value instanceof Uint8Array) return ${miss};\n`;
+          text += `  return value${wrapper ? '.items' : ''}${invoke};\n`;
+        } else text += `  return ${miss};\n`;
+        const helper = { name, module, present, text: text + '}\n' };
+        arrayLikeHelpers.set(key, helper);
+        return helper;
       }
       const args = ['start', 'end'].slice(0, arity);
       const params = ['value: ' + input, ...args.map((arg, i) => arg + ': ' + bounds[i].join(' | '))];
@@ -2732,6 +2749,23 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         return;
       }
       if (ts.isExpression(node) && types.assertsArgument(node, env.s)) edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      // With noUncheckedIndexedAccess off, the checker would narrow a
+      // local to the element type as soon as this read initializes it.
+      if (ts.isElementAccessExpression(node) && types.isNanOperand(node.argumentExpression, env.s)) {
+        let outer = node;
+        while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+        const parent = outer.parent;
+        const declaration = ts.isVariableDeclaration(parent) && parent.initializer === outer ? parent
+          : ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === outer
+            && ts.isIdentifier(parent.left) && checker.getSymbolAtLocation(parent.left)?.valueDeclaration;
+        if (declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)) {
+          const inferred = types.variable(declaration, classRef, env.s);
+          if (inferred.nullable === 'undefined' || inferred.nullable === 'both') {
+            edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+            edits.push({ pos: node.end, end: node.end, text: ' as ' + inferred.text + ')', after: true, outermost: true });
+          }
+        }
+      }
       // An array-like element write whose index may be `undefined` asserts it.
       if (ts.isElementAccessExpression(node) && types.assertsIndex(node, env.s)) {
         edits.push({ pos: node.argumentExpression.end, end: node.argumentExpression.end, text: '!', after: true });

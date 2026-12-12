@@ -21,23 +21,55 @@ export function insideDirectory(root, candidate) {
   return !isAbsolute(name) && name !== '..' && !name.startsWith('..' + sep);
 }
 
-function selectConditionalEntry(entry, conditions, fail) {
-  if (typeof entry === 'string' || entry === null || entry === undefined) return entry;
-  if (Array.isArray(entry) || typeof entry !== 'object') fail('array or nonstandard package export targets are unsupported');
-  for (const [condition, alternative] of Object.entries(entry)) {
-    if (/^\d+$/u.test(condition)) fail('numeric package conditions are unsupported');
-    if (condition === 'default' || conditions.has(condition)) {
-      const selected = selectConditionalEntry(alternative, conditions, fail);
-      if (selected !== undefined) return selected;
+// Node retries invalid package targets in arrays, but never retries a valid
+// target just because the file is missing or the checker chose another file.
+function selectConditionalEntry(entry, conditions, fail, internal = false) {
+  const invalid = Symbol('invalid package target');
+  function select(value) {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string') {
+      if (!value.startsWith('./')) {
+        // Bare dependencies are valid private imports. Leave them selected
+        // so the caller rejects an external target instead of falling through.
+        return internal && !value.startsWith('../') && !value.startsWith('/') && !URL.canParse(value) ? value : invalid;
+      }
+      for (const segment of value.slice(2).split(/[\\/]/u)) {
+        const decoded = segment.replace(/%([0-9a-f]{2})/giu, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+        if (decoded === '.' || decoded === '..' || decoded.toLowerCase() === 'node_modules') return invalid;
+      }
+      return value;
     }
+    if (Array.isArray(value)) {
+      // No matching condition falls through to a surrounding conditional.
+      // An empty list blocks it. Otherwise remember the last null or error.
+      let last = value.length ? undefined : null;
+      for (const alternative of value) {
+        const selected = select(alternative);
+        if (selected === undefined) continue;
+        if (selected !== null && selected !== invalid) return selected;
+        last = selected;
+      }
+      return last;
+    }
+    if (typeof value !== 'object') return invalid;
+    for (const [condition, alternative] of Object.entries(value)) {
+      if (/^\d+$/u.test(condition)) fail('numeric package conditions are unsupported');
+      if (condition === 'default' || conditions.has(condition)) {
+        const selected = select(alternative);
+        if (selected !== undefined) return selected;
+      }
+    }
+    return undefined;
   }
-  return undefined;
+  const selected = select(entry);
+  if (selected === invalid) fail('invalid package target');
+  return selected;
 }
 
 // Node selects exact entries first, then the longest prefix before the
 // wildcard, then the longest pattern. A selected null never falls through.
-function selectSubpath(map, key, conditions, fail) {
-  if (Object.hasOwn(map, key)) return selectConditionalEntry(map[key], conditions, fail);
+function selectSubpath(map, key, conditions, fail, internal = false) {
+  if (Object.hasOwn(map, key)) return selectConditionalEntry(map[key], conditions, fail, internal);
   let best;
   for (const pattern of Object.keys(map)) {
     const star = pattern.indexOf('*');
@@ -53,7 +85,7 @@ function selectSubpath(map, key, conditions, fail) {
   if (best.capture.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === 'node_modules')) {
     fail('invalid package wildcard capture');
   }
-  const selected = selectConditionalEntry(map[best.pattern], conditions, fail);
+  const selected = selectConditionalEntry(map[best.pattern], conditions, fail, internal);
   return typeof selected === 'string' ? selected.replaceAll('*', () => best.capture) : selected;
 }
 
@@ -194,7 +226,7 @@ export function allowlistedPackages(program, project, allowPackages) {
         }
         const map = data.imports;
         if (!map || typeof map !== 'object' || Array.isArray(map)) fail('package imports requires a declared subpath map');
-        const runtime = selectSubpath(map, specifier.text, conditions, fail);
+        const runtime = selectSubpath(map, specifier.text, conditions, fail, true);
         proveExactTarget(folder, runtime, target, commonjs, fail);
         if (packageScope) packageFiles.set(target, packageScope);
         return;

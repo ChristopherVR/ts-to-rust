@@ -1202,6 +1202,33 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "buffer.searchText",
+        NODE_BUFFER,
+        "search_text",
+        None,
+        [Value(buffer), Text, Number, Text, Bool],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "buffer.searchByte",
+        NODE_BUFFER,
+        "search_byte",
+        None,
+        [Value(buffer), Number, Number, Text, Bool],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "buffer.searchBuffer",
+        NODE_BUFFER,
+        "search_buffer",
+        None,
+        [Value(buffer), Value(buffer), Number, Text, Bool],
+        Returns::Type(number),
+        false
+    ),
+    op!(
         "buffer.string",
         NODE_BUFFER,
         "string",

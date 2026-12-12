@@ -1,6 +1,61 @@
 import { test } from 'node:test';
 import { matchesNode } from './support/host.mjs';
 
+test('Buffer searches use byte offsets, overlapping matches and shared views', async t => {
+  await matchesNode(t, `
+    function find(b: Buffer, offset?: number): string {
+      const pattern = b.subarray(0, 3);
+      const bytes = new Uint8Array([98, 97]);
+      return [b.indexOf(pattern, offset), b.lastIndexOf(pattern, offset),
+        b.indexOf(bytes, offset), b.lastIndexOf(bytes, offset),
+        b.indexOf('aba', offset), b.lastIndexOf('aba', offset),
+        b.indexOf(353.5, offset), b.lastIndexOf(-159, offset),
+        b.indexOf('', offset), b.lastIndexOf('', offset),
+        b.indexOf('missing', offset), b.lastIndexOf('missing', offset)].join(',');
+    }
+    export function run(): string {
+      const b = Buffer.from('xababax').slice(1, -1);
+      const out = [find(b), find(Buffer.alloc(0))];
+      for (const offset of [-Infinity, -20, -5, -4, -2.9, -0.5, 0, 1, 2, 3, 4, 5, 6, Infinity, NaN]) {
+        out.push(find(b, offset));
+      }
+      const signature = Buffer.from('PK\\x05\\x06');
+      const zip = Buffer.concat([signature, b, signature]);
+      out.push(String(zip.lastIndexOf(signature)), String(zip.includes(signature, 5)),
+        String(b.includes(120)), String(b.includes('aba', 3)), String(b.includes('')));
+      return out.join('/');
+    }
+  `);
+});
+
+test('Buffer search encodings, UTF-16 alignment and errors match Node', async t => {
+  await matchesNode(t, `
+    function encoded(b: Buffer, needle: string, encoding: string): string {
+      try {
+        return [b.indexOf(needle, encoding), b.lastIndexOf(needle, undefined, encoding),
+          b.indexOf(needle, 1, encoding), b.lastIndexOf(needle, -1, encoding)].join(',');
+      } catch (e) { return e instanceof Error ? e.name + '/' + e.message : 'bad'; }
+    }
+    export function run(): string {
+      const b = Buffer.from('😀ab😀ab');
+      const out = [encoded(b, '😀', 'utf8'), encoded(b, '6162', 'hex'), encoded(b, 'zz', 'hex'),
+        encoded(b, 'YWI=', 'base64'), encoded(b, 'YWI', 'base64url'), encoded(b, 'ð', 'binary'),
+        encoded(b, 'ð', 'ascii'), encoded(b, '', 'bad'), encoded(b, 'x', ''),
+        String(b.indexOf(240, 'bad')), String(b.includes('6162', 'hex'))];
+      const wide = Buffer.from('abab', 'utf16le');
+      for (const view of [wide, wide.slice(0, -1)]) {
+        for (const offset of [-9, -2, -1, 0, 1, 2, 3, 5, 7, 9]) {
+          out.push([view.indexOf('a', offset, 'ucs2'), view.lastIndexOf('a', offset, 'ucs-2'),
+            view.indexOf('', offset, 'utf16le'), view.lastIndexOf('', offset, 'utf-16le'),
+            view.indexOf(Buffer.from('xx'), offset, 'ucs2'),
+            view.lastIndexOf(Buffer.from('a'), offset, 'ucs2')].join(','));
+        }
+      }
+      return out.join('/');
+    }
+  `);
+});
+
 test('Buffer views copy only their range into typed arrays and decode as UTF-8', async t => {
   await matchesNode(t, `
     export function run(): string {

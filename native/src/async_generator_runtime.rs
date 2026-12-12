@@ -40,6 +40,7 @@ pub mod __tsr_agen {
     struct Channel<T, R, N> {
         yielded: Option<T>,
         resume: Option<Resume<N, R>>,
+        delegated: bool,
         forwarded: bool,
     }
 
@@ -57,6 +58,14 @@ pub mod __tsr_agen {
             Suspend {
                 channel: self.0.clone(),
                 value: Some(value),
+                delegated: false,
+            }
+        }
+
+        pub fn delegate(&self, value: T) -> Suspend<T, R, N> {
+            Suspend {
+                delegated: true,
+                ..self.suspend(value)
             }
         }
     }
@@ -65,6 +74,7 @@ pub mod __tsr_agen {
     pub struct Suspend<T, R, N> {
         channel: Arc<Mutex<Channel<T, R, N>>>,
         value: Option<T>,
+        delegated: bool,
     }
 
     impl<T, R, N> Unpin for Suspend<T, R, N> {}
@@ -75,7 +85,9 @@ pub mod __tsr_agen {
         fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Resume<N, R>> {
             match self.value.take() {
                 Some(value) => {
-                    lock(&self.channel).yielded = Some(value);
+                    let mut channel = lock(&self.channel);
+                    channel.yielded = Some(value);
+                    channel.delegated = self.delegated;
                     Poll::Pending
                 }
                 None => Poll::Ready(
@@ -92,12 +104,24 @@ pub mod __tsr_agen {
     /// in which JavaScript resolves the request's promise.
     type Settle<T, R> = Box<dyn FnOnce(Result<Step<T, R>, Error>) + Send>;
 
+    // Defer subscribing until this request reaches the front, preserving the order of
+    // reactions on a shared promise. Conversion to an optional return needs no extra job.
+    type Reaction<R> = Box<dyn FnOnce(Result<R, Error>) + Send>;
+    type AwaitReturn<R> = Box<dyn FnOnce(Reaction<R>) + Send>;
+
     /// An async iterator: what `next(value)`, `return(value)` and `throw(error)` do.
     trait Source<T, R, N>: Send + Sync {
         // A method can throw before returning a promise. Only a returned
         // promise goes through the caller's await and its reaction job.
         fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error>;
         fn forwarded_return(&self) -> bool;
+
+        fn promised_return(&self, _: AwaitReturn<R>, _: Settle<T, R>) -> Result<(), Error> {
+            Err(Error::new(
+                "TypeError",
+                "Expected an async generator".encode_utf16().collect(),
+            ))
+        }
 
         fn has_return(&self) -> bool {
             true
@@ -201,6 +225,7 @@ pub mod __tsr_agen {
             let channel = Arc::new(Mutex::new(Channel {
                 yielded: None,
                 resume: None,
+                delegated: false,
                 forwarded: false,
             }));
             let body: Body<R> = Box::pin(start(Co(channel.clone())));
@@ -226,6 +251,29 @@ pub mod __tsr_agen {
             let target = promise.clone();
             self.0.resume(
                 how,
+                Box::new(move |outcome| match outcome {
+                    Ok(step) => target.resolve_value(map(step)),
+                    Err(error) => target.reject(error),
+                }),
+            )?;
+            Ok(promise)
+        }
+
+        pub fn request_return<V, U>(
+            &self,
+            value: Promise<V>,
+            map: fn(Step<T, R>) -> U,
+        ) -> Result<Promise<U>, Error>
+        where
+            V: Clone + Send + Into<R> + 'static,
+            U: Clone + Send + 'static,
+        {
+            let promise = Promise::pending();
+            let target = promise.clone();
+            self.0.promised_return(
+                Box::new(move |resume| {
+                    value.subscribe(Box::new(move |result| resume(result.map(Into::into))))
+                }),
                 Box::new(move |outcome| match outcome {
                     Ok(step) => target.resolve_value(map(step)),
                     Err(error) => target.reject(error),
@@ -327,7 +375,7 @@ pub mod __tsr_agen {
     /// A request (AsyncGeneratorRequest): its completion, taken when the body resumes with
     /// it, and what settles its promise.
     struct Request<T, R, N> {
-        completion: Option<Resume<N, R>>,
+        completion: Option<Resume<N, AwaitReturn<R>>>,
         settle: Settle<T, R>,
     }
 
@@ -355,6 +403,32 @@ pub mod __tsr_agen {
             lock(&self.channel).forwarded
         }
 
+        fn promised_return(
+            &self,
+            value: AwaitReturn<R>,
+            settle: Settle<T, R>,
+        ) -> Result<(), Error> {
+            let mut machine = lock(&self.machine);
+            machine.queue.push_back(Request {
+                completion: Some(Resume::Return(value)),
+                settle,
+            });
+            match machine.state {
+                State::Start | State::Completed => {
+                    machine.state = State::Draining;
+                    machine.body = None;
+                    drop(machine);
+                    self.await_return();
+                }
+                State::Suspended => {
+                    drop(machine);
+                    self.resume_front();
+                }
+                State::Executing | State::Draining => {}
+            }
+            Ok(())
+        }
+
         fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error> {
             let mut machine = lock(&self.machine);
             match how {
@@ -374,23 +448,11 @@ pub mod __tsr_agen {
                     }
                 }
                 Resume::Return(value) => {
-                    machine.queue.push_back(Request {
-                        completion: Some(Resume::Return(value)),
+                    drop(machine);
+                    return self.promised_return(
+                        Box::new(move |resume| Promise::resolved(value).subscribe(resume)),
                         settle,
-                    });
-                    match machine.state {
-                        State::Start | State::Completed => {
-                            machine.state = State::Draining;
-                            machine.body = None;
-                            drop(machine);
-                            self.await_return();
-                        }
-                        State::Suspended => {
-                            drop(machine);
-                            self.resume_front();
-                        }
-                        State::Executing | State::Draining => {}
-                    }
+                    );
                 }
                 Resume::Throw(error) => {
                     if matches!(machine.state, State::Start) {
@@ -446,11 +508,40 @@ pub mod __tsr_agen {
                     .and_then(|request| request.completion.take())
                     .expect("a request to resume with");
                 // The value sent to a body that has not started is dropped.
-                if started {
-                    lock(&self.channel).resume = Some(completion);
+                drop(machine);
+                if started && !self.resume_yield(completion) {
+                    return;
                 }
             }
             self.poll_body();
+        }
+
+        /// AsyncGeneratorUnwrapYieldResumption awaits a return before resuming
+        /// the suspended yield, turning a rejected return into a throw at that yield.
+        fn resume_yield(&self, completion: Resume<N, AwaitReturn<R>>) -> bool {
+            let how = match completion {
+                Resume::Next(sent) => Resume::Next(sent),
+                Resume::Throw(error) => Resume::Throw(error),
+                Resume::Return(subscribe) => {
+                    if let Some(this) = self.this.upgrade() {
+                        subscribe(Box::new(move |result| {
+                            let mut channel = lock(&this.channel);
+                            channel.resume = Some(match result {
+                                Ok(value) => Resume::Return(value),
+                                // V8 resumes yield* via next(reason) on rejection.
+                                // A delegate with no sent value discards the reason.
+                                Err(_) if channel.delegated => Resume::Next(N::default()),
+                                Err(error) => Resume::Throw(error),
+                            });
+                            drop(channel);
+                            this.poll_body();
+                        }));
+                    }
+                    return false;
+                }
+            };
+            lock(&self.channel).resume = Some(how);
+            true
         }
 
         /// Runs the body until it yields, awaits or completes.
@@ -490,7 +581,9 @@ pub mod __tsr_agen {
                         let Some(completion) = next else {
                             return;
                         };
-                        lock(&self.channel).resume = Some(completion);
+                        if !self.resume_yield(completion) {
+                            return;
+                        }
                     }
                     Poll::Ready(outcome) => {
                         lock(&self.machine).state = State::Draining;
@@ -552,7 +645,7 @@ pub mod __tsr_agen {
             let Some(this) = self.this.upgrade() else {
                 return;
             };
-            Promise::resolved(value).subscribe(Box::new(move |outcome| {
+            value(Box::new(move |outcome| {
                 lock(&this.channel).forwarded = true;
                 this.complete_step(outcome.map(Step::Done));
                 this.drain_queue();

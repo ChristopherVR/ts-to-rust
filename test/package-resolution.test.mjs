@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { analyzeFile } from '../src/transpile.mjs';
+import { frontEnd } from './support/front-end.mjs';
+import { success } from './support/compare.mjs';
 
 function fixture(t) {
   const tmp = resolve(tmpdir());
@@ -32,8 +35,78 @@ function fixture(t) {
   write(pkg + 'fallback.ts', 'export function rate(): number { return 11; }\n');
   const input = write('entry.ts', "export { rate } from '@fixtures/metrics/rates';\n");
   const run = (allowed = true) => analyzeFile(input, project, { allowPackages: allowed ? ['@fixtures/metrics'] : [] });
-  return { write, descriptor, pkg, run };
+  return { dir, write, descriptor, pkg, run };
 }
+
+// Leave resolution entirely to Node. The fixtures contain plain ESM in .ts
+// files, which Node's default loader refuses to strip inside node_modules.
+function nodeResult(dir, specifier) {
+  const loader = `
+    import { readFileSync } from 'node:fs';
+    export function load(url, context, next) {
+      return url.endsWith('.ts') ? { format: 'module', shortCircuit: true, source: readFileSync(new URL(url)) }
+        : next(url, context);
+    }`;
+  const source = `
+    import { register } from 'node:module';
+    register("data:text/javascript,${encodeURIComponent(loader)}");
+    try {
+      const m = await import(process.argv[1]);
+      console.log(m.rate());
+    } catch (error) {
+      if (!error.code) throw error;
+      console.log(error.code);
+    }`;
+  return success(spawnSync(process.execPath, ['--conditions=browser', '--input-type=module', '-e', source, specifier],
+    { cwd: dir, encoding: 'utf8', windowsHide: true }));
+}
+
+test('ordered package target arrays agree with Node for nested conditions, wildcards and private imports', t => {
+  const { dir, write, descriptor, pkg } = fixture(t);
+  descriptor({
+    '.': { browser: [{ inactive: './missing.ts' }], default: './base.ts' },
+    './rates/*': [{ inactive: './other.ts' }, null, ['../invalid.ts', { browser: './src/*.ts' }], './fallback.ts'],
+  });
+  write(pkg + 'base.ts', 'export const base = 7;');
+  write(pkg + 'src/city.ts', 'export const city = 11;');
+  write('package.json', { type: 'module', imports: { '#local/*': [null, { browser: ['./data/*.ts'] }, './missing.ts'] } });
+  write('data/rural.ts', 'export const rural = 23;');
+  write('entry.ts', `import { base } from '@fixtures/metrics';
+    import { city } from '@fixtures/metrics/rates/city';
+    import { rural } from '#local/rural';
+    export function rate() { return base + city + rural; }`);
+  const expected = nodeResult(dir, './entry.ts');
+  assert.equal(expected, '41');
+  const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+  success(frontEnd(dir, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    '--allow-package', '@fixtures/metrics', ...(emitter ? ['--emitter', emitter] : [])]));
+  write('main.rs', 'mod generated; fn main() { println!("{}", generated::rate()); }');
+  const executable = join(dir, process.platform === 'win32' ? 'main.exe' : 'main');
+  const options = { cwd: dir, encoding: 'utf8', windowsHide: true };
+  success(spawnSync('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable], options));
+  assert.equal(success(spawnSync(executable, [], options)), expected);
+});
+
+test('package target arrays preserve Node blocking, configuration errors and missing targets', t => {
+  const { dir, run, descriptor, write, pkg } = fixture(t);
+  write(pkg + 'fallback.ts', 'export function rate() { return 11; }');
+  for (const [entry, code, error] of [
+    [{ browser: [], default: './fallback.ts' }, 'ERR_PACKAGE_PATH_NOT_EXPORTED', /cannot find module|blocks this subpath/iu],
+    [['../bad.ts', null], 'ERR_PACKAGE_PATH_NOT_EXPORTED', /cannot find module|blocks this subpath/iu],
+    [[null, '../bad.ts'], 'ERR_INVALID_PACKAGE_TARGET', /cannot find module|invalid package target/iu],
+    [[{ 1: './invalid.ts' }, './fallback.ts'], 'ERR_INVALID_PACKAGE_CONFIG', /numeric package conditions/iu],
+    [['./missing.ts', './fallback.ts'], 'ERR_MODULE_NOT_FOUND', /selected package target source is missing/iu],
+  ]) {
+    descriptor({ './rates': entry });
+    assert.equal(nodeResult(dir, '@fixtures/metrics/rates'), code);
+    assert.throws(run, error);
+  }
+  write('entry.ts', "export { rate } from '#private';");
+  write('package.json', { type: 'module', imports: { '#private': ['missing-fixture-dependency', './local.ts'] } });
+  write('local.ts', 'export function rate() { return 11; }');
+  assert.equal(nodeResult(dir, '#private'), 'ERR_MODULE_NOT_FOUND');
+  assert.throws(() => run(false), /not an explicit TypeScript source target/iu);
+});
 
 test('finds named exports with an exact ESM condition and validates the transitive package source', t => {
   const { run } = fixture(t);

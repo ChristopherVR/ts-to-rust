@@ -3170,7 +3170,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         // A hoisted `var i` is initially undefined. The loop proof
         // includes its numeric initializer, increment and lack of writes.
         const inferredIndex = typeOf(node.argumentExpression, context);
-        const index = inferredIndex.includes('undefined') && model.inBounds(node)
+        // Compiled arrays and strings have no named "undefined" property.
+        // Use a non-index for a missing numeric key, preserving evaluation of
+        // both receiver and key. Dictionaries and writes need their real keys.
+        const missingIndex = inferredIndex.includes('undefined') && !model.inBounds(node)
+          && inferredIndex.every(fact => fact === 'number' || fact === 'undefined')
+          && object.length && object.every(fact => fact.startsWith('array:') || textFact(fact)
+            || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4))) && !writes(node);
+        if (missingIndex) nanOperands.add(nodeId(node.argumentExpression) + sfx(node, context));
+        const index = missingIndex || inferredIndex.includes('undefined') && model.inBounds(node)
           ? ['number'] : inferredIndex;
         // A read of an element of `undefined` (or `null`) always throws a TypeError: it gives no
         // value (the lowering throws it).
@@ -3213,7 +3221,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           typedElements.set(nodeId(node) + sfx(node, context), [...new Set(librariesOf(object))]);
           // Assigned to a local (`x = list[i]`, as fflate's `cln = c[i]` one past the end): the
           // `undefined` it is in JavaScript.
-          if (!model.inBounds(node) && storedRead(node)) {
+          if (!model.inBounds(node) && (missingIndex || storedRead(node))) {
             storedElements.add(nodeId(node) + sfx(node, context));
             return ['number', 'undefined'];
           }
@@ -4336,16 +4344,21 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const stringMethod = key === 'charCodeAt' || key === 'substring';
       const window = key === 'slice' || key === 'subarray';
       const byteView = fact => fact === 'lib:Uint8Array' || fact === 'lib:Buffer';
-      if ((window || stringMethod) && !node.questionDotToken && !callee.questionDotToken
+      const needle = ['indexOf', 'lastIndexOf', 'includes'].includes(key) && node.arguments.length === 1
+        && receiver.some(textFact) && receiver.some(f => byteView(f) || f.startsWith('array:'))
+        && !ts.isSpreadElement(node.arguments[0]) && typeOf(node.arguments[0], context);
+      const search = needle && needle.length > 0 && needle.every(textFact);
+      if ((window || stringMethod || search) && !node.questionDotToken && !callee.questionDotToken
           && node.arguments.length <= (key === 'charCodeAt' ? 1 : 2) && !node.arguments.some(ts.isSpreadElement)
           && new Set(receiver).size > 1
           && receiver.every(fact => byteView(fact) || fact.startsWith('array:') || textFact(fact) || isEmpty(fact))
-          && (stringMethod ? receiver.some(textFact) : key === 'slice' ? receiver.some(f => !isEmpty(f)) : receiver.some(byteView))) {
+          && (search || stringMethod ? receiver.some(textFact) : key === 'slice' ? receiver.some(f => !isEmpty(f)) : receiver.some(byteView))) {
         const id = nodeId(node) + sfx(node, context);
         const input = slot('reader-input:' + id, 'reader receiver');
         add(input, receiver.filter(fact => !isEmpty(fact)));
-        const bounds = node.arguments.map(arg => typeOf(arg, context));
-        readerCalls.set(id, { input, receiver, key, bounds });
+        const bounds = search ? [needle] : node.arguments.map(arg => typeOf(arg, context));
+        readerCalls.set(id, { input, receiver, key, bounds, search });
+        if (search) return [key === 'includes' ? 'boolean' : 'number'];
         if (stringMethod) return [key === 'charCodeAt' ? 'number' : 'string'];
         if (key === 'subarray') return receiver.filter(byteView);
         // slice creates a fresh ordinary array, distinct from its source.
@@ -6145,7 +6158,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (!facts.length || !facts.every(f => isEmpty(f) || PRIMITIVES.includes(f))) return ['number'];
         return [...new Set(facts.map(f => textFact(f) ? 'string' : f === 'false' ? 'boolean' : f))].sort();
       });
-      return { key, bounds, input: resultFor(input, classRef), views: [...new Set(librariesOf(receiver))],
+      const element = call.search ? arrayElement(receiver, true) : undefined;
+      const stringElements = element !== undefined && read(element).some(textFact);
+      return { key, bounds, search: call.search, stringElements, input: resultFor(input, classRef), views: [...new Set(librariesOf(receiver))],
         empty: [...new Set(receiver.filter(isEmpty))], text: receiver.some(textFact),
         array: receiver.some(f => f.startsWith('array:')), wrapper: wrappers.get(sharedKindOf(receiver)) };
     },

@@ -3,6 +3,9 @@
 // what compiled code supports, so anything else is a type error.
 
 interface Buffer extends Uint8Array<ArrayBuffer> {
+  indexOf(value: string | number | Uint8Array, byteOffset?: number | string, encoding?: string): number;
+  lastIndexOf(value: string | number | Uint8Array, byteOffset?: number | string, encoding?: string): number;
+  includes(value: string | number | Uint8Array, byteOffset?: number | string, encoding?: string): boolean;
   toString(encoding?: string, start?: number, end?: number): string;
   slice(start?: number, end?: number): Buffer;
   subarray(start?: number, end?: number): Buffer;

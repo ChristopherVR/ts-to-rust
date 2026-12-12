@@ -7,12 +7,13 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { insideDirectory } from './package-resolution.mjs';
+import { insideDirectory, selectExport } from './package-resolution.mjs';
 
 const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
-const requireConditions = ['require', 'node', 'default'];
+const requireConditions = new Set(['require', 'node', 'node-addons']);
+if (process.features.require_module) requireConditions.add('module-sync');
 
 export function packageNameOf(specifier) {
   const parts = specifier.split('/');
@@ -30,37 +31,20 @@ function regularFile(path) {
   return existsSync(path) && statSync(path).isFile();
 }
 
-function selectCondition(entry, name) {
-  if (typeof entry === 'string' || entry === null || entry === undefined) return entry;
-  if (Array.isArray(entry) || typeof entry !== 'object') throw packageError(name, 'array or nonstandard export targets are unsupported');
-  for (const [condition, target] of Object.entries(entry)) {
-    if (requireConditions.includes(condition)) {
-      const selected = selectCondition(target, name);
-      if (selected !== undefined) return selected;
-    }
-  }
-  return undefined;
-}
-
-// The `exports` target of a subpath (`.` for the root) under the `require` conditions, or
-// undefined when the package has no `exports`.
-function exportTarget(data, subpath, name) {
-  if (data.exports === undefined) return undefined;
-  const map = typeof data.exports === 'object' && data.exports && !Array.isArray(data.exports)
-    && Object.keys(data.exports).some(key => key.startsWith('.')) ? data.exports : { '.': data.exports };
+function exportTarget(data, subpath, name, conditions = requireConditions) {
+  if (data.exports === undefined) return;
   const key = subpath ? './' + subpath : '.';
-  if (!Object.hasOwn(map, key)) throw packageError(name, `the package exports no subpath ${key}`);
-  const target = selectCondition(map[key], name);
+  const target = selectExport(data.exports, key, conditions, message => { throw packageError(name, message); });
   if (typeof target !== 'string') throw packageError(name, `the package has no CommonJS entry for ${key}`);
-  return target.startsWith('.') ? target : './' + target;
+  return target;
 }
 
 // Node's CommonJS file resolution for a relative request inside a package: the exact file,
 // then `.js` and `.cjs`, then a directory's `index.js`. JSON, native addons and `main` fields
 // of nested directories are not modules this compiler accepts.
-function resolveRelative(from, request, folder, name) {
-  const base = resolve(dirname(from), request);
-  const candidates = [base, base + '.js', base + '.cjs', join(base, 'index.js')];
+function resolveRelative(from, request, folder, name, exported = false) {
+  const base = exported ? fileURLToPath(new URL(request, pathToFileURL(from))) : resolve(dirname(from), request);
+  const candidates = exported ? [base] : [base, base + '.js', base + '.cjs', join(base, 'index.js')];
   const found = candidates.find(regularFile);
   if (!found) throw packageError(name, `cannot resolve require('${request}') from ${relative(folder, from)}`);
   const exact = realpathSync.native(found);
@@ -153,7 +137,7 @@ function packageFile(found, name, subpath) {
   let main = exportTarget(data, subpath, name);
   if (main === undefined) main = subpath ? './' + subpath : data.main ?? 'index.js';
   if (!main.startsWith('.')) main = './' + main;
-  return resolveRelative(join(folder, 'package.json'), main, folder, name);
+  return resolveRelative(join(folder, 'package.json'), main, folder, name, data.exports !== undefined);
 }
 
 // Locate one selected package from the importing file's directory, as Node does, without
@@ -166,8 +150,10 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
   const root = locatePackage(name, fromDirectory, projectRoot, 'package is not installed within the selected project');
   const { folder, data } = root;
   const entry = packageFile(root, name, '');
-  const typesTarget = exportTypes(data) ?? data.types ?? data.typings;
-  const types = typesTarget && resolve(folder, typesTarget);
+  const declared = exportTypes(data, name);
+  const typesTarget = data.types ?? data.typings;
+  const types = declared ? fileURLToPath(new URL(declared, pathToFileURL(join(folder, 'package.json'))))
+    : typesTarget && resolve(folder, typesTarget);
   if (types && (!regularFile(types) || !inside(folder, realpathSync.native(types)))) {
     throw packageError(name, 'declared types file is missing or outside the package');
   }
@@ -245,27 +231,11 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
   return { name, folder, entry, types: types && realpathSync.native(types), modules, packages, usesBuffer };
 }
 
-// The `types` of the root export's `require` branch (`exports['.'].node.require.types`).
-function exportTypes(data) {
-  if (data.exports === undefined || typeof data.exports !== 'object' || data.exports === null) return undefined;
-  const root = Object.keys(data.exports).some(key => key.startsWith('.')) ? data.exports['.'] : data.exports;
-  let found;
-  (function visit(entry) {
-    if (found !== undefined || !entry || typeof entry !== 'object' || Array.isArray(entry)) return;
-    let selected = false;
-    for (const [condition, target] of Object.entries(entry)) {
-      if (condition === 'types' && typeof target === 'string' && !selected) {
-        found = target;
-        return;
-      }
-      if (requireConditions.includes(condition)) {
-        if (typeof target === 'object') visit(target);
-        selected = true;
-        if (found !== undefined || typeof target === 'string') return;
-      }
-    }
-  })(root);
-  return found;
+// Resolve the declaration branch independently, with the same ordering
+// and fallback rules as the CommonJS implementation.
+function exportTypes(data, name) {
+  const selected = exportTarget(data, '', name, new Set([...requireConditions, 'types']));
+  return selected && /\.d\.[cm]?ts$/u.test(selected) ? selected : undefined;
 }
 
 // A module whose whole body is a function called once with its `exports` (the "non-node

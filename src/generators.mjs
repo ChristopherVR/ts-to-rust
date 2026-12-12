@@ -670,6 +670,12 @@ export function createGeneratorLowering(ctx) {
   // the result by `done`; `value` of a result that may be either needs one type for both.
   function stepRead(node, step, parts, result) {
     if (node.name.text === 'done') return { type: 'bool', ir: { kind: 'stepdone', input: step.ir } };
+    // After completion next() returns undefined even when TReturn excludes it.
+    // String conversion can represent this without asserting a defined value.
+    const parent = node.parent;
+    const stringified = ts.isTemplateSpan(parent)
+      || ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)
+        && parent.expression.text === 'String' && libraryDeclared(checker.getSymbolAtLocation(parent.expression));
     const read = (part, type) => ({ type, ir: { kind: 'stepvalue', input: step.ir, part } });
     let value;
     if (result.yields && !result.returns) value = read('yield', parts.yields);
@@ -687,12 +693,7 @@ export function createGeneratorLowering(ctx) {
       if (!ctx.unionAt(expected) || parts.returns === 'void') {
         fail(node, 'unsupported iterator result union; check done first');
       }
-      // After completion next() returns undefined even when TReturn excludes it.
-      // String conversion can represent this without asserting a defined value.
-      const parent = node.parent;
-      if (!ctx.definedOf(expected) && (ts.isTemplateSpan(parent)
-          || ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)
-            && parent.expression.text === 'String' && libraryDeclared(checker.getSymbolAtLocation(parent.expression)))) {
+      if (!ctx.definedOf(expected) && stringified) {
         expected = ctx.optionalOf(expected);
       }
       const name = '__tsr_step_value' + loops++;
@@ -708,7 +709,7 @@ export function createGeneratorLowering(ctx) {
     }
     // A returned value typed without `undefined` (a done generator gives `undefined`).
     const expected = ctx.valueType(ctx.typeAt(node));
-    if (expected && expected === ctx.definedOf(value.type)) return { type: expected, ir: { kind: 'unwrap', value: value.ir } };
+    if (!stringified && expected && expected === ctx.definedOf(value.type)) return { type: expected, ir: { kind: 'unwrap', value: value.ir } };
     return value;
   }
 
@@ -737,6 +738,13 @@ export function createGeneratorLowering(ctx) {
       ir.value = ctx.errorValue(arg, locals);
     } else if (arg) {
       const target = method === 'next' ? parts.sent : parts.returns;
+      if (method === 'return' && parts.async && libraryNamed(ctx.typeAt(callee.expression), new Set(['AsyncGenerator']))
+          && ctx.valueType(ctx.typeAt(arg))?.startsWith('promise<')) {
+        const value = ctx.owned(ctx.expression(arg, locals), arg);
+        ir.value = value.type === `promise<${ctx.definedOf(target)}>`
+          ? value.ir : ctx.coerce(value, `promise<${target}>`, arg);
+        return { type, ir };
+      }
       if (target === 'unit' || target === 'void') {
         fail(arg, `${method}(value) of an iterator whose type ${method === 'next' ? 'sends' : 'returns'} nothing is unsupported (declare Generator<T, TReturn, TNext>)`);
       }

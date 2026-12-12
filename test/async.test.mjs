@@ -1654,6 +1654,72 @@ test('async generators and for await match Node', async t => {
     'forAwaitReturningGenerator', 'handWrittenAsync', 'literalAsync', 'forAwaitStrings', 'forAwaitEntries', 'delegateVoid']);
 });
 
+test('async generators await promised returns in queue order and inject rejection at yield', async t => {
+  await compare(t, LOG + `
+async function ticks(log: Log): Promise<void> {
+  for (let i = 1; i <= 8; i++) { await 0; log.put('t' + i); }
+}
+async function* values(log: Log): AsyncGenerator<number, string> {
+  try {
+    log.put('start');
+    yield 1;
+    return 'normal';
+  } catch (e) {
+    log.put('caught ' + String(e));
+    yield 2;
+    return 'recovered';
+  } finally { log.put('cleanup'); }
+}
+async function* delegate(log: Log): AsyncGenerator<number, string> {
+  return yield* values(log);
+}
+async function label(log: Log, fail: boolean): Promise<string> {
+  await 0;
+  await 0;
+  log.put('label');
+  if (fail) throw new Error('bad');
+  return 'stop';
+}
+async function run(mode: number, fail: boolean): Promise<string> {
+  const log = new Log();
+  const it = mode === 3 ? delegate(log) : values(log);
+  if (mode > 1) await it.next();
+  const clock = ticks(log);
+  if (mode === 1) it.next();
+  const value = label(log, fail);
+  value.then(() => log.put('before'), () => log.put('before'));
+  const pending = it.return(value);
+  value.then(() => log.put('after'), () => log.put('after'));
+  const queued = it.next();
+  try {
+    const end = await pending;
+    if (end.done) log.put('done ' + end.value);
+    else log.put('yield ' + end.value);
+  } catch (e) { log.put('rejected ' + String(e)); }
+  const tail = await queued;
+  if (tail.done) log.put('tail ' + String(tail.value));
+  try { await it.return(Promise.reject('closed')); }
+  catch (e) { log.put('closed ' + String(e)); }
+  const last = await it.return(Promise.resolve('last'));
+  if (last.done) log.put('last ' + last.value);
+  await clock;
+  return log.text;
+}
+async function* nothing(): AsyncGenerator<number, void> { yield 1; }
+export async function empty(): Promise<string> {
+  const it = nothing();
+  await it.next();
+  const closed = await it.return(Promise.resolve());
+  return String(closed.done);
+}
+export async function unstarted(): Promise<string> { return run(0, true); }
+export async function queued(): Promise<string> { return run(1, false); }
+export async function suspended(): Promise<string> { return run(2, true); }
+export async function forwarded(): Promise<string> { return run(3, true); }
+export async function forwardedReturn(): Promise<string> { return run(3, false); }
+`, ['empty', 'unstarted', 'queued', 'suspended', 'forwarded', 'forwardedReturn']);
+});
+
 test('async iteration places cleanup jobs correctly when return is absent', async t => {
   await compare(t, LOG + `
 async function ticks(log: Log): Promise<void> {

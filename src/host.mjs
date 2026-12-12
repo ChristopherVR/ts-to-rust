@@ -1065,6 +1065,26 @@ export function createHost(ctx) {
     const buffer = lower(receiver, locals, type, 'the Buffer');
     const start = arg => optional(arg, 'f64', bits(0));
     const end = arg => optional(arg, 'f64', { kind: 'nonfinite', value: 'infinity' });
+    if (['indexOf', 'lastIndexOf', 'includes'].includes(method) && args.length >= 1 && args.length <= 3) {
+      const arg = strip(args[0]);
+      const needle = ctx.readShared(ctx.expression(arg, locals), arg);
+      let op, value = needle.ir;
+      if (needle.type === 'text') op = 'buffer.searchText';
+      else if (needle.type === 'f64') op = 'buffer.searchByte';
+      else if (needle.type === type) op = 'buffer.searchBuffer';
+      else if (['typed<u8>', 'bytes'].includes(needle.type) && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
+        op = 'buffer.searchBuffer';
+        value = host('buffer.fromBytes', [{ kind: 'typednew', type: 'typed<u8>', source: value }], type).ir;
+      } else fail(arg, 'Buffer search needs a string, number, Buffer or Uint8Array');
+      const reverse = method === 'lastIndexOf';
+      const second = args[1] && ctx.valueType(checker.getTypeAtLocation(args[1]));
+      const short = args.length === 2 && (second === 'text' || second === 'optionaltext');
+      const offset = (reverse ? end : start)(short ? undefined : args[1]);
+      const search = host(op, [buffer, value, offset, encoding(args[short ? 1 : 2]),
+        { kind: 'literal', type: 'bool', value: String(reverse) }], 'f64');
+      return method === 'includes' ? { type: 'bool', ir: { kind: 'binary', op: '>=', left: search.ir, right: bits(0) } }
+        : search;
+    }
     if (method === 'toString' && args.length <= 3) {
       return host('buffer.string', [buffer, encoding(args[0]), start(args[1]), end(args[2])], 'text');
     }
