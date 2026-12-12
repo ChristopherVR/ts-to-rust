@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.7
+
+- Support shorthand boolean options in native scalar projects (d12ded8)
+
+Built from main commit d12ded833720e7688b6bab2ba0b28448251a024f.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
