@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.12
+
+- Lower native recoverable try blocks and checked byte mappings (013b6a3)
+
+Built from main commit 013b6a31bb32c041e0dfd0528edbb39aeb20e6bf.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
