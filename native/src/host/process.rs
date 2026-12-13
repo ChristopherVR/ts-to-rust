@@ -128,7 +128,9 @@ pub mod __tsr_host_process {
             } else {
                 text
             };
-            ::std::format!("The value of \"code\" is out of range. It must be {range}. Received {shown}")
+            ::std::format!(
+                "The value of \"code\" is out of range. It must be {range}. Received {shown}"
+            )
         };
         if !code.is_finite() || code.fract() != 0.0 {
             return Err(received("an integer"));
@@ -138,8 +140,12 @@ pub mod __tsr_host_process {
         }
         // ToInt32 of a safe integer.
         let wrapped = (code as i64).rem_euclid(1 << 32);
-        Ok(i32::try_from(if wrapped >= 1 << 31 { wrapped - (1 << 32) } else { wrapped })
-            .expect("a 32-bit value"))
+        Ok(i32::try_from(if wrapped >= 1 << 31 {
+            wrapped - (1 << 32)
+        } else {
+            wrapped
+        })
+        .expect("a 32-bit value"))
     }
 
     /// Reading `process.exitCode`.
@@ -177,7 +183,13 @@ pub mod __tsr_host_process {
                 Err(message) => ::std::panic!("RangeError [ERR_OUT_OF_RANGE]: {message}"),
             }
         }
-        let _ = ::std::io::Write::flush(&mut ::std::io::stdout());
-        ::std::process::exit(exit_status())
+        // A `wasm32` program has no process to end: the instance stops.
+        #[cfg(target_arch = "wasm32")]
+        ::std::panic!("process.exit({})", exit_status());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ::std::io::Write::flush(&mut ::std::io::stdout());
+            ::std::process::exit(exit_status())
+        }
     }
 }

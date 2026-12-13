@@ -849,20 +849,39 @@ impl<'m> Emitter<'m> {
             }
         }
         let mut output = emitter.output.into_inner();
+        // The JavaScript host of a `wasm32` build (clock, console, timers), for the runtimes
+        // that use it; empty on other targets.
+        let mut crates = host_crates;
+        if output.contains("__tsr_js::") {
+            if !output.contains("pub mod __tsr_js {") {
+                output.push('\n');
+                output.push_str(include_str!("host/js.rs"));
+            }
+            crates.push(host::WASM_BINDGEN);
+        }
         if output.contains("__tsr_catch!(") {
             let header = output.find('\n').map_or(0, |index| index + 1);
             output.insert_str(header, errors::CATCH_MACRO);
         }
         // The crates the module needs, one `// Cargo dependency:` line each after the first line
         // (the command line writes them to `<output>.deps.toml`).
-        let mut crates = host_crates;
         if emitter.interop.is_some() {
             crates.push(interop::DEPENDENCY);
         }
         crates.sort_unstable();
+        crates.dedup();
         let header = output.find('\n').map_or(0, |index| index + 1);
         for dependency in crates.iter().rev() {
-            output.insert_str(header, &format!("// Cargo dependency: {dependency}\n"));
+            // A crate only `wasm32` needs (`wasm32:...`), or only other targets (`native:...`),
+            // names the target.
+            let line = if let Some(dependency) = dependency.strip_prefix("wasm32:") {
+                format!("// Cargo dependency (wasm32): {dependency}\n")
+            } else if let Some(dependency) = dependency.strip_prefix("native:") {
+                format!("// Cargo dependency (not wasm32): {dependency}\n")
+            } else {
+                format!("// Cargo dependency: {dependency}\n")
+            };
+            output.insert_str(header, &line);
         }
         Ok(output)
     }

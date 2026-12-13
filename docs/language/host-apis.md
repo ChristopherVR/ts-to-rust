@@ -32,10 +32,12 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` |
 | `__tsr_host_crypto`, subtle part | `crypto.subtle` | `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `hmac = "=0.12.1"`, `aes = "=0.8.4"`, `cbc = "=0.1.2"` (feature `alloc`) |
 | (inline) | `structuredClone` | none |
+| `__tsr_host_fetch` | `fetch`, `Response`, `Headers` (see [`fetch`](#fetch)) | `ureq = "=3.6.0"` (features `rustls`, `gzip`) on targets other than `wasm32`; `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32` |
+| `__tsr_js` | On `wasm32` only: the JavaScript host's clock, `Math.random` seed, console and timers (see [WebAssembly](../generated-code.md#webassembly)) | `wasm-bindgen = "=0.2.130"`, for `wasm32` only |
 
 ### Feature detection
 
-The compiled program's host has these APIs, as Node.js does: `typeof globalThis.crypto` is `'object'`, `typeof crypto.getRandomValues` is `'function'`, and `globalThis.crypto?.subtle` and `crypto?.getRandomValues` test true. These fold at compile time, so a detection branch for a missing API is not compiled. `typeof process` is `'object'` (see [`process`](#process)). Other non-ECMAScript globals (`document`, `window`, ...) are absent: `typeof globalThis.document` is `'undefined'` (see [host detection](control-flow.md)).
+The compiled program's host has these APIs, as Node.js does: `typeof globalThis.crypto` is `'object'`, `typeof crypto.getRandomValues` is `'function'`, and `globalThis.crypto?.subtle` and `crypto?.getRandomValues` test true. These fold at compile time, so a detection branch for a missing API is not compiled. `typeof process` is `'object'` (see [`process`](#process)). `typeof fetch`, `typeof Headers` and `typeof Response` are `'function'`. Other non-ECMAScript globals (`document`, `window`, ...) are absent: `typeof globalThis.document` is `'undefined'` (see [host detection](control-flow.md)).
 
 ### Async operations and the event loop
 
@@ -354,6 +356,25 @@ Algorithm names other than `digest`'s must be string literals (or `{ name: '...'
 
 A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fresh `new ArrayBuffer(n)` across Buffer views see [Wrapping an ArrayBuffer](#wrapping-an-arraybuffer). Use a single byte view for a Web Crypto result, for example `new Uint8Array(await subtle.digest(...))`, or `new Uint8Array(buffer, offset, length)` of a local or parameter that is read once (reads of `byteLength` aside), outside loops and closures of its own scope. Reading the same buffer twice, or in a loop, fails at conversion (two views would share memory in JavaScript). An offset or length outside the buffer panics with V8's `RangeError` message and fails at conversion inside a `try` block with a `catch` clause.
 
+## `fetch`
+
+`fetch(input, init?)` is undici's fetch, as Node.js runs it. Natively the request runs on a host thread with [ureq](https://docs.rs/ureq) and settles as a [host task](#async-operations-and-the-event-loop); on `wasm32` it is the JavaScript host's own `fetch` (Node.js's, or the browser's).
+
+| Form | Notes |
+|---|---|
+| `input` | A string or a `URL`. An invalid URL rejects with `TypeError: Failed to parse URL from ...`; schemes other than `http` and `https` reject with `TypeError: fetch failed`. |
+| `init.method` | A method token. `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are upper-cased in any case, others are sent as written; `CONNECT`, `TRACE` and `TRACK` reject. |
+| `init.headers` | An object literal of strings, an array literal of `[name, value]` pairs, or a `Headers`. |
+| `init.body` | A string (UTF-8, `text/plain;charset=UTF-8`), a `Uint8Array`, `URLSearchParams` (`application/x-www-form-urlencoded;charset=UTF-8`) or a `Blob` (its `type`, if any). A content type the headers set wins. A body with `GET` or `HEAD` rejects. |
+| `init.signal` | An `AbortSignal`. One that has aborted rejects with its reason; one that aborts later rejects the pending fetch with its reason. |
+| `response.status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the status's standard reason phrase. Redirects are followed (20 at most). |
+| `response.text()`, `arrayBuffer()`, `bytes()` | A body reads once; a second read rejects with `TypeError: Body is unusable: Body has already been read`. `text()` drops a UTF-8 byte order mark. gzip bodies are decoded. |
+| `new Headers(init?)`, `get`, `has`, `set`, `append`, `delete`, `getSetCookie`, `keys`, `values` | Names are case-insensitive; `get` joins repeated values with `, `, except `set-cookie` (see `getSetCookie`). An invalid name or value throws undici's `TypeError`. |
+
+Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`, `accept-encoding: gzip` and `user-agent: node` unless the program sets them. A connection or protocol failure rejects with `TypeError: fetch failed` (its `cause` is not provided). Two differences remain: a received header value loses trailing whitespace, which undici keeps, and `statusText` is the standard phrase rather than the server's. In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
+
+`response.json()`, `fetch` as a value (passed or stored as a function), `Request`, `Response` construction, `FormData` and streamed bodies fail at conversion.
+
 ## What fails closed
 
 Everything not listed above fails at conversion, among them:
@@ -362,7 +383,7 @@ Everything not listed above fails at conversion, among them:
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
-- `fetch`, `Request`/`Response`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
+- `fetch` as a value, `Response.json()`, `Request`, `Response` construction, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
 ### Compression
 

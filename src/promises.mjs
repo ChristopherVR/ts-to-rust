@@ -12,9 +12,9 @@ const K = ts.SyntaxKind;
 const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
 const ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
 // Globals the host platform layer (src/host.mjs) does not provide yet.
-const HOST_GLOBALS = new Set(['fetch', 'Worker', 'SharedWorker', 'DecompressionStream', 'CompressionStream',
+const HOST_GLOBALS = new Set(['Worker', 'SharedWorker', 'DecompressionStream', 'CompressionStream',
   'XMLHttpRequest', 'WebSocket', 'OffscreenCanvas', 'createImageBitmap', 'requestAnimationFrame', 'FileReader',
-  'Response', 'Request', 'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
+  'Request', 'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
 // Timer and job APIs whose scheduling is not modelled yet.
 const UNSUPPORTED_SCHEDULING = new Set(['requestIdleCallback']);
 // Timers: their calls return the timer's id.

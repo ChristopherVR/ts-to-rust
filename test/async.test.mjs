@@ -4026,10 +4026,10 @@ export async function f(): Promise<number> { let t = 0; for await (const x of fe
   for await (const x of xs) { total += x; xs.push(x); }
   return total;
 }`, /for await over an array keeps a copy of xs, which changes later/u);
-  rejects(t, `export async function f(): Promise<number> {
-  const response = await fetch('https://example.com');
-  return response.status;
-}`, /host platform layer/u);
+  rejects(t, `export async function f(): Promise<string> {
+  const request = new Request('https://example.com');
+  return request.url;
+}`, /Request is not provided by the host platform layer/u);
   rejects(t, `export function f(): void { requestIdleCallback(() => {}); }`, /requestIdleCallback is unsupported/u);
   rejects(t, `class Log { text = ''; }
 export async function f(): Promise<string> {

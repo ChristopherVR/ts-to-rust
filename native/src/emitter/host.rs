@@ -174,6 +174,21 @@ fn bytes() -> Scalar {
     Scalar::typed_of(Typed::U8)
 }
 
+fn response() -> Scalar {
+    Scalar::host(Host::Response)
+}
+
+fn promised_response() -> Scalar {
+    Scalar::promise(response()).expect("a promise of a response")
+}
+
+fn headers() -> Scalar {
+    Scalar::host(Host::Headers)
+}
+
+/// The crate the JavaScript host bridge of a `wasm32` build needs (`native/src/host/js.rs`).
+pub(crate) const WASM_BINDGEN: &str = r#"wasm32:wasm-bindgen = "=0.2.130""#;
+
 const BLOB: &str = "__tsr_host_blob";
 const BASE64: &str = "__tsr_host_base64";
 const CRYPTO: &str = "__tsr_host_crypto";
@@ -189,9 +204,10 @@ const PATH: &str = "__tsr_host_path";
 const LOCALTIME: &str = "__tsr_host_localtime";
 const PROCESS: &str = "__tsr_host_process";
 const URL: &str = "__tsr_host_url";
+const FETCH: &str = "__tsr_host_fetch";
 
 /// Runtime modules another module's source uses (embedded along with it).
-const MODULE_NEEDS: &[(&str, &[&str])] = &[(URL, &[PATH])];
+const MODULE_NEEDS: &[(&str, &[&str])] = &[(URL, &[PATH]), (FETCH, &[URL, PATH, BLOB, ABORT])];
 /// The event loop (native/src/async_runtime.rs), embedded with promises.
 const ASYNC: &str = "__tsr_async";
 
@@ -212,6 +228,19 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (CONSOLE, include_str!("../host/console.rs"), &[]),
     (PATH, include_str!("../host/path.rs"), &[]),
     (PROCESS, include_str!("../host/process.rs"), &[]),
+    // ureq natively; on `wasm32` the JavaScript host's own `fetch`.
+    (
+        FETCH,
+        include_str!("../host/fetch.rs"),
+        &[(
+            None,
+            &[
+                r#"native:ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "gzip"] }"#,
+                r#"wasm32:js-sys = "=0.3.107""#,
+                r#"wasm32:wasm-bindgen = "=0.2.130""#,
+            ],
+        )],
+    ),
     (
         URL,
         include_str!("../host/url.rs"),
@@ -281,6 +310,246 @@ macro_rules! op {
 use Param::{Bits, Bool, Bytes, DataView, Number, Text, TypedBytes, Value};
 
 const OPS: &[Op] = &[
+    op!(
+        "fetch",
+        FETCH,
+        "fetch_with",
+        None,
+        [
+            Text,
+            Value(optional_text),
+            Value(headers),
+            Bool,
+            Value(bytes),
+            Value(optional_text)
+        ],
+        Returns::Type(promised_response),
+        false
+    ),
+    op!(
+        "fetch.signal",
+        FETCH,
+        "fetch_signal",
+        None,
+        [
+            Text,
+            Value(optional_text),
+            Value(headers),
+            Bool,
+            Value(bytes),
+            Value(optional_text),
+            Value(abort_signal)
+        ],
+        Returns::Type(promised_response),
+        false
+    ),
+    op!(
+        "fetch.empty",
+        FETCH,
+        "empty_body()",
+        None,
+        [],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "fetch.utf8",
+        FETCH,
+        "utf8",
+        None,
+        [Text],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "fetch.blobBytes",
+        FETCH,
+        "blob_bytes",
+        None,
+        [Value(blob)],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "fetch.blobType",
+        FETCH,
+        "blob_type",
+        None,
+        [Value(blob)],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "headers.new",
+        FETCH,
+        "headers_new()",
+        None,
+        [],
+        Returns::Type(headers),
+        false
+    ),
+    op!(
+        "headers.of",
+        FETCH,
+        "headers_of",
+        None,
+        [Value(texts), Value(texts)],
+        Returns::Type(headers),
+        true
+    ),
+    op!(
+        "headers.append",
+        FETCH,
+        "headers_append",
+        None,
+        [Value(headers), Text, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "headers.set",
+        FETCH,
+        "headers_set",
+        None,
+        [Value(headers), Text, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "headers.delete",
+        FETCH,
+        "headers_delete",
+        None,
+        [Value(headers), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "headers.get",
+        FETCH,
+        "headers_get",
+        None,
+        [Value(headers), Text],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "headers.has",
+        FETCH,
+        "headers_has",
+        None,
+        [Value(headers), Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "headers.getSetCookie",
+        FETCH,
+        "headers_set_cookies",
+        None,
+        [Value(headers)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "headers.keys",
+        FETCH,
+        "headers_names",
+        None,
+        [Value(headers)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "headers.values",
+        FETCH,
+        "headers_values",
+        None,
+        [Value(headers)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "response.status",
+        FETCH,
+        "response_status",
+        None,
+        [Value(response)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "response.ok",
+        FETCH,
+        "response_ok",
+        None,
+        [Value(response)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "response.statusText",
+        FETCH,
+        "response_status_text",
+        None,
+        [Value(response)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "response.url",
+        FETCH,
+        "response_url",
+        None,
+        [Value(response)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "response.redirected",
+        FETCH,
+        "response_redirected",
+        None,
+        [Value(response)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "response.headers",
+        FETCH,
+        "response_headers",
+        None,
+        [Value(response)],
+        Returns::Type(headers),
+        false
+    ),
+    op!(
+        "response.bodyUsed",
+        FETCH,
+        "response_body_used",
+        None,
+        [Value(response)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "response.text",
+        FETCH,
+        "response_text",
+        None,
+        [Value(response)],
+        Returns::Type(promised_text),
+        false
+    ),
+    op!(
+        "response.bytes",
+        FETCH,
+        "response_bytes",
+        None,
+        [Value(response)],
+        Returns::Type(promised_bytes),
+        false
+    ),
     op!(
         "url.new",
         URL,

@@ -1,4 +1,3 @@
-
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 pub mod __tsr_date {
     //! JavaScript `Date` objects as V8 implements them: a shared, mutable time value (ms since
@@ -21,7 +20,10 @@ pub mod __tsr_date {
         /// `new Date(value)` of a number: the clipped time value.
         pub fn new(time: f64) -> Self {
             let initial = time_clip(time);
-            Self(::std::sync::Arc::new(DateValue { initial, time: ::std::sync::RwLock::new(initial) }))
+            Self(::std::sync::Arc::new(DateValue {
+                initial,
+                time: ::std::sync::RwLock::new(initial),
+            }))
         }
 
         /// `new Date()`: the current time.
@@ -45,12 +47,20 @@ pub mod __tsr_date {
 
         /// `getTime()` and `valueOf()`.
         pub fn time(&self) -> f64 {
-            *self.0.time.read().unwrap_or_else(::std::sync::PoisonError::into_inner)
+            *self
+                .0
+                .time
+                .read()
+                .unwrap_or_else(::std::sync::PoisonError::into_inner)
         }
 
         fn store(&self, time: f64) -> f64 {
             let time = time_clip(time);
-            *self.0.time.write().unwrap_or_else(::std::sync::PoisonError::into_inner) = time;
+            *self
+                .0
+                .time
+                .write()
+                .unwrap_or_else(::std::sync::PoisonError::into_inner) = time;
             time
         }
 
@@ -137,7 +147,10 @@ pub mod __tsr_date {
             }
             let [year, _, date, ..] = self.fields();
             let date = args.get(1).copied().unwrap_or(date);
-            self.store(make_date(make_day(year, args[0], date), time_within_day(time)))
+            self.store(make_date(
+                make_day(year, args[0], date),
+                time_within_day(time),
+            ))
         }
 
         /// `setUTCDate(date)`.
@@ -147,7 +160,10 @@ pub mod __tsr_date {
                 return time;
             }
             let [year, month, ..] = self.fields();
-            self.store(make_date(make_day(year, month, date), time_within_day(time)))
+            self.store(make_date(
+                make_day(year, month, date),
+                time_within_day(time),
+            ))
         }
 
         /// The setters of the time of day: `first` is the index (0 hours ... 3 milliseconds)
@@ -189,8 +205,13 @@ pub mod __tsr_date {
             }
             format!(
                 "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
-                WEEKDAYS[weekday as usize], date as i64, MONTHS[month as usize],
-                format_year(year as i64), hours as i64, minutes as i64, seconds as i64
+                WEEKDAYS[weekday as usize],
+                date as i64,
+                MONTHS[month as usize],
+                format_year(year as i64),
+                hours as i64,
+                minutes as i64,
+                seconds as i64
             )
             .encode_utf16()
             .collect()
@@ -216,17 +237,19 @@ pub mod __tsr_date {
             } else {
                 format!("+{year:06}")
             };
-            Some(format!(
-                "{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                month as i64 + 1,
-                date as i64,
-                hours as i64,
-                minutes as i64,
-                seconds as i64,
-                ms as i64
+            Some(
+                format!(
+                    "{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                    month as i64 + 1,
+                    date as i64,
+                    hours as i64,
+                    minutes as i64,
+                    seconds as i64,
+                    ms as i64
+                )
+                .encode_utf16()
+                .collect(),
             )
-            .encode_utf16()
-            .collect())
         }
 
         pub fn to_json_with_key<T>(&self, _key: T) -> Option<::std::vec::Vec<u16>> {
@@ -251,7 +274,11 @@ pub mod __tsr_date {
         Weekday(&'static [&'static str; 7]),
         Period(&'static [&'static str; 2]),
         Flexible(&'static [[&'static str; 4]; 24]),
-        Offset(&'static [&'static str; 3], bool, &'static [[&'static str; 3]; 2]),
+        Offset(
+            &'static [&'static str; 3],
+            bool,
+            &'static [[&'static str; 3]; 2],
+        ),
         Era(&'static [&'static str; 2]),
     }
 
@@ -292,7 +319,11 @@ pub mod __tsr_date {
         let year = n.div_euclid(1461) * 4 + year_in_cycle;
         let day = cycle_day - 365 * year_in_cycle;
         let month = (5 * day + 2) / 153;
-        (year + i64::from(month >= 10), (month + 2) % 12, day - (153 * month + 2) / 5 + 1)
+        (
+            year + i64::from(month >= 10),
+            (month + 2) % 12,
+            day - (153 * month + 2) / 5 + 1,
+        )
     }
 
     // Both tabular Islamic calendars have 11 leap days per 30 years.
@@ -330,8 +361,12 @@ pub mod __tsr_date {
     fn hebrew_date(days: i64) -> Option<(i64, i64, i64)> {
         // Estimate from the mean year, then locate the exact New Year.
         let mut year = ((days + 2_092_590) * 98_496).div_euclid(35_975_351) + 1;
-        while days < hebrew_start(year) { year -= 1; }
-        while days >= hebrew_start(year + 1) { year += 1; }
+        while days < hebrew_start(year) {
+            year -= 1;
+        }
+        while days >= hebrew_start(year + 1) {
+            year += 1;
+        }
         let start = hebrew_start(year);
         let leap = hebrew_leap(year);
         let length = hebrew_start(year + 1) - start - if leap { 30 } else { 0 };
@@ -341,9 +376,27 @@ pub mod __tsr_date {
         // Common and leap years have separate label tables: Adar is
         // replaced by Adar I and II, and later numeric months shift.
         let mut month = if leap { 12 } else { 0 };
-        for size in [30, heshvan, kislev, 29, 30, if leap { 30 } else { 0 }, 29, 30, 29, 30, 29, 30, 29] {
-            if size == 0 { continue; }
-            if day < size { return Some((year, month, day + 1)); }
+        for size in [
+            30,
+            heshvan,
+            kislev,
+            29,
+            30,
+            if leap { 30 } else { 0 },
+            29,
+            30,
+            29,
+            30,
+            29,
+            30,
+            29,
+        ] {
+            if size == 0 {
+                continue;
+            }
+            if day < size {
+                return Some((year, month, day + 1));
+            }
             month += 1;
             day -= size;
         }
@@ -371,8 +424,12 @@ pub mod __tsr_date {
                     16 => text.push_str("טז"),
                     80 if !text.is_empty() => text.push('ף'),
                     n => {
-                        text.push_str(["", "י", "כ", "ל", "מ", "נ", "ס", "ע", "פ", "צ"][(n / 10) as usize]);
-                        text.push_str(["", "א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט"][(n % 10) as usize]);
+                        text.push_str(
+                            ["", "י", "כ", "ל", "מ", "נ", "ס", "ע", "פ", "צ"][(n / 10) as usize],
+                        );
+                        text.push_str(
+                            ["", "א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט"][(n % 10) as usize],
+                        );
                     }
                 }
             }
@@ -390,7 +447,9 @@ pub mod __tsr_date {
 
     fn hebrew_number(out: &mut String, year: i64) {
         let n = year.abs();
-        if year < 0 { out.push('−'); }
+        if year < 0 {
+            out.push('−');
+        }
         let thousands = n / 1000;
         if thousands == 0 || (5001..6000).contains(&year) {
             hebrew_group(out, n % 1000);
@@ -405,7 +464,9 @@ pub mod __tsr_date {
             }
         } else {
             hebrew_group(out, thousands);
-            if thousands > 10 && thousands != 100 { out.push('׳'); }
+            if thousands > 10 && thousands != 100 {
+                out.push('׳');
+            }
             hebrew_group(out, n % 1000);
         }
     }
@@ -414,12 +475,12 @@ pub mod __tsr_date {
     // every 33-year-cycle year start in the Date range with Node's Intl.
     fn persian_date(days: i64) -> (i64, i64, i64) {
         const EARLY: &[i64] = &[
-            1503, 1602, 1635, 1668, 1701, 1734, 1767, 1800, 1833, 1866, 1899, 1932, 1965,
-            1998, 2031, 2060, 2064, 2097, 2130, 2159, 2163, 2192, 2196, 2225, 2229, 2258,
-            2262, 2291, 2295, 2324, 2328, 2357, 2361, 2390, 2394, 2423, 2427, 2456, 2460,
-            2489, 2493, 2522, 2526, 2555, 2559, 2588, 2592, 2621, 2625, 2654, 2658, 2687,
-            2691, 2720, 2724, 2749, 2753, 2757, 2782, 2786, 2790, 2819, 2823, 2848, 2852,
-            2856, 2881, 2885, 2889, 2914, 2918, 2922, 2947, 2951, 2955, 2980, 2984, 2988,
+            1503, 1602, 1635, 1668, 1701, 1734, 1767, 1800, 1833, 1866, 1899, 1932, 1965, 1998,
+            2031, 2060, 2064, 2097, 2130, 2159, 2163, 2192, 2196, 2225, 2229, 2258, 2262, 2291,
+            2295, 2324, 2328, 2357, 2361, 2390, 2394, 2423, 2427, 2456, 2460, 2489, 2493, 2522,
+            2526, 2555, 2559, 2588, 2592, 2621, 2625, 2654, 2658, 2687, 2691, 2720, 2724, 2749,
+            2753, 2757, 2782, 2786, 2790, 2819, 2823, 2848, 2852, 2856, 2881, 2885, 2889, 2914,
+            2918, 2922, 2947, 2951, 2955, 2980, 2984, 2988,
         ];
         // Year 1 starts on epoch day -492268. Eight leap days in 33 years
         // give a cycle of 12053 days. Invert the uncorrected year start,
@@ -463,13 +524,27 @@ pub mod __tsr_date {
         }
     }
 
-    pub fn format_locale(instant: f64, to_zone: fn(f64) -> f64, parts: &[Part], digits: &[char; 10], calendar: Option<&Calendar>) -> Vec<u16> {
+    pub fn format_locale(
+        instant: f64,
+        to_zone: fn(f64) -> f64,
+        parts: &[Part],
+        digits: &[char; 10],
+        calendar: Option<&Calendar>,
+    ) -> Vec<u16> {
         if instant.is_nan() {
             return "Invalid Date".encode_utf16().collect();
         }
         let time = to_zone(instant);
-        let [mut year, mut month, mut day, hour, minute, second, ms, weekday] =
-            Date::fields_at(time).map(|n| n as i64);
+        let [
+            mut year,
+            mut month,
+            mut day,
+            hour,
+            minute,
+            second,
+            ms,
+            weekday,
+        ] = Date::fields_at(time).map(|n| n as i64);
         let (era_year, era) = if let Some(calendar) = calendar {
             let days = (time as i64).div_euclid(86_400_000);
             (year, month, day) = match calendar.kind {
@@ -485,7 +560,10 @@ pub mod __tsr_date {
                     None => return calendar.overflow.encode_utf16().collect(),
                 },
             };
-            let index = calendar.eras.partition_point(|era| i64::from(era.0) <= days).saturating_sub(1);
+            let index = calendar
+                .eras
+                .partition_point(|era| i64::from(era.0) <= days)
+                .saturating_sub(1);
             let (_, origin, reverse, name) = calendar.eras[index];
             let delta = year - i64::from(origin);
             (if reverse { -delta } else { delta }, Some(name))
@@ -498,7 +576,9 @@ pub mod __tsr_date {
             let mut number = |n: i64, two| decimal(&mut out, digits, n, if two { 2 } else { 1 });
             match *part {
                 Part::Literal(text) => out.push_str(text),
-                Part::Year(_) if calendar.is_some_and(|c| c.gematria) => hebrew_number(&mut out, era_year),
+                Part::Year(_) if calendar.is_some_and(|c| c.gematria) => {
+                    hebrew_number(&mut out, era_year)
+                }
                 Part::Day(_) if calendar.is_some_and(|c| c.gematria) => hebrew_group(&mut out, day),
                 Part::Year(two) => {
                     if let Some(calendar) = calendar {
@@ -511,7 +591,12 @@ pub mod __tsr_date {
                         }
                     }
                     let n = era_year.abs();
-                    decimal(&mut out, digits, if two { n % 100 } else { n }, if two { 2 } else { 1 });
+                    decimal(
+                        &mut out,
+                        digits,
+                        if two { n % 100 } else { n },
+                        if two { 2 } else { 1 },
+                    );
                 }
                 Part::Month(two) => number(month + 1, two),
                 Part::Day(two) => number(day, two),
@@ -567,7 +652,11 @@ pub mod __tsr_date {
     ];
 
     pub fn format_year(year: i64) -> String {
-        if year < 0 { format!("{year:05}") } else { format!("{year:04}") }
+        if year < 0 {
+            format!("{year:05}")
+        } else {
+            format!("{year:04}")
+        }
     }
 
     impl ::core::clone::Clone for Date {
@@ -593,11 +682,7 @@ pub mod __tsr_date {
 
     /// V8's DoubleToInteger: NaN is 0, other values truncate.
     pub fn integer(value: f64) -> f64 {
-        if value.is_nan() {
-            0.0
-        } else {
-            value.trunc()
-        }
+        if value.is_nan() { 0.0 } else { value.trunc() }
     }
 
     /// TimeClip: NaN outside Ã‚Â±8.64e15 ms, else the integral part (as +0 for zeros).
@@ -618,7 +703,9 @@ pub mod __tsr_date {
         if !(hours.is_finite() && minutes.is_finite() && seconds.is_finite() && ms.is_finite()) {
             return f64::NAN;
         }
-        integer(hours) * 3_600_000.0 + integer(minutes) * 60_000.0 + integer(seconds) * 1000.0
+        integer(hours) * 3_600_000.0
+            + integer(minutes) * 60_000.0
+            + integer(seconds) * 1000.0
             + integer(ms)
     }
 
@@ -681,16 +768,18 @@ pub mod __tsr_date {
     /// skipped, for a program compiled with `--virtual-clock`).
     pub fn now() -> f64 {
         let skipped = 0.0;
-        let now = ::std::time::SystemTime::now();
-        skipped
-            + match now.duration_since(::std::time::UNIX_EPOCH) {
-                Ok(since) => since.as_millis() as f64,
-                Err(before) => {
-                    let before = before.duration();
-                    -(before.as_millis() as f64)
-                        - f64::from(before.subsec_nanos() % 1_000_000 != 0)
-                }
+        // `wasm32`'s `std` has no clock: the host's `Date.now()`.
+        #[cfg(target_arch = "wasm32")]
+        let since = super::__tsr_js::epoch_ms();
+        #[cfg(not(target_arch = "wasm32"))]
+        let since = match ::std::time::SystemTime::now().duration_since(::std::time::UNIX_EPOCH) {
+            Ok(since) => since.as_millis() as f64,
+            Err(before) => {
+                let before = before.duration();
+                -(before.as_millis() as f64) - f64::from(before.subsec_nanos() % 1_000_000 != 0)
             }
+        };
+        skipped + since
     }
 
     /// `Date.UTC(year, month = 0, date = 1, hours = 0, minutes = 0, seconds = 0, ms = 0)`;

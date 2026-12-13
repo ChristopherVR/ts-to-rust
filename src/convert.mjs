@@ -53,14 +53,22 @@ export function convert({ input, output, project, emitter, allowPackages, compil
   // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it:
   // the `// Cargo dependency:` lines after its first line.
   const dependencies = target.replace(/\.rs$/u, '.deps.toml');
+  // A line naming a target (`// Cargo dependency (wasm32): ...`, `(not wasm32)`) is a
+  // dependency of those targets only.
   const header = [];
+  const wasm = [];
+  const native = [];
   for (const line of rust.split('\n').slice(1)) {
-    const dependency = /^\/\/ Cargo dependency: (.*)$/u.exec(line)?.[1];
-    if (!dependency) break;
-    header.push(dependency);
+    const match = /^\/\/ Cargo dependency(?: \((wasm32|not wasm32)\))?: (.*)$/u.exec(line);
+    if (!match) break;
+    (match[1] === 'wasm32' ? wasm : match[1] ? native : header).push(match[2]);
   }
-  if (header.length) {
-    writeAtomically(dependencies, `# Cargo dependencies of ${basename(target)}.\n[dependencies]\n${header.join('\n')}\n`);
+  if (header.length || wasm.length || native.length) {
+    const sections = [];
+    if (header.length) sections.push(`[dependencies]\n${header.join('\n')}\n`);
+    if (native.length) sections.push(`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]\n${native.join('\n')}\n`);
+    if (wasm.length) sections.push(`[target.'cfg(target_arch = "wasm32")'.dependencies]\n${wasm.join('\n')}\n`);
+    writeAtomically(dependencies, `# Cargo dependencies of ${basename(target)}.\n${sections.join('\n')}`);
   } else if (existsSync(dependencies)) {
     unlinkSync(dependencies);
   }

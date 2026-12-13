@@ -8,13 +8,26 @@ pub mod __tsr_host_time {
     #![allow(dead_code)]
 
     use ::std::sync::OnceLock;
+    #[cfg(not(target_arch = "wasm32"))]
     use ::std::time::Instant;
 
+    #[cfg(not(target_arch = "wasm32"))]
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    #[cfg(target_arch = "wasm32")]
+    static ORIGIN: OnceLock<f64> = OnceLock::new();
 
     /// `performance.now()`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn performance_now() -> f64 {
         let origin = *ORIGIN.get_or_init(Instant::now);
         origin.elapsed().as_secs_f64() * 1000.0 + super::__tsr_async::skipped_time()
+    }
+
+    /// `performance.now()` on `wasm32`, from the host's clock (the program's first reading is
+    /// its origin, as on other targets).
+    #[cfg(target_arch = "wasm32")]
+    pub fn performance_now() -> f64 {
+        let origin = *ORIGIN.get_or_init(super::__tsr_js::monotonic_ms);
+        super::__tsr_js::monotonic_ms() - origin + super::__tsr_async::skipped_time()
     }
 }

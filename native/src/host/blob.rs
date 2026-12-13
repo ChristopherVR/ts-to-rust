@@ -88,6 +88,15 @@ pub mod __tsr_host_blob {
         blob.0.size as f64
     }
 
+    /// The bytes of a Blob, in one piece (a host operation sending it).
+    pub fn contents(blob: &Blob) -> Vec<u8> {
+        blob.0
+            .parts
+            .iter()
+            .flat_map(|part| part.iter().copied())
+            .collect()
+    }
+
     pub fn media_type(blob: Blob) -> Vec<u16> {
         blob.0.media_type.clone()
     }

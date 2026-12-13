@@ -3,7 +3,8 @@
 // sharing one target directory, so the dependencies build once and test files can run in
 // parallel; its output is compared with Node running the same program.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -13,6 +14,7 @@ import { build } from 'esbuild';
 import { frontEnd } from './front-end.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
+const here = fileURLToPath(new URL('.', import.meta.url));
 const appName = `host-app-${process.pid}`;
 const crate = join(repository, 'target', 'host-tests', appName);
 const targetDir = join(repository, 'target', 'host-tests', 'target');
@@ -31,6 +33,15 @@ function withEnv(env) {
   const merged = { ...process.env, ...env };
   for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
   return merged;
+}
+
+// The base URL of a local HTTP server for the test (test/support/http-fixture.mjs), stopped
+// after it. It runs as a child process, because the programs under test run synchronously here.
+export async function httpFixture(t) {
+  const child = spawn(process.execPath, [join(here, 'http-fixture.mjs')], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => child.kill());
+  const [line] = await once(child.stdout, 'data');
+  return String(line).trim();
 }
 
 export function success({ status, stdout, stderr }) {
@@ -81,11 +92,24 @@ function mainRust(names) {
   ].join('\n');
 }
 
-// The `[dependencies]` lines of the generated module's `.deps.toml` (none when it needs none).
+// The `[dependencies]` lines of the generated module's `.deps.toml` (none when it needs none;
+// the wasm32-only section does not apply to these native builds).
 export function dependencies(space) {
   if (!space.exists('generated.deps.toml')) return [];
-  const toml = space.read('generated.deps.toml');
-  return toml.split('[dependencies]\n')[1].trim().split('\n').filter(Boolean);
+  return nativeDependencies(space.read('generated.deps.toml'));
+}
+
+// The dependency lines of a `.deps.toml` a native build needs: `[dependencies]` and the section
+// for targets other than wasm32.
+export function nativeDependencies(toml) {
+  const sections = ['[dependencies]', `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`];
+  const lines = [];
+  let taken = false;
+  for (const line of toml.split(/\r?\n/u)) {
+    if (line.startsWith('[')) taken = sections.includes(line);
+    else if (taken && line.trim() && !line.startsWith('#')) lines.push(line);
+  }
+  return lines;
 }
 
 // Builds the generated module with Cargo (warnings are errors, and Clippy must pass) and runs it.

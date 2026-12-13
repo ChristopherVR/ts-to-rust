@@ -557,8 +557,18 @@ mod __tsr_math_ops {
     // @end-helper
     // @helper math_atan
     pub(super) fn atan(mut x: f64) -> f64 {
-        const ATANHI: [u64; 4] = [0x3FDDAC670561BB4F, 0x3FE921FB54442D18, 0x3FEF730BD281F69B, 0x3FF921FB54442D18];
-        const ATANLO: [u64; 4] = [0x3C7A2B7F222F65E2, 0x3C81A62633145C07, 0x3C7007887AF0CBBD, 0x3C91A62633145C07];
+        const ATANHI: [u64; 4] = [
+            0x3FDDAC670561BB4F,
+            0x3FE921FB54442D18,
+            0x3FEF730BD281F69B,
+            0x3FF921FB54442D18,
+        ];
+        const ATANLO: [u64; 4] = [
+            0x3C7A2B7F222F65E2,
+            0x3C81A62633145C07,
+            0x3C7007887AF0CBBD,
+            0x3C91A62633145C07,
+        ];
         const AT: [u64; 11] = [
             0x3FD555555555550D,
             0xBFC999999998EBC4,
@@ -615,7 +625,8 @@ mod __tsr_math_ops {
         if id < 0 {
             return x - x * (s1 + s2);
         }
-        let z = f64::from_bits(ATANHI[id as usize]) - ((x * (s1 + s2) - f64::from_bits(ATANLO[id as usize])) - x);
+        let z = f64::from_bits(ATANHI[id as usize])
+            - ((x * (s1 + s2) - f64::from_bits(ATANLO[id as usize])) - x);
         if hx < 0 { -z } else { z }
     }
 
@@ -650,7 +661,11 @@ mod __tsr_math_ops {
             }
         }
         if (ix as u32 | lx) == 0 {
-            return if hy < 0 { -pi_o_2 - tiny } else { pi_o_2 + tiny };
+            return if hy < 0 {
+                -pi_o_2 - tiny
+            } else {
+                pi_o_2 + tiny
+            };
         }
         if ix == 0x7FF00000 {
             if iy == 0x7FF00000 {
@@ -669,7 +684,11 @@ mod __tsr_math_ops {
             };
         }
         if iy == 0x7FF00000 {
-            return if hy < 0 { -pi_o_2 - tiny } else { pi_o_2 + tiny };
+            return if hy < 0 {
+                -pi_o_2 - tiny
+            } else {
+                pi_o_2 + tiny
+            };
         }
         let k = (iy - ix) >> 20;
         let z;
@@ -695,8 +714,14 @@ mod __tsr_math_ops {
         let half = [0.5, -0.5];
         let o_threshold = f64::from_bits(0x40862E42FEFA39EF);
         let u_threshold = f64::from_bits(0xC0874910D52D3051);
-        let ln2_hi = [f64::from_bits(0x3FE62E42FEE00000), f64::from_bits(0xBFE62E42FEE00000)];
-        let ln2_lo = [f64::from_bits(0x3DEA39EF35793C76), f64::from_bits(0xBDEA39EF35793C76)];
+        let ln2_hi = [
+            f64::from_bits(0x3FE62E42FEE00000),
+            f64::from_bits(0xBFE62E42FEE00000),
+        ];
+        let ln2_lo = [
+            f64::from_bits(0x3DEA39EF35793C76),
+            f64::from_bits(0xBDEA39EF35793C76),
+        ];
         let invln2 = f64::from_bits(0x3FF71547652B82FE);
         let p1 = f64::from_bits(0x3FC555555555553E);
         let p2 = f64::from_bits(0xBF66C16C16BEBD93);
@@ -1033,7 +1058,9 @@ mod __tsr_math_ops {
         }
         let s = f / (2.0 + f);
         let z = s * s;
-        let r = z * (lp[0] + z * (lp[1] + z * (lp[2] + z * (lp[3] + z * (lp[4] + z * (lp[5] + z * lp[6]))))));
+        let r = z
+            * (lp[0]
+                + z * (lp[1] + z * (lp[2] + z * (lp[3] + z * (lp[4] + z * (lp[5] + z * lp[6]))))));
         if k == 0 {
             return f - (hfsq - s * (hfsq + r));
         }
@@ -1264,7 +1291,11 @@ mod __tsr_math_ops {
         if hx < 0x3FF00000 {
             f64::NAN
         } else if hx >= 0x41B00000 {
-            if hx >= 0x7FF00000 { x + x } else { log(x) + ln2 }
+            if hx >= 0x7FF00000 {
+                x + x
+            } else {
+                log(x) + ln2
+            }
         } else if ((hx - 0x3FF00000) as u32 | lx) == 0 {
             0.0
         } else if hx > 0x40000000 {
@@ -1287,7 +1318,11 @@ mod __tsr_math_ops {
             return f64::NAN;
         }
         if ix == 0x3FF00000 {
-            return if x > 0.0 { f64::INFINITY } else { f64::NEG_INFINITY };
+            return if x > 0.0 {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
         }
         if ix < 0x3E300000 && (huge + x) > 0.0 {
             return x;
@@ -1377,7 +1412,11 @@ mod __tsr_math_ops {
         if ix < 0x3FD33333 {
             return 1.0 - (0.5 * z - (z * r - x * y));
         }
-        let qx = if ix > 0x3FE90000 { 0.28125 } else { words(ix - 0x00200000, 0) };
+        let qx = if ix > 0x3FE90000 {
+            0.28125
+        } else {
+            words(ix - 0x00200000, 0)
+        };
         let iz = 0.5 * z - qx;
         let a = 1.0 - qx;
         a - (iz - (z * r - x * y))
@@ -1520,6 +1559,10 @@ mod __tsr_math_ops {
         }
         fn seed() -> (u64, u64) {
             let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            // `wasm32` has neither a clock nor random hash keys: the host's `Math.random`.
+            #[cfg(target_arch = "wasm32")]
+            let nanos = super::__tsr_js::seed();
+            #[cfg(not(target_arch = "wasm32"))]
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos());

@@ -4557,6 +4557,28 @@ var HOST_TYPES = /* @__PURE__ */ new Map([
     keys: "function",
     values: "function",
     entries: "function"
+  } }],
+  ["Response", { type: "host<response>", members: {
+    status: "number",
+    ok: "boolean",
+    statusText: "string",
+    url: "string",
+    redirected: "boolean",
+    headers: "object",
+    bodyUsed: "boolean",
+    text: "function",
+    arrayBuffer: "function",
+    bytes: "function"
+  } }],
+  ["Headers", { type: "host<headers>", members: {
+    append: "function",
+    delete: "function",
+    get: "function",
+    getSetCookie: "function",
+    has: "function",
+    set: "function",
+    keys: "function",
+    values: "function"
   } }]
 ]);
 var HOST_GLOBALS = /* @__PURE__ */ new Map([
@@ -4576,8 +4598,12 @@ var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["DOMException", { typeof: "function" }],
   ["process", { typeof: "object", interface: "Process" }],
   ["URL", { typeof: "function" }],
-  ["URLSearchParams", { typeof: "function" }]
+  ["URLSearchParams", { typeof: "function" }],
+  ["fetch", { typeof: "function" }],
+  ["Response", { typeof: "function" }],
+  ["Headers", { typeof: "function" }]
 ]);
+var NODE_DECLARED = /* @__PURE__ */ new Set(["Blob", "Response", "Headers"]);
 var NODE_VERSIONS = Object.freeze({
   node: "24.14.1",
   acorn: "8.15.0",
@@ -4681,6 +4707,7 @@ function hostRoots(input, options) {
 var normalized = (path) => path.replace(/\\/gu, "/");
 var isNodeDeclarationFile = (file) => normalized(file.fileName) === normalized(NODE_DECLARATIONS) || normalized(file.fileName) === normalized(URL_DECLARATIONS) || normalized(file.fileName).includes("/node_modules/@types/node/");
 var isOwnDeclarationFile = (file) => normalized(file.fileName) === normalized(URL_DECLARATIONS);
+var isUndiciDeclarationFile = (file) => normalized(file.fileName).includes("/node_modules/undici-types/");
 var TEXT_ENCODINGS = /* @__PURE__ */ new Map([["utf8", false], ["utf-8", false], ["latin1", true]]);
 function createHost(ctx) {
   const { checker, fail: fail3, isDefaultLibrary } = ctx;
@@ -4688,7 +4715,7 @@ function createHost(ctx) {
   const libraryDeclared = (symbol) => Boolean(symbol?.declarations?.length) && symbol.declarations.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isOwnDeclarationFile(decl.getSourceFile()));
   function hostInterface(type) {
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
-    if (symbol?.name === "Blob" && symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isNodeDeclarationFile(decl.getSourceFile()))) return "Blob";
+    if (NODE_DECLARED.has(symbol?.name) && symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isNodeDeclarationFile(decl.getSourceFile()) || isUndiciDeclarationFile(decl.getSourceFile()))) return symbol.name;
     if (symbol?.name === "Buffer" && symbol.declarations?.every((decl) => isNodeDeclarationFile(decl.getSourceFile()))) return "Buffer";
     return symbol && HOST_TYPES.has(symbol.name) && libraryDeclared(symbol) ? symbol.name : void 0;
   }
@@ -4714,12 +4741,17 @@ function createHost(ctx) {
     if (typescript_default.isIdentifier(node)) {
       const hostName = hostValue(node);
       if (hostName === "Buffer" || hostName === "Blob") return hostName;
+      if (["fetch", "Response", "Headers"].includes(node.text) && fetchDeclared(node)) return node.text;
       return HOST_GLOBALS.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : void 0;
     }
     if (typescript_default.isPropertyAccessExpression(node) && isGlobalThis(strip3(node.expression)) && HOST_GLOBALS.has(node.name.text)) {
       return node.name.text;
     }
     return void 0;
+  }
+  function fetchDeclared(node) {
+    const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
+    return Boolean(declarations2?.length) && declarations2.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isNodeDeclarationFile(decl.getSourceFile()) || isUndiciDeclarationFile(decl.getSourceFile()));
   }
   function typeofPath(names) {
     if (names[0] === "AbortSignal" && names.length === 2 && ["abort", "any", "timeout"].includes(names[1])) return "function";
@@ -5895,6 +5927,8 @@ function createHost(ctx) {
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
     }
+    const fetched = fetchExpression(node, locals);
+    if (fetched) return fetched;
     if (typescript_default.isNewExpression(node) && hostValue(node.expression) === "URL") return urlConstruct(node, "url.new", "host<url>", locals);
     if (typescript_default.isNewExpression(node) && hostValue(node.expression) === "URLSearchParams") return newSearchParams(node, locals);
     if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && !node.questionDotToken && hostValue(node.expression.expression) === "URL") {
@@ -6026,6 +6060,165 @@ function createHost(ctx) {
       return subtleCall(node, method, lower(target.expression, locals, "host<subtle>", "crypto.subtle"), locals);
     }
     fail3(node, `${owner}.${method} is not supported by the host layer`);
+  }
+  function requestUrl(node, locals) {
+    const value = ctx.expression(strip3(node), locals);
+    if (value.type === "text") return value.ir;
+    if (value.type === "host<url>") return host("url.get", [bits(0), value.ir], "text").ir;
+    fail3(node, "fetch takes a URL string or a URL object");
+  }
+  function headerList(node, locals, what) {
+    const literal = strip3(node);
+    const strings = (items) => ({ kind: "arrayliteral", type: "array<text>", items });
+    if (typescript_default.isObjectLiteralExpression(literal)) {
+      const names = [];
+      const values = [];
+      for (const property2 of literal.properties) {
+        if (!typescript_default.isPropertyAssignment(property2) && !typescript_default.isShorthandPropertyAssignment(property2)) {
+          fail3(property2, `${what}: only plain properties are supported`);
+        }
+        const key = property2.name;
+        if (!typescript_default.isIdentifier(key) && !typescript_default.isStringLiteralLike(key)) fail3(key, `${what}: header names must be literal`);
+        names.push(textLiteral(key.text));
+        const value = typescript_default.isShorthandPropertyAssignment(property2) ? property2.name : property2.initializer;
+        values.push(lower(value, locals, "text", `the ${key.text} header`));
+      }
+      return host("headers.of", [strings(names), strings(values)], "host<headers>").ir;
+    }
+    if (typescript_default.isArrayLiteralExpression(literal)) {
+      const names = [];
+      const values = [];
+      for (const pair of literal.elements) {
+        const entry = strip3(pair);
+        if (!typescript_default.isArrayLiteralExpression(entry) || entry.elements.length !== 2) fail3(pair, `${what}: each entry is a [name, value] pair`);
+        names.push(lower(entry.elements[0], locals, "text", "a header name"));
+        values.push(lower(entry.elements[1], locals, "text", "a header value"));
+      }
+      return host("headers.of", [strings(names), strings(values)], "host<headers>").ir;
+    }
+    return lower(node, locals, "host<headers>", what);
+  }
+  const none = (type) => ({ kind: "undefined", type });
+  const someText = (ir, node) => ctx.coerce({ type: "text", ir }, "optionaltext", node);
+  function requestBody(node, locals) {
+    const value = ctx.expression(strip3(node), locals);
+    if (value.type === "text") {
+      return [host("fetch.utf8", [value.ir], "typed<u8>").ir, someText(textLiteral("text/plain;charset=UTF-8"), node)];
+    }
+    if (value.type === "host<urlsearchparams>") {
+      return [
+        host("fetch.utf8", [host("params.toString", [value.ir], "text").ir], "typed<u8>").ir,
+        someText(textLiteral("application/x-www-form-urlencoded;charset=UTF-8"), node)
+      ];
+    }
+    if (value.type === "host<blob>") {
+      return [host("fetch.blobBytes", [value.ir], "typed<u8>").ir, host("fetch.blobType", [value.ir], "optionaltext").ir];
+    }
+    const bytes = copyBuffer(ctx.readShared(value, strip3(node)));
+    if (bytes.type === "typed<u8>") return [bytes.ir, none("optionaltext")];
+    fail3(node, "a fetch body must be a string, a Uint8Array, URLSearchParams or a Blob");
+  }
+  function fetchExpression(node, locals) {
+    if (typescript_default.isCallExpression(node) && globalName(node.expression) === "fetch") {
+      const args2 = node.arguments;
+      if (!args2.length || args2.length > 2 || args2.some(typescript_default.isSpreadElement)) fail3(node, "fetch takes a URL and an init object");
+      const input = requestUrl(args2[0], locals);
+      let method2 = none("optionaltext");
+      let headers2 = host("headers.new", [], "host<headers>").ir;
+      let hasBody = { kind: "literal", type: "bool", value: "false" };
+      let body = host("fetch.empty", [], "typed<u8>").ir;
+      let bodyType = none("optionaltext");
+      let signal;
+      if (args2[1] && !ctx.isUndefined(strip3(args2[1]))) {
+        const init = literalProperties(args2[1], "fetch init", ["method", "headers", "body", "signal"]);
+        if (!init) fail3(args2[1], "the fetch init must be an object literal");
+        if (init.has("method")) method2 = someText(lower(init.get("method"), locals, "text", "the method"), init.get("method"));
+        if (init.has("headers")) headers2 = headerList(init.get("headers"), locals, "fetch headers");
+        if (init.has("body")) {
+          [body, bodyType] = requestBody(init.get("body"), locals);
+          hasBody = { kind: "literal", type: "bool", value: "true" };
+        }
+        if (init.has("signal")) signal = lower(init.get("signal"), locals, "host<abortsignal>", "the signal");
+      }
+      const args_ = [input, method2, headers2, hasBody, body, bodyType];
+      if (signal) return host("fetch.signal", [...args_, signal], "promise<host<response>>");
+      return host("fetch", args_, "promise<host<response>>");
+    }
+    if (typescript_default.isNewExpression(node) && globalName(node.expression) === "Headers") {
+      const args2 = node.arguments ?? [];
+      if (args2.length > 1 || args2.some(typescript_default.isSpreadElement)) fail3(node, "Headers takes one init");
+      if (!args2.length || ctx.isUndefined(strip3(args2[0]))) return host("headers.new", [], "host<headers>");
+      return { type: "host<headers>", ir: headerList(args2[0], locals, "Headers init") };
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) {
+      const owner2 = interfaceAt(node.expression);
+      if (owner2 !== "Response" && owner2 !== "Headers") return void 0;
+      if (node.questionDotToken) fail3(node, `optional ${owner2} access is unsupported`);
+      const name = node.name.text;
+      if (owner2 === "Response") {
+        const types = {
+          status: "f64",
+          ok: "bool",
+          statusText: "text",
+          url: "text",
+          redirected: "bool",
+          headers: "host<headers>",
+          bodyUsed: "bool"
+        };
+        if (!Object.hasOwn(types, name)) fail3(node, `Response.prototype.${name} is not supported by the host layer`);
+        return host("response." + name, [lower(node.expression, locals, "host<response>", "the response")], types[name]);
+      }
+      fail3(node, `Headers.prototype.${name} is not supported as a value by the host layer`);
+    }
+    if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
+    const target = node.expression;
+    const owner = interfaceAt(target.expression);
+    if (owner !== "Response" && owner !== "Headers") return void 0;
+    if (node.questionDotToken || target.questionDotToken) fail3(node, `optional calls of ${owner} methods are unsupported`);
+    const method = target.name.text;
+    const args = node.arguments;
+    if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+    if (owner === "Response") {
+      const response = lower(target.expression, locals, "host<response>", "the response");
+      if (args.length) fail3(node, `Response.${method} takes no arguments`);
+      if (method === "text") return host("response.text", [response], "promise<text>");
+      if (method === "arrayBuffer" || method === "bytes") return host("response.bytes", [response], "promise<typed<u8>>");
+      if (method === "json") fail3(node, "Response.json is not supported yet; use JSON.parse(await response.text())");
+      fail3(node, `Response.${method} is not supported by the host layer`);
+    }
+    const headers = lower(target.expression, locals, "host<headers>", "the headers");
+    const text = (index, what) => lower(args[index], locals, "text", what);
+    const arity = (count) => {
+      if (args.length !== count) fail3(node, `Headers.${method} takes ${count} argument${count === 1 ? "" : "s"}`);
+    };
+    switch (method) {
+      case "get":
+        arity(1);
+        return host("headers.get", [headers, text(0, "the header name")], "optionaltext");
+      case "has":
+        arity(1);
+        return host("headers.has", [headers, text(0, "the header name")], "bool");
+      case "delete":
+        arity(1);
+        return host("headers.delete", [headers, text(0, "the header name")], "void");
+      case "append":
+        arity(2);
+        return host("headers.append", [headers, text(0, "the header name"), text(1, "the header value")], "void");
+      case "set":
+        arity(2);
+        return host("headers.set", [headers, text(0, "the header name"), text(1, "the header value")], "void");
+      case "getSetCookie":
+        arity(0);
+        return host("headers.getSetCookie", [headers], "array<text>");
+      case "keys":
+        arity(0);
+        return host("headers.keys", [headers], "array<text>");
+      case "values":
+        arity(0);
+        return host("headers.values", [headers], "array<text>");
+      default:
+        fail3(node, `Headers.${method} is not supported by the host layer`);
+    }
   }
   function update(node, locals, changeableLocal) {
     const array = randomFillTarget(node);
@@ -21933,7 +22126,6 @@ var K12 = typescript_default.SyntaxKind;
 var promisedOf = (type) => /^promise<(.*)>$/u.exec(type ?? "")?.[1];
 var ERRORS = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"];
 var HOST_GLOBALS2 = /* @__PURE__ */ new Set([
-  "fetch",
   "Worker",
   "SharedWorker",
   "DecompressionStream",
@@ -21944,7 +22136,6 @@ var HOST_GLOBALS2 = /* @__PURE__ */ new Set([
   "createImageBitmap",
   "requestAnimationFrame",
   "FileReader",
-  "Response",
   "Request",
   "ReadableStream",
   "WritableStream",
@@ -42458,16 +42649,26 @@ function convert({
   const target = resolve12(output);
   const dependencies2 = target.replace(/\.rs$/u, ".deps.toml");
   const header = [];
+  const wasm = [];
+  const native = [];
   for (const line of rust.split("\n").slice(1)) {
-    const dependency = /^\/\/ Cargo dependency: (.*)$/u.exec(line)?.[1];
-    if (!dependency) break;
-    header.push(dependency);
+    const match = /^\/\/ Cargo dependency(?: \((wasm32|not wasm32)\))?: (.*)$/u.exec(line);
+    if (!match) break;
+    (match[1] === "wasm32" ? wasm : match[1] ? native : header).push(match[2]);
   }
-  if (header.length) {
-    writeAtomically(dependencies2, `# Cargo dependencies of ${basename2(target)}.
-[dependencies]
+  if (header.length || wasm.length || native.length) {
+    const sections = [];
+    if (header.length) sections.push(`[dependencies]
 ${header.join("\n")}
 `);
+    if (native.length) sections.push(`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+${native.join("\n")}
+`);
+    if (wasm.length) sections.push(`[target.'cfg(target_arch = "wasm32")'.dependencies]
+${wasm.join("\n")}
+`);
+    writeAtomically(dependencies2, `# Cargo dependencies of ${basename2(target)}.
+${sections.join("\n")}`);
   } else if (existsSync5(dependencies2)) {
     unlinkSync(dependencies2);
   }

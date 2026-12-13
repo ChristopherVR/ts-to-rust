@@ -122,16 +122,17 @@ impl Emitter<'_> {
         };
         let fallible = self.fallible.contains(name);
         let (run, start) = match (fallible, args.is_empty()) {
-            (false, true) => ("run_in", internal.clone()),
-            (false, false) => ("run_in", format!("|| {internal}({})", args.join(", "))),
-            (true, _) => (
-                "run_result_in",
-                format!("|| {internal}({})", args.join(", ")),
-            ),
+            (false, true) => ("run", internal.clone()),
+            (false, false) => ("run", format!("|| {internal}({})", args.join(", "))),
+            (true, _) => ("run_result", format!("|| {internal}({})", args.join(", "))),
         };
+        // On `wasm32` the event loop cannot block, so the export is a future of the result
+        // (its call starts the function at once; the future is ready once its promise settles,
+        // and the loop goes on driven by the host).
         writeln!(
             self.output.borrow_mut(),
-            "\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits.\n{allow}pub fn {public}({}) -> ::core::result::Result<{value}, {ERROR}> {{\n    {ASYNC}::{run}({ASYNC}::Entry::{entry}, {start})\n}}",
+            "\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits.\n#[cfg(not(target_arch = \"wasm32\"))]\n{allow}pub fn {public}({}) -> ::core::result::Result<{value}, {ERROR}> {{\n    {ASYNC}::{run}_in({ASYNC}::Entry::{entry}, {start})\n}}\n\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits. On `wasm32` the loop yields to the host while it waits, so\n/// this is a future of the result, ready once the promise settles.\n#[cfg(target_arch = \"wasm32\")]\n{allow}pub fn {public}({}) -> {ASYNC}::Run<{value}> {{\n    {ASYNC}::{run}_future_in({ASYNC}::Entry::{entry}, {start})\n}}",
+            signature.join(", "),
             signature.join(", ")
         )
         .expect("writing to a String cannot fail");

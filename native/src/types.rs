@@ -124,10 +124,12 @@ pub(crate) enum Host {
     AbortSignal,
     Url,
     UrlSearchParams,
+    Response,
+    Headers,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 10] = [
+    const ALL: [(Self, &'static str, &'static str); 12] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -162,6 +164,12 @@ impl Host {
             "urlsearchparams",
             "self::__tsr_host_url::SearchParams",
         ),
+        (
+            Self::Response,
+            "response",
+            "self::__tsr_host_fetch::Response",
+        ),
+        (Self::Headers, "headers", "self::__tsr_host_fetch::Headers"),
     ];
 
     fn named(name: &str) -> Option<Self> {

@@ -24,6 +24,7 @@ pub mod __tsr_async {
     use ::std::string::String;
     use ::std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use ::std::task::Wake;
+    #[cfg(not(target_arch = "wasm32"))]
     use ::std::time::{Duration, Instant};
     use ::std::vec::Vec;
 
@@ -84,7 +85,7 @@ pub mod __tsr_async {
         list_id: u64,
         list_instance: u64,
         /// The loop's time origin (wall clock) and the virtual clock, in milliseconds.
-        origin: Option<Instant>,
+        origin: Option<Origin>,
         virtual_now: f64,
         /// `process.nextTick` callbacks, which run before the microtask queue.
         ticks: VecDeque<Job>,
@@ -140,9 +141,12 @@ pub mod __tsr_async {
         fn fill(&self, job: Job) {
             *lock(&self.job) = Some(job);
             self.done.notify_all();
+            #[cfg(target_arch = "wasm32")]
+            wake_runs();
         }
 
         /// Waits until the operation has finished or `deadline` passes.
+        #[cfg(not(target_arch = "wasm32"))]
         fn wait_until(&self, deadline: Instant) {
             let mut job = lock(&self.job);
             while job.is_none() {
@@ -217,6 +221,13 @@ pub mod __tsr_async {
         let promise = Promise::pending();
         let target = promise.clone();
         let slot = host_slot();
+        // `wasm32` has no threads: the work runs at once and still settles in a host task.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let outcome = work();
+            slot.fill(Box::new(move || target.complete(outcome)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         ::std::thread::spawn(move || {
             let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(work));
             slot.fill(Box::new(move || match outcome {
@@ -225,6 +236,31 @@ pub mod __tsr_async {
             }));
         });
         promise
+    }
+
+    /// A host operation the host completes later through the returned `HostDone` (a browser
+    /// API's promise on `wasm32`, or work on another thread): the promise settles in a host
+    /// task once `done` is called, in the order the operations started.
+    pub fn host_pending<T: Clone + Send + 'static>() -> (Promise<T>, HostDone<T>) {
+        let promise = Promise::pending();
+        let done = HostDone {
+            slot: host_slot(),
+            target: promise.clone(),
+        };
+        (promise, done)
+    }
+
+    /// Completes a host operation started with `host_pending`.
+    pub struct HostDone<T> {
+        slot: Arc<HostSlot>,
+        target: Promise<T>,
+    }
+
+    impl<T: Clone + Send + 'static> HostDone<T> {
+        pub fn done(self, outcome: Result<T, Error>) {
+            let target = self.target;
+            self.slot.fill(Box::new(move || target.complete(outcome)));
+        }
     }
 
     ::std::thread_local! {
@@ -273,7 +309,10 @@ pub mod __tsr_async {
     /// queued so far move there first, in order.
     pub fn attach(external: Arc<dyn External>) {
         let moved: Vec<Job> = with_loop(|state| {
-            assert!(state.running, "a job queue was attached outside __tsr_async::run");
+            assert!(
+                state.running,
+                "a job queue was attached outside __tsr_async::run"
+            );
             state.external = Some(Arc::clone(&external));
             state.microtasks.drain(..).collect()
         });
@@ -298,7 +337,10 @@ pub mod __tsr_async {
     pub fn set_immediate(job: Box<dyn FnOnce() + Send>) -> u64 {
         let id = next_id();
         with_loop(|state| {
-            assert!(state.running, "an immediate was set outside __tsr_async::run");
+            assert!(
+                state.running,
+                "an immediate was set outside __tsr_async::run"
+            );
             state.immediates.push_back((id, job));
         });
         id
@@ -342,7 +384,11 @@ pub mod __tsr_async {
     /// Makes a pending timer keep the loop running or not (`timeout.ref()`, `unref()`).
     pub fn set_timer_background(id: u64, background: bool) {
         with_loop(|state| {
-            for timer in state.lists.iter_mut().flat_map(|list| list.timers.iter_mut()) {
+            for timer in state
+                .lists
+                .iter_mut()
+                .flat_map(|list| list.timers.iter_mut())
+            {
                 if timer.id == id {
                     timer.background = background;
                 }
@@ -367,7 +413,13 @@ pub mod __tsr_async {
     }
 
     pub fn immediate_has_ref(id: f64) -> bool {
-        timer_has_ref(id) && with_loop(|state| state.immediates.iter().any(|(other, _)| *other as f64 == id))
+        timer_has_ref(id)
+            && with_loop(|state| {
+                state
+                    .immediates
+                    .iter()
+                    .any(|(other, _)| *other as f64 == id)
+            })
     }
 
     /// An uncaught exception from a microtask or timer callback, or an unhandled rejection,
@@ -380,7 +432,14 @@ pub mod __tsr_async {
     fn uncaught(error: &Error) -> ! {
         #[cfg(test)]
         ::std::panic!("{error}");
-        #[cfg(not(test))]
+        #[cfg(all(not(test), target_arch = "wasm32"))]
+        {
+            flush_warnings();
+            let line = ::std::format!("{error}");
+            super::__tsr_js::write_line(line.as_bytes(), true);
+            ::std::panic!("{line}")
+        }
+        #[cfg(all(not(test), not(target_arch = "wasm32")))]
         {
             flush_warnings();
             // Node.js ends the lines of a fatal error with CRLF on Windows.
@@ -391,7 +450,9 @@ pub mod __tsr_async {
     }
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-        mutex.lock().unwrap_or_else(::std::sync::PoisonError::into_inner)
+        mutex
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
     }
 
     enum State<T> {
@@ -483,8 +544,13 @@ pub mod __tsr_async {
 
         // Get(then) runs synchronously when resolution is claimed. Only calling
         // the retrieved function happens in the NewPromiseResolveThenableJob.
-        pub fn then_getter<F>(defer: bool, get: impl FnOnce() -> Result<Then<T, F>, Error> + Send + 'static) -> Self
-        where F: FnOnce(Resolver<T>) + Send + 'static {
+        pub fn then_getter<F>(
+            defer: bool,
+            get: impl FnOnce() -> Result<Then<T, F>, Error> + Send + 'static,
+        ) -> Self
+        where
+            F: FnOnce(Resolver<T>) + Send + 'static,
+        {
             let promise = Self::pending();
             let init: ThenInit<T> = Box::new(move |resolver| match get() {
                 Ok(Then::Value(value)) => resolver.resolve(value),
@@ -576,7 +642,8 @@ pub mod __tsr_async {
                     Ok(value) => State::Fulfilled(value.clone()),
                     Err(error) => State::Rejected(error.clone()),
                 };
-                let State::Pending(reactions) = ::core::mem::replace(&mut inner.state, state) else {
+                let State::Pending(reactions) = ::core::mem::replace(&mut inner.state, state)
+                else {
                     ::core::unreachable!("a promise settles once");
                 };
                 let observers = ::core::mem::take(&mut inner.observers);
@@ -781,17 +848,24 @@ pub mod __tsr_async {
             let promise = self.clone();
             Erased(Box::new(move |reaction| {
                 promise.subscribe(Box::new(move |outcome| {
-                    reaction(outcome.map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>));
+                    reaction(
+                        outcome.map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>),
+                    );
                 }));
             }))
         }
 
         // Turn either outcome into a fulfilled result in the input's reaction itself.
         // Chaining a separate then here would add a microtask before gathering.
-        pub fn settled<R: Send + 'static>(&self, map: impl FnOnce(Result<T, Error>) -> R + Send + 'static) -> Erased {
+        pub fn settled<R: Send + 'static>(
+            &self,
+            map: impl FnOnce(Result<T, Error>) -> R + Send + 'static,
+        ) -> Erased {
             let promise = self.clone();
             Erased(Box::new(move |reaction| {
-                promise.subscribe(Box::new(move |outcome| reaction(Ok(Box::new(map(outcome))))));
+                promise.subscribe(Box::new(move |outcome| {
+                    reaction(Ok(Box::new(map(outcome))))
+                }));
             }))
         }
 
@@ -839,12 +913,16 @@ pub mod __tsr_async {
 
         /// `resolve(promise)`: adopts the promise's state.
         pub fn resolve_promise(&self, promise: Promise<T>) {
-            if self.claim() { self.0.adopt_claimed(promise); }
+            if self.claim() {
+                self.0.adopt_claimed(promise);
+            }
         }
 
         /// `reject(error)`.
         pub fn reject(&self, error: Error) {
-            if self.claim() { self.0.settle(Err(error)); }
+            if self.claim() {
+                self.0.settle(Err(error));
+            }
         }
 
         /// Settles the promise from inside the job that settled the promise of another engine
@@ -880,16 +958,20 @@ pub mod __tsr_async {
         promises: Vec<Promise<T>>,
         map: fn(Result<T, Error>) -> R,
     ) -> Promise<Vec<R>> {
-        gather_array(promises.iter().map(|promise| promise.settled(map)).collect())
+        gather_array(
+            promises
+                .iter()
+                .map(|promise| promise.settled(map))
+                .collect(),
+        )
     }
 
     fn gather_array<T: Clone + Send + 'static>(promises: Vec<Erased>) -> Promise<Vec<T>> {
         all_erased(promises, |mut values| {
-                (0..values.len())
-                    .map(|index| take::<T>(&mut values, index))
-                    .collect()
-            },
-        )
+            (0..values.len())
+                .map(|index| take::<T>(&mut values, index))
+                .collect()
+        })
     }
 
     struct Gather<F> {
@@ -1074,9 +1156,35 @@ pub mod __tsr_async {
         if virtual_clock() {
             return state.virtual_now;
         }
-        state
-            .origin
-            .map_or(0.0, |origin| origin.elapsed().as_millis() as f64)
+        state.origin.map_or(0.0, |origin| elapsed_ms(&origin))
+    }
+
+    /// The loop's time origin: an `Instant`, or on `wasm32` (whose `std` has no clock) the
+    /// host's `performance.now()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    type Origin = Instant;
+    #[cfg(target_arch = "wasm32")]
+    type Origin = f64;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn origin_now() -> Origin {
+        Instant::now()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn origin_now() -> Origin {
+        super::__tsr_js::monotonic_ms()
+    }
+
+    /// Whole milliseconds since `origin`, as libuv counts them.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn elapsed_ms(origin: &Origin) -> f64 {
+        origin.elapsed().as_millis() as f64
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn elapsed_ms(origin: &Origin) -> f64 {
+        (super::__tsr_js::monotonic_ms() - origin).floor().max(0.0)
     }
 
     fn now() -> f64 {
@@ -1097,7 +1205,10 @@ pub mod __tsr_async {
             return delay;
         }
         let warning = if delay > TIMEOUT_MAX {
-            Some(("TimeoutOverflowWarning", "does not fit into a 32-bit signed integer."))
+            Some((
+                "TimeoutOverflowWarning",
+                "does not fit into a 32-bit signed integer.",
+            ))
         } else if delay < 0.0 && !WARNED_NEGATIVE.swap(true, Ordering::Relaxed) {
             Some(("TimeoutNegativeWarning", "is a negative number."))
         } else if delay.is_nan() && !WARNED_NAN.swap(true, Ordering::Relaxed) {
@@ -1142,7 +1253,11 @@ pub mod __tsr_async {
         } else {
             let e = n - 1;
             let e_sign = if e < 0 { '-' } else { '+' };
-            let fraction = if k == 1 { String::new() } else { ::std::format!(".{}", &digits[1..]) };
+            let fraction = if k == 1 {
+                String::new()
+            } else {
+                ::std::format!(".{}", &digits[1..])
+            };
             ::std::format!("{}{fraction}e{e_sign}{}", &digits[..1], e.abs())
         };
         ::std::format!("{sign}{body}")
@@ -1155,13 +1270,24 @@ pub mod __tsr_async {
         if warnings.is_empty() {
             return;
         }
-        let program = ::std::env::current_exe()
-            .ok()
-            .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "program".into());
-        let pid = ::std::process::id();
+        // A `wasm32` program has no process: its warnings go to the host console.
+        #[cfg(target_arch = "wasm32")]
         for warning in warnings {
-            ::std::eprintln!("({program}:{pid}) {warning}");
+            super::__tsr_js::write_line(::std::format!("(program) {warning}").as_bytes(), true);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let program = ::std::env::current_exe()
+                .ok()
+                .and_then(|path| {
+                    path.file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "program".into());
+            let pid = ::std::process::id();
+            for warning in warnings {
+                ::std::eprintln!("({program}:{pid}) {warning}");
+            }
         }
     }
 
@@ -1254,7 +1380,10 @@ pub mod __tsr_async {
                     return Some((timer.timeout, timer.job));
                 }
             }
-            state.restart.get(&id).map(|(delay, restart)| (*delay, restart()))
+            state
+                .restart
+                .get(&id)
+                .map(|(delay, restart)| (*delay, restart()))
         });
         if let Some((delay, job)) = pending {
             arm(id, delay, !timer_has_ref(handle), job);
@@ -1306,7 +1435,13 @@ pub mod __tsr_async {
                 uncaught(&error);
             }
             if with_loop(|state| state.intervals.contains(&id)) {
-                insert(id, delay, start, !timer_has_ref(id as f64), repeat(id, delay, callback));
+                insert(
+                    id,
+                    delay,
+                    start,
+                    !timer_has_ref(id as f64),
+                    repeat(id, delay, callback),
+                );
             }
         })
     }
@@ -1321,11 +1456,15 @@ pub mod __tsr_async {
                 state.restart.remove(&(id as u64));
             }
             state.intervals.retain(|&interval| interval as f64 != id);
-            let found = state.lists.iter_mut().enumerate().find_map(|(index, list)| {
-                let position = list.timers.iter().position(|timer| timer.id as f64 == id)?;
-                let timer = list.timers.remove(position)?;
-                Some((index, timer.timeout))
-            });
+            let found = state
+                .lists
+                .iter_mut()
+                .enumerate()
+                .find_map(|(index, list)| {
+                    let position = list.timers.iter().position(|timer| timer.id as f64 == id)?;
+                    let timer = list.timers.remove(position)?;
+                    Some((index, timer.timeout))
+                });
             if let Some((index, timeout)) = found
                 && state.lists[index].timers.is_empty()
                 && timeout.fract() == 0.0
@@ -1527,7 +1666,10 @@ pub mod __tsr_async {
         let mut ran_timer = false;
         loop {
             let next = with_loop(|state| {
-                let Some(index) = state.lists.iter().position(|list| list.instance == instance)
+                let Some(index) = state
+                    .lists
+                    .iter()
+                    .position(|list| list.instance == instance)
                 else {
                     return Next::Done;
                 };
@@ -1554,7 +1696,10 @@ pub mod __tsr_async {
                 run_microtasks();
             }
             let job = with_loop(|state| {
-                let list = state.lists.iter_mut().find(|list| list.instance == instance)?;
+                let list = state
+                    .lists
+                    .iter_mut()
+                    .find(|list| list.instance == instance)?;
                 let index = list.timers.iter().position(|timer| timer.id == id)?;
                 list.timers.remove(index).map(|timer| timer.job)
             });
@@ -1593,7 +1738,10 @@ pub mod __tsr_async {
             with_loop(|state| state.immediates.iter().map(|(id, _)| *id).collect());
         for &id in &immediates {
             let job = with_loop(|state| {
-                let index = state.immediates.iter().position(|(other, _)| *other == id)?;
+                let index = state
+                    .immediates
+                    .iter()
+                    .position(|(other, _)| *other == id)?;
                 state.immediates.remove(index).map(|(_, job)| job)
             });
             if let Some(job) = job {
@@ -1618,28 +1766,53 @@ pub mod __tsr_async {
             assert!(!state.running, "__tsr_async::run cannot be nested");
             *state = EventLoop {
                 running: true,
-                origin: Some(Instant::now()),
+                origin: Some(origin_now()),
                 ..EventLoop::default()
             };
         });
     }
 
-    /// Runs every microtask, timer, host task and immediate until nothing that keeps the loop
-    /// running is left.
+    /// What the loop does once the work that is ready has run (see `run_ready`).
+    enum Step {
+        /// Nothing that keeps the loop running is left.
+        Exit,
+        /// The loop waits for the oldest unfinished host operation or the next timer list.
+        Wait(Option<Arc<HostSlot>>, Option<f64>),
+        /// On `wasm32`, the loop gives the host a turn (a run's promise settled, so its caller
+        /// can see it) and goes on in a new host task.
+        Yield,
+    }
+
+    /// Whether the loop should give the host a turn (see `Step::Yield`; never on other
+    /// targets).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn yield_requested() -> bool {
+        false
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn yield_requested() -> bool {
+        PUMP.with(|cell| cell.borrow().yielding)
+    }
+
+    /// Runs turns of the loop until nothing that keeps it running is left, or until it has to
+    /// wait for a timer or a host completion.
     ///
     /// Each turn runs the timers due (Node.js's timers phase), then the host tasks whose
     /// operations have finished, in the order they started (its poll phase), then the
-    /// immediates (its check phase, after which the turn starts again), then waits for the
-    /// next timer or host completion: on the wall clock it sleeps, on the virtual clock it
-    /// waits only for host operations and then moves the clock to the next timer. Out of
-    /// work, an attached engine gets Node.js's 'beforeExit' (which may queue more) and 'exit'.
-    fn drive() {
-        run_microtasks();
+    /// immediates (its check phase, after which the turn starts again). On the virtual clock
+    /// only host operations are waited for: with none, the clock moves to the next timer. Out
+    /// of work, an attached engine gets Node.js's 'beforeExit' (which may queue more) and
+    /// 'exit'.
+    fn run_ready() -> Step {
         loop {
+            if yield_requested() {
+                return Step::Yield;
+            }
             if !alive() {
                 // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
                 let Some(external) = with_loop(|state| state.external.clone()) else {
-                    break;
+                    return Step::Exit;
                 };
                 if let Err(error) = external.before_exit() {
                     uncaught(&error);
@@ -1651,14 +1824,14 @@ pub mod __tsr_async {
                 if let Err(error) = external.exit() {
                     uncaught(&error);
                 }
-                break;
+                return Step::Exit;
             }
             // Timers phase.
             let now = now();
             if next_expiry().is_some_and(|expiry| expiry <= now) {
                 process_timers(now);
                 run_microtasks();
-                if !alive() {
+                if !alive() || yield_requested() {
                     continue;
                 }
             }
@@ -1668,6 +1841,12 @@ pub mod __tsr_async {
                     job();
                     run_microtasks();
                 }
+                if yield_requested() {
+                    break;
+                }
+            }
+            if yield_requested() {
+                continue;
             }
             // Check phase: the immediates set so far, each followed by the microtasks it
             // queued; then the loop goes round again without waiting.
@@ -1677,13 +1856,13 @@ pub mod __tsr_async {
             if !alive() {
                 continue;
             }
-            // Wait for the next timer or host completion.
             let host = oldest_host();
             let expiry = next_expiry();
             if virtual_clock() {
-                if let Some(slot) = host {
-                    slot.take_wait();
-                } else if let Some(expiry) = expiry {
+                if host.is_some() {
+                    return Step::Wait(host, None);
+                }
+                if let Some(expiry) = expiry {
                     with_loop(|state| {
                         if expiry > state.virtual_now {
                             *lock(&SKIPPED) += expiry - state.virtual_now;
@@ -1693,6 +1872,22 @@ pub mod __tsr_async {
                 }
                 continue;
             }
+            return Step::Wait(host, expiry);
+        }
+    }
+
+    /// Runs every microtask, timer, host task and immediate until nothing that keeps the loop
+    /// running is left, sleeping until the next timer or host completion whenever it has to
+    /// wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drive() {
+        run_microtasks();
+        loop {
+            let (host, expiry) = match run_ready() {
+                Step::Exit => break,
+                Step::Wait(host, expiry) => (host, expiry),
+                Step::Yield => continue,
+            };
             let deadline = expiry.map(|expiry| {
                 let origin = with_loop(|state| state.origin).unwrap_or_else(Instant::now);
                 origin + Duration::from_millis(expiry.max(0.0) as u64)
@@ -1710,10 +1905,28 @@ pub mod __tsr_async {
         }
     }
 
+    /// On `wasm32` the loop cannot block its thread (a browser's main thread never may): a
+    /// synchronous run does the work that is ready, and fails if it would have to wait.
+    #[cfg(target_arch = "wasm32")]
+    fn drive() {
+        run_microtasks();
+        if !matches!(run_ready(), Step::Exit) {
+            ::std::panic!(
+                "a synchronous run left timers or host operations pending, which wasm32 cannot wait for; return a promise instead"
+            );
+        }
+    }
+
     /// Whether the loop has work that keeps it running (Node.js's `uv_loop_alive`): a host
     /// operation, an immediate or a timer that is not unref'd.
     fn alive() -> bool {
-        with_loop(|state| !state.host.is_empty() || state.immediates.iter().any(|(id, _)| !state.unrefed.contains(id))) || refed_timers()
+        with_loop(|state| {
+            !state.host.is_empty()
+                || state
+                    .immediates
+                    .iter()
+                    .any(|(id, _)| !state.unrefed.contains(id))
+        }) || refed_timers()
     }
 
     /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no
@@ -1822,5 +2035,188 @@ pub mod __tsr_async {
         start: impl FnOnce() -> Result<Promise<T>, Error>,
     ) -> Result<T, Error> {
         run_in(entry, || start().unwrap_or_else(Promise::rejected))
+    }
+
+    /// The event loop of a `wasm32` thread, which cannot block: `pump` runs the work that is
+    /// ready, and a host timer or a host completion schedules the next `pump` while the host's
+    /// own event loop runs (a browser renders, other events fire).
+    #[cfg(target_arch = "wasm32")]
+    #[derive(Default)]
+    struct Pump {
+        /// A `pump` is running (a completion during it schedules another).
+        running: bool,
+        /// The host timer of the next `pump`, and the loop time it is for (`None`: at once).
+        timer: Option<(Option<f64>, super::__tsr_js::Timeout)>,
+        /// The wakers of runs waiting for the loop to run out of work.
+        wakers: Vec<Waker>,
+        /// A run's promise settled: the loop gives the host a turn at the next phase.
+        yielding: bool,
+        /// The timer whose callback is the running `pump`, dropped once it has returned.
+        spent: Option<super::__tsr_js::Timeout>,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    ::std::thread_local! {
+        static PUMP: RefCell<Pump> = RefCell::new(Pump::default());
+    }
+
+    /// Schedules a `pump` at loop time `at` (or at once), unless one is due no later.
+    #[cfg(target_arch = "wasm32")]
+    fn schedule(at: Option<f64>) {
+        PUMP.with(|cell| {
+            let mut state = cell.borrow_mut();
+            // Not inside its own callback any more (a pump schedules only after it ran).
+            if !state.running {
+                state.spent = None;
+            }
+            if let Some((due, _)) = &state.timer {
+                let sooner = match (at, due) {
+                    (_, None) => false,
+                    (None, Some(_)) => true,
+                    (Some(at), Some(due)) => at < *due,
+                };
+                if !sooner {
+                    return;
+                }
+            }
+            if let Some((_, timer)) = state.timer.take() {
+                timer.cancel();
+            }
+            let delay = at.map_or(0.0, |at| (at - now()).max(0.0));
+            state.timer = Some((at, super::__tsr_js::set_timeout(delay, pump)));
+        });
+    }
+
+    /// A host operation finished: its task runs in the next `pump`.
+    #[cfg(target_arch = "wasm32")]
+    fn wake_runs() {
+        if running() {
+            schedule(None);
+        }
+    }
+
+    /// Runs the work that is ready (see `run_ready`), then schedules the next `pump` for the
+    /// next timer list, or waits for a host completion; out of work, the loop ends and the
+    /// runs waiting for it wake.
+    #[cfg(target_arch = "wasm32")]
+    fn pump() {
+        let nested = PUMP.with(|cell| {
+            let mut pump = cell.borrow_mut();
+            pump.spent = pump.timer.take().map(|(_, timer)| timer);
+            ::core::mem::replace(&mut pump.running, true)
+        });
+        if nested || !running() {
+            return;
+        }
+        run_microtasks();
+        let step = run_ready();
+        let wakers = PUMP.with(|cell| {
+            let mut pump = cell.borrow_mut();
+            pump.running = false;
+            if let Step::Exit = step {
+                if let Some((_, timer)) = pump.timer.take() {
+                    timer.cancel();
+                }
+                ::core::mem::take(&mut pump.wakers)
+            } else {
+                Vec::new()
+            }
+        });
+        match step {
+            Step::Exit => {
+                with_loop(|state| *state = EventLoop::default());
+                for waker in wakers {
+                    waker.wake();
+                }
+            }
+            // A completion during the run already scheduled the next pump.
+            Step::Yield => {
+                PUMP.with(|cell| cell.borrow_mut().yielding = false);
+                schedule(None);
+            }
+            Step::Wait(host, expiry) => {
+                if host.as_ref().is_some_and(|slot| slot.finished()) {
+                    schedule(None);
+                } else if let Some(expiry) = expiry {
+                    schedule(Some(expiry));
+                }
+            }
+        }
+    }
+
+    /// `run` on `wasm32`, where the loop cannot block: a future of how the promise `start`
+    /// made settled, ready as soon as it settles (as a JavaScript caller sees it); the loop
+    /// goes on with the timers and host operations left, as Node.js's does. It runs at once
+    /// up to its first wait, as `run` does. A run started while the loop runs joins it.
+    ///
+    /// # Panics
+    ///
+    /// Awaiting the future panics when the loop runs out of work before the promise settles,
+    /// as `run` does.
+    #[cfg(target_arch = "wasm32")]
+    pub fn run_future_in<T: Clone + Send + 'static>(
+        entry: Entry,
+        start: impl FnOnce() -> Promise<T>,
+    ) -> Run<T> {
+        let first = !running();
+        if first {
+            begin();
+        }
+        let promise = start();
+        promise.mark_handled();
+        if first && entry == Entry::PromiseJob {
+            while let Some(job) = next_microtask() {
+                job();
+            }
+        }
+        pump();
+        Run {
+            promise,
+            watching: false,
+        }
+    }
+
+    /// `run_result` on `wasm32` (see `run_future_in`).
+    #[cfg(target_arch = "wasm32")]
+    pub fn run_result_future_in<T: Clone + Send + 'static>(
+        entry: Entry,
+        start: impl FnOnce() -> Result<Promise<T>, Error>,
+    ) -> Run<T> {
+        run_future_in(entry, || start().unwrap_or_else(Promise::rejected))
+    }
+
+    /// A run in progress on `wasm32` (see `run_future_in`).
+    #[cfg(target_arch = "wasm32")]
+    pub struct Run<T> {
+        promise: Promise<T>,
+        /// Its promise and the loop's end wake this future.
+        watching: bool,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    impl<T> Unpin for Run<T> {}
+
+    #[cfg(target_arch = "wasm32")]
+    impl<T: Clone + Send + 'static> Future for Run<T> {
+        type Output = Result<T, Error>;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            if let Some(outcome) = self.promise.outcome() {
+                return Poll::Ready(outcome);
+            }
+            if !running() {
+                ::std::panic!("the promise settles before the event loop runs out of work");
+            }
+            if !self.watching {
+                self.watching = true;
+                let waker = context.waker().clone();
+                self.promise.observe(move |_| {
+                    PUMP.with(|cell| cell.borrow_mut().yielding = true);
+                    waker.wake();
+                });
+                PUMP.with(|cell| cell.borrow_mut().wakers.push(context.waker().clone()));
+            }
+            Poll::Pending
+        }
     }
 }

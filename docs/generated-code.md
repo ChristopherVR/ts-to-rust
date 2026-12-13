@@ -77,6 +77,32 @@ Generated values are `Send + Sync`:
 
 Reference cycles between class instances are not collected yet (see [Classes](language/classes.md#reference-cycles)).
 
+## WebAssembly
+
+The same generated module builds for `wasm32-unknown-unknown`, to run in a browser, a worker or Node.js through [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen). Nothing changes in the TypeScript or the command line; the runtime switches on `cfg(target_arch = "wasm32")`:
+
+- **The clock, `Math.random` and the console** come from the JavaScript host (`performance.now()`, `Date.now()`, `Math.random` for the seed, `console.log` and `console.error`), because `wasm32-unknown-unknown`'s `std` has no clock and discards standard output. Uncaught errors go to `console.error` and stop the instance with a panic; `process.exit` panics.
+- **Async exports return a future.** On other targets an exported async function runs the event loop until no job, timer or host operation is left and returns the result. On `wasm32` the loop cannot block (a browser's main thread never may), so the export returns `__tsr_async::Run<T>`, a future of the same `Result`. Calling it runs the function at once up to its first wait, as the native wrapper does. Waiting yields to the host, and a host timer or host completion resumes the loop. The future is ready as soon as the function's promise settles, as a JavaScript caller sees it. The loop goes on with the timers left, as Node.js's does, and the order of jobs, timers and host tasks is Node.js's.
+- **Synchronous exports** run the work that is ready and panic if a timer or host operation is still pending, since nothing could wait for it.
+- **Host operations that use a thread elsewhere** run at once on `wasm32`, which has no threads, and still settle in a host task.
+
+A browser crate exposes the exports with `wasm-bindgen`; `wasm-bindgen-futures` turns the future into a JavaScript promise:
+
+```rust
+mod generated;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+pub async fn run_pipeline() -> Result<String, JsValue> {
+    match generated::run_pipeline().await {
+        Ok(text) => Ok(String::from_utf16_lossy(&text)),
+        Err(error) => Err(JsValue::from_str(&error.to_string())),
+    }
+}
+```
+
+Build it with `cargo build --target wasm32-unknown-unknown --release` and `wasm-bindgen --target web` (or `--target nodejs`). `test/wasm.test.mjs` runs compiled programs this way in Node.js and in Chromium and compares their output with Node.js's. Set `TS_TO_RUST_HEADED=1` to watch the Chromium runs.
+
 ## Cargo dependencies
 
 Two features make the generated module depend on crates besides `std`:
@@ -94,6 +120,13 @@ cbc = { version = "=0.1.2", features = ["alloc"] }
 hmac = "=0.12.1"
 sha1 = "=0.10.7"
 sha2 = "=0.10.9"
+```
+
+A crate only `wasm32` needs is listed as `// Cargo dependency (wasm32): ...` and goes in a target section. A program that uses timers, `console` or `Date.now` lists `wasm-bindgen`, for the [WebAssembly](#webassembly) host bridge:
+
+```toml
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
 ```
 
 Copy the `[dependencies]` entries into your crate's `Cargo.toml` (they are exact, so your `Cargo.lock` resolves them to the versions the compiler was tested with). A module that needs no crate has no such lines, and a stale `entry.deps.toml` is removed. In interop mode, QuickJS is C, built by the `cc` crate, so a C compiler must be available (on Windows, the MSVC environment); the JavaScript engine starts on its own thread on first use.

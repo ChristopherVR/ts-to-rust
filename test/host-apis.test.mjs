@@ -521,6 +521,9 @@ cbc = { version = "=0.1.2", features = ["alloc"] }
 hmac = "=0.12.1"
 sha1 = "=0.10.7"
 sha2 = "=0.10.9"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
 `);
   // A later output without host APIs removes the stale file.
   space.write('entry.ts', 'export function g(): number { return 1; }');

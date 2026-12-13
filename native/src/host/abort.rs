@@ -4,7 +4,8 @@
 /// A signal is a shared handle (an `AbortController` and its `signal` are one state). Aborting
 /// stores the first reason, defaulting to a `DOMException` named `AbortError`; `AbortSignal.timeout`
 /// aborts with a `TimeoutError` from a timer that, as in Node.js, does not keep the event loop
-/// running. Event listeners are not provided. Std only.
+/// running. Event listeners are not provided to programs; host operations (`fetch`) watch a
+/// signal with `on_abort`. Std only.
 pub mod __tsr_host_abort {
     #![allow(dead_code)]
 
@@ -21,6 +22,49 @@ pub mod __tsr_host_abort {
         // dropping an intermediate signal cannot break a chain of any() calls.
         sources: Vec<AbortSignal>,
         dependents: Mutex<Vec<Weak<State>>>,
+        /// Host operations to stop when the signal aborts (see `on_abort`).
+        listeners: Listeners,
+    }
+
+    type Listener = Box<dyn FnOnce(Error) + Send>;
+
+    #[derive(Default)]
+    struct Listeners(Mutex<Vec<Listener>>);
+
+    impl ::core::fmt::Debug for Listeners {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("Listeners")
+        }
+    }
+
+    /// Runs the listeners of a state that has just aborted.
+    fn notify(state: &State, reason: &Arc<Error>) {
+        let listeners = ::core::mem::take(
+            &mut *state
+                .listeners
+                .0
+                .lock()
+                .unwrap_or_else(::std::sync::PoisonError::into_inner),
+        );
+        for listener in listeners {
+            listener(Error::clone(reason));
+        }
+    }
+
+    /// Calls `listener` with the reason when `signal` aborts (at once if it has), for a host
+    /// operation that stops then.
+    pub fn on_abort(signal: &AbortSignal, listener: impl FnOnce(Error) + Send + 'static) {
+        if let Some(reason) = signal.0.reason.get() {
+            listener(Error::clone(reason));
+            return;
+        }
+        signal
+            .0
+            .listeners
+            .0
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+            .push(Box::new(listener));
     }
 
     impl PartialEq for AbortSignal {
@@ -44,11 +88,15 @@ pub mod __tsr_host_abort {
 
     fn abort_with(signal: &AbortSignal, reason: Arc<Error>) {
         if signal.0.reason.set(reason.clone()).is_ok() {
-            for target in dependents(signal)
+            notify(&signal.0, &reason);
+            let targets: Vec<Arc<State>> = dependents(signal)
                 .drain(..)
                 .filter_map(|weak| weak.upgrade())
-            {
-                let _ = target.reason.set(reason.clone());
+                .collect();
+            for target in targets {
+                if target.reason.set(reason.clone()).is_ok() {
+                    notify(&target, &reason);
+                }
             }
         }
     }

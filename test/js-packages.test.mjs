@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
-import { runRust } from './support/host.mjs';
+import { nativeDependencies, runRust } from './support/host.mjs';
 import { frontEnd } from './support/front-end.mjs';
 
 const fixtures = fileURLToPath(new URL('./fixtures/js-packages/', import.meta.url));
@@ -181,8 +181,8 @@ async function matchesNode(t, packages, source, flags, modules = {}, external = 
   success(compile(...flags));
   // A program that needs host crates (local time, for one) builds with Cargo.
   const deps = join(root, 'generated.deps.toml');
-  if (existsSync(deps)) {
-    const crates = readFileSync(deps, 'utf8').split('[dependencies]\n')[1].trim().split('\n').filter(Boolean);
+  const crates = existsSync(deps) ? nativeDependencies(readFileSync(deps, 'utf8')) : [];
+  if (crates.length) {
     const output = success(runRust(readFileSync(join(root, 'generated.rs'), 'utf8'), crates, names, root));
     assert.deepEqual(output.split(/\r?\n/u), names.map((name, index) => `${name}: ${lines[index]}`));
     return readFileSync(join(root, 'generated.rs'), 'utf8');
