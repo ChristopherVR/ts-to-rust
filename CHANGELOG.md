@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.13
+
+- Lower checked match iteration and text predicates natively (6ebfc1f)
+
+Built from main commit 6ebfc1fe9664962adb7f2ca2a22b753e888cdb94.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
