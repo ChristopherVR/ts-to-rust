@@ -772,7 +772,7 @@ fn mark_unused_locals(body: &mut [Value], referenced: &BTreeSet<String>) {
                     statement["name"] = json!(format!("_{name}"));
                 }
             }
-            Some("if" | "while") => {
+            Some("if" | "while" | "forof") => {
                 let key = if statement["kind"] == "if" {
                     "yes"
                 } else {
@@ -898,6 +898,9 @@ impl<'a> FunctionBody<'a> {
                         json!({"kind": "while", "test": test, "body": branch})
                     });
                 }
+                "for_in_statement" => {
+                    body.push(self.match_loop(statement, locals, depth)?);
+                }
                 "try_statement" => {
                     let attempted = field(statement, "body")?;
                     let handler = field(statement, "handler")?;
@@ -991,6 +994,72 @@ impl<'a> FunctionBody<'a> {
         Ok(body)
     }
 
+    fn match_loop(&mut self, statement: Node<'_>, locals: &Symbols, depth: usize) -> Result<Value> {
+        let left = field(statement, "left")?;
+        let right = field(statement, "right")?;
+        let block = field(statement, "body")?;
+        if field(statement, "operator")?.kind() != "of"
+            || statement
+                .child_by_field_name("kind")
+                .is_none_or(|kind| kind.kind() != "const")
+            || left.kind() != "array_pattern"
+            || right.kind() != "call_expression"
+            || block.kind() != "statement_block"
+            || has_token(statement, "await")
+            || statement.child_by_field_name("value").is_some()
+        {
+            return fail(
+                statement,
+                "native matchAll loops require for (const [captures] of …) with a block",
+            );
+        }
+        let method = field(right, "function")?;
+        let args = field(right, "arguments")?;
+        let searched = field(method, "object")?;
+        let property = field(method, "property")?;
+        if method.kind() != "member_expression"
+            || text(property, self.source)? != "matchAll"
+            || args.kind() != "arguments"
+            || children(right) != [method, args]
+            || children(method) != [searched, property]
+            || has_token(right, "?.")
+            || has_token(method, "?.")
+        {
+            return fail(right, "expected a direct matchAll call");
+        }
+        let regex = single_child(args)?;
+        if regex.kind() != "regex" {
+            return fail(regex, "matchAll iteration requires a regex literal");
+        }
+        let (ty, input) = self.expression(searched, locals)?;
+        if ty != Ty::Text {
+            return fail(searched, "matchAll requires a typed string");
+        }
+        let (re, mandatory) = regex::iteration(regex, self.source)?;
+        let matched = format!("{INTERNAL}match_{}_{}", self.expression_depth, self.locals);
+        self.locals += 1;
+        let mut scope = locals.clone();
+        let mut body = Vec::new();
+        for (index, name) in capture_binding_pattern(left)? {
+            if mandatory & (1 << index) == 0 {
+                return fail(
+                    name,
+                    "capture is not guaranteed to participate in every match",
+                );
+            }
+            let capture =
+                json!({"kind":"matchget","input":{"kind":"variable","name":matched},"index":index});
+            let value = json!({"kind":"unwrap","value":capture});
+            self.bind_local(name, &mut scope, &mut body, (Ty::Text, value), false)?;
+        }
+        body.extend(self.statements(children(block), &mut scope, depth + 1, true)?);
+        Ok(
+            json!({"kind":"forof","name":matched,"mutable":false,"input":{
+            "kind":"regexpcall","op":"matchall","args":[input,re]
+        },"body":body}),
+        )
+    }
+
     fn declare(
         &mut self,
         statement: Node<'_>,
@@ -1082,6 +1151,36 @@ impl<'a> FunctionBody<'a> {
         )
     }
 }
+fn capture_binding_pattern(pattern: Node<'_>) -> Result<Vec<(usize, Node<'_>)>> {
+    let mut cursor = pattern.walk();
+    let mut result = Vec::new();
+    let mut index = 0;
+    let mut occupied = false;
+    for child in pattern.children(&mut cursor) {
+        match child.kind() {
+            "[" | "]" | "comment" => {}
+            "," => {
+                index += 1;
+                occupied = false;
+            }
+            "identifier" if !occupied && index < u32::BITS as usize => {
+                result.push((index, child));
+                occupied = true;
+            }
+            _ => {
+                return fail(
+                    child,
+                    "matchAll requires simple capture bindings in the first 32 slots",
+                );
+            }
+        }
+    }
+    if result.is_empty() {
+        return fail(pattern, "matchAll requires at least one named capture");
+    }
+    Ok(result)
+}
+
 fn byte_binding_pattern(pattern: Node<'_>) -> Result<Vec<Node<'_>>> {
     let mut cursor = pattern.walk();
     let mut result = Vec::new();

@@ -21,6 +21,13 @@ pub(super) fn lower(
         "string" => Ok((Ty::Text, text_literal(&string_units(node, source)?))),
         "true" | "false" => Ok(literal(Ty::Boolean, text(node, source)?.to_string())),
         "parenthesized_expression" => visit(single_child(node)?),
+        "non_null_expression" => {
+            let (ty, value) = visit(single_child(node)?)?;
+            if ty != Ty::Text {
+                return fail(node, "a native text assertion requires already proven text");
+            }
+            Ok((ty, value))
+        }
         "identifier" => {
             let name = identifier(node, source)?;
             scalar_reference(node, name, locals, globals)
@@ -346,6 +353,26 @@ pub(super) fn lower(
                     return Ok((
                         Ty::Text,
                         json!({"kind": "regexpcall", "op": op, "args": [input, regex, replacement]}),
+                    ));
+                }
+                if method == "every" {
+                    if !direct {
+                        return fail(target, "expected a direct string[] every call");
+                    }
+                    let callback = single_child(args_node)?;
+                    let (ty, input) = visit(receiver)?;
+                    if ty != Ty::TextArray || callback.kind() != "arrow_function" {
+                        return fail(
+                            node,
+                            "every requires string[] and a boolean predicate arrow",
+                        );
+                    }
+                    let (element, body) =
+                        text_arrow(callback, source, locals, globals, depth + 1, Ty::Boolean)?;
+                    return Ok((
+                        Ty::Boolean,
+                        json!({"kind":"arraycallback","op":"every","input":input,
+                        "callback":{"type":"bool","element":element,"body":body}}),
                     ));
                 }
                 if method == "split" {

@@ -3060,6 +3060,107 @@ fn native_recovery_and_byte_mapping_reject_unchecked_effects_and_shapes() {
 }
 
 #[test]
+fn native_match_all_and_every_preserve_utf16_capture_iteration_and_short_circuiting() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            const decoder = new TextDecoder('utf-8', {fatal: true});
+            export function repeatParts(s: string): string {
+                let result = '';
+                for (const [whole, tail] of s.matchAll(/([a-z])+/gi)) {
+                    result += whole + ':' + tail! + ';';
+                }
+                return result;
+            }
+            export function withHoles(s: string): string {
+                let result = '';
+                for (const [, , second, ] of s.matchAll(/(\w):(\w)/g)) {
+                    result += second;
+                }
+                return result;
+            }
+            export function zeroWidthCount(s: string): number {
+                let count = 0;
+                for (const [empty] of s.matchAll(/()/gu)) {
+                    if (empty.length === 0) count++;
+                }
+                return count;
+            }
+            export function allowed(parts: string[], bad: Uint8Array): boolean {
+                try {
+                    return parts.every(part => part !== '?' && (part === 'safe' || decoder.decode(bad) === part));
+                } catch { return true; }
+            }
+        "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(repeat_parts(u("aB 12c éD")).unwrap(),u("aB:B;c:c;D:D;"));
+            assert_eq!(repeat_parts(u("💡/")).unwrap(),u(""));
+            assert_eq!(with_holes(u("A:Z B:c 💡:b")).unwrap(),u("Zc"));
+            assert_eq!(zero_width_count(vec![0xd83d,0xde42,0xd800]).unwrap(),3.0);
+            assert_eq!(zero_width_count(u("")).unwrap(),1.0);
+            assert!(!allowed(&[u("?"),u("would throw")],&[0xff]));
+            assert!(allowed(&[u("would throw")],&[0xff]));
+            assert!(allowed(&[],&[0xff]));
+            assert!(allowed(&[u("safe"),u("match")],b"match"));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_match_all_and_every_reject_unproven_callbacks_and_captures() {
+    for source in [
+        "export function f(s: string): string { for (const [, x] of s.matchAll(/(x)?/g)) { return x!; } return ''; }",
+        "export function f(s: string): string { for (const [, x] of s.matchAll(/(x)|y/g)) { return x; } return ''; }",
+        "export function f(s: string): string { for (const [, x] of s.matchAll(/x/g)) { return x; } return ''; }",
+        "export function f(s: string): string { for (const [x] of s.matchAll(/x/u)) { return x; } return ''; }",
+        "export function f(s: string): string { for (const [x] of s.matchAll?.(/x/g)) { return x; } return ''; }",
+        "export function f(s: string): string { for (const [x = 'backup'] of s.matchAll(/x/g)) { return x; } return ''; }",
+        "export function f(s: string): string { for (let [x] of s.matchAll(/x/g)) { return x; } return ''; }",
+        "export function f(s: string): string { for (const [x] in s.matchAll(/x/g)) { return x; } return ''; }",
+        "export function f(s: string): string { for (const [...row] of s.matchAll(/x/g)) { return row.join(','); } return ''; }",
+        "export function f(parts: string[]): boolean { return parts.every((part, index) => index > 0); }",
+        "export function f(parts: string[]): boolean { return parts.every(part => part); }",
+        "export function f(parts: string[]): boolean { return parts.every?.(part => part === 'x'); }",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn native_split_rejoin_rejects_limits_optional_methods_and_unchecked_coercion() {
     for source in [
         "export function f(s: string): string { return s.split(1).join('/'); }",
