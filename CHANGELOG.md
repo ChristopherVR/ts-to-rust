@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.24
+
+- Support fallible Record<K, Fn> tables, fresh call results in shared collections, distinct shared Map iteration and match-to-array coercion (64d230f)
+
+Built from main commit 64d230f71dcefed80084da6a979b7f469f058d3d.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
