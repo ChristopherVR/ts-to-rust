@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.18
+
+- Lower owned text-keyed maps and indexed captures in native frontend (1d2c2c9)
+
+Built from main commit 1d2c2c993927c4fbb39e496f74421855944a4283.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
