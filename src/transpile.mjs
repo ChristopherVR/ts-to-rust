@@ -1832,7 +1832,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         & (ts.SymbolFlags.Optional | ts.SymbolFlags.Method | ts.SymbolFlags.Accessor))) return undefined;
     pendingLiteralRecords.add(type);
     try {
-      const values = new Set(properties.map(property => ownedType(checker.getTypeOfSymbol(property))));
+      const values = new Set(properties.map(property => {
+        const owned = ownedType(checker.getTypeOfSymbol(property));
+        return owned && (toFunc(owned) ?? owned);
+      }));
       const [value] = values;
       if (values.size !== 1 || !value || value === 'bytes' || value === 'dataview') return undefined;
       return `dict<${value}>`;
@@ -2120,6 +2123,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const copy = { kind: 'typednew', type: 'typed<u8>', source: value.ir };
       return target === 'typed<u8>' ? copy : { kind: 'some', value: copy };
+    }
+    // A RegExpMatchArray coerced to `readonly string[]` or `readonly (string | undefined)[]` (or its shared handle).
+    if (value.type === 'match') {
+      const shared = sharedCollectionOf(target);
+      const inner = shared?.sharedCollection ?? target;
+      if (inner === 'array<text>' || inner === 'array<optionaltext>') {
+        const made = { kind: 'matcharray', input: value.ir, optional: inner === 'array<optionaltext>' };
+        return shared ? { kind: 'objnew', class: shared.name, fields: [made] } : made;
+      }
     }
     const widenedRec = widenedRecord(value, target, node);
     if (widenedRec) return widenedRec;
@@ -3108,8 +3120,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return Boolean(decl) && decl.getSourceFile() === implementation.getSourceFile()
         && decl.pos >= implementation.pos && decl.end <= implementation.end;
     };
-    return values.some(value => {
+    const owns = value => {
       value = stripAssertions(value);
+      if (ts.isBinaryExpression(value)
+          && [K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(value.operatorToken.kind)) {
+        return owns(value.right) || value.operatorToken.kind !== K.AmpersandAmpersandToken && owns(value.left);
+      }
+      if (ts.isConditionalExpression(value)) return owns(value.whenTrue) || owns(value.whenFalse);
       if (isFunctionValue(value)) {
         let captures = false;
         (function scan(node) {
@@ -3124,8 +3141,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return captures;
       }
       if (ts.isIdentifier(value)) return declaredInside(referenced(value));
+      if (ts.isElementAccessExpression(value)) {
+        const holder = ownedType(checker.getTypeAtLocation(value.expression));
+        const inner = dictOf(holder ?? '') ?? elementOf(holder ?? '');
+        if (funcOf(definedOf(inner ?? '') ?? inner ?? '')) return true;
+      }
       return ts.isPropertyAccessExpression(value) && !funcs.get(targetSymbol(value));
-    });
+    };
+    return values.some(owns);
   }
 
   // The implementation a name refers to when it names a module function: a function
@@ -17080,6 +17103,58 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       scanEffects(context, into);
     }
     const effects = effectsOf(into);
+    if ((effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) && member.class?.sharedCollection
+        && ts.isForOfStatement(parent) && parent.expression === read && ts.isIdentifier(read)) {
+      const readSym = referenced(read);
+      const classTypeName = classType(member.class);
+      const hasModuleStateOf = [...symbols.values()].some(binding => binding.state && binding.type === classTypeName);
+      const provablyDistinct = target => {
+        if (!ts.isIdentifier(target)) return false;
+        const sym = referenced(target);
+        if (!sym || sym === readSym) return false;
+        const decl = sym.valueDeclaration;
+        if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer) return false;
+        const list = decl.parent;
+        if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const) return false;
+        if (!currentFunction || decl.pos < currentFunction.pos || decl.end > currentFunction.end) return false;
+        const init = stripAssertions(decl.initializer);
+        if (ts.isNewExpression(init) || ts.isArrayLiteralExpression(init) || ts.isObjectLiteralExpression(init)) return true;
+        if (!hasModuleStateOf && ts.isCallExpression(init) && ts.isIdentifier(stripParens(init.expression))) {
+          const fn = funcs.get(targetSymbol(stripParens(init.expression)));
+          if (fn && !fn.params.some(param => param === classTypeName || definedOf(param) === classTypeName)) return true;
+        }
+        return false;
+      };
+      const filtered = { direct: new Set(), callees: new Set() };
+      (function scanDistinct(child) {
+        if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression) && !q(child.expression) && !q(child)
+            && FIELD_MUTATORS.has(child.expression.name.text)
+            && sharedCollectionAt(stripParens(child.expression.expression)) === member.class
+            && provablyDistinct(stripParens(child.expression.expression))) {
+          child.arguments.forEach(arg => scanEffects(arg, filtered));
+          return;
+        }
+        if (ts.isCallExpression(child) || ts.isBinaryExpression(child) || ts.isDeleteExpression(child)
+            || ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child)) {
+          // Recurse into children only if this node itself is not a distinct mutator; leaf effects
+          // are collected by scanEffects on non-compound nodes.
+        }
+        let hasDistinct = false;
+        ts.forEachChild(child, sub => {
+          if (ts.isCallExpression(sub) && ts.isPropertyAccessExpression(sub.expression)
+              && FIELD_MUTATORS.has(sub.expression.name.text)
+              && sharedCollectionAt(stripParens(sub.expression.expression)) === member.class
+              && provablyDistinct(stripParens(sub.expression.expression))) hasDistinct = true;
+        });
+        if (hasDistinct || ts.isBlock(child) || ts.isStatement(child)) {
+          ts.forEachChild(child, scanDistinct);
+        } else {
+          scanEffects(child, filtered);
+        }
+      })(parent.statement);
+      const filteredEffects = effectsOf(filtered);
+      if (!filteredEffects.has(effectKey(member)) && !filteredEffects.has(ALL_FIELDS)) return;
+    }
     if ((effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) && member.class?.sharedCollection) {
       fail(node, 'reading a shared collection copies it, but the surrounding statement may change it in place while the copy '
         + 'is in use; read it in a separate statement, or copy it explicitly');

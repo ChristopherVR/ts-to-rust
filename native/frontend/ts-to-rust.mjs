@@ -12505,7 +12505,8 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     const fields = [...info.fields].map(([key, field]) => {
       const name = /^[A-Za-z_$][\w$]*$/u.test(key) ? key : JSON.stringify(key);
       const type = part(field, `field ${key}`);
-      return info.optional.has(key) ? `${name}?: ${type.replace(/ \| undefined$/u, "")}` : `${name}: ${type}`;
+      const optType = /(?:^|\| )undefined(?:$| \|)/u.test(type) ? type : `${type} | undefined`;
+      return info.optional.has(key) ? `${name}?: ${optType}` : `${name}: ${type}`;
     });
     return `{ ${fields.join("; ")} }`;
   }
@@ -14428,7 +14429,8 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         name = "tsrIgnored" + parts.length;
         while (fn.getSourceFile().identifiers.has(name)) name += "X";
       }
-      parts.push(optional ? `${name}?: ${type.replace(/ \| undefined$/u, "")}` : `${name}: ${type}`);
+      const optType = /(?:^|\| )undefined(?:$| \|)/u.test(type) ? type : `${type} | undefined`;
+      parts.push(optional ? `${name}?: ${optType}` : `${name}: ${type}`);
     }
     let returns = "";
     if (result) {
@@ -14649,15 +14651,25 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
       for (let up = sub.base; up; up = up.base) if (up === base) return true;
       return false;
     };
+    const ERROR_MEMBERS = /* @__PURE__ */ new Set(["name", "message", "stack", "cause"]);
+    const hasBaseMember = (key) => {
+      for (let up = info.base; up; up = up.base) {
+        if (up.members.has(key) || types.ownProperties(up).includes(key)) return true;
+        if (up.extendsError && ERROR_MEMBERS.has(key)) return true;
+      }
+      return Boolean(info.extendsError && ERROR_MEMBERS.has(key));
+    };
+    const ov = (key) => hasBaseMember(key) ? "override " : "";
     const overridden = (key) => [...model.classes.values()].some((sub) => sub !== info && sub.members.get(key)?.kind === "accessor" && liveMember(key) && inherits(sub, info));
-    const accessors = (key, type) => `  get ${key}(): ${type} { return this.__tsr_${key}; }
-  set ${key}(value: ${typed2(types.stored(info, key, classRef), info.decl, `property ${info.name}.${key}`)}) { this.__tsr_${key} = value; }
+    const accessors = (key, type) => `  ${ov(key)}get ${key}(): ${type} { return this.__tsr_${key}; }
+  ${ov(key)}set ${key}(value: ${typed2(types.stored(info, key, classRef), info.decl, `property ${info.name}.${key}`)}) { this.__tsr_${key} = value; }
 `;
     for (const { key, field, lookup, params: params2 } of types.methodOverrides.get(info) ?? []) {
       if (!liveMember(key)) continue;
       const type = typed2(types.property(info, key, classRef), info.decl, "instance callback " + key);
+      const optType = /(?:^|\| )undefined(?:$| \|)/u.test(type) ? type : `${type} | undefined`;
       const args = params2.map((_, i) => "arg" + i).join(", ");
-      out.add(`  ${field}?: ${type};
+      out.add(`  ${field}?: ${optType};
   ${lookup}(): ${type} {
     const callback = this.${field};
     if (callback) return callback;
@@ -14674,8 +14686,8 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
 ` + accessors(key, type), info.decl.getStart(source));
         continue;
       }
-      out.add(assigned.has(key) ? `  ${key}: ${type};
-` : `  ${key}: ${type} = undefined;
+      out.add(assigned.has(key) ? `  ${ov(key)}${key}: ${type};
+` : `  ${ov(key)}${key}: ${type} = undefined;
 `, info.decl.getStart(source));
     }
     const prologue = [];
@@ -14708,7 +14720,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         out.add(accessors(key, type));
         continue;
       }
-      emitInitializer(`  ${member.readonly ? "readonly " : ""}${key}: ${type} = `, member);
+      emitInitializer(`  ${ov(key)}${member.readonly ? "readonly " : ""}${key}: ${type} = `, member);
     }
     for (const [key, member] of info.statics) {
       if (member.kind === "method" || !liveMember(key)) continue;
@@ -14756,7 +14768,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         skipEdits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: " if (__tsr_skipBody === undefined) {", after: true });
         skipEdits.push({ pos: ctor.body.end - 1, end: ctor.body.end - 1, text: "}" });
       }
-      params.push("__tsr_skipBody?: boolean");
+      params.push("__tsr_skipBody?: boolean | undefined");
     }
     if (info.superCall) {
       const call = info.superCall.call;
@@ -14773,13 +14785,13 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     out.add("\n");
     for (const [key, member] of info.members) {
       if (!liveMember(key, member)) continue;
-      if (member.kind === "method") emitMethod(key, member.fn, out, classRef, typed2, "");
+      if (member.kind === "method") emitMethod(key, member.fn, out, classRef, typed2, ov(key));
       if (member.kind === "accessor") {
         const owner = info.base && types.declaringClass(info.base, key);
         const overrides = owner && (types.ownProperties(owner).includes(key) || owner.members.get(key)?.kind === "data");
         const where = owner && [member.node, `property ${owner.name}.${key}`];
-        if (member.get) emitAccessor(key, member.get, "get", out, classRef, typed2);
-        if (member.set) emitAccessor(key, member.set, "set", out, classRef, typed2, overrides && typed2(types.stored(owner, key, classRef), ...where));
+        if (member.get) emitAccessor(key, member.get, "get", out, classRef, typed2, void 0, ov(key));
+        if (member.set) emitAccessor(key, member.set, "set", out, classRef, typed2, overrides && typed2(types.stored(owner, key, classRef), ...where), ov(key));
       }
     }
     for (const [key, member] of info.statics) {
@@ -14832,10 +14844,10 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     bodyText(fn, out, classRef, typed2, [], returns);
     out.add("\n");
   }
-  function emitAccessor(key, fn, which, out, classRef, typed2, type) {
+  function emitAccessor(key, fn, which, out, classRef, typed2, type, prefix = "") {
     const { params, returns } = signature2(fn, classRef, typed2, { result: which === "get" && !type });
     const parameter = fn.parameters[0] && (type ? `${fn.parameters[0].name.text}: ${type}` : params[0].replace(/^(\w+)\?: (.*)$/u, "$1: $2 | undefined"));
-    out.add(which === "get" ? `  get ${key}(): ${type ?? returns} ` : `  set ${key}(${parameter ?? ""}) `, fn.getStart(fn.getSourceFile()));
+    out.add(which === "get" ? `  ${prefix}get ${key}(): ${type ?? returns} ` : `  ${prefix}set ${key}(${parameter ?? ""}) `, fn.getStart(fn.getSourceFile()));
     bodyText(fn, out, classRef, typed2);
     out.add("\n");
   }
@@ -28397,7 +28409,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!properties2.length || properties2.some((property2) => property2.flags & (typescript_default.SymbolFlags.Optional | typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor))) return void 0;
     pendingLiteralRecords.add(type);
     try {
-      const values = new Set(properties2.map((property2) => ownedType(checker.getTypeOfSymbol(property2))));
+      const values = new Set(properties2.map((property2) => {
+        const owned2 = ownedType(checker.getTypeOfSymbol(property2));
+        return owned2 && (toFunc(owned2) ?? owned2);
+      }));
       const [value] = values;
       if (values.size !== 1 || !value || value === "bytes" || value === "dataview") return void 0;
       return `dict<${value}>`;
@@ -28632,6 +28647,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const copy = { kind: "typednew", type: "typed<u8>", source: value.ir };
       return target === "typed<u8>" ? copy : { kind: "some", value: copy };
+    }
+    if (value.type === "match") {
+      const shared = sharedCollectionOf(target);
+      const inner = shared?.sharedCollection ?? target;
+      if (inner === "array<text>" || inner === "array<optionaltext>") {
+        const made = { kind: "matcharray", input: value.ir, optional: inner === "array<optionaltext>" };
+        return shared ? { kind: "objnew", class: shared.name, fields: [made] } : made;
+      }
     }
     const widenedRec = widenedRecord(value, target, node);
     if (widenedRec) return widenedRec;
@@ -29449,8 +29472,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const decl = symbol?.valueDeclaration;
       return Boolean(decl) && decl.getSourceFile() === implementation.getSourceFile() && decl.pos >= implementation.pos && decl.end <= implementation.end;
     };
-    return values.some((value) => {
+    const owns = (value) => {
       value = stripAssertions(value);
+      if (typescript_default.isBinaryExpression(value) && [K16.AmpersandAmpersandToken, K16.BarBarToken, K16.QuestionQuestionToken].includes(value.operatorToken.kind)) {
+        return owns(value.right) || value.operatorToken.kind !== K16.AmpersandAmpersandToken && owns(value.left);
+      }
+      if (typescript_default.isConditionalExpression(value)) return owns(value.whenTrue) || owns(value.whenFalse);
       if (isFunctionValue2(value)) {
         let captures = false;
         (function scan(node) {
@@ -29465,8 +29492,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return captures;
       }
       if (typescript_default.isIdentifier(value)) return declaredInside(referenced(value));
+      if (typescript_default.isElementAccessExpression(value)) {
+        const holder = ownedType(checker.getTypeAtLocation(value.expression));
+        const inner = dictOf(holder ?? "") ?? elementOf(holder ?? "");
+        if (funcOf(definedOf(inner ?? "") ?? inner ?? "")) return true;
+      }
       return typescript_default.isPropertyAccessExpression(value) && !funcs.get(targetSymbol(value));
-    });
+    };
+    return values.some(owns);
   }
   function functionAlias(identifier) {
     let symbol = checker.getSymbolAtLocation(identifier);
@@ -42089,6 +42122,48 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       scanEffects(context, into);
     }
     const effects = effectsOf(into);
+    if ((effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) && member.class?.sharedCollection && typescript_default.isForOfStatement(parent) && parent.expression === read && typescript_default.isIdentifier(read)) {
+      const readSym = referenced(read);
+      const classTypeName = classType(member.class);
+      const hasModuleStateOf = [...symbols.values()].some((binding) => binding.state && binding.type === classTypeName);
+      const provablyDistinct = (target) => {
+        if (!typescript_default.isIdentifier(target)) return false;
+        const sym = referenced(target);
+        if (!sym || sym === readSym) return false;
+        const decl = sym.valueDeclaration;
+        if (!decl || !typescript_default.isVariableDeclaration(decl) || !decl.initializer) return false;
+        const list = decl.parent;
+        if (!typescript_default.isVariableDeclarationList(list) || (list.flags & typescript_default.NodeFlags.BlockScoped) !== typescript_default.NodeFlags.Const) return false;
+        if (!currentFunction || decl.pos < currentFunction.pos || decl.end > currentFunction.end) return false;
+        const init = stripAssertions(decl.initializer);
+        if (typescript_default.isNewExpression(init) || typescript_default.isArrayLiteralExpression(init) || typescript_default.isObjectLiteralExpression(init)) return true;
+        if (!hasModuleStateOf && typescript_default.isCallExpression(init) && typescript_default.isIdentifier(stripParens3(init.expression))) {
+          const fn = funcs.get(targetSymbol(stripParens3(init.expression)));
+          if (fn && !fn.params.some((param) => param === classTypeName || definedOf(param) === classTypeName)) return true;
+        }
+        return false;
+      };
+      const filtered = { direct: /* @__PURE__ */ new Set(), callees: /* @__PURE__ */ new Set() };
+      (function scanDistinct(child) {
+        if (typescript_default.isCallExpression(child) && typescript_default.isPropertyAccessExpression(child.expression) && !q(child.expression) && !q(child) && FIELD_MUTATORS.has(child.expression.name.text) && sharedCollectionAt(stripParens3(child.expression.expression)) === member.class && provablyDistinct(stripParens3(child.expression.expression))) {
+          child.arguments.forEach((arg) => scanEffects(arg, filtered));
+          return;
+        }
+        if (typescript_default.isCallExpression(child) || typescript_default.isBinaryExpression(child) || typescript_default.isDeleteExpression(child) || typescript_default.isPrefixUnaryExpression(child) || typescript_default.isPostfixUnaryExpression(child)) {
+        }
+        let hasDistinct = false;
+        typescript_default.forEachChild(child, (sub) => {
+          if (typescript_default.isCallExpression(sub) && typescript_default.isPropertyAccessExpression(sub.expression) && FIELD_MUTATORS.has(sub.expression.name.text) && sharedCollectionAt(stripParens3(sub.expression.expression)) === member.class && provablyDistinct(stripParens3(sub.expression.expression))) hasDistinct = true;
+        });
+        if (hasDistinct || typescript_default.isBlock(child) || typescript_default.isStatement(child)) {
+          typescript_default.forEachChild(child, scanDistinct);
+        } else {
+          scanEffects(child, filtered);
+        }
+      })(parent.statement);
+      const filteredEffects = effectsOf(filtered);
+      if (!filteredEffects.has(effectKey(member)) && !filteredEffects.has(ALL_FIELDS)) return;
+    }
     if ((effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) && member.class?.sharedCollection) {
       fail2(node, "reading a shared collection copies it, but the surrounding statement may change it in place while the copy is in use; read it in a separate statement, or copy it explicitly");
     }

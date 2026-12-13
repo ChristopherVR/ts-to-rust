@@ -483,3 +483,52 @@ test('private module data in modules without top-level code compiles alongside t
   success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
   assert.equal(success(run(executable, [])).trim(), '10:30:-1');
 });
+
+test('fallible Record<K, Fn> tables, fresh Invoke/CallFunc collections, distinct shared Map iteration, and match-to-array coercion', async t => {
+  await compareStrings(t, `
+    type Hash = (data: Uint8Array) => Uint8Array;
+    function h1(data: Uint8Array): Uint8Array {
+      if (data.length === 0) throw new RangeError('empty');
+      return new Uint8Array([data[0]! + 1]);
+    }
+    function h2(data: Uint8Array): Uint8Array {
+      return new Uint8Array([data.length]);
+    }
+    const HASHES: Readonly<Record<'h1' | 'h2', Hash>> = { h1, h2 };
+    function getHash(name: string): Hash | undefined {
+      return name === 'h1' || name === 'h2' ? HASHES[name] : undefined;
+    }
+    function runHash(name: string, data: Uint8Array): Uint8Array | undefined {
+      const fn = getHash(name);
+      const out = fn && fn(data);
+      return out;
+    }
+    function firstCapture(xs: readonly string[]): string {
+      return xs[1] ?? '';
+    }
+    function copyMap(src?: Map<string, number>): Map<string, number> {
+      const dst = new Map<string, number>();
+      if (src) {
+        for (const [k, v] of src) dst.set(k, v * 2);
+      }
+      return dst;
+    }
+    export function run(): string {
+      const r1 = runHash('h1', new Uint8Array([5]));
+      const r2 = runHash('h2', new Uint8Array([5, 6]));
+      const m = 'val 42'.match(/^val\\s+(-?\\d+)$/);
+      const cap = m ? firstCapture(m) : '';
+      const src = new Map<string, number>([['x', 3]]);
+      const read = (): number => src.get('x') ?? 0;
+      src.set('y', read() + 1);
+      const dst = copyMap(src);
+      return [
+        String(r1?.[0]),
+        String(r2?.[0]),
+        cap,
+        String(dst.get('x')),
+        String(dst.get('y')),
+      ].join('|');
+    }
+  `, ['run']);
+});

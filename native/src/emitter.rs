@@ -6694,6 +6694,23 @@ impl<'m> Emitter<'m> {
                     (matched, format!("self::__tsr_regex::Match::list({value})"))
                 }
             }
+            Expr::MatchArray { input, optional } => {
+                let (value, ty) = self.receiver(input, scope)?;
+                if !ty.is_match() {
+                    return invalid("capture array conversion requires a regex match");
+                }
+                if *optional {
+                    let list = Scalar::array(Scalar::OptionalText).expect("optional text arrays");
+                    (list, format!("{value}.captures()"))
+                } else {
+                    (
+                        Scalar::TextArray,
+                        format!(
+                            "{value}.captures().into_iter().map(|__tsr_c| __tsr_c.expect({UNWRAP_MESSAGE})).collect::<::std::vec::Vec<_>>()"
+                        ),
+                    )
+                }
+            }
             Expr::MatchAt { input, index } => {
                 let (value, ty) = self.receiver(input, scope)?;
                 if !ty.is_match() {
@@ -10480,8 +10497,8 @@ fn is_fresh(value: &Expr) -> bool {
     {
         return true;
     }
-    // A fresh optional value, defined.
-    if let Expr::Unwrap { value } = value {
+    // A fresh optional value, defined or wrapped.
+    if let Expr::Unwrap { value } | Expr::Some { value } = value {
         return is_fresh(value);
     }
     // An optional chain or a binding whose result is fresh.
@@ -10522,6 +10539,9 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::TypedToArray { .. }
             | Expr::ArrayConcat { .. }
             | Expr::Call { .. }
+            | Expr::CallFunc { .. }
+            | Expr::Invoke { .. }
+            | Expr::Undefined { .. }
             | Expr::Js { .. }
             | Expr::Host { .. }
             | Expr::RegexCall { .. }
@@ -10530,6 +10550,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::RegExpCall { .. }
             | Expr::MatchGroups { .. }
             | Expr::MatchList { .. }
+            | Expr::MatchArray { .. }
             | Expr::TextOp { .. }
             | Expr::TypedNew { .. }
             | Expr::TextEncode { .. }

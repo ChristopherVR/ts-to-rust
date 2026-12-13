@@ -1046,6 +1046,7 @@ impl<'a> Effects<'a> {
             | Expr::NumberTest { value, .. }
             | Expr::MatchGroups { input: value }
             | Expr::MatchList { input: value, .. }
+            | Expr::MatchArray { input: value, .. }
             | Expr::DictValues { input: value }
             | Expr::DictEntries { input: value, .. }
             | Expr::ByteLength { input: value }

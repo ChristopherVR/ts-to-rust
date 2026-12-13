@@ -6470,7 +6470,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const fields = [...info.fields].map(([key, field]) => {
       const name = /^[A-Za-z_$][\w$]*$/u.test(key) ? key : JSON.stringify(key);
       const type = part(field, `field ${key}`);
-      return info.optional.has(key) ? `${name}?: ${type.replace(/ \| undefined$/u, '')}` : `${name}: ${type}`;
+      const optType = /(?:^|\| )undefined(?:$| \|)/u.test(type) ? type : `${type} | undefined`;
+      return info.optional.has(key) ? `${name}?: ${optType}` : `${name}: ${type}`;
     });
     return `{ ${fields.join('; ')} }`;
   }

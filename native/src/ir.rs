@@ -1239,6 +1239,12 @@ pub(crate) enum Expr {
         #[serde(default)]
         optional: bool,
     },
+    /// The captures of a regex `match` as a string (or optional string) array.
+    MatchArray {
+        input: Box<Expr>,
+        #[serde(default)]
+        optional: bool,
+    },
     /// `match[index]` for a computed index.
     MatchAt {
         input: Box<Expr>,

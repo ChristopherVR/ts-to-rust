@@ -1196,7 +1196,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         name = 'tsrIgnored' + parts.length;
         while (fn.getSourceFile().identifiers.has(name)) name += 'X';
       }
-      parts.push(optional ? `${name}?: ${type.replace(/ \| undefined$/u, '')}` : `${name}: ${type}`);
+      const optType = /(?:^|\| )undefined(?:$| \|)/u.test(type) ? type : `${type} | undefined`;
+      parts.push(optional ? `${name}?: ${optType}` : `${name}: ${type}`);
     }
     let returns = '';
     if (result) {
@@ -1449,16 +1450,26 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     // 'data', { get, set })`) overrides it: the base declares an accessor pair over its own
     // storage, which reads and writes exactly like the field (TypeScript cannot override a field
     // with an accessor).
+    const ERROR_MEMBERS = new Set(['name', 'message', 'stack', 'cause']);
+    const hasBaseMember = key => {
+      for (let up = info.base; up; up = up.base) {
+        if (up.members.has(key) || types.ownProperties(up).includes(key)) return true;
+        if (up.extendsError && ERROR_MEMBERS.has(key)) return true;
+      }
+      return Boolean(info.extendsError && ERROR_MEMBERS.has(key));
+    };
+    const ov = key => hasBaseMember(key) ? 'override ' : '';
     const overridden = key => [...model.classes.values()].some(sub => sub !== info
       && sub.members.get(key)?.kind === 'accessor' && liveMember(key) && inherits(sub, info));
-    const accessors = (key, type) => `  get ${key}(): ${type} { return this.__tsr_${key}; }\n`
-      + `  set ${key}(value: ${typed(types.stored(info, key, classRef), info.decl, `property ${info.name}.${key}`)}) `
+    const accessors = (key, type) => `  ${ov(key)}get ${key}(): ${type} { return this.__tsr_${key}; }\n`
+      + `  ${ov(key)}set ${key}(value: ${typed(types.stored(info, key, classRef), info.decl, `property ${info.name}.${key}`)}) `
       + `{ this.__tsr_${key} = value; }\n`;
     for (const { key, field, lookup, params } of types.methodOverrides.get(info) ?? []) {
       if (!liveMember(key)) continue;
       const type = typed(types.property(info, key, classRef), info.decl, 'instance callback ' + key);
+      const optType = /(?:^|\| )undefined(?:$| \|)/u.test(type) ? type : `${type} | undefined`;
       const args = params.map((_, i) => 'arg' + i).join(', ');
-      out.add(`  ${field}?: ${type};\n`
+      out.add(`  ${field}?: ${optType};\n`
         + `  ${lookup}(): ${type} {\n`
         + `    const callback = this.${field};\n`
         + `    if (callback) return callback;\n`
@@ -1472,7 +1483,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         out.add(`  __tsr_${key}: ${type} = undefined;\n` + accessors(key, type), info.decl.getStart(source));
         continue;
       }
-      out.add(assigned.has(key) ? `  ${key}: ${type};\n` : `  ${key}: ${type} = undefined;\n`, info.decl.getStart(source));
+      out.add(assigned.has(key) ? `  ${ov(key)}${key}: ${type};\n` : `  ${ov(key)}${key}: ${type} = undefined;\n`, info.decl.getStart(source));
     }
     // Prototype data of a field hoisted onto a base class is assigned by the constructor instead
     // (TypeScript classes cannot redeclare the field). That is the same value as long as no base
@@ -1509,7 +1520,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         out.add(accessors(key, type));
         continue;
       }
-      emitInitializer(`  ${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
+      emitInitializer(`  ${ov(key)}${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
     }
     for (const [key, member] of info.statics) {
       if (member.kind === 'method' || !liveMember(key)) continue;
@@ -1567,7 +1578,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         skipEdits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' if (__tsr_skipBody === undefined) {', after: true });
         skipEdits.push({ pos: ctor.body.end - 1, end: ctor.body.end - 1, text: '}' });
       }
-      params.push('__tsr_skipBody?: boolean');
+      params.push('__tsr_skipBody?: boolean | undefined');
     }
     if (info.superCall) {
       const call = info.superCall.call;
@@ -1584,15 +1595,15 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     out.add('\n');
     for (const [key, member] of info.members) {
       if (!liveMember(key, member)) continue;
-      if (member.kind === 'method') emitMethod(key, member.fn, out, classRef, typed, '');
+      if (member.kind === 'method') emitMethod(key, member.fn, out, classRef, typed, ov(key));
       if (member.kind === 'accessor') {
         // A setter overriding a base class's property takes what the property stores; a getter
         // may narrow its type.
         const owner = info.base && types.declaringClass(info.base, key);
         const overrides = owner && (types.ownProperties(owner).includes(key) || owner.members.get(key)?.kind === 'data');
         const where = owner && [member.node, `property ${owner.name}.${key}`];
-        if (member.get) emitAccessor(key, member.get, 'get', out, classRef, typed);
-        if (member.set) emitAccessor(key, member.set, 'set', out, classRef, typed, overrides && typed(types.stored(owner, key, classRef), ...where));
+        if (member.get) emitAccessor(key, member.get, 'get', out, classRef, typed, undefined, ov(key));
+        if (member.set) emitAccessor(key, member.set, 'set', out, classRef, typed, overrides && typed(types.stored(owner, key, classRef), ...where), ov(key));
       }
     }
     for (const [key, member] of info.statics) {
@@ -1648,12 +1659,12 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     out.add('\n');
   }
 
-  function emitAccessor(key, fn, which, out, classRef, typed, type) {
+  function emitAccessor(key, fn, which, out, classRef, typed, type, prefix = '') {
     const { params, returns } = signature(fn, classRef, typed, { result: which === 'get' && !type });
     // A setter's parameter is never optional.
     const parameter = fn.parameters[0] && (type ? `${fn.parameters[0].name.text}: ${type}`
       : params[0].replace(/^(\w+)\?: (.*)$/u, '$1: $2 | undefined'));
-    out.add(which === 'get' ? `  get ${key}(): ${type ?? returns} ` : `  set ${key}(${parameter ?? ''}) `, fn.getStart(fn.getSourceFile()));
+    out.add(which === 'get' ? `  ${prefix}get ${key}(): ${type ?? returns} ` : `  ${prefix}set ${key}(${parameter ?? ''}) `, fn.getStart(fn.getSourceFile()));
     bodyText(fn, out, classRef, typed);
     out.add('\n');
   }
