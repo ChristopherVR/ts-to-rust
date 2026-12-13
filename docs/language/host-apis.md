@@ -125,7 +125,7 @@ export function cancellation(): string {
 
 `AbortSignal.any(signals)` creates a distinct signal from an array of signals. If any inputs have already aborted, it takes the reason of the first aborted input in array order. Otherwise the first future abort wins, including a timeout. Nested combinations work even when intermediate signals go out of scope. Changing the input array later has no effect. `AbortSignal.any([])` never aborts.
 
-The compiler rejects `addEventListener`, `removeEventListener` and `onabort`.
+`signal.addEventListener('abort', listener, options?)` and `signal.removeEventListener('abort', listener)` (also through `signal?.`) take a function of no arguments: an arrow, or a local closure or function value, which the signal holds. As in the DOM, a function is added once, `{ once: true }` removes it when it runs, removal matches the same function value, and listeners run in the order they were added, after the signal has aborted (`signal.aborted` is true), the source's before those of an `AbortSignal.any` signal that depends on it. A listener added later, or removed while others run, does not run. An error a listener throws is reported as uncaught. Other event types, capture listeners and `onabort` fail at conversion.
 
 ## `DOMException`
 
@@ -374,16 +374,16 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 | `fetch` as a value | `fetch`, `globalThis.fetch` and their `.bind(globalThis)`, as a value of type `typeof fetch` (a parameter, an option such as `options.fetch ?? globalThis.fetch`). A `string`, `URL` or `Request` is passed where it takes `RequestInfo \| URL`. |
 | `new Request(input, init?)`, `url`, `method`, `headers` | `fetch(request, init?)` sends it, the init's members replacing the request's. An invalid request throws what `fetch` would reject with. |
 | `new Response(body?, init?)` | A body as `init.body` takes, `init.status` (200 to 599, else a `RangeError`), `statusText` and `headers`. |
-| `response.status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the status's standard reason phrase. |
+| `response.status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the server's reason phrase. |
 | `response.text()`, `arrayBuffer()`, `bytes()`, `json()`, `blob()` | A body reads once; a second read rejects with `TypeError: Body is unusable: Body has already been read`. `text()` and `json()` drop a UTF-8 byte order mark; `json()` gives a [dynamic value](dynamic-values.md), parsed as `JSON.parse` does; `blob()`'s type is the response's MIME type. gzip bodies are decoded. |
 | `response.body`, `getReader()`, `reader.read()`, `cancel()`, `releaseLock()`, `locked` | `null` for a body-less status (101, 103, 204, 205, 304) or a `Response` made without one. `read()` gives `{ done, value }`, destructured or read as members; `value` is the chunk once TypeScript has narrowed `done` to false. |
 | `new Headers(init?)`, `get`, `has`, `set`, `append`, `delete`, `getSetCookie`, `keys`, `values` | Names are case-insensitive; `get` joins repeated values with `, `, except `set-cookie` (see `getSetCookie`). An invalid name or value throws undici's `TypeError`. |
 
 Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`, `accept-encoding: gzip` and `user-agent: node` unless the program sets them. A connection or protocol failure rejects with `TypeError: fetch failed` (its `cause` is not provided).
 
-The response arrives whole before `fetch` resolves (natively and on `wasm32`); `response.body` then reads it in chunks of up to 64 KiB. Chunk boundaries differ between runs in Node.js as well, so a program cannot depend on them, but a size limit checked while reading does not stop the download early. Two differences remain natively, both from the HTTP parser ureq uses: a received header value loses trailing whitespace, which undici keeps, and `statusText` is the standard phrase rather than the server's. In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
+The response arrives whole before `fetch` resolves (natively and on `wasm32`); `response.body` then reads it in chunks of up to 64 KiB. Chunk boundaries differ between runs in Node.js as well, so a program cannot depend on them, but a size limit checked while reading does not stop the download early. Natively, `statusText` is the server's reason phrase and a received header value keeps trailing whitespace, as in undici (the response head is read as received, before ureq parses it). In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
 
-Event listeners on an `AbortSignal` (`signal.addEventListener('abort', ...)`), `FormData` bodies, `Response.json(...)`/`Response.error()`/`Response.redirect(...)`, `response.clone()`, and streams other than a response's body fail at conversion.
+`FormData` bodies, `Response.json(...)`/`Response.error()`/`Response.redirect(...)`, `response.clone()`, and streams other than a response's body fail at conversion.
 
 ## Canvas
 
@@ -397,7 +397,7 @@ A canvas comes from `document.createElement('canvas')` (300 by 150) or `new Offs
 | `CanvasRenderingContext2D` | `save`, `restore`, `reset`, `scale`, `rotate`, `translate`, `transform`, `setTransform(a, b, c, d, e, f)`, `resetTransform`; `beginPath`, `closePath`, `moveTo`, `lineTo`, `quadraticCurveTo`, `bezierCurveTo`, `arc`, `ellipse`, `rect`; `fill(path?, rule?)`, `stroke(path?)`, `clip(path?, rule?)`, `fillRect`, `strokeRect`, `clearRect`; `fillStyle` and `strokeStyle` (a CSS color or a gradient), `lineWidth`, `lineCap`, `lineJoin`, `miterLimit`, `setLineDash`, `getLineDash`, `lineDashOffset`, `globalAlpha`, `globalCompositeOperation`, `imageSmoothingEnabled`, `font`, `textAlign`, `textBaseline`; `createLinearGradient`, `createRadialGradient`; `createImageData(w, h)`, `getImageData`, `putImageData(image, dx, dy)`; `drawImage` of a canvas (3, 5 and 9 arguments); `fillText`, `strokeText`, `measureText(text).width`; `canvas` |
 | `CanvasGradient` | `addColorStop` |
 | `Path2D` | `new Path2D()`, `new Path2D(path)`, `new Path2D(svgPathData)`; the path methods above; `addPath(path)` |
-| `ImageData` | `new ImageData(w, h)`, `width`, `height`, `data.set(bytes, offset?)` (also of `new Uint8ClampedArray(bytes)`), `new Uint8Array(image.data)` (a copy of the pixels) |
+| `ImageData` | `new ImageData(w, h)`, `width`, `height`, `data.set(bytes, offset?)` of a `Uint8Array` or `Uint8ClampedArray`, `new Uint8Array(image.data)` (a copy of the pixels) |
 
 On `wasm32` each operation calls the page's own canvas, so the program draws exactly what the browser draws, text included. Where the page has no `document` (a worker), `document.createElement('canvas')` makes an `OffscreenCanvas`.
 
@@ -414,7 +414,7 @@ Natively a canvas is a [tiny-skia](https://github.com/linebender/tiny-skia) bitm
 
 Colors are serialized as browsers serialize them (`#rrggbb`, `rgba(r, g, b, a)`). Anti-aliased edges can differ from Skia's in the last bits of coverage: `test/canvas.test.mjs` checks the native drawings against Skia (@napi-rs/canvas) pixel by pixel within that tolerance.
 
-Text needs fonts, which a native program does not have, so `fillText`, `strokeText` and `measureText` throw a `NotSupportedError` natively. They work on `wasm32`. The rest of the DOM fails at conversion. That includes other elements, `document` members other than `createElement('canvas')`, `window` members, images (`new Image()`, `createImageBitmap`) and patterns. So does other `ImageData.data` use, and `Uint8ClampedArray` itself apart from the `data.set` form above.
+Text needs fonts, which a native program does not have, so `fillText`, `strokeText` and `measureText` throw a `NotSupportedError` natively. They work on `wasm32`. The rest of the DOM fails at conversion. That includes other elements, `document` members other than `createElement('canvas')`, `window` members, images (`new Image()`, `createImageBitmap`) and patterns. So does other `ImageData.data` use.
 
 ## What fails closed
 
@@ -424,7 +424,7 @@ Everything not listed above fails at conversion, among them:
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
-- `FormData`, `AbortSignal` event listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members, the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
+- `FormData`, `AbortSignal` events other than `abort` listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members, the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
 ### Compression
 

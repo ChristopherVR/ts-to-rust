@@ -28,7 +28,8 @@ const HOST_TYPES = new Map([
     decrypt: 'function', sign: 'function', verify: 'function' } }],
   ['CryptoKey', { type: 'host<cryptokey>', members: {} }],
   ['AbortController', { type: 'host<abortcontroller>', members: { signal: 'object', abort: 'function' } }],
-  ['AbortSignal', { type: 'host<abortsignal>', members: { aborted: 'boolean', throwIfAborted: 'function' } }],
+  ['AbortSignal', { type: 'host<abortsignal>', members: { aborted: 'boolean', throwIfAborted: 'function',
+    addEventListener: 'function', removeEventListener: 'function' } }],
   // Only `performance.now()` (see `expression`); the object is not a value.
   ['Performance', { members: { now: 'function' } }],
   // Node.js's `process`: its members are read where they are used (see `processExpression`).
@@ -170,9 +171,13 @@ export function createHost(ctx) {
   const browserOnly = name => !ctx.browser && (name === 'Document' || name === 'Window');
 
   // Declared by the standard library, or by the layer's own declarations (src/host-url.d.ts
-  // for a program without the DOM library).
+  // for a program without the DOM library). A project with both the DOM library and the
+  // Node.js declarations sees each web global (`AbortSignal`, `DOMException`, ...) declared by
+  // both: it is the same API.
   const libraryDeclared = symbol => Boolean(symbol?.declarations?.length)
-    && symbol.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()) || isOwnDeclarationFile(decl.getSourceFile()));
+    && symbol.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()) || isOwnDeclarationFile(decl.getSourceFile()))
+    || Boolean(symbol?.declarations?.some(decl => isDefaultLibrary(decl.getSourceFile())))
+      && symbol.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()) || isNodeDeclarationFile(decl.getSourceFile()));
   // The host interface a checked type is (by its standard library declaration), if any.
   function hostInterface(type) {
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
@@ -260,7 +265,8 @@ export function createHost(ctx) {
       const owner = definedInterfaceAt(node.expression);
       if (browserOnly(owner)) return undefined;
       if (owner === 'Blob' && ['type', 'size'].includes(node.name.text)) return undefined;
-      if (owner && HOST_TYPES.get(owner).members[node.name.text]) return true;
+      // Functions and objects are truthy; a value member (`signal.aborted`) depends on its value.
+      if (owner && ['function', 'object'].includes(HOST_TYPES.get(owner).members[node.name.text])) return true;
     }
     return undefined;
   }
@@ -1001,10 +1007,60 @@ export function createHost(ctx) {
     return host(signal.optional ? 'signalReasonOptional' : 'signalReason', [signal.ir], 'error').ir;
   }
 
+  // An `abort` event listener: a function value of no arguments (its identity is what
+  // `removeEventListener` matches).
+  function abortListener(node, locals) {
+    const bare = strip(node);
+    const value = ts.isArrowFunction(bare) || ts.isFunctionExpression(bare) ? ctx.closure(bare, locals, 'fn<void>')
+      : ctx.expression(bare, locals);
+    if (value.type === 'func<void>') return value.ir;
+    if (value.type !== 'fn<void>') fail(node, `an abort listener takes no arguments and returns nothing, got ${value.type}`);
+    return ctx.ownedFunction(value, 'func<void>', node);
+  }
+
+  // `signal.addEventListener('abort', listener, { once })` and `removeEventListener`, also of
+  // a signal that may be undefined (`signal?.addEventListener(...)`).
+  function listenerCall(node, target, locals) {
+    const method = target.name.text;
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement) || args.length < 2 || args.length > 3) {
+      fail(node, `${method} takes an event type, a listener and options`);
+    }
+    const kind = strip(args[0]);
+    if (!ts.isStringLiteralLike(kind) || kind.text !== 'abort') fail(args[0], "an AbortSignal's event listeners are for 'abort'");
+    const signal = maybeSignal(target.expression, locals);
+    if (signal.optional && !target.questionDotToken) fail(target, 'an optional signal needs ?.');
+    const receiver = signal.optional ? signal.ir : { kind: 'some', value: signal.ir };
+    const listener = abortListener(args[1], locals);
+    let once = { kind: 'literal', type: 'bool', value: 'false' };
+    if (args[2]) {
+      const options = strip(args[2]);
+      if (options.kind === K.FalseKeyword) {
+        // `capture: false`, the default.
+      } else {
+        const properties = literalProperties(options, `${method} options`, method === 'addEventListener' ? ['once', 'capture'] : ['capture']);
+        if (!properties) fail(args[2], `${method} options must be an object literal or false`);
+        const capture = properties.get('capture');
+        if (capture && strip(capture).kind !== K.FalseKeyword) fail(capture, 'capture listeners are unsupported (a signal has no event path)');
+        if (properties.has('once')) once = lower(properties.get('once'), locals, 'bool', 'once');
+      }
+    }
+    if (method === 'addEventListener') return host('abort.addListener', [receiver, listener, once], 'void');
+    return host('abort.removeListener', [receiver, listener], 'void');
+  }
+
+  // A call that keeps a function it is passed (an AbortSignal's event listener), which is
+  // therefore an owned function value.
+  const storesCallback = call => ts.isPropertyAccessExpression(call.expression)
+    && ['addEventListener', 'removeEventListener'].includes(call.expression.name.text)
+    && interfaceAt(call.expression.expression) === 'AbortSignal';
+
   // `signal?.throwIfAborted()`: a host call for its effect on a receiver that may be undefined.
   function optionalCall(node, locals) {
     if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
     const target = node.expression;
+    if (target.questionDotToken && ['addEventListener', 'removeEventListener'].includes(target.name.text)
+        && interfaceAt(target.expression) === 'AbortSignal') return listenerCall(node, target, locals);
     if (!target.questionDotToken || target.name.text !== 'throwIfAborted' || node.arguments.length
         || interfaceAt(target.expression) !== 'AbortSignal') return undefined;
     const signal = maybeSignal(target.expression, locals);
@@ -1648,6 +1704,9 @@ export function createHost(ctx) {
       if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) fail(node, 'abort takes one optional reason');
       return host('abortReason', [controller, ctx.errorValue(node.arguments[0], locals)], 'void');
     }
+    if (owner === 'AbortSignal' && (method === 'addEventListener' || method === 'removeEventListener')) {
+      return listenerCall(node, target, locals);
+    }
     if (owner === 'AbortSignal' && method === 'throwIfAborted' && !node.arguments.length) {
       return host('throwIfAborted', [lower(target.expression, locals, 'host<abortsignal>', 'the signal')], 'void');
     }
@@ -2024,11 +2083,13 @@ export function createHost(ctx) {
 
   // `crypto.getRandomValues(local)` as a statement: fills the local typed array in place.
   function update(node, locals, changeableLocal) {
+    // `imageData.data.set(...)` changes the ImageData's own pixels.
+    if (ctx.browser && canvas.isPixelWrite(node)) return [{ kind: 'expr', value: canvas.expression(node, locals).ir }];
     const array = randomFillTarget(node);
     if (!array) return undefined;
     const target = changeableLocal(array, 'getRandomValues', locals);
-    if (!target || !['typed<u8>', 'typed<u32>', 'typed<i32>'].includes(target.local.type)) {
-      fail(array, 'getRandomValues fills a local Uint8Array, Uint32Array or Int32Array (or a parameter the function changes)');
+    if (!target || !['typed<u8>', 'typed<u8c>', 'typed<u32>', 'typed<i32>'].includes(target.local.type)) {
+      fail(array, 'getRandomValues fills a local Uint8Array, Uint8ClampedArray, Uint32Array or Int32Array (or a parameter the function changes)');
     }
     const crypto = lower(node.expression.expression, locals, 'host<crypto>', 'the crypto object');
     return [{ kind: 'hostupdate', op: 'getRandomValues', name: target.local.name, args: [crypto] }];
@@ -2091,5 +2152,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { isAbsentGlobal, coerce: coerceFetch, assignment, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

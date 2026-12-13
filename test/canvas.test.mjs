@@ -259,7 +259,9 @@ export function state(): string {
 export function pixels(): string {
   const context = surface(4, 4);
   const image = context.createImageData(2, 2);
-  image.data.set(new Uint8Array([255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 10, 20, 30, 255]));
+  // As upstream's tiff-to-png: a clamped copy of decoded RGBA bytes.
+  const rgba = new Uint8ClampedArray(new Uint8Array([255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 10, 20, 30, 255]));
+  image.data.set(rgba);
   context.putImageData(image, 1, 1);
   const read = context.getImageData(0, 0, 4, 4);
   const fresh = new ImageData(3, 1);

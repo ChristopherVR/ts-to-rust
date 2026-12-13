@@ -79,7 +79,9 @@ Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (i
 - interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values; a method written in an object literal (`{ get(name) { ... } }`) that does not use `this` is such a function value, like an arrow property; an instance's members calling its methods on the shared object;
 - function parameters the body stores, returns, captures in a value or forwards to another parameter that escapes, including through recursive calls;
 - functions returning a closure that captures their parameters or locals;
-- local closures used as values.
+- local closures used as values, including an `abort` listener a signal keeps;
+- a `let` holding a function (`let abort: () => void = () => {}`), which later assignments replace with other owned values;
+- a local closure that refers to itself (`const f = (n: number): number => n < 2 ? 1 : n * f(n - 1)`, or a listener that removes itself). It reads itself through a weak reference, so it does not keep itself alive.
 
 A nested helper that is only called locally can borrow a function parameter from the enclosing invocation. This includes a local function declaration that passes the parameter to `String.replace`.
 
@@ -110,9 +112,9 @@ A local closure that changes a local read between its calls, or reads one change
 
 ### Not supported
 
-- A shared collection, record or byte array as a cell, and collections or records changed in place after an owned closure captures them.
+- A record or byte array as a cell, and records changed in place after an owned closure captures them. An array, `Map` or `Set` an owned closure changes is shared instead: the function and the closure hold one collection.
 - `===` on owned function values (each use of a module function as a value would be a new allocation).
 - Owned functions that need a borrowed callback to escape, owned closures that require a dynamically bound `this`, and class field initializers capturing `this` before construction finishes.
-- Recursion of local closures, `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, and generic functions as values.
+- `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, and generic functions as values.
 
 All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).

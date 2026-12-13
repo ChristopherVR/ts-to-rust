@@ -53,7 +53,8 @@ function importEdges(program, source) {
   return edges;
 }
 
-export function auditProjects(configPaths, emit, { allowPackages = [], root, inventory } = {}) {
+export function auditProjects(configPaths, emit, { allowPackages = [], root, inventory, target = 'node' } = {}) {
+  if (target !== 'node' && target !== 'browser') throw new Error(`--target ${target}: the target is node or browser`);
   const roots = [...new Set(configPaths.map(path => resolve(path)))].sort(compare);
   const base = physicalPath(root ?? dirname(roots[0]));
   const stablePaths = new Map();
@@ -122,7 +123,7 @@ export function auditProjects(configPaths, emit, { allowPackages = [], root, inv
       } else {
         let ir;
         try {
-          ir = analyzeSource(source, program, config, { allowPackages });
+          ir = analyzeSource(source, program, config, { allowPackages, browser: target === 'browser' });
         } catch (error) {
           record.status = 'unsupported';
           record.diagnostic = tidy(error.message);

@@ -63,7 +63,7 @@ const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // A class handle or a Date can accompany primitives on its own.
 const UNION_PRIMITIVES = ['f64', 'bool', 'text', 'bigint', 'symbol'];
 const UNION_ORDER = [...UNION_PRIMITIVES, 'date', 'host<buffer>',
-  ...['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].map(kind => `typed<${kind}>`)];
+  ...['u8', 'u8c', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].map(kind => `typed<${kind}>`)];
 // Split a type list at its top-level `;`.
 function splitTypes(inner) {
   const parts = [];
@@ -140,12 +140,12 @@ const WELL_KNOWN_KEYS = new Map([['iterator', ITERATOR_KEY], ['asyncIterator', A
   ...Array.from(STRING_PROTOCOLS, name => [name, '@@' + name])]);
 // `typed<u8>`, `typed<i8>`, `typed<u16>`, `typed<i16>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
 // owned bytes of a DataView over its own whole buffer. A borrowed Uint8Array is `bytes`.
-const typedOf = type => /^typed<(u8|i8|u16|i16|u32|i32|f16|f32|f64|view)>$/u.exec(type ?? '')?.[1];
-const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Int8Array', 'i8'], ['Uint16Array', 'u16'], ['Int16Array', 'i16'],
+const typedOf = type => /^typed<(u8|u8c|i8|u16|i16|u32|i32|f16|f32|f64|view)>$/u.exec(type ?? '')?.[1];
+const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Uint8ClampedArray', 'u8c'], ['Int8Array', 'i8'], ['Uint16Array', 'u16'], ['Int16Array', 'i16'],
   ['Uint32Array', 'u32'], ['Int32Array', 'i32'], ['Float16Array', 'f16'], ['Float32Array', 'f32'], ['Float64Array', 'f64']]);
 const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
 // An owned typed array with numeric elements (not a DataView's bytes).
-const numericTyped = type => ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].includes(typedOf(type));
+const numericTyped = type => ['u8', 'u8c', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].includes(typedOf(type));
 // A floating-point typed array: its elements are numbers, not integers of a range.
 const floatTyped = type => ['f16', 'f32', 'f64'].includes(typedOf(type));
 // A dictionary read: a missing key and a stored `undefined` are both `undefined`.
@@ -761,7 +761,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function bindLocal(node, value, locals) {
     const symbol = checker.getSymbolAtLocation(node);
     // Locals are not public API, so a Rust keyword (`box`, `type`, ...) gains a trailing `_`.
-    const base = (ts.isIdentifier(node) && RESERVED.has(node.text) && node.text !== '_' ? node.text + '_' : nameOf(node))
+    // A local named `_` (an unused parameter) is not a Rust binding: it takes a spelled name.
+    const base = (ts.isIdentifier(node) && node.text === '_' ? '__tsr_underscore'
+      : ts.isIdentifier(node) && RESERVED.has(node.text) ? node.text + '_' : nameOf(node))
       + inlineSuffix;
     if (!symbol || locals.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + base);
     // A name another local, a module constant (which Rust can read as a pattern) or a function
@@ -1661,8 +1663,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const libraryType = (part, name) => part.symbol?.name === name
         && part.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
       const mixedBytes = defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(isArrayBuffer);
-      // `Uint8Array | Uint8ClampedArray`: likewise compiled code only makes Uint8Arrays (a
-      // Uint8ClampedArray has no lowering), so the value is the Uint8Array.
+      // `Uint8Array | Uint8ClampedArray`: the bytes of either, read as a Uint8Array (a
+      // Uint8ClampedArray argument is passed as its bytes).
       if (defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(part => libraryType(part, 'Uint8ClampedArray'))) {
         defined = defined.filter(part => !libraryType(part, 'Uint8ClampedArray'));
       }
@@ -5180,7 +5182,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (typedOf(input.type)) {
         const length = { kind: 'arraylength', input: input.ir };
-        const size = { u8: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[typedOf(input.type)];
+        const size = { u8: 1, u8c: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[typedOf(input.type)];
         return { type: 'f64', ir: size === 1 ? length
           : { kind: 'binary', op: '*', left: length, right: { kind: 'literal', type: 'f64', value: String(size) } } };
       }
@@ -8417,7 +8419,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function checkOwnedCaptures(fnNode, captures, node) {
     for (const symbol of captures.writes) {
       const local = captures.locals?.get(symbol);
-      if (local && !local.cell) fail(node, `the function value changes ${local.name}, which it captures; this is unsupported`);
+      if (local && !local.cell) {
+        const kind = shareableKind(local.type);
+        if (kind) failShared(node, kind, `the function value changes ${local.name}, which it captures`);
+        fail(node, `the function value changes ${local.name}, which it captures; this is unsupported`);
+      }
     }
     for (const symbol of captures.reads) {
       const local = captures.locals?.get(symbol);
@@ -8425,7 +8431,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fnOf(definedOf(local.type) ?? local.type)) {
         fail(node, `the function value captures the borrowed function value ${local.name}`);
       }
-      if (changedOutside(symbol, fnNode)) {
+      // A shared collection changed in place is the one the closure holds.
+      if (changedOutside(symbol, fnNode, sharedCollectionOf(local.type) ? id => isWriteSite(id, local) : isChange)) {
         fail(node, `${local.name} changes after the function value that captures it is made; this is unsupported`);
       }
       const declaration = symbol.valueDeclaration;
@@ -8440,7 +8447,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // Whether a local is assigned, updated or changed in place outside `fnNode` after it starts
   // (or anywhere in a loop that contains it).
-  function changedOutside(symbol, fnNode) {
+  function changedOutside(symbol, fnNode, changes = isChange) {
     let found = false;
     const loops = [];
     for (let parent = fnNode.parent; parent && parent !== currentFunction; parent = parent.parent) {
@@ -8448,7 +8455,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     (function scan(node) {
       if (found || node === fnNode) return;
-      if (ts.isIdentifier(node) && referenced(node) === symbol && isChange(node)
+      if (ts.isIdentifier(node) && referenced(node) === symbol && changes(node)
           && (node.pos >= fnNode.end || loops.some(loop => node.pos >= loop.pos && node.end <= loop.end))) found = true;
       ts.forEachChild(node, scan);
     })(currentFunction);
@@ -8565,6 +8572,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
       // A package kept as JavaScript may keep a callback and call it later: it owns what it
       // captures, sharing the locals it changes as cells.
+      if (ts.isCallExpression(parent) && host.storesCallback(parent)) return 'owned';
       return interop.isInteropCall(parent) ? 'kept' : 'argument';
     }
     const name = ts.isFunctionDeclaration(fnNode) ? fnNode.name
@@ -8578,7 +8586,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let use = child;
         while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
         const outer = use.parent;
-        if (!((ts.isCallExpression(outer) || ts.isNewExpression(outer)) && (outer.expression === use || outer.arguments?.includes(use)))) {
+        // A closure that refers to itself holds itself as a function value.
+        if (!((ts.isCallExpression(outer) || ts.isNewExpression(outer)) && (outer.expression === use || outer.arguments?.includes(use)))
+            || ts.isCallExpression(outer) && host.storesCallback(outer) || child.pos >= fnNode.pos && child.end <= fnNode.end) {
           owned = true;
         }
       }
@@ -9158,6 +9168,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type, ir };
   }
 
+  // `let f: () => void = () => {}`: a local that takes other functions later holds owned
+  // function values (a cell when closures assign or read it).
+  function functionLet(nameNode, fnNode, locals) {
+    rejectThis(fnNode);
+    const declared = valueType(checker.getTypeAtLocation(nameNode));
+    const type = declared && fnOf(declared) && toFunc(declared);
+    if (!type) fail(nameNode, 'a local holding a function needs an owned signature: ' + typeName(checker.getTypeAtLocation(nameNode)));
+    const value = ownedFunction(closureExpression(fnNode, locals, declared), type, fnNode);
+    if (isCell(checker.getSymbolAtLocation(nameNode))) {
+      const local = bindLocal(nameNode, { type, mutable: false, cell: true }, locals);
+      return [{ kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false, value: { kind: 'cellnew', value } }];
+    }
+    const changes = reassigned(nameNode);
+    const local = bindLocal(nameNode, { type, mutable: changes }, locals);
+    return [{ kind: 'let', name: local.name, type, mutable: changes, value }];
+  }
+
   // `const f = (x) => ...` or a nested `function f(x) {...}`: a local closure. It cannot call
   // itself, and while it can still be called (up to its last use, or the end of a loop that
   // calls it) the locals it changes are not used elsewhere and the locals it reads do not change.
@@ -9168,8 +9195,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declared = valueType(checker.getTypeAtLocation(nameNode));
       const type = declared && fnOf(declared) && toFunc(declared);
       if (!type) fail(nameNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(nameNode)));
-      const value = closureExpression(fnNode, locals, declared);
+      const symbol = checker.getSymbolAtLocation(nameNode);
+      let recursive = false;
+      (function scan(node) {
+        if (ts.isIdentifier(node) && node !== nameNode && referenced(node) === symbol) recursive = true;
+        if (!recursive) ts.forEachChild(node, scan);
+      })(fnNode.body);
+      // A closure that refers to itself reads its own function value inside its body.
+      const inner = recursive ? new Map(locals) : locals;
+      const self = recursive && bindLocal(nameNode, { type, mutable: false }, inner);
+      const value = closureExpression(fnNode, inner, declared);
+      if (self) value.ir.body.unshift({ kind: 'let', name: self.name, type, mutable: false, value: { kind: 'funcself', type } });
       const ir = ownedFunction(value, type, fnNode);
+      if (recursive) {
+        if (ir.kind !== 'func') fail(fnNode, 'a function value that refers to itself must be a plain closure');
+        ir.recursive = true;
+      }
       const binding = bindLocal(nameNode, { type, mutable: false }, locals);
       return { kind: 'let', name: binding.name, type, mutable: false, value: ir };
     }
@@ -11621,10 +11662,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function condition(node, locals) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
-    // A global the target does not have (see `hostTypeof`) tests false; a host API, true.
+    // A global the target does not have (see `hostTypeof`) tests false; a host function or
+    // object, true. A host value (`signal.aborted`) is tested.
     const hosted = hostTypeof(node);
     if (hosted === 'undefined') return { type: 'bool', ir: FALSE };
-    if (hosted || host.truthy(node)) return { type: 'bool', ir: TRUE };
+    if (hosted === 'function' || hosted === 'object' || host.truthy(node)) return { type: 'bool', ir: TRUE };
     const typeofIr = typeofTest(node, locals);
     if (typeofIr) return typeofIr;
     if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
@@ -12594,7 +12636,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const initializer = stripParens(decl.initializer);
       if (ts.isIdentifier(decl.name) && (isFunctionValue(initializer))) {
-        if (mutable) fail(decl, 'a local holding a function must be const');
+        if (mutable) return functionLet(decl.name, initializer, locals);
         return localClosure(decl.name, initializer, locals);
       }
       if (!mutable && ts.isIdentifier(decl.name) && isEncoder(decl.initializer)) {
@@ -18340,7 +18382,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const kind = numericTyped(type) && typedOf(type);
     if (kind) {
-      const expected = { u8: '[object Uint8Array]', i8: '[object Int8Array]', u16: '[object Uint16Array]',
+      const expected = { u8: '[object Uint8Array]', u8c: '[object Uint8ClampedArray]', i8: '[object Int8Array]', u16: '[object Uint16Array]',
         i16: '[object Int16Array]', u32: '[object Uint32Array]', i32: '[object Int32Array]',
         f16: '[object Float16Array]', f32: '[object Float32Array]', f64: '[object Float64Array]' }[kind];
       if (tag !== expected || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength) return undefined;

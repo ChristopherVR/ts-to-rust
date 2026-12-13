@@ -68,7 +68,7 @@ export function createCanvas(env) {
   const isPath = node => ownerOf(node) === 'Path2D';
   const typeOf = owner => owner === 'Path2D' ? 'host<path2d>' : owner === 'CanvasGradient' ? 'host<gradient>'
     : owner === 'ImageData' ? 'host<imagedata>' : CONTEXTS.has(owner) ? 'host<context2d>' : 'host<canvas>';
-  // `imageData.data`, whose Uint8ClampedArray is not a value in compiled code.
+  // `imageData.data`, which compiled code reads only through `set` and `new Uint8Array(...)`.
   const isImageBytes = node => ts.isPropertyAccessExpression(node) && node.name.text === 'data'
     && ownerOf(node.expression) === 'ImageData';
   const isMeasure = node => ts.isCallExpression(node) && ts.isPropertyAccessExpression(strip(node.expression))
@@ -175,7 +175,10 @@ export function createCanvas(env) {
       // A clamped copy of bytes is the bytes.
       if (ts.isNewExpression(source) && ts.isIdentifier(source.expression) && source.expression.text === 'Uint8ClampedArray'
           && source.arguments?.length === 1) source = source.arguments[0];
-      const bytes = lower(source, locals, 'bytes', 'the pixels');
+      // A Uint8ClampedArray's bytes are the pixels as they are.
+      const clamped = ctx.expression(strip(source), locals);
+      const bytes = clamped.type === 'typed<u8c>' ? { kind: 'byteview', input: clamped.ir }
+        : lower(source, locals, 'bytes', 'the pixels');
       const offset = args[1] ? lower(args[1], locals, 'f64', 'the offset') : literal(0);
       return host('imageData.set', [image, bytes, offset], 'void');
     }
@@ -354,5 +357,9 @@ export function createCanvas(env) {
     fail(left, `${owner}.${name} cannot be set in compiled code`);
   }
 
-  return { expression, assignment };
+  // `imageData.data.set(...)`, which changes the ImageData rather than a typed array local.
+  const isPixelWrite = node => ts.isCallExpression(node) && ts.isPropertyAccessExpression(strip(node.expression))
+    && isImageBytes(strip(strip(node.expression).expression));
+
+  return { expression, assignment, isPixelWrite };
 }

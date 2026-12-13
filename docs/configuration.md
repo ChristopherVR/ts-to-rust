@@ -43,7 +43,7 @@ Package names must be exact names (`name` or `@scope/name`), not import subpaths
 
 ```text
 node bin/ts-to-rust.mjs project --project tsconfig.json [--project ...] --report report.json
-  [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...
+  [--root dir --inventory sources.json] [--emitter path] [--allow-package name]... [--target node|browser]
 ```
 
 | Flag | Value | Repeatable | Meaning |
@@ -54,6 +54,7 @@ node bin/ts-to-rust.mjs project --project tsconfig.json [--project ...] --report
 | `--inventory` | JSON file | no | A JSON array of repository-relative tracked source paths. Requires `--root`. |
 | `--emitter` | path | no | Prebuilt `ts-to-rust-emit`. |
 | `--allow-package` | exact package name | yes | As for conversion. |
+| `--target` | `node` or `browser` | no | As for conversion. |
 | `--help` | | | Print usage. |
 
 Exit status 0 means the audit passed; 1 means it was blocked or an operational error occurred. See [Project audit](project-audit.md).

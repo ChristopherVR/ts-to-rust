@@ -934,14 +934,19 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the function value helper");
             }
             // Without classes no closure captures objects: the environment is empty.
-            let (environment, copy) = if self.class_order.is_empty() {
-                ("()", "()")
+            let (environment, copy, default) = if self.class_order.is_empty() {
+                ("()", "()", "()")
             } else {
-                ("super::__tsr_object::Env", "self.1.clone()")
+                (
+                    "super::__tsr_object::Env",
+                    "self.1.clone()",
+                    "::core::default::Default::default()",
+                )
             };
             self.output.borrow_mut().push_str(
                 &FUNC_MODULE
                     .replace("__TSR_ENV_CLONE", copy)
+                    .replace("__TSR_ENV_DEFAULT", default)
                     .replace("__TSR_ENV", environment),
             );
         }
@@ -5674,6 +5679,7 @@ impl<'m> Emitter<'m> {
     fn typed_conversion(&self, kind: crate::types::Typed, value: &str) -> String {
         let (fragment, method) = match kind {
             crate::types::Typed::U8 | crate::types::Typed::View => ("typed_u8", "to_u8"),
+            crate::types::Typed::U8Clamped => ("typed_u8_clamped", "to_u8_clamped"),
             crate::types::Typed::I8 => ("typed_i8", "to_i8"),
             crate::types::Typed::U16 => ("typed_u16", "to_u16"),
             crate::types::Typed::I16 => ("typed_i16", "to_i16"),
@@ -7639,10 +7645,27 @@ impl<'m> Emitter<'m> {
                 ty,
                 value,
                 identity,
-            } => (
-                *ty,
-                self.func_value(*ty, value, identity.as_deref(), scope)?,
-            ),
+                recursive,
+            } => {
+                let made = self.func_value(*ty, value, identity.as_deref(), scope)?;
+                if *recursive {
+                    // The closure reads itself from a slot filled once it is made.
+                    (
+                        *ty,
+                        format!(
+                            "{{ let __tsr_self = <{ty}>::slot(); let __tsr_slot = ::std::sync::Arc::clone(&__tsr_self); {made}.fill(&__tsr_slot) }}"
+                        ),
+                    )
+                } else {
+                    (*ty, made)
+                }
+            }
+            Expr::FuncSelf { ty } => {
+                if ty.func_signature().is_none() {
+                    return invalid("funcself reads an owned function value");
+                }
+                (*ty, format!("<{ty}>::from_slot(&__tsr_self)"))
+            }
             Expr::CallFunc {
                 callee,
                 args,
@@ -8006,7 +8029,11 @@ impl<'m> Emitter<'m> {
                 let ty = self.expression_type(input, scope)?;
                 if !matches!(
                     ty.typed(),
-                    Some(crate::types::Typed::U8 | crate::types::Typed::View)
+                    Some(
+                        crate::types::Typed::U8
+                            | crate::types::Typed::U8Clamped
+                            | crate::types::Typed::View
+                    )
                 ) {
                     return invalid(format!("a byte view requires owned bytes, got {ty}"));
                 }
@@ -9614,6 +9641,25 @@ pub mod __tsr_func {
     impl<F: ?Sized> Func<F> {
         pub fn identity(&self) -> usize {
             if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
+        }
+
+        /// The slot a closure that refers to itself reads its function value from, holding a
+        /// weak reference so the function value does not keep itself alive.
+        pub fn slot() -> ::std::sync::Arc<::std::sync::OnceLock<::std::sync::Weak<F>>> {
+            ::std::sync::Arc::new(::std::sync::OnceLock::new())
+        }
+
+        /// Fills `slot` with this function value, once it is made.
+        pub fn fill(self, slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
+            let _ = slot.set(::std::sync::Arc::downgrade(&self.0));
+            self
+        }
+
+        /// The function value from its slot, read by its own closure (which runs only while it
+        /// is alive).
+        pub fn from_slot(slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
+            let function = slot.get().and_then(::std::sync::Weak::upgrade).expect(\"a function value runs while it is alive\");
+            Self(function, __TSR_ENV_DEFAULT, 0)
         }
     }
 

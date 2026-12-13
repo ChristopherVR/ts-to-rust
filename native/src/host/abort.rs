@@ -4,8 +4,9 @@
 /// A signal is a shared handle (an `AbortController` and its `signal` are one state). Aborting
 /// stores the first reason, defaulting to a `DOMException` named `AbortError`; `AbortSignal.timeout`
 /// aborts with a `TimeoutError` from a timer that, as in Node.js, does not keep the event loop
-/// running. Event listeners are not provided to programs; host operations (`fetch`) watch a
-/// signal with `on_abort`. Std only.
+/// running. Host operations (`fetch`) watch a signal with `on_abort`; a program's `abort` event
+/// listeners (`addEventListener('abort', ...)`) run after them, in the order they were added.
+/// Std only.
 pub mod __tsr_host_abort {
     #![allow(dead_code)]
 
@@ -24,6 +25,62 @@ pub mod __tsr_host_abort {
         dependents: Mutex<Vec<Weak<State>>>,
         /// Host operations to stop when the signal aborts (see `on_abort`).
         listeners: Listeners,
+        /// The program's `abort` event listeners, by function identity.
+        events: Events,
+    }
+
+    /// An `abort` event listener: its function's identity, whether it is removed when it runs
+    /// (`once`), and the call.
+    type EventListener = (usize, bool, Arc<dyn Fn() + Send + Sync>);
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<EventListener>>);
+
+    impl ::core::fmt::Debug for Events {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("Events")
+        }
+    }
+
+    fn events(state: &State) -> ::std::sync::MutexGuard<'_, Vec<EventListener>> {
+        state
+            .events
+            .0
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    /// Fires the `abort` event: each listener registered when it fires, unless an earlier one
+    /// removed it.
+    fn fire(state: &State) {
+        let registered: Vec<usize> = events(state).iter().map(|listener| listener.0).collect();
+        for identity in registered {
+            let call = {
+                let mut listeners = events(state);
+                let Some(at) = listeners.iter().position(|listener| listener.0 == identity) else {
+                    continue;
+                };
+                let call = listeners[at].2.clone();
+                if listeners[at].1 {
+                    listeners.remove(at);
+                }
+                call
+            };
+            call();
+        }
+    }
+
+    /// Adds an `abort` listener (a function already added is not added again).
+    pub fn listen(signal: &AbortSignal, identity: usize, once: bool, call: Arc<dyn Fn() + Send + Sync>) {
+        let mut listeners = events(&signal.0);
+        if !listeners.iter().any(|listener| listener.0 == identity) {
+            listeners.push((identity, once, call));
+        }
+    }
+
+    /// Removes an `abort` listener by its function's identity.
+    pub fn unlisten(signal: &AbortSignal, identity: usize) {
+        events(&signal.0).retain(|listener| listener.0 != identity);
     }
 
     type Listener = Box<dyn FnOnce(Error) + Send>;
@@ -93,10 +150,16 @@ pub mod __tsr_host_abort {
                 .drain(..)
                 .filter_map(|weak| weak.upgrade())
                 .collect();
-            for target in targets {
-                if target.reason.set(reason.clone()).is_ok() {
-                    notify(&target, &reason);
-                }
+            // As the DOM's signal abort: the dependent signals take the reason first, then the
+            // events fire, the source's before its dependents'.
+            let aborted: Vec<Arc<State>> = targets
+                .into_iter()
+                .filter(|target| target.reason.set(reason.clone()).is_ok())
+                .collect();
+            fire(&signal.0);
+            for target in aborted {
+                notify(&target, &reason);
+                fire(&target);
             }
         }
     }
@@ -212,6 +275,38 @@ pub mod __tsr_host_abort {
         abort_reason(controller.clone(), reason);
         signal(controller)
     }
+
+    // @helper host_abort_events
+    /// `signal.addEventListener('abort', listener, { once })` (also of a signal that may be
+    /// `undefined`, with `?.`). An error the listener throws is reported as uncaught, as
+    /// Node.js reports an error thrown by an event listener.
+    pub fn add_listener(
+        signal: Option<AbortSignal>,
+        listener: super::__tsr_func::Func<dyn Fn() -> Result<(), Error> + Send + Sync>,
+        once: bool,
+    ) {
+        let Some(signal) = signal else {
+            return;
+        };
+        let identity = listener.identity();
+        let call = move || {
+            if let Err(error) = (listener.0)() {
+                super::__tsr_async::queue_microtask(move || Err(error));
+            }
+        };
+        listen(&signal, identity, once, Arc::new(call));
+    }
+
+    /// `signal.removeEventListener('abort', listener)`.
+    pub fn remove_listener(
+        signal: Option<AbortSignal>,
+        listener: super::__tsr_func::Func<dyn Fn() -> Result<(), Error> + Send + Sync>,
+    ) {
+        if let Some(signal) = signal {
+            unlisten(&signal, listener.identity());
+        }
+    }
+    // @end-helper
 
     // @helper host_abort_timeout
     /// `AbortSignal.timeout(delay)`: a signal that aborts after `delay` milliseconds (an

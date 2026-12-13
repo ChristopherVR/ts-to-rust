@@ -605,9 +605,17 @@ export function createPromiseLowering(ctx) {
   }
 
   // `new Promise((resolve, reject) => { ... })`: the executor runs at once.
-  function newPromise(node, locals) {
+  // `new Promise<never>(...)` (through parentheses): the expression, or undefined.
+  function neverPromise(node) {
+    const bare = ctx.stripParens(node);
+    if (!ts.isNewExpression(bare) || !isPromiseGlobal(bare.expression)) return undefined;
+    const awaited = checker.getAwaitedType(ctx.typeAt(bare));
+    return awaited && awaited.flags & ts.TypeFlags.Never ? bare : undefined;
+  }
+
+  function newPromise(node, locals, as) {
     const [executor, ...rest] = node.arguments ?? [];
-    const type = discardedPromise(node, executor) || valueType(ctx.typeAt(node));
+    const type = as ?? (discardedPromise(node, executor) || valueType(ctx.typeAt(node)));
     if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     if (!executor || rest.length) fail(node, 'new Promise takes one executor function');
     const fnNode = plainFunction(executor, 'a Promise executor');
@@ -1001,6 +1009,9 @@ export function createPromiseLowering(ctx) {
       let input;
       if (ts.isArrayLiteralExpression(literal) && !literal.elements.some(ts.isSpreadElement)) {
         const items = literal.elements.map(item => {
+          // A `new Promise<never>(...)` only rejects: it is a promise of the element type.
+          const never = neverPromise(item);
+          if (never) return newPromise(never, locals, `promise<${element}>`).ir;
           const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true, element) : ctx.expression(item, locals);
           if (!value) fail(item, 'unsupported thenable');
           if (value.type === `promise<${element}>`) return value.ir;

@@ -246,6 +246,8 @@ impl Host {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Typed {
     U8,
+    /// `Uint8ClampedArray`: bytes, stored clamped and rounded (ties to even).
+    U8Clamped,
     I8,
     U16,
     I16,
@@ -265,7 +267,7 @@ impl Typed {
     /// The Rust element type.
     pub(crate) fn rust(self) -> &'static str {
         match self {
-            Self::U8 | Self::View => "u8",
+            Self::U8 | Self::U8Clamped | Self::View => "u8",
             Self::I8 => "i8",
             Self::U16 => "u16",
             Self::I16 => "i16",
@@ -1152,6 +1154,7 @@ impl Scalar {
             "match" => Self::intern(Def::Match),
             "bigint" => Self::intern(Def::BigInt),
             "typed<u8>" => Self::typed_of(Typed::U8),
+            "typed<u8c>" => Self::typed_of(Typed::U8Clamped),
             "typed<i8>" => Self::typed_of(Typed::I8),
             "typed<u16>" => Self::typed_of(Typed::U16),
             "typed<i16>" => Self::typed_of(Typed::I16),

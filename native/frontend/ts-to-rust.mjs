@@ -4699,7 +4699,8 @@ function createCanvas(env) {
       const image = lower(strip3(target.expression).expression, locals, "host<imagedata>", "the ImageData");
       let source = strip3(args[0]);
       if (typescript_default.isNewExpression(source) && typescript_default.isIdentifier(source.expression) && source.expression.text === "Uint8ClampedArray" && source.arguments?.length === 1) source = source.arguments[0];
-      const bytes = lower(source, locals, "bytes", "the pixels");
+      const clamped = ctx.expression(strip3(source), locals);
+      const bytes = clamped.type === "typed<u8c>" ? { kind: "byteview", input: clamped.ir } : lower(source, locals, "bytes", "the pixels");
       const offset = args[1] ? lower(args[1], locals, "f64", "the offset") : literal(0);
       return host("imageData.set", [image, bytes, offset], "void");
     }
@@ -4888,7 +4889,8 @@ function createCanvas(env) {
     }
     fail3(left, `${owner}.${name} cannot be set in compiled code`);
   }
-  return { expression, assignment: assignment2 };
+  const isPixelWrite = (node) => typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(strip3(node.expression)) && isImageBytes(strip3(strip3(node.expression).expression));
+  return { expression, assignment: assignment2, isPixelWrite };
 }
 
 // src/host.mjs
@@ -4920,7 +4922,12 @@ var HOST_TYPES = new Map([
   } }],
   ["CryptoKey", { type: "host<cryptokey>", members: {} }],
   ["AbortController", { type: "host<abortcontroller>", members: { signal: "object", abort: "function" } }],
-  ["AbortSignal", { type: "host<abortsignal>", members: { aborted: "boolean", throwIfAborted: "function" } }],
+  ["AbortSignal", { type: "host<abortsignal>", members: {
+    aborted: "boolean",
+    throwIfAborted: "function",
+    addEventListener: "function",
+    removeEventListener: "function"
+  } }],
   // Only `performance.now()` (see `expression`); the object is not a value.
   ["Performance", { members: { now: "function" } }],
   // Node.js's `process`: its members are read where they are used (see `processExpression`).
@@ -5145,7 +5152,7 @@ function createHost(ctx) {
   const strip3 = (node) => ctx.stripAssertions(node);
   const globals = ctx.browser ? new Map([...HOST_GLOBALS, ...BROWSER_GLOBALS]) : HOST_GLOBALS;
   const browserOnly = (name) => !ctx.browser && (name === "Document" || name === "Window");
-  const libraryDeclared = (symbol) => Boolean(symbol?.declarations?.length) && symbol.declarations.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isOwnDeclarationFile(decl.getSourceFile()));
+  const libraryDeclared = (symbol) => Boolean(symbol?.declarations?.length) && symbol.declarations.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isOwnDeclarationFile(decl.getSourceFile())) || Boolean(symbol?.declarations?.some((decl) => isDefaultLibrary(decl.getSourceFile()))) && symbol.declarations.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isNodeDeclarationFile(decl.getSourceFile()));
   function hostInterface(type) {
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
     if (NODE_DECLARED.has(symbol?.name) && symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isNodeDeclarationFile(decl.getSourceFile()) || isUndiciDeclarationFile(decl.getSourceFile()))) return symbol.name;
@@ -5211,7 +5218,7 @@ function createHost(ctx) {
       const owner = definedInterfaceAt(node.expression);
       if (browserOnly(owner)) return void 0;
       if (owner === "Blob" && ["type", "size"].includes(node.name.text)) return void 0;
-      if (owner && HOST_TYPES.get(owner).members[node.name.text]) return true;
+      if (owner && ["function", "object"].includes(HOST_TYPES.get(owner).members[node.name.text])) return true;
     }
     return void 0;
   }
@@ -5876,9 +5883,45 @@ function createHost(ctx) {
     if (signal.optional && !node.questionDotToken) fail3(node, "an optional signal needs ?.reason");
     return host(signal.optional ? "signalReasonOptional" : "signalReason", [signal.ir], "error").ir;
   }
+  function abortListener(node, locals) {
+    const bare = strip3(node);
+    const value = typescript_default.isArrowFunction(bare) || typescript_default.isFunctionExpression(bare) ? ctx.closure(bare, locals, "fn<void>") : ctx.expression(bare, locals);
+    if (value.type === "func<void>") return value.ir;
+    if (value.type !== "fn<void>") fail3(node, `an abort listener takes no arguments and returns nothing, got ${value.type}`);
+    return ctx.ownedFunction(value, "func<void>", node);
+  }
+  function listenerCall(node, target, locals) {
+    const method = target.name.text;
+    const args = node.arguments;
+    if (args.some(typescript_default.isSpreadElement) || args.length < 2 || args.length > 3) {
+      fail3(node, `${method} takes an event type, a listener and options`);
+    }
+    const kind = strip3(args[0]);
+    if (!typescript_default.isStringLiteralLike(kind) || kind.text !== "abort") fail3(args[0], "an AbortSignal's event listeners are for 'abort'");
+    const signal = maybeSignal(target.expression, locals);
+    if (signal.optional && !target.questionDotToken) fail3(target, "an optional signal needs ?.");
+    const receiver = signal.optional ? signal.ir : { kind: "some", value: signal.ir };
+    const listener = abortListener(args[1], locals);
+    let once = { kind: "literal", type: "bool", value: "false" };
+    if (args[2]) {
+      const options = strip3(args[2]);
+      if (options.kind === K3.FalseKeyword) {
+      } else {
+        const properties2 = literalProperties(options, `${method} options`, method === "addEventListener" ? ["once", "capture"] : ["capture"]);
+        if (!properties2) fail3(args[2], `${method} options must be an object literal or false`);
+        const capture = properties2.get("capture");
+        if (capture && strip3(capture).kind !== K3.FalseKeyword) fail3(capture, "capture listeners are unsupported (a signal has no event path)");
+        if (properties2.has("once")) once = lower(properties2.get("once"), locals, "bool", "once");
+      }
+    }
+    if (method === "addEventListener") return host("abort.addListener", [receiver, listener, once], "void");
+    return host("abort.removeListener", [receiver, listener], "void");
+  }
+  const storesCallback = (call) => typescript_default.isPropertyAccessExpression(call.expression) && ["addEventListener", "removeEventListener"].includes(call.expression.name.text) && interfaceAt(call.expression.expression) === "AbortSignal";
   function optionalCall(node, locals) {
     if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
     const target = node.expression;
+    if (target.questionDotToken && ["addEventListener", "removeEventListener"].includes(target.name.text) && interfaceAt(target.expression) === "AbortSignal") return listenerCall(node, target, locals);
     if (!target.questionDotToken || target.name.text !== "throwIfAborted" || node.arguments.length || interfaceAt(target.expression) !== "AbortSignal") return void 0;
     const signal = maybeSignal(target.expression, locals);
     return host(signal.optional ? "throwIfAbortedOptional" : "throwIfAborted", [signal.ir], "void");
@@ -6497,6 +6540,9 @@ function createHost(ctx) {
       if (node.arguments.length !== 1 || typescript_default.isSpreadElement(node.arguments[0])) fail3(node, "abort takes one optional reason");
       return host("abortReason", [controller, ctx.errorValue(node.arguments[0], locals)], "void");
     }
+    if (owner === "AbortSignal" && (method === "addEventListener" || method === "removeEventListener")) {
+      return listenerCall(node, target, locals);
+    }
     if (owner === "AbortSignal" && method === "throwIfAborted" && !node.arguments.length) {
       return host("throwIfAborted", [lower(target.expression, locals, "host<abortsignal>", "the signal")], "void");
     }
@@ -6885,11 +6931,12 @@ function createHost(ctx) {
     }) && parts.length > 0;
   }
   function update(node, locals, changeableLocal) {
+    if (ctx.browser && canvas.isPixelWrite(node)) return [{ kind: "expr", value: canvas.expression(node, locals).ir }];
     const array = randomFillTarget(node);
     if (!array) return void 0;
     const target = changeableLocal(array, "getRandomValues", locals);
-    if (!target || !["typed<u8>", "typed<u32>", "typed<i32>"].includes(target.local.type)) {
-      fail3(array, "getRandomValues fills a local Uint8Array, Uint32Array or Int32Array (or a parameter the function changes)");
+    if (!target || !["typed<u8>", "typed<u8c>", "typed<u32>", "typed<i32>"].includes(target.local.type)) {
+      fail3(array, "getRandomValues fills a local Uint8Array, Uint8ClampedArray, Uint32Array or Int32Array (or a parameter the function changes)");
     }
     const crypto = lower(node.expression.expression, locals, "host<crypto>", "the crypto object");
     return [{ kind: "hostupdate", op: "getRandomValues", name: target.local.name, args: [crypto] }];
@@ -6933,7 +6980,7 @@ function createHost(ctx) {
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()) || isDefaultLibrary(decl.getSourceFile()));
   };
-  return { isAbsentGlobal, coerce: coerceFetch, assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
 
 // src/infer.mjs
@@ -23303,9 +23350,15 @@ function createPromiseLowering(ctx) {
     })(fnNode.body);
     return valued ? void 0 : "promise<void>";
   }
-  function newPromise(node, locals) {
+  function neverPromise(node) {
+    const bare = ctx.stripParens(node);
+    if (!typescript_default.isNewExpression(bare) || !isPromiseGlobal(bare.expression)) return void 0;
+    const awaited = checker.getAwaitedType(ctx.typeAt(bare));
+    return awaited && awaited.flags & typescript_default.TypeFlags.Never ? bare : void 0;
+  }
+  function newPromise(node, locals, as) {
     const [executor, ...rest] = node.arguments ?? [];
-    const type = discardedPromise(node, executor) || valueType(ctx.typeAt(node));
+    const type = as ?? (discardedPromise(node, executor) || valueType(ctx.typeAt(node)));
     if (!type) fail3(node, "unsupported promise type: " + checker.typeToString(ctx.typeAt(node)));
     if (!executor || rest.length) fail3(node, "new Promise takes one executor function");
     const fnNode = plainFunction(executor, "a Promise executor");
@@ -23648,6 +23701,8 @@ function createPromiseLowering(ctx) {
       let input;
       if (typescript_default.isArrayLiteralExpression(literal) && !literal.elements.some(typescript_default.isSpreadElement)) {
         const items = literal.elements.map((item) => {
+          const never = neverPromise(item);
+          if (never) return newPromise(never, locals, `promise<${element}>`).ir;
           const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true, element) : ctx.expression(item, locals);
           if (!value) fail3(item, "unsupported thenable");
           if (value.type === `promise<${element}>`) return value.ir;
@@ -26694,7 +26749,7 @@ var UNION_ORDER = [
   ...UNION_PRIMITIVES,
   "date",
   "host<buffer>",
-  ...["u8", "i8", "u16", "i16", "u32", "i32", "f16", "f32", "f64"].map((kind) => `typed<${kind}>`)
+  ...["u8", "u8c", "i8", "u16", "i16", "u32", "i32", "f16", "f32", "f64"].map((kind) => `typed<${kind}>`)
 ];
 function splitTypes(inner) {
   const parts = [];
@@ -26768,9 +26823,10 @@ var WELL_KNOWN_KEYS = new Map([
   ["hasInstance", "@@hasInstance"],
   ...Array.from(STRING_PROTOCOLS, (name) => [name, "@@" + name])
 ]);
-var typedOf = (type) => /^typed<(u8|i8|u16|i16|u32|i32|f16|f32|f64|view)>$/u.exec(type ?? "")?.[1];
+var typedOf = (type) => /^typed<(u8|u8c|i8|u16|i16|u32|i32|f16|f32|f64|view)>$/u.exec(type ?? "")?.[1];
 var TYPED_ARRAYS = /* @__PURE__ */ new Map([
   ["Uint8Array", "u8"],
+  ["Uint8ClampedArray", "u8c"],
   ["Int8Array", "i8"],
   ["Uint16Array", "u16"],
   ["Int16Array", "i16"],
@@ -26781,7 +26837,7 @@ var TYPED_ARRAYS = /* @__PURE__ */ new Map([
   ["Float64Array", "f64"]
 ]);
 var isCollection = (type) => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
-var numericTyped = (type) => ["u8", "i8", "u16", "i16", "u32", "i32", "f16", "f32", "f64"].includes(typedOf(type));
+var numericTyped = (type) => ["u8", "u8c", "i8", "u16", "i16", "u32", "i32", "f16", "f32", "f64"].includes(typedOf(type));
 var floatTyped = (type) => ["f16", "f32", "f64"].includes(typedOf(type));
 var dictRead = (type) => definedOf(dictOf(type)) || nullishOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
 var elementRead = (type) => definedOf(elementOf(type)) || nullishOf(elementOf(type)) ? elementOf(type) : optionalOf(elementOf(type));
@@ -27409,7 +27465,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function bindLocal(node, value, locals) {
     const symbol = checker.getSymbolAtLocation(node);
-    const base = (typescript_default.isIdentifier(node) && RESERVED.has(node.text) && node.text !== "_" ? node.text + "_" : nameOf(node)) + inlineSuffix;
+    const base = (typescript_default.isIdentifier(node) && node.text === "_" ? "__tsr_underscore" : typescript_default.isIdentifier(node) && RESERVED.has(node.text) ? node.text + "_" : nameOf(node)) + inlineSuffix;
     if (!symbol || locals.has(symbol)) fail2(node, "duplicate or unresolved binding: " + base);
     const taken = (candidate) => [...symbols.values(), ...locals.values()].some((other) => other.name === candidate) || [...funcs.values()].some((other) => other.name === candidate && usesFunction(other));
     let name = base;
@@ -31156,7 +31212,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (typedOf(input.type)) {
         const length = { kind: "arraylength", input: input.ir };
-        const size = { u8: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[typedOf(input.type)];
+        const size = { u8: 1, u8c: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[typedOf(input.type)];
         return { type: "f64", ir: size === 1 ? length : { kind: "binary", op: "*", left: length, right: { kind: "literal", type: "f64", value: String(size) } } };
       }
     }
@@ -34050,7 +34106,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function checkOwnedCaptures(fnNode, captures, node) {
     for (const symbol of captures.writes) {
       const local = captures.locals?.get(symbol);
-      if (local && !local.cell) fail2(node, `the function value changes ${local.name}, which it captures; this is unsupported`);
+      if (local && !local.cell) {
+        const kind = shareableKind(local.type);
+        if (kind) failShared(node, kind, `the function value changes ${local.name}, which it captures`);
+        fail2(node, `the function value changes ${local.name}, which it captures; this is unsupported`);
+      }
     }
     for (const symbol of captures.reads) {
       const local = captures.locals?.get(symbol);
@@ -34058,7 +34118,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fnOf(definedOf(local.type) ?? local.type)) {
         fail2(node, `the function value captures the borrowed function value ${local.name}`);
       }
-      if (changedOutside(symbol, fnNode)) {
+      if (changedOutside(symbol, fnNode, sharedCollectionOf(local.type) ? (id) => isWriteSite(id, local) : isChange)) {
         fail2(node, `${local.name} changes after the function value that captures it is made; this is unsupported`);
       }
       const declaration = symbol.valueDeclaration;
@@ -34069,7 +34129,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
   }
-  function changedOutside(symbol, fnNode) {
+  function changedOutside(symbol, fnNode, changes = isChange) {
     let found = false;
     const loops = [];
     for (let parent = fnNode.parent; parent && parent !== currentFunction; parent = parent.parent) {
@@ -34077,7 +34137,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     (function scan(node) {
       if (found || node === fnNode) return;
-      if (typescript_default.isIdentifier(node) && referenced(node) === symbol && isChange(node) && (node.pos >= fnNode.end || loops.some((loop) => node.pos >= loop.pos && node.end <= loop.end))) found = true;
+      if (typescript_default.isIdentifier(node) && referenced(node) === symbol && changes(node) && (node.pos >= fnNode.end || loops.some((loop) => node.pos >= loop.pos && node.end <= loop.end))) found = true;
       typescript_default.forEachChild(node, scan);
     })(currentFunction);
     return found;
@@ -34174,6 +34234,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
     const parent = node.parent;
     if ((typescript_default.isCallExpression(parent) || typescript_default.isNewExpression(parent)) && parent.arguments?.includes(node)) {
+      if (typescript_default.isCallExpression(parent) && host.storesCallback(parent)) return "owned";
       return interop.isInteropCall(parent) ? "kept" : "argument";
     }
     const name = typescript_default.isFunctionDeclaration(fnNode) ? fnNode.name : typescript_default.isVariableDeclaration(parent) && parent.initializer === node && typescript_default.isIdentifier(parent.name) ? parent.name : void 0;
@@ -34186,7 +34247,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let use = child;
         while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isNonNullExpression(use.parent)) use = use.parent;
         const outer = use.parent;
-        if (!((typescript_default.isCallExpression(outer) || typescript_default.isNewExpression(outer)) && (outer.expression === use || outer.arguments?.includes(use)))) {
+        if (!((typescript_default.isCallExpression(outer) || typescript_default.isNewExpression(outer)) && (outer.expression === use || outer.arguments?.includes(use))) || typescript_default.isCallExpression(outer) && host.storesCallback(outer) || child.pos >= fnNode.pos && child.end <= fnNode.end) {
           owned2 = true;
         }
       }
@@ -34668,14 +34729,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     closureNodes.set(ir2, fnNode);
     return { type, ir: ir2 };
   }
+  function functionLet(nameNode, fnNode, locals) {
+    rejectThis(fnNode);
+    const declared = valueType(checker.getTypeAtLocation(nameNode));
+    const type = declared && fnOf(declared) && toFunc(declared);
+    if (!type) fail2(nameNode, "a local holding a function needs an owned signature: " + typeName(checker.getTypeAtLocation(nameNode)));
+    const value = ownedFunction(closureExpression(fnNode, locals, declared), type, fnNode);
+    if (isCell(checker.getSymbolAtLocation(nameNode))) {
+      const local2 = bindLocal(nameNode, { type, mutable: false, cell: true }, locals);
+      return [{ kind: "let", name: local2.name, type: `cell<${type}>`, mutable: false, value: { kind: "cellnew", value } }];
+    }
+    const changes = reassigned(nameNode);
+    const local = bindLocal(nameNode, { type, mutable: changes }, locals);
+    return [{ kind: "let", name: local.name, type, mutable: changes, value }];
+  }
   function localClosure(nameNode, fnNode, locals) {
     rejectThis(fnNode);
     if (closureKind(fnNode) === "owned") {
       const declared = valueType(checker.getTypeAtLocation(nameNode));
       const type2 = declared && fnOf(declared) && toFunc(declared);
       if (!type2) fail2(nameNode, "unsupported function type: " + typeName(checker.getTypeAtLocation(nameNode)));
-      const value2 = closureExpression(fnNode, locals, declared);
+      const symbol2 = checker.getSymbolAtLocation(nameNode);
+      let recursive = false;
+      (function scan(node) {
+        if (typescript_default.isIdentifier(node) && node !== nameNode && referenced(node) === symbol2) recursive = true;
+        if (!recursive) typescript_default.forEachChild(node, scan);
+      })(fnNode.body);
+      const inner = recursive ? new Map(locals) : locals;
+      const self = recursive && bindLocal(nameNode, { type: type2, mutable: false }, inner);
+      const value2 = closureExpression(fnNode, inner, declared);
+      if (self) value2.ir.body.unshift({ kind: "let", name: self.name, type: type2, mutable: false, value: { kind: "funcself", type: type2 } });
       const ir2 = ownedFunction(value2, type2, fnNode);
+      if (recursive) {
+        if (ir2.kind !== "func") fail2(fnNode, "a function value that refers to itself must be a plain closure");
+        ir2.recursive = true;
+      }
       const binding2 = bindLocal(nameNode, { type: type2, mutable: false }, locals);
       return { kind: "let", name: binding2.name, type: type2, mutable: false, value: ir2 };
     }
@@ -37029,7 +37117,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (typescript_default.isParenthesizedExpression(node)) node = node.expression;
     const hosted = hostTypeof(node);
     if (hosted === "undefined") return { type: "bool", ir: FALSE };
-    if (hosted || host.truthy(node)) return { type: "bool", ir: TRUE };
+    if (hosted === "function" || hosted === "object" || host.truthy(node)) return { type: "bool", ir: TRUE };
     const typeofIr = typeofTest(node, locals);
     if (typeofIr) return typeofIr;
     if (typescript_default.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
@@ -37847,7 +37935,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const initializer = stripParens3(decl.initializer);
       if (typescript_default.isIdentifier(decl.name) && isFunctionValue2(initializer)) {
-        if (mutable) fail2(decl, "a local holding a function must be const");
+        if (mutable) return functionLet(decl.name, initializer, locals);
         return localClosure(decl.name, initializer, locals);
       }
       if (!mutable && typescript_default.isIdentifier(decl.name) && isEncoder(decl.initializer)) {
@@ -43114,6 +43202,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (kind) {
       const expected = {
         u8: "[object Uint8Array]",
+        u8c: "[object Uint8ClampedArray]",
         i8: "[object Int8Array]",
         u16: "[object Uint16Array]",
         i16: "[object Int16Array]",
@@ -43422,7 +43511,8 @@ function importEdges(program, source) {
   }
   return edges;
 }
-function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inventory } = {}) {
+function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inventory, target = "node" } = {}) {
+  if (target !== "node" && target !== "browser") throw new Error(`--target ${target}: the target is node or browser`);
   const roots = [...new Set(configPaths.map((path) => resolve13(path)))].sort(compare);
   const base = physicalPath(root2 ?? dirname13(roots[0]));
   const stablePaths = /* @__PURE__ */ new Map();
@@ -43505,7 +43595,7 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
       } else {
         let ir;
         try {
-          ir = analyzeSource(source, program, config, { allowPackages });
+          ir = analyzeSource(source, program, config, { allowPackages, browser: target === "browser" });
         } catch (error) {
           record.status = "unsupported";
           record.diagnostic = tidy(error.message);
@@ -43604,7 +43694,7 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
 }
 
 // src/cli.mjs
-var projectUsage = "Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...";
+var projectUsage = "Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]... [--target node|browser]";
 var usage = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--virtual-clock] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs";
 var inferUsage = "Usage: ts-to-rust infer --package name [--from dir] [--report report.json] [--builtin-package builtin=package]...";
 function runCli(args) {
@@ -43640,6 +43730,7 @@ function runCli(args) {
           inventory: { type: "string" },
           emitter: { type: "string" },
           "allow-package": { type: "string", multiple: true },
+          target: { type: "string" },
           help: { type: "boolean" }
         }
       });
@@ -43651,7 +43742,7 @@ function runCli(args) {
         const report = auditProjects(
           values.project,
           (ir) => emitNative(ir, values.emitter),
-          { allowPackages: values["allow-package"], root: values.root, inventory }
+          { allowPackages: values["allow-package"], root: values.root, inventory, target: values.target }
         );
         writeAtomically(resolve14(values.report), JSON.stringify(report, null, 2) + "\n");
         if (report.status !== "passed") status2 = 1;

@@ -18,7 +18,7 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 
 ## Owned typed arrays
 
-`Uint8Array` locals, results and record fields, and `Int8Array`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array`/`Float32Array`/`Float64Array` parameters, locals, results and record fields are Rust `Vec<u8>`/`Vec<i8>`/`Vec<u16>`/`Vec<i16>`/`Vec<u32>`/`Vec<i32>`/`Vec<f32>`/`Vec<f64>`. A `Float64Array` keeps every number as it is (NaN, `-0`, infinities, subnormals); a `Float32Array` stores the nearest single-precision number (ties to even, as `Math.fround`), keeping NaN and `-0`.
+`Uint8Array` locals, results and record fields, and `Uint8ClampedArray`/`Int8Array`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array`/`Float32Array`/`Float64Array` parameters, locals, results and record fields are Rust `Vec<u8>`/`Vec<u8>`/`Vec<i8>`/`Vec<u16>`/`Vec<i16>`/`Vec<u32>`/`Vec<i32>`/`Vec<f32>`/`Vec<f64>`. A `Uint8ClampedArray` stores a number clamped to 0 to 255 and rounded to the nearest integer, ties to even (NaN is 0). A `Float64Array` keeps every number as it is (NaN, `-0`, infinities, subnormals); a `Float32Array` stores the nearest single-precision number (ties to even, as `Math.fround`), keeping NaN and `-0`.
 
 `Float16Array` uses `Vec<f32>` with every element rounded directly from a JavaScript number to binary16 on assignment. Rust can represent each resulting value exactly in an `f32`. JavaScript `byteLength` counts two bytes per element. A Rust caller supplying an array should pass binary16-rounded values. Include `esnext.float16` in the TypeScript libraries for this type and the corresponding DataView methods.
 

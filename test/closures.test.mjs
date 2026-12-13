@@ -231,7 +231,6 @@ test('function values fail closed where Rust would differ from JavaScript', t =>
   for (const [source, message] of [
     ['export function entry(): number { const g = function (this: { x: number }) { return this.x; }; return 1; }', /`this` is unsupported/u],
     [apply + 'export function entry(): number { return apply(1, function () { return arguments.length; }); }', /`arguments` is unsupported/u],
-    ['export function entry(n: number): number { const g = (k: number): number => k > 0 ? g(k - 1) : 0; return g(n); }', /recursion/u],
     [apply + 'export function entry(): number { let n = 0; return apply(n, () => n++); }', /another argument that uses it/u],
     ['function run(f: (x?: number) => number): number { return f(); }\nexport function entry(): number { return run((...xs) => xs.length); }', /cannot gather an optional parameter/u],
     ['function id<T>(x: T): T { return x; }\nfunction run(f: (x: number) => number): number { return f(1); }\nexport function entry(): number { return run(id); }', /generic function cannot be used as a value/u],

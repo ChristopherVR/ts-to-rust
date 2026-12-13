@@ -126,6 +126,11 @@ fn optional_signal() -> Scalar {
     Scalar::optional(abort_signal()).expect("an optional signal")
 }
 
+/// An `abort` event listener.
+fn abort_listener() -> Scalar {
+    Scalar::func(vec![], Scalar::Void).expect("an abort listener")
+}
+
 fn signals() -> Scalar {
     Scalar::array(abort_signal()).expect("an array of abort signals")
 }
@@ -1231,6 +1236,24 @@ const OPS: &[Op] = &[
         None,
         [Value(optional_signal)],
         Returns::Type(optional_bool),
+        false
+    ),
+    op!(
+        "abort.addListener",
+        ABORT,
+        "add_listener",
+        Some("host_abort_events"),
+        [Value(optional_signal), Value(abort_listener), Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "abort.removeListener",
+        ABORT,
+        "remove_listener",
+        Some("host_abort_events"),
+        [Value(optional_signal), Value(abort_listener)],
+        Returns::Type(void),
         false
     ),
     op!(
@@ -3287,7 +3310,10 @@ impl Emitter<'_> {
             Returns::Argument(index) => {
                 let ty = self.expression_type(&args[index], scope)?;
                 if name == "getRandomValues"
-                    && !matches!(ty.typed(), Some(Typed::U8 | Typed::U32 | Typed::I32))
+                    && !matches!(
+                        ty.typed(),
+                        Some(Typed::U8 | Typed::U8Clamped | Typed::U32 | Typed::I32)
+                    )
                 {
                     return invalid("getRandomValues fills an integer typed array");
                 }
@@ -3416,7 +3442,10 @@ impl Emitter<'_> {
         self.host_module(module)?;
         self.require_helpers(&["host_random"]);
         let (emitted, ty) = self.mutable_sequence(name, scope, op)?;
-        if !matches!(ty.typed(), Some(Typed::U8 | Typed::U32 | Typed::I32)) {
+        if !matches!(
+            ty.typed(),
+            Some(Typed::U8 | Typed::U8Clamped | Typed::U32 | Typed::I32)
+        ) {
             return invalid("getRandomValues fills an integer typed array");
         }
         let mut rendered = Vec::new();

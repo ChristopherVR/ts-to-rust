@@ -1882,6 +1882,15 @@ pub(crate) enum Expr {
         /// A signature adapter captures this owned function and keeps its identity.
         #[serde(default)]
         identity: Option<String>,
+        /// The closure refers to itself (`const f = () => { ... f ... }`): its body reads the
+        /// function value with `funcself`, through a weak reference that does not keep it alive.
+        #[serde(default)]
+        recursive: bool,
+    },
+    /// The owned function value whose closure body this is (see `Func::recursive`).
+    FuncSelf {
+        #[serde(rename = "type")]
+        ty: Scalar,
     },
     /// A call of an owned function value. It can fail like any JavaScript function.
     CallFunc {

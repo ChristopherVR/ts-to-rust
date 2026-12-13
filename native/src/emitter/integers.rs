@@ -1050,7 +1050,7 @@ impl Env for ScopeEnv<'_, '_> {
             .ok()
             .and_then(Scalar::typed)
         {
-            Some(Typed::U8 | Typed::View) => BYTE,
+            Some(Typed::U8 | Typed::U8Clamped | Typed::View) => BYTE,
             Some(Typed::I8) => Range { lo: -128, hi: 127 },
             Some(Typed::U16) => Range { lo: 0, hi: 65535 },
             Some(Typed::I16) => Range {
@@ -1415,7 +1415,9 @@ impl Emitter<'_> {
             crate::types::Typed::I16 => "i16",
             crate::types::Typed::U32 => "u32",
             crate::types::Typed::I32 => "i32",
+            // A clamped store of an integer is not its low byte.
             crate::types::Typed::View
+            | crate::types::Typed::U8Clamped
             | crate::types::Typed::F16
             | crate::types::Typed::F32
             | crate::types::Typed::F64 => {

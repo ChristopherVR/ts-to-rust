@@ -3928,6 +3928,25 @@ pub mod __tsr_func {
         pub fn identity(&self) -> usize {
             if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
         }
+
+        /// The slot a closure that refers to itself reads its function value from, holding a
+        /// weak reference so the function value does not keep itself alive.
+        pub fn slot() -> ::std::sync::Arc<::std::sync::OnceLock<::std::sync::Weak<F>>> {
+            ::std::sync::Arc::new(::std::sync::OnceLock::new())
+        }
+
+        /// Fills `slot` with this function value, once it is made.
+        pub fn fill(self, slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
+            let _ = slot.set(::std::sync::Arc::downgrade(&self.0));
+            self
+        }
+
+        /// The function value from its slot, read by its own closure (which runs only while it
+        /// is alive).
+        pub fn from_slot(slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
+            let function = slot.get().and_then(::std::sync::Weak::upgrade).expect("a function value runs while it is alive");
+            Self(function, ::core::default::Default::default(), 0)
+        }
     }
 
     impl<F: ?Sized> Clone for Func<F> {

@@ -75,3 +75,28 @@ export function main(): string {
 test('callbacks over arrays of Uint8Array match JavaScript', async t => {
   await compareStrings(t, BYTE_CALLBACKS, ['main']);
 });
+
+// Uint8ClampedArray stores ToUint8Clamp of each number: NaN is 0, the value clamps to 0..255
+// and rounds to the nearest integer, ties to even.
+test('Uint8ClampedArray clamps and rounds ties to even, as JavaScript does', async t => {
+  await compareStrings(t, `
+export function clamped(): string {
+  const values = [0, 1, -1, 254.5, 255.5, 256, 1e10, -1e10, 0.5, 1.5, 2.5, 3.49, -0.5, NaN, Infinity, -Infinity];
+  const clamped = new Uint8ClampedArray(values);
+  const wrapped = new Uint8Array(values);
+  const out: string[] = [[...clamped].join(','), [...wrapped].join(',')];
+  clamped[0] = 300;
+  clamped[1] = -20;
+  clamped[2] = clamped[2]! + 0.5;
+  clamped[3]!++;
+  out.push([...clamped.slice(0, 4)].join(','), String(clamped.length), String(clamped[99]));
+  const copy = new Uint8ClampedArray(new Uint8Array([7, 8, 9]));
+  copy.set([400, -3], 1);
+  copy.fill(128.5, 0, 1);
+  out.push([...copy].join(','), [...Uint8ClampedArray.from([1.5, 2.5, 999])].join(','));
+  const sum = copy.reduce((total, value) => total + value, 0);
+  out.push(String(sum), String(copy.indexOf(255)), String(copy.includes(128)));
+  return out.join(' | ');
+}
+`, ['clamped']);
+});

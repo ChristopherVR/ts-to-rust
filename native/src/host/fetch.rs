@@ -819,14 +819,24 @@ pub mod __tsr_host_fetch {
         // first and resolves to the redirect response itself for the second.
         let redirect = request.option("redirect").unwrap_or("follow").to_owned();
         let follow = redirect == "follow";
-        let agent: ::ureq::Agent = ::ureq::Agent::config_builder()
+        let config = ::ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(if follow { 20 } else { 0 })
             .max_redirects_will_error(follow)
             .save_redirect_history(true)
             .user_agent("node")
-            .build()
-            .into();
+            .build();
+        // The head of the response as received: its reason phrase and header values, which
+        // ureq's parser does not keep as undici does.
+        let head = ::std::sync::Arc::new(::std::sync::Mutex::new(::std::vec::Vec::new()));
+        let agent = ::ureq::Agent::with_parts(
+            config,
+            heads::Observing {
+                inner: ::ureq::unversioned::transport::DefaultConnector::new(),
+                head: head.clone(),
+            },
+            ::ureq::unversioned::resolver::DefaultResolver::default(),
+        );
         let mut builder = ::ureq::http::Request::builder()
             .method(request.method.as_str())
             .uri(request.url.as_str());
@@ -866,21 +876,22 @@ pub mod __tsr_host_fetch {
         let redirected = response
             .get_redirect_history()
             .is_some_and(|history| history.len() > 1);
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    value
-                        .as_bytes()
-                        .iter()
-                        .map(|&byte| char::from(byte))
-                        .collect(),
-                )
-            })
-            .collect();
-        let status_text = status.canonical_reason().unwrap_or_default().to_owned();
+        let received = ::core::mem::take(
+            &mut *head
+                .lock()
+                .unwrap_or_else(::std::sync::PoisonError::into_inner),
+        );
+        let (status_text, headers) = heads::parse(&received).unwrap_or_else(|| {
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.as_str().to_owned(), latin1(value.as_bytes())))
+                .collect();
+            (
+                status.canonical_reason().unwrap_or_default().to_owned(),
+                headers,
+            )
+        });
         let mut response = response;
         let body = response
             .body_mut()
@@ -899,6 +910,172 @@ pub mod __tsr_host_fetch {
             headers,
             body,
         ))
+    }
+
+    /// Bytes as Latin-1 text, as undici reads a received head.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn latin1(bytes: &[u8]) -> String {
+        bytes.iter().map(|&byte| char::from(byte)).collect()
+    }
+
+    /// The response head as received. A transport between ureq and the connection (TLS
+    /// decrypted) keeps the last head ureq reads, which is the final response's when `run`
+    /// returns: ureq consumes a whole head at once, then the body.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod heads {
+        use ::std::sync::{Arc, Mutex};
+        use ::ureq::unversioned::transport::{
+            Buffers, ConnectionDetails, Connector, DefaultConnector, LazyBuffers, NextTimeout,
+            Transport,
+        };
+
+        #[derive(Debug)]
+        pub(super) struct Observing {
+            pub(super) inner: DefaultConnector,
+            pub(super) head: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl Connector<()> for Observing {
+            type Out = Observed;
+
+            fn connect(
+                &self,
+                details: &ConnectionDetails,
+                chained: Option<()>,
+            ) -> Result<Option<Observed>, ::ureq::Error> {
+                let config = details.config;
+                Ok(self.inner.connect(details, chained)?.map(|inner| Observed {
+                    inner,
+                    buffers: Watched {
+                        buffers: LazyBuffers::new(
+                            config.input_buffer_size(),
+                            config.output_buffer_size(),
+                        ),
+                        head: self.head.clone(),
+                    },
+                }))
+            }
+        }
+
+        /// ureq reads and writes these buffers; the connection's own are filled from and
+        /// drained to them.
+        #[derive(Debug)]
+        pub(super) struct Observed {
+            inner: Box<dyn Transport>,
+            buffers: Watched,
+        }
+
+        #[derive(Debug)]
+        struct Watched {
+            buffers: LazyBuffers,
+            head: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl Buffers for Watched {
+            fn output(&mut self) -> &mut [u8] {
+                self.buffers.output()
+            }
+
+            fn input(&self) -> &[u8] {
+                self.buffers.input()
+            }
+
+            fn input_append_buf(&mut self) -> &mut [u8] {
+                self.buffers.input_append_buf()
+            }
+
+            fn input_appended(&mut self, amount: usize) {
+                self.buffers.input_appended(amount);
+            }
+
+            fn input_consume(&mut self, amount: usize) {
+                let consumed = &self.buffers.input()[..amount.min(self.buffers.input().len())];
+                if consumed.starts_with(b"HTTP/") && consumed.ends_with(b"\r\n\r\n") {
+                    *self.head.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) =
+                        consumed.to_vec();
+                }
+                self.buffers.input_consume(amount);
+            }
+
+            fn tmp_and_output(&mut self) -> (&mut [u8], &mut [u8]) {
+                self.buffers.tmp_and_output()
+            }
+
+            fn can_use_input(&self) -> bool {
+                self.buffers.can_use_input()
+            }
+        }
+
+        impl Observed {
+            /// Moves what the connection has received into ureq's buffer: whether any moved.
+            fn take_input(&mut self) -> bool {
+                let available = self.inner.buffers().input();
+                let free = self.buffers.buffers.input_append_buf();
+                let amount = available.len().min(free.len());
+                free[..amount].copy_from_slice(&available[..amount]);
+                self.buffers.buffers.input_appended(amount);
+                self.inner.buffers().input_consume(amount);
+                amount > 0
+            }
+        }
+
+        impl Transport for Observed {
+            fn buffers(&mut self) -> &mut dyn Buffers {
+                &mut self.buffers
+            }
+
+            fn transmit_output(
+                &mut self,
+                amount: usize,
+                timeout: NextTimeout,
+            ) -> Result<(), ::ureq::Error> {
+                let mut sent = 0;
+                while sent < amount {
+                    let target = self.inner.buffers().output();
+                    let part = (amount - sent).min(target.len());
+                    target[..part].copy_from_slice(&self.buffers.buffers.output()[sent..sent + part]);
+                    self.inner.transmit_output(part, timeout)?;
+                    sent += part;
+                }
+                Ok(())
+            }
+
+            fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ::ureq::Error> {
+                if self.take_input() {
+                    return Ok(true);
+                }
+                let more = self.inner.await_input(timeout)?;
+                Ok(self.take_input() || more)
+            }
+
+            fn is_open(&mut self) -> bool {
+                self.inner.is_open()
+            }
+
+            fn is_tls(&self) -> bool {
+                self.inner.is_tls()
+            }
+        }
+
+        /// The reason phrase and the header fields of a response head, as undici reports
+        /// them: a value without its leading whitespace, but with any trailing whitespace.
+        pub(super) fn parse(head: &[u8]) -> Option<(String, Vec<(String, String)>)> {
+            let mut lines = head.split(|&byte| byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+            let status = lines.next()?;
+            let mut parts = status.splitn(3, |&byte| byte == b' ');
+            parts.next()?;
+            parts.next()?;
+            let reason = super::latin1(parts.next().unwrap_or_default());
+            let mut headers = Vec::new();
+            for line in lines.filter(|line| !line.is_empty()) {
+                let colon = line.iter().position(|&byte| byte == b':')?;
+                let name = super::latin1(&line[..colon]).to_ascii_lowercase();
+                let value = &line[colon + 1..];
+                let start = value.iter().position(|&byte| byte != b' ' && byte != b'\t').unwrap_or(value.len());
+                headers.push((name, super::latin1(&value[start..])));
+            }
+            Some((reason, headers))
+        }
     }
 
     #[cfg(target_arch = "wasm32")]

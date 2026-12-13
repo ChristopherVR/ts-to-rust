@@ -1216,6 +1216,7 @@ impl<'a> Effects<'a> {
             | Expr::NonFinite { .. }
             | Expr::TextLiteral { .. }
             | Expr::Undefined { .. }
+            | Expr::FuncSelf { .. }
             | Expr::Void
             | Expr::SymbolNew => {}
             Expr::Await { .. }

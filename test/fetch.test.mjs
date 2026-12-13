@@ -26,6 +26,11 @@ export async function missing(): Promise<string> {
   const response = await fetch(BASE + '/missing');
   return String(response.status) + ' ' + String(response.ok) + ' ' + response.statusText + ' ' + await response.text();
 }
+export async function phrase(): Promise<string> {
+  const response = await fetch(BASE + '/phrase');
+  return [String(response.status), '[' + response.statusText + ']', '[' + String(response.headers.get('x-a')) + ']',
+    '[' + String(response.headers.get('x-b')) + ']', await response.text()].join(' ');
+}
 export async function bytes(): Promise<string> {
   const response = await fetch(BASE + '/bytes');
   const data = new Uint8Array(await response.arrayBuffer());

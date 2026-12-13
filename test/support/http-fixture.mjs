@@ -45,6 +45,10 @@ const server = createServer((request, response) => {
         return send(200, { 'content-type': 'application/octet-stream' }, Buffer.from([0, 1, 127, 128, 255]));
       case '/gzip':
         return send(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' }, gzipSync('compressed '.repeat(40)));
+      case '/phrase':
+        // The server's own reason phrase, and header values with whitespace around them.
+        response.writeHead(203, 'Made  Up', { ...CORS, 'content-type': 'text/plain', 'x-a': 'trailing \t ', 'x-b': '\t both ' });
+        return response.end('phrased');
       case '/slow':
         return setTimeout(() => send(200, { 'content-type': 'text/plain' }, 'late'), 300);
       default:

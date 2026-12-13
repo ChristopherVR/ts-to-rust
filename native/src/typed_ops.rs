@@ -10,6 +10,20 @@ mod __tsr_typed_ops {
     }
 
     // @end-helper
+    // @helper typed_u8_clamped
+    /// ECMAScript ToUint8Clamp: NaN is 0, the value is clamped to 0..=255 and rounded to the
+    /// nearest integer, ties to even.
+    pub(super) fn to_u8_clamped(value: f64) -> u8 {
+        if value.is_nan() || value <= 0.0 {
+            0
+        } else if value >= 255.0 {
+            255
+        } else {
+            value.round_ties_even() as u8
+        }
+    }
+
+    // @end-helper
     // @helper typed_i8
     /// ECMAScript ToInt8: the integer part modulo 2^8, reinterpreted as signed.
     pub(super) fn to_i8(value: f64) -> i8 {

@@ -16,7 +16,7 @@ import { packageCoverage } from './js-lane.mjs';
 import { resetUnitCache } from './package-units.mjs';
 import { auditProjects } from './project.mjs';
 
-const projectUsage = 'Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...';
+const projectUsage = 'Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]... [--target node|browser]';
 const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--virtual-clock] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs';
 const inferUsage = 'Usage: ts-to-rust infer --package name [--from dir] [--report report.json] [--builtin-package builtin=package]...';
 
@@ -44,7 +44,8 @@ export function runCli(args) {
       const { values } = parseArgs({
         args: args.slice(1),
         options: { project: { type: 'string', multiple: true }, report: { type: 'string' }, root: { type: 'string' }, inventory: { type: 'string' },
-          emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true }, help: { type: 'boolean' } },
+          emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true }, target: { type: 'string' },
+          help: { type: 'boolean' } },
       });
       if (values.help) stdout += projectUsage + '\n';
       else {
@@ -52,7 +53,7 @@ export function runCli(args) {
         if (values.inventory && !values.root) throw new Error('--inventory requires --root.');
         const inventory = values.inventory && JSON.parse(readFileSync(resolve(values.inventory), 'utf8'));
         const report = auditProjects(values.project, ir => emitNative(ir, values.emitter),
-          { allowPackages: values['allow-package'], root: values.root, inventory });
+          { allowPackages: values['allow-package'], root: values.root, inventory, target: values.target });
         writeAtomically(resolve(values.report), JSON.stringify(report, null, 2) + '\n');
         if (report.status !== 'passed') status = 1;
       }
