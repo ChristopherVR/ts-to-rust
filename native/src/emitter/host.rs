@@ -238,6 +238,43 @@ fn promised_blob() -> Scalar {
     Scalar::promise(blob()).expect("a promise of a blob")
 }
 
+fn canvas() -> Scalar {
+    Scalar::host(Host::Canvas)
+}
+
+fn context2d() -> Scalar {
+    Scalar::host(Host::Context2d)
+}
+
+fn optional_context() -> Scalar {
+    Scalar::optional(context2d()).expect("an optional context")
+}
+
+fn gradient() -> Scalar {
+    Scalar::host(Host::Gradient)
+}
+
+fn path2d() -> Scalar {
+    Scalar::host(Host::Path2d)
+}
+
+fn image_data() -> Scalar {
+    Scalar::host(Host::ImageData)
+}
+
+fn numbers() -> Scalar {
+    Scalar::array(Scalar::F64).expect("an array of numbers")
+}
+
+/// The callback of `canvas.toBlob`.
+fn blob_callback() -> Scalar {
+    Scalar::func(
+        vec![Scalar::optional(blob()).expect("an optional blob")],
+        Scalar::Void,
+    )
+    .expect("a blob callback")
+}
+
 /// The crate the JavaScript host bridge of a `wasm32` build needs (`native/src/host/js.rs`).
 pub(crate) const WASM_BINDGEN: &str = r#"wasm32:wasm-bindgen = "=0.2.130""#;
 
@@ -257,9 +294,14 @@ const LOCALTIME: &str = "__tsr_host_localtime";
 const PROCESS: &str = "__tsr_host_process";
 const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
+const CANVAS: &str = "__tsr_host_canvas";
 
 /// Runtime modules another module's source uses (embedded along with it).
-const MODULE_NEEDS: &[(&str, &[&str])] = &[(URL, &[PATH]), (FETCH, &[URL, PATH, BLOB, ABORT])];
+const MODULE_NEEDS: &[(&str, &[&str])] = &[
+    (URL, &[PATH]),
+    (FETCH, &[URL, PATH, BLOB, ABORT]),
+    (CANVAS, &[BLOB]),
+];
 /// The event loop (native/src/async_runtime.rs), embedded with promises.
 const ASYNC: &str = "__tsr_async";
 
@@ -288,6 +330,20 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
             None,
             &[
                 r#"native:ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "gzip"] }"#,
+                r#"wasm32:js-sys = "=0.3.107""#,
+                r#"wasm32:wasm-bindgen = "=0.2.130""#,
+            ],
+        )],
+    ),
+    // tiny-skia natively; on `wasm32` the JavaScript host's own canvas.
+    (
+        CANVAS,
+        include_str!("../host/canvas.rs"),
+        &[(
+            None,
+            &[
+                r#"native:tiny-skia = "=0.12.0""#,
+                r#"native:svgtypes = "=0.16.2""#,
                 r#"wasm32:js-sys = "=0.3.107""#,
                 r#"wasm32:wasm-bindgen = "=0.2.130""#,
             ],
@@ -2093,6 +2149,968 @@ const OPS: &[Op] = &[
         Some("host_subtle"),
         [Value(subtle), Value(key), Bytes, Bytes],
         Returns::Type(promised_bool),
+        false
+    ),
+    op!(
+        "canvas.new",
+        CANVAS,
+        "canvas_new",
+        None,
+        [Number, Number],
+        Returns::Type(canvas),
+        false
+    ),
+    op!(
+        "canvas.width",
+        CANVAS,
+        "canvas_width",
+        None,
+        [Value(canvas)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "canvas.height",
+        CANVAS,
+        "canvas_height",
+        None,
+        [Value(canvas)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "canvas.setWidth",
+        CANVAS,
+        "canvas_set_width",
+        None,
+        [Value(canvas), Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "canvas.setHeight",
+        CANVAS,
+        "canvas_set_height",
+        None,
+        [Value(canvas), Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "canvas.getContext",
+        CANVAS,
+        "canvas_context",
+        None,
+        [Value(canvas), Text],
+        Returns::Type(optional_context),
+        false
+    ),
+    op!(
+        "canvas.toDataURL",
+        CANVAS,
+        "canvas_data_url",
+        None,
+        [Value(canvas), Value(optional_text)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "canvas.toBlob",
+        CANVAS,
+        "canvas_to_blob",
+        Some("host_canvas_blob"),
+        [Value(canvas), Value(blob_callback), Value(optional_text)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "canvas.convertToBlob",
+        CANVAS,
+        "canvas_convert_to_blob",
+        Some("host_canvas_blob"),
+        [Value(canvas), Value(optional_text)],
+        Returns::Type(promised_blob),
+        false
+    ),
+    op!(
+        "ctx.canvas",
+        CANVAS,
+        "context_canvas",
+        None,
+        [Value(context2d)],
+        Returns::Type(canvas),
+        false
+    ),
+    op!(
+        "ctx.save",
+        CANVAS,
+        "context_save",
+        None,
+        [Value(context2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.restore",
+        CANVAS,
+        "context_restore",
+        None,
+        [Value(context2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.reset",
+        CANVAS,
+        "context_reset",
+        None,
+        [Value(context2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.resetTransform",
+        CANVAS,
+        "context_reset_transform",
+        None,
+        [Value(context2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.beginPath",
+        CANVAS,
+        "context_begin_path",
+        None,
+        [Value(context2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.closePath",
+        CANVAS,
+        "context_close_path",
+        None,
+        [Value(context2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.stroke",
+        CANVAS,
+        "context_stroke",
+        None,
+        [Value(context2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.scale",
+        CANVAS,
+        "context_scale",
+        None,
+        [Value(context2d), Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.translate",
+        CANVAS,
+        "context_translate",
+        None,
+        [Value(context2d), Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.rotate",
+        CANVAS,
+        "context_rotate",
+        None,
+        [Value(context2d), Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.transform",
+        CANVAS,
+        "context_transform",
+        None,
+        [
+            Value(context2d),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number
+        ],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.setTransform",
+        CANVAS,
+        "context_set_transform",
+        None,
+        [
+            Value(context2d),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number
+        ],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.moveTo",
+        CANVAS,
+        "context_move_to",
+        None,
+        [Value(context2d), Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.lineTo",
+        CANVAS,
+        "context_line_to",
+        None,
+        [Value(context2d), Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.quadraticCurveTo",
+        CANVAS,
+        "context_quadratic_curve_to",
+        None,
+        [Value(context2d), Number, Number, Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.bezierCurveTo",
+        CANVAS,
+        "context_bezier_curve_to",
+        None,
+        [
+            Value(context2d),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number
+        ],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.rect",
+        CANVAS,
+        "context_rect",
+        None,
+        [Value(context2d), Number, Number, Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.fillRect",
+        CANVAS,
+        "context_fill_rect",
+        None,
+        [Value(context2d), Number, Number, Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.strokeRect",
+        CANVAS,
+        "context_stroke_rect",
+        None,
+        [Value(context2d), Number, Number, Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.clearRect",
+        CANVAS,
+        "context_clear_rect",
+        None,
+        [Value(context2d), Number, Number, Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.setFillColor",
+        CANVAS,
+        "context_set_fill_color",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.setStrokeColor",
+        CANVAS,
+        "context_set_stroke_color",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.setFillGradient",
+        CANVAS,
+        "context_set_fill_gradient",
+        None,
+        [Value(context2d), Value(gradient)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.setStrokeGradient",
+        CANVAS,
+        "context_set_stroke_gradient",
+        None,
+        [Value(context2d), Value(gradient)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.fillStyle",
+        CANVAS,
+        "context_fill_color",
+        None,
+        [Value(context2d)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "ctx.strokeStyle",
+        CANVAS,
+        "context_stroke_color",
+        None,
+        [Value(context2d)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "ctx.lineWidth",
+        CANVAS,
+        "context_line_width",
+        None,
+        [Value(context2d)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "ctx.setLineWidth",
+        CANVAS,
+        "context_set_line_width",
+        None,
+        [Value(context2d), Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.globalAlpha",
+        CANVAS,
+        "context_global_alpha",
+        None,
+        [Value(context2d)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "ctx.setGlobalAlpha",
+        CANVAS,
+        "context_set_global_alpha",
+        None,
+        [Value(context2d), Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.miterLimit",
+        CANVAS,
+        "context_miter_limit",
+        None,
+        [Value(context2d)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "ctx.setMiterLimit",
+        CANVAS,
+        "context_set_miter_limit",
+        None,
+        [Value(context2d), Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.lineDashOffset",
+        CANVAS,
+        "context_line_dash_offset",
+        None,
+        [Value(context2d)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "ctx.setLineDashOffset",
+        CANVAS,
+        "context_set_line_dash_offset",
+        None,
+        [Value(context2d), Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.lineCap",
+        CANVAS,
+        "context_line_cap",
+        None,
+        [Value(context2d)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "ctx.setLineCap",
+        CANVAS,
+        "context_set_line_cap",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.lineJoin",
+        CANVAS,
+        "context_line_join",
+        None,
+        [Value(context2d)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "ctx.setLineJoin",
+        CANVAS,
+        "context_set_line_join",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.globalCompositeOperation",
+        CANVAS,
+        "context_composite",
+        None,
+        [Value(context2d)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "ctx.setGlobalCompositeOperation",
+        CANVAS,
+        "context_set_composite",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.font",
+        CANVAS,
+        "context_font",
+        None,
+        [Value(context2d)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "ctx.setFont",
+        CANVAS,
+        "context_set_font",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.textAlign",
+        CANVAS,
+        "context_text_align",
+        None,
+        [Value(context2d)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "ctx.setTextAlign",
+        CANVAS,
+        "context_set_text_align",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.textBaseline",
+        CANVAS,
+        "context_text_baseline",
+        None,
+        [Value(context2d)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "ctx.setTextBaseline",
+        CANVAS,
+        "context_set_text_baseline",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.imageSmoothingEnabled",
+        CANVAS,
+        "context_image_smoothing",
+        None,
+        [Value(context2d)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "ctx.setImageSmoothingEnabled",
+        CANVAS,
+        "context_set_image_smoothing",
+        None,
+        [Value(context2d), Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.setLineDash",
+        CANVAS,
+        "context_set_line_dash",
+        None,
+        [Value(context2d), Value(numbers)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.getLineDash",
+        CANVAS,
+        "context_line_dash",
+        None,
+        [Value(context2d)],
+        Returns::Type(numbers),
+        false
+    ),
+    op!(
+        "ctx.arc",
+        CANVAS,
+        "context_arc",
+        None,
+        [
+            Value(context2d),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Bool
+        ],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "ctx.ellipse",
+        CANVAS,
+        "context_ellipse",
+        None,
+        [
+            Value(context2d),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Bool
+        ],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "ctx.fill",
+        CANVAS,
+        "context_fill",
+        None,
+        [Value(context2d), Value(optional_text)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.fillPath",
+        CANVAS,
+        "context_fill_path",
+        None,
+        [Value(context2d), Value(path2d), Value(optional_text)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.strokePath",
+        CANVAS,
+        "context_stroke_path",
+        None,
+        [Value(context2d), Value(path2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.clip",
+        CANVAS,
+        "context_clip",
+        None,
+        [Value(context2d), Value(optional_text)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.clipPath",
+        CANVAS,
+        "context_clip_path",
+        None,
+        [Value(context2d), Value(path2d), Value(optional_text)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.createLinearGradient",
+        CANVAS,
+        "context_linear_gradient",
+        None,
+        [Value(context2d), Number, Number, Number, Number],
+        Returns::Type(gradient),
+        false
+    ),
+    op!(
+        "ctx.createRadialGradient",
+        CANVAS,
+        "context_radial_gradient",
+        None,
+        [
+            Value(context2d),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number
+        ],
+        Returns::Type(gradient),
+        true
+    ),
+    op!(
+        "gradient.addColorStop",
+        CANVAS,
+        "gradient_add_color_stop",
+        None,
+        [Value(gradient), Number, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "imageData.new",
+        CANVAS,
+        "image_data_new",
+        None,
+        [Number, Number],
+        Returns::Type(image_data),
+        true
+    ),
+    op!(
+        "ctx.createImageData",
+        CANVAS,
+        "context_create_image_data",
+        None,
+        [Value(context2d), Number, Number],
+        Returns::Type(image_data),
+        true
+    ),
+    op!(
+        "imageData.width",
+        CANVAS,
+        "image_data_width",
+        None,
+        [Value(image_data)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "imageData.height",
+        CANVAS,
+        "image_data_height",
+        None,
+        [Value(image_data)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "imageData.data",
+        CANVAS,
+        "image_data_bytes",
+        None,
+        [Value(image_data)],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "imageData.set",
+        CANVAS,
+        "image_data_set",
+        None,
+        [Value(image_data), Bytes, Number],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "ctx.putImageData",
+        CANVAS,
+        "context_put_image_data",
+        None,
+        [Value(context2d), Value(image_data), Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "ctx.getImageData",
+        CANVAS,
+        "context_get_image_data",
+        None,
+        [Value(context2d), Number, Number, Number, Number],
+        Returns::Type(image_data),
+        true
+    ),
+    op!(
+        "ctx.drawCanvas",
+        CANVAS,
+        "context_draw_canvas",
+        None,
+        [
+            Value(context2d),
+            Value(canvas),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number
+        ],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "ctx.drawCanvasAt",
+        CANVAS,
+        "context_draw_canvas_at",
+        None,
+        [Value(context2d), Value(canvas), Number, Number],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "ctx.drawCanvasSized",
+        CANVAS,
+        "context_draw_canvas_sized",
+        None,
+        [
+            Value(context2d),
+            Value(canvas),
+            Number,
+            Number,
+            Number,
+            Number
+        ],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "ctx.fillText",
+        CANVAS,
+        "context_fill_text",
+        None,
+        [
+            Value(context2d),
+            Text,
+            Number,
+            Number,
+            Value(optional_number)
+        ],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "ctx.strokeText",
+        CANVAS,
+        "context_stroke_text",
+        None,
+        [
+            Value(context2d),
+            Text,
+            Number,
+            Number,
+            Value(optional_number)
+        ],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "ctx.measureText",
+        CANVAS,
+        "context_measure_text",
+        None,
+        [Value(context2d), Text],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "path.new",
+        CANVAS,
+        "path_new()",
+        None,
+        [],
+        Returns::Type(path2d),
+        false
+    ),
+    op!(
+        "path.copy",
+        CANVAS,
+        "path_copy",
+        None,
+        [Value(path2d)],
+        Returns::Type(path2d),
+        false
+    ),
+    op!(
+        "path.svg",
+        CANVAS,
+        "path_svg",
+        None,
+        [Text],
+        Returns::Type(path2d),
+        false
+    ),
+    op!(
+        "path.moveTo",
+        CANVAS,
+        "path_move_to",
+        None,
+        [Value(path2d), Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "path.lineTo",
+        CANVAS,
+        "path_line_to",
+        None,
+        [Value(path2d), Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "path.quadraticCurveTo",
+        CANVAS,
+        "path_quadratic_curve_to",
+        None,
+        [Value(path2d), Number, Number, Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "path.bezierCurveTo",
+        CANVAS,
+        "path_bezier_curve_to",
+        None,
+        [
+            Value(path2d),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number
+        ],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "path.rect",
+        CANVAS,
+        "path_rect",
+        None,
+        [Value(path2d), Number, Number, Number, Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "path.closePath",
+        CANVAS,
+        "path_close",
+        None,
+        [Value(path2d)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "path.arc",
+        CANVAS,
+        "path_arc",
+        None,
+        [Value(path2d), Number, Number, Number, Number, Number, Bool],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "path.ellipse",
+        CANVAS,
+        "path_ellipse",
+        None,
+        [
+            Value(path2d),
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Number,
+            Bool
+        ],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "path.addPath",
+        CANVAS,
+        "path_add",
+        None,
+        [Value(path2d), Value(path2d)],
+        Returns::Type(void),
         false
     ),
 ];

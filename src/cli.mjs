@@ -17,7 +17,7 @@ import { resetUnitCache } from './package-units.mjs';
 import { auditProjects } from './project.mjs';
 
 const projectUsage = 'Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...';
-const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs';
+const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--virtual-clock] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs';
 const inferUsage = 'Usage: ts-to-rust infer --package name [--from dir] [--report report.json] [--builtin-package builtin=package]...';
 
 // Returns `{ status, stdout, stderr }`: 0 or 1, and the text written to each stream.
@@ -63,7 +63,7 @@ export function runCli(args) {
           emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true },
           'compile-package': { type: 'string', multiple: true }, 'package-source': { type: 'string', multiple: true },
           'interop-package': { type: 'string', multiple: true }, 'builtin-package': { type: 'string', multiple: true },
-          'virtual-clock': { type: 'boolean' }, help: { type: 'boolean' } },
+          'virtual-clock': { type: 'boolean' }, target: { type: 'string' }, help: { type: 'boolean' } },
       });
       if (values.help) stdout += usage + '\n';
       else {
@@ -73,7 +73,7 @@ export function runCli(args) {
         convert({ input: values.input, output: values.output, project: values.project, emitter: values.emitter,
           allowPackages: values['allow-package'], compilePackages: values['compile-package'],
           packageSources: values['package-source'], interopPackages: values['interop-package'],
-          builtinPackages: values['builtin-package'], virtualClock: values['virtual-clock'] });
+          builtinPackages: values['builtin-package'], virtualClock: values['virtual-clock'], target: values.target ?? 'node' });
       }
     }
   } catch (error) {

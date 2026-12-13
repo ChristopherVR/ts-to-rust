@@ -282,7 +282,8 @@ function isCommonJsEntry(source, options) {
   return options.module === ts.ModuleKind.CommonJS;
 }
 
-export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [] } = {}) {
+export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], target = 'node' } = {}) {
+  if (target !== 'node' && target !== 'browser') throw new Error(`--target ${target}: the target is node or browser`);
   checkInteropPackages(interopPackages);
   const both = interopPackages.find(name => compilePackages.includes(name));
   if (both) throw new Error(`--interop-package ${both}: the package is also selected by --compile-package`);
@@ -347,7 +348,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   }
 
   return analyzeSource(source, program, project, { allowPackages, compilePackages, interopPackages,
-    units: units && unitContext(program, units), environment: lowered?.environment ?? [] });
+    units: units && unitContext(program, units), environment: lowered?.environment ?? [], browser: target === 'browser' });
 }
 
 // Whether a module only declares, imports and re-exports types: every top-level statement is a
@@ -422,7 +423,7 @@ function failShared(node, kind, message) {
   }
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [] } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = file => isDateDeclarationFile(file)
@@ -446,6 +447,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
   const host = createHost({ checker, fail, isDefaultLibrary, unionOf, expression: (node, locals) => expression(node, locals),
+    // `--target browser`: `document`, `window` and the canvas classes exist.
+    browser,
+    closure: (node, locals, type) => closureExpression(node, locals, type),
+    ownedFunction: (value, type, node) => ownedFunction(value, type, node),
     isUndefined: node => ts.isIdentifier(node) && isUndefined(node),
     errorValue: (node, locals) => promises.errorValue(node, locals, 'throw'),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
@@ -11490,6 +11495,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (isGlobal(subject)) return 'object';
     // A host API by its own name (`typeof crypto`, `typeof atob`), or a member of a host object.
     if (host.isBlobConstructor(subject)) return 'function';
+    if (host.isAbsentGlobal(subject)) return 'undefined';
     if (ts.isIdentifier(subject) && (builtin(subject) || host.isGlobal(subject))) return host.typeofPath([subject.text]);
     const member = host.memberTypeof(subject);
     if (member) return member;

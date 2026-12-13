@@ -49,7 +49,8 @@ export function success({ status, stdout, stderr }) {
   return stdout;
 }
 
-export function workspace(t) {
+// `options` are further command line options for the conversion (`--target browser`).
+export function workspace(t, options = []) {
   const root = mkdtempSync(join(tmpdir(), 'ts-rust-host-'));
   if (!process.env.TS_TO_RUST_KEEP) t.after(() => rmSync(root, { recursive: true, force: true }));
   const write = (path, text) => {
@@ -58,9 +59,10 @@ export function workspace(t) {
   };
   write('tsconfig.json', TSCONFIG);
   const compile = () => frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
-    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])]);
+    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : []), ...options]);
   const read = path => readFileSync(join(root, path), 'utf8');
-  return { root, write, compile, read, exists: path => existsSync(join(root, path)) };
+  return { root, write, compile, read, exists: path => existsSync(join(root, path)),
+    run: (command, args) => run(command, args, { cwd: root }) };
 }
 
 // Each named export takes no arguments and returns (a promise of) a string, number or boolean;

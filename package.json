@@ -19,6 +19,7 @@
     "typescript": "5.9.3"
   },
   "devDependencies": {
+    "@napi-rs/canvas": "1.2.1",
     "@xmldom/xmldom": "0.9.12",
     "esbuild": "0.28.2",
     "events": "3.3.0",

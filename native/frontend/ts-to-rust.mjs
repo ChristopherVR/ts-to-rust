@@ -1810,24 +1810,24 @@ function evaluatePackage(pkg, sourceOf) {
     const value = field("value");
     const writable = field("writable");
     const getter = field("get");
-    const setter = field("set");
+    const setter2 = field("set");
     const enumerable = field("enumerable");
     const configurable = field("configurable");
-    for (const accessor of [getter, setter]) {
+    for (const accessor of [getter, setter2]) {
       if (accessor && accessor.value !== void 0 && !isCallable(accessor.value)) {
         throwError(errors.get("TypeError"), "Getter or setter must be a function", node);
       }
     }
-    if ((getter || setter) && (value || writable)) throwError(errors.get("TypeError"), "Invalid property descriptor", node);
+    if ((getter || setter2) && (value || writable)) throwError(errors.get("TypeError"), "Invalid property descriptor", node);
     const existing = object.props.get(key);
     if (existing) {
       if (!existing.configurable) throw new Unsupported(node, `redefining the non-configurable property ${String(key)}`);
     } else if (!object.extensible) throwError(errors.get("TypeError"), "Cannot define property, object is not extensible", node);
     let prop;
-    if (getter || setter) {
+    if (getter || setter2) {
       prop = {
         get: getter?.value ?? (existing && !("value" in existing) ? existing.get : void 0),
-        set: setter?.value ?? (existing && !("value" in existing) ? existing.set : void 0)
+        set: setter2?.value ?? (existing && !("value" in existing) ? existing.set : void 0)
       };
     } else {
       prop = {
@@ -4483,9 +4483,417 @@ function encodingOfLabel(label) {
   return LABELS.get(label) ?? LABELS.get(label.toLowerCase().replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/gu, ""));
 }
 
+// src/canvas.mjs
+var CONTEXT_MEMBERS = Object.fromEntries([
+  ...["canvas"].map((name) => [name, "object"]),
+  ...["fillStyle", "strokeStyle", "lineCap", "lineJoin", "globalCompositeOperation", "font", "textAlign", "textBaseline"].map((name) => [name, "string"]),
+  ...["lineWidth", "globalAlpha", "miterLimit", "lineDashOffset"].map((name) => [name, "number"]),
+  ["imageSmoothingEnabled", "boolean"],
+  ...[
+    "save",
+    "restore",
+    "reset",
+    "scale",
+    "rotate",
+    "translate",
+    "transform",
+    "setTransform",
+    "resetTransform",
+    "beginPath",
+    "closePath",
+    "moveTo",
+    "lineTo",
+    "quadraticCurveTo",
+    "bezierCurveTo",
+    "arc",
+    "ellipse",
+    "rect",
+    "fill",
+    "stroke",
+    "clip",
+    "fillRect",
+    "strokeRect",
+    "clearRect",
+    "createLinearGradient",
+    "createRadialGradient",
+    "createImageData",
+    "getImageData",
+    "putImageData",
+    "drawImage",
+    "fillText",
+    "strokeText",
+    "measureText",
+    "setLineDash",
+    "getLineDash"
+  ].map((name) => [name, "function"])
+]);
+var PATH_METHODS = [
+  "moveTo",
+  "lineTo",
+  "quadraticCurveTo",
+  "bezierCurveTo",
+  "rect",
+  "closePath",
+  "arc",
+  "ellipse",
+  "addPath"
+];
+var CANVAS_TYPES = [
+  ["HTMLCanvasElement", { type: "host<canvas>", members: {
+    width: "number",
+    height: "number",
+    getContext: "function",
+    toDataURL: "function",
+    toBlob: "function"
+  } }],
+  ["OffscreenCanvas", { type: "host<canvas>", members: {
+    width: "number",
+    height: "number",
+    getContext: "function",
+    convertToBlob: "function"
+  } }],
+  ["CanvasRenderingContext2D", { type: "host<context2d>", members: CONTEXT_MEMBERS }],
+  ["OffscreenCanvasRenderingContext2D", { type: "host<context2d>", members: CONTEXT_MEMBERS }],
+  ["CanvasGradient", { type: "host<gradient>", members: { addColorStop: "function" } }],
+  ["Path2D", { type: "host<path2d>", members: Object.fromEntries(PATH_METHODS.map((name) => [name, "function"])) }],
+  ["ImageData", { type: "host<imagedata>", members: { width: "number", height: "number", data: "object" } }],
+  // Only `document.createElement('canvas')`; the document is not a value.
+  ["Document", { members: { createElement: "function" } }],
+  ["Window", { members: { document: "object" } }]
+];
+var BROWSER_GLOBALS = [
+  ["document", { typeof: "object", interface: "Document" }],
+  ["window", { typeof: "object", interface: "Window" }],
+  ["OffscreenCanvas", { typeof: "function" }],
+  ["Path2D", { typeof: "function" }],
+  ["ImageData", { typeof: "function" }]
+];
+var CANVAS_GLOBALS = /* @__PURE__ */ new Set(["OffscreenCanvas", "Path2D", "ImageData"]);
+var CANVAS_INTERFACES = /* @__PURE__ */ new Set([
+  "HTMLCanvasElement",
+  "OffscreenCanvas",
+  "CanvasRenderingContext2D",
+  "OffscreenCanvasRenderingContext2D",
+  "CanvasGradient",
+  "Path2D",
+  "ImageData"
+]);
+var CONTEXTS = /* @__PURE__ */ new Set(["CanvasRenderingContext2D", "OffscreenCanvasRenderingContext2D"]);
+var CANVASES = /* @__PURE__ */ new Set(["HTMLCanvasElement", "OffscreenCanvas"]);
+var NUMBER_PROPERTIES = /* @__PURE__ */ new Set(["lineWidth", "globalAlpha", "miterLimit", "lineDashOffset"]);
+var TEXT_PROPERTIES = /* @__PURE__ */ new Set(["lineCap", "lineJoin", "globalCompositeOperation", "font", "textAlign", "textBaseline"]);
+var setter = (name) => `ctx.set${name[0].toUpperCase()}${name.slice(1)}`;
+var PATH_NUMBERS = { moveTo: 2, lineTo: 2, quadraticCurveTo: 4, bezierCurveTo: 6, rect: 4 };
+var CONTEXT_NUMBERS = {
+  ...PATH_NUMBERS,
+  scale: 2,
+  translate: 2,
+  rotate: 1,
+  transform: 6,
+  setTransform: 6,
+  fillRect: 4,
+  strokeRect: 4,
+  clearRect: 4
+};
+var CONTEXT_BARE = /* @__PURE__ */ new Set(["save", "restore", "reset", "resetTransform", "beginPath", "closePath"]);
+function createCanvas(env) {
+  const { checker, fail: fail3, strip: strip3, lower, host, hostInterface, globalName, ctx } = env;
+  const none = (type) => ({ kind: "undefined", type });
+  const someText = (ir, node) => ctx.coerce({ type: "text", ir }, "optionaltext", node);
+  const literal = (value) => ({ kind: "literal", type: "f64", value: String(value) });
+  const ownerOf = (node) => {
+    const name = hostInterface(checker.getNonNullableType(checker.getTypeAtLocation(node)));
+    return CANVAS_INTERFACES.has(name) ? name : void 0;
+  };
+  const isPath = (node) => ownerOf(node) === "Path2D";
+  const typeOf = (owner) => owner === "Path2D" ? "host<path2d>" : owner === "CanvasGradient" ? "host<gradient>" : owner === "ImageData" ? "host<imagedata>" : CONTEXTS.has(owner) ? "host<context2d>" : "host<canvas>";
+  const isImageBytes = (node) => typescript_default.isPropertyAccessExpression(node) && node.name.text === "data" && ownerOf(node.expression) === "ImageData";
+  const isMeasure = (node) => typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(strip3(node.expression)) && strip3(node.expression).name.text === "measureText" && CONTEXTS.has(ownerOf(strip3(node.expression).expression));
+  function arguments_(node, owner, method, counts) {
+    const args = node.arguments ?? [];
+    if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+    if (!counts.includes(args.length)) {
+      fail3(node, `${owner}.${method} takes ${counts.join(" or ")} argument${counts.length === 1 && counts[0] === 1 ? "" : "s"} in compiled code`);
+    }
+    return args;
+  }
+  const numbers = (args, from, count, locals, what) => Array.from(
+    { length: count },
+    (_, index) => lower(args[from + index], locals, "f64", `${what} argument ${from + index + 1}`)
+  );
+  const optionalText = (arg, locals, what) => arg === void 0 || ctx.isUndefined(strip3(arg)) ? none("optionaltext") : someText(lower(arg, locals, "text", what), arg);
+  const flag = (arg, locals) => arg === void 0 ? { kind: "literal", type: "bool", value: "false" } : lower(arg, locals, "bool", "counterclockwise");
+  function construct(node, locals) {
+    if (typescript_default.isNewExpression(node) && CANVAS_GLOBALS.has(globalName(node.expression))) {
+      const kind = globalName(node.expression);
+      if (kind === "OffscreenCanvas") {
+        const args3 = arguments_(node, "OffscreenCanvas", "constructor", [2]);
+        return host("canvas.new", numbers(args3, 0, 2, locals, "OffscreenCanvas"), "host<canvas>");
+      }
+      if (kind === "ImageData") {
+        const args3 = arguments_(node, "ImageData", "constructor", [2]);
+        return host("imageData.new", numbers(args3, 0, 2, locals, "ImageData"), "host<imagedata>");
+      }
+      const args2 = arguments_(node, "Path2D", "constructor", [0, 1]);
+      if (!args2.length) return host("path.new", [], "host<path2d>");
+      if (isPath(args2[0])) return host("path.copy", [lower(args2[0], locals, "host<path2d>", "the path")], "host<path2d>");
+      return host("path.svg", [lower(args2[0], locals, "text", "the SVG path data")], "host<path2d>");
+    }
+    if (!typescript_default.isCallExpression(node)) return void 0;
+    const callee = strip3(node.expression);
+    if (!typescript_default.isPropertyAccessExpression(callee) || globalName(callee.expression) !== "document") return void 0;
+    if (callee.name.text !== "createElement") fail3(node, `document.${callee.name.text} is not provided by the host layer`);
+    const args = arguments_(node, "document", "createElement", [1]);
+    const tag = strip3(args[0]);
+    if (!typescript_default.isStringLiteralLike(tag) || tag.text.toLowerCase() !== "canvas") {
+      fail3(node, "document.createElement makes only 'canvas' elements in compiled code");
+    }
+    return host("canvas.new", [literal(300), literal(150)], "host<canvas>");
+  }
+  function read(node, locals) {
+    const name = node.name.text;
+    if (isMeasure(strip3(node.expression))) {
+      if (name !== "width") fail3(node, `TextMetrics.${name} is not supported by the host layer`);
+      const call2 = strip3(node.expression);
+      const target = strip3(call2.expression);
+      const args = arguments_(call2, "CanvasRenderingContext2D", "measureText", [1]);
+      return host("ctx.measureText", [
+        lower(target.expression, locals, "host<context2d>", "the context"),
+        lower(args[0], locals, "text", "the text")
+      ], "f64");
+    }
+    const owner = ownerOf(node.expression);
+    if (!owner) return void 0;
+    const receiver = () => lower(node.expression, locals, typeOf(owner), `the ${owner}`);
+    if (CANVASES.has(owner) && (name === "width" || name === "height")) return host(`canvas.${name}`, [receiver()], "f64");
+    if (owner === "ImageData" && (name === "width" || name === "height")) return host(`imageData.${name}`, [receiver()], "f64");
+    if (owner === "ImageData" && name === "data") {
+      fail3(node, "ImageData.data is supported as imageData.data.set(bytes) and new Uint8Array(imageData.data)");
+    }
+    if (CONTEXTS.has(owner)) {
+      if (name === "canvas") {
+        if (owner !== "CanvasRenderingContext2D") fail3(node, "OffscreenCanvasRenderingContext2D.canvas is not supported by the host layer");
+        return host("ctx.canvas", [receiver()], "host<canvas>");
+      }
+      if (name === "fillStyle" || name === "strokeStyle") return host(`ctx.${name}`, [receiver()], "text");
+      if (NUMBER_PROPERTIES.has(name)) return host(`ctx.${name}`, [receiver()], "f64");
+      if (TEXT_PROPERTIES.has(name)) return host(`ctx.${name}`, [receiver()], "text");
+      if (name === "imageSmoothingEnabled") return host("ctx.imageSmoothingEnabled", [receiver()], "bool");
+    }
+    fail3(node, `${owner}.prototype.${name} is not supported as a value by the host layer`);
+  }
+  function blobCallback(arg, locals) {
+    const bare = strip3(arg);
+    const type = "fn<void;optional<host<blob>>>";
+    const value = typescript_default.isArrowFunction(bare) || typescript_default.isFunctionExpression(bare) ? ctx.closure(bare, locals, type) : ctx.expression(bare, locals);
+    if (value.type !== type) fail3(arg, `the toBlob callback must take a Blob | null and return nothing, got ${value.type}`);
+    return ctx.ownedFunction(value, "func<void;optional<host<blob>>>", arg);
+  }
+  function call(node, locals) {
+    const target = strip3(node.expression);
+    if (!typescript_default.isPropertyAccessExpression(target)) return void 0;
+    const method = target.name.text;
+    if (isImageBytes(strip3(target.expression))) {
+      if (method !== "set") fail3(node, `ImageData.data.${method} is not supported by the host layer`);
+      const args = arguments_(node, "ImageData.data", "set", [1, 2]);
+      const image = lower(strip3(target.expression).expression, locals, "host<imagedata>", "the ImageData");
+      let source = strip3(args[0]);
+      if (typescript_default.isNewExpression(source) && typescript_default.isIdentifier(source.expression) && source.expression.text === "Uint8ClampedArray" && source.arguments?.length === 1) source = source.arguments[0];
+      const bytes = lower(source, locals, "bytes", "the pixels");
+      const offset = args[1] ? lower(args[1], locals, "f64", "the offset") : literal(0);
+      return host("imageData.set", [image, bytes, offset], "void");
+    }
+    const owner = ownerOf(target.expression);
+    if (!owner) return void 0;
+    if (ctx.optionalLink(node) || ctx.optionalLink(target)) return void 0;
+    const receiver = lower(target.expression, locals, typeOf(owner), `the ${owner}`);
+    const unsupported2 = () => fail3(node, `${owner}.${method} is not supported by the host layer`);
+    if (CANVASES.has(owner)) {
+      if (method === "getContext") {
+        const args = arguments_(node, owner, method, [1]);
+        const kind = strip3(args[0]);
+        if (!typescript_default.isStringLiteralLike(kind) || kind.text !== "2d") fail3(node, "only getContext('2d') is supported in compiled code");
+        return host("canvas.getContext", [receiver, lower(args[0], locals, "text", "the context type")], "optional<host<context2d>>");
+      }
+      if (method === "toDataURL" && owner === "HTMLCanvasElement") {
+        const args = arguments_(node, owner, method, [0, 1]);
+        return host("canvas.toDataURL", [receiver, optionalText(args[0], locals, "the image type")], "text");
+      }
+      if (method === "toBlob" && owner === "HTMLCanvasElement") {
+        const args = arguments_(node, owner, method, [1, 2]);
+        return host("canvas.toBlob", [receiver, blobCallback(args[0], locals), optionalText(args[1], locals, "the image type")], "void");
+      }
+      if (method === "convertToBlob" && owner === "OffscreenCanvas") {
+        const args = arguments_(node, owner, method, [0, 1]);
+        let type = none("optionaltext");
+        if (args[0] && !ctx.isUndefined(strip3(args[0]))) {
+          const options = env.literalProperties(args[0], "ImageEncodeOptions", ["type"]);
+          if (!options) fail3(args[0], "convertToBlob options must be an object literal");
+          if (options.has("type")) type = optionalText(options.get("type"), locals, "the image type");
+        }
+        return host("canvas.convertToBlob", [receiver, type], "promise<host<blob>>");
+      }
+      unsupported2();
+    }
+    if (owner === "CanvasGradient") {
+      if (method !== "addColorStop") unsupported2();
+      const args = arguments_(node, owner, method, [2]);
+      return host("gradient.addColorStop", [
+        receiver,
+        lower(args[0], locals, "f64", "the offset"),
+        lower(args[1], locals, "text", "the color")
+      ], "void");
+    }
+    const prefix = owner === "Path2D" ? "path" : "ctx";
+    if (Object.hasOwn(owner === "Path2D" ? PATH_NUMBERS : CONTEXT_NUMBERS, method)) {
+      const count = (owner === "Path2D" ? PATH_NUMBERS : CONTEXT_NUMBERS)[method];
+      const args = arguments_(node, owner, method, [count]);
+      return host(`${prefix}.${method}`, [receiver, ...numbers(args, 0, count, locals, `${owner}.${method}`)], "void");
+    }
+    if (method === "closePath" || owner !== "Path2D" && CONTEXT_BARE.has(method)) {
+      arguments_(node, owner, method, [0]);
+      return host(`${prefix}.${method}`, [receiver], "void");
+    }
+    if (method === "arc" || method === "ellipse") {
+      const count = method === "arc" ? 5 : 7;
+      const args = arguments_(node, owner, method, [count, count + 1]);
+      return host(`${prefix}.${method}`, [
+        receiver,
+        ...numbers(args, 0, count, locals, `${owner}.${method}`),
+        flag(args[count], locals)
+      ], "void");
+    }
+    if (owner === "Path2D") {
+      if (method !== "addPath") unsupported2();
+      const args = arguments_(node, owner, method, [1]);
+      return host("path.addPath", [receiver, lower(args[0], locals, "host<path2d>", "the path")], "void");
+    }
+    switch (method) {
+      case "fill":
+      case "clip": {
+        const args = arguments_(node, owner, method, [0, 1, 2]);
+        if (args[0] && isPath(args[0])) {
+          return host(`ctx.${method}Path`, [
+            receiver,
+            lower(args[0], locals, "host<path2d>", "the path"),
+            optionalText(args[1], locals, "the fill rule")
+          ], "void");
+        }
+        if (args.length > 1) fail3(node, `${owner}.${method} takes a path and a fill rule`);
+        return host(`ctx.${method}`, [receiver, optionalText(args[0], locals, "the fill rule")], "void");
+      }
+      case "stroke": {
+        const args = arguments_(node, owner, method, [0, 1]);
+        if (!args.length) return host("ctx.stroke", [receiver], "void");
+        return host("ctx.strokePath", [receiver, lower(args[0], locals, "host<path2d>", "the path")], "void");
+      }
+      case "createLinearGradient": {
+        const args = arguments_(node, owner, method, [4]);
+        return host("ctx.createLinearGradient", [receiver, ...numbers(args, 0, 4, locals, method)], "host<gradient>");
+      }
+      case "createRadialGradient": {
+        const args = arguments_(node, owner, method, [6]);
+        return host("ctx.createRadialGradient", [receiver, ...numbers(args, 0, 6, locals, method)], "host<gradient>");
+      }
+      case "createImageData": {
+        const args = arguments_(node, owner, method, [2]);
+        return host("ctx.createImageData", [receiver, ...numbers(args, 0, 2, locals, method)], "host<imagedata>");
+      }
+      case "getImageData": {
+        const args = arguments_(node, owner, method, [4]);
+        return host("ctx.getImageData", [receiver, ...numbers(args, 0, 4, locals, method)], "host<imagedata>");
+      }
+      case "putImageData": {
+        const args = arguments_(node, owner, method, [3]);
+        return host("ctx.putImageData", [
+          receiver,
+          lower(args[0], locals, "host<imagedata>", "the ImageData"),
+          ...numbers(args, 1, 2, locals, method)
+        ], "void");
+      }
+      case "drawImage": {
+        const args = arguments_(node, owner, method, [3, 5, 9]);
+        if (!CANVASES.has(ownerOf(args[0]))) fail3(args[0], "drawImage draws a canvas in compiled code");
+        const image = lower(args[0], locals, "host<canvas>", "the image");
+        const op = args.length === 3 ? "ctx.drawCanvasAt" : args.length === 5 ? "ctx.drawCanvasSized" : "ctx.drawCanvas";
+        return host(op, [receiver, image, ...numbers(args, 1, args.length - 1, locals, method)], "void");
+      }
+      case "fillText":
+      case "strokeText": {
+        const args = arguments_(node, owner, method, [3, 4]);
+        const max = args[3] ? ctx.coerce(ctx.expression(strip3(args[3]), locals), "optionalnumber", args[3]) : none("optionalnumber");
+        return host(`ctx.${method}`, [
+          receiver,
+          lower(args[0], locals, "text", "the text"),
+          ...numbers(args, 1, 2, locals, method),
+          max
+        ], "void");
+      }
+      case "setLineDash": {
+        const args = arguments_(node, owner, method, [1]);
+        return host("ctx.setLineDash", [receiver, lower(args[0], locals, "array<f64>", "the dash segments")], "void");
+      }
+      case "getLineDash":
+        arguments_(node, owner, method, [0]);
+        return host("ctx.getLineDash", [receiver], "array<f64>");
+      case "measureText":
+        fail3(node, "measureText is supported as ctx.measureText(text).width");
+      // falls through (fail throws)
+      default:
+        unsupported2();
+    }
+  }
+  function pixels(node, locals) {
+    if (!typescript_default.isNewExpression(node) || !typescript_default.isIdentifier(node.expression) || node.expression.text !== "Uint8Array" || node.arguments?.length !== 1 || !isImageBytes(strip3(node.arguments[0]))) return void 0;
+    const image = strip3(node.arguments[0]).expression;
+    return host("imageData.data", [lower(image, locals, "host<imagedata>", "the ImageData")], "typed<u8>");
+  }
+  function expression(node, locals) {
+    const made = construct(node, locals) ?? pixels(node, locals);
+    if (made) return made;
+    if (typescript_default.isPropertyAccessExpression(node) && !(typescript_default.isCallExpression(node.parent) && strip3(node.parent.expression) === node) && !(isImageBytes(node) && typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name.text === "set")) {
+      if (ctx.optionalLink(node)) return void 0;
+      return read(node, locals);
+    }
+    if (typescript_default.isCallExpression(node)) return call(node, locals);
+    return void 0;
+  }
+  function assignment2(node, locals) {
+    const left = node.left;
+    const owner = ownerOf(left.expression);
+    if (!owner) return void 0;
+    const name = left.name.text;
+    if (node.operatorToken.kind !== typescript_default.SyntaxKind.EqualsToken) fail3(node, `only = assigns ${owner}.${name}`);
+    const receiver = lower(left.expression, locals, typeOf(owner), `the ${owner}`);
+    const statement = (ir) => [{ kind: "expr", value: ir.ir }];
+    if (CANVASES.has(owner) && (name === "width" || name === "height")) {
+      return statement(host(
+        name === "width" ? "canvas.setWidth" : "canvas.setHeight",
+        [receiver, lower(node.right, locals, "f64", `the ${name}`)],
+        "void"
+      ));
+    }
+    if (!CONTEXTS.has(owner)) fail3(left, `${owner}.${name} cannot be set in compiled code`);
+    if (name === "fillStyle" || name === "strokeStyle") {
+      const kind = name === "fillStyle" ? "Fill" : "Stroke";
+      if (ownerOf(node.right) === "CanvasGradient") {
+        return statement(host(`ctx.set${kind}Gradient`, [receiver, lower(node.right, locals, "host<gradient>", "the gradient")], "void"));
+      }
+      return statement(host(`ctx.set${kind}Color`, [receiver, lower(node.right, locals, "text", `the ${name}`)], "void"));
+    }
+    if (NUMBER_PROPERTIES.has(name)) return statement(host(setter(name), [receiver, lower(node.right, locals, "f64", `the ${name}`)], "void"));
+    if (TEXT_PROPERTIES.has(name)) return statement(host(setter(name), [receiver, lower(node.right, locals, "text", `the ${name}`)], "void"));
+    if (name === "imageSmoothingEnabled") {
+      return statement(host(setter(name), [receiver, lower(node.right, locals, "bool", "imageSmoothingEnabled")], "void"));
+    }
+    fail3(left, `${owner}.${name} cannot be set in compiled code`);
+  }
+  return { expression, assignment: assignment2 };
+}
+
 // src/host.mjs
 var K3 = typescript_default.SyntaxKind;
-var HOST_TYPES = /* @__PURE__ */ new Map([
+var HOST_TYPES = new Map([
   ["Blob", { type: "host<blob>", members: {
     size: "number",
     type: "string",
@@ -4590,8 +4998,10 @@ var HOST_TYPES = /* @__PURE__ */ new Map([
     set: "function",
     keys: "function",
     values: "function"
-  } }]
+  } }],
+  ...CANVAS_TYPES
 ]);
+var BROWSER_NAMES = new Set(BROWSER_GLOBALS.map(([name]) => name));
 var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["Blob", { typeof: "function" }],
   ["Buffer", { typeof: "function" }],
@@ -4733,6 +5143,8 @@ var TEXT_ENCODINGS = /* @__PURE__ */ new Map([["utf8", false], ["utf-8", false],
 function createHost(ctx) {
   const { checker, fail: fail3, isDefaultLibrary } = ctx;
   const strip3 = (node) => ctx.stripAssertions(node);
+  const globals = ctx.browser ? new Map([...HOST_GLOBALS, ...BROWSER_GLOBALS]) : HOST_GLOBALS;
+  const browserOnly = (name) => !ctx.browser && (name === "Document" || name === "Window");
   const libraryDeclared = (symbol) => Boolean(symbol?.declarations?.length) && symbol.declarations.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isOwnDeclarationFile(decl.getSourceFile()));
   function hostInterface(type) {
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
@@ -4763,9 +5175,9 @@ function createHost(ctx) {
       const hostName = hostValue(node);
       if (hostName === "Buffer" || hostName === "Blob") return hostName;
       if (["fetch", "Response", "Headers", "Request"].includes(node.text) && fetchDeclared(node)) return node.text;
-      return HOST_GLOBALS.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : void 0;
+      return globals.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : void 0;
     }
-    if (typescript_default.isPropertyAccessExpression(node) && isGlobalThis(strip3(node.expression)) && HOST_GLOBALS.has(node.name.text)) {
+    if (typescript_default.isPropertyAccessExpression(node) && isGlobalThis(strip3(node.expression)) && globals.has(node.name.text)) {
       return node.name.text;
     }
     return void 0;
@@ -4777,7 +5189,7 @@ function createHost(ctx) {
   function typeofPath(names) {
     if (names[0] === "AbortSignal" && names.length === 2 && ["abort", "any", "timeout"].includes(names[1])) return "function";
     if (names[0] === "Buffer" && names.length === 2 && ["alloc", "from", "isBuffer", "isEncoding", "concat", "byteLength"].includes(names[1])) return "function";
-    const global = HOST_GLOBALS.get(names[0]);
+    const global = globals.get(names[0]);
     if (!global) return void 0;
     let result = global.typeof;
     let current = global.interface;
@@ -4794,9 +5206,10 @@ function createHost(ctx) {
     node = strip3(node);
     if (!ctx.isPure(node)) return void 0;
     if (globalName(node)) return true;
-    if (definedInterfaceAt(node)) return true;
+    if (definedInterfaceAt(node) && !browserOnly(definedInterfaceAt(node))) return true;
     if (typescript_default.isPropertyAccessExpression(node)) {
       const owner = definedInterfaceAt(node.expression);
+      if (browserOnly(owner)) return void 0;
       if (owner === "Blob" && ["type", "size"].includes(node.name.text)) return void 0;
       if (owner && HOST_TYPES.get(owner).members[node.name.text]) return true;
     }
@@ -4806,7 +5219,7 @@ function createHost(ctx) {
     node = strip3(node);
     if (!typescript_default.isPropertyAccessExpression(node) || !ctx.isPure(node)) return void 0;
     const owner = definedInterfaceAt(node.expression);
-    return owner ? HOST_TYPES.get(owner).members[node.name.text] : void 0;
+    return owner && !browserOnly(owner) ? HOST_TYPES.get(owner).members[node.name.text] : void 0;
   }
   function valueType(type) {
     const name = hostInterface(type);
@@ -5210,6 +5623,10 @@ function createHost(ctx) {
       const value2 = ctx.expression(right, locals);
       if (value2.type !== "f64" && value2.type !== "optionalnumber") fail3(node.right, "process.exitCode is set to a number or undefined");
       return [{ kind: "expr", value: host("process.setExitCode", [ctx.coerce(value2, "optionalnumber", node.right)], "void").ir }];
+    }
+    if (ctx.browser) {
+      const set = canvas.assignment(node, locals);
+      if (set) return set;
     }
     const owner = interfaceAt(node.left.expression);
     if (owner !== "URL" && owner !== "URLSearchParams") return void 0;
@@ -5930,7 +6347,19 @@ function createHost(ctx) {
     }
     fail3(node, "unsupported Buffer instance call to " + method);
   }
+  function nodeTarget(node) {
+    let base = typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) ? strip3(node.expression) : node;
+    while (typescript_default.isPropertyAccessExpression(base)) base = strip3(base.expression);
+    if (typescript_default.isIdentifier(base) && BROWSER_NAMES.has(base.text) && libraryDeclared(checker.getSymbolAtLocation(base))) {
+      fail3(node, `${base.text} is not provided on the Node.js target; convert with --target browser`);
+    }
+  }
   function expression(node, locals) {
+    if (!ctx.browser) nodeTarget(node);
+    else {
+      const drawn = canvas.expression(node, locals);
+      if (drawn) return drawn;
+    }
     const buffer = bufferExpression(node, locals) ?? blobExpression(node, locals);
     if (buffer) return buffer;
     const located = moduleLocation(node);
@@ -6497,12 +6926,14 @@ function createHost(ctx) {
     const message = args[0] && !ctx.isUndefined(strip3(args[0])) ? lower(args[0], locals, "text", "the DOMException message") : { kind: "textliteral", units: [] };
     return { name: "DOMException:" + (name ? name.text : "Error"), message };
   }
-  const isGlobal = (node) => typescript_default.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
+  const isGlobal = (node) => typescript_default.isIdentifier(node) && globals.has(node.text) && Boolean(hostValue(node));
+  const isAbsentGlobal = (node) => !ctx.browser && typescript_default.isIdentifier(node) && BROWSER_NAMES.has(node.text) && Boolean(hostValue(node));
+  const canvas = createCanvas({ checker, fail: fail3, strip: strip3, lower, host, hostInterface, globalName, literalProperties, ctx });
   const isGlobalFunction = (node) => {
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()) || isDefaultLibrary(decl.getSourceFile()));
   };
-  return { coerce: coerceFetch, assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, coerce: coerceFetch, assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
 
 // src/infer.mjs
@@ -19763,9 +20194,9 @@ function localMethodReplacement({
 ${code}
 }`;
     const modifiers = (target.modifiers ?? []).filter((m) => !typescript_default.isDecorator(m) && !(next && m.kind === K8.OverrideKeyword)).map((m) => m.getText() + " ").join("");
-    const setter = typescript_default.isSetAccessorDeclaration(target);
-    const keyword = next ? "" : setter ? "set " : typescript_default.isGetAccessorDeclaration(target) ? "get " : "";
-    const type = setter ? next ? ": void" : "" : target.type ? ": " + target.type.getText() : "";
+    const setter2 = typescript_default.isSetAccessorDeclaration(target);
+    const keyword = next ? "" : setter2 ? "set " : typescript_default.isGetAccessorDeclaration(target) ? "get " : "";
+    const type = setter2 ? next ? ": void" : "" : target.type ? ": " + target.type.getText() : "";
     return `${modifiers}${keyword}${next ?? target.name.text}(${signature2.join(", ")})${type} { ${prefix}
 ${code}
 }`;
@@ -22367,7 +22798,6 @@ var HOST_GLOBALS2 = /* @__PURE__ */ new Set([
   "CompressionStream",
   "XMLHttpRequest",
   "WebSocket",
-  "OffscreenCanvas",
   "createImageBitmap",
   "requestAnimationFrame",
   "FileReader",
@@ -26453,7 +26883,8 @@ function isCommonJsEntry(source, options) {
   if (source.impliedNodeFormat !== void 0) return source.impliedNodeFormat === typescript_default.ModuleKind.CommonJS;
   return options.module === typescript_default.ModuleKind.CommonJS;
 }
-function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [] } = {}) {
+function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], target = "node" } = {}) {
+  if (target !== "node" && target !== "browser") throw new Error(`--target ${target}: the target is node or browser`);
   checkInteropPackages(interopPackages);
   const both = interopPackages.find((name) => compilePackages.includes(name));
   if (both) throw new Error(`--interop-package ${both}: the package is also selected by --compile-package`);
@@ -26508,7 +26939,8 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
     compilePackages,
     interopPackages,
     units: units && unitContext(program, units),
-    environment: lowered?.environment ?? []
+    environment: lowered?.environment ?? [],
+    browser: target === "browser"
   });
 }
 function typeOnlyModule(source, checker) {
@@ -26564,7 +26996,7 @@ function failShared(node, kind, message) {
     throw error;
   }
 }
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [] } = {}, sharedKinds, reasonBindings, dataReasons, indexedViews) {
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {}, sharedKinds, reasonBindings, dataReasons, indexedViews) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = (file) => isDateDeclarationFile(file) || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
   const regexUses = /* @__PURE__ */ new Map();
@@ -26593,6 +27025,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     isDefaultLibrary,
     unionOf,
     expression: (node, locals) => expression(node, locals),
+    // `--target browser`: `document`, `window` and the canvas classes exist.
+    browser,
+    closure: (node, locals, type) => closureExpression(node, locals, type),
+    ownedFunction: (value, type, node) => ownedFunction(value, type, node),
     isUndefined: (node) => typescript_default.isIdentifier(node) && isUndefined(node),
     errorValue: (node, locals) => promises.errorValue(node, locals, "throw"),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
@@ -36465,6 +36901,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const isGlobal = (node) => typescript_default.isIdentifier(node) && node.text === "globalThis" && !checker.getSymbolAtLocation(node)?.declarations?.length;
     if (isGlobal(subject)) return "object";
     if (host.isBlobConstructor(subject)) return "function";
+    if (host.isAbsentGlobal(subject)) return "undefined";
     if (typescript_default.isIdentifier(subject) && (builtin(subject) || host.isGlobal(subject))) return host.typeofPath([subject.text]);
     const member = host.memberTypeof(subject);
     if (member) return member;
@@ -38024,11 +38461,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!shared && (!target || !["typed<u8>", "typed<view>"].includes(target.local.type))) {
           fail2(view, "DataView writes need a DataView over the whole buffer of a local Uint8Array");
         }
-        const setter = /^set(?:(Big)?(Uint|Int)(8|16|32|64)|(Float)(16|32|64))$/u.exec(method);
-        if (!setter) fail2(update, `DataView.${method} is unsupported`);
-        const bigint = Boolean(setter[1]);
-        const float = Boolean(setter[4]);
-        const width = Number(setter[3] ?? setter[5]) / 8;
+        const setter2 = /^set(?:(Big)?(Uint|Int)(8|16|32|64)|(Float)(16|32|64))$/u.exec(method);
+        if (!setter2) fail2(update, `DataView.${method} is unsupported`);
+        const bigint = Boolean(setter2[1]);
+        const float = Boolean(setter2[4]);
+        const width = Number(setter2[3] ?? setter2[5]) / 8;
         if (args.length < 2 || args.length > (width === 1 ? 2 : 3)) fail2(update, `${method} takes an offset, a value and an optional endianness`);
         const index = expression(args[0], locals);
         const value = expression(args[1], locals);
@@ -42889,14 +43326,16 @@ function convert({
   packageSources,
   interopPackages,
   builtinPackages,
-  virtualClock = false
+  virtualClock = false,
+  target: platform = "node"
 }) {
   const ir = analyzeFile(resolve12(input), project && resolve12(project), {
     allowPackages,
     compilePackages,
     packageSources,
     interopPackages,
-    builtinPackages
+    builtinPackages,
+    target: platform
   });
   if (virtualClock) ir.virtualclock = true;
   const rust = emitNative(ir, emitter);
@@ -43166,7 +43605,7 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
 
 // src/cli.mjs
 var projectUsage = "Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...";
-var usage = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs";
+var usage = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--virtual-clock] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs";
 var inferUsage = "Usage: ts-to-rust infer --package name [--from dir] [--report report.json] [--builtin-package builtin=package]...";
 function runCli(args) {
   resetUnitCache();
@@ -43231,6 +43670,7 @@ function runCli(args) {
           "interop-package": { type: "string", multiple: true },
           "builtin-package": { type: "string", multiple: true },
           "virtual-clock": { type: "boolean" },
+          target: { type: "string" },
           help: { type: "boolean" }
         }
       });
@@ -43249,7 +43689,8 @@ function runCli(args) {
           packageSources: values["package-source"],
           interopPackages: values["interop-package"],
           builtinPackages: values["builtin-package"],
-          virtualClock: values["virtual-clock"]
+          virtualClock: values["virtual-clock"],
+          target: values.target ?? "node"
         });
       }
     }

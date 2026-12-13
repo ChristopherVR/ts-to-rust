@@ -25,10 +25,11 @@ export function workspace(t, prefix = 'ts-rust-') {
   const write = (path, text) => writeFileSync(join(root, path), text);
   const read = path => readFileSync(join(root, path), 'utf8');
   write('tsconfig.json', TSCONFIG);
-  const compile = () => {
+  // `options` are further command line options (`--target browser`).
+  const compile = (options = []) => {
     const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
     return frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
-      ...(emitter ? ['--emitter', emitter] : [])]);
+      ...(emitter ? ['--emitter', emitter] : []), ...options]);
   };
   return { root, run, write, read, compile };
 }

@@ -33,11 +33,12 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_crypto`, subtle part | `crypto.subtle` | `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `hmac = "=0.12.1"`, `aes = "=0.8.4"`, `cbc = "=0.1.2"` (feature `alloc`) |
 | (inline) | `structuredClone` | none |
 | `__tsr_host_fetch` | `fetch`, `Response`, `Headers` (see [`fetch`](#fetch)) | `ureq = "=3.6.0"` (features `rustls`, `gzip`) on targets other than `wasm32`; `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32` |
+| `__tsr_host_canvas` | Canvas 2D with `--target browser` (see [Canvas](#canvas)) | `tiny-skia = "=0.12.0"` and `svgtypes = "=0.16.2"` on targets other than `wasm32`; `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32` |
 | `__tsr_js` | On `wasm32` only: the JavaScript host's clock, `Math.random` seed, console and timers (see [WebAssembly](../generated-code.md#webassembly)) | `wasm-bindgen = "=0.2.130"`, for `wasm32` only |
 
 ### Feature detection
 
-The compiled program's host has these APIs, as Node.js does: `typeof globalThis.crypto` is `'object'`, `typeof crypto.getRandomValues` is `'function'`, and `globalThis.crypto?.subtle` and `crypto?.getRandomValues` test true. These fold at compile time, so a detection branch for a missing API is not compiled. `typeof process` is `'object'` (see [`process`](#process)). `typeof fetch`, `typeof Headers` and `typeof Response` are `'function'`. Other non-ECMAScript globals (`document`, `window`, ...) are absent: `typeof globalThis.document` is `'undefined'` (see [host detection](control-flow.md)).
+The compiled program's host has these APIs, as Node.js does: `typeof globalThis.crypto` is `'object'`, `typeof crypto.getRandomValues` is `'function'`, and `globalThis.crypto?.subtle` and `crypto?.getRandomValues` test true. These fold at compile time, so a detection branch for a missing API is not compiled. `typeof process` is `'object'` (see [`process`](#process)). `typeof fetch`, `typeof Headers` and `typeof Response` are `'function'`. Other non-ECMAScript globals (`document`, `window`, ...) are absent: `typeof document` and `typeof globalThis.document` are `'undefined'` (see [host detection](control-flow.md)), and a use of them fails at conversion. With `--target browser` (see [Canvas](#canvas)), `typeof document` and `typeof window` are `'object'` and `typeof OffscreenCanvas`, `typeof Path2D` and `typeof ImageData` are `'function'`.
 
 ### Async operations and the event loop
 
@@ -384,6 +385,37 @@ The response arrives whole before `fetch` resolves (natively and on `wasm32`); `
 
 Event listeners on an `AbortSignal` (`signal.addEventListener('abort', ...)`), `FormData` bodies, `Response.json(...)`/`Response.error()`/`Response.redirect(...)`, `response.clone()`, and streams other than a response's body fail at conversion.
 
+## Canvas
+
+Canvas 2D needs the browser target: `--target browser` on the command line (see [Configuration](../configuration.md)) gives the program `document`, `window`, `OffscreenCanvas`, `Path2D` and `ImageData`. The default target is Node.js, which has none of them. On that target `typeof document` is `'undefined'`, and a use of a browser global fails at conversion.
+
+A canvas comes from `document.createElement('canvas')` (300 by 150) or `new OffscreenCanvas(width, height)`. The supported surface:
+
+| Interface | Supported |
+|---|---|
+| `HTMLCanvasElement`, `OffscreenCanvas` | `width`, `height` (setting either clears the bitmap and resets the context), `getContext('2d')`; `toDataURL(type?)` and `toBlob(callback, type?)` on a canvas element; `convertToBlob({ type })` on an `OffscreenCanvas` |
+| `CanvasRenderingContext2D` | `save`, `restore`, `reset`, `scale`, `rotate`, `translate`, `transform`, `setTransform(a, b, c, d, e, f)`, `resetTransform`; `beginPath`, `closePath`, `moveTo`, `lineTo`, `quadraticCurveTo`, `bezierCurveTo`, `arc`, `ellipse`, `rect`; `fill(path?, rule?)`, `stroke(path?)`, `clip(path?, rule?)`, `fillRect`, `strokeRect`, `clearRect`; `fillStyle` and `strokeStyle` (a CSS color or a gradient), `lineWidth`, `lineCap`, `lineJoin`, `miterLimit`, `setLineDash`, `getLineDash`, `lineDashOffset`, `globalAlpha`, `globalCompositeOperation`, `imageSmoothingEnabled`, `font`, `textAlign`, `textBaseline`; `createLinearGradient`, `createRadialGradient`; `createImageData(w, h)`, `getImageData`, `putImageData(image, dx, dy)`; `drawImage` of a canvas (3, 5 and 9 arguments); `fillText`, `strokeText`, `measureText(text).width`; `canvas` |
+| `CanvasGradient` | `addColorStop` |
+| `Path2D` | `new Path2D()`, `new Path2D(path)`, `new Path2D(svgPathData)`; the path methods above; `addPath(path)` |
+| `ImageData` | `new ImageData(w, h)`, `width`, `height`, `data.set(bytes, offset?)` (also of `new Uint8ClampedArray(bytes)`), `new Uint8Array(image.data)` (a copy of the pixels) |
+
+On `wasm32` each operation calls the page's own canvas, so the program draws exactly what the browser draws, text included. Where the page has no `document` (a worker), `document.createElement('canvas')` makes an `OffscreenCanvas`.
+
+Natively a canvas is a [tiny-skia](https://github.com/linebender/tiny-skia) bitmap, drawn as the HTML specification describes:
+
+- path points are transformed when they are added;
+- styles, line widths and dashes apply in the user space of the current transform;
+- gradients are placed in that space;
+- `getImageData` and `putImageData` convert between the premultiplied bitmap and straight alpha;
+- `toDataURL` and `toBlob` encode PNG (the type every canvas supports, whatever type is asked for);
+- invalid colors, widths and enumerated values are ignored;
+- non-finite arguments do nothing;
+- the browsers' `IndexSizeError`, `SyntaxError` and `InvalidStateError` DOMExceptions are thrown where they throw them.
+
+Colors are serialized as browsers serialize them (`#rrggbb`, `rgba(r, g, b, a)`). Anti-aliased edges can differ from Skia's in the last bits of coverage: `test/canvas.test.mjs` checks the native drawings against Skia (@napi-rs/canvas) pixel by pixel within that tolerance.
+
+Text needs fonts, which a native program does not have, so `fillText`, `strokeText` and `measureText` throw a `NotSupportedError` natively. They work on `wasm32`. The rest of the DOM fails at conversion. That includes other elements, `document` members other than `createElement('canvas')`, `window` members, images (`new Image()`, `createImageBitmap`) and patterns. So does other `ImageData.data` use, and `Uint8ClampedArray` itself apart from the `data.set` form above.
+
 ## What fails closed
 
 Everything not listed above fails at conversion, among them:
@@ -392,7 +424,7 @@ Everything not listed above fails at conversion, among them:
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
-- `FormData`, `AbortSignal` event listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
+- `FormData`, `AbortSignal` event listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members, the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
 ### Compression
 

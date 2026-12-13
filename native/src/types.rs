@@ -132,10 +132,15 @@ pub(crate) enum Host {
     BodyStream,
     BodyReader,
     ReadResult,
+    Canvas,
+    Context2d,
+    Gradient,
+    Path2d,
+    ImageData,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 18] = [
+    const ALL: [(Self, &'static str, &'static str); 23] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -201,6 +206,23 @@ impl Host {
             Self::ReadResult,
             "readresult",
             "self::__tsr_host_fetch::ReadResult",
+        ),
+        (Self::Canvas, "canvas", "self::__tsr_host_canvas::Canvas"),
+        (
+            Self::Context2d,
+            "context2d",
+            "self::__tsr_host_canvas::Context",
+        ),
+        (
+            Self::Gradient,
+            "gradient",
+            "self::__tsr_host_canvas::Gradient",
+        ),
+        (Self::Path2d, "path2d", "self::__tsr_host_canvas::Path2D"),
+        (
+            Self::ImageData,
+            "imagedata",
+            "self::__tsr_host_canvas::ImageData",
         ),
     ];
 

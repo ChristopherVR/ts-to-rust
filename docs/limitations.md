@@ -25,7 +25,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | JavaScript packages from source (`--compile-package`) | CommonJS packages including [xmldom’s parser, DOM and serializer](modules/javascript-packages.md) |
 | Interop mode (`--interop-package`) | Synchronous APIs and [promise results](modules/interop.md#promises-and-the-event-loop) |
 | Host APIs | Selected [host APIs](language/host-apis.md) including file I/O, paths, URLs and Web Crypto |
-| WebAssembly (`wasm32-unknown-unknown`) | The event loop, timers, the clock, `Math.random` and the console run on the JavaScript host; async exports are futures. See [WebAssembly](generated-code.md#webassembly). `fetch` calls the host's. Not yet: canvas and the browser globals, Web Crypto's random source and file I/O |
+| WebAssembly (`wasm32-unknown-unknown`) | The event loop, timers, the clock, `Math.random` and the console run on the JavaScript host; async exports are futures. See [WebAssembly](generated-code.md#webassembly). `fetch` calls the host's, and with `--target browser` [canvas](language/host-apis.md#canvas) draws on the page's. Not yet: Web Crypto's random source and file I/O |
 
 The construct-by-construct reference, including every case that fails at conversion, is in [Language support](language/index.md).
 

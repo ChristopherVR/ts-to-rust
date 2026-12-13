@@ -70,17 +70,23 @@ function dependencies(read, root) {
 }
 
 // Runs `name`, an exported async function resolving to a string, in Node.js (the expected
-// output), then compiled to wasm32 in Node.js and in Chromium.
-export async function compareWasm(t, source, name) {
+// output), then compiled to wasm32 in Node.js and in Chromium. A program for the browser
+// (`target: 'browser'`, which `document` and the canvas need) runs only in Chromium, against
+// `expected`.
+export async function compareWasm(t, source, name, { target = 'node', expected: given } = {}) {
   if (!requireWasm(t)) return;
   const { root, run, write, read, compile } = workspace(t, 'ts-rust-wasm-');
   write('entry.ts', source);
-  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
-    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
-  write('node.cjs', `${CONSOLE}\nreport(require('./bundle.cjs').${name}());\n`);
-  const expected = success(run(process.execPath, ['node.cjs']));
+  const browserOnly = target === 'browser';
+  let expected = given;
+  if (!browserOnly) {
+    await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+      bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+    write('node.cjs', `${CONSOLE}\nreport(require('./bundle.cjs').${name}());\n`);
+    expected = success(run(process.execPath, ['node.cjs']));
+  }
 
-  success(compile());
+  success(compile(['--target', target]));
   mkdirSync(join(root, 'src'));
   write('src/generated.rs', read('generated.rs'));
   write('rust-toolchain.toml', readFileSync(join(repository, 'rust-toolchain.toml'), 'utf8'));
@@ -111,7 +117,7 @@ export async function compareWasm(t, source, name) {
   write('wasm.cjs', `${CONSOLE}\nreport(require('./pkg-node/wasm_case.js').run().catch(text => {\n`
     + `  const [errorName, ...rest] = String(text).split(': ');\n  const error = new Error(rest.join(': '));\n`
     + `  error.name = errorName;\n  throw error;\n}));\n`);
-  assert.equal(success(run(process.execPath, ['wasm.cjs'])), expected, 'wasm32 in Node.js');
+  if (!browserOnly) assert.equal(success(run(process.execPath, ['wasm.cjs'])), expected, 'wasm32 in Node.js');
   assert.equal(await inBrowser(root), expected, 'wasm32 in Chromium');
 }
 
@@ -125,6 +131,16 @@ async function inBrowser(root) {
 <body style="font: 14px monospace; margin: 2em"><h3>${root.replace(/\\/gu, '/')}</h3><pre id="lines"></pre>
 <script type="module">
 const list = document.getElementById('lines');
+// Each canvas the program makes is also shown on the page (enlarged), to watch a headed run.
+const create = document.createElement.bind(document);
+document.createElement = (tag, options) => {
+  const element = create(tag, options);
+  if (String(tag).toLowerCase() === 'canvas') {
+    element.style.cssText = 'width: 240px; image-rendering: pixelated; border: 1px solid #ccc; margin: 4px';
+    document.body.append(element);
+  }
+  return element;
+};
 for (const level of ['log', 'error']) {
   const original = console[level].bind(console);
   console[level] = (...args) => { list.textContent += (level === 'error' ? '[stderr] ' : '') + args.join(' ') + '\\n'; original(...args); };

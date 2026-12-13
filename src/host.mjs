@@ -15,6 +15,7 @@ import ts from 'typescript';
 import { ENCODINGS, FIRST_SINGLE_BYTE, encodingOfLabel } from './host-encoding.mjs';
 
 const K = ts.SyntaxKind;
+import { BROWSER_GLOBALS, CANVAS_TYPES, createCanvas } from './canvas.mjs';
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
@@ -50,7 +51,10 @@ const HOST_TYPES = new Map([
     releaseLock: 'function' } }],
   ['Headers', { type: 'host<headers>', members: { append: 'function', delete: 'function', get: 'function',
     getSetCookie: 'function', has: 'function', set: 'function', keys: 'function', values: 'function' } }],
+  ...CANVAS_TYPES,
 ]);
+// The globals only the browser target has (`--target browser`, see src/canvas.mjs).
+const BROWSER_NAMES = new Set(BROWSER_GLOBALS.map(([name]) => name));
 // Host globals and their `typeof`; objects name their interface in HOST_TYPES.
 const HOST_GLOBALS = new Map([
   ['Blob', { typeof: 'function' }],
@@ -160,6 +164,10 @@ const TEXT_ENCODINGS = new Map([['utf8', false], ['utf-8', false], ['latin1', tr
 export function createHost(ctx) {
   const { checker, fail, isDefaultLibrary } = ctx;
   const strip = node => ctx.stripAssertions(node);
+  // The host's globals: with `--target browser` also `document`, `window` and the canvas classes.
+  const globals = ctx.browser ? new Map([...HOST_GLOBALS, ...BROWSER_GLOBALS]) : HOST_GLOBALS;
+  // The browser's document and window, which the Node.js target does not have.
+  const browserOnly = name => !ctx.browser && (name === 'Document' || name === 'Window');
 
   // Declared by the standard library, or by the layer's own declarations (src/host-url.d.ts
   // for a program without the DOM library).
@@ -204,9 +212,9 @@ export function createHost(ctx) {
       const hostName = hostValue(node);
       if (hostName === 'Buffer' || hostName === 'Blob') return hostName;
       if (['fetch', 'Response', 'Headers', 'Request'].includes(node.text) && fetchDeclared(node)) return node.text;
-      return HOST_GLOBALS.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : undefined;
+      return globals.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : undefined;
     }
-    if (ts.isPropertyAccessExpression(node) && isGlobalThis(strip(node.expression)) && HOST_GLOBALS.has(node.name.text)) {
+    if (ts.isPropertyAccessExpression(node) && isGlobalThis(strip(node.expression)) && globals.has(node.name.text)) {
       return node.name.text;
     }
     return undefined;
@@ -227,7 +235,7 @@ export function createHost(ctx) {
         && ['abort', 'any', 'timeout'].includes(names[1])) return 'function';
     if (names[0] === 'Buffer' && names.length === 2
         && ['alloc', 'from', 'isBuffer', 'isEncoding', 'concat', 'byteLength'].includes(names[1])) return 'function';
-    const global = HOST_GLOBALS.get(names[0]);
+    const global = globals.get(names[0]);
     if (!global) return undefined;
     let result = global.typeof;
     let current = global.interface;
@@ -247,9 +255,10 @@ export function createHost(ctx) {
     node = strip(node);
     if (!ctx.isPure(node)) return undefined;
     if (globalName(node)) return true;
-    if (definedInterfaceAt(node)) return true;
+    if (definedInterfaceAt(node) && !browserOnly(definedInterfaceAt(node))) return true;
     if (ts.isPropertyAccessExpression(node)) {
       const owner = definedInterfaceAt(node.expression);
+      if (browserOnly(owner)) return undefined;
       if (owner === 'Blob' && ['type', 'size'].includes(node.name.text)) return undefined;
       if (owner && HOST_TYPES.get(owner).members[node.name.text]) return true;
     }
@@ -262,7 +271,7 @@ export function createHost(ctx) {
     node = strip(node);
     if (!ts.isPropertyAccessExpression(node) || !ctx.isPure(node)) return undefined;
     const owner = definedInterfaceAt(node.expression);
-    return owner ? HOST_TYPES.get(owner).members[node.name.text] : undefined;
+    return owner && !browserOnly(owner) ? HOST_TYPES.get(owner).members[node.name.text] : undefined;
   }
 
   // The compiler type of a checked type the host layer represents.
@@ -692,6 +701,10 @@ export function createHost(ctx) {
       const value = ctx.expression(right, locals);
       if (value.type !== 'f64' && value.type !== 'optionalnumber') fail(node.right, 'process.exitCode is set to a number or undefined');
       return [{ kind: 'expr', value: host('process.setExitCode', [ctx.coerce(value, 'optionalnumber', node.right)], 'void').ir }];
+    }
+    if (ctx.browser) {
+      const set = canvas.assignment(node, locals);
+      if (set) return set;
     }
     const owner = interfaceAt(node.left.expression);
     if (owner !== 'URL' && owner !== 'URLSearchParams') return undefined;
@@ -1467,7 +1480,21 @@ export function createHost(ctx) {
     fail(node, 'unsupported Buffer instance call to ' + method);
   }
 
+  // A use of a browser global (`document.createElement(...)`, `new Path2D()`) on the Node.js target.
+  function nodeTarget(node) {
+    let base = ts.isNewExpression(node) || ts.isCallExpression(node) ? strip(node.expression) : node;
+    while (ts.isPropertyAccessExpression(base)) base = strip(base.expression);
+    if (ts.isIdentifier(base) && BROWSER_NAMES.has(base.text) && libraryDeclared(checker.getSymbolAtLocation(base))) {
+      fail(node, `${base.text} is not provided on the Node.js target; convert with --target browser`);
+    }
+  }
+
   function expression(node, locals) {
+    if (!ctx.browser) nodeTarget(node);
+    else {
+      const drawn = canvas.expression(node, locals);
+      if (drawn) return drawn;
+    }
     const buffer = bufferExpression(node, locals) ?? blobExpression(node, locals);
     if (buffer) return buffer;
     const located = moduleLocation(node);
@@ -2051,7 +2078,11 @@ export function createHost(ctx) {
   }
 
   // Whether an identifier names a host global (`process`, `crypto`) by its declarations.
-  const isGlobal = node => ts.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
+  const isGlobal = node => ts.isIdentifier(node) && globals.has(node.text) && Boolean(hostValue(node));
+  // A browser global (`document`) named on the Node.js target, where it is absent.
+  const isAbsentGlobal = node => !ctx.browser && ts.isIdentifier(node) && BROWSER_NAMES.has(node.text)
+    && Boolean(hostValue(node));
+  const canvas = createCanvas({ checker, fail, strip, lower, host, hostInterface, globalName, literalProperties, ctx });
 
   // Timer overloads can come from both the default library and Node.js declarations.
   const isGlobalFunction = node => {
@@ -2060,5 +2091,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { coerce: coerceFetch, assignment, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, coerce: coerceFetch, assignment, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

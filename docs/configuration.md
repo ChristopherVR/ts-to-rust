@@ -11,7 +11,7 @@ The compiler is configured entirely by command-line flags and by the project's `
 ```text
 node bin/ts-to-rust.mjs [--project tsconfig.json] [--emitter path] [--allow-package name]...
   [--compile-package name]... [--package-source name=dir]... [--interop-package name]...
-  [--builtin-package builtin=package]... [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs
+  [--builtin-package builtin=package]... [--virtual-clock] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs
 ```
 
 The synopses on this page run the front end from a checkout (`node bin/ts-to-rust.mjs`); the [installed binary](#the-installed-binary) takes the same arguments as `ts-to-rust ...`.
@@ -28,6 +28,7 @@ The synopses on this page run the front end from a checkout (`node bin/ts-to-rus
 | `--builtin-package` | `builtin=package` or `builtin=` | yes | Change the built-in map of `--compile-package`: compile the Node.js built-in module `builtin`, when a compiled package requires it, from the npm package `package`; `builtin=` keeps Node.js's own module (not compiled). See [Node.js built-in modules](modules/javascript-packages.md#node-js-built-in-modules). |
 | `--interop-package` | exact package name | yes | Keep the package as JavaScript, run by embedded QuickJS. Cannot be combined with `--compile-package` for the same package. See [Interop mode](modules/interop.md). |
 | `--virtual-clock` | | no | Run timers on a virtual clock instead of the wall clock, for deterministic tests: a program never waits for a timer. See [Timers](language/async.md#timers). |
+| `--target` | `node` (default) or `browser` | no | The JavaScript host the program is written for. `node` has Node.js's globals; `browser` adds `document`, `window`, `OffscreenCanvas`, `Path2D` and `ImageData` for [Canvas 2D](language/host-apis.md#canvas), drawn natively with tiny-skia and on `wasm32` with the page's canvas. |
 | `--help` | | | Print usage and exit. |
 
 Package names must be exact names (`name` or `@scope/name`), not import subpaths.
