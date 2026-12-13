@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.16
+
+- Lower checked native URI codecs and optional text returns (1e2f33d)
+
+Built from main commit 1e2f33dd53a14a3956e49192cbf0a7a0c462e6b1.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
