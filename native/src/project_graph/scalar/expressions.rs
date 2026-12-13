@@ -762,6 +762,14 @@ pub(super) fn lower(
                 return Ok((Ty::Number, lowered));
             }
             let name = identifier(target, source)?;
+            if is_uri_intrinsic(name) && !locals.contains_key(name) && !globals.contains_key(name) {
+                let arg = single_child(args_node)?;
+                let (ty, value) = visit(arg)?;
+                if ty != Ty::Text {
+                    return fail(arg, "URI intrinsics require a typed string");
+                }
+                return Ok((Ty::Text, json!({"kind":"host","op":name,"args":[value]})));
+            }
             let binding = locals
                 .get(name)
                 .or_else(|| globals.get(name))
@@ -849,6 +857,13 @@ fn replace_arrow(
         ("fn<text>", vec![])
     };
     Ok(json!({"kind":"closure", "type":signature, "params":params, "body":body}))
+}
+
+pub(super) fn is_uri_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "encodeURI" | "decodeURI" | "encodeURIComponent" | "decodeURIComponent"
+    )
 }
 
 fn as_byte_view(input: Value) -> Value {

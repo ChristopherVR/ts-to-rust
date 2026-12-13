@@ -103,6 +103,24 @@ impl ReturnType {
                 text_literals: None,
             });
         }
+        if let [left, right] = children(inner).as_slice() {
+            let left = aliases.expand(*left, source)?;
+            let right = aliases.expand(*right, source)?;
+            let is_text = |node: Node<'_>| {
+                node.kind() == "predefined_type"
+                    && text(node, source).is_ok_and(|word| word == "string")
+            };
+            let is_undefined = |node: Node<'_>| {
+                node.kind() == "literal_type"
+                    && text(node, source).is_ok_and(|word| word == "undefined")
+            };
+            if (is_text(left) && is_undefined(right)) || (is_undefined(left) && is_text(right)) {
+                return Ok(Self {
+                    ty: Ty::OptionalText,
+                    text_literals: None,
+                });
+            }
+        }
         let mut literals = BTreeSet::new();
         let mut arms = vec![inner];
         let mut count = 0;
@@ -867,7 +885,22 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
     }
 
     fn return_value(&self, node: Node<'_>, locals: &Symbols) -> Result<Value> {
+        if self.result.ty == Ty::OptionalText
+            && matches!(node.kind(), "undefined" | "identifier")
+            && text(node, self.source)? == "undefined"
+            && !locals.contains_key("undefined")
+            && !self.globals.contains_key("undefined")
+        {
+            return Ok(
+                json!({"kind":"return","value":{"kind":"undefined","type":"optionaltext","annotated":true}}),
+            );
+        }
         let (actual, value) = self.expression(node, locals)?;
+        let (actual, value) = if self.result.ty == Ty::OptionalText && actual == Ty::Text {
+            (Ty::OptionalText, json!({"kind":"some","value":value}))
+        } else {
+            (actual, value)
+        };
         self.result.check(node, actual, &value)?;
         Ok(json!({"kind": "return", "value": value}))
     }
@@ -1139,7 +1172,11 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
         mutable: bool,
     ) -> Result<()> {
         let name = identifier(node, self.source)?;
-        if name == "Math" || self.globals.contains_key(name) || locals.contains_key(name) {
+        if matches!(name, "Math" | "undefined")
+            || expressions::is_uri_intrinsic(name)
+            || self.globals.contains_key(name)
+            || locals.contains_key(name)
+        {
             return fail(
                 node,
                 "shadowing bindings with local declarations is not supported",

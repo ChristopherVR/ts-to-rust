@@ -1689,6 +1689,117 @@ fn native_type_alias_use_cannot_hide_unsupported_types_or_invalid_values() {
 }
 
 #[test]
+fn native_uri_codecs_preserve_utf16_and_caught_uri_errors_without_runtime_bridge() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            type Label = string;
+            type MaybeText = undefined | Label;
+            export function component(s: string): string { return encodeURIComponent(s); }
+            export function uri(s: string): string { return encodeURI(s); }
+            export function componentRead(s: string): string { return decodeURIComponent(s); }
+             export function maybe(s: string): MaybeText {
+                try { return decodeURIComponent(s); }
+                catch { return undefined; }
+            }
+            export function forward(s: string): Label | undefined { return maybe(s); }
+            export function fallback(s: string): string { return forward(s) ?? 'missing'; }
+            function decodeURI(s: string): string { return s + '?'; }
+            export function local(s: string): string { return decodeURI(s); }
+        "#,
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(component(u("é/a +💡")).unwrap(),u("%C3%A9%2Fa%20%2B%F0%9F%92%A1"));
+            assert_eq!(uri(u("https://example.test/q=a b#é")).unwrap(),u("https://example.test/q=a%20b#%C3%A9"));
+            assert_eq!(component_read(u("%3F%3F%25%2F")).unwrap(),u("??%/"));
+            assert_eq!(component_read(vec![0xd800]).unwrap(),vec![0xd800]);
+            assert!(component(vec![0xd800]).is_err());
+            assert!(component_read(u("%ED%A0%80")).is_err());
+            assert_eq!(maybe(u("%C3%A9")),Some(u("é")));
+            assert_eq!(forward(u("")),Some(u("")));
+            assert_eq!(maybe(u("x%G0")),None);
+            assert_eq!(fallback(u("%G0")),u("missing"));
+            assert_eq!(fallback(u("")),u(""));
+            assert_eq!(local(u("local")),u("local?"));
+        }
+    "#);
+    run_rust_probe(&fixture, &generated);
+
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            "export function raw(value: string): string { return decodeURI(value); }",
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    run_rust_probe(
+        &fixture,
+        &(String::from_utf8(output.stdout).unwrap()
+            + r#"
+        fn main() {
+            let input = "%3F%2F%3a%68".encode_utf16().collect();
+            assert_eq!(raw(input).unwrap(), "%3F%2F%3ah".encode_utf16().collect::<Vec<_>>());
+        }
+    "#),
+    );
+}
+
+#[test]
+fn native_uri_and_optional_returns_reject_coercion_unsupported_unions_and_shadowing() {
+    for source in [
+        "export function invalid(): string { return encodeURI(42); }",
+        "export function invalid(s: string): string { return decodeURIComponent(); }",
+        "export function invalid(s: string): string { return decodeURIComponent(s, s); }",
+        "export function invalid(s: string): string { return encodeURI?.(s); }",
+        "export function invalid(decodeURI: string): string { return decodeURI(decodeURI); }",
+        "export function invalid(s: string): string { const v = decodeURI(s); const decodeURI = 'local'; return v; }",
+        "export function invalid(): string | undefined { if (true) return undefined; const undefined = 'local'; return undefined; }",
+        "export function invalid(): string { return undefined; }",
+        "export function invalid(): string | undefined { return 123; }",
+        "export function invalid(): number | undefined { return undefined; }",
+        "export function invalid(): string | null { return null; }",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn native_type_only_default_imports_erase_modules_and_keep_value_checks() {
     let declarations = "export default interface Options { scale: number }";
     let main = "import type Options from './other.js'; export const count = 42;";
