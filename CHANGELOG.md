@@ -3,6 +3,15 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.22
+
+- Support Uint8ClampedArray, AbortSignal abort listeners and the server's response head (29f48e4)
+- Add Canvas 2D and the browser target (1fb9be9)
+- Support Request, RequestInit, fetch values, Response bodies and redirect modes (ffc56e8)
+- Run compiled programs on wasm32 and support fetch, Response and Headers (3034a22)
+
+Built from main commit 29f48e40e1ab5e3d04a257f273b048e6e8964ac9.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
