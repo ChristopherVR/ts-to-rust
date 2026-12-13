@@ -5617,3 +5617,157 @@ fn native_projects_private_stateless_module_regex_tests() {
         );
     }
 }
+
+#[test]
+fn native_owned_maps_preserve_utf16_keys_insertion_order_and_undefined() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            type Texts = Map<string, string>;
+            export function collected(input: string): Texts {
+                const entries = new Map<string, string>();
+                for (const match of input.matchAll(/([ab])(?::([0-9]+))?/g)) {
+                    entries.set(match[1] ?? 'unreachable', match[2] ?? '');
+                }
+                entries.set('\uD800', '');
+                return entries;
+            }
+            export function inspect(key: string): number {
+                const numbers = new Map<string, number>();
+                numbers.set('x', 10);
+                numbers.set('', 0);
+                if (numbers.has(key)) numbers.set(key, (numbers.get(key) ?? 0) + 1);
+                numbers.delete('x');
+                return (numbers.get(key) ?? 20) + numbers.size;
+            }
+            export function missing_capture(s: string): string {
+                for (const m of s.matchAll(/a/g)) {
+                    return m[31] ?? 'missing';
+                }
+                return 'no match';
+            }
+            export function label(k: string): string {
+                const labels = new Map<string, string>();
+                labels.set('defined', '');
+                return labels.get(k) ?? 'missing';
+            }
+            export function empty(): number {
+                const numbers = new Map<string, number>();
+                numbers.set('x', 1);
+                numbers.clear();
+                return numbers.size;
+            }
+            export function fresh(): Map<string, string> {
+                const out = new Map<string, string>();
+                return out;
+            }
+            export function discarded(): number {
+                const local = new Map<string, string>();
+                local.set('discarded', 'value');
+                return 7;
+            }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let rust = String::from_utf8(output.stdout).unwrap();
+    run_rust_probe(
+        &fixture,
+        &(rust
+            + r#"
+        fn main() {
+            let text = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            let m = collected(text("b a:12 b:05 a")).unwrap();
+            assert_eq!(m.keys().cloned().collect::<Vec<_>>(), [text("b"), text("a"), vec![0xd800]]);
+            assert_eq!(m.get(&text("b")), Some(text("05")));
+            assert_eq!(m.get(&text("a")), Some(text("")));
+            assert_eq!(m.get(&[0xd800]), Some(text("")));
+            assert_eq!(m.get(&[0xfffd]), None);
+            assert_eq!(inspect(text("")), 2.0);
+            assert_eq!(inspect(text("x")), 21.0);
+            assert_eq!(inspect(text("missing")), 21.0);
+            assert_eq!(missing_capture(text("a")).unwrap(), text("missing"));
+            assert_eq!(missing_capture(text("b")).unwrap(), text("no match"));
+            assert_eq!(label(text("defined")), text(""));
+            assert_eq!(label(text("other")), text("missing"));
+            assert_eq!(empty(), 0.0);
+            assert_eq!(fresh().size(), 0.0);
+            assert_eq!(discarded(), 7.0);
+        }
+    "#),
+    );
+}
+
+#[test]
+fn native_maps_and_match_captures_reject_unproved_identity_and_dynamic_operations() {
+    for (source, message) in [
+        (
+            "export function f(m: Map<string, string>): number { return m.size; }",
+            "shared identity",
+        ),
+        (
+            "export function f(): Map<string, number> { const a = new Map<string, number>(); const b = a; return b; }",
+            "not aliases",
+        ),
+        (
+            "export function f(): Map<string, number> { const a = new Map<string, number>(); a.set('x', 'y'); return a; }",
+            "does not match its type",
+        ),
+        (
+            "export function f(): Map<string, number> { const a = new Map<string, number>(); a.set?.('x', 1); return a; }",
+            "direct standalone",
+        ),
+        (
+            "export function f(): Map<string, string> { return new Map<string, string>([['k', 'v']]); }",
+            "fresh, unshadowed",
+        ),
+        (
+            "export function f(Map: number): Map<string, string> { return new Map<string, string>(); }",
+            "fresh, unshadowed",
+        ),
+        (
+            "export function f(): Map<number, string> { return new Map<number, string>(); }",
+            "string keys",
+        ),
+        (
+            "export function f(s: string, i: number): string { for (const m of s.matchAll(/a/g)) { return m[i] ?? ''; } return ''; }",
+            "constant numeric index",
+        ),
+        (
+            "export function f(s: string): string { for (const m of s.matchAll(/(a)?b/g)) { return m[1]; } return ''; }",
+            "return expression",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

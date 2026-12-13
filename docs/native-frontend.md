@@ -142,6 +142,19 @@ package validation remain separate work.
 
 ## Entry lowering details
 
+Functions may return a freshly owned, explicitly typed `Map<string, string>` or
+`Map<string, number>`. Local `new Map<K, V>()` bindings support direct `get`, `has`,
+`size`, and standalone `set`, `delete` and `clear`. Rust uses the same UTF-16 key
+comparison and insertion order as JavaScript, including replacement of an existing
+key without moving it. An absent lookup remains undefined, not a default value.
+Map parameters, map aliases at runtime, non-scalar map values, and constructor
+initializers are not yet lowered.
+
+Within a checked `for (const match of text.matchAll(/…/g))` block, a constant
+index from 0 to 31 reads a capture. A capture the pattern can omit is optional;
+use a fallback if the consuming operation requires a string. The capture object
+does not escape the loop in this mode.
+
 The standalone graph binary accepts a checked TypeScript entry without Node:
 
 ```sh

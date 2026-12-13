@@ -1,4 +1,5 @@
 mod aliases;
+mod collections;
 mod decoders;
 mod expressions;
 mod regex;
@@ -24,6 +25,7 @@ enum Ty {
     Bytes,
     OwnedBytes,
     DataView,
+    Map(collections::MapValue),
     OptionalNumber,
     OptionalText,
     Text,
@@ -39,6 +41,7 @@ impl Ty {
             Self::Bytes => "bytes",
             Self::OwnedBytes => "typed<u8>",
             Self::DataView => "dataview",
+            Self::Map(value) => value.name(),
             Self::OptionalNumber => "optionalnumber",
             Self::OptionalText => "optionaltext",
             Self::Text => "text",
@@ -54,6 +57,7 @@ enum Shape {
     Decoder(decoders::Decoder),
     RegexTest(Value),
     FailureCallback(Vec<Ty>),
+    Match(u32),
     Function {
         params: Vec<Parameter>,
         result: ReturnType,
@@ -304,7 +308,7 @@ fn references(items: &[Value]) -> BTreeSet<&str> {
             Value::Object(fields) => {
                 if matches!(
                     fields.get("kind").and_then(Value::as_str),
-                    Some("variable" | "call")
+                    Some("variable" | "call" | "mapchange")
                 ) && let Some(name) = fields.get("name").and_then(Value::as_str)
                 {
                     found.insert(name);
@@ -658,6 +662,9 @@ impl Frontend<'_> {
                 Shape::FailureCallback(_) => {
                     return fail(declaration.node, "failure callbacks must be parameters");
                 }
+                Shape::Match(_) => {
+                    return fail(declaration.node, "match captures must stay in their loop");
+                }
                 Shape::Value(_) => {
                     let value = self
                         .constants
@@ -782,6 +789,7 @@ impl Frontend<'_> {
                 return Err("failure callbacks cannot be exported as values".into());
             }
             Shape::TypeOnly => return Err("type-only bindings cannot be exported as values".into()),
+            Shape::Match(_) => return Err("match captures must stay in their loop".into()),
         })
     }
 }
@@ -874,6 +882,7 @@ struct FunctionBody<'a, 'tree> {
     expression_depth: usize,
     counters: BTreeSet<String>,
     updated: BTreeSet<String>,
+    mutated_maps: BTreeSet<String>,
 }
 
 impl<'a, 'tree> FunctionBody<'a, 'tree> {
@@ -892,6 +901,7 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
             expression_depth: 0,
             counters: BTreeSet::new(),
             updated: BTreeSet::new(),
+            mutated_maps: BTreeSet::new(),
         }
     }
 
@@ -900,7 +910,7 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
             return Ok(vec![self.return_value(block, locals)?]);
         }
         let items = children(block);
-        let body = self.statements(items, locals, 0, false)?;
+        let mut body = self.statements(items, locals, 0, false)?;
         if !returns_on_all_paths(&body) {
             return fail(
                 block,
@@ -913,6 +923,7 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
                 "only scalar const declarations or updated numeric let counters and text accumulators are supported",
             );
         }
+        mark_mutable_maps(&mut body, &self.mutated_maps);
         Ok(body)
     }
 
@@ -1038,6 +1049,15 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
                 "expression_statement" => {
                     let item = single_child(statement)?;
                     if item.kind() == "call_expression" {
+                        if let Some((binding, change)) =
+                            collections::mutation(item, self.source, locals, |arg| {
+                                self.expression(arg, locals)
+                            })?
+                        {
+                            self.mutated_maps.insert(binding.ir_name.clone());
+                            body.push(change);
+                            continue;
+                        }
                         let (ty, value) = self.expression(item, locals)?;
                         if ty != Ty::Never {
                             return fail(
@@ -1110,7 +1130,7 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
             || statement
                 .child_by_field_name("kind")
                 .is_none_or(|kind| kind.kind() != "const")
-            || left.kind() != "array_pattern"
+            || !matches!(left.kind(), "array_pattern" | "identifier")
             || right.kind() != "call_expression"
             || block.kind() != "statement_block"
             || has_token(statement, "await")
@@ -1148,7 +1168,27 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
         self.locals += 1;
         let mut scope = locals.clone();
         let mut body = Vec::new();
-        for (index, name) in capture_binding_pattern(left)? {
+        if left.kind() == "identifier" {
+            let name = identifier(left, self.source)?;
+            if scope.contains_key(name) || self.globals.contains_key(name) {
+                return fail(left, "native matchAll capture cannot shadow a binding");
+            }
+            insert(
+                &mut scope,
+                name,
+                Symbol {
+                    ir_name: matched.clone(),
+                    shape: Shape::Match(mandatory),
+                },
+                left,
+            )?;
+        }
+        let captures = if left.kind() == "array_pattern" {
+            capture_binding_pattern(left)?
+        } else {
+            Vec::new()
+        };
+        for (index, name) in captures {
             if mandatory & (1 << index) == 0 {
                 return fail(
                     name,
@@ -1190,6 +1230,12 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
             return fail(
                 initializer,
                 "failure callback calls must directly terminate a branch",
+            );
+        }
+        if matches!(ty, Ty::Map(_)) && value["kind"] != "mapliteral" {
+            return fail(
+                initializer,
+                "native Map locals must be fresh owned maps, not aliases",
             );
         }
         if let Some(declared) = item.child_by_field_name("type") {
@@ -1269,6 +1315,30 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
         )
     }
 }
+fn mark_mutable_maps(statements: &mut [Value], mutated: &BTreeSet<String>) {
+    for statement in statements {
+        if statement["kind"] == "let"
+            && statement["name"]
+                .as_str()
+                .is_some_and(|name| mutated.contains(name))
+        {
+            statement["mutable"] = json!(true);
+        }
+        for key in ["body", "yes", "no"] {
+            if let Some(nested) = statement.get_mut(key).and_then(Value::as_array_mut) {
+                mark_mutable_maps(nested, mutated);
+            }
+        }
+        if let Some(nested) = statement
+            .get_mut("catch")
+            .and_then(|catch| catch.get_mut("body"))
+            .and_then(Value::as_array_mut)
+        {
+            mark_mutable_maps(nested, mutated);
+        }
+    }
+}
+
 fn capture_binding_pattern(pattern: Node<'_>) -> Result<Vec<(usize, Node<'_>)>> {
     let mut cursor = pattern.walk();
     let mut result = Vec::new();
@@ -1483,13 +1553,20 @@ fn function_declaration<'a>(
             let callback = (type_node.kind() == "function_type")
                 .then(|| failure_signature(type_node, source, aliases))
                 .transpose()?;
+            let ty = if callback.is_some() {
+                Ty::Never
+            } else {
+                annotation(annotated, source, aliases)?
+            };
+            if matches!(ty, Ty::Map(_)) {
+                return fail(
+                    annotated,
+                    "native Map parameters require shared identity support",
+                );
+            }
             Ok(Parameter {
                 name: identifier(binding, source)?.to_owned(),
-                ty: if callback.is_some() {
-                    Ty::Never
-                } else {
-                    annotation(annotated, source, aliases)?
-                },
+                ty,
                 callback,
                 default: None,
             })
@@ -1829,6 +1906,13 @@ fn insert(symbols: &mut Symbols, name: &str, symbol: Symbol, node: Node<'_>) -> 
 
 fn annotation(node: Node<'_>, source: &str, aliases: &Aliases<'_>) -> Result<Ty> {
     let inner = aliases.expand(single_child(node)?, source)?;
+    if inner.kind() == "generic_type"
+        && text(field(inner, "name")?, source)? == "Map"
+        && !aliases.defines("Map")
+    {
+        return collections::map_value(field(inner, "type_arguments")?, source, aliases)
+            .map(Ty::Map);
+    }
     match (inner.kind(), text(inner, source)?) {
         ("predefined_type", "number") => Ok(Ty::Number),
         ("predefined_type", "boolean") => Ok(Ty::Boolean),

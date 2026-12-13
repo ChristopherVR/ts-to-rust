@@ -49,6 +49,10 @@ impl<'tree> Aliases<'tree> {
         Ok(Self(aliases))
     }
 
+    pub(super) fn defines(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
     pub(super) fn expand(&self, mut node: Node<'tree>, source: &str) -> Result<Node<'tree>> {
         let mut seen = BTreeSet::new();
         for _ in 0..64 {

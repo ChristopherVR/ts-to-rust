@@ -1,6 +1,6 @@
 use super::{
-    Aliases, Result, Shape, Symbol, Symbols, Ty, annotation, children, fail, field, identifier,
-    literal, located, number, single_child, string_units, text, text_literal,
+    Aliases, Result, Shape, Symbol, Symbols, Ty, annotation, children, collections, fail, field,
+    identifier, literal, located, number, single_child, string_units, text, text_literal,
 };
 use serde_json::{Value, json};
 use tree_sitter::Node;
@@ -86,10 +86,18 @@ pub(super) fn lower(
         "member_expression" => {
             let receiver = field(node, "object")?;
             let property = field(node, "property")?;
-            if text(property, source)? != "length"
-                || children(node) != [receiver, property]
-                || super::has_token(node, "?.")
-            {
+            let property_name = text(property, source)?;
+            if children(node) != [receiver, property] || super::has_token(node, "?.") {
+                return fail(node, "only direct scalar properties are supported");
+            }
+            if property_name == "size" {
+                let (ty, input) = visit(receiver)?;
+                if !matches!(ty, Ty::Map(_)) {
+                    return fail(receiver, "size requires a checked native Map");
+                }
+                return Ok((Ty::Number, json!({"kind":"mapsize","input":input})));
+            }
+            if property_name != "length" {
                 return fail(
                     node,
                     "only direct byte, text or text array length is supported",
@@ -114,6 +122,26 @@ pub(super) fn lower(
             let index = field(node, "index")?;
             if children(node) != [receiver, index] || super::has_token(node, "?.") {
                 return fail(node, "only direct byte or text array indexing is supported");
+            }
+            if receiver.kind() == "identifier"
+                && let Some(binding) = locals.get(text(receiver, source)?)
+                && let Shape::Match(mandatory) = binding.shape
+            {
+                if index.kind() != "number" {
+                    return fail(index, "matchAll capture needs a constant numeric index");
+                }
+                let slot = text(index, source)?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&slot| slot < u32::BITS)
+                    .ok_or_else(|| located(index, "matchAll capture index must be 0 through 31"))?;
+                let capture = json!({"kind":"matchget",
+                    "input":{"kind":"variable","name":binding.ir_name},"index":slot});
+                return Ok(if mandatory & (1 << slot) != 0 {
+                    (Ty::Text, json!({"kind":"unwrap","value":capture}))
+                } else {
+                    (Ty::OptionalText, capture)
+                });
             }
             let (receiver_type, input) = visit(receiver)?;
             let (index_type, index) = visit(index)?;
@@ -152,6 +180,12 @@ pub(super) fn lower(
                     Ty::Boolean,
                     json!({"kind": "bytecompare", "op": op, "left": left, "right": right}),
                 ));
+            }
+            if op == "??"
+                && left_type == right_type
+                && matches!(left_type, Ty::Number | Ty::Boolean | Ty::Text)
+            {
+                return Ok((left_type, left));
             }
             if op == "??"
                 && matches!(
@@ -208,6 +242,9 @@ pub(super) fn lower(
         }
         "new_expression" => {
             let constructor = field(node, "constructor")?;
+            if constructor.kind() == "identifier" && text(constructor, source)? == "Map" {
+                return collections::fresh(node, source, locals, globals, aliases);
+            }
             let args = field(node, "arguments")?;
             if constructor.kind() != "identifier"
                 || text(constructor, source)? != "DataView"
@@ -280,6 +317,12 @@ pub(super) fn lower(
                 let builtin = receiver.kind() == "identifier"
                     && !locals.contains_key(receiver_name)
                     && !globals.contains_key(receiver_name);
+                if matches!(method, "has" | "get") {
+                    if !direct {
+                        return fail(target, "native Map lookup needs a direct method call");
+                    }
+                    return collections::method_read(receiver, method, args_node, visit);
+                }
                 if builtin && receiver_name == "Number" && method == "parseInt" {
                     if !direct {
                         return fail(target, "expected a direct Number.parseInt call");
