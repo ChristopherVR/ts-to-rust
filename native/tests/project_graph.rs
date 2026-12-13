@@ -1782,7 +1782,7 @@ fn native_uri_and_optional_returns_reject_coercion_unsupported_unions_and_shadow
         "export function invalid(): string | undefined { if (true) return undefined; const undefined = 'local'; return undefined; }",
         "export function invalid(): string { return undefined; }",
         "export function invalid(): string | undefined { return 123; }",
-        "export function invalid(): number | undefined { return undefined; }",
+        "export function invalid(): number | null | undefined { return undefined; }",
         "export function invalid(): string | null { return null; }",
     ] {
         let fixture = Fixture::create(&[
@@ -2057,8 +2057,8 @@ fn native_module_interfaces_are_erased_without_value_bindings() {
             "cannot be exported as values",
         ),
         (
-            "interface Local { count?: number } export function value(input: Local): number { return 0; }",
-            "required scalar properties",
+            "interface Local { count?: Array<number> } export function value(input: Local): number { return 0; }",
+            "native record fields must be",
         ),
         (
             "interface Uint8Array { value: number } export const count = 42;",
@@ -5879,8 +5879,8 @@ fn native_plain_records_reject_identity_mutation_extra_fields_and_unchecked_shap
             "property type differs",
         ),
         (
-            "export function f(): { a?: number } { return {}; }",
-            "required scalar properties",
+            "export function f(): { a?: number[] } { return {}; }",
+            "native record fields must be",
         ),
         (
             "interface A {a: number} interface B extends A {b: number} export function f(): B { return {a: 1, b: 2}; }",
@@ -5901,6 +5901,170 @@ fn native_plain_records_reject_identity_mutation_extra_fields_and_unchecked_shap
         (
             "interface R {a: number} export function f(): boolean { const m = new Map<string, R>(); const r: R = {a: 1}; return m.get('key') === r; }",
             "mismatched scalar operands",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn native_checked_optional_records_distinguish_omitted_and_defined_fields() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["main.ts"],"compilerOptions":{"strict":true}}"#,
+        ),
+        (
+            "main.ts",
+            r#"
+            interface Report { text?: string; count?: number; open?: boolean; items: number }
+            export function summary(label: string | undefined): Report {
+                if (label === undefined) return { items: 0 };
+                const text = label.trim();
+                return text === '' ? { text, count: 0, items: 1 } : { text, open: false, items: 2 };
+            }
+            export function computed(label: string | undefined): number {
+                if (undefined !== label) {
+                    return label.trimStart().length + label.trimEnd().length;
+                }
+                return 7;
+            }
+            export function logical(label: string | undefined, stop: boolean): number {
+                if (label === undefined || stop) return 0;
+                if (label.trim().length > 2) return 1;
+                return 2;
+            }
+            export function shortCircuit(label: string | undefined): boolean {
+                return label !== undefined && label.trim().length > 0;
+            }
+            export function constants(): Report {
+                return { text: '\uD800', count: -0, open: false, items: 3 };
+            }
+            export function optionalArgs(value: boolean | undefined): boolean | undefined {
+                if (value === undefined) return undefined;
+                return value;
+            }
+            export function mapValues(key: string): Report {
+                const options = new Map<string, Report>();
+                options.set('a', { count: -0, items: 0 });
+                const defaultRecord: Report = { items: 1 };
+                return options.get(key) ?? defaultRecord;
+            }
+            export function readFields(open: boolean, key: number | undefined): number {
+                const r: Report = open ? { items: 3 } : { open: false, items: 4 };
+                if (r.open !== undefined) return r.open ?? true ? 44 : r.items;
+                const total = r.count ?? key;
+                return total ?? r.items;
+            }
+            export function boxed(n: number): number | undefined {
+                const result: number | undefined = n;
+                return result;
+            }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let rust = String::from_utf8(output.stdout).unwrap();
+    run_rust_probe(
+        &fixture,
+        &(rust
+            + r#"
+        fn main() {
+            let text = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            let empty = summary(None);
+            assert_eq!((empty.text, empty.count, empty.open, empty.items), (None, None, None, 0.0));
+            let blank = summary(Some(text("\u{FEFF} \t")));
+            assert_eq!((blank.text, blank.count, blank.open, blank.items), (Some(vec![]), Some(0.0), None, 1.0));
+            let present = summary(Some(vec![0x20, 0xd800, 0x20]));
+            assert_eq!((present.text, present.count, present.open, present.items), (Some(vec![0xd800]), None, Some(false), 2.0));
+            assert_eq!(computed(Some(text(" x  "))), 5.0);
+            assert_eq!(computed(None), 7.0);
+            assert_eq!(logical(None, false), 0.0);
+            assert_eq!(logical(Some(text("long")), true), 0.0);
+            assert_eq!(logical(Some(text("long")), false), 1.0);
+            assert_eq!(logical(Some(text(" x ")), false), 2.0);
+            assert!(!short_circuit(None));
+            assert!(!short_circuit(Some(text(" "))));
+            assert!(short_circuit(Some(text(" a "))));
+            let fixed = constants();
+            assert_eq!(fixed.text, Some(vec![0xd800]));
+            assert!(fixed.count.unwrap().is_sign_negative());
+            assert_eq!(fixed.open, Some(false));
+            assert_eq!(optional_args(None), None);
+            assert_eq!(optional_args(Some(false)), Some(false));
+            assert!(map_values(text("a")).count.unwrap().is_sign_negative());
+            assert_eq!(map_values(text("missing")).count, None);
+            assert_eq!(read_fields(true, None), 3.0);
+            assert_eq!(read_fields(true, Some(0.0)), 0.0);
+            assert_eq!(read_fields(false, None), 4.0);
+            assert_eq!(boxed(2.0), Some(2.0));
+        }
+    "#),
+    );
+}
+
+#[test]
+fn native_optional_shape_and_flow_reject_unproven_presence_and_unsafe_narrowing() {
+    for (source, message) in [
+        (
+            "interface R { count?: number } export function f(x: number | undefined): R { return { count: x }; }",
+            "present fields need a defined value",
+        ),
+        (
+            "interface R { count?: number } export function f(): R { return { count: undefined }; }",
+            "unsupported",
+        ),
+        (
+            "interface R { count: number } export function f(): R { return {}; }",
+            "provide required fields",
+        ),
+        (
+            "export function f(x: string | undefined): number { if (x !== undefined) { const unused = x.trim(); } return x.length; }",
+            "length requires",
+        ),
+        (
+            "export function f(x: string | undefined): number { if (x === undefined) { const unchanged = 0; } return x.length; }",
+            "length requires",
+        ),
+        (
+            "export function f(x: string | undefined, other: boolean): number { if (x === undefined && other) return 0; return x.length; }",
+            "length requires",
+        ),
+        (
+            "export function f(x: string): string { return x.trim('a'); }",
+            "zero-argument",
+        ),
+        (
+            "export function f(x: number): string { return x.trim(); }",
+            "zero-argument",
         ),
     ] {
         let fixture = Fixture::create(&[

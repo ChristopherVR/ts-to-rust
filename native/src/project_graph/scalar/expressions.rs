@@ -1,6 +1,6 @@
 use super::{
     Aliases, Result, Shape, Symbol, Symbols, Ty, annotation, children, collections, fail, field,
-    identifier, literal, located, number, single_child, string_units, text, text_literal,
+    identifier, literal, located, number, presence, single_child, string_units, text, text_literal,
 };
 use serde_json::{Value, json};
 use tree_sitter::Node;
@@ -17,31 +17,63 @@ pub(super) fn contextual(
     if depth >= 96 {
         return fail(node, "native contextual expression nesting limit exceeded");
     }
-    if let Ty::Record(id) = expected {
-        if node.kind() == "parenthesized_expression" {
-            return contextual(
-                single_child(node)?,
-                source,
-                locals,
-                globals,
-                aliases,
-                expected,
-                depth + 1,
+    let inner = expected.optional_input();
+    if inner.is_some()
+        && presence::is_unshadowed(locals, globals)
+        && presence::is_undefined(node, source)
+    {
+        return Ok((expected, presence::missing(expected)));
+    }
+    let contextual_child =
+        |child| contextual(child, source, locals, globals, aliases, expected, depth + 1);
+    if node.kind() == "parenthesized_expression"
+        && (inner.is_some() || matches!(expected, Ty::Record(_)))
+    {
+        return contextual_child(single_child(node)?);
+    }
+    if node.kind() == "ternary_expression" && (inner.is_some() || matches!(expected, Ty::Record(_)))
+    {
+        let (cond, test) = lower(
+            field(node, "condition")?,
+            source,
+            locals,
+            globals,
+            aliases,
+            depth + 1,
+        )?;
+        let (yes_ty, yes) = contextual_child(field(node, "consequence")?)?;
+        let (no_ty, no) = contextual_child(field(node, "alternative")?)?;
+        if cond != Ty::Boolean || yes_ty != expected || no_ty != expected {
+            return fail(
+                node,
+                "contextual conditional requires a boolean and branches of the expected type",
             );
         }
-        if node.kind() == "object" {
-            let shape = aliases.records.shape(id, node)?;
-            let value = shape.literal(node, id, source, |prop, shorthand| {
-                if let Some(name) = shorthand {
-                    scalar_reference(prop, name, locals, globals)
-                } else {
-                    lower(prop, source, locals, globals, aliases, depth + 1)
-                }
-            })?;
-            return Ok((expected, value));
-        }
+        return Ok((
+            expected,
+            json!({"kind":"conditional","test":test,"yes":yes,"no":no}),
+        ));
     }
-    lower(node, source, locals, globals, aliases, depth)
+    let (actual, value) = if let Ty::Record(id) = inner.unwrap_or(expected)
+        && node.kind() == "object"
+    {
+        let shape = aliases.records.shape(id, node)?;
+        let value = shape.literal(node, id, source, |prop, shorthand| {
+            if let Some(name) = shorthand {
+                scalar_reference(prop, name, locals, globals)
+            } else {
+                lower(prop, source, locals, globals, aliases, depth + 1)
+            }
+        })?;
+        (Ty::Record(id), value)
+    } else {
+        lower(node, source, locals, globals, aliases, depth)?
+    };
+    if inner == Some(actual) {
+        Ok((expected, json!({"kind":"some","value":value})))
+    } else {
+        Ok((actual, value))
+    }
 }
 
 pub(super) fn lower(
@@ -216,9 +248,42 @@ pub(super) fn lower(
             ))
         }
         "binary_expression" => {
+            if presence::is_unshadowed(locals, globals)
+                && let Some((value, negate)) = presence::checked_comparison(node, source)?
+            {
+                let (ty, value) = visit(value)?;
+                if ty.optional_input().is_none() {
+                    return fail(node, "undefined comparisons need a checked optional value");
+                }
+                return Ok((
+                    Ty::Boolean,
+                    json!({"kind":"isundefined","value":value,"negate":negate}),
+                ));
+            }
             let op = text(field(node, "operator")?, source)?;
             let (left_type, left) = visit(field(node, "left")?)?;
-            let (right_type, right) = visit(field(node, "right")?)?;
+            let right_node = field(node, "right")?;
+            let (right_type, right) =
+                if matches!(op, "&&" | "||") && presence::is_unshadowed(locals, globals) {
+                    let mut right_scope = locals.clone();
+                    presence::narrow_for_outcome(
+                        field(node, "left")?,
+                        op == "&&",
+                        source,
+                        &mut right_scope,
+                        0,
+                    )?;
+                    lower(
+                        right_node,
+                        source,
+                        &right_scope,
+                        globals,
+                        aliases,
+                        depth + 1,
+                    )?
+                } else {
+                    visit(right_node)?
+                };
             if (left_type == Ty::OptionalNumber || right_type == Ty::OptionalNumber)
                 && matches!(left_type, Ty::OptionalNumber | Ty::Number)
                 && matches!(right_type, Ty::OptionalNumber | Ty::Number)
@@ -236,8 +301,9 @@ pub(super) fn lower(
                 return Ok((left_type, left));
             }
             if op == "??"
-                && (left_type.optional_input() == Some(right_type)
-                    || (left_type, right_type) == (Ty::OptionalNumber, Ty::Number))
+                && left_type
+                    .optional_input()
+                    .is_some_and(|ty| ty == right_type || left_type == right_type)
             {
                 return Ok((
                     right_type,
@@ -688,6 +754,19 @@ pub(super) fn lower(
                         json!({"kind": "textsearch", "op": method.to_ascii_lowercase(), "input": input, "needle": needle, "position": position}),
                     ));
                 }
+                if matches!(method, "trim" | "trimStart" | "trimEnd") {
+                    let (ty, input) = visit(receiver)?;
+                    if !direct || ty != Ty::Text || !children(args_node).is_empty() {
+                        return fail(
+                            target,
+                            "native trim requires a direct, zero-argument string call",
+                        );
+                    }
+                    return Ok((
+                        Ty::Text,
+                        json!({"kind":"textop","op":method.to_ascii_lowercase(),"input":input,"args":[]}),
+                    ));
+                }
                 if matches!(method, "charCodeAt" | "charAt" | "slice" | "fromCharCode") {
                     if !direct {
                         return fail(target, "expected a direct text intrinsic method call");
@@ -1078,13 +1157,15 @@ fn scalar_reference(
     if matches!(symbol.shape, Shape::TypeOnly) {
         return fail(node, "type-only binding is not a scalar value");
     }
-    let Shape::Value(Some(ty)) = symbol.shape else {
-        return fail(
+    let value = json!({"kind":"variable","name":symbol.ir_name});
+    match symbol.shape {
+        Shape::Value(Some(ty)) => Ok((ty, value)),
+        Shape::Defined(ty) => Ok((ty, json!({"kind":"unwrap","value":value}))),
+        _ => fail(
             node,
             "function values are outside the scalar compiler boundary",
-        );
-    };
-    Ok((ty, json!({"kind": "variable", "name": symbol.ir_name})))
+        ),
+    }
 }
 
 fn boolean_option_argument<'a>(

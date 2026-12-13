@@ -150,13 +150,24 @@ JavaScript, including replacement of an existing key without moving it. An
 absent lookup remains undefined, not a default value. Map parameters, independently
 mutable aliases and constructor initializers are not yet lowered.
 
-A local interface or inline object type with required string, number and
-boolean fields can be lowered to a Rust struct. A literal must provide every
-field in declaration order, using direct property names or shorthand. Typed
-parameters, local bindings and returns can read those fields. Map reads of
+A local interface or inline object type with string, number and boolean fields
+can be lowered to a Rust struct. A literal must supply required fields and
+write its properties in declaration order, using direct names or shorthand.
+An optional field is either omitted or supplied with a value known to be
+defined. This keeps omission distinct from writing an own property holding
+`undefined`, a form the native frontend does not yet support. Map reads of
 record values can return `undefined` or use a fallback of the same record type.
-Record identity, mutation, optional fields, extended/generic interfaces and
-structurally equivalent but separately declared record shapes remain unsupported.
+Record identity, mutation, extended/generic interfaces and structurally
+equivalent but separately declared record shapes remain unsupported.
+
+Explicit `T | undefined` on supported scalar values or a checked record lowers
+to Rust `Option<T>`. A direct `if (value !== undefined)` narrows an immutable
+binding in its branch. A direct `if (value === undefined)` narrows it after
+the branch if the branch always exits. A true conjunction or a false
+disjunction can narrow each operand when that operand's outcome is guaranteed,
+including while checking the right operand of a short-circuit expression.
+`trim`, `trimStart` and `trimEnd` match ECMAScript whitespace rules,
+not Rust's default whitespace classification.
 
 Within a checked `for (const match of text.matchAll(/…/g))` block, a constant
 index from 0 to 31 reads a capture. A capture the pattern can omit is optional;

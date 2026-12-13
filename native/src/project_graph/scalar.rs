@@ -2,6 +2,7 @@ mod aliases;
 mod collections;
 mod decoders;
 mod expressions;
+mod presence;
 mod records;
 mod regex;
 
@@ -28,6 +29,7 @@ enum Ty {
     OwnedBytes,
     DataView,
     Map(collections::MapValue),
+    OptionalBoolean,
     OptionalNumber,
     OptionalRecord(records::Id),
     OptionalText,
@@ -46,6 +48,7 @@ impl Ty {
             Self::OwnedBytes => "typed<u8>",
             Self::DataView => "dataview",
             Self::Map(value) => return value.name(),
+            Self::OptionalBoolean => "optional<bool>",
             Self::OptionalNumber => "optionalnumber",
             Self::OptionalRecord(id) => return Cow::Owned(format!("optional<{}>", id.ty())),
             Self::OptionalText => "optionaltext",
@@ -55,8 +58,20 @@ impl Ty {
         })
     }
 
+    fn optional(self) -> Option<Self> {
+        match self {
+            Self::Boolean => Some(Self::OptionalBoolean),
+            Self::Number => Some(Self::OptionalNumber),
+            Self::Text => Some(Self::OptionalText),
+            Self::Record(id) => Some(Self::OptionalRecord(id)),
+            _ => None,
+        }
+    }
+
     fn optional_input(self) -> Option<Self> {
         match self {
+            Self::OptionalBoolean => Some(Self::Boolean),
+            Self::OptionalNumber => Some(Self::Number),
             Self::OptionalText => Some(Self::Text),
             Self::OptionalRecord(id) => Some(Self::Record(id)),
             _ => None,
@@ -68,6 +83,7 @@ impl Ty {
 enum Shape {
     TypeOnly,
     Value(Option<Ty>),
+    Defined(Ty),
     Decoder(decoders::Decoder),
     RegexTest(Value),
     FailureCallback(Vec<Ty>),
@@ -143,36 +159,11 @@ impl ReturnType {
                 text_literals: None,
             });
         }
-        if let [left, right] = children(inner).as_slice() {
-            let left = aliases.expand(*left, source)?;
-            let right = aliases.expand(*right, source)?;
-            let is_undefined = |node: Node<'_>| {
-                node.kind() == "literal_type"
-                    && text(node, source).is_ok_and(|word| word == "undefined")
-            };
-            let defined = if is_undefined(left) {
-                Some(right)
-            } else if is_undefined(right) {
-                Some(left)
-            } else {
-                None
-            };
-            if let Some(arm) = defined {
-                let ty = if arm.kind() == "predefined_type" && text(arm, source)? == "string" {
-                    Some(Ty::OptionalText)
-                } else {
-                    aliases
-                        .records
-                        .resolve(arm, source, aliases)?
-                        .map(Ty::OptionalRecord)
-                };
-                if let Some(ty) = ty {
-                    return Ok(Self {
-                        ty,
-                        text_literals: None,
-                    });
-                }
-            }
+        if let Some(ty) = optional_annotation(inner, source, aliases)? {
+            return Ok(Self {
+                ty,
+                text_literals: None,
+            });
         }
         let mut literals = BTreeSet::new();
         let mut arms = vec![inner];
@@ -722,8 +713,11 @@ impl Frontend<'_> {
                 Shape::FailureCallback(_) => {
                     return fail(declaration.node, "failure callbacks must be parameters");
                 }
-                Shape::Match(_) => {
-                    return fail(declaration.node, "match captures must stay in their loop");
+                Shape::Match(_) | Shape::Defined(_) => {
+                    return fail(
+                        declaration.node,
+                        "flow-local bindings cannot escape their scope",
+                    );
                 }
                 Shape::Value(_) => {
                     let value = self
@@ -850,7 +844,9 @@ impl Frontend<'_> {
                 return Err("failure callbacks cannot be exported as values".into());
             }
             Shape::TypeOnly => return Err("type-only bindings cannot be exported as values".into()),
-            Shape::Match(_) => return Err("match captures must stay in their loop".into()),
+            Shape::Match(_) | Shape::Defined(_) => {
+                return Err("flow-local bindings cannot escape their scope".into());
+            }
         })
     }
 }
@@ -1012,27 +1008,10 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
     }
 
     fn return_value(&self, node: Node<'_>, locals: &Symbols) -> Result<Value> {
-        let optional_input = self.result.ty.optional_input();
-        if optional_input.is_some()
-            && matches!(node.kind(), "undefined" | "identifier")
-            && text(node, self.source)? == "undefined"
-            && !locals.contains_key("undefined")
-            && !self.globals.contains_key("undefined")
-        {
-            return Ok(
-                json!({"kind":"return","value":{"kind":"undefined","type":self.result.ty.name(),"annotated":true}}),
-            );
-        }
-        let (actual, value) =
-            self.contextual(node, locals, optional_input.unwrap_or(self.result.ty))?;
+        let (actual, value) = self.contextual(node, locals, self.result.ty)?;
         if actual == Ty::Never {
             return Ok(diverging_statement(value));
         }
-        let (actual, value) = if optional_input == Some(actual) {
-            (self.result.ty, json!({"kind":"some","value":value}))
-        } else {
-            (actual, value)
-        };
         self.result.check(node, actual, &value)?;
         Ok(json!({"kind": "return", "value": value}))
     }
@@ -1073,8 +1052,22 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
                     } else {
                         vec![arm]
                     };
+                    let mut branch_scope = locals.clone();
+                    let check_presence = is_if && presence::is_unshadowed(locals, self.globals);
+                    if check_presence {
+                        presence::narrow_for_outcome(
+                            condition,
+                            true,
+                            self.source,
+                            &mut branch_scope,
+                            0,
+                        )?;
+                    }
                     let branch =
-                        self.statements(flow, &mut locals.clone(), depth + 1, in_loop || !is_if)?;
+                        self.statements(flow, &mut branch_scope, depth + 1, in_loop || !is_if)?;
+                    if check_presence && returns_on_all_paths(&branch) {
+                        presence::narrow_for_outcome(condition, false, self.source, locals, 0)?;
+                    }
                     body.push(if is_if {
                         json!({"kind": "if", "test": test, "yes": branch})
                     } else {
@@ -1999,10 +1992,13 @@ fn annotation(node: Node<'_>, source: &str, aliases: &Aliases<'_>) -> Result<Ty>
     if let Some(id) = aliases.records.resolve(inner, source, aliases)? {
         return Ok(Ty::Record(id));
     }
+    if let Some(ty) = primitive_type(inner, source)? {
+        return Ok(ty);
+    }
+    if let Some(ty) = optional_annotation(inner, source, aliases)? {
+        return Ok(ty);
+    }
     match (inner.kind(), text(inner, source)?) {
-        ("predefined_type", "number") => Ok(Ty::Number),
-        ("predefined_type", "boolean") => Ok(Ty::Boolean),
-        ("predefined_type", "string") => Ok(Ty::Text),
         ("array_type", _)
             if text(aliases.expand(single_child(inner)?, source)?, source)? == "string" =>
         {
@@ -2015,6 +2011,41 @@ fn annotation(node: Node<'_>, source: &str, aliases: &Aliases<'_>) -> Result<Ty>
             "expected an explicit number, boolean, string, string[], Uint8Array or DataView annotation",
         ),
     }
+}
+
+fn primitive_type(node: Node<'_>, source: &str) -> Result<Option<Ty>> {
+    Ok(match (node.kind(), text(node, source)?) {
+        ("predefined_type", "number") => Some(Ty::Number),
+        ("predefined_type", "boolean") => Some(Ty::Boolean),
+        ("predefined_type", "string") => Some(Ty::Text),
+        _ => None,
+    })
+}
+
+fn optional_annotation(inner: Node<'_>, source: &str, aliases: &Aliases<'_>) -> Result<Option<Ty>> {
+    if inner.kind() != "union_type" {
+        return Ok(None);
+    }
+    let [left, right] = children(inner)
+        .try_into()
+        .map_err(|_| located(inner, "expected two union arms"))?;
+    let left = aliases.expand(left, source)?;
+    let right = aliases.expand(right, source)?;
+    let absence = |node: Node<'_>| {
+        node.kind() == "literal_type" && text(node, source).is_ok_and(|word| word == "undefined")
+    };
+    let arm = match (absence(left), absence(right)) {
+        (true, false) => right,
+        (false, true) => left,
+        _ => return Ok(None),
+    };
+    if let Some(primitive) = primitive_type(arm, source)? {
+        return Ok(primitive.optional());
+    }
+    Ok(aliases
+        .records
+        .resolve(arm, source, aliases)?
+        .map(Ty::OptionalRecord))
 }
 
 fn identifier<'a>(node: Node<'_>, source: &'a str) -> Result<&'a str> {

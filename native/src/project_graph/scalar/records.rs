@@ -1,6 +1,6 @@
 use super::{
-    Aliases, Result, Ty, checked_name, children, fail, field, has_token, located, single_child,
-    text,
+    Aliases, Result, Ty, checked_name, children, fail, field, has_token, located, presence,
+    primitive_type, single_child, text,
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -42,8 +42,8 @@ impl Shape {
         let mut seen = BTreeSet::new();
         let mut found = Vec::with_capacity(members.len());
         for item in members {
-            if item.kind() != "property_signature" || has_token(item, "?") {
-                return fail(item, "native records need required scalar properties");
+            if item.kind() != "property_signature" {
+                return fail(item, "native records need named scalar properties");
             }
             let name = field(item, "name")?;
             let annotated = field(item, "type")?;
@@ -55,18 +55,19 @@ impl Shape {
                 return fail(name, "native record has a duplicate or prototype property");
             }
             let scalar = aliases.expand(single_child(annotated)?, source)?;
-            let ty = match (scalar.kind(), text(scalar, source)?) {
-                ("predefined_type", "string") => Ty::Text,
-                ("predefined_type", "number") => Ty::Number,
-                ("predefined_type", "boolean") => Ty::Boolean,
-                _ => {
-                    return fail(
-                        scalar,
-                        "native record fields must be string, number or boolean",
-                    );
-                }
+            let ty = primitive_type(scalar, source)?.ok_or_else(|| {
+                located(
+                    scalar,
+                    "native record fields must be string, number or boolean",
+                )
+            })?;
+            let stored = if has_token(item, "?") {
+                ty.optional()
+                    .ok_or_else(|| located(scalar, "unsupported optional record field"))?
+            } else {
+                ty
             };
-            found.push((key.to_owned(), ty));
+            found.push((key.to_owned(), stored));
         }
         Ok(Self(found))
     }
@@ -95,44 +96,71 @@ impl Shape {
         prop_value: impl Fn(Node<'a>, Option<&str>) -> Result<(Ty, Value)>,
     ) -> Result<Value> {
         let props = children(node);
-        if props.len() != self.0.len() {
+        if props.len() > self.0.len() {
             return fail(
                 node,
-                "native record literal must provide every declared field once",
+                "native record literal must provide every declared field once, with no extras",
             );
         }
-        let mut fields = Vec::with_capacity(props.len());
-        for (prop, (field_name, field_ty)) in props.into_iter().zip(&self.0) {
-            let (name, value, shorthand) = match prop.kind() {
-                "shorthand_property_identifier" => (prop, prop, true),
-                "pair" => (field(prop, "key")?, field(prop, "value")?, false),
-                _ => {
-                    return fail(
-                        prop,
-                        "record literal properties must be direct names or shorthand",
-                    );
+        let properties = props
+            .into_iter()
+            .map(|prop| -> Result<_> {
+                let (name, value, shorthand) = match prop.kind() {
+                    "shorthand_property_identifier" => (prop, prop, true),
+                    "pair" => (field(prop, "key")?, field(prop, "value")?, false),
+                    _ => {
+                        return fail(
+                            prop,
+                            "record literal properties must be direct names or shorthand",
+                        );
+                    }
+                };
+                let kind = if shorthand {
+                    "shorthand_property_identifier"
+                } else {
+                    "property_identifier"
+                };
+                Ok((prop, checked_name(name, source, kind)?, value, shorthand))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut properties = properties.into_iter().peekable();
+        let mut fields = Vec::with_capacity(self.0.len());
+        for (field_name, field_ty) in &self.0 {
+            let defined = field_ty.optional_input();
+            if !properties
+                .peek()
+                .is_some_and(|(_, name, _, _)| name == field_name)
+            {
+                if defined.is_some() {
+                    fields.push(presence::missing(*field_ty));
+                    continue;
                 }
-            };
-            let kind = if shorthand {
-                "shorthand_property_identifier"
-            } else {
-                "property_identifier"
-            };
-            let name = checked_name(name, source, kind)?;
-            if field_name != name {
                 return fail(
-                    prop,
-                    "native record literal properties must follow their declaration order",
+                    node,
+                    "native record literal must provide required fields in declaration order",
                 );
             }
+            let (prop, name, value, shorthand) = properties
+                .next()
+                .ok_or_else(|| located(node, "expected the checked record field"))?;
             let (actual, value) = prop_value(value, shorthand.then_some(name))?;
-            if actual != *field_ty {
+            if actual != defined.unwrap_or(*field_ty) {
                 return fail(
                     prop,
-                    "native record literal property type differs from its declaration",
+                    "native record literal property type differs from its declaration; present fields need a defined value",
                 );
             }
-            fields.push(value);
+            fields.push(if defined.is_some() {
+                json!({"kind":"some","value":value})
+            } else {
+                value
+            });
+        }
+        if let Some((prop, _, _, _)) = properties.next() {
+            return fail(
+                prop,
+                "native record literal properties must follow their declaration order",
+            );
         }
         Ok(json!({"kind":"recordliteral","type":id.ty(),"fields":fields}))
     }
