@@ -460,11 +460,11 @@ impl Frontend<'_> {
         entry: bool,
     ) -> Result<Symbols> {
         let dependency_id = (!entry).then_some(module);
-        let aliases = Aliases::collect(tree, source, module)?;
+        let mut aliases = Aliases::collect(tree, source, module)?;
         let mut imported = Symbols::new();
         let mut exports = Symbols::new();
         let mut cursor = tree.walk();
-        let mut declarations = Vec::new();
+        let mut pending_declarations = Vec::new();
         let mut export_bindings = Vec::new();
         let mut forwarded = Vec::new();
         let mut starred: BTreeMap<String, (Symbol, Node<'_>, bool)> = BTreeMap::new();
@@ -491,15 +491,25 @@ impl Frontend<'_> {
                     }
                     if has_token(item, "type") {
                         let bindings = type_import_bindings(clause, source)?;
-                        // Resolve the type edge, but never compile or execute it as a value edge.
-                        // Imported type shapes are not inferred or synthesized here.
-                        self.resolver
+                        // Type-only links never load a value module.
+                        let target = self
+                            .resolver
                             .resolve(path, specifier, Kind::Type, &self.config)
                             .map_err(|error| {
                                 located(item, &format!("cannot resolve {specifier}: {error}"))
                             })?;
-                        for (local, binding) in bindings {
-                            register_type_import(binding, local, &mut imported)?;
+                        for TypeBinding {
+                            original,
+                            local,
+                            node,
+                        } in bindings
+                        {
+                            register_type_import(node, local, &mut imported)?;
+                            if let Some(original) = original {
+                                aliases.records.import(local, original, node, &target);
+                            } else {
+                                aliases.records.reserve_import(local);
+                            }
                         }
                         continue;
                     }
@@ -515,11 +525,22 @@ impl Frontend<'_> {
                         let (original, alias, binding) = import_names(spec, source)?;
                         if has_token(spec, "type") {
                             register_type_import(binding, alias, &mut imported)?;
+                            let target = self
+                                .resolver
+                                .resolve(path, specifier, Kind::Type, &self.config)
+                                .map_err(|error| {
+                                    located(
+                                        item,
+                                        &format!("cannot resolve type {specifier}: {error}"),
+                                    )
+                                })?;
+                            aliases.records.import(alias, original, binding, &target);
                             continue;
                         }
                         let symbol = public.get(original).cloned().ok_or_else(|| {
                             located(spec, &format!("dependency does not export {original}"))
                         })?;
+                        aliases.records.reserve_import(alias);
                         insert(&mut imported, alias, symbol, spec)?;
                     }
                 }
@@ -596,22 +617,16 @@ impl Frontend<'_> {
                         ) {
                             register_type_declaration(declaration, source, &mut imported)?;
                         } else {
-                            parse_declaration(
-                                declaration,
-                                source,
-                                &aliases,
-                                true,
-                                &mut declarations,
-                            )?;
+                            pending_declarations.push((declaration, true));
                         }
                     }
                 }
                 "interface_declaration" | "type_alias_declaration" => {
                     register_type_declaration(item, source, &mut imported)?
                 }
-                _ => parse_declaration(item, source, &aliases, false, &mut declarations)?,
+                _ => pending_declarations.push((item, false)),
             }
-            if declarations.len()
+            if pending_declarations.len()
                 + imported.len()
                 + export_bindings.len()
                 + forwarded.len()
@@ -619,6 +634,19 @@ impl Frontend<'_> {
                 > 256
             {
                 return fail(item, "native scalar declaration limit exceeded");
+            }
+        }
+        let mut declarations = Vec::new();
+        for (node, public) in pending_declarations {
+            parse_declaration(node, source, &aliases, public, &mut declarations)?;
+            if declarations.len()
+                + imported.len()
+                + export_bindings.len()
+                + forwarded.len()
+                + starred.len()
+                > 256
+            {
+                return fail(node, "native scalar declaration limit exceeded");
             }
         }
         let explicit: BTreeSet<_> = declarations
@@ -1806,14 +1834,27 @@ fn import_names<'tree, 's>(
     ))
 }
 
+struct TypeBinding<'tree, 's> {
+    original: Option<&'s str>,
+    local: &'s str,
+    node: Node<'tree>,
+}
+
 fn type_import_bindings<'tree, 's>(
     clause: Node<'tree>,
     source: &'s str,
-) -> Result<Vec<(&'s str, Node<'tree>)>> {
+) -> Result<Vec<TypeBinding<'tree, 's>>> {
     let binding = single_child(clause)?;
-    let names = match binding.kind() {
-        "identifier" => vec![binding],
-        "namespace_import" => vec![single_child(binding)?],
+    let one = |node| {
+        Ok(vec![TypeBinding {
+            original: None,
+            local: identifier(node, source)?,
+            node,
+        }])
+    };
+    match binding.kind() {
+        "identifier" => one(binding),
+        "namespace_import" => one(single_child(binding)?),
         "named_imports" => children(binding)
             .into_iter()
             .map(|spec| {
@@ -1823,20 +1864,19 @@ fn type_import_bindings<'tree, 's>(
                         "expected a named binding without a redundant type modifier",
                     );
                 }
-                import_names(spec, source).map(|(_, _, alias)| alias)
+                let (original, local, node) = import_names(spec, source)?;
+                Ok(TypeBinding {
+                    original: Some(original),
+                    local,
+                    node,
+                })
             })
-            .collect::<Result<Vec<_>>>()?,
-        _ => {
-            return fail(
-                binding,
-                "expected a default, named or namespace type-only import",
-            );
-        }
-    };
-    names
-        .into_iter()
-        .map(|name| Ok((identifier(name, source)?, name)))
-        .collect()
+            .collect(),
+        _ => fail(
+            binding,
+            "expected a default, named or namespace type-only import",
+        ),
+    }
 }
 
 fn children_of_import(node: Node<'_>) -> Result<Vec<Node<'_>>> {

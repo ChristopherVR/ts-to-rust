@@ -160,6 +160,15 @@ record values can return `undefined` or use a fallback of the same record type.
 Record identity, mutation, extended/generic interfaces and structurally
 equivalent but separately declared record shapes remain unsupported.
 
+Named type-only imports and inline type-only bindings can supply a checked
+record from a single directly exported, nongeneric plain interface or object
+type alias. The compiler reads only the declaration shape. A type-only edge
+does not add a module to the emitted runtime graph. `Pick<Shape, 'field' | 'other'>` selects
+known members before validating their leaf types. `Required<Shape>` makes
+checked optional fields required. Intersections of records append disjoint,
+declared fields. Shadowed utilities, unknown keys, overlapping fields, and
+unproven re-exported or generic declaration shapes are not lowered.
+
 Explicit `T | undefined` on supported scalar values or a checked record lowers
 to Rust `Option<T>`. A direct `if (value !== undefined)` narrows an immutable
 binding in its branch. A direct `if (value === undefined)` narrows it after

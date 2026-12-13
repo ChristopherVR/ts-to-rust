@@ -6085,3 +6085,154 @@ fn native_optional_shape_and_flow_reject_unproven_presence_and_unsafe_narrowing(
         );
     }
 }
+
+#[test]
+fn native_declared_type_imports_project_before_validating_fields() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["main.ts"],"compilerOptions":{"strict":true,"exactOptionalPropertyTypes":true}}"#,
+        ),
+        (
+            "types.ts",
+            r#"
+            type Measure = number;
+            export interface Settings {
+                limit?: Measure;
+                label?: string;
+                ignored?: (n: number) => string;
+                enabled?: boolean;
+                extra?: { nested: number };
+            }
+            export type Name = { text: string };
+            throw new Error('type-only module must not run');
+        "#,
+        ),
+        (
+            "main.ts",
+            r#"
+            type Keys = 'enabled' | 'limit';
+            type Options = Required<Pick<Settings, Keys>> & { ratio?: number };
+            export function defaults(n: number, flag: boolean): Options {
+                if (flag) return { limit: n, enabled: true, ratio: 2 };
+                return { limit: n, enabled: false };
+            }
+            export function apply(options: Options): number {
+                return options.enabled ? options.limit * (options.ratio ?? 1) : options.limit;
+            }
+            export function named(label: string): NameAlias {
+                return { text: label };
+            }
+            import type {Settings, Name as NameAlias} from './types.js';
+            export function forwarded(label: string): NameAlias {
+                return named(label);
+            }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let generated = String::from_utf8(output.stdout).unwrap();
+    assert!(!generated.contains("type-only module must not run"));
+    run_rust_probe(
+        &fixture,
+        &(generated
+            + r#"
+        fn main() {
+            let active = defaults(5.0, true);
+            assert_eq!((active.limit,active.enabled,active.ratio),(5.0,true,Some(2.0)));
+            assert_eq!(apply(&active),10.0);
+            let idle = defaults(0.0, false);
+            assert_eq!((idle.limit,idle.enabled,idle.ratio),(0.0,false,None));
+            assert_eq!(apply(&idle),0.0);
+            assert_eq!(forwarded(vec![0xd800]).text,vec![0xd800]);
+        }
+    "#),
+    );
+}
+
+#[test]
+fn native_mapped_records_reject_unknown_members_conflicts_and_unproved_imports() {
+    for (main, source, message) in [
+        (
+            "import type { R } from './types.js'; export function f(): Pick<R,'absent'> { return {}; }",
+            "export interface R { value?: number }",
+            "unknown record field",
+        ),
+        (
+            "import type { R } from './types.js'; export function f(): Pick<R,'nested'> { return {}; }",
+            "export interface R { value?: number; nested: { width: number } }",
+            "native record fields must be",
+        ),
+        (
+            "import type { R } from './types.js'; export function f(): Required<Pick<R,'value'>> { return {}; }",
+            "export interface R { value?: number }",
+            "provide required fields",
+        ),
+        (
+            "import type { R } from './types.js'; export function f(): Pick<R,'value'> & { value: number } { return {value:1}; }",
+            "export interface R { value?: number }",
+            "disjoint known fields",
+        ),
+        (
+            "import type { R } from './types.js'; export function f(): R { return {value:1}; }",
+            "interface R { value: number }",
+            "directly exported declaration",
+        ),
+        (
+            "import type { R } from './types.js'; export function f(): R { return {value:1}; }",
+            "export interface R { value: number } export interface R { label: string }",
+            "exactly one directly",
+        ),
+        (
+            "import type { R } from './types.js'; export function f(): Required<Pick<R,'value'>> { return {value:1}; }",
+            "export interface R<T = number> { value?: T }",
+            "cannot use generics or extends",
+        ),
+        (
+            "import type { R } from './types.js'; export function f(): Pick<R, string> { return {}; }",
+            "export interface R { value: number }",
+            "needs string literal keys",
+        ),
+        (
+            "import type Pick from './types.js'; export function f(): Pick<{ value:number },'value'> { return {value:1}; }",
+            "export default interface Substitute { ignored: string }",
+            "expected an explicit",
+        ),
+        (
+            "type Loop = Required<Loop>; export function f(): Loop { return {}; }",
+            "export const nothing = 0;",
+            "mapped record nesting limit",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", main),
+            ("types.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{main}");
+        assert!(output.stdout.is_empty(), "{main}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{main}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
