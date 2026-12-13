@@ -2939,6 +2939,127 @@ fn native_split_arrays_and_scoped_replacement_blocks_are_checked_without_node() 
 }
 
 #[test]
+fn native_catches_checked_decode_errors_in_functions_and_replacement_callbacks() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            const decoder = new TextDecoder('utf-8', {fatal: true});
+            export function recover(bytes: Uint8Array, fallback: string): string {
+                try {
+                    const result = decoder.decode(bytes);
+                    const ignored = !false;
+                    return result;
+                } catch {
+                    const result = fallback + '!';
+                    return result;
+                }
+            }
+            function decode(bytes: Uint8Array): string { return decoder.decode(bytes); }
+            export function viaCall(bytes: Uint8Array): string {
+                try { return decode(bytes); } catch { return 'error'; }
+            }
+            export function decodeChunks(text: string, radix: number): string {
+                return text.replace(/[0-9A-Fa-f]+(?:%[0-9A-Fa-f]+)*/g, chunk => {
+                    const bytes: Uint8Array = Uint8Array.from(chunk.split('%'),
+                        (octet: string): number => Number.parseInt(octet, radix));
+                    try { return decoder.decode(bytes); } catch { return chunk; }
+                });
+            }
+            export function recoverFromMap(s: string, bytes: Uint8Array): number {
+                try {
+                    const mapped = Uint8Array.from(s.split(','), item => decoder.decode(bytes).length + item.length);
+                    return mapped[0] ?? 0;
+                } catch { return -1; }
+            }
+            function renderWords(s: string): string {
+                if (!s.includes(':')) return s;
+                return s.replace(/:[0-9A-Fa-f]{2}(?:,[0-9A-Fa-f]{2})*/g, group => {
+                    const fields = group.slice(1).split(',');
+                    try {
+                        return decoder.decode(Uint8Array.from(fields, (hex) => Number.parseInt(hex, 16)));
+                    } catch { return group; }
+                });
+            }
+            function prefix(s: string): string { return s.startsWith('!') ? s.slice(1) : s; }
+            function suffix(s: string): string { return s.endsWith('!') ? s.slice(0, -1) : s; }
+            export function label(s: string): string { return suffix(renderWords(prefix(s))); }
+            export function asOctet(s: string): number {
+                const octets = Uint8Array.from(s.split(','), hex => Number.parseInt(hex));
+                return (octets[0] ?? -1) + 256 * octets.length;
+            }
+        "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(recover(&[0xef,0xbb,0xbf,0xf0,0x9f,0x92,0xa1],u("bad")),u("💡"));
+            assert_eq!(recover(&[0xff],u("bad")),u("bad!"));
+            assert_eq!(recover(&[],u("bad")),u(""));
+            assert_eq!(via_call(&[0xff]),u("error"));
+            assert_eq!(via_call(b"unmodified"),u("unmodified"));
+            assert_eq!(decode_chunks(u("f0%9f%92%a1 / ff"),16.0),u("💡 / ff"));
+            assert_eq!(decode_chunks(u("41%42"),16.0),u("AB"));
+            assert_eq!(decode_chunks(u("41"),10.0),u(")"));
+            assert_eq!(as_octet(u("-1,256")),767.0);
+            assert_eq!(as_octet(u("0x1ff")),511.0);
+            assert_eq!(as_octet(u("what")),256.0);
+            assert_eq!(recover_from_map(u("x,yy"),b"ok"),3.0);
+            assert_eq!(recover_from_map(u("x,yy"),&[0xff]),-1.0);
+            assert_eq!(label(u("!:F0,9F,92,A1 !:ff!")),u("💡 !:ff"));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_recovery_and_byte_mapping_reject_unchecked_effects_and_shapes() {
+    for source in [
+        "export function f(): string { try { return 'ok'; } catch (error) { return 'fail'; } }",
+        "export function f(): string { try { return 'ok'; } finally {} }",
+        "export function f(): string { try { return 'ok'; } catch {} }",
+        "export function f(): string { try { const privateName = 'ok'; return 'ok'; } catch { return privateName; } }",
+        "export function f(): number { return Number.parseInt('123', true); }",
+        "export function f(): number { return Number.parseInt?.('123'); }",
+        "export function f(Number: string): number { return Number.parseInt('123'); }",
+        "export function f(s: string): number { return Uint8Array.from(s.split(','), Number.parseInt).length; }",
+        "export function f(s: string): number { return Uint8Array.from(s.split(','), (a, i) => i).length; }",
+        "export function f(s: string): number { return Uint8Array.from(s.split(','), a => a).length; }",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn native_split_rejoin_rejects_limits_optional_methods_and_unchecked_coercion() {
     for source in [
         "export function f(s: string): string { return s.split(1).join('/'); }",

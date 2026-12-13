@@ -50,10 +50,15 @@ pub(super) fn lower(
             }
             let (ty, input) = visit(receiver)?;
             let length = match ty {
-                Ty::Bytes => "bytelength",
+                Ty::Bytes | Ty::OwnedBytes => "bytelength",
                 Ty::Text => "textlength",
                 Ty::TextArray => "arraylength",
                 _ => return fail(receiver, "length requires a Uint8Array, string or string[]"),
+            };
+            let input = if ty == Ty::OwnedBytes {
+                as_byte_view(input)
+            } else {
+                input
             };
             Ok((Ty::Number, json!({"kind": length, "input": input})))
         }
@@ -65,12 +70,17 @@ pub(super) fn lower(
             }
             let (receiver_type, input) = visit(receiver)?;
             let (index_type, index) = visit(index)?;
-            if receiver_type != Ty::Bytes || index_type != Ty::Number {
+            if !matches!(receiver_type, Ty::Bytes | Ty::OwnedBytes) || index_type != Ty::Number {
                 return fail(
                     node,
                     "byte indexing requires a Uint8Array and numeric index",
                 );
             }
+            let input = if receiver_type == Ty::OwnedBytes {
+                as_byte_view(input)
+            } else {
+                input
+            };
             Ok((
                 Ty::OptionalNumber,
                 json!({"kind": "byteat", "input": input, "index": index}),
@@ -195,9 +205,11 @@ pub(super) fn lower(
                     }
                     let arg = single_child(args_node)?;
                     let (ty, input) = visit(arg)?;
-                    if ty != Ty::Bytes {
-                        return fail(arg, "decoder requires a Uint8Array argument");
-                    }
+                    let input = match ty {
+                        Ty::Bytes => input,
+                        Ty::OwnedBytes => as_byte_view(input),
+                        _ => return fail(arg, "decoder requires a Uint8Array argument"),
+                    };
                     return Ok((
                         Ty::Text,
                         json!({"kind": "decodetext", "encoding": decoder.encoding,
@@ -207,6 +219,66 @@ pub(super) fn lower(
                 let data_view_read = dataview_numeric_read(method);
                 let direct =
                     children(target) == [receiver, property] && !super::has_token(target, "?.");
+                let builtin = receiver.kind() == "identifier"
+                    && !locals.contains_key(receiver_name)
+                    && !globals.contains_key(receiver_name);
+                if builtin && receiver_name == "Number" && method == "parseInt" {
+                    if !direct {
+                        return fail(target, "expected a direct Number.parseInt call");
+                    }
+                    let arguments = children(args_node);
+                    if !(1..=2).contains(&arguments.len()) {
+                        return fail(
+                            args_node,
+                            "parseInt needs a string and optional numeric radix",
+                        );
+                    }
+                    let (ty, input) = visit(arguments[0])?;
+                    if ty != Ty::Text {
+                        return fail(arguments[0], "parseInt needs a typed string");
+                    }
+                    let radix = arguments
+                        .get(1)
+                        .map(|&argument| {
+                            let (ty, value) = visit(argument)?;
+                            if ty != Ty::Number {
+                                return fail(argument, "parseInt radix must be numeric");
+                            }
+                            Ok(value)
+                        })
+                        .transpose()?;
+                    let args: Vec<_> = radix.into_iter().collect();
+                    return Ok((
+                        Ty::Number,
+                        json!({"kind":"textop","op":"parseint","input":input,"args":args}),
+                    ));
+                }
+                if builtin && receiver_name == "Uint8Array" && method == "from" {
+                    if !direct {
+                        return fail(target, "expected a direct Uint8Array.from call");
+                    }
+                    let [input_node, mapper] = children(args_node).try_into().map_err(|_| {
+                        located(
+                            args_node,
+                            "Uint8Array.from needs a string[] and a numeric mapping arrow",
+                        )
+                    })?;
+                    let (ty, input) = visit(input_node)?;
+                    if ty != Ty::TextArray || mapper.kind() != "arrow_function" {
+                        return fail(
+                            node,
+                            "Uint8Array.from needs a string[] and a numeric mapping arrow",
+                        );
+                    }
+                    let (element, body) =
+                        text_arrow(mapper, source, locals, globals, depth + 1, Ty::Number)?;
+                    let source = json!({"kind":"arraycallback","op":"map","input":input,
+                        "callback":{"type":"f64","element":element,"body":body}});
+                    return Ok((
+                        Ty::OwnedBytes,
+                        json!({"kind":"typednew","type":"typed<u8>","source":source}),
+                    ));
+                }
                 let test_regex = if method != "test" {
                     None
                 } else if receiver.kind() == "regex" {
@@ -650,16 +722,40 @@ fn replace_arrow(
     globals: &Symbols,
     depth: usize,
 ) -> Result<Value> {
+    let (parameter, body) = text_arrow(node, source, locals, globals, depth, Ty::Text)?;
+    let (signature, params) = if let Some(name) = parameter {
+        ("fn<text;text>", vec![json!({"name":name})])
+    } else {
+        ("fn<text>", vec![])
+    };
+    Ok(json!({"kind":"closure", "type":signature, "params":params, "body":body}))
+}
+
+fn as_byte_view(input: Value) -> Value {
+    json!({"kind":"byteview","input":input})
+}
+
+fn text_arrow(
+    node: Node<'_>,
+    source: &str,
+    locals: &Symbols,
+    globals: &Symbols,
+    depth: usize,
+    output: Ty,
+) -> Result<(Option<String>, Vec<Value>)> {
     if super::has_token(node, "async") || node.child_by_field_name("type_parameters").is_some() {
         return fail(
             node,
-            "replacement arrows must be synchronous and non-generic",
+            "native text callbacks must be synchronous and non-generic",
         );
     }
     if let Some(ty) = node.child_by_field_name("return_type")
-        && annotation(ty, source)? != Ty::Text
+        && annotation(ty, source)? != output
     {
-        return fail(ty, "replacement arrows must return a string");
+        return fail(
+            ty,
+            "callback return annotation does not match its required type",
+        );
     }
     let parameter = if let Some(parameter) = node.child_by_field_name("parameter") {
         Some(parameter)
@@ -674,20 +770,20 @@ fn replace_arrow(
                 if let Some(ty) = parameter.child_by_field_name("type")
                     && annotation(ty, source)? != Ty::Text
                 {
-                    return fail(ty, "the replacement match parameter must be a string");
+                    return fail(ty, "the callback parameter must be a string");
                 }
                 Some(field(*parameter, "pattern")?)
             }
             _ => {
                 return fail(
                     node,
-                    "native replacement arrows accept at most one plain match parameter",
+                    "native text callbacks accept at most one plain parameter",
                 );
             }
         }
     };
     let mut scope = locals.clone();
-    let ir_name = format!("{}replace_{depth}", super::INTERNAL);
+    let ir_name = format!("{}text_callback_{depth}", super::INTERNAL);
     if let Some(parameter) = parameter {
         let name = identifier(parameter, source)?;
         scope.insert(
@@ -699,7 +795,7 @@ fn replace_arrow(
         );
     }
     let result = super::ReturnType {
-        ty: Ty::Text,
+        ty: output,
         text_literals: None,
     };
     let mut function = super::FunctionBody::new(source, globals, &result);
@@ -711,12 +807,7 @@ fn replace_arrow(
         .map(str::to_owned)
         .collect();
     super::mark_unused_locals(&mut body, &referenced);
-    let (signature, params) = if parameter.is_some() {
-        ("fn<text;text>", vec![json!({"name":ir_name})])
-    } else {
-        ("fn<text>", vec![])
-    };
-    Ok(json!({"kind":"closure", "type":signature, "params":params, "body":body}))
+    Ok((parameter.map(|_| ir_name), body))
 }
 
 fn scalar_reference(

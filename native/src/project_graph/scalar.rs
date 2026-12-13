@@ -19,6 +19,7 @@ enum Ty {
     Number,
     Boolean,
     Bytes,
+    OwnedBytes,
     DataView,
     OptionalNumber,
     Text,
@@ -31,6 +32,7 @@ impl Ty {
             Self::Number => "f64",
             Self::Boolean => "bool",
             Self::Bytes => "bytes",
+            Self::OwnedBytes => "typed<u8>",
             Self::DataView => "dataview",
             Self::OptionalNumber => "optionalnumber",
             Self::Text => "text",
@@ -244,8 +246,8 @@ pub fn compile(root: &Path, project: &Path, entry: &Path) -> Result<String> {
 
 fn emit(items: &[Value]) -> Result<String> {
     let module = json!({"version": ts_to_rust::IR_VERSION, "items": items});
-    let input = serde_json::to_vec(&module).map_err(|error| error.to_string())?;
-    ts_to_rust::compile(&input).map_err(|error| error.to_string())
+    let input = serde_json::to_string(&module).map_err(|error| error.to_string())?;
+    ts_to_rust::emit(&input).map_err(|error| error.to_string())
 }
 
 fn references(items: &[Value]) -> BTreeSet<&str> {
@@ -745,6 +747,21 @@ fn named_export_bindings<'a, 's>(
         .collect()
 }
 
+fn returns_on_all_paths(body: &[Value]) -> bool {
+    body.last().is_some_and(|last| match last["kind"].as_str() {
+        Some("return") => true,
+        Some("try") => {
+            last["body"]
+                .as_array()
+                .is_some_and(|items| returns_on_all_paths(items))
+                && last["catch"]["body"]
+                    .as_array()
+                    .is_some_and(|items| returns_on_all_paths(items))
+        }
+        _ => false,
+    })
+}
+
 fn mark_unused_locals(body: &mut [Value], referenced: &BTreeSet<String>) {
     for statement in body {
         match statement["kind"].as_str() {
@@ -762,6 +779,14 @@ fn mark_unused_locals(body: &mut [Value], referenced: &BTreeSet<String>) {
                     "body"
                 };
                 if let Some(branch) = statement[key].as_array_mut() {
+                    mark_unused_locals(branch, referenced);
+                }
+            }
+            Some("try") => {
+                if let Some(branch) = statement["body"].as_array_mut() {
+                    mark_unused_locals(branch, referenced);
+                }
+                if let Some(branch) = statement["catch"]["body"].as_array_mut() {
                     mark_unused_locals(branch, referenced);
                 }
             }
@@ -798,8 +823,11 @@ impl<'a> FunctionBody<'a> {
         }
         let items = children(block);
         let body = self.statements(items, locals, 0, false)?;
-        if !body.last().is_some_and(|last| last["kind"] == "return") {
-            return fail(block, "scalar functions require a final return statement");
+        if !returns_on_all_paths(&body) {
+            return fail(
+                block,
+                "scalar functions require a final return on every path",
+            );
         }
         if self.counters != self.updated {
             return fail(
@@ -869,6 +897,36 @@ impl<'a> FunctionBody<'a> {
                     } else {
                         json!({"kind": "while", "test": test, "body": branch})
                     });
+                }
+                "try_statement" => {
+                    let attempted = field(statement, "body")?;
+                    let handler = field(statement, "handler")?;
+                    let recovered = field(handler, "body")?;
+                    if children(statement) != [attempted, handler]
+                        || children(handler) != [recovered]
+                        || attempted.kind() != "statement_block"
+                        || recovered.kind() != "statement_block"
+                    {
+                        return fail(
+                            statement,
+                            "native try requires an unbound catch and no finally",
+                        );
+                    }
+                    let attempted = self.statements(
+                        children(attempted),
+                        &mut locals.clone(),
+                        depth + 1,
+                        in_loop,
+                    )?;
+                    let recovered = self.statements(
+                        children(recovered),
+                        &mut locals.clone(),
+                        depth + 1,
+                        in_loop,
+                    )?;
+                    body.push(
+                        json!({"kind": "try", "body": attempted, "catch": {"body": recovered}}),
+                    );
                 }
                 "break_statement"
                     if in_loop
@@ -951,17 +1009,18 @@ impl<'a> FunctionBody<'a> {
         let pattern = field(item, "name")?;
         let initializer = field(item, "value")?;
         let (ty, value) = self.expression(initializer, locals)?;
-        if let Some(declared) = item.child_by_field_name("type")
-            && annotation(declared, self.source)? != ty
-        {
-            return fail(
-                item,
-                if mutable {
-                    "local counter annotation does not match its initializer"
-                } else {
-                    "local const annotation does not match its initializer"
-                },
-            );
+        if let Some(declared) = item.child_by_field_name("type") {
+            let annotated = annotation(declared, self.source)?;
+            if annotated != ty && (annotated, ty) != (Ty::Bytes, Ty::OwnedBytes) {
+                return fail(
+                    item,
+                    if mutable {
+                        "local counter annotation does not match its initializer"
+                    } else {
+                        "local const annotation does not match its initializer"
+                    },
+                );
+            }
         }
         if mutable && (!matches!(ty, Ty::Number | Ty::Text) || pattern.kind() != "identifier") {
             return fail(
