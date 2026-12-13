@@ -142,13 +142,21 @@ package validation remain separate work.
 
 ## Entry lowering details
 
-Functions may return a freshly owned, explicitly typed `Map<string, string>` or
-`Map<string, number>`. Local `new Map<K, V>()` bindings support direct `get`, `has`,
-`size`, and standalone `set`, `delete` and `clear`. Rust uses the same UTF-16 key
-comparison and insertion order as JavaScript, including replacement of an existing
-key without moving it. An absent lookup remains undefined, not a default value.
-Map parameters, map aliases at runtime, non-scalar map values, and constructor
-initializers are not yet lowered.
+Functions may return a freshly owned, explicitly typed `Map<string, V>`, where
+`V` is `string`, `number` or a checked plain record. Local `new Map<K, V>()`
+bindings support direct `get`, `has`, `size`, and standalone `set`, `delete` and
+`clear`. Rust uses the same UTF-16 key comparison and insertion order as
+JavaScript, including replacement of an existing key without moving it. An
+absent lookup remains undefined, not a default value. Map parameters, independently
+mutable aliases and constructor initializers are not yet lowered.
+
+A local interface or inline object type with required string, number and
+boolean fields can be lowered to a Rust struct. A literal must provide every
+field in declaration order, using direct property names or shorthand. Typed
+parameters, local bindings and returns can read those fields. Map reads of
+record values can return `undefined` or use a fallback of the same record type.
+Record identity, mutation, optional fields, extended/generic interfaces and
+structurally equivalent but separately declared record shapes remain unsupported.
 
 Within a checked `for (const match of text.matchAll(/…/g))` block, a constant
 index from 0 to 31 reads a capture. A capture the pattern can omit is optional;

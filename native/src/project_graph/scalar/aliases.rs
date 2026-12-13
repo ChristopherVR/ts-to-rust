@@ -1,12 +1,16 @@
-use super::{Result, checked_name, children, fail, field, located, single_child, text};
+use super::{
+    Result, checked_name, children, fail, field, located, records::Records, single_child, text,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
-#[derive(Default)]
-pub(super) struct Aliases<'tree>(BTreeMap<String, Node<'tree>>);
+pub(super) struct Aliases<'tree> {
+    nodes: BTreeMap<String, Node<'tree>>,
+    pub(super) records: Records<'tree>,
+}
 
 impl<'tree> Aliases<'tree> {
-    pub(super) fn collect(tree: Node<'tree>, source: &str) -> Result<Self> {
+    pub(super) fn collect(tree: Node<'tree>, source: &str, module: usize) -> Result<Self> {
         let mut aliases = BTreeMap::new();
         let mut cursor = tree.walk();
         for item in tree.named_children(&mut cursor) {
@@ -46,11 +50,14 @@ impl<'tree> Aliases<'tree> {
                 pending.extend(children(value));
             }
         }
-        Ok(Self(aliases))
+        Ok(Self {
+            nodes: aliases,
+            records: Records::collect(module, tree, source)?,
+        })
     }
 
     pub(super) fn defines(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        self.nodes.contains_key(name) || self.records.defines(name)
     }
 
     pub(super) fn expand(&self, mut node: Node<'tree>, source: &str) -> Result<Node<'tree>> {
@@ -60,7 +67,7 @@ impl<'tree> Aliases<'tree> {
                 "parenthesized_type" => node = single_child(node)?,
                 "type_identifier" => {
                     let name = text(node, source)?;
-                    let Some(alias) = self.0.get(name).copied() else {
+                    let Some(alias) = self.nodes.get(name).copied() else {
                         return Ok(node);
                     };
                     if !seen.insert(name) {

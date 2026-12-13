@@ -1637,8 +1637,8 @@ fn native_type_alias_use_cannot_hide_unsupported_types_or_invalid_values() {
             "return never",
         ),
         (
-            "type Box = { count: number }; export function f(b: Box): number { return 42; }",
-            "expected an explicit",
+            "type Box = { detail: { count: number } }; export function f(b: Box): number { return 42; }",
+            "native record fields must be",
         ),
         (
             "type Alias = number; export function f(): number { return Alias; }",
@@ -2057,8 +2057,8 @@ fn native_module_interfaces_are_erased_without_value_bindings() {
             "cannot be exported as values",
         ),
         (
-            "interface Local { count: number } export function value(input: Local): number { return 0; }",
-            "expected an explicit",
+            "interface Local { count?: number } export function value(input: Local): number { return 0; }",
+            "required scalar properties",
         ),
         (
             "interface Uint8Array { value: number } export const count = 42;",
@@ -5751,6 +5751,156 @@ fn native_maps_and_match_captures_reject_unproved_identity_and_dynamic_operation
         (
             "export function f(s: string): string { for (const m of s.matchAll(/(a)?b/g)) { return m[1]; } return ''; }",
             "return expression",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn native_plain_records_and_record_maps_preserve_fields_order_and_missing_values() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export interface Point { label: string; count: number; visible: boolean; }
+            type Label = string;
+            type Pair = { left: Label; right: string };
+            export function point(label: string, count: number): Point {
+                return { label, count, visible: count > 0 };
+            }
+            export function pair(left: string, right: string): Pair {
+                return { left, right };
+            }
+            export function entries(label: string): Map<string, Point> {
+                const records = new Map<string, Point>();
+                const first: Point = { label, count: 5, visible: true };
+                records.set('a', first);
+                records.set('b', { label: first.label, count: first.count + 1, visible: false });
+                records.set('a', { label: 'replaced', count: 0, visible: first.visible });
+                return records;
+            }
+            function visibleAt(point: Point): boolean { return point.visible; }
+            export function testLiteral(): boolean {
+                return visibleAt({label: 'dot', count: 1, visible: true});
+            }
+            export function read(key: string): Point | undefined {
+                const records = new Map<string, Point>();
+                records.set('present', point('', 2));
+                return records.get(key);
+            }
+            export function useOrDefault(key: string): number {
+                const records = new Map<string, Point>();
+                records.set('present', point('ready', 9));
+                const selected = records.get(key) ?? point('fallback', -1);
+                return selected.count;
+            }
+            export function maybe(show: boolean): Point | undefined {
+                if (show) return { label: '', count: 0, visible: false };
+                return undefined;
+            }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let rust = String::from_utf8(output.stdout).unwrap();
+    run_rust_probe(
+        &fixture,
+        &(rust
+            + r#"
+        fn main() {
+            let text = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            let literals = point(vec![0xd800], -0.0);
+            assert_eq!(literals.label, vec![0xd800]);
+            assert!(literals.count.is_sign_negative());
+            assert!(!literals.visible);
+            let pair = pair(text("a"), text("b"));
+            assert_eq!((pair.left, pair.right), (text("a"), text("b")));
+            let entries = entries(text("β"));
+            assert_eq!(entries.keys().cloned().collect::<Vec<_>>(), [text("a"), text("b")]);
+            let first = entries.get(&text("a")).unwrap();
+            let second = entries.get(&text("b")).unwrap();
+            assert_eq!((first.label, first.count, first.visible), (text("replaced"), 0.0, true));
+            assert_eq!((second.label, second.count, second.visible), (text("β"), 6.0, false));
+            assert!(test_literal());
+            assert!(read(text("missing")).is_none());
+            assert_eq!(read(text("present")).unwrap().count, 2.0);
+            assert_eq!(use_or_default(text("present")), 9.0);
+            assert_eq!(use_or_default(text("missing")), -1.0);
+            assert!(maybe(true).is_some());
+            assert!(maybe(false).is_none());
+        }
+    "#),
+    );
+}
+
+#[test]
+fn native_plain_records_reject_identity_mutation_extra_fields_and_unchecked_shapes() {
+    for (source, message) in [
+        (
+            "export function f(): { a: number; b: number } { return { b: 1, a: 2 }; }",
+            "declaration order",
+        ),
+        (
+            "export function f(): { a: number } { return { a: 1, b: 2 }; }",
+            "every declared field",
+        ),
+        (
+            "export function f(): { a: number } { return { a: 'one' }; }",
+            "property type differs",
+        ),
+        (
+            "export function f(): { a?: number } { return {}; }",
+            "required scalar properties",
+        ),
+        (
+            "interface A {a: number} interface B extends A {b: number} export function f(): B { return {a: 1, b: 2}; }",
+            "generics or extends",
+        ),
+        (
+            "interface A<T> {a: T} export function f(): A<number> { return {a: 1}; }",
+            "expected an explicit",
+        ),
+        (
+            "interface R {a: number} export function f(r: R): number { r.a = 1; return r.a; }",
+            "standalone",
+        ),
+        (
+            "interface R {a: number} export function f(a: R,b: R): boolean { return a === b; }",
+            "mismatched scalar operands",
+        ),
+        (
+            "interface R {a: number} export function f(): boolean { const m = new Map<string, R>(); const r: R = {a: 1}; return m.get('key') === r; }",
+            "mismatched scalar operands",
         ),
     ] {
         let fixture = Fixture::create(&[

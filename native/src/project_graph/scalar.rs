@@ -2,6 +2,7 @@ mod aliases;
 mod collections;
 mod decoders;
 mod expressions;
+mod records;
 mod regex;
 
 use super::config::{self, Config};
@@ -10,6 +11,7 @@ use super::syntax::Kind;
 use super::{Result, is_declaration, read};
 use aliases::Aliases;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,25 +29,37 @@ enum Ty {
     DataView,
     Map(collections::MapValue),
     OptionalNumber,
+    OptionalRecord(records::Id),
     OptionalText,
+    Record(records::Id),
     Text,
     TextArray,
 }
 
 impl Ty {
-    fn name(self) -> &'static str {
-        match self {
+    fn name(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Never => "never",
             Self::Number => "f64",
             Self::Boolean => "bool",
             Self::Bytes => "bytes",
             Self::OwnedBytes => "typed<u8>",
             Self::DataView => "dataview",
-            Self::Map(value) => value.name(),
+            Self::Map(value) => return value.name(),
             Self::OptionalNumber => "optionalnumber",
+            Self::OptionalRecord(id) => return Cow::Owned(format!("optional<{}>", id.ty())),
             Self::OptionalText => "optionaltext",
+            Self::Record(id) => return Cow::Owned(id.ty()),
             Self::Text => "text",
             Self::TextArray => "array:text",
+        })
+    }
+
+    fn optional_input(self) -> Option<Self> {
+        match self {
+            Self::OptionalText => Some(Self::Text),
+            Self::OptionalRecord(id) => Some(Self::Record(id)),
+            _ => None,
         }
     }
 }
@@ -96,7 +110,7 @@ impl Parameter {
                     .collect::<String>();
                 format!("fn<never{suffix}>")
             }
-            None => self.ty.name().to_owned(),
+            None => self.ty.name().into_owned(),
         };
         let mut ir = json!({"name":name,"type":ty});
         if self.callback.is_some() {
@@ -132,19 +146,32 @@ impl ReturnType {
         if let [left, right] = children(inner).as_slice() {
             let left = aliases.expand(*left, source)?;
             let right = aliases.expand(*right, source)?;
-            let is_text = |node: Node<'_>| {
-                node.kind() == "predefined_type"
-                    && text(node, source).is_ok_and(|word| word == "string")
-            };
             let is_undefined = |node: Node<'_>| {
                 node.kind() == "literal_type"
                     && text(node, source).is_ok_and(|word| word == "undefined")
             };
-            if (is_text(left) && is_undefined(right)) || (is_undefined(left) && is_text(right)) {
-                return Ok(Self {
-                    ty: Ty::OptionalText,
-                    text_literals: None,
-                });
+            let defined = if is_undefined(left) {
+                Some(right)
+            } else if is_undefined(right) {
+                Some(left)
+            } else {
+                None
+            };
+            if let Some(arm) = defined {
+                let ty = if arm.kind() == "predefined_type" && text(arm, source)? == "string" {
+                    Some(Ty::OptionalText)
+                } else {
+                    aliases
+                        .records
+                        .resolve(arm, source, aliases)?
+                        .map(Ty::OptionalRecord)
+                };
+                if let Some(ty) = ty {
+                    return Ok(Self {
+                        ty,
+                        text_literals: None,
+                    });
+                }
             }
         }
         let mut literals = BTreeSet::new();
@@ -251,6 +278,7 @@ struct Frontend<'a> {
     active: BTreeSet<PathBuf>,
     compiled: BTreeMap<PathBuf, Symbols>,
     items: Vec<Value>,
+    records: BTreeMap<records::Id, records::Shape>,
     constants: BTreeMap<String, Constant>,
     module_count: usize,
 }
@@ -272,6 +300,7 @@ pub fn compile(root: &Path, project: &Path, entry: &Path) -> Result<String> {
         active: BTreeSet::new(),
         compiled: BTreeMap::new(),
         items: Vec::new(),
+        records: BTreeMap::new(),
         constants: BTreeMap::new(),
         module_count: 0,
     };
@@ -279,7 +308,7 @@ pub fn compile(root: &Path, project: &Path, entry: &Path) -> Result<String> {
         return Err("entry must export at least one supported scalar declaration".into());
     }
     // Validate every loaded declaration, not merely the public slice kept for emission.
-    let initial = emit(&frontend.items)?;
+    let initial = emit(&frontend.items, &frontend.records)?;
     let used = reachable_items(&frontend.items);
     if used.len() == frontend.items.len() {
         return Ok(initial);
@@ -290,13 +319,47 @@ pub fn compile(root: &Path, project: &Path, entry: &Path) -> Result<String> {
         .enumerate()
         .filter_map(|(index, item)| used.contains(&index).then_some(item))
         .collect();
-    emit(&kept)
+    emit(&kept, &frontend.records)
 }
 
-fn emit(items: &[Value]) -> Result<String> {
-    let module = json!({"version": ts_to_rust::IR_VERSION, "items": items});
+fn emit(items: &[Value], records: &BTreeMap<records::Id, records::Shape>) -> Result<String> {
+    let mut module = json!({"version": ts_to_rust::IR_VERSION, "items": items});
+    if !records.is_empty() {
+        let named = referenced_records(items);
+        module["records"] = json!(
+            records
+                .iter()
+                .filter(|(id, _)| named.contains(id.name().as_str()))
+                .map(|(id, shape)| shape.ir(*id))
+                .collect::<Vec<_>>()
+        );
+    }
     let input = serde_json::to_string(&module).map_err(|error| error.to_string())?;
     ts_to_rust::emit(&input).map_err(|error| error.to_string())
+}
+
+fn referenced_records(items: &[Value]) -> BTreeSet<&str> {
+    let mut named = BTreeSet::new();
+    let mut pending: Vec<_> = items.iter().collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => {
+                for key in ["type", "result"] {
+                    if let Some(ty) = fields.get(key).and_then(Value::as_str) {
+                        for rest in ty.split("record<").skip(1) {
+                            if let Some((name, _)) = rest.split_once('>') {
+                                named.insert(name);
+                            }
+                        }
+                    }
+                }
+                pending.extend(fields.values());
+            }
+            _ => {}
+        }
+    }
+    named
 }
 
 fn references(items: &[Value]) -> BTreeSet<&str> {
@@ -385,12 +448,7 @@ impl Frontend<'_> {
                 super::relative(self.root, path)?
             ));
         }
-        let result = self.lower_tree(
-            path,
-            tree.root_node(),
-            &source,
-            if entry { None } else { Some(id) },
-        );
+        let result = self.lower_tree(path, tree.root_node(), &source, id, entry);
         let exports = result.map_err(|error| {
             format!(
                 "{}: {error}",
@@ -407,9 +465,11 @@ impl Frontend<'_> {
         path: &Path,
         tree: Node<'_>,
         source: &str,
-        dependency_id: Option<usize>,
+        module: usize,
+        entry: bool,
     ) -> Result<Symbols> {
-        let aliases = Aliases::collect(tree, source)?;
+        let dependency_id = (!entry).then_some(module);
+        let aliases = Aliases::collect(tree, source, module)?;
         let mut imported = Symbols::new();
         let mut exports = Symbols::new();
         let mut cursor = tree.walk();
@@ -741,6 +801,7 @@ impl Frontend<'_> {
                 self.items.push(self.export_item(&public, &symbol)?);
             }
         }
+        self.records.extend(aliases.records.into_used());
         Ok(exports)
     }
 
@@ -938,23 +999,37 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
         )
     }
 
+    fn contextual(&self, node: Node<'_>, locals: &Symbols, expected: Ty) -> Result<(Ty, Value)> {
+        expressions::contextual(
+            node,
+            self.source,
+            locals,
+            self.globals,
+            self.aliases,
+            expected,
+            self.expression_depth,
+        )
+    }
+
     fn return_value(&self, node: Node<'_>, locals: &Symbols) -> Result<Value> {
-        if self.result.ty == Ty::OptionalText
+        let optional_input = self.result.ty.optional_input();
+        if optional_input.is_some()
             && matches!(node.kind(), "undefined" | "identifier")
             && text(node, self.source)? == "undefined"
             && !locals.contains_key("undefined")
             && !self.globals.contains_key("undefined")
         {
             return Ok(
-                json!({"kind":"return","value":{"kind":"undefined","type":"optionaltext","annotated":true}}),
+                json!({"kind":"return","value":{"kind":"undefined","type":self.result.ty.name(),"annotated":true}}),
             );
         }
-        let (actual, value) = self.expression(node, locals)?;
+        let (actual, value) =
+            self.contextual(node, locals, optional_input.unwrap_or(self.result.ty))?;
         if actual == Ty::Never {
             return Ok(diverging_statement(value));
         }
-        let (actual, value) = if self.result.ty == Ty::OptionalText && actual == Ty::Text {
-            (Ty::OptionalText, json!({"kind":"some","value":value}))
+        let (actual, value) = if optional_input == Some(actual) {
+            (self.result.ty, json!({"kind":"some","value":value}))
         } else {
             (actual, value)
         };
@@ -1050,8 +1125,8 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
                     let item = single_child(statement)?;
                     if item.kind() == "call_expression" {
                         if let Some((binding, change)) =
-                            collections::mutation(item, self.source, locals, |arg| {
-                                self.expression(arg, locals)
+                            collections::mutation(item, self.source, locals, |arg, expected| {
+                                self.contextual(arg, locals, expected)
                             })?
                         {
                             self.mutated_maps.insert(binding.ir_name.clone());
@@ -1225,7 +1300,15 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
         }
         let pattern = field(item, "name")?;
         let initializer = field(item, "value")?;
-        let (ty, value) = self.expression(initializer, locals)?;
+        let annotated = item
+            .child_by_field_name("type")
+            .map(|declared| annotation(declared, self.source, self.aliases))
+            .transpose()?;
+        let (ty, value) = if let Some(ty) = annotated {
+            self.contextual(initializer, locals, ty)?
+        } else {
+            self.expression(initializer, locals)?
+        };
         if ty == Ty::Never {
             return fail(
                 initializer,
@@ -1238,18 +1321,18 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
                 "native Map locals must be fresh owned maps, not aliases",
             );
         }
-        if let Some(declared) = item.child_by_field_name("type") {
-            let annotated = annotation(declared, self.source, self.aliases)?;
-            if annotated != ty && (annotated, ty) != (Ty::Bytes, Ty::OwnedBytes) {
-                return fail(
-                    item,
-                    if mutable {
-                        "local counter annotation does not match its initializer"
-                    } else {
-                        "local const annotation does not match its initializer"
-                    },
-                );
-            }
+        if let Some(annotated) = annotated
+            && annotated != ty
+            && (annotated, ty) != (Ty::Bytes, Ty::OwnedBytes)
+        {
+            return fail(
+                item,
+                if mutable {
+                    "local counter annotation does not match its initializer"
+                } else {
+                    "local const annotation does not match its initializer"
+                },
+            );
         }
         if mutable && (!matches!(ty, Ty::Number | Ty::Text) || pattern.kind() != "identifier") {
             return fail(
@@ -1912,6 +1995,9 @@ fn annotation(node: Node<'_>, source: &str, aliases: &Aliases<'_>) -> Result<Ty>
     {
         return collections::map_value(field(inner, "type_arguments")?, source, aliases)
             .map(Ty::Map);
+    }
+    if let Some(id) = aliases.records.resolve(inner, source, aliases)? {
+        return Ok(Ty::Record(id));
     }
     match (inner.kind(), text(inner, source)?) {
         ("predefined_type", "number") => Ok(Ty::Number),

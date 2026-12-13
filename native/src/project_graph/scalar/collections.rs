@@ -1,27 +1,32 @@
 use super::{
-    Aliases, Result, Shape, Symbol, Symbols, Ty, children, fail, field, has_token, located, text,
+    Aliases, Result, Shape, Symbol, Symbols, Ty, children, fail, field, has_token, located,
+    records, text,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use tree_sitter::Node;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MapValue {
     Text,
     Number,
+    Record(records::Id),
 }
 
 impl MapValue {
-    pub(super) const fn name(self) -> &'static str {
-        match self {
+    pub(super) fn name(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Text => "map<text,text>",
             Self::Number => "map<text,f64>",
-        }
+            Self::Record(id) => return Cow::Owned(format!("map<text,{}>", id.ty())),
+        })
     }
 
     const fn value(self) -> Ty {
         match self {
             Self::Text => Ty::Text,
             Self::Number => Ty::Number,
+            Self::Record(id) => Ty::Record(id),
         }
     }
 
@@ -29,6 +34,7 @@ impl MapValue {
         match self {
             Self::Text => Ty::OptionalText,
             Self::Number => Ty::OptionalNumber,
+            Self::Record(id) => Ty::OptionalRecord(id),
         }
     }
 }
@@ -45,12 +51,15 @@ pub(super) fn map_value(types: Node<'_>, source: &str, aliases: &Aliases<'_>) ->
     if key.kind() != "predefined_type" || text(key, source)? != "string" {
         return fail(key, "native Map currently requires string keys");
     }
+    if let Some(id) = aliases.records.resolve(value, source, aliases)? {
+        return Ok(MapValue::Record(id));
+    }
     match (value.kind(), text(value, source)?) {
         ("predefined_type", "string") => Ok(MapValue::Text),
         ("predefined_type", "number") => Ok(MapValue::Number),
         _ => fail(
             value,
-            "native Map currently requires string or number values",
+            "native Map values must be string, number or a checked plain record",
         ),
     }
 }
@@ -114,7 +123,7 @@ pub(super) fn mutation<'a, 'tree>(
     call: Node<'tree>,
     source: &str,
     locals: &'a Symbols,
-    visit: impl Fn(Node<'tree>) -> Result<(Ty, Value)>,
+    visit: impl Fn(Node<'tree>, Ty) -> Result<(Ty, Value)>,
 ) -> Result<Option<(&'a Symbol, Value)>> {
     let target = field(call, "function")?;
     if target.kind() != "member_expression" {
@@ -153,7 +162,7 @@ pub(super) fn mutation<'a, 'tree>(
         .into_iter()
         .zip(expected)
         .map(|(node, expected)| {
-            let (ty, value) = visit(node)?;
+            let (ty, value) = visit(node, *expected)?;
             if &ty != expected {
                 return fail(node, "native Map mutation argument does not match its type");
             }

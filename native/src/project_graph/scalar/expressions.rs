@@ -5,6 +5,45 @@ use super::{
 use serde_json::{Value, json};
 use tree_sitter::Node;
 
+pub(super) fn contextual(
+    node: Node<'_>,
+    source: &str,
+    locals: &Symbols,
+    globals: &Symbols,
+    aliases: &Aliases<'_>,
+    expected: Ty,
+    depth: usize,
+) -> Result<(Ty, Value)> {
+    if depth >= 96 {
+        return fail(node, "native contextual expression nesting limit exceeded");
+    }
+    if let Ty::Record(id) = expected {
+        if node.kind() == "parenthesized_expression" {
+            return contextual(
+                single_child(node)?,
+                source,
+                locals,
+                globals,
+                aliases,
+                expected,
+                depth + 1,
+            );
+        }
+        if node.kind() == "object" {
+            let shape = aliases.records.shape(id, node)?;
+            let value = shape.literal(node, id, source, |prop, shorthand| {
+                if let Some(name) = shorthand {
+                    scalar_reference(prop, name, locals, globals)
+                } else {
+                    lower(prop, source, locals, globals, aliases, depth + 1)
+                }
+            })?;
+            return Ok((expected, value));
+        }
+    }
+    lower(node, source, locals, globals, aliases, depth)
+}
+
 pub(super) fn lower(
     node: Node<'_>,
     source: &str,
@@ -90,8 +129,18 @@ pub(super) fn lower(
             if children(node) != [receiver, property] || super::has_token(node, "?.") {
                 return fail(node, "only direct scalar properties are supported");
             }
+            let (ty, input) = visit(receiver)?;
+            if let Ty::Record(id) = ty {
+                let shape = aliases.records.shape(id, receiver)?;
+                let result = shape
+                    .property(property_name)
+                    .ok_or_else(|| located(property, "native record has no such checked field"))?;
+                return Ok((
+                    result,
+                    json!({"kind":"field","input":input,"name":property_name}),
+                ));
+            }
             if property_name == "size" {
-                let (ty, input) = visit(receiver)?;
                 if !matches!(ty, Ty::Map(_)) {
                     return fail(receiver, "size requires a checked native Map");
                 }
@@ -103,7 +152,6 @@ pub(super) fn lower(
                     "only direct byte, text or text array length is supported",
                 );
             }
-            let (ty, input) = visit(receiver)?;
             let length = match ty {
                 Ty::Bytes | Ty::OwnedBytes => "bytelength",
                 Ty::Text => "textlength",
@@ -188,10 +236,8 @@ pub(super) fn lower(
                 return Ok((left_type, left));
             }
             if op == "??"
-                && matches!(
-                    (left_type, right_type),
-                    (Ty::OptionalNumber, Ty::Number) | (Ty::OptionalText, Ty::Text)
-                )
+                && (left_type.optional_input() == Some(right_type)
+                    || (left_type, right_type) == (Ty::OptionalNumber, Ty::Number))
             {
                 return Ok((
                     right_type,
@@ -893,7 +939,9 @@ pub(super) fn lower(
                         None => {}
                     }
                     let arg = arguments[index];
-                    let (actual, value) = visit(arg)?;
+                    let (actual, value) = contextual(
+                        arg, source, locals, globals, aliases, parameter.ty, depth + 1,
+                    )?;
                     if actual != parameter.ty {
                         return fail(arg, "argument type does not match its scalar signature");
                     }
