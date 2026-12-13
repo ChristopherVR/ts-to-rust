@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.21
+
+- Resolve checked imported record projections and intersections natively (767fd0a)
+
+Built from main commit 767fd0afd3b2129132739f2e57e9686e61e302a4.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
