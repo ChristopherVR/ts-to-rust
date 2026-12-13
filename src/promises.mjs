@@ -14,7 +14,7 @@ const ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceErr
 // Globals the host platform layer (src/host.mjs) does not provide yet.
 const HOST_GLOBALS = new Set(['Worker', 'SharedWorker', 'DecompressionStream', 'CompressionStream',
   'XMLHttpRequest', 'WebSocket', 'OffscreenCanvas', 'createImageBitmap', 'requestAnimationFrame', 'FileReader',
-  'Request', 'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
+  'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
 // Timer and job APIs whose scheduling is not modelled yet.
 const UNSUPPORTED_SCHEDULING = new Set(['requestIdleCallback']);
 // Timers: their calls return the timer's id.

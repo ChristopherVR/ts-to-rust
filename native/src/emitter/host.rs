@@ -138,6 +138,10 @@ fn texts() -> Scalar {
     Scalar::array(Scalar::Text).expect("an array of strings")
 }
 
+fn promised_dynamic() -> Scalar {
+    Scalar::promise(Scalar::dynamic()).expect("a promise of a dynamic value")
+}
+
 fn promised_text() -> Scalar {
     Scalar::promise(Scalar::Text).expect("a promise of a string")
 }
@@ -184,6 +188,54 @@ fn promised_response() -> Scalar {
 
 fn headers() -> Scalar {
     Scalar::host(Host::Headers)
+}
+
+fn optional_headers() -> Scalar {
+    Scalar::optional(headers()).expect("optional headers")
+}
+
+fn fetch_input() -> Scalar {
+    Scalar::host(Host::FetchInput)
+}
+
+fn request() -> Scalar {
+    Scalar::host(Host::Request)
+}
+
+fn request_init() -> Scalar {
+    Scalar::host(Host::RequestInit)
+}
+
+fn optional_init() -> Scalar {
+    Scalar::optional(request_init()).expect("an optional request init")
+}
+
+fn body_stream() -> Scalar {
+    Scalar::host(Host::BodyStream)
+}
+
+fn optional_body_stream() -> Scalar {
+    Scalar::optional(body_stream()).expect("an optional body stream")
+}
+
+fn body_reader() -> Scalar {
+    Scalar::host(Host::BodyReader)
+}
+
+fn read_result() -> Scalar {
+    Scalar::host(Host::ReadResult)
+}
+
+fn promised_read_result() -> Scalar {
+    Scalar::promise(read_result()).expect("a promise of a read result")
+}
+
+fn optional_bytes() -> Scalar {
+    Scalar::optional(bytes()).expect("optional bytes")
+}
+
+fn promised_blob() -> Scalar {
+    Scalar::promise(blob()).expect("a promise of a blob")
 }
 
 /// The crate the JavaScript host bridge of a `wasm32` build needs (`native/src/host/js.rs`).
@@ -313,34 +365,206 @@ const OPS: &[Op] = &[
     op!(
         "fetch",
         FETCH,
-        "fetch_with",
+        "fetch",
         None,
-        [
-            Text,
-            Value(optional_text),
-            Value(headers),
-            Bool,
-            Value(bytes),
-            Value(optional_text)
-        ],
+        [Value(fetch_input), Value(optional_init)],
         Returns::Type(promised_response),
         false
     ),
     op!(
-        "fetch.signal",
+        "fetch.inputText",
         FETCH,
-        "fetch_signal",
+        "input_text",
+        None,
+        [Text],
+        Returns::Type(fetch_input),
+        false
+    ),
+    op!(
+        "fetch.inputUrl",
+        FETCH,
+        "input_url",
+        None,
+        [Value(url)],
+        Returns::Type(fetch_input),
+        false
+    ),
+    op!(
+        "fetch.inputRequest",
+        FETCH,
+        "input_request",
+        None,
+        [Value(request)],
+        Returns::Type(fetch_input),
+        false
+    ),
+    op!(
+        "fetch.init",
+        FETCH,
+        "init",
         None,
         [
-            Text,
             Value(optional_text),
-            Value(headers),
+            Value(optional_headers),
             Bool,
             Value(bytes),
             Value(optional_text),
-            Value(abort_signal)
+            Value(optional_signal),
+            Value(texts),
+            Value(texts)
         ],
-        Returns::Type(promised_response),
+        Returns::Type(request_init),
+        false
+    ),
+    op!(
+        "request.new",
+        FETCH,
+        "request_new",
+        None,
+        [Value(fetch_input), Value(optional_init)],
+        Returns::Type(request),
+        true
+    ),
+    op!(
+        "request.url",
+        FETCH,
+        "request_url",
+        None,
+        [Value(request)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "request.method",
+        FETCH,
+        "request_method",
+        None,
+        [Value(request)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "request.headers",
+        FETCH,
+        "request_headers",
+        None,
+        [Value(request)],
+        Returns::Type(headers),
+        false
+    ),
+    op!(
+        "response.new",
+        FETCH,
+        "response_new",
+        None,
+        [
+            Bool,
+            Value(bytes),
+            Value(optional_text),
+            Value(optional_number),
+            Value(optional_text),
+            Value(optional_headers)
+        ],
+        Returns::Type(response),
+        true
+    ),
+    op!(
+        "response.blob",
+        FETCH,
+        "response_blob",
+        None,
+        [Value(response)],
+        Returns::Type(promised_blob),
+        false
+    ),
+    op!(
+        "response.body",
+        FETCH,
+        "response_body",
+        None,
+        [Value(response)],
+        Returns::Type(optional_body_stream),
+        false
+    ),
+    op!(
+        "stream.locked",
+        FETCH,
+        "stream_locked",
+        None,
+        [Value(body_stream)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "stream.getReader",
+        FETCH,
+        "stream_reader",
+        None,
+        [Value(body_stream)],
+        Returns::Type(body_reader),
+        true
+    ),
+    op!(
+        "stream.cancel",
+        FETCH,
+        "stream_cancel",
+        None,
+        [Value(body_stream)],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "reader.read",
+        FETCH,
+        "reader_read",
+        None,
+        [Value(body_reader)],
+        Returns::Type(promised_read_result),
+        false
+    ),
+    op!(
+        "reader.cancel",
+        FETCH,
+        "reader_cancel",
+        None,
+        [Value(body_reader)],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "reader.releaseLock",
+        FETCH,
+        "reader_release",
+        None,
+        [Value(body_reader)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "result.done",
+        FETCH,
+        "result_done",
+        None,
+        [Value(read_result)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "result.value",
+        FETCH,
+        "result_value",
+        None,
+        [Value(read_result)],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "result.valueOptional",
+        FETCH,
+        "result_value_optional",
+        None,
+        [Value(read_result)],
+        Returns::Type(optional_bytes),
         false
     ),
     op!(
@@ -539,6 +763,15 @@ const OPS: &[Op] = &[
         None,
         [Value(response)],
         Returns::Type(promised_text),
+        false
+    ),
+    op!(
+        "response.json",
+        FETCH,
+        "response_json",
+        Some("host_fetch_json"),
+        [Value(response)],
+        Returns::Type(promised_dynamic),
         false
     ),
     op!(

@@ -514,11 +514,16 @@ impl<'m> Emitter<'m> {
         }
         let (host_runtimes, host_crates) = emitter.host_runtimes();
         emitter.output.borrow_mut().push_str(&host_runtimes);
+        // `response.json()` parses with the dynamic value runtime.
         let dynamic_values = emitter.data_reasons
             || emitter
                 .output
                 .borrow()
-                .contains(&format!("{}::", dynamic::MODULE));
+                .contains(&format!("{}::", dynamic::MODULE))
+            || emitter
+                .output
+                .borrow()
+                .contains("super::__tsr_dyn::json_parse(");
         if dynamic_values {
             if emitter.uses_global_name("__tsr_dyn") {
                 return invalid("module binding conflicts with the dynamic value runtime");

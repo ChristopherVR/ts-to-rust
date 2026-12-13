@@ -4566,9 +4566,20 @@ var HOST_TYPES = /* @__PURE__ */ new Map([
     redirected: "boolean",
     headers: "object",
     bodyUsed: "boolean",
+    body: "object",
     text: "function",
     arrayBuffer: "function",
-    bytes: "function"
+    bytes: "function",
+    json: "function",
+    blob: "function"
+  } }],
+  ["Request", { type: "host<request>", members: { url: "string", method: "string", headers: "object" } }],
+  ["RequestInit", { type: "host<requestinit>", members: {} }],
+  ["ReadableStream", { type: "host<bodystream>", members: { locked: "boolean", getReader: "function", cancel: "function" } }],
+  ["ReadableStreamDefaultReader", { type: "host<bodyreader>", members: {
+    read: "function",
+    cancel: "function",
+    releaseLock: "function"
   } }],
   ["Headers", { type: "host<headers>", members: {
     append: "function",
@@ -4601,9 +4612,19 @@ var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["URLSearchParams", { typeof: "function" }],
   ["fetch", { typeof: "function" }],
   ["Response", { typeof: "function" }],
-  ["Headers", { typeof: "function" }]
+  ["Headers", { typeof: "function" }],
+  ["Request", { typeof: "function" }]
 ]);
-var NODE_DECLARED = /* @__PURE__ */ new Set(["Blob", "Response", "Headers"]);
+var FETCH_INTERFACES = /* @__PURE__ */ new Set(["Response", "Request", "Headers", "ReadableStream", "ReadableStreamDefaultReader"]);
+var NODE_DECLARED = /* @__PURE__ */ new Set([
+  "Blob",
+  "Response",
+  "Headers",
+  "Request",
+  "RequestInit",
+  "ReadableStream",
+  "ReadableStreamDefaultReader"
+]);
 var NODE_VERSIONS = Object.freeze({
   node: "24.14.1",
   acorn: "8.15.0",
@@ -4741,7 +4762,7 @@ function createHost(ctx) {
     if (typescript_default.isIdentifier(node)) {
       const hostName = hostValue(node);
       if (hostName === "Buffer" || hostName === "Blob") return hostName;
-      if (["fetch", "Response", "Headers"].includes(node.text) && fetchDeclared(node)) return node.text;
+      if (["fetch", "Response", "Headers", "Request"].includes(node.text) && fetchDeclared(node)) return node.text;
       return HOST_GLOBALS.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : void 0;
     }
     if (typescript_default.isPropertyAccessExpression(node) && isGlobalThis(strip3(node.expression)) && HOST_GLOBALS.has(node.name.text)) {
@@ -4790,6 +4811,8 @@ function createHost(ctx) {
   function valueType(type) {
     const name = hostInterface(type);
     if (name) return HOST_TYPES.get(name).type;
+    if (readResult(type)) return "host<readresult>";
+    if (type.isUnion?.() && type.types.length === 3 && type.types.some((part) => part.flags & typescript_default.TypeFlags.String) && ["URL", "Request"].every((want) => type.types.some((part) => hostInterface(part) === want))) return "host<fetchinput>";
     if (isArrayBuffer(type)) return "typed<u8>";
     return void 0;
   }
@@ -6061,11 +6084,20 @@ function createHost(ctx) {
     }
     fail3(node, `${owner}.${method} is not supported by the host layer`);
   }
-  function requestUrl(node, locals) {
-    const value = ctx.expression(strip3(node), locals);
-    if (value.type === "text") return value.ir;
-    if (value.type === "host<url>") return host("url.get", [bits(0), value.ir], "text").ir;
-    fail3(node, "fetch takes a URL string or a URL object");
+  function fetchInput(value, node) {
+    if (value.type === "host<fetchinput>") return value.ir;
+    if (value.type === "text") return host("fetch.inputText", [value.ir], "host<fetchinput>").ir;
+    if (value.type === "host<url>") return host("fetch.inputUrl", [value.ir], "host<fetchinput>").ir;
+    if (value.type === "host<request>") return host("fetch.inputRequest", [value.ir], "host<fetchinput>").ir;
+    fail3(node, `a fetch input must be a string, a URL or a Request, got ${value.type}`);
+  }
+  function coerceFetch(value, target, node) {
+    const defined = /^optional<(.*)>$/u.exec(target)?.[1];
+    if (target === "host<fetchinput>" && ["text", "host<url>", "host<request>"].includes(value.type)) return fetchInput(value, node);
+    if (defined === "host<fetchinput>" && ["text", "host<url>", "host<request>"].includes(value.type)) {
+      return { kind: "some", value: fetchInput(value, node) };
+    }
+    return void 0;
   }
   function headerList(node, locals, what) {
     const literal = strip3(node);
@@ -6100,8 +6132,10 @@ function createHost(ctx) {
   }
   const none = (type) => ({ kind: "undefined", type });
   const someText = (ir, node) => ctx.coerce({ type: "text", ir }, "optionaltext", node);
+  const boolLiteral = (value) => ({ kind: "literal", type: "bool", value: String(value) });
+  const emptyBody = () => host("fetch.empty", [], "typed<u8>").ir;
   function requestBody(node, locals) {
-    const value = ctx.expression(strip3(node), locals);
+    const value = typescript_default.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip3(node), locals);
     if (value.type === "text") {
       return [host("fetch.utf8", [value.ir], "typed<u8>").ir, someText(textLiteral("text/plain;charset=UTF-8"), node)];
     }
@@ -6118,75 +6152,263 @@ function createHost(ctx) {
     if (bytes.type === "typed<u8>") return [bytes.ir, none("optionaltext")];
     fail3(node, "a fetch body must be a string, a Uint8Array, URLSearchParams or a Blob");
   }
+  const INIT_OPTIONS = /* @__PURE__ */ new Set([
+    "redirect",
+    "credentials",
+    "referrerPolicy",
+    "referrer",
+    "mode",
+    "cache",
+    "integrity",
+    "priority",
+    "duplex"
+  ]);
+  function initMembers(literal, locals) {
+    const members = /* @__PURE__ */ new Map();
+    const add = (property2, test) => {
+      if (typescript_default.isSpreadAssignment(property2)) {
+        const spread = strip3(property2.expression);
+        if (test || !typescript_default.isConditionalExpression(spread)) fail3(property2, "a RequestInit spread must be `cond ? { ... } : {}`");
+        const condition = ctx.condition(spread.condition, locals).ir;
+        const yes = strip3(spread.whenTrue);
+        const no = strip3(spread.whenFalse);
+        const arms = [[yes, condition], [no, { kind: "unary", op: "!", value: condition }]];
+        for (const [arm, armTest] of arms) {
+          if (ctx.isUndefined(arm)) continue;
+          if (!typescript_default.isObjectLiteralExpression(arm)) fail3(arm, "a RequestInit spread arm must be an object literal");
+          for (const inner of arm.properties) add(inner, armTest);
+        }
+        return;
+      }
+      if (!typescript_default.isPropertyAssignment(property2) && !typescript_default.isShorthandPropertyAssignment(property2)) {
+        fail3(property2, "a RequestInit takes plain properties");
+      }
+      const name = property2.name;
+      if (!typescript_default.isIdentifier(name) && !typescript_default.isStringLiteralLike(name)) fail3(name, "RequestInit members must be named literally");
+      if (members.has(name.text)) fail3(property2, `RequestInit.${name.text} is set twice`);
+      members.set(name.text, { node: property2, test });
+    };
+    for (const property2 of literal.properties) add(property2, void 0);
+    return members;
+  }
+  function initValue(member, lowered, type) {
+    if (!member.test) return lowered;
+    return { kind: "conditional", test: member.test, yes: lowered, no: none(type) };
+  }
+  function requestInit(literal, locals) {
+    const members = initMembers(literal, locals);
+    const valueNode = ({ node }) => typescript_default.isShorthandPropertyAssignment(node) ? node : node.initializer;
+    const valueOf = (node) => typescript_default.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip3(node), locals);
+    let method = none("optionaltext");
+    let headers = none("optional<host<headers>>");
+    let hasBody = boolLiteral(false);
+    let body = emptyBody();
+    let bodyType = none("optionaltext");
+    let signal = none("optional<host<abortsignal>>");
+    const names = [];
+    const values = [];
+    for (const [name, member] of members) {
+      const node = valueNode(member);
+      if (name === "method") {
+        method = initValue(member, ctx.coerce(valueOf(node), "optionaltext", node), "optionaltext");
+      } else if (name === "headers") {
+        if (ctx.isUndefined(strip3(node))) continue;
+        headers = initValue(member, { kind: "some", value: headerList(node, locals, "RequestInit.headers") }, "optional<host<headers>>");
+      } else if (name === "body") {
+        if (member.test) fail3(member.node, "a RequestInit body in a spread conditional is unsupported");
+        if (ctx.isUndefined(strip3(node)) || strip3(node).kind === typescript_default.SyntaxKind.NullKeyword) continue;
+        [body, bodyType] = requestBody(node, locals);
+        hasBody = boolLiteral(true);
+      } else if (name === "signal") {
+        if (ctx.isUndefined(strip3(node)) || strip3(node).kind === typescript_default.SyntaxKind.NullKeyword) continue;
+        signal = initValue(
+          member,
+          ctx.coerce(valueOf(node), "optional<host<abortsignal>>", node),
+          "optional<host<abortsignal>>"
+        );
+      } else if (INIT_OPTIONS.has(name) || name === "keepalive") {
+        if (member.test) fail3(member.node, `RequestInit.${name} in a spread conditional is unsupported`);
+        const value = strip3(node);
+        if (ctx.isUndefined(value)) continue;
+        names.push(textLiteral(name));
+        if (name === "keepalive") {
+          if (value.kind !== typescript_default.SyntaxKind.TrueKeyword && value.kind !== typescript_default.SyntaxKind.FalseKeyword) {
+            fail3(node, "RequestInit.keepalive must be true or false");
+          }
+          values.push(textLiteral(String(value.kind === typescript_default.SyntaxKind.TrueKeyword)));
+        } else {
+          values.push(lower(node, locals, "text", `RequestInit.${name}`));
+        }
+      } else if (name === "window" && strip3(node).kind === typescript_default.SyntaxKind.NullKeyword) {
+        continue;
+      } else {
+        fail3(member.node, `RequestInit.${name} is not supported by the host layer`);
+      }
+    }
+    const strings = (items) => ({ kind: "arrayliteral", type: "array<text>", items });
+    return host(
+      "fetch.init",
+      [method, headers, hasBody, body, bodyType, signal, strings(names), strings(values)],
+      "host<requestinit>"
+    );
+  }
+  function initArgument(node, locals) {
+    if (!node || ctx.isUndefined(strip3(node))) return none("optional<host<requestinit>>");
+    return ctx.coerce(ctx.expression(strip3(node), locals), "optional<host<requestinit>>", node);
+  }
+  function fetchValue(node) {
+    const type = ctx.valueType(checker.getTypeAtLocation(node));
+    const signature2 = type && /^fn<(.*)>$/u.exec(type)?.[1].split(";");
+    if (!signature2 || signature2.length !== 3 || signature2[1] !== "host<fetchinput>") {
+      fail3(node, `fetch as a value of type ${type ?? "unknown"} is unsupported`);
+    }
+    const names = ["__tsr_fetch_input", "__tsr_fetch_init"];
+    const args = names.map((name) => ({ kind: "variable", name }));
+    const init = signature2[2] === "optional<host<requestinit>>" ? args[1] : signature2[2] === "host<requestinit>" ? { kind: "some", value: args[1] } : fail3(node, "fetch as a value takes a RequestInit");
+    return { type, ir: {
+      kind: "closure",
+      type,
+      params: names.map((name) => ({ name })),
+      body: [{ kind: "return", value: host("fetch", [args[0], init], "promise<host<response>>").ir }]
+    } };
+  }
+  function fetchReference(node) {
+    node = strip3(node);
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && node.expression.name.text === "bind" && node.arguments.length === 1 && isGlobalThis(strip3(node.arguments[0]))) {
+      return fetchReference(node.expression.expression);
+    }
+    return globalName(node) === "fetch" && fetchDeclared(typescript_default.isIdentifier(node) ? node : node.name);
+  }
   function fetchExpression(node, locals) {
-    if (typescript_default.isCallExpression(node) && globalName(node.expression) === "fetch") {
+    if (typescript_default.isObjectLiteralExpression(node)) {
+      const contextual = checker.getContextualType(node);
+      const name = contextual && hostInterface(checker.getNonNullableType(contextual));
+      return name === "RequestInit" ? requestInit(node, locals) : void 0;
+    }
+    const callee = typescript_default.isCallExpression(node) ? strip3(node.expression) : void 0;
+    if (callee && globalName(callee) === "fetch" && fetchReference(callee)) {
       const args2 = node.arguments;
       if (!args2.length || args2.length > 2 || args2.some(typescript_default.isSpreadElement)) fail3(node, "fetch takes a URL and an init object");
-      const input = requestUrl(args2[0], locals);
-      let method2 = none("optionaltext");
-      let headers2 = host("headers.new", [], "host<headers>").ir;
-      let hasBody = { kind: "literal", type: "bool", value: "false" };
-      let body = host("fetch.empty", [], "typed<u8>").ir;
-      let bodyType = none("optionaltext");
-      let signal;
-      if (args2[1] && !ctx.isUndefined(strip3(args2[1]))) {
-        const init = literalProperties(args2[1], "fetch init", ["method", "headers", "body", "signal"]);
-        if (!init) fail3(args2[1], "the fetch init must be an object literal");
-        if (init.has("method")) method2 = someText(lower(init.get("method"), locals, "text", "the method"), init.get("method"));
-        if (init.has("headers")) headers2 = headerList(init.get("headers"), locals, "fetch headers");
-        if (init.has("body")) {
-          [body, bodyType] = requestBody(init.get("body"), locals);
-          hasBody = { kind: "literal", type: "bool", value: "true" };
-        }
-        if (init.has("signal")) signal = lower(init.get("signal"), locals, "host<abortsignal>", "the signal");
-      }
-      const args_ = [input, method2, headers2, hasBody, body, bodyType];
-      if (signal) return host("fetch.signal", [...args_, signal], "promise<host<response>>");
-      return host("fetch", args_, "promise<host<response>>");
+      const input = fetchInput(ctx.expression(strip3(args2[0]), locals), args2[0]);
+      return host("fetch", [input, initArgument(args2[1], locals)], "promise<host<response>>");
     }
-    if (typescript_default.isNewExpression(node) && globalName(node.expression) === "Headers") {
+    const called = typescript_default.isCallExpression(node.parent) && strip3(node.parent.expression) === node;
+    if (!called && (typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node) || typescript_default.isCallExpression(node)) && fetchReference(node) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name.text === "bind")) {
+      return fetchValue(node);
+    }
+    if (typescript_default.isNewExpression(node) && ["Headers", "Request", "Response"].includes(globalName(node.expression))) {
       const args2 = node.arguments ?? [];
-      if (args2.length > 1 || args2.some(typescript_default.isSpreadElement)) fail3(node, "Headers takes one init");
-      if (!args2.length || ctx.isUndefined(strip3(args2[0]))) return host("headers.new", [], "host<headers>");
-      return { type: "host<headers>", ir: headerList(args2[0], locals, "Headers init") };
-    }
-    if (typescript_default.isPropertyAccessExpression(node) && !(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) {
-      const owner2 = interfaceAt(node.expression);
-      if (owner2 !== "Response" && owner2 !== "Headers") return void 0;
-      if (node.questionDotToken) fail3(node, `optional ${owner2} access is unsupported`);
-      const name = node.name.text;
-      if (owner2 === "Response") {
-        const types = {
-          status: "f64",
-          ok: "bool",
-          statusText: "text",
-          url: "text",
-          redirected: "bool",
-          headers: "host<headers>",
-          bodyUsed: "bool"
-        };
-        if (!Object.hasOwn(types, name)) fail3(node, `Response.prototype.${name} is not supported by the host layer`);
-        return host("response." + name, [lower(node.expression, locals, "host<response>", "the response")], types[name]);
+      if (args2.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+      const kind = globalName(node.expression);
+      if (kind === "Headers") {
+        if (args2.length > 1) fail3(node, "Headers takes one init");
+        if (!args2.length || ctx.isUndefined(strip3(args2[0]))) return host("headers.new", [], "host<headers>");
+        return { type: "host<headers>", ir: headerList(args2[0], locals, "Headers init") };
       }
-      fail3(node, `Headers.prototype.${name} is not supported as a value by the host layer`);
+      if (kind === "Request") {
+        if (!args2.length || args2.length > 2) fail3(node, "Request takes an input and an init");
+        const input = fetchInput(ctx.expression(strip3(args2[0]), locals), args2[0]);
+        return host("request.new", [input, initArgument(args2[1], locals)], "host<request>");
+      }
+      if (args2.length > 2) fail3(node, "Response takes a body and an init");
+      let hasBody = boolLiteral(false);
+      let body = emptyBody();
+      let bodyType = none("optionaltext");
+      if (args2[0] && !ctx.isUndefined(strip3(args2[0])) && strip3(args2[0]).kind !== typescript_default.SyntaxKind.NullKeyword) {
+        [body, bodyType] = requestBody(args2[0], locals);
+        hasBody = boolLiteral(true);
+      }
+      let status2 = none("optionalnumber");
+      let statusText = none("optionaltext");
+      let headers = none("optional<host<headers>>");
+      if (args2[1] && !ctx.isUndefined(strip3(args2[1]))) {
+        const init = literalProperties(args2[1], "ResponseInit", ["status", "statusText", "headers"]);
+        if (!init) fail3(args2[1], "a ResponseInit must be an object literal");
+        if (init.has("status")) status2 = ctx.coerce(ctx.expression(strip3(init.get("status")), locals), "optionalnumber", init.get("status"));
+        if (init.has("statusText")) statusText = someText(lower(init.get("statusText"), locals, "text", "the status text"), init.get("statusText"));
+        if (init.has("headers")) headers = { kind: "some", value: headerList(init.get("headers"), locals, "ResponseInit.headers") };
+      }
+      return host("response.new", [hasBody, body, bodyType, status2, statusText, headers], "host<response>");
+    }
+    const FIELDS = {
+      Response: {
+        status: "f64",
+        ok: "bool",
+        statusText: "text",
+        url: "text",
+        redirected: "bool",
+        headers: "host<headers>",
+        bodyUsed: "bool",
+        body: "optional<host<bodystream>>"
+      },
+      Request: { url: "text", method: "text", headers: "host<headers>" },
+      ReadableStream: { locked: "bool" },
+      ReadableStreamReadResult: { done: "bool" }
+    };
+    const OWNERS = { Response: "response", Request: "request", ReadableStream: "stream", ReadableStreamReadResult: "result" };
+    const TYPES = {
+      Response: "host<response>",
+      Request: "host<request>",
+      ReadableStream: "host<bodystream>",
+      ReadableStreamDefaultReader: "host<bodyreader>",
+      ReadableStreamReadResult: "host<readresult>",
+      Headers: "host<headers>"
+    };
+    if (typescript_default.isPropertyAccessExpression(node) && !(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) {
+      const owner2 = fetchOwner(node.expression);
+      if (!owner2) return void 0;
+      if (ctx.optionalLink(node)) return void 0;
+      const name = node.name.text;
+      const receiver2 = lower(node.expression, locals, TYPES[owner2], `the ${owner2}`);
+      if (owner2 === "ReadableStreamReadResult" && name === "value") {
+        const narrowed = !(checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.Undefined) && !checker.getTypeAtLocation(node).isUnion?.();
+        return narrowed ? host("result.value", [receiver2], "typed<u8>") : host("result.valueOptional", [receiver2], "optional<typed<u8>>");
+      }
+      const fields = FIELDS[owner2];
+      if (!fields || !Object.hasOwn(fields, name)) fail3(node, `${owner2}.prototype.${name} is not supported as a value by the host layer`);
+      return host(`${OWNERS[owner2]}.${name}`, [receiver2], fields[name]);
     }
     if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
     const target = node.expression;
-    const owner = interfaceAt(target.expression);
-    if (owner !== "Response" && owner !== "Headers") return void 0;
-    if (node.questionDotToken || target.questionDotToken) fail3(node, `optional calls of ${owner} methods are unsupported`);
+    const owner = fetchOwner(target.expression);
+    if (!owner) return void 0;
+    if (ctx.optionalLink(node) || ctx.optionalLink(target)) return void 0;
     const method = target.name.text;
     const args = node.arguments;
     if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+    const receiver = lower(target.expression, locals, TYPES[owner], `the ${owner}`);
+    const noArguments = () => {
+      if (args.length) fail3(node, `${owner}.${method} takes no arguments`);
+    };
     if (owner === "Response") {
-      const response = lower(target.expression, locals, "host<response>", "the response");
-      if (args.length) fail3(node, `Response.${method} takes no arguments`);
-      if (method === "text") return host("response.text", [response], "promise<text>");
-      if (method === "arrayBuffer" || method === "bytes") return host("response.bytes", [response], "promise<typed<u8>>");
-      if (method === "json") fail3(node, "Response.json is not supported yet; use JSON.parse(await response.text())");
+      noArguments();
+      if (method === "text") return host("response.text", [receiver], "promise<text>");
+      if (method === "arrayBuffer" || method === "bytes") return host("response.bytes", [receiver], "promise<typed<u8>>");
+      if (method === "json") return host("response.json", [receiver], "promise<dyn>");
+      if (method === "blob") return host("response.blob", [receiver], "promise<host<blob>>");
       fail3(node, `Response.${method} is not supported by the host layer`);
     }
-    const headers = lower(target.expression, locals, "host<headers>", "the headers");
+    if (owner === "ReadableStream") {
+      if (method === "getReader") {
+        if (args.length) fail3(node, "only the default reader of a body stream is supported");
+        return host("stream.getReader", [receiver], "host<bodyreader>");
+      }
+      if (method === "cancel") return host("stream.cancel", [receiver], "promise<void>");
+      fail3(node, `ReadableStream.${method} is not supported by the host layer`);
+    }
+    if (owner === "ReadableStreamDefaultReader") {
+      if (method === "read") {
+        noArguments();
+        return host("reader.read", [receiver], "promise<host<readresult>>");
+      }
+      if (method === "cancel") return host("reader.cancel", [receiver], "promise<void>");
+      if (method === "releaseLock") {
+        noArguments();
+        return host("reader.releaseLock", [receiver], "void");
+      }
+      fail3(node, `ReadableStreamDefaultReader.${method} is not supported by the host layer`);
+    }
+    if (owner !== "Headers") fail3(node, `${owner}.${method} is not supported by the host layer`);
     const text = (index, what) => lower(args[index], locals, "text", what);
     const arity = (count) => {
       if (args.length !== count) fail3(node, `Headers.${method} takes ${count} argument${count === 1 ? "" : "s"}`);
@@ -6194,31 +6416,44 @@ function createHost(ctx) {
     switch (method) {
       case "get":
         arity(1);
-        return host("headers.get", [headers, text(0, "the header name")], "optionaltext");
+        return host("headers.get", [receiver, text(0, "the header name")], "optionaltext");
       case "has":
         arity(1);
-        return host("headers.has", [headers, text(0, "the header name")], "bool");
+        return host("headers.has", [receiver, text(0, "the header name")], "bool");
       case "delete":
         arity(1);
-        return host("headers.delete", [headers, text(0, "the header name")], "void");
+        return host("headers.delete", [receiver, text(0, "the header name")], "void");
       case "append":
         arity(2);
-        return host("headers.append", [headers, text(0, "the header name"), text(1, "the header value")], "void");
+        return host("headers.append", [receiver, text(0, "the header name"), text(1, "the header value")], "void");
       case "set":
         arity(2);
-        return host("headers.set", [headers, text(0, "the header name"), text(1, "the header value")], "void");
+        return host("headers.set", [receiver, text(0, "the header name"), text(1, "the header value")], "void");
       case "getSetCookie":
         arity(0);
-        return host("headers.getSetCookie", [headers], "array<text>");
+        return host("headers.getSetCookie", [receiver], "array<text>");
       case "keys":
         arity(0);
-        return host("headers.keys", [headers], "array<text>");
+        return host("headers.keys", [receiver], "array<text>");
       case "values":
         arity(0);
-        return host("headers.values", [headers], "array<text>");
+        return host("headers.values", [receiver], "array<text>");
       default:
         fail3(node, `Headers.${method} is not supported by the host layer`);
     }
+  }
+  function fetchOwner(node) {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    if (readResult(type)) return "ReadableStreamReadResult";
+    const name = hostInterface(type);
+    return FETCH_INTERFACES.has(name) ? name : void 0;
+  }
+  function readResult(type) {
+    const parts = type.isUnion?.() ? type.types : [type];
+    return parts.every((part) => {
+      const symbol = part.aliasSymbol ?? part.getSymbol?.();
+      return ["ReadableStreamReadValueResult", "ReadableStreamReadDoneResult", "ReadableStreamReadResult"].includes(symbol?.name) && libraryDeclared(symbol);
+    }) && parts.length > 0;
   }
   function update(node, locals, changeableLocal) {
     const array = randomFillTarget(node);
@@ -6267,7 +6502,7 @@ function createHost(ctx) {
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()) || isDefaultLibrary(decl.getSourceFile()));
   };
-  return { assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { coerce: coerceFetch, assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
 
 // src/infer.mjs
@@ -22136,7 +22371,6 @@ var HOST_GLOBALS2 = /* @__PURE__ */ new Set([
   "createImageBitmap",
   "requestAnimationFrame",
   "FileReader",
-  "Request",
   "ReadableStream",
   "WritableStream",
   "TransformStream",
@@ -26373,6 +26607,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     staticDecoderFacts: (node) => decoderFacts.get(staticDecoder(node)),
     valueType: (type) => valueType(type),
     recordFields: (type) => recordFields(type),
+    condition: (node, locals) => condition(node, locals),
+    // Whether a link of an optional chain still tests (the chain lowering marks the link it handles).
+    optionalLink: (node) => q(node),
     arrayElements: (elements, type, locals) => arrayElements(elements, type, locals),
     shorthandValue: (property2, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property2));
@@ -27661,6 +27898,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    const hosted = host.coerce(value, target, node);
+    if (hosted) return hosted;
     if ((definedOf(target) ?? target) === "weakkey" && (value.type === "symbol" || value.type === "weakkey" || objectOf(value.type) || sharedRecordOf(value.type)) && !definedOf(value.type)) {
       const key = value.type === "weakkey" ? value.ir : { kind: "weakcall", op: "tokey", args: [value.ir] };
       return definedOf(target) ? { kind: "some", value: key } : key;
@@ -36794,6 +37033,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     return statements;
   }
+  function readResultPattern(pattern, expr, mutable, locals) {
+    const name = "__tsr_record" + forOfEntries++;
+    const statements = [{ kind: "let", name, type: expr.type, mutable: false, value: expr.ir }];
+    const args = [{ kind: "variable", name }];
+    for (const item of pattern.elements) {
+      const key = item.propertyName ?? item.name;
+      if (item.dotDotDotToken || item.initializer || !(typescript_default.isIdentifier(key) || typescript_default.isStringLiteralLike(key))) {
+        fail2(item, "a read result binding takes done and value");
+      }
+      const value = key.text === "done" ? { type: "bool", ir: { kind: "host", op: "result.done", args } } : key.text === "value" ? { type: optionalOf("typed<u8>"), ir: { kind: "host", op: "result.valueOptional", args } } : fail2(item, `a read result has no member ${key.text}`);
+      statements.push(...bindTarget(item.name, value, mutable, locals));
+    }
+    return statements;
+  }
   function objectPattern(pattern, expr, mutable, locals) {
     const fields = recordFields(expr.type);
     const table = indexedRecords.get(recordOf(expr.type));
@@ -37235,6 +37488,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (typescript_default.isObjectBindingPattern(decl.name) && recordOf(expr.type) && !tupleOf(expr.type)) {
         return objectPattern(decl.name, expr, mutable, locals);
       }
+      if (typescript_default.isObjectBindingPattern(decl.name) && expr.type === "host<readresult>") return readResultPattern(decl.name, expr, mutable, locals);
       if (typescript_default.isArrayBindingPattern(decl.name)) {
         if (mutable || decl.type || expr.type !== "bytes" || !typescript_default.isIdentifier(decl.initializer))
           fail2(decl, "only const destructuring of a Uint8Array binding is supported");

@@ -457,6 +457,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     staticDecoder: node => staticDecoder(node),
     staticDecoderFacts: node => decoderFacts.get(staticDecoder(node)),
     valueType: type => valueType(type), recordFields: type => recordFields(type),
+    condition: (node, locals) => condition(node, locals),
+    // Whether a link of an optional chain still tests (the chain lowering marks the link it handles).
+    optionalLink: node => q(node),
     arrayElements: (elements, type, locals) => arrayElements(elements, type, locals),
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
@@ -1891,6 +1894,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    const hosted = host.coerce(value, target, node);
+    if (hosted) return hosted;
     if ((definedOf(target) ?? target) === 'weakkey'
         && (value.type === 'symbol' || value.type === 'weakkey' || objectOf(value.type) || sharedRecordOf(value.type))
         && !definedOf(value.type)) {
@@ -12178,6 +12183,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `const { a, b: c, d = 1, e: { f } } = record`: one local per field, read from the record
   // (held in a temporary unless it is a local). Collection fields, which JavaScript shares, are
   // copied only where no one can change them.
+  // `const { done, value } = await reader.read()`: the members of a body stream read's result
+  // (`value` is undefined once `done`).
+  function readResultPattern(pattern, expr, mutable, locals) {
+    const name = '__tsr_record' + forOfEntries++;
+    const statements = [{ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir }];
+    const args = [{ kind: 'variable', name }];
+    for (const item of pattern.elements) {
+      const key = item.propertyName ?? item.name;
+      if (item.dotDotDotToken || item.initializer || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) {
+        fail(item, 'a read result binding takes done and value');
+      }
+      const value = key.text === 'done' ? { type: 'bool', ir: { kind: 'host', op: 'result.done', args } }
+        : key.text === 'value' ? { type: optionalOf('typed<u8>'), ir: { kind: 'host', op: 'result.valueOptional', args } }
+          : fail(item, `a read result has no member ${key.text}`);
+      statements.push(...bindTarget(item.name, value, mutable, locals));
+    }
+    return statements;
+  }
+
   function objectPattern(pattern, expr, mutable, locals) {
     const fields = recordFields(expr.type);
     const table = indexedRecords.get(recordOf(expr.type));
@@ -12650,6 +12674,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isObjectBindingPattern(decl.name) && recordOf(expr.type) && !tupleOf(expr.type)) {
         return objectPattern(decl.name, expr, mutable, locals);
       }
+      if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<readresult>') return readResultPattern(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
         if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
           fail(decl, 'only const destructuring of a Uint8Array binding is supported');

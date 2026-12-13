@@ -32,6 +32,11 @@ const server = createServer((request, response) => {
         return send(200, { 'content-type': 'text/plain' }, [request.method, header('content-type'),
           header('x-custom'), header('accept'), body.toString('hex') || '-'].join(' '));
       }
+      case '/json':
+        return send(200, { 'content-type': 'application/json' },
+          '\uFEFF{"name":"atlas","count":3,"items":[1,2.5,-4],"nested":{"ok":true,"none":null}}');
+      case '/broken-json':
+        return send(200, { 'content-type': 'application/json' }, '{"name": ');
       case '/redirect':
         return send(302, { location: '/text' }, '');
       case '/missing':

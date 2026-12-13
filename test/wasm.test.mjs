@@ -117,6 +117,16 @@ export async function main(): Promise<string> {
   const pending = fetch(BASE + '/slow', { signal: controller.signal });
   setTimeout(() => controller.abort(), 10);
   console.log(await failure(() => pending));
+  const doFetch: typeof fetch = globalThis.fetch.bind(globalThis);
+  const data = await (await doFetch(BASE + '/json', { credentials: 'omit', referrerPolicy: 'no-referrer' })).json() as { name: string; items: number[] };
+  console.log(data.name, data.items.join('|'));
+  const reader = (await fetch(BASE + '/bytes')).body?.getReader();
+  if (reader) {
+    const { done, value } = await reader.read();
+    console.log(String(done), done ? '-' : Array.from(value).join(','));
+  }
+  const blob = await (await fetch(BASE + '/text')).blob();
+  console.log(blob.type, String(blob.size));
   return 'done';
 }
 `, 'main');

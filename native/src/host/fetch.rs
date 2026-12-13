@@ -180,6 +180,11 @@ pub mod __tsr_host_fetch {
         headers: Headers,
         /// `None` once read (`bodyUsed`).
         body: Mutex<Option<Vec<u8>>>,
+        /// Whether the body is null (`response.body` is `null`): a response to `HEAD`, or of
+        /// status 101, 103, 204, 205 or 304, or one constructed without a body.
+        null_body: bool,
+        /// Whether a reader of `response.body` holds the body.
+        locked: ::std::sync::atomic::AtomicBool,
     }
 
     impl PartialEq for Response {
@@ -204,6 +209,8 @@ pub mod __tsr_host_fetch {
                 redirected,
                 headers: Headers(Arc::new(Mutex::new(headers))),
                 body: Mutex::new(Some(body)),
+                null_body: [101, 103, 204, 205, 304].contains(&status),
+                locked: ::std::sync::atomic::AtomicBool::new(false),
             }))
         }
 
@@ -235,11 +242,13 @@ pub mod __tsr_host_fetch {
             lock(&self.0.body).is_none()
         }
 
-        /// Takes the body, or fails as undici does once it has been read.
+        /// Takes the body, or fails as undici does once it has been read or a reader holds it.
         fn take(&self) -> Result<Vec<u8>, Error> {
-            lock(&self.0.body)
-                .take()
-                .ok_or_else(|| type_error("Body is unusable: Body has already been read"))
+            let unusable = || type_error("Body is unusable: Body has already been read");
+            if self.0.locked.load(::std::sync::atomic::Ordering::SeqCst) {
+                return Err(unusable());
+            }
+            lock(&self.0.body).take().ok_or_else(unusable)
         }
 
         /// `response.arrayBuffer()` and `response.bytes()`.
@@ -255,6 +264,223 @@ pub mod __tsr_host_fetch {
                 units(&String::from_utf8_lossy(bytes))
             }))
         }
+    }
+
+    /// `response.body`: a stream of the body's bytes, which a reader reads in chunks of up to
+    /// 64 KiB (the body has arrived whole, so a chunk is never short of the rest).
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct BodyStream(Response);
+
+    /// A reader of `response.body`.
+    #[derive(Clone, Debug)]
+    pub struct BodyReader(Arc<ReaderState>);
+
+    impl PartialEq for BodyReader {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReaderState {
+        response: Response,
+        /// The bytes not read yet, once the first read took the body; `None` before it.
+        rest: Mutex<Option<(Vec<u8>, usize)>>,
+        /// Whether the reader was cancelled or released.
+        closed: ::std::sync::atomic::AtomicBool,
+    }
+
+    /// What `reader.read()` gives: `{ done, value }`.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ReadResult {
+        done: bool,
+        value: Option<Vec<u8>>,
+    }
+
+    const CHUNK: usize = 64 * 1024;
+
+    pub fn response_body(response: Response) -> Option<BodyStream> {
+        (!response.0.null_body).then_some(BodyStream(response))
+    }
+
+    pub fn stream_locked(stream: BodyStream) -> bool {
+        stream.0.0.locked.load(::std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `stream.getReader()`: throws once a reader holds the stream.
+    pub fn stream_reader(stream: BodyStream) -> Result<BodyReader, Error> {
+        if stream.0.0.locked.swap(true, ::std::sync::atomic::Ordering::SeqCst) {
+            return Err(type_error("Invalid state: ReadableStream is locked"));
+        }
+        Ok(BodyReader(Arc::new(ReaderState {
+            response: stream.0,
+            rest: Mutex::new(None),
+            closed: ::std::sync::atomic::AtomicBool::new(false),
+        })))
+    }
+
+    /// `stream.cancel()`: drops the body (it then reads as used); rejects once a reader holds it.
+    pub fn stream_cancel(stream: BodyStream) -> Promise<()> {
+        if stream.0.0.locked.load(::std::sync::atomic::Ordering::SeqCst) {
+            return Promise::rejected(type_error("Invalid state: ReadableStream is locked"));
+        }
+        lock(&stream.0.0.body).take();
+        Promise::attempt(Ok(()))
+    }
+
+    /// `reader.read()`: the next chunk, or `{ done: true }` once the body has been read (or the
+    /// reader cancelled).
+    pub fn reader_read(reader: BodyReader) -> Promise<ReadResult> {
+        let done = ReadResult {
+            done: true,
+            value: None,
+        };
+        if reader.0.closed.load(::std::sync::atomic::Ordering::SeqCst) {
+            return Promise::attempt(Ok(done));
+        }
+        let mut rest = lock(&reader.0.rest);
+        if rest.is_none() {
+            let body = lock(&reader.0.response.0.body).take().unwrap_or_default();
+            *rest = Some((body, 0));
+        }
+        let Some((bytes, offset)) = rest.as_mut() else {
+            return Promise::attempt(Ok(done));
+        };
+        if *offset >= bytes.len() {
+            return Promise::attempt(Ok(done));
+        }
+        let end = bytes.len().min(*offset + CHUNK);
+        let value = bytes[*offset..end].to_vec();
+        *offset = end;
+        Promise::attempt(Ok(ReadResult {
+            done: false,
+            value: Some(value),
+        }))
+    }
+
+    /// `reader.cancel()`: later reads are done.
+    pub fn reader_cancel(reader: BodyReader) -> Promise<()> {
+        reader.0.closed.store(true, ::std::sync::atomic::Ordering::SeqCst);
+        lock(&reader.0.rest).take();
+        lock(&reader.0.response.0.body).take();
+        Promise::attempt(Ok(()))
+    }
+
+    /// `reader.releaseLock()`: the stream can take another reader (which continues after what
+    /// this one read).
+    pub fn reader_release(reader: BodyReader) {
+        if reader.0.closed.swap(true, ::std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some((bytes, offset)) = lock(&reader.0.rest).take() {
+            *lock(&reader.0.response.0.body) = Some(bytes[offset..].to_vec());
+        }
+        reader
+            .0
+            .response
+            .0
+            .locked
+            .store(false, ::std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn result_done(result: ReadResult) -> bool {
+        result.done
+    }
+
+    /// `result.value` where TypeScript has narrowed `done` to `false`.
+    pub fn result_value(result: ReadResult) -> Vec<u8> {
+        result.value.unwrap_or_default()
+    }
+
+    pub fn result_value_optional(result: ReadResult) -> Option<Vec<u8>> {
+        result.value
+    }
+
+    /// `new Response(body?, init?)`: the body and its implied content type given apart.
+    pub fn response_new(
+        has_body: bool,
+        body: Vec<u8>,
+        body_type: Option<Vec<u16>>,
+        status: Option<f64>,
+        status_text: Option<Vec<u16>>,
+        headers: Option<Headers>,
+    ) -> Result<Response, Error> {
+        let status = status.unwrap_or(200.0);
+        if !(200.0..=599.0).contains(&status) || status.fract() != 0.0 {
+            return Err(Error::new(
+                "RangeError",
+                units("init[\"status\"] must be in the range of 200 to 599, inclusive."),
+            ));
+        }
+        let status = status as u16;
+        if has_body && [204, 205, 304].contains(&status) {
+            return Err(type_error(&::std::format!(
+                "Response constructor: Invalid response status code {status}"
+            )));
+        }
+        let mut pairs = headers.map(|headers| headers.pairs()).unwrap_or_default();
+        if has_body
+            && let Some(body_type) = body_type
+            && !pairs.iter().any(|(name, _)| name == "content-type")
+        {
+            pairs.push((String::from("content-type"), text(&body_type)));
+        }
+        Ok(Response(Arc::new(Inner {
+            status,
+            status_text: status_text.map(|status_text| text(&status_text)).unwrap_or_default(),
+            url: String::new(),
+            redirected: false,
+            headers: Headers(Arc::new(Mutex::new(pairs))),
+            body: Mutex::new(Some(if has_body { body } else { Vec::new() })),
+            null_body: !has_body,
+            locked: ::std::sync::atomic::AtomicBool::new(false),
+        })))
+    }
+
+    /// `response.blob()`: the body, typed with the response's MIME type as Fetch serializes it.
+    pub fn response_blob(response: Response) -> Promise<super::__tsr_host_blob::Blob> {
+        let media_type = response
+            .headers()
+            .get(&units("content-type"))
+            .map(|value| mime_type(&text(&value)))
+            .unwrap_or_default();
+        Promise::attempt(response.take().map(|bytes| {
+            super::__tsr_host_blob::build(
+                ::std::vec![super::__tsr_host_blob::from_bytes(bytes)],
+                &units(&media_type),
+            )
+        }))
+    }
+
+    /// A `Content-Type` value as Fetch's MIME type serializes it: the essence and parameter
+    /// names lower-cased, without spaces; empty when it is not a MIME type.
+    fn mime_type(value: &str) -> String {
+        let mut parts = value.split(';');
+        let essence = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let token = |text: &str| {
+            !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+        };
+        match essence.split_once('/') {
+            Some((kind, subtype)) if token(kind) && token(subtype) => {}
+            _ => return String::new(),
+        }
+        let mut out = essence;
+        for parameter in parts {
+            let Some((name, value)) = parameter.split_once('=') else {
+                continue;
+            };
+            let name = name.trim().to_ascii_lowercase();
+            if token(&name) && !value.is_empty() {
+                out.push(';');
+                out.push_str(&name);
+                out.push('=');
+                out.push_str(value.trim_end());
+            }
+        }
+        out
     }
 
     // The operations of the host table (native/src/emitter/host.rs): owned receivers first.
@@ -335,50 +561,15 @@ pub mod __tsr_host_fetch {
         response.bytes()
     }
 
-    /// `fetch(input)` and `fetch(input, init)`, with the init's parts given apart (`headers`
-    /// empty and `has_body` false when the init has none).
-    pub fn fetch_with(
-        input: &[u16],
-        method: Option<Vec<u16>>,
-        headers: Headers,
-        has_body: bool,
-        body: Vec<u8>,
-        body_type: Option<Vec<u16>>,
-    ) -> Promise<Response> {
-        fetch(request(
-            input,
-            method,
-            Some(headers),
-            has_body.then_some(body),
-            body_type,
-        ))
+    // @helper host_fetch_json
+    /// `response.json()`: the body's text parsed as `JSON.parse` parses it, a dynamic value.
+    pub fn response_json(response: Response) -> Promise<super::__tsr_dyn::Value> {
+        Promise::attempt(response.take().and_then(|bytes| {
+            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
+        }))
     }
-
-    /// `fetch(input, { signal, ... })`: a signal aborted already rejects with its reason, as
-    /// undici does; one aborted later rejects the pending request (its response is dropped).
-    pub fn fetch_signal(
-        input: &[u16],
-        method: Option<Vec<u16>>,
-        headers: Headers,
-        has_body: bool,
-        body: Vec<u8>,
-        body_type: Option<Vec<u16>>,
-        signal: super::__tsr_host_abort::AbortSignal,
-    ) -> Promise<Response> {
-        let request = request(
-            input,
-            method,
-            Some(headers),
-            has_body.then_some(body),
-            body_type,
-        );
-        if super::__tsr_host_abort::aborted(signal.clone()) {
-            return Promise::rejected(super::__tsr_host_abort::reason(signal));
-        }
-        let (aborted, resolver) = Promise::with_resolvers();
-        super::__tsr_host_abort::on_abort(&signal, move |reason| resolver.reject(reason));
-        super::__tsr_async::race(::std::vec![fetch(request), aborted])
-    }
+    // @end-helper
 
     /// The body of a request without one (`has_body` false).
     pub fn empty_body() -> Vec<u8> {
@@ -400,34 +591,127 @@ pub mod __tsr_host_fetch {
         (!media_type.is_empty()).then_some(media_type)
     }
 
-    /// What `fetch(input, init)` sends.
-    pub struct Request {
+    /// A fetch input (`RequestInfo | URL`): a string, a URL or a `Request`.
+    #[derive(Clone, Debug)]
+    pub enum Input {
+        Text(Vec<u16>),
+        Url(super::__tsr_host_url::Url),
+        Request(Request),
+    }
+
+    pub fn input_text(text: &[u16]) -> Input {
+        Input::Text(text.to_vec())
+    }
+
+    pub fn input_url(url: super::__tsr_host_url::Url) -> Input {
+        Input::Url(url)
+    }
+
+    pub fn input_request(request: Request) -> Input {
+        Input::Request(request)
+    }
+
+    /// What a `RequestInit` sets (`None` for what it leaves out).
+    #[derive(Clone, Debug, Default)]
+    pub struct RequestInit {
+        method: Option<Vec<u16>>,
+        headers: Option<Headers>,
+        /// The body and the content type it implies.
+        body: Option<(Vec<u8>, Option<Vec<u16>>)>,
+        signal: Option<super::__tsr_host_abort::AbortSignal>,
+        /// The other string and boolean members (`redirect`, `credentials`, `keepalive`, ...),
+        /// as strings: native requests use `redirect`, and a JavaScript host gets them all.
+        options: Vec<(String, String)>,
+    }
+
+    impl PartialEq for RequestInit {
+        fn eq(&self, _: &Self) -> bool {
+            false
+        }
+    }
+
+    /// A `RequestInit` object literal, its members given apart (`has_body` false and `body`
+    /// empty when it has no body; `names` and `values` the other members).
+    #[allow(clippy::too_many_arguments)]
+    pub fn init(
+        method: Option<Vec<u16>>,
+        headers: Option<Headers>,
+        has_body: bool,
+        body: Vec<u8>,
+        body_type: Option<Vec<u16>>,
+        signal: Option<super::__tsr_host_abort::AbortSignal>,
+        names: Vec<Vec<u16>>,
+        values: Vec<Vec<u16>>,
+    ) -> RequestInit {
+        RequestInit {
+            method,
+            headers,
+            body: has_body.then_some((body, body_type)),
+            signal,
+            options: names
+                .iter()
+                .zip(&values)
+                .map(|(name, value)| (text(name), text(value)))
+                .collect(),
+        }
+    }
+
+    /// A `Request`: what `fetch` sends, checked when it was made.
+    #[derive(Clone, Debug)]
+    pub struct Request(Arc<Outgoing>);
+
+    impl PartialEq for Request {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Outgoing {
         method: String,
         url: String,
-        headers: Vec<(String, String)>,
+        headers: Headers,
         body: Option<Vec<u8>>,
+        signal: Option<super::__tsr_host_abort::AbortSignal>,
+        options: Vec<(String, String)>,
+    }
+
+    impl Outgoing {
+        fn option(&self, name: &str) -> Option<&str> {
+            self.options
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
     }
 
     /// Methods Fetch normalizes to upper case (others are sent as written).
     const NORMALIZED: [&str; 6] = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"];
 
-    /// Checks `fetch`'s arguments as undici does before it starts: the URL (with no base), the
+    /// Checks a request as undici's `Request` constructor does: the URL (with no base), the
     /// method, a body on GET or HEAD. A body that is text gets undici's default content type.
-    pub fn request(
-        input: &[u16],
-        method: Option<Vec<u16>>,
-        headers: Option<Headers>,
-        body: Option<Vec<u8>>,
-        body_type: Option<Vec<u16>>,
-    ) -> Result<Request, Error> {
-        let Some(url) = super::__tsr_host_url::parse(input, None) else {
-            return Err(type_error(&::std::format!(
-                "Failed to parse URL from {}",
-                text(input)
-            )));
+    /// The init's members replace a `Request` input's.
+    fn outgoing(input: Input, init: Option<RequestInit>) -> Result<Outgoing, Error> {
+        let init = init.unwrap_or_default();
+        let (url, base) = match input {
+            Input::Text(input) => {
+                let Some(url) = super::__tsr_host_url::parse(&input, None) else {
+                    return Err(type_error(&::std::format!(
+                        "Failed to parse URL from {}",
+                        text(&input)
+                    )));
+                };
+                (text(&super::__tsr_host_url::get(0, url)), None)
+            }
+            Input::Url(url) => (text(&super::__tsr_host_url::get(0, url)), None),
+            Input::Request(request) => (request.0.url.clone(), Some(request.0)),
         };
-        let url = text(&super::__tsr_host_url::get(0, url));
-        let method = method.map_or_else(|| String::from("GET"), |method| text(&method));
+        let method = match (&init.method, &base) {
+            (Some(method), _) => text(method),
+            (None, Some(base)) => base.method.clone(),
+            (None, None) => String::from("GET"),
+        };
         let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
         if method.is_empty() || !method.chars().all(token) {
             return Err(type_error(&::std::format!(
@@ -445,30 +729,72 @@ pub mod __tsr_host_fetch {
         } else {
             method
         };
+        let headers = match (init.headers, &base) {
+            (Some(headers), _) => Headers(Arc::new(Mutex::new(headers.pairs()))),
+            (None, Some(base)) => Headers(Arc::new(Mutex::new(base.headers.pairs()))),
+            (None, None) => Headers::new(),
+        };
+        let body = match (init.body, &base) {
+            (Some((body, body_type)), _) => {
+                if let Some(body_type) = body_type
+                    && !headers.pairs().iter().any(|(name, _)| name == "content-type")
+                {
+                    lock(&headers.0).push((String::from("content-type"), text(&body_type)));
+                }
+                Some(body)
+            }
+            (None, Some(base)) => base.body.clone(),
+            (None, None) => None,
+        };
         if body.is_some() && (method == "GET" || method == "HEAD") {
             return Err(type_error("Request with GET/HEAD method cannot have body."));
         }
-        let mut headers = headers.map(|headers| headers.pairs()).unwrap_or_default();
-        if let Some(body_type) = body_type
-            && !headers.iter().any(|(name, _)| name == "content-type")
-        {
-            headers.push((String::from("content-type"), text(&body_type)));
-        }
-        Ok(Request {
+        let mut options = base.as_ref().map(|base| base.options.clone()).unwrap_or_default();
+        options.extend(init.options);
+        Ok(Outgoing {
             method,
             url,
             headers,
             body,
+            signal: init.signal.or_else(|| base.and_then(|base| base.signal.clone())),
+            options,
         })
     }
 
-    /// `fetch(...)` of a request `request` checked: a promise of the response.
-    pub fn fetch(request: Result<Request, Error>) -> Promise<Response> {
-        match request {
-            Ok(request) => send(request),
-            // undici rejects the promise; it does not throw.
-            Err(error) => Promise::rejected(error),
+    /// `new Request(input, init?)`: throws what `fetch` would reject with.
+    pub fn request_new(input: Input, init: Option<RequestInit>) -> Result<Request, Error> {
+        outgoing(input, init).map(|outgoing| Request(Arc::new(outgoing)))
+    }
+
+    pub fn request_url(request: Request) -> Vec<u16> {
+        units(&request.0.url)
+    }
+
+    pub fn request_method(request: Request) -> Vec<u16> {
+        units(&request.0.method)
+    }
+
+    pub fn request_headers(request: Request) -> Headers {
+        request.0.headers.clone()
+    }
+
+    /// `fetch(input, init?)`: a promise of the response. Undici rejects (it does not throw) when
+    /// the request is invalid, and with the signal's reason when it has aborted or aborts before
+    /// the response arrives (the response is then dropped).
+    pub fn fetch(input: Input, init: Option<RequestInit>) -> Promise<Response> {
+        let request = match outgoing(input, init) {
+            Ok(request) => request,
+            Err(error) => return Promise::rejected(error),
+        };
+        let Some(signal) = request.signal.clone() else {
+            return send(request);
+        };
+        if super::__tsr_host_abort::aborted(signal.clone()) {
+            return Promise::rejected(super::__tsr_host_abort::reason(signal));
         }
+        let (aborted, resolver) = Promise::with_resolvers();
+        super::__tsr_host_abort::on_abort(&signal, move |reason| resolver.reject(reason));
+        super::__tsr_async::race(::std::vec![send(request), aborted])
     }
 
     fn failed() -> Error {
@@ -476,22 +802,27 @@ pub mod __tsr_host_fetch {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn send(request: Request) -> Promise<Response> {
+    fn send(request: Outgoing) -> Promise<Response> {
         super::__tsr_async::host_thread(move || exchange(request))
     }
 
     /// The request over HTTP(S) with ureq, as undici sends it: its default headers unless the
     /// program set them, redirects followed (20 at most), any status a response.
     #[cfg(not(target_arch = "wasm32"))]
-    fn exchange(request: Request) -> Result<Response, Error> {
+    fn exchange(request: Outgoing) -> Result<Response, Error> {
         use ::ureq::ResponseExt;
         let scheme = request.url.split(':').next().unwrap_or_default();
         if scheme != "http" && scheme != "https" {
             return Err(failed());
         }
+        // `redirect: 'error'` and `'manual'` stop at the first redirect: undici rejects the
+        // first and resolves to the redirect response itself for the second.
+        let redirect = request.option("redirect").unwrap_or("follow").to_owned();
+        let follow = redirect == "follow";
         let agent: ::ureq::Agent = ::ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .max_redirects(20)
+            .max_redirects(if follow { 20 } else { 0 })
+            .max_redirects_will_error(follow)
             .save_redirect_history(true)
             .user_agent("node")
             .build()
@@ -505,12 +836,13 @@ pub mod __tsr_host_fetch {
             ("sec-fetch-mode", "cors"),
             ("accept-encoding", "gzip"),
         ];
+        let headers = request.headers.pairs();
         for (name, value) in defaults {
-            if !request.headers.iter().any(|(other, _)| other == name) {
+            if !headers.iter().any(|(other, _)| other == name) {
                 builder = builder.header(name, value);
             }
         }
-        for (name, value) in &request.headers {
+        for (name, value) in &headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
         let response = match request.body {
@@ -524,6 +856,12 @@ pub mod __tsr_host_fetch {
                 .and_then(|req| agent.run(req).map_err(|_| failed())),
         }?;
         let status = response.status();
+        if redirect == "error"
+            && status.is_redirection()
+            && response.headers().contains_key("location")
+        {
+            return Err(failed());
+        }
         let url = response.get_uri().to_string();
         let redirected = response
             .get_redirect_history()
@@ -564,7 +902,7 @@ pub mod __tsr_host_fetch {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn send(request: Request) -> Promise<Response> {
+    fn send(request: Outgoing) -> Promise<Response> {
         use ::wasm_bindgen::JsCast;
         use ::wasm_bindgen::prelude::*;
 
@@ -580,8 +918,16 @@ pub mod __tsr_host_fetch {
             let _ = ::js_sys::Reflect::set(&init, &JsValue::from_str(key), value);
         };
         set("method", &JsValue::from_str(&request.method));
+        // The other init members as the program gave them (`keepalive` is a boolean).
+        for (name, value) in &request.options {
+            let value = match (name.as_str(), value.as_str()) {
+                ("keepalive", value) => JsValue::from_bool(value == "true"),
+                (_, value) => JsValue::from_str(value),
+            };
+            set(name, &value);
+        }
         let headers = ::js_sys::Array::new();
-        for (name, value) in &request.headers {
+        for (name, value) in &request.headers.pairs() {
             headers.push(&::js_sys::Array::of2(
                 &JsValue::from_str(name),
                 &JsValue::from_str(value),

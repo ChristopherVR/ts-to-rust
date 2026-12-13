@@ -126,10 +126,16 @@ pub(crate) enum Host {
     UrlSearchParams,
     Response,
     Headers,
+    Request,
+    RequestInit,
+    FetchInput,
+    BodyStream,
+    BodyReader,
+    ReadResult,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 12] = [
+    const ALL: [(Self, &'static str, &'static str); 18] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -170,6 +176,32 @@ impl Host {
             "self::__tsr_host_fetch::Response",
         ),
         (Self::Headers, "headers", "self::__tsr_host_fetch::Headers"),
+        (Self::Request, "request", "self::__tsr_host_fetch::Request"),
+        (
+            Self::RequestInit,
+            "requestinit",
+            "self::__tsr_host_fetch::RequestInit",
+        ),
+        (
+            Self::FetchInput,
+            "fetchinput",
+            "self::__tsr_host_fetch::Input",
+        ),
+        (
+            Self::BodyStream,
+            "bodystream",
+            "self::__tsr_host_fetch::BodyStream",
+        ),
+        (
+            Self::BodyReader,
+            "bodyreader",
+            "self::__tsr_host_fetch::BodyReader",
+        ),
+        (
+            Self::ReadResult,
+            "readresult",
+            "self::__tsr_host_fetch::ReadResult",
+        ),
     ];
 
     fn named(name: &str) -> Option<Self> {

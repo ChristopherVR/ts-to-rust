@@ -366,14 +366,23 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 | `init.method` | A method token. `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are upper-cased in any case, others are sent as written; `CONNECT`, `TRACE` and `TRACK` reject. |
 | `init.headers` | An object literal of strings, an array literal of `[name, value]` pairs, or a `Headers`. |
 | `init.body` | A string (UTF-8, `text/plain;charset=UTF-8`), a `Uint8Array`, `URLSearchParams` (`application/x-www-form-urlencoded;charset=UTF-8`) or a `Blob` (its `type`, if any). A content type the headers set wins. A body with `GET` or `HEAD` rejects. |
-| `init.signal` | An `AbortSignal`. One that has aborted rejects with its reason; one that aborts later rejects the pending fetch with its reason. |
-| `response.status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the status's standard reason phrase. Redirects are followed (20 at most). |
-| `response.text()`, `arrayBuffer()`, `bytes()` | A body reads once; a second read rejects with `TypeError: Body is unusable: Body has already been read`. `text()` drops a UTF-8 byte order mark. gzip bodies are decoded. |
+| `init.signal` | An `AbortSignal` (or `undefined`). One that has aborted rejects with its reason; one that aborts later rejects the pending fetch with its reason. |
+| `init.redirect` | `'follow'` (up to 20 redirects), `'error'` (a redirect rejects with `TypeError: fetch failed`) or `'manual'` (the redirect response itself). |
+| `init.credentials`, `referrerPolicy`, `referrer`, `mode`, `cache`, `integrity`, `priority`, `keepalive` | Passed to a JavaScript host's `fetch` on `wasm32`; native requests send no cookies or referrer, as Node.js does. |
+| `RequestInit` object literals | Anywhere TypeScript types one as `RequestInit` (an argument of a `typeof fetch` value, a variable), with spread conditionals such as `...(signal ? { signal } : {})`. |
+| `fetch` as a value | `fetch`, `globalThis.fetch` and their `.bind(globalThis)`, as a value of type `typeof fetch` (a parameter, an option such as `options.fetch ?? globalThis.fetch`). A `string`, `URL` or `Request` is passed where it takes `RequestInfo \| URL`. |
+| `new Request(input, init?)`, `url`, `method`, `headers` | `fetch(request, init?)` sends it, the init's members replacing the request's. An invalid request throws what `fetch` would reject with. |
+| `new Response(body?, init?)` | A body as `init.body` takes, `init.status` (200 to 599, else a `RangeError`), `statusText` and `headers`. |
+| `response.status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the status's standard reason phrase. |
+| `response.text()`, `arrayBuffer()`, `bytes()`, `json()`, `blob()` | A body reads once; a second read rejects with `TypeError: Body is unusable: Body has already been read`. `text()` and `json()` drop a UTF-8 byte order mark; `json()` gives a [dynamic value](dynamic-values.md), parsed as `JSON.parse` does; `blob()`'s type is the response's MIME type. gzip bodies are decoded. |
+| `response.body`, `getReader()`, `reader.read()`, `cancel()`, `releaseLock()`, `locked` | `null` for a body-less status (101, 103, 204, 205, 304) or a `Response` made without one. `read()` gives `{ done, value }`, destructured or read as members; `value` is the chunk once TypeScript has narrowed `done` to false. |
 | `new Headers(init?)`, `get`, `has`, `set`, `append`, `delete`, `getSetCookie`, `keys`, `values` | Names are case-insensitive; `get` joins repeated values with `, `, except `set-cookie` (see `getSetCookie`). An invalid name or value throws undici's `TypeError`. |
 
-Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`, `accept-encoding: gzip` and `user-agent: node` unless the program sets them. A connection or protocol failure rejects with `TypeError: fetch failed` (its `cause` is not provided). Two differences remain: a received header value loses trailing whitespace, which undici keeps, and `statusText` is the standard phrase rather than the server's. In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
+Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`, `accept-encoding: gzip` and `user-agent: node` unless the program sets them. A connection or protocol failure rejects with `TypeError: fetch failed` (its `cause` is not provided).
 
-`response.json()`, `fetch` as a value (passed or stored as a function), `Request`, `Response` construction, `FormData` and streamed bodies fail at conversion.
+The response arrives whole before `fetch` resolves (natively and on `wasm32`); `response.body` then reads it in chunks of up to 64 KiB. Chunk boundaries differ between runs in Node.js as well, so a program cannot depend on them, but a size limit checked while reading does not stop the download early. Two differences remain natively, both from the HTTP parser ureq uses: a received header value loses trailing whitespace, which undici keeps, and `statusText` is the standard phrase rather than the server's. In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
+
+Event listeners on an `AbortSignal` (`signal.addEventListener('abort', ...)`), `FormData` bodies, `Response.json(...)`/`Response.error()`/`Response.redirect(...)`, `response.clone()`, and streams other than a response's body fail at conversion.
 
 ## What fails closed
 
@@ -383,7 +392,7 @@ Everything not listed above fails at conversion, among them:
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
-- `fetch` as a value, `Response.json()`, `Request`, `Response` construction, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
+- `FormData`, `AbortSignal` event listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
 ### Compression
 
