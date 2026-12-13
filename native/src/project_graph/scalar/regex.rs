@@ -26,6 +26,14 @@ pub(super) fn private_test_literal(node: Node<'_>, source: &str) -> Result<Value
 }
 
 pub(super) fn literal(node: Node<'_>, source: &str) -> Result<Value> {
+    checked_literal(node, source, false)
+}
+
+pub(super) fn separator(node: Node<'_>, source: &str) -> Result<Value> {
+    checked_literal(node, source, true)
+}
+
+fn checked_literal(node: Node<'_>, source: &str, splitting: bool) -> Result<Value> {
     let pattern = text(field(node, "pattern")?, source)?;
     if pattern.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
         return fail(
@@ -41,10 +49,17 @@ pub(super) fn literal(node: Node<'_>, source: &str) -> Result<Value> {
         );
     }
     let flags: Vec<_> = flags(node, source)?.encode_utf16().collect();
-    __tsr_regex_compile::compile(&pattern, &flags).map_err(|error| {
+    let regex = __tsr_regex_compile::compile(&pattern, &flags).map_err(|error| {
         let message = String::from_utf16_lossy(&error.message);
         located(node, &message)
     })?;
+    // A non-participating capture adds undefined to the result, not a string.
+    if splitting && regex.groups != 0 {
+        return fail(
+            node,
+            "split separators with capturing groups need optional elements",
+        );
+    }
     Ok(json!({
         "kind": "regexpnew",
         "pattern": text_literal(&pattern),

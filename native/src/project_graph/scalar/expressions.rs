@@ -43,13 +43,17 @@ pub(super) fn lower(
                 || children(node) != [receiver, property]
                 || super::has_token(node, "?.")
             {
-                return fail(node, "only direct byte or text length is supported");
+                return fail(
+                    node,
+                    "only direct byte, text or text array length is supported",
+                );
             }
             let (ty, input) = visit(receiver)?;
             let length = match ty {
                 Ty::Bytes => "bytelength",
                 Ty::Text => "textlength",
-                _ => return fail(receiver, "length requires a Uint8Array or string"),
+                Ty::TextArray => "arraylength",
+                _ => return fail(receiver, "length requires a Uint8Array, string or string[]"),
             };
             Ok((Ty::Number, json!({"kind": length, "input": input})))
         }
@@ -272,12 +276,38 @@ pub(super) fn lower(
                         json!({"kind": "regexpcall", "op": op, "args": [input, regex, replacement]}),
                     ));
                 }
+                if method == "split" {
+                    if !direct {
+                        return fail(target, "expected a direct string split call");
+                    }
+                    let separator = single_child(args_node)?;
+                    let (ty, input) = visit(receiver)?;
+                    if ty != Ty::Text {
+                        return fail(receiver, "split requires a typed string");
+                    }
+                    let value = if separator.kind() == "regex" {
+                        let regex = super::regex::separator(separator, source)?;
+                        json!({"kind":"regexpcall", "op":"split", "args":[input, regex]})
+                    } else {
+                        let (ty, value) = visit(separator)?;
+                        if ty != Ty::Text {
+                            return fail(
+                                separator,
+                                "split needs a string or regex literal separator",
+                            );
+                        }
+                        json!({"kind":"textop", "op":"split", "input":input, "args":[value]})
+                    };
+                    return Ok((Ty::TextArray, value));
+                }
                 if method == "join" && direct && receiver.kind() == "call_expression" {
                     let split = field(receiver, "function")?;
                     if split.kind() == "member_expression" {
                         let input_node = field(split, "object")?;
                         let split_property = field(split, "property")?;
-                        if text(split_property, source)? == "split" {
+                        if text(split_property, source)? == "split"
+                            && single_child(field(receiver, "arguments")?)?.kind() != "regex"
+                        {
                             let split_arguments = field(receiver, "arguments")?;
                             let join_arguments = children(args_node);
                             if split_arguments.kind() != "arguments"
@@ -322,6 +352,26 @@ pub(super) fn lower(
                             ));
                         }
                     }
+                }
+                if method == "join" && direct {
+                    let (ty, input) = visit(receiver)?;
+                    let arguments = children(args_node);
+                    if ty != Ty::TextArray || arguments.len() > 1 {
+                        return fail(node, "join requires string[] and at most one separator");
+                    }
+                    let separator = if let Some(argument) = arguments.first() {
+                        let (ty, value) = visit(*argument)?;
+                        if ty != Ty::Text {
+                            return fail(*argument, "join requires a string separator");
+                        }
+                        value
+                    } else {
+                        text_literal(&[b',' as u16])
+                    };
+                    return Ok((
+                        Ty::Text,
+                        json!({"kind":"arrayjoin","input":input,"separator":separator}),
+                    ));
                 }
                 if matches!(method, "startsWith" | "endsWith" | "includes" | "indexOf") {
                     if !direct {
@@ -648,31 +698,25 @@ fn replace_arrow(
             },
         );
     }
-    let body = field(node, "body")?;
-    let value = if body.kind() == "statement_block" {
-        let statement = single_child(body)?;
-        if statement.kind() != "return_statement" {
-            return fail(
-                body,
-                "native replacement arrow blocks require a single return",
-            );
-        }
-        single_child(statement)?
-    } else {
-        body
+    let result = super::ReturnType {
+        ty: Ty::Text,
+        text_literals: None,
     };
-    let (ty, value) = lower(value, source, &scope, globals, depth)?;
-    if ty != Ty::Text {
-        return fail(body, "replacement arrows must return a string");
-    }
+    let mut function = super::FunctionBody::new(source, globals, &result);
+    // Do not reset the nesting limit or reuse locals from an enclosing function.
+    function.expression_depth = depth;
+    let mut body = function.lower(field(node, "body")?, &mut scope)?;
+    let referenced = super::references(&body)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    super::mark_unused_locals(&mut body, &referenced);
     let (signature, params) = if parameter.is_some() {
         ("fn<text;text>", vec![json!({"name":ir_name})])
     } else {
         ("fn<text>", vec![])
     };
-    Ok(
-        json!({"kind":"closure", "type":signature, "params":params, "body":[{"kind":"return","value":value}]}),
-    )
+    Ok(json!({"kind":"closure", "type":signature, "params":params, "body":body}))
 }
 
 fn scalar_reference(

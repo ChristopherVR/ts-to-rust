@@ -2887,6 +2887,58 @@ fn native_utf16_split_rejoin_keeps_boundary_empty_pieces_and_code_units() {
 }
 
 #[test]
+fn native_split_arrays_and_scoped_replacement_blocks_are_checked_without_node() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function regions(text: string): string[] { return text.split(/[\t\n]/u); }
+            export function units(text: string): string[] { return text.split(''); }
+            export function joined(parts: string[]): string { return parts.join(); }
+            export function separated(text: string): string { return text.split(/[:]/u).join('|'); }
+            export function wrap(s: string, prefix: string): string {
+                const mark = prefix + ':';
+                return s.replace(/(?:%[a-f0-9]{2})+/gi, encoded => {
+                    const parts: string[] = encoded.slice(1).split('%');
+                    if (parts.length === 1) return encoded;
+                    return mark + parts.join('/');
+                });
+            }
+        "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(regions(u("\ta\n\nb\t")), vec![u(""), u("a"), u(""), u("b"), u("")]);
+            assert_eq!(regions(u("")), vec![u("")]);
+            assert_eq!(units(vec![0xd83d, 0xde42, 0xd800]), vec![vec![0xd83d], vec![0xde42], vec![0xd800]]);
+            assert!(units(u("")).is_empty());
+            assert_eq!(joined(&[u("a"),u("b")]), u("a,b"));
+            assert_eq!(separated(u(":a::b:")), u("|a||b|"));
+            assert_eq!(wrap(u("%ab %01%02x%cd%ef"), u("p")),u("%ab p:01/02xp:cd/ef"));
+        }
+    "#);
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
 fn native_split_rejoin_rejects_limits_optional_methods_and_unchecked_coercion() {
     for source in [
         "export function f(s: string): string { return s.split(1).join('/'); }",
@@ -2895,8 +2947,15 @@ fn native_split_rejoin_rejects_limits_optional_methods_and_unchecked_coercion() 
         "export function f(s: string): string { return s.split('/').join('/', '-'); }",
         "export function f(s: string): string { return s.split?.('/').join('/'); }",
         "export function f(s: string): string { return s.split('/').join?.('/'); }",
-        "export function f(s: string): string { return s.split(/x/).join('/'); }",
-        "export function f(s: string): string[] { return s.split('/'); }",
+        "export function f(s: string): string { return s.split(/(x)?/).join('/'); }",
+        "export function f(s: string): string[] { return s.split(3); }",
+        "export function f(s: string): string[] { return s.split?.('/'); }",
+        "export function f(s: string): string[] { return s.split(); }",
+        "export function f(s: string): string[] { return s.split('/', 1); }",
+        "export function f(s: string): string { return s.split('/'); }",
+        "export function f(s: string): string { return s.replace(/x/, m => { const a = m; }); }",
+        "export function f(s: string): string { return s.replace(/x/, m => { const a = m; return 3; }); }",
+        "export function f(s: string): string { return s.replace(/x/, m => { const s = m; return s; }); }",
     ] {
         let fixture = Fixture::create(&[
             ("tsconfig.json", r#"{"files":["main.ts"]}"#),

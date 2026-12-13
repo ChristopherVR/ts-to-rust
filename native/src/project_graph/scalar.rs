@@ -22,6 +22,7 @@ enum Ty {
     DataView,
     OptionalNumber,
     Text,
+    TextArray,
 }
 
 impl Ty {
@@ -33,6 +34,7 @@ impl Ty {
             Self::DataView => "dataview",
             Self::OptionalNumber => "optionalnumber",
             Self::Text => "text",
+            Self::TextArray => "array:text",
         }
     }
 }
@@ -772,6 +774,7 @@ struct FunctionBody<'a> {
     globals: &'a Symbols,
     result: &'a ReturnType,
     locals: usize,
+    expression_depth: usize,
     counters: BTreeSet<String>,
     updated: BTreeSet<String>,
 }
@@ -783,6 +786,7 @@ impl<'a> FunctionBody<'a> {
             globals,
             result,
             locals: 0,
+            expression_depth: 0,
             counters: BTreeSet::new(),
             updated: BTreeSet::new(),
         }
@@ -793,13 +797,10 @@ impl<'a> FunctionBody<'a> {
             return Ok(vec![self.return_value(block, locals)?]);
         }
         let items = children(block);
-        if !items
-            .last()
-            .is_some_and(|last| last.kind() == "return_statement")
-        {
+        let body = self.statements(items, locals, 0, false)?;
+        if !body.last().is_some_and(|last| last["kind"] == "return") {
             return fail(block, "scalar functions require a final return statement");
         }
-        let body = self.statements(items, locals, 0, false)?;
         if self.counters != self.updated {
             return fail(
                 block,
@@ -810,7 +811,13 @@ impl<'a> FunctionBody<'a> {
     }
 
     fn expression(&self, node: Node<'_>, locals: &Symbols) -> Result<(Ty, Value)> {
-        expressions::lower(node, self.source, locals, self.globals, 0)
+        expressions::lower(
+            node,
+            self.source,
+            locals,
+            self.globals,
+            self.expression_depth,
+        )
     }
 
     fn return_value(&self, node: Node<'_>, locals: &Symbols) -> Result<Value> {
@@ -992,7 +999,14 @@ impl<'a> FunctionBody<'a> {
                 "shadowing bindings with local declarations is not supported",
             );
         }
-        let ir_name = format!("{INTERNAL}local_{}", self.locals);
+        let ir_name = if self.expression_depth == 0 {
+            format!("{INTERNAL}local_{}", self.locals)
+        } else {
+            format!(
+                "{INTERNAL}closure_{}_local_{}",
+                self.expression_depth, self.locals
+            )
+        };
         self.locals += 1;
         if mutable {
             self.counters.insert(ir_name.clone());
@@ -1413,11 +1427,12 @@ fn annotation(node: Node<'_>, source: &str) -> Result<Ty> {
         ("predefined_type", "number") => Ok(Ty::Number),
         ("predefined_type", "boolean") => Ok(Ty::Boolean),
         ("predefined_type", "string") => Ok(Ty::Text),
+        ("array_type", _) if text(single_child(inner)?, source)? == "string" => Ok(Ty::TextArray),
         ("type_identifier", "Uint8Array") => Ok(Ty::Bytes),
         ("type_identifier", "DataView") => Ok(Ty::DataView),
         _ => fail(
             node,
-            "expected an explicit number, boolean, string, Uint8Array or DataView annotation",
+            "expected an explicit number, boolean, string, string[], Uint8Array or DataView annotation",
         ),
     }
 }
