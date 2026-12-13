@@ -4411,12 +4411,65 @@ fn native_string_regex_replacement_preserves_ecmascript_utf16() {
 }
 
 #[test]
+fn native_regex_arrows_receive_the_full_utf16_match() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function wrap(s: string, label: string): string {
+                return s.replace(/(.)/gu, label => '[' + label + '$&]');
+            }
+            export function capture(s: string, prefix: string): string {
+                return s.replace(/a/g, (matched: string): string => { return prefix + matched; });
+            }
+            export function constant(s: string): string {
+                return s.replace(/x/g, () => '$1');
+            }
+        "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(wrap(vec![0xD83D, 0xDE42, 0xD800], u("ignored")),
+                vec![91, 0xD83D, 0xDE42, 36, 38, 93, 91, 0xD800, 36, 38, 93]);
+            assert_eq!(capture(u("aba"), u("!")), u("!ab!a"));
+            assert_eq!(constant(u("xox")), u("$1o$1"));
+            assert_eq!(constant(u("unchanged")), u("unchanged"));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
 fn native_string_regex_replacement_rejects_invalid_literals_and_unsupported_shapes() {
     for source in [
         "export function f(s: string): string { return s.replace(/x/ii, ''); }",
         "export function f(s: string): string { return s.replace(/(/u, ''); }",
         "export function f(s: string): string { return s.replace(/x/, 1); }",
-        "export function f(s: string): string { return s.replace(/x/, () => ''); }",
+        "export function f(s: string): string { return s.replace(/x/, () => 1); }",
+        "export function f(s: string): string { return s.replace(/x/, async () => ''); }",
+        "export function f(s: string): string { return s.replace(/x/, (m: number) => ''); }",
+        "export function f(s: string): string { return s.replace(/x/, (m, offset) => m); }",
+        "export function f(s: string): string { return s.replace(/x/, (m = '') => m); }",
         "export function f(s: string): string { return s.replace?.(/x/, ''); }",
     ] {
         let fixture = Fixture::create(&[

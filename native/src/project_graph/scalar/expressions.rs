@@ -1,6 +1,6 @@
 use super::{
-    Result, Shape, Symbols, Ty, children, fail, field, identifier, literal, located, number,
-    single_child, string_units, text, text_literal,
+    Result, Shape, Symbol, Symbols, Ty, annotation, children, fail, field, identifier, literal,
+    located, number, single_child, string_units, text, text_literal,
 };
 use serde_json::{Value, json};
 use tree_sitter::Node;
@@ -252,16 +252,24 @@ pub(super) fn lower(
                     }
                     let (input_type, input) = visit(receiver)?;
                     let regex = super::regex::literal(pattern, source)?;
-                    let (replacement_type, replacement) = visit(replacement)?;
-                    if input_type != Ty::Text || replacement_type != Ty::Text {
-                        return fail(
-                            node,
-                            "replace requires a typed string receiver and replacement",
-                        );
+                    if input_type != Ty::Text {
+                        return fail(receiver, "replace requires a typed string receiver");
                     }
+                    let (op, replacement) = if replacement.kind() == "arrow_function" {
+                        (
+                            "replacewith",
+                            replace_arrow(replacement, source, locals, globals, depth + 1)?,
+                        )
+                    } else {
+                        let (ty, value) = visit(replacement)?;
+                        if ty != Ty::Text {
+                            return fail(node, "replace requires a typed string replacement");
+                        }
+                        ("replace", value)
+                    };
                     return Ok((
                         Ty::Text,
-                        json!({"kind": "regexpcall", "op": "replace", "args": [input, regex, replacement]}),
+                        json!({"kind": "regexpcall", "op": op, "args": [input, regex, replacement]}),
                     ));
                 }
                 if method == "join" && direct && receiver.kind() == "call_expression" {
@@ -582,6 +590,89 @@ pub(super) fn lower(
             &format!("unsupported native scalar expression: {}", node.kind()),
         ),
     }
+}
+
+// The full match is always text, independent of regex capture count and participation.
+fn replace_arrow(
+    node: Node<'_>,
+    source: &str,
+    locals: &Symbols,
+    globals: &Symbols,
+    depth: usize,
+) -> Result<Value> {
+    if super::has_token(node, "async") || node.child_by_field_name("type_parameters").is_some() {
+        return fail(
+            node,
+            "replacement arrows must be synchronous and non-generic",
+        );
+    }
+    if let Some(ty) = node.child_by_field_name("return_type")
+        && annotation(ty, source)? != Ty::Text
+    {
+        return fail(ty, "replacement arrows must return a string");
+    }
+    let parameter = if let Some(parameter) = node.child_by_field_name("parameter") {
+        Some(parameter)
+    } else {
+        let parameters = children(field(node, "parameters")?);
+        match parameters.as_slice() {
+            [] => None,
+            [parameter]
+                if parameter.kind() == "required_parameter"
+                    && parameter.child_by_field_name("value").is_none() =>
+            {
+                if let Some(ty) = parameter.child_by_field_name("type")
+                    && annotation(ty, source)? != Ty::Text
+                {
+                    return fail(ty, "the replacement match parameter must be a string");
+                }
+                Some(field(*parameter, "pattern")?)
+            }
+            _ => {
+                return fail(
+                    node,
+                    "native replacement arrows accept at most one plain match parameter",
+                );
+            }
+        }
+    };
+    let mut scope = locals.clone();
+    let ir_name = format!("{}replace_{depth}", super::INTERNAL);
+    if let Some(parameter) = parameter {
+        let name = identifier(parameter, source)?;
+        scope.insert(
+            name.into(),
+            Symbol {
+                ir_name: ir_name.clone(),
+                shape: Shape::Value(Some(Ty::Text)),
+            },
+        );
+    }
+    let body = field(node, "body")?;
+    let value = if body.kind() == "statement_block" {
+        let statement = single_child(body)?;
+        if statement.kind() != "return_statement" {
+            return fail(
+                body,
+                "native replacement arrow blocks require a single return",
+            );
+        }
+        single_child(statement)?
+    } else {
+        body
+    };
+    let (ty, value) = lower(value, source, &scope, globals, depth)?;
+    if ty != Ty::Text {
+        return fail(body, "replacement arrows must return a string");
+    }
+    let (signature, params) = if parameter.is_some() {
+        ("fn<text;text>", vec![json!({"name":ir_name})])
+    } else {
+        ("fn<text>", vec![])
+    };
+    Ok(
+        json!({"kind":"closure", "type":signature, "params":params, "body":[{"kind":"return","value":value}]}),
+    )
 }
 
 fn scalar_reference(
