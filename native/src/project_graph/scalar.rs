@@ -389,40 +389,33 @@ impl Frontend<'_> {
                         return fail(item, "expected a scalar import with a clause and source");
                     }
                     if has_token(item, "type") {
-                        let binding = single_child(clause)?;
-                        let local = identifier(binding, source)?;
-                        if matches!(local, "Uint8Array" | "DataView") {
-                            return fail(binding, "type-only import shadows a native scalar type");
-                        }
+                        let bindings = type_import_bindings(clause, source)?;
                         // Resolve the type edge, but never compile or execute it as a value edge.
+                        // Imported type shapes are not inferred or synthesized here.
                         self.resolver
                             .resolve(path, specifier, Kind::Type, &self.config)
                             .map_err(|error| {
                                 located(item, &format!("cannot resolve {specifier}: {error}"))
                             })?;
-                        insert(
-                            &mut imported,
-                            local,
-                            Symbol {
-                                ir_name: local.to_owned(),
-                                shape: Shape::TypeOnly,
-                            },
-                            binding,
-                        )?;
+                        for (local, binding) in bindings {
+                            register_type_import(binding, local, &mut imported)?;
+                        }
                         continue;
                     }
                     let clauses = children_of_import(clause)?;
+                    if clauses.iter().all(|binding| has_token(*binding, "type")) {
+                        return fail(
+                            item,
+                            "all-inline type imports need explicit import type for scalar lowering",
+                        );
+                    }
                     let public = self.runtime_exports(path, specifier, Kind::Import, item)?;
                     for spec in clauses {
-                        if spec.kind() != "import_specifier" || has_token(spec, "type") {
-                            return fail(spec, "only named runtime imports are supported");
+                        let (original, alias, binding) = import_names(spec, source)?;
+                        if has_token(spec, "type") {
+                            register_type_import(binding, alias, &mut imported)?;
+                            continue;
                         }
-                        let original = identifier(field(spec, "name")?, source)?;
-                        let alias = spec
-                            .child_by_field_name("alias")
-                            .map(|node| identifier(node, source))
-                            .transpose()?
-                            .unwrap_or(original);
                         let symbol = public.get(original).cloned().ok_or_else(|| {
                             located(spec, &format!("dependency does not export {original}"))
                         })?;
@@ -1436,6 +1429,70 @@ fn register_interface(node: Node<'_>, source: &str, bindings: &mut Symbols) -> R
         },
         name,
     )
+}
+
+fn register_type_import(binding: Node<'_>, local: &str, imported: &mut Symbols) -> Result<()> {
+    if matches!(local, "Uint8Array" | "DataView") {
+        return fail(binding, "type-only import shadows a native scalar type");
+    }
+    insert(
+        imported,
+        local,
+        Symbol {
+            ir_name: local.to_owned(),
+            shape: Shape::TypeOnly,
+        },
+        binding,
+    )
+}
+
+fn import_names<'tree, 's>(
+    spec: Node<'tree>,
+    source: &'s str,
+) -> Result<(&'s str, &'s str, Node<'tree>)> {
+    if spec.kind() != "import_specifier" {
+        return fail(spec, "expected a named import binding");
+    }
+    let original = field(spec, "name")?;
+    let alias = spec.child_by_field_name("alias").unwrap_or(original);
+    Ok((
+        identifier(original, source)?,
+        identifier(alias, source)?,
+        alias,
+    ))
+}
+
+fn type_import_bindings<'tree, 's>(
+    clause: Node<'tree>,
+    source: &'s str,
+) -> Result<Vec<(&'s str, Node<'tree>)>> {
+    let binding = single_child(clause)?;
+    let names = match binding.kind() {
+        "identifier" => vec![binding],
+        "namespace_import" => vec![single_child(binding)?],
+        "named_imports" => children(binding)
+            .into_iter()
+            .map(|spec| {
+                if spec.kind() != "import_specifier" || has_token(spec, "type") {
+                    return fail(
+                        spec,
+                        "expected a named binding without a redundant type modifier",
+                    );
+                }
+                import_names(spec, source).map(|(_, _, alias)| alias)
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => {
+            return fail(
+                binding,
+                "expected a default, named or namespace type-only import",
+            );
+        }
+    };
+    names
+        .into_iter()
+        .map(|name| Ok((identifier(name, source)?, name)))
+        .collect()
 }
 
 fn children_of_import(node: Node<'_>) -> Result<Vec<Node<'_>>> {

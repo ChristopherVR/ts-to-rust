@@ -1403,6 +1403,161 @@ fn native_string_constants_preserve_utf16_across_modules_and_exports() {
 }
 
 #[test]
+fn native_type_only_named_aliases_and_namespaces_resolve_without_runtime_loading() {
+    let config = r#"{"files":["main.ts"],"compilerOptions":{"moduleResolution":"Bundler","verbatimModuleSyntax":true}}"#;
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", config),
+        (
+            "main.ts",
+            "
+            import type { Options as LocalOptions, Shape } from 'typed-only/api';
+            import type * as Types from './suffix.d.js';
+            import { type DepModel as Describe, step } from './runtime.js';
+            export function answer(): number { return step(21); }
+        ",
+        ),
+        (
+            "node_modules/typed-only/package.json",
+            r#"{"name":"typed-only","exports":{"./api":{"types":"./api.d.ts","import":"./unsupported.ts"}}}"#,
+        ),
+        (
+            "node_modules/typed-only/api.d.ts",
+            "
+            export interface Options<T> { item: T }
+            export type Shape = { points: readonly number[] };
+        ",
+        ),
+        (
+            "node_modules/typed-only/unsupported.ts",
+            "throw new Error('this runtime branch must not load');",
+        ),
+        (
+            "suffix.d.d.ts",
+            "export interface Visual { coordinates: [number, number] }",
+        ),
+        (
+            "runtime.ts",
+            "
+            export interface DepModel { speed: number }
+            export function step(n: number): number { return n * 2; }
+        ",
+        ),
+    ]);
+    let exec = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = exec();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, exec().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    for name in [
+        "LocalOptions",
+        "Shape",
+        "Types",
+        "Describe",
+        "this runtime branch",
+    ] {
+        assert!(!generated.contains(name), "{name} leaked into runtime");
+    }
+    generated.push_str("fn main() { assert_eq!(answer(), 42.0); }\n");
+    run_rust_probe(&fixture, &generated);
+
+    let (report, _) = fixture.graph("tsconfig.json", 0);
+    assert_eq!(
+        edge(&report, "main.ts", "typed-only/api")["to"],
+        "node_modules/typed-only/api.d.ts"
+    );
+    assert_eq!(edge(&report, "main.ts", "./runtime.js")["kind"], "import");
+}
+
+#[test]
+fn native_type_only_named_and_inline_bindings_cannot_erase_value_edges_or_pass_as_values() {
+    for (main, message) in [
+        (
+            "import type { Missing } from './missing.js'; export const x = 1;",
+            "cannot resolve",
+        ),
+        (
+            "import type { Options as Detail } from './types.js'; export function x(): number { return Detail; }",
+            "not a scalar value",
+        ),
+        (
+            "import type * as Shape from './types.js'; export { Shape };",
+            "type-only bindings cannot be exported as values",
+        ),
+        (
+            "import type { Options as Uint8Array } from './types.js'; export const answer = 42;",
+            "shadows a native scalar type",
+        ),
+        (
+            "import type * as DataView from './types.js'; export const answer = 42;",
+            "shadows a native scalar type",
+        ),
+        (
+            "import type { Options as X, Other as X } from './types.js'; export const answer = 42;",
+            "duplicate scalar binding",
+        ),
+        (
+            "import type { type Options } from './types.js'; export const answer = 42;",
+            "redundant type modifier",
+        ),
+        (
+            "import { type Options } from './types.js'; export const answer = 42;",
+            "all-inline type imports",
+        ),
+        (
+            "import { type Options, value } from './types.js'; export const answer = 42;",
+            "runtime dependency resolves only to a declaration",
+        ),
+        (
+            "import { type Options, n } from './side.js'; export const answer = 42;",
+            "only explicit scalar const and function declarations",
+        ),
+        (
+            "import { type Options, n } from './impl.js'; export { Options };",
+            "type-only bindings cannot be exported as values",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            (
+                "tsconfig.json",
+                r#"{"files":["main.ts"],"compilerOptions":{"verbatimModuleSyntax":true}}"#,
+            ),
+            ("main.ts", main),
+            (
+                "types.d.ts",
+                "export interface Options { cap: number } export interface Other { size: number }",
+            ),
+            (
+                "side.ts",
+                "export interface Options {} export const n = 3; throw new Error('has side effects');",
+            ),
+            ("impl.ts", "export interface Options {} export const n = 3;"),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{main}");
+        assert!(output.stdout.is_empty(), "{main}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{main}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn native_type_only_default_imports_erase_modules_and_keep_value_checks() {
     let declarations = "export default interface Options { scale: number }";
     let main = "import type Options from './other.js'; export const count = 42;";
