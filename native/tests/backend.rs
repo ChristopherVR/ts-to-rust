@@ -51,6 +51,24 @@ fn call(name: &str, args: Vec<Value>) -> Value {
 }
 
 #[test]
+fn external_failure_markers_require_checked_never_callbacks() {
+    for param in [
+        json!({"name":"callback", "type":"f64", "external_failure":true}),
+        json!({"name":"callback", "type":"fn<text;text>", "external_failure":true}),
+        json!({"name":"callback", "type":"optional<fn<never;text>>", "external_failure":true}),
+        json!({"name":"callback", "type":"fn<never>", "external_failure":true, "mutable":true}),
+    ] {
+        let mut ir = module(vec![return_value(number("1.0"))]);
+        ir["items"][0]["params"] = json!([param]);
+        let error = compile_json(&ir).unwrap_err().to_string();
+        assert!(
+            error.contains("required never-returning callback"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn protocol_requires_a_known_version_and_has_no_raw_code_node() {
     assert!(
         compile_json(&json!({"version": 2, "items": []}))

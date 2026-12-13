@@ -18,6 +18,7 @@ const INTERNAL: &str = "tsn_internal_";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Ty {
+    Never,
     Number,
     Boolean,
     Bytes,
@@ -32,6 +33,7 @@ enum Ty {
 impl Ty {
     fn name(self) -> &'static str {
         match self {
+            Self::Never => "never",
             Self::Number => "f64",
             Self::Boolean => "bool",
             Self::Bytes => "bytes",
@@ -51,6 +53,7 @@ enum Shape {
     Value(Option<Ty>),
     Decoder(decoders::Decoder),
     RegexTest(Value),
+    FailureCallback(Vec<Ty>),
     Function {
         params: Vec<Parameter>,
         result: ReturnType,
@@ -61,6 +64,7 @@ enum Shape {
 struct Parameter {
     name: String,
     ty: Ty,
+    callback: Option<Vec<Ty>>,
     default: Option<BooleanDefault>,
 }
 
@@ -79,11 +83,29 @@ impl BooleanDefault {
 }
 
 impl Parameter {
-    fn ir_type(&self) -> &'static str {
+    fn ir(&self, name: &str) -> Value {
+        let ty = match &self.callback {
+            Some(parameters) => {
+                let suffix = parameters
+                    .iter()
+                    .map(|kind| format!(";{}", kind.name()))
+                    .collect::<String>();
+                format!("fn<never{suffix}>")
+            }
+            None => self.ty.name().to_owned(),
+        };
+        let mut ir = json!({"name":name,"type":ty});
+        if self.callback.is_some() {
+            ir["external_failure"] = json!(true);
+        }
+        ir
+    }
+
+    fn exported_ir(&self, name: &str) -> Value {
         if self.default.is_some() {
-            "optional<bool>"
+            json!({"name": name, "type":"optional<bool>"})
         } else {
-            self.ty.name()
+            self.ir(name)
         }
     }
 }
@@ -633,6 +655,9 @@ impl Frontend<'_> {
             let exported = declaration.public && dependency_id.is_none();
             let ir = match &symbol.shape {
                 Shape::Decoder(_) | Shape::RegexTest(_) | Shape::TypeOnly => continue,
+                Shape::FailureCallback(_) => {
+                    return fail(declaration.node, "failure callbacks must be parameters");
+                }
                 Shape::Value(_) => {
                     let value = self
                         .constants
@@ -650,11 +675,16 @@ impl Frontend<'_> {
                             &parameter.name,
                             Symbol {
                                 ir_name: ir_name.clone(),
-                                shape: Shape::Value(Some(parameter.ty)),
+                                shape: parameter
+                                    .callback
+                                    .as_ref()
+                                    .map_or(Shape::Value(Some(parameter.ty)), |signature| {
+                                        Shape::FailureCallback(signature.clone())
+                                    }),
                             },
                             declaration.node,
                         )?;
-                        let mut ir = json!({"name": ir_name, "type": parameter.ty.name()});
+                        let mut ir = parameter.ir(&ir_name);
                         if let Some(default) = parameter.default {
                             ir["default"] = literal(Ty::Boolean, default.value().to_string()).1;
                         }
@@ -690,6 +720,9 @@ impl Frontend<'_> {
                 Shape::Decoder(_) => return fail(node, "decoder bindings cannot be exported"),
                 Shape::RegexTest(_) => {
                     return fail(node, "regular expression bindings cannot be exported");
+                }
+                Shape::FailureCallback(_) => {
+                    return fail(node, "failure callbacks cannot be exported as values");
                 }
                 Shape::TypeOnly => {
                     return fail(node, "type-only bindings cannot be exported as values");
@@ -728,9 +761,11 @@ impl Frontend<'_> {
                 value.item(name, true)
             }
             Shape::Function { params, result } => {
-                let params: Vec<_> = params.iter().enumerate().map(|(i, parameter)| {
-                    json!({"name": format!("{INTERNAL}arg_{i}"), "type": parameter.ir_type()})
-                }).collect();
+                let params: Vec<_> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, parameter)| parameter.exported_ir(&format!("{INTERNAL}arg_{i}")))
+                    .collect();
                 let args: Vec<_> = params
                     .iter()
                     .map(|param| json!({"kind":"variable", "name":param["name"]}))
@@ -742,6 +777,9 @@ impl Frontend<'_> {
             Shape::Decoder(_) => return Err("decoder bindings cannot be exported".into()),
             Shape::RegexTest(_) => {
                 return Err("regular expression bindings cannot be exported".into());
+            }
+            Shape::FailureCallback(_) => {
+                return Err("failure callbacks cannot be exported as values".into());
             }
             Shape::TypeOnly => return Err("type-only bindings cannot be exported as values".into()),
         })
@@ -775,9 +813,14 @@ fn named_export_bindings<'a, 's>(
         .collect()
 }
 
+fn diverging_statement(value: Value) -> Value {
+    json!({"kind":"expr","value":{"kind":"diverge","value":value,"type":"void"}})
+}
+
 fn returns_on_all_paths(body: &[Value]) -> bool {
     body.last().is_some_and(|last| match last["kind"].as_str() {
         Some("return") => true,
+        Some("expr") => last["value"]["kind"] == "diverge",
         Some("try") => {
             last["body"]
                 .as_array()
@@ -896,6 +939,9 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
             );
         }
         let (actual, value) = self.expression(node, locals)?;
+        if actual == Ty::Never {
+            return Ok(diverging_statement(value));
+        }
         let (actual, value) = if self.result.ty == Ty::OptionalText && actual == Ty::Text {
             (Ty::OptionalText, json!({"kind":"some","value":value}))
         } else {
@@ -991,6 +1037,17 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
                 }
                 "expression_statement" => {
                     let item = single_child(statement)?;
+                    if item.kind() == "call_expression" {
+                        let (ty, value) = self.expression(item, locals)?;
+                        if ty != Ty::Never {
+                            return fail(
+                                item,
+                                "standalone calls must be checked failure callbacks",
+                            );
+                        }
+                        body.push(diverging_statement(value));
+                        continue;
+                    }
                     if item.kind() == "augmented_assignment_expression" {
                         let left = field(item, "left")?;
                         let binding = locals
@@ -1129,6 +1186,12 @@ impl<'a, 'tree> FunctionBody<'a, 'tree> {
         let pattern = field(item, "name")?;
         let initializer = field(item, "value")?;
         let (ty, value) = self.expression(initializer, locals)?;
+        if ty == Ty::Never {
+            return fail(
+                initializer,
+                "failure callback calls must directly terminate a branch",
+            );
+        }
         if let Some(declared) = item.child_by_field_name("type") {
             let annotated = annotation(declared, self.source, self.aliases)?;
             if annotated != ty && (annotated, ty) != (Ty::Bytes, Ty::OwnedBytes) {
@@ -1400,6 +1463,7 @@ fn function_declaration<'a>(
                     return Ok(Parameter {
                         name: identifier(binding, source)?.to_owned(),
                         ty: Ty::Boolean,
+                        callback: None,
                         default: Some(BooleanDefault::Positional(value)),
                     });
                 }
@@ -1415,9 +1479,18 @@ fn function_declaration<'a>(
             if children(parameter) != [binding, annotated] {
                 return fail(parameter, "unsupported scalar parameter modifier");
             }
+            let type_node = aliases.expand(single_child(annotated)?, source)?;
+            let callback = (type_node.kind() == "function_type")
+                .then(|| failure_signature(type_node, source, aliases))
+                .transpose()?;
             Ok(Parameter {
                 name: identifier(binding, source)?.to_owned(),
-                ty: annotation(annotated, source, aliases)?,
+                ty: if callback.is_some() {
+                    Ty::Never
+                } else {
+                    annotation(annotated, source, aliases)?
+                },
+                callback,
                 default: None,
             })
         })
@@ -1428,6 +1501,57 @@ fn function_declaration<'a>(
         shape: Shape::Function { params, result },
         node,
     })
+}
+
+fn failure_signature(node: Node<'_>, source: &str, aliases: &Aliases<'_>) -> Result<Vec<Ty>> {
+    let result = aliases.expand(field(node, "return_type")?, source)?;
+    let parameters = field(node, "parameters")?;
+    if node.child_by_field_name("type_parameters").is_some()
+        || children(node) != [parameters, field(node, "return_type")?]
+        || result.kind() != "predefined_type"
+        || text(result, source)? != "never"
+    {
+        return fail(
+            node,
+            "native failure callback signatures must be nongeneric and return never",
+        );
+    }
+    let params = children(parameters);
+    if params.len() > 4 {
+        return fail(
+            parameters,
+            "native failure callbacks accept at most four scalar arguments",
+        );
+    }
+    let mut names = BTreeSet::new();
+    params
+        .into_iter()
+        .map(|param| {
+            let binding = field(param, "pattern")?;
+            let annotated = field(param, "type")?;
+            if param.kind() != "required_parameter" || children(param) != [binding, annotated] {
+                return fail(
+                    param,
+                    "failure callback arguments must be required typed names",
+                );
+            }
+            let name = identifier(binding, source)?;
+            if name == "this" || !names.insert(name) {
+                return fail(
+                    binding,
+                    "failure callback arguments must be distinct non-receiver names",
+                );
+            }
+            let ty = annotation(annotated, source, aliases)?;
+            if !matches!(ty, Ty::Number | Ty::Boolean | Ty::Text) {
+                return fail(
+                    annotated,
+                    "failure callback arguments require scalar text, number or boolean types",
+                );
+            }
+            Ok(ty)
+        })
+        .collect()
 }
 
 fn defaulted_boolean_parameter(
@@ -1475,6 +1599,7 @@ fn defaulted_boolean_parameter(
     Ok(Parameter {
         name: name.to_owned(),
         ty: Ty::Boolean,
+        callback: None,
         default: Some(BooleanDefault::ObjectProperty(default)),
     })
 }

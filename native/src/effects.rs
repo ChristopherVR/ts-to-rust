@@ -1399,6 +1399,7 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
         _ => false,
     });
     // Per function: parameter names (by index) and closures bound to locals.
+    let mut external_failures = HashSet::new();
     let mut params: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut locals: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
     for item in &module.items {
@@ -1413,6 +1414,12 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
                 name,
                 declared.iter().map(|param| param.name.as_str()).collect(),
             );
+            for (index, parameter) in declared.iter().enumerate() {
+                if parameter.external_failure {
+                    external_failures.insert((name.as_str(), index));
+                    throws = true;
+                }
+            }
             let mut pending = vec![(None, body.as_slice())];
             while let Some((closure, body)) = pending.pop() {
                 let mut effects = Effects {
@@ -1457,7 +1464,7 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
     }
     let mut fallible = Fallible {
         functions: HashSet::new(),
-        params: HashSet::new(),
+        params: external_failures,
         closures: HashSet::new(),
         tries: HashSet::new(),
         catches,

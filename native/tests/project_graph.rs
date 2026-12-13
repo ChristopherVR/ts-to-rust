@@ -1633,8 +1633,8 @@ fn native_type_alias_use_cannot_hide_unsupported_types_or_invalid_values() {
             "generic scalar type aliases are unsupported",
         ),
         (
-            "type Fn = (x: string) => never; export function f(x: Fn): string { return 'OK'; }",
-            "expected an explicit",
+            "type Fn = (x: string) => string; export function f(x: Fn): string { return 'OK'; }",
+            "return never",
         ),
         (
             "type Box = { count: number }; export function f(b: Box): number { return 42; }",
@@ -1784,6 +1784,152 @@ fn native_uri_and_optional_returns_reject_coercion_unsupported_unions_and_shadow
         "export function invalid(): string | undefined { return 123; }",
         "export function invalid(): number | undefined { return undefined; }",
         "export function invalid(): string | null { return null; }",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn native_checked_failure_callbacks_forward_errors_and_never_construct_a_value() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            type Label = string;
+            type Failure = (kind: Label, message: string) => never;
+            function step(t: string, fail: Failure): string {
+                if (t === '') fail('empty', t + 'required');
+                return t;
+            }
+            export function read(t: string, fail: Failure): string {
+                try { return decodeURIComponent(step(t, fail)); }
+                catch { return fail('replace', 'not readable'); }
+            }
+            export function plain(t: string, fail: Failure): string {
+                return step(t, fail);
+            }
+            export function countOrStop(ok: boolean, stop: (digit: number, flag: boolean) => never): number {
+                if (!ok) return stop(2, false);
+                return 11;
+            }
+            export function end(stop: () => never): string { stop(); }
+            export function optional(stop: () => never): string | undefined {
+                try { return stop(); } catch { return undefined; }
+            }
+        "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            let mut calls = Vec::new();
+            let mut fail = |kind: Vec<u16>, message: Vec<u16>| {
+                calls.push((kind, message));
+                Err(__tsr_error::Error::new("TypeError", u("from callback")))
+            };
+            assert_eq!(read(u("a%20b"), &mut fail).unwrap(),u("a b"));
+            assert_eq!(plain(u("text"), &mut fail).unwrap(),u("text"));
+            assert!(plain(u(""), &mut fail).is_err());
+            assert!(read(u("bad%z"), &mut fail).is_err());
+            assert!(read(u(""), &mut fail).is_err());
+            assert_eq!(calls, vec![(u("empty"),u("required")),(u("replace"),u("not readable")),
+                (u("empty"),u("required")),(u("replace"),u("not readable"))]);
+            let mut stop = |digit: f64, flag: bool| {
+                assert_eq!(digit,2.0);
+                assert!(!flag);
+                Err(__tsr_error::Error::new("RangeError",u("stopped")))
+            };
+            assert_eq!(count_or_stop(true,&mut stop).unwrap(),11.0);
+            assert!(count_or_stop(false,&mut stop).is_err());
+            let mut leave = || Err(__tsr_error::Error::new("Error",u("leave")));
+            assert!(end(&mut leave).is_err());
+            assert_eq!(optional(&mut leave),None);
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_failure_callback_contract_survives_reexports() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        ("main.ts", "export { process as guard } from './helper.js';"),
+        (
+            "helper.ts",
+            "type Stop = (input: string) => never; export function process(s: string, stop: Stop): string { if (s === '') return stop(s); return s; }",
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    run_rust_probe(
+        &fixture,
+        &(String::from_utf8(output.stdout).unwrap()
+            + r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            let mut seen = 0;
+            let mut stop = |arg: Vec<u16>| {
+                assert!(arg.is_empty());
+                seen+=1;
+                Err(__tsr_error::Error::new("Error",u("failed")))
+            };
+            assert_eq!(guard(u("ok"),&mut stop).unwrap(),u("ok"));
+            assert!(guard(u(""),&mut stop).is_err());
+            assert_eq!(seen,1);
+        }
+    "#),
+    );
+}
+
+#[test]
+fn native_failure_callbacks_reject_unmodeled_signatures_and_argument_forms() {
+    for source in [
+        "export function invalid(fail: (s: string) => string): string { return fail('x'); }",
+        "export function invalid(fail: <T>(x: T) => never): string { return fail('x'); }",
+        "export function invalid(fail: (s?: string) => never): string { return fail('x'); }",
+        "export function invalid(fail: (...s: string[]) => never): string { return fail('x'); }",
+        "export function invalid(fail: (x: string) => never): string { return fail(42); }",
+        "export function invalid(fail: (x: string) => never): string { return fail(); }",
+        "export function invalid(fail: (x: string) => never): string { return fail?.('x'); }",
+        "export function invalid(fail: (x: string) => never): string { const assigned = fail('x'); return 'x'; }",
+        "function request(f: (x: string) => never): string { return f('x'); } export function invalid(fn: (x: number) => never): string { return request(fn); }",
+        "function request(f: (x: string) => never): string { return f('x'); } export function invalid(): string { return request('not callable'); }",
     ] {
         let fixture = Fixture::create(&[
             ("tsconfig.json", r#"{"files":["main.ts"]}"#),

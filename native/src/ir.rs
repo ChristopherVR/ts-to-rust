@@ -856,6 +856,9 @@ pub(crate) struct Parameter {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Scalar,
+    /// An externally supplied callback that reports a throw and cannot return a value.
+    #[serde(default)]
+    pub external_failure: bool,
     /// A JavaScript default: the parameter is optional to callers, and `undefined` (None)
     /// takes this value before the body runs.
     #[serde(default)]

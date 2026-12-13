@@ -774,10 +774,30 @@ pub(super) fn lower(
                 .get(name)
                 .or_else(|| globals.get(name))
                 .ok_or_else(|| located(target, &format!("unknown scalar function: {name}")))?;
+            let arguments = children(args_node);
+            if let Shape::FailureCallback(signature) = &binding.shape {
+                if arguments.len() != signature.len() {
+                    return fail(args_node, "failure callback argument count does not match");
+                }
+                let values = arguments
+                    .into_iter()
+                    .zip(signature)
+                    .map(|(argument, expected)| {
+                        let (actual, value) = visit(argument)?;
+                        if actual != *expected {
+                            return fail(argument, "failure callback argument type does not match");
+                        }
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok((
+                    Ty::Never,
+                    json!({"kind":"invoke","callee":{"kind":"variable","name":binding.ir_name},"args":values}),
+                ));
+            }
             let Shape::Function { params, result } = &binding.shape else {
                 return fail(target, "scalar value is not callable");
             };
-            let arguments = children(args_node);
             let may_omit_last = params.last().is_some_and(|param| param.default.is_some());
             if params.len() != arguments.len()
                 && !(may_omit_last && params.len() == arguments.len() + 1)
@@ -791,6 +811,14 @@ pub(super) fn lower(
                 .iter()
                 .enumerate()
                 .map(|(index, parameter)| {
+                    if let Some(expected) = &parameter.callback {
+                        let argument = arguments[index];
+                        let name = identifier(argument, source)?;
+                        let callback = locals.get(name).filter(|binding| {
+                            matches!(&binding.shape, Shape::FailureCallback(actual) if actual == expected)
+                        }).ok_or_else(|| located(argument, "expected a matching never-returning callback parameter"))?;
+                        return Ok(json!({"kind":"variable","name":callback.ir_name}));
+                    }
                     match parameter.default {
                         Some(super::BooleanDefault::ObjectProperty(_)) => {
                             return boolean_option_argument(

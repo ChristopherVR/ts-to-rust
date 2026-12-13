@@ -1122,6 +1122,18 @@ impl<'m> Emitter<'m> {
                 self.check_type(*result, &mut Vec::new())?;
                 for param in params {
                     self.check_type(param.ty, &mut Vec::new())?;
+                    if param.external_failure
+                        && (param
+                            .ty
+                            .signature()
+                            .is_none_or(|(_, result)| result != Scalar::never())
+                            || param.default.is_some()
+                            || param.mutable)
+                    {
+                        return invalid(
+                            "an external failure parameter must be a required never-returning callback",
+                        );
+                    }
                     if param.default.is_some()
                         && (param.ty.defined().is_some() || Scalar::optional(param.ty).is_none())
                     {
@@ -7214,6 +7226,8 @@ impl<'m> Emitter<'m> {
             Expr::Diverge { value, ty } => {
                 let fallible = match &**value {
                     Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
+                    // A typed callback's return is Infallible even without an error carrier.
+                    Expr::Invoke { .. } => true,
                     // `process.exit`.
                     Expr::Host { .. } => false,
                     _ => return invalid("only a call that never returns diverges"),
