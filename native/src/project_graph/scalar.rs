@@ -1,3 +1,4 @@
+mod aliases;
 mod decoders;
 mod expressions;
 mod regex;
@@ -6,6 +7,7 @@ use super::config::{self, Config};
 use super::resolve::Resolver;
 use super::syntax::Kind;
 use super::{Result, is_declaration, read};
+use aliases::Aliases;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -22,6 +24,7 @@ enum Ty {
     OwnedBytes,
     DataView,
     OptionalNumber,
+    OptionalText,
     Text,
     TextArray,
 }
@@ -35,6 +38,7 @@ impl Ty {
             Self::OwnedBytes => "typed<u8>",
             Self::DataView => "dataview",
             Self::OptionalNumber => "optionalnumber",
+            Self::OptionalText => "optionaltext",
             Self::Text => "text",
             Self::TextArray => "array:text",
         }
@@ -91,11 +95,11 @@ struct ReturnType {
 }
 
 impl ReturnType {
-    fn parse(node: Node<'_>, source: &str) -> Result<Self> {
-        let inner = single_child(node)?;
+    fn parse(node: Node<'_>, source: &str, aliases: &Aliases<'_>) -> Result<Self> {
+        let inner = aliases.expand(single_child(node)?, source)?;
         if inner.kind() != "union_type" {
             return Ok(Self {
-                ty: annotation(node, source)?,
+                ty: annotation(node, source, aliases)?,
                 text_literals: None,
             });
         }
@@ -107,6 +111,7 @@ impl ReturnType {
             if count > 256 {
                 return fail(node, "native scalar return union limit exceeded");
             }
+            let arm = aliases.expand(arm, source)?;
             match arm.kind() {
                 "union_type" => arms.extend(children(arm).into_iter().rev()),
                 "literal_type" => {
@@ -360,6 +365,7 @@ impl Frontend<'_> {
         source: &str,
         dependency_id: Option<usize>,
     ) -> Result<Symbols> {
+        let aliases = Aliases::collect(tree, source)?;
         let mut imported = Symbols::new();
         let mut exports = Symbols::new();
         let mut cursor = tree.walk();
@@ -489,15 +495,26 @@ impl Frontend<'_> {
                         if children(item) != [declaration] {
                             return fail(item, "unsupported export declaration modifier");
                         }
-                        if declaration.kind() == "interface_declaration" {
-                            register_interface(declaration, source, &mut imported)?;
+                        if matches!(
+                            declaration.kind(),
+                            "interface_declaration" | "type_alias_declaration"
+                        ) {
+                            register_type_declaration(declaration, source, &mut imported)?;
                         } else {
-                            parse_declaration(declaration, source, true, &mut declarations)?;
+                            parse_declaration(
+                                declaration,
+                                source,
+                                &aliases,
+                                true,
+                                &mut declarations,
+                            )?;
                         }
                     }
                 }
-                "interface_declaration" => register_interface(item, source, &mut imported)?,
-                _ => parse_declaration(item, source, false, &mut declarations)?,
+                "interface_declaration" | "type_alias_declaration" => {
+                    register_type_declaration(item, source, &mut imported)?
+                }
+                _ => parse_declaration(item, source, &aliases, false, &mut declarations)?,
             }
             if declarations.len()
                 + imported.len()
@@ -626,8 +643,8 @@ impl Frontend<'_> {
                         ir_params.push(ir);
                     }
                     let block = field(declaration.node, "body")?;
-                    let mut body =
-                        FunctionBody::new(source, &imported, result).lower(block, &mut locals)?;
+                    let mut body = FunctionBody::new(source, &imported, &aliases, result)
+                        .lower(block, &mut locals)?;
                     let referenced: BTreeSet<String> =
                         references(&body).into_iter().map(str::to_owned).collect();
                     for parameter in &mut ir_params {
@@ -787,9 +804,10 @@ fn mark_unused_locals(body: &mut [Value], referenced: &BTreeSet<String>) {
         }
     }
 }
-struct FunctionBody<'a> {
+struct FunctionBody<'a, 'tree> {
     source: &'a str,
     globals: &'a Symbols,
+    aliases: &'a Aliases<'tree>,
     result: &'a ReturnType,
     locals: usize,
     expression_depth: usize,
@@ -797,11 +815,17 @@ struct FunctionBody<'a> {
     updated: BTreeSet<String>,
 }
 
-impl<'a> FunctionBody<'a> {
-    fn new(source: &'a str, globals: &'a Symbols, result: &'a ReturnType) -> Self {
+impl<'a, 'tree> FunctionBody<'a, 'tree> {
+    fn new(
+        source: &'a str,
+        globals: &'a Symbols,
+        aliases: &'a Aliases<'tree>,
+        result: &'a ReturnType,
+    ) -> Self {
         Self {
             source,
             globals,
+            aliases,
             result,
             locals: 0,
             expression_depth: 0,
@@ -837,6 +861,7 @@ impl<'a> FunctionBody<'a> {
             self.source,
             locals,
             self.globals,
+            self.aliases,
             self.expression_depth,
         )
     }
@@ -1072,7 +1097,7 @@ impl<'a> FunctionBody<'a> {
         let initializer = field(item, "value")?;
         let (ty, value) = self.expression(initializer, locals)?;
         if let Some(declared) = item.child_by_field_name("type") {
-            let annotated = annotation(declared, self.source)?;
+            let annotated = annotation(declared, self.source, self.aliases)?;
             if annotated != ty && (annotated, ty) != (Ty::Bytes, Ty::OwnedBytes) {
                 return fail(
                     item,
@@ -1203,13 +1228,14 @@ fn byte_binding_pattern(pattern: Node<'_>) -> Result<Vec<Node<'_>>> {
 fn parse_declaration<'a>(
     node: Node<'a>,
     source: &str,
+    aliases: &Aliases<'_>,
     public: bool,
     output: &mut Vec<Declaration<'a>>,
 ) -> Result<()> {
     match node.kind() {
         "function_declaration" => {
             let name = identifier(field(node, "name")?, source)?.to_owned();
-            output.push(function_declaration(node, source, name, public)?);
+            output.push(function_declaration(node, source, aliases, name, public)?);
         }
         "lexical_declaration" if text(field(node, "kind")?, source)? == "const" => {
             for item in children(node) {
@@ -1225,11 +1251,11 @@ fn parse_declaration<'a>(
                             "use an explicit return annotation on the scalar arrow",
                         );
                     }
-                    output.push(function_declaration(value, source, name, public)?);
+                    output.push(function_declaration(value, source, aliases, name, public)?);
                 } else {
                     let ty = item
                         .child_by_field_name("type")
-                        .map(|declared| annotation(declared, source))
+                        .map(|declared| annotation(declared, source, aliases))
                         .transpose()?;
                     output.push(Declaration {
                         name,
@@ -1271,6 +1297,7 @@ fn parse_declaration<'a>(
 fn function_declaration<'a>(
     node: Node<'a>,
     source: &str,
+    aliases: &Aliases<'_>,
     name: String,
     public: bool,
 ) -> Result<Declaration<'a>> {
@@ -1280,7 +1307,7 @@ fn function_declaration<'a>(
             "async and generic functions are outside the native scalar boundary",
         );
     }
-    let result = ReturnType::parse(field(node, "return_type")?, source)?;
+    let result = ReturnType::parse(field(node, "return_type")?, source, aliases)?;
     if matches!(result.ty, Ty::Bytes | Ty::DataView) {
         return fail(
             node,
@@ -1321,7 +1348,7 @@ fn function_declaration<'a>(
                 }
                 if binding.kind() == "identifier" {
                     if let Some(annotated) = annotated
-                        && annotation(annotated, source)? != Ty::Boolean
+                        && annotation(annotated, source, aliases)? != Ty::Boolean
                     {
                         return fail(
                             annotated,
@@ -1344,6 +1371,7 @@ fn function_declaration<'a>(
                     field(parameter, "type")?,
                     default,
                     source,
+                    aliases,
                 );
             }
             let annotated = field(parameter, "type")?;
@@ -1352,7 +1380,7 @@ fn function_declaration<'a>(
             }
             Ok(Parameter {
                 name: identifier(binding, source)?.to_owned(),
-                ty: annotation(annotated, source)?,
+                ty: annotation(annotated, source, aliases)?,
                 default: None,
             })
         })
@@ -1370,9 +1398,10 @@ fn defaulted_boolean_parameter(
     annotated: Node<'_>,
     default: Node<'_>,
     source: &str,
+    aliases: &Aliases<'_>,
 ) -> Result<Parameter> {
     let context = "expected one optional boolean property and an empty object default";
-    let object_type = single_child(annotated)?;
+    let object_type = aliases.expand(single_child(annotated)?, source)?;
     if binding.kind() != "object_pattern"
         || object_type.kind() != "object_type"
         || default.kind() != "object"
@@ -1396,7 +1425,7 @@ fn defaulted_boolean_parameter(
     if checked_name(property_name, source, "property_identifier")? != name
         || !has_token(property, "?")
         || children(property) != [property_name, property_type]
-        || annotation(property_type, source)? != Ty::Boolean
+        || annotation(property_type, source, aliases)? != Ty::Boolean
     {
         return fail(property, context);
     }
@@ -1413,13 +1442,13 @@ fn defaulted_boolean_parameter(
     })
 }
 
-fn register_interface(node: Node<'_>, source: &str, bindings: &mut Symbols) -> Result<()> {
+fn register_type_declaration(node: Node<'_>, source: &str, bindings: &mut Symbols) -> Result<()> {
     let name = field(node, "name")?;
     let spelling = checked_name(name, source, "type_identifier")?;
     if matches!(spelling, "Uint8Array" | "DataView") {
-        return fail(name, "interface shadows a native scalar type");
+        return fail(name, "type declaration shadows a native scalar type");
     }
-    // Keep a type-only marker for value and collision checks; interface members have no runtime.
+    // Keep a marker for value and collision checks; these declarations have no runtime.
     insert(
         bindings,
         spelling,
@@ -1636,13 +1665,17 @@ fn insert(symbols: &mut Symbols, name: &str, symbol: Symbol, node: Node<'_>) -> 
     Ok(())
 }
 
-fn annotation(node: Node<'_>, source: &str) -> Result<Ty> {
-    let inner = single_child(node)?;
+fn annotation(node: Node<'_>, source: &str, aliases: &Aliases<'_>) -> Result<Ty> {
+    let inner = aliases.expand(single_child(node)?, source)?;
     match (inner.kind(), text(inner, source)?) {
         ("predefined_type", "number") => Ok(Ty::Number),
         ("predefined_type", "boolean") => Ok(Ty::Boolean),
         ("predefined_type", "string") => Ok(Ty::Text),
-        ("array_type", _) if text(single_child(inner)?, source)? == "string" => Ok(Ty::TextArray),
+        ("array_type", _)
+            if text(aliases.expand(single_child(inner)?, source)?, source)? == "string" =>
+        {
+            Ok(Ty::TextArray)
+        }
         ("type_identifier", "Uint8Array") => Ok(Ty::Bytes),
         ("type_identifier", "DataView") => Ok(Ty::DataView),
         _ => fail(

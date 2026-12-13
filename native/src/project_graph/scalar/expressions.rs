@@ -1,6 +1,6 @@
 use super::{
-    Result, Shape, Symbol, Symbols, Ty, annotation, children, fail, field, identifier, literal,
-    located, number, single_child, string_units, text, text_literal,
+    Aliases, Result, Shape, Symbol, Symbols, Ty, annotation, children, fail, field, identifier,
+    literal, located, number, single_child, string_units, text, text_literal,
 };
 use serde_json::{Value, json};
 use tree_sitter::Node;
@@ -10,15 +10,55 @@ pub(super) fn lower(
     source: &str,
     locals: &Symbols,
     globals: &Symbols,
+    aliases: &Aliases<'_>,
     depth: usize,
 ) -> Result<(Ty, Value)> {
     if depth >= 96 {
         return fail(node, "native scalar expression nesting limit exceeded");
     }
-    let visit = |node| lower(node, source, locals, globals, depth + 1);
+    let visit = |node| lower(node, source, locals, globals, aliases, depth + 1);
     match node.kind() {
         "number" => Ok(literal(Ty::Number, number(node, source)?)),
         "string" => Ok((Ty::Text, text_literal(&string_units(node, source)?))),
+        "template_string" => {
+            let pieces = children(node);
+            if pieces.len() > 16 {
+                return fail(node, "native scalar template piece limit exceeded");
+            }
+            let mut parts = Vec::with_capacity(pieces.len());
+            for piece in pieces {
+                let value = match piece.kind() {
+                    "string_fragment" => {
+                        let literal = text(piece, source)?
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n");
+                        text_literal(&literal.encode_utf16().collect::<Vec<_>>())
+                    }
+                    "template_substitution" => {
+                        let (kind, value) = visit(single_child(piece)?)?;
+                        match kind {
+                            Ty::Text => value,
+                            Ty::Number => json!({"kind":"numbertext","value":value}),
+                            Ty::Boolean => json!({"kind":"conditional","test":value,
+                                "yes":text_literal(&[116,114,117,101]),"no":text_literal(&[102,97,108,115,101])}),
+                            _ => {
+                                return fail(
+                                    piece,
+                                    "template substitutions need typed text, number or boolean",
+                                );
+                            }
+                        }
+                    }
+                    _ => return fail(piece, "unsupported native scalar template escape"),
+                };
+                parts.push(value);
+            }
+            let value = parts
+                .into_iter()
+                .reduce(|left, right| json!({"kind":"textconcat","left":left,"right":right}))
+                .unwrap_or_else(|| text_literal(&[]));
+            Ok((Ty::Text, value))
+        }
         "true" | "false" => Ok(literal(Ty::Boolean, text(node, source)?.to_string())),
         "parenthesized_expression" => visit(single_child(node)?),
         "non_null_expression" => {
@@ -73,10 +113,16 @@ pub(super) fn lower(
             let receiver = field(node, "object")?;
             let index = field(node, "index")?;
             if children(node) != [receiver, index] || super::has_token(node, "?.") {
-                return fail(node, "only direct byte indexing is supported");
+                return fail(node, "only direct byte or text array indexing is supported");
             }
             let (receiver_type, input) = visit(receiver)?;
             let (index_type, index) = visit(index)?;
+            if receiver_type == Ty::TextArray && index_type == Ty::Number {
+                return Ok((
+                    Ty::OptionalText,
+                    json!({"kind":"arrayat","input":input,"index":index}),
+                ));
+            }
             if !matches!(receiver_type, Ty::Bytes | Ty::OwnedBytes) || index_type != Ty::Number {
                 return fail(
                     node,
@@ -107,9 +153,14 @@ pub(super) fn lower(
                     json!({"kind": "bytecompare", "op": op, "left": left, "right": right}),
                 ));
             }
-            if (op, left_type, right_type) == ("??", Ty::OptionalNumber, Ty::Number) {
+            if op == "??"
+                && matches!(
+                    (left_type, right_type),
+                    (Ty::OptionalNumber, Ty::Number) | (Ty::OptionalText, Ty::Text)
+                )
+            {
                 return Ok((
-                    Ty::Number,
+                    right_type,
                     json!({"kind": "bytefallback", "left": left, "right": right}),
                 ));
             }
@@ -277,8 +328,15 @@ pub(super) fn lower(
                             "Uint8Array.from needs a string[] and a numeric mapping arrow",
                         );
                     }
-                    let (element, body) =
-                        text_arrow(mapper, source, locals, globals, depth + 1, Ty::Number)?;
+                    let (element, body) = text_arrow(
+                        mapper,
+                        source,
+                        locals,
+                        globals,
+                        aliases,
+                        depth + 1,
+                        Ty::Number,
+                    )?;
                     let source = json!({"kind":"arraycallback","op":"map","input":input,
                         "callback":{"type":"f64","element":element,"body":body}});
                     return Ok((
@@ -341,7 +399,14 @@ pub(super) fn lower(
                     let (op, replacement) = if replacement.kind() == "arrow_function" {
                         (
                             "replacewith",
-                            replace_arrow(replacement, source, locals, globals, depth + 1)?,
+                            replace_arrow(
+                                replacement,
+                                source,
+                                locals,
+                                globals,
+                                aliases,
+                                depth + 1,
+                            )?,
                         )
                     } else {
                         let (ty, value) = visit(replacement)?;
@@ -367,8 +432,15 @@ pub(super) fn lower(
                             "every requires string[] and a boolean predicate arrow",
                         );
                     }
-                    let (element, body) =
-                        text_arrow(callback, source, locals, globals, depth + 1, Ty::Boolean)?;
+                    let (element, body) = text_arrow(
+                        callback,
+                        source,
+                        locals,
+                        globals,
+                        aliases,
+                        depth + 1,
+                        Ty::Boolean,
+                    )?;
                     return Ok((
                         Ty::Boolean,
                         json!({"kind":"arraycallback","op":"every","input":input,
@@ -379,14 +451,32 @@ pub(super) fn lower(
                     if !direct {
                         return fail(target, "expected a direct string split call");
                     }
-                    let separator = single_child(args_node)?;
+                    let arguments = children(args_node);
+                    if !(1..=2).contains(&arguments.len()) {
+                        return fail(
+                            args_node,
+                            "split needs a string or regex separator and optional numeric limit",
+                        );
+                    }
+                    let separator = arguments[0];
                     let (ty, input) = visit(receiver)?;
                     if ty != Ty::Text {
                         return fail(receiver, "split requires a typed string");
                     }
+                    let limit = arguments
+                        .get(1)
+                        .map(|&limit| {
+                            let (ty, value) = visit(limit)?;
+                            if ty != Ty::Number {
+                                return fail(limit, "split limit must be numeric");
+                            }
+                            Ok(value)
+                        })
+                        .transpose()?;
                     let value = if separator.kind() == "regex" {
                         let regex = super::regex::separator(separator, source)?;
-                        json!({"kind":"regexpcall", "op":"split", "args":[input, regex]})
+                        let args: Vec<_> = [input, regex].into_iter().chain(limit).collect();
+                        json!({"kind":"regexpcall", "op":"split", "args":args})
                     } else {
                         let (ty, value) = visit(separator)?;
                         if ty != Ty::Text {
@@ -395,7 +485,8 @@ pub(super) fn lower(
                                 "split needs a string or regex literal separator",
                             );
                         }
-                        json!({"kind":"textop", "op":"split", "input":input, "args":[value]})
+                        let args: Vec<_> = std::iter::once(value).chain(limit).collect();
+                        json!({"kind":"textop", "op":"split", "input":input, "args":args})
                     };
                     return Ok((Ty::TextArray, value));
                 }
@@ -404,8 +495,9 @@ pub(super) fn lower(
                     if split.kind() == "member_expression" {
                         let input_node = field(split, "object")?;
                         let split_property = field(split, "property")?;
+                        let arguments = children(field(receiver, "arguments")?);
                         if text(split_property, source)? == "split"
-                            && single_child(field(receiver, "arguments")?)?.kind() != "regex"
+                            && matches!(arguments.as_slice(), [separator] if separator.kind() != "regex")
                         {
                             let split_arguments = field(receiver, "arguments")?;
                             let join_arguments = children(args_node);
@@ -747,9 +839,10 @@ fn replace_arrow(
     source: &str,
     locals: &Symbols,
     globals: &Symbols,
+    aliases: &Aliases<'_>,
     depth: usize,
 ) -> Result<Value> {
-    let (parameter, body) = text_arrow(node, source, locals, globals, depth, Ty::Text)?;
+    let (parameter, body) = text_arrow(node, source, locals, globals, aliases, depth, Ty::Text)?;
     let (signature, params) = if let Some(name) = parameter {
         ("fn<text;text>", vec![json!({"name":name})])
     } else {
@@ -767,6 +860,7 @@ fn text_arrow(
     source: &str,
     locals: &Symbols,
     globals: &Symbols,
+    aliases: &Aliases<'_>,
     depth: usize,
     output: Ty,
 ) -> Result<(Option<String>, Vec<Value>)> {
@@ -777,7 +871,7 @@ fn text_arrow(
         );
     }
     if let Some(ty) = node.child_by_field_name("return_type")
-        && annotation(ty, source)? != output
+        && annotation(ty, source, aliases)? != output
     {
         return fail(
             ty,
@@ -795,7 +889,7 @@ fn text_arrow(
                     && parameter.child_by_field_name("value").is_none() =>
             {
                 if let Some(ty) = parameter.child_by_field_name("type")
-                    && annotation(ty, source)? != Ty::Text
+                    && annotation(ty, source, aliases)? != Ty::Text
                 {
                     return fail(ty, "the callback parameter must be a string");
                 }
@@ -825,7 +919,7 @@ fn text_arrow(
         ty: output,
         text_literals: None,
     };
-    let mut function = super::FunctionBody::new(source, globals, &result);
+    let mut function = super::FunctionBody::new(source, globals, aliases, &result);
     // Do not reset the nesting limit or reuse locals from an enclosing function.
     function.expression_depth = depth;
     let mut body = function.lower(field(node, "body")?, &mut scope)?;

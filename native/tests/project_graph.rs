@@ -1558,6 +1558,137 @@ fn native_type_only_named_and_inline_bindings_cannot_erase_value_edges_or_pass_a
 }
 
 #[test]
+fn native_local_type_aliases_preserve_scalar_annotations_and_erase_type_only_names() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            type Count = (number);
+            type Enabled = boolean;
+            type Label = Name;
+            type Bytes = Uint8Array;
+            type List = Label[];
+            export type Documentation<Shape> = { value: Shape };
+            type Name = string;
+            type Positive = 'on';
+            type Choice = Positive | 'off';
+            const scalar: Count = 40;
+            export function calculate(bytes: Bytes, extra: Count, enabled: Enabled = true): Count {
+                const size: Count = bytes.length;
+                return scalar + size + (enabled ? extra : 0);
+            }
+            export function upperCasePrefix(prefix: Label, parts: List): Label {
+                return prefix.replace(/x/g, (item: Label): Label => item + parts.join('/'));
+            }
+            export function select(flag: Enabled): Choice { return flag ? 'on' : 'off'; }
+        "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    assert!(!generated.contains("Documentation"));
+    assert!(!generated.contains("Choice"));
+    generated.push_str(
+        r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(calculate(&[7, 8], 3.0, None),45.0);
+            assert_eq!(calculate(&[1, 2, 3], 10.0, Some(false)),43.0);
+            assert_eq!(upper_case_prefix(u("ax"),&[u("é"),u("💡")]),u("axé/💡"));
+            assert_eq!(select(true),u("on"));
+            assert_eq!(select(false),u("off"));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_type_alias_use_cannot_hide_unsupported_types_or_invalid_values() {
+    for (main, message) in [
+        (
+            "type A = B; type B = A; export function f(): A { return 1; }",
+            "cyclic scalar type alias",
+        ),
+        (
+            "type A = A | 'a'; export function f(): A { return 'a'; }",
+            "union limit exceeded",
+        ),
+        (
+            "type A<T> = T; type B = A; export function f(): B { return 1; }",
+            "generic scalar type aliases are unsupported",
+        ),
+        (
+            "type Fn = (x: string) => never; export function f(x: Fn): string { return 'OK'; }",
+            "expected an explicit",
+        ),
+        (
+            "type Box = { count: number }; export function f(b: Box): number { return 42; }",
+            "expected an explicit",
+        ),
+        (
+            "type Alias = number; export function f(): number { return Alias; }",
+            "type-only binding is not a scalar value",
+        ),
+        (
+            "type Alias = number; export { Alias };",
+            "type-only bindings cannot be exported as values",
+        ),
+        (
+            "type Alias = boolean; export function f(): Alias { return 10; }",
+            "return expression does not match",
+        ),
+        (
+            "type A = 'x'; type Alias = A | 'y'; export function f(): Alias { return 'z'; }",
+            "not proven to be a member",
+        ),
+        (
+            "type Uint8Array = number; export const f = 42;",
+            "type declaration shadows a native scalar type",
+        ),
+        (
+            "type X = number; type X = string; export const f = 42;",
+            "duplicate scalar type alias",
+        ),
+        (
+            "type External = import('./missing.js').Other; export const f = 42;",
+            "inline type imports",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", main),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{main}");
+        assert!(output.stdout.is_empty(), "{main}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{main}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn native_type_only_default_imports_erase_modules_and_keep_value_checks() {
     let declarations = "export default interface Options { scale: number }";
     let main = "import type Options from './other.js'; export const count = 42;";
@@ -3316,11 +3447,68 @@ fn native_match_all_and_every_reject_unproven_callbacks_and_captures() {
 }
 
 #[test]
-fn native_split_rejoin_rejects_limits_optional_methods_and_unchecked_coercion() {
+fn native_text_templates_and_limited_splits_keep_utf16_and_missing_element_semantics() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            type Words = string;
+            export function signature(label: Words, id: number, enabled: boolean): Words {
+                return `📄:${label}:${id}:${enabled}`;
+            }
+            export function first(s: string, limit: number): string {
+                return s.split(/[|;]/u, limit)[0] ?? 'missing';
+            }
+            export function element(parts: Words[], index: number): string {
+                return parts[index] ?? 'missing';
+            }
+            export function limited(s: string, limit: number): string {
+                return s.split('/', limit).join('!');
+            }
+        "#,
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            let u = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            let mut expected = u("📄:");
+            expected.push(0xd800);
+            expected.extend(u(":0:true"));
+            assert_eq!(signature(vec![0xd800], -0.0, true),expected);
+            assert_eq!(signature(u("ok"), 1e21, false),u("📄:ok:1e+21:false"));
+            assert_eq!(signature(u("x"), f64::NAN, false),u("📄:x:NaN:false"));
+            assert_eq!(first(u("|q"),1.0),u(""));
+            assert_eq!(first(u("a;b"),0.0),u("missing"));
+            assert_eq!(first(u("a;b"),-1.0),u("a"));
+            assert_eq!(element(&[u("x")],-1.0),u("missing"));
+            assert_eq!(element(&[u("x")],0.5),u("missing"));
+            assert_eq!(element(&[vec![0xd800]],0.0),vec![0xd800]);
+            assert_eq!(limited(u("a/b/c"),2.0),u("a!b"));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_split_rejoin_rejects_bad_limits_optional_methods_and_unchecked_coercion() {
     for source in [
         "export function f(s: string): string { return s.split(1).join('/'); }",
         "export function f(s: string): string { return s.split('/').join(false); }",
-        "export function f(s: string): string { return s.split('/', 2).join('/'); }",
+        "export function f(s: string): string { return s.split('/', true).join('/'); }",
         "export function f(s: string): string { return s.split('/').join('/', '-'); }",
         "export function f(s: string): string { return s.split?.('/').join('/'); }",
         "export function f(s: string): string { return s.split('/').join?.('/'); }",
@@ -3328,7 +3516,7 @@ fn native_split_rejoin_rejects_limits_optional_methods_and_unchecked_coercion() 
         "export function f(s: string): string[] { return s.split(3); }",
         "export function f(s: string): string[] { return s.split?.('/'); }",
         "export function f(s: string): string[] { return s.split(); }",
-        "export function f(s: string): string[] { return s.split('/', 1); }",
+        "export function f(s: string): string[] { return s.split('/', true); }",
         "export function f(s: string): string { return s.split('/'); }",
         "export function f(s: string): string { return s.replace(/x/, m => { const a = m; }); }",
         "export function f(s: string): string { return s.replace(/x/, m => { const a = m; return 3; }); }",
