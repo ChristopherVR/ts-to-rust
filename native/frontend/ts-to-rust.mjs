@@ -467,6 +467,12 @@ function requireCalls(source) {
   })(source);
   return calls;
 }
+function dependencyScope(folder, bound) {
+  if (!bound || insideDirectory(realpathSync2.native(bound), folder)) return bound;
+  const parts = folder.split(/[\\/]/u);
+  const at = parts.indexOf("node_modules");
+  return at > 0 ? parts.slice(0, at).join(sep2) : folder;
+}
 function locatePackage(name, fromDirectory, projectRoot, describe) {
   let directory = realpathSync2.native(fromDirectory);
   if (projectRoot) projectRoot = realpathSync2.native(projectRoot);
@@ -552,7 +558,7 @@ function loadPackage(name, fromDirectory, projectRoot, { builtinPackages = built
             found = locatePackage(spec.name, dirname3(file), projectRoot, "package is not installed");
             within = projectRoot;
           }
-        } else found = locatePackage(spec.name, dirname3(file), bound, "package is not installed");
+        } else found = locatePackage(spec.name, dirname3(file), dependencyScope(home, bound), "package is not installed");
       } catch (error) {
         const what = mapped ? `the Node.js built-in ${builtin} (compiled from the package ${mapped}, see --builtin-package)` : `package dependency ${call.specifier}`;
         throw new Error(`${at()}: ${what} cannot be compiled: ${error.message}`);
@@ -17885,12 +17891,15 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
     }
     const link = (specifier) => {
       if (interop?.interopName(specifier.text)) {
-        fail3(call, "import() of a package kept as JavaScript is unsupported (its loading runs in the package engine); import it statically");
+        interop.dynamicImport(call);
+        return void 0;
       }
       visitDependency(specifier, call, false, true);
       return { target: dependencies2.get(specifier), specifier, symbol: checker.getSymbolAtLocation(specifier) };
     };
-    if (typescript_default.isStringLiteralLike(argument)) {
+    if (typescript_default.isStringLiteralLike(argument) && interop?.interopName(argument.text)) {
+      link(argument);
+    } else if (typescript_default.isStringLiteralLike(argument)) {
       const commonJs = dynamicUse(call);
       dynamicImports.set(call, { ...link(argument), commonJs });
     } else {
@@ -17900,6 +17909,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       const choices = paths2.map((path) => {
         const literal = types?.find((type) => typescript_default.isImportTypeNode(type) && type.argument.literal?.text === path)?.argument.literal;
         if (!literal) fail3(argument, "could not link dynamic import alternative " + path);
+        if (interop?.interopName(literal.text)) fail3(argument, "import() of a package kept as JavaScript takes its name alone");
         const choice = link(literal);
         if (choice.symbol?.exports?.has("export=")) fail3(argument, "dynamic import alternatives require ES modules");
         checkThen(call, checker.getExportsOfModule(choice.symbol));
@@ -18450,11 +18460,54 @@ function createInterop(names, env) {
     entryModules[index] ??= checker.getSymbolAtLocation(specifier);
     return true;
   }
+  function dynamicImport(call) {
+    const specifier = call.arguments[0];
+    if (call.arguments.length !== 1 || !typescript_default.isStringLiteralLike(specifier)) fail3(call, "import() of an interop package takes its name");
+    const name = interopName(specifier.text);
+    noteDirectory(name, call.getSourceFile().fileName);
+    const index = bundle.entry(specifier.text, call.getSourceFile().fileName);
+    entryModules[index] ??= checker.getSymbolAtLocation(specifier);
+    const file = bundle.entries[index].file;
+    if ([...bundle.files.values()].find((record) => record.id === file)?.format !== "commonjs") {
+      fail3(call, "import() of a package kept as JavaScript needs a CommonJS package");
+    }
+  }
+  const bare = (node) => {
+    for (; ; ) {
+      node = env.stripParens(node);
+      if (typescript_default.isAsExpression(node) || typescript_default.isSatisfiesExpression(node) || typescript_default.isNonNullExpression(node)) node = node.expression;
+      else return node;
+    }
+  };
+  function localModule(declaration) {
+    if (!typescript_default.isVariableDeclaration(declaration) || !typescript_default.isIdentifier(declaration.name) || !declaration.initializer || !(declaration.parent.flags & typescript_default.NodeFlags.Const)) return void 0;
+    const value = bare(declaration.initializer);
+    if (typescript_default.isAwaitExpression(value)) {
+      const call = bare(value.expression);
+      if (!typescript_default.isCallExpression(call) || call.expression.kind !== K7.ImportKeyword || !typescript_default.isStringLiteralLike(call.arguments[0]) || !interopName(call.arguments[0].text)) return void 0;
+      const specifier = call.arguments[0].text;
+      return { entry: bundle.entry(specifier, call.getSourceFile().fileName), path: [], namespace: true, label: specifier, awaited: true };
+    }
+    if (!typescript_default.isConditionalExpression(value)) return void 0;
+    const test = bare(value.condition);
+    const module = (node) => {
+      const symbol = typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node);
+      const found = symbol?.declarations?.length === 1 && localModule(symbol.declarations[0]);
+      return found && found.path.length === 0 ? { symbol, found } : void 0;
+    };
+    const tested2 = typescript_default.isBinaryExpression(test) && test.operatorToken.kind === K7.InKeyword && typescript_default.isStringLiteralLike(test.left) && test.left.text === "default" && module(bare(test.right));
+    const chosen = bare(value.whenTrue);
+    const other = module(bare(value.whenFalse));
+    if (!tested2 || !other || other.symbol !== tested2.symbol || !typescript_default.isPropertyAccessExpression(chosen) || chosen.name.text !== "default" || module(bare(chosen.expression))?.symbol !== tested2.symbol) return void 0;
+    return { ...tested2.found, path: ["default"], awaited: false };
+  }
   function importBinding(node) {
     if (!typescript_default.isIdentifier(node)) return void 0;
     const symbol = checker.getSymbolAtLocation(node);
     const declaration = symbol?.declarations?.[0];
     if (!declaration) return void 0;
+    const local = localModule(declaration);
+    if (local) return { entry: local.entry, path: local.path, namespace: true, label: local.label };
     let path;
     let statement;
     if (typescript_default.isImportSpecifier(declaration)) {
@@ -18840,16 +18893,16 @@ function createInterop(names, env) {
       if (!(actual.flags & (F2.Null | F2.Undefined | F2.Void | F2.Any | F2.Unknown)) && !isDynamic(declared) && !(actual.isUnion() && actual.types.some((part) => part.flags & (F2.Null | F2.Undefined)))) {
         declared = checker.getNonNullableType(declared);
       }
-      const bare = env.stripParens(arg);
-      if (typescript_default.isRegularExpressionLiteral(bare) && checker.getNonNullableType(declared).symbol?.name === "RegExp") {
+      const bare2 = env.stripParens(arg);
+      if (typescript_default.isRegularExpressionLiteral(bare2) && checker.getNonNullableType(declared).symbol?.name === "RegExp") {
         params.push(addType({ t: "regexp" }, "text").index);
-        values.push({ kind: "textliteral", units: Array.from({ length: bare.text.length }, (_, index) => bare.text.charCodeAt(index)) });
+        values.push({ kind: "textliteral", units: Array.from({ length: bare2.text.length }, (_, index) => bare2.text.charCodeAt(index)) });
         continue;
       }
-      const asyncArrow = (typescript_default.isArrowFunction(bare) || typescript_default.isFunctionExpression(bare)) && bare.modifiers?.some((modifier) => modifier.kind === K7.AsyncKeyword);
+      const asyncArrow = (typescript_default.isArrowFunction(bare2) || typescript_default.isFunctionExpression(bare2)) && bare2.modifiers?.some((modifier) => modifier.kind === K7.AsyncKeyword);
       const declaredCallback = asyncArrow && describe(declared, arg, where, true);
-      const ownParameters = !asyncArrow && (typescript_default.isArrowFunction(bare) || typescript_default.isFunctionExpression(bare)) && restCallback(declared);
-      const value = asyncArrow ? env.asyncClosure(bare, locals, declaredCallback.scalar) : ownParameters ? env.closure(bare, locals, env.valueType(checker.getTypeAtLocation(bare))) : env.expression(arg, locals);
+      const ownParameters = !asyncArrow && (typescript_default.isArrowFunction(bare2) || typescript_default.isFunctionExpression(bare2)) && restCallback(declared);
+      const value = asyncArrow ? env.asyncClosure(bare2, locals, declaredCallback.scalar) : ownParameters ? env.closure(bare2, locals, env.valueType(checker.getTypeAtLocation(bare2))) : env.expression(arg, locals);
       const described = declaredCallback || boundaryOf(declared, actual, value, arg, where);
       if (described.scalar === "void") fail3(arg, `parameter ${position + 1} of ${label} is void`);
       if (described.scalar.startsWith("fn<")) {
@@ -19078,7 +19131,7 @@ function createInterop(names, env) {
     const declaration = checker.getResolvedSignature(node)?.declaration;
     return Boolean(declaration && declaration.kind !== K7.JSDocSignature && isInteropDeclaration(declaration));
   }
-  return { importStatement, valueType, expression, update, ir, isInteropDeclaration, interopName, isInteropCall };
+  return { importStatement, dynamicImport, localModule, valueType, expression, update, ir, isInteropDeclaration, interopName, isInteropCall };
 }
 
 // src/package-units.mjs
@@ -26972,20 +27025,23 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
   let program = typescript_default.createProgram({ rootNames: hostRoots(input, options), options, host });
   let source = program.getSourceFile(input);
   if (!source) throw new Error("Input TypeScript file could not be loaded: " + input);
-  const diagnostics = typescript_default.getPreEmitDiagnostics(program).filter((d) => d.category === typescript_default.DiagnosticCategory.Error);
+  const generated = [...lowered?.virtual?.keys() ?? []];
+  const outsideRoot = (diagnostic) => diagnostic.code === 6059 && generated.some((path) => typescript_default.flattenDiagnosticMessageText(diagnostic.messageText, "\n").includes(`File '${path}' is not under 'rootDir'`));
+  const errorsOf = (checked) => typescript_default.getPreEmitDiagnostics(checked).filter((d) => d.category === typescript_default.DiagnosticCategory.Error && !outsideRoot(d));
+  const diagnostics = errorsOf(program);
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic2).join("\n"));
   const linked = linkConstantImports(program, host, fail2);
   if (linked.program !== program) {
     ({ program, host } = linked);
     source = program.getSourceFile(input);
-    const errors = typescript_default.getPreEmitDiagnostics(program).filter((d) => d.category === typescript_default.DiagnosticCategory.Error);
+    const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic2).join("\n"));
   }
   const rewritten2 = rewriteClasses(program, source, host, fail2);
   if (rewritten2) {
     program = rewritten2;
     source = program.getSourceFile(input);
-    const errors = typescript_default.getPreEmitDiagnostics(program).filter((d) => d.category === typescript_default.DiagnosticCategory.Error);
+    const errors = errorsOf(program);
     if (errors.length) {
       throw new Error(errors.map((error) => formatDiagnostic2(error) + " (in the class as the compiler rewrote it for its decorators or mixins)").join("\n"));
     }
@@ -28129,6 +28185,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return typeSubst.get(type);
     }
+    if (type.flags & F2.IndexedAccess && type.objectType.flags & F2.TypeParameter && type.indexType.isStringLiteral?.()) {
+      const source2 = typeSources.get(typeSubst)?.get(type.objectType);
+      const property2 = source2 && checker.getPropertyOfType(source2, type.indexType.value);
+      return property2 ? valueType(checker.getTypeOfSymbol(property2)) : void 0;
+    }
     if (type.isUnion() && type.types.some((part) => part.flags & F2.ESSymbolLike) && type.types.some((part) => part.flags & (F2.Object | F2.NonPrimitive)) && type.types.every((part) => part.flags & (F2.ESSymbolLike | F2.NonPrimitive | F2.Undefined) || classInstance(part) || recordOf(valueType(part)))) {
       return type.types.some((part) => part.flags & F2.Undefined) ? optionalOf("weakkey") : "weakkey";
     }
@@ -29182,7 +29243,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function unsupportedSignature(type, depth) {
     const signatures = type.getCallSignatures();
-    if (signatures.length !== 1) return " (overloads)";
+    if (signatures.length !== 1) return " (overloads of different types)";
     const [signature2] = signatures;
     if (signature2.typeParameters?.length) return " (generic)";
     for (const param of signature2.parameters) {
@@ -29488,6 +29549,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   let typeSubst = /* @__PURE__ */ new Map();
   const pendingInstances = [];
+  const typeSources = /* @__PURE__ */ new WeakMap();
+  function typeSource(subst, parameter, source2) {
+    if (!typeSources.has(subst)) typeSources.set(subst, /* @__PURE__ */ new Map());
+    typeSources.get(subst).set(parameter, source2);
+  }
+  function inheritedSubst(...maps) {
+    const subst = /* @__PURE__ */ new Map();
+    for (const map of maps) {
+      for (const [parameter, type] of map ?? []) {
+        subst.set(parameter, type);
+        const source2 = typeSources.get(map)?.get(parameter);
+        if (source2) typeSource(subst, parameter, source2);
+      }
+    }
+    return subst;
+  }
   function bindTypes(declared, actual, subst) {
     const F2 = typescript_default.TypeFlags;
     if (!declared || !actual) return;
@@ -29498,6 +29575,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail2(void 0, "a type parameter is used with two different types in one call");
       }
       subst.set(declared, type);
+      typeSource(subst, declared, actual);
       return;
     }
     const strip3 = (type) => type.isUnion() ? type.types.filter((part) => !(part.flags & (F2.Undefined | F2.Null))) : [type];
@@ -29530,8 +29608,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function instantiate(fn, node) {
     const implementation = fn.declaration;
     const resolved = checker.getResolvedSignature(node);
-    const subst = new Map([...typeSubst, ...fn.subst ?? []]);
+    const subst = inheritedSubst(typeSubst, fn.subst);
     const unknownTypes = [];
+    (node.typeArguments ?? []).forEach((argument, index) => {
+      const parameter = implementation.typeParameters?.[index];
+      const source2 = checker.getTypeFromTypeNode(argument);
+      const type = parameter && valueType(source2);
+      if (!type) return;
+      subst.set(checker.getTypeAtLocation(parameter), type);
+      typeSource(subst, checker.getTypeAtLocation(parameter), source2);
+    });
     implementation.parameters.forEach((parameter, index) => {
       const declared = checker.getTypeAtLocation(parameter);
       const argument = node.arguments[index];
@@ -29563,6 +29649,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const type = checker.getTypeAtLocation(parameter);
       if (!subst.has(type)) fail2(node, "cannot infer a supported type for " + parameter.name.text);
     }
+    return instanceOf(fn, subst, unknownTypes, node);
+  }
+  function defaultInstance(fn) {
+    const implementation = fn.declaration;
+    const parameters = implementation.typeParameters ?? [];
+    if (!parameters.length || parameters.some((parameter) => !parameter.default)) return void 0;
+    const subst = inheritedSubst(typeSubst, fn.subst);
+    for (const parameter of parameters) {
+      const source2 = checker.getTypeFromTypeNode(parameter.default);
+      const type = valueType(source2);
+      if (!type) return void 0;
+      subst.set(checker.getTypeAtLocation(parameter), type);
+      typeSource(subst, checker.getTypeAtLocation(parameter), source2);
+    }
+    return instanceOf(fn, subst, [], implementation);
+  }
+  function instanceOf(fn, subst, unknownTypes, node) {
+    const implementation = fn.declaration;
     const saved = typeSubst;
     typeSubst = subst;
     let signature2;
@@ -30236,6 +30340,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return statements;
   }
   function expression(node, locals) {
+    if (typescript_default.isCallExpression(node)) awaitedResult(node);
     const member = typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node) ? stripParens3(node.expression) : node;
     if (hasImportChoices && (typescript_default.isPropertyAccessExpression(member) || typescript_default.isElementAccessExpression(member) && typescript_default.isStringLiteralLike(member.argumentExpression)) && !q(member) && !selectedMembers.has(member)) {
       const selected = selectedImport(node, member, locals);
@@ -32061,7 +32166,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: kind === "dictkeys" ? arrayOf("text") : arrayOf(dictOf(args[0].type)), ir: { kind, input: args[0].ir } };
       }
       if (typescript_default.isPropertyAccessExpression(target) && !q(target) && typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && target.name.text === "entries" && args.length === 1 && dictOf(args[0].type)) {
-        const type = valueType(checker.getTypeAtLocation(node));
+        const value = dictOf(args[0].type);
+        const type = /func</u.test(value) ? arrayOf(tupleFromFields([{ name: "_0", type: "text" }, { name: "_1", type: value }])) : valueType(checker.getTypeAtLocation(node));
         const pair2 = tupleOf(elementOf(type) ?? "");
         const strings = dictOf(args[0].type) === "text" && elementOf(elementOf(type) ?? "") === "text";
         if (!strings && (pair2?.length !== 2 || pair2[0].type !== "text" || pair2[1].type !== dictOf(args[0].type))) {
@@ -32813,24 +32919,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return params.slice(args.length).map((type) => ({ kind: "undefined", type }));
     };
-    const owned2 = funcOf(callee.type);
+    const narrowed = !funcOf(callee.type) && funcOf(definedOf(callee.type) ?? "") && !node.questionDotToken && !mayBeEmpty(typeAt(node.expression));
+    const owned2 = funcOf(callee.type) ?? (narrowed ? funcOf(definedOf(callee.type)) : void 0);
     const bindCallee = args.bindings?.length && !isPure(node.expression);
     const calleeName = bindCallee ? "__tsr_callee" + chainCount++ : void 0;
     const calleeIr = calleeName ? { kind: "variable", name: calleeName } : callee.ir;
     const prefix = calleeName ? [{ kind: "bind", name: calleeName, value: callee.ir }, ...args.bindings] : args.bindings;
     if (owned2) {
       const missing2 = fill(owned2.params);
-      const lookup = !calleeName && callee.ir.kind === "unwrap" && callee.ir.value.kind === "dictget";
+      const lookup = !calleeName && callee.ir.kind === "unwrap";
       const call2 = {
         kind: "callfunc",
         callee: lookup ? callee.ir.value : calleeIr,
-        ...lookup ? { missing: originalCalleeText(node) + " is not a function" } : {},
+        ...lookup || narrowed ? { missing: originalCalleeText(node) + " is not a function" } : {},
         args: [...args.map((arg, index) => owned2.params[index].startsWith("mut<") ? lentArgument(node, index, owned2.params[index].slice(4, -1), locals) : coerce(arg, owned2.params[index], arg.node ?? node.arguments[index])), ...missing2]
       };
       return { type: owned2.result, ir: wrapBindings(prefix, call2) };
     }
     const signature2 = fnOf(callee.type);
-    if (!signature2) fail2(node.expression, "expected a function value");
+    if (!signature2) fail2(node.expression, "expected a function value, got " + callee.type);
     const closureLocal = typescript_default.isIdentifier(stripParens3(node.expression)) && locals.get(referenced(stripParens3(node.expression)));
     const lifted = closureLocal?.closure && liftedParams.get(closureLocal.closure);
     if (lifted) {
@@ -34015,8 +34122,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const closureStack = [];
   let closureRegions = [];
   function functionType(type) {
-    const [signature2] = type.getCallSignatures();
-    if (type.getCallSignatures().length !== 1 || signature2.typeParameters?.length || signature2.thisParameter) return void 0;
+    const signatures = type.getCallSignatures();
+    if (!signatures.length) return void 0;
+    const types = signatures.map(signatureType);
+    return types.every((lowered) => lowered && lowered === types[0]) ? types[0] : void 0;
+  }
+  function signatureType(signature2) {
+    if (signature2.typeParameters?.length || signature2.thisParameter) return void 0;
     const params = [];
     const slots = mutSlots.get(signature2.declaration);
     for (const [index, param] of signature2.parameters.entries()) {
@@ -34037,9 +34149,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       params.push(slots?.has(index) && (isCollection(value) || value === "bytes") ? `mut<${value === "bytes" ? "typed<u8>" : value}>` : value);
     }
     const returned2 = checker.getReturnTypeOfSignature(signature2);
-    const result = returned2.flags & typescript_default.TypeFlags.Void ? "void" : toFunc(ownedType(returned2));
+    const result = returned2.flags & typescript_default.TypeFlags.Void ? "void" : awaitableResult(returned2) ?? toFunc(ownedType(returned2));
     if (!result || hasFn(result) || result === "bytes" || result === "dataview") return void 0;
     return `fn<${[result, ...params].join(";")}>`;
+  }
+  function awaitableResult(type) {
+    if (!type.isUnion?.() || valueType(type)) return void 0;
+    const pending = type.types.filter(promises.isPromiseType);
+    const values = type.types.filter((part) => !promises.isPromiseType(part));
+    if (pending.length !== 1 || !values.length) return void 0;
+    const [settled] = checker.getTypeArguments(pending[0]);
+    const members = settled?.isUnion() ? settled.types : [settled];
+    if (members.length !== values.length || !values.every((part) => members.includes(part))) return void 0;
+    return promises.valueType(pending[0]);
+  }
+  function awaitedResult(node) {
+    const signature2 = checker.getResolvedSignature(node);
+    if (!signature2 || !awaitableResult(checker.getReturnTypeOfSignature(signature2))) return;
+    const outer = (use2) => {
+      while (typescript_default.isParenthesizedExpression(use2.parent) || typescript_default.isNonNullExpression(use2.parent)) use2 = use2.parent;
+      return use2;
+    };
+    const use = outer(node);
+    const promiseCall = (call, methods) => typescript_default.isCallExpression(call) && typescript_default.isPropertyAccessExpression(call.expression) && typescript_default.isIdentifier(call.expression.expression) && call.expression.expression.text === "Promise" && methods.includes(call.expression.name.text) && call.arguments.length === 1;
+    const settled = typescript_default.isAwaitExpression(use.parent) || promiseCall(use.parent, ["resolve"]) && use.parent.arguments[0] === use || typescript_default.isArrayLiteralExpression(use.parent) && promiseCall(outer(use.parent).parent, ["race", "all", "allSettled", "any"]);
+    if (!settled) fail2(node, "a call whose result is a value or a promise of it must be awaited directly");
   }
   function functionDefault(node, type, locals) {
     const initializer = stripParens3(node);
@@ -37838,6 +37972,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return tuplePattern(decl.name, value, false, locals, importGroups.get(decl));
       }
       if (!mutable && namespaceAlias(decl)) return [];
+      const jsModule = !mutable && interop.localModule(decl);
+      if (jsModule) {
+        if (!jsModule.awaited) return [];
+        const load2 = { kind: "dynamicimport", module: modules.size + jsModule.entry, loaded: false, height: 0 };
+        return [{ kind: "expr", value: { kind: "await", value: load2, fresh: false } }];
+      }
       if (!mutable && promises.defineThenable(decl)) return [];
       const capability = !mutable && promises.withResolvers(decl, locals);
       if (capability) return capability;
@@ -42956,6 +43096,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
   }
+  const exportedModule = checker.getSymbolAtLocation(source);
+  for (const element of exportedModule ? checker.getExportsOfModule(exportedModule) : []) {
+    const fn = funcs.get(canonical(element) ?? element);
+    if (fn?.generic && !fn.exportedInstance) fn.exportedInstance = defaultInstance(fn);
+  }
   while (pendingInstances.length || pendingDispatch.length || pendingClasses.length) {
     while (pendingClasses.length) emitClass(pendingClasses.shift());
     while (pendingInstances.length) emitCallable(pendingInstances.shift());
@@ -42996,13 +43141,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       } else if (variable) {
         emitConstant(name, variable, true);
-      } else if (fn?.generic) {
+      } else if (fn?.generic && !fn.exportedInstance) {
       } else if (fn) {
-        const args = fn.params.map((_, index) => "__tsr_m_arg" + index);
-        const signature2 = fn.params.map((type, index) => ({ name: args[index], type }));
-        emitFunction(name, signature2, fn.result, [{ kind: "return", value: {
+        const callable = fn.generic ? fn.exportedInstance : fn;
+        const args = callable.params.map((_, index) => "__tsr_m_arg" + index);
+        const signature2 = callable.params.map((type, index) => ({ name: args[index], type }));
+        emitFunction(name, signature2, callable.result, [{ kind: "return", value: {
           kind: "call",
-          name: fn.name,
+          name: callable.name,
           args: args.map((arg) => ({ kind: "variable", name: arg }))
         } }], true);
       } else {

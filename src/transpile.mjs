@@ -326,13 +326,20 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   let program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
   let source = program.getSourceFile(input);
   if (!source) throw new Error('Input TypeScript file could not be loaded: ' + input);
-  const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
+  // The typed modules of a JavaScript package compiled from source live in the package, which
+  // need not be under the project's `rootDir` (no output is emitted for them).
+  const generated = [...(lowered?.virtual?.keys() ?? [])];
+  const outsideRoot = diagnostic => diagnostic.code === 6059
+    && generated.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
+  const errorsOf = checked => ts.getPreEmitDiagnostics(checked)
+    .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
+  const diagnostics = errorsOf(program);
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
   const linked = linkConstantImports(program, host, fail);
   if (linked.program !== program) {
     ({ program, host } = linked);
     source = program.getSourceFile(input);
-    const errors = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
+    const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
   }
   // Decorated classes, `accessor` fields and mixins are written another way first (see
@@ -341,7 +348,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   if (rewritten) {
     program = rewritten;
     source = program.getSourceFile(input);
-    const errors = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
+    const errors = errorsOf(program);
     if (errors.length) {
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
@@ -1551,6 +1558,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return constraint && constraint !== type ? valueType(constraint) : undefined;
       }
       return typeSubst.get(type);
+    }
+    // `F['kind']` of a substituted type parameter: that property of the type it stands for.
+    if (type.flags & F.IndexedAccess && type.objectType.flags & F.TypeParameter && type.indexType.isStringLiteral?.()) {
+      const source = typeSources.get(typeSubst)?.get(type.objectType);
+      const property = source && checker.getPropertyOfType(source, type.indexType.value);
+      return property ? valueType(checker.getTypeOfSymbol(property)) : undefined;
     }
     // WeakKey includes object, which by itself would select a dynamic value.
     if (type.isUnion() && type.types.some(part => part.flags & F.ESSymbolLike)
@@ -2822,7 +2835,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Why a function type has no compiler type: its first parameter or result without one.
   function unsupportedSignature(type, depth) {
     const signatures = type.getCallSignatures();
-    if (signatures.length !== 1) return ' (overloads)';
+    if (signatures.length !== 1) return ' (overloads of different types)';
     const [signature] = signatures;
     if (signature.typeParameters?.length) return ' (generic)';
     for (const param of signature.parameters) {
@@ -3216,6 +3229,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Type parameter -> Rust value type, while lowering one instance of a generic function.
   let typeSubst = new Map();
   const pendingInstances = [];
+  // A substitution's type parameters -> the TypeScript types they stand for.
+  const typeSources = new WeakMap();
+  function typeSource(subst, parameter, source) {
+    if (!typeSources.has(subst)) typeSources.set(subst, new Map());
+    typeSources.get(subst).set(parameter, source);
+  }
+
+  function inheritedSubst(...maps) {
+    const subst = new Map();
+    for (const map of maps) {
+      for (const [parameter, type] of map ?? []) {
+        subst.set(parameter, type);
+        const source = typeSources.get(map)?.get(parameter);
+        if (source) typeSource(subst, parameter, source);
+      }
+    }
+    return subst;
+  }
+
   function bindTypes(declared, actual, subst) {
     const F = ts.TypeFlags;
     if (!declared || !actual) return;
@@ -3226,6 +3258,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(undefined, 'a type parameter is used with two different types in one call');
       }
       subst.set(declared, type);
+      typeSource(subst, declared, actual);
       return;
     }
     const strip = type => type.isUnion() ? type.types.filter(part => !(part.flags & (F.Undefined | F.Null))) : [type];
@@ -3261,8 +3294,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function instantiate(fn, node) {
     const implementation = fn.declaration;
     const resolved = checker.getResolvedSignature(node);
-    const subst = new Map([...typeSubst, ...(fn.subst ?? [])]);
+    const subst = inheritedSubst(typeSubst, fn.subst);
     const unknownTypes = [];
+    // Explicit type arguments (`route<Item>(...)`) bind their parameters first.
+    (node.typeArguments ?? []).forEach((argument, index) => {
+      const parameter = implementation.typeParameters?.[index];
+      const source = checker.getTypeFromTypeNode(argument);
+      const type = parameter && valueType(source);
+      if (!type) return;
+      subst.set(checker.getTypeAtLocation(parameter), type);
+      typeSource(subst, checker.getTypeAtLocation(parameter), source);
+    });
     implementation.parameters.forEach((parameter, index) => {
       const declared = checker.getTypeAtLocation(parameter);
       const argument = node.arguments[index];
@@ -3298,6 +3340,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const type = checker.getTypeAtLocation(parameter);
       if (!subst.has(type)) fail(node, 'cannot infer a supported type for ' + parameter.name.text);
     }
+    return instanceOf(fn, subst, unknownTypes, node);
+  }
+
+  // An exported generic function whose type parameters all have defaults
+  // (`<F extends File = File>`) is exported as its instance at the defaults; others have no single
+  // Rust signature and are compiled per use.
+  function defaultInstance(fn) {
+    const implementation = fn.declaration;
+    const parameters = implementation.typeParameters ?? [];
+    if (!parameters.length || parameters.some(parameter => !parameter.default)) return undefined;
+    const subst = inheritedSubst(typeSubst, fn.subst);
+    for (const parameter of parameters) {
+      const source = checker.getTypeFromTypeNode(parameter.default);
+      const type = valueType(source);
+      if (!type) return undefined;
+      subst.set(checker.getTypeAtLocation(parameter), type);
+      typeSource(subst, checker.getTypeAtLocation(parameter), source);
+    }
+    return instanceOf(fn, subst, [], implementation);
+  }
+
+  function instanceOf(fn, subst, unknownTypes, node) {
+    const implementation = fn.declaration;
     const saved = typeSubst;
     typeSubst = subst;
     let signature;
@@ -4061,6 +4126,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // A dynamically typed value is read as the static type TypeScript narrowed it to here.
   function expression(node, locals) {
+    if (ts.isCallExpression(node)) awaitedResult(node);
     const member = ts.isCallExpression(node) || ts.isNewExpression(node) ? stripParens(node.expression) : node;
     if (hasImportChoices && (ts.isPropertyAccessExpression(member)
         || ts.isElementAccessExpression(member) && ts.isStringLiteralLike(member.argumentExpression))
@@ -6138,8 +6204,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression) && target.name.text === 'entries'
           && args.length === 1 && dictOf(args[0].type)) {
-        // `[key, value]` pairs in property order.
-        const type = valueType(checker.getTypeAtLocation(node));
+        // `[key, value]` pairs in property order. (Pairs of function values are typed from the
+        // dictionary, as the checker's tuple holds borrowed function types.)
+        const value = dictOf(args[0].type);
+        const type = /func</u.test(value) ? arrayOf(tupleFromFields([{ name: '_0', type: 'text' }, { name: '_1', type: value }]))
+          : valueType(checker.getTypeAtLocation(node));
         const pair = tupleOf(elementOf(type) ?? '');
         // (Pairs of strings are arrays of two strings.)
         const strings = dictOf(args[0].type) === 'text' && elementOf(elementOf(type) ?? '') === 'text';
@@ -6961,23 +7030,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return params.slice(args.length).map(type => ({ kind: 'undefined', type }));
     };
-    const owned = funcOf(callee.type);
+    // An optional function value TypeScript narrowed to a function (`if (o.f) o.f(x)`): if it
+    // has become undefined since, the call throws a TypeError, as in JavaScript.
+    const narrowed = !funcOf(callee.type) && funcOf(definedOf(callee.type) ?? '') && !node.questionDotToken
+      && !mayBeEmpty(typeAt(node.expression));
+    const owned = funcOf(callee.type) ?? (narrowed ? funcOf(definedOf(callee.type)) : undefined);
     const bindCallee = args.bindings?.length && !isPure(node.expression);
     const calleeName = bindCallee ? '__tsr_callee' + chainCount++ : undefined;
     const calleeIr = calleeName ? { kind: 'variable', name: calleeName } : callee.ir;
     const prefix = calleeName ? [{ kind: 'bind', name: calleeName, value: callee.ir }, ...args.bindings] : args.bindings;
     if (owned) {
       const missing = fill(owned.params);
-      const lookup = !calleeName && callee.ir.kind === 'unwrap' && callee.ir.value.kind === 'dictget';
+      // A function value read as defined (narrowed, or asserted with `!`) that is undefined when
+      // called throws a TypeError, as in JavaScript.
+      const lookup = !calleeName && callee.ir.kind === 'unwrap';
       const call = { kind: 'callfunc', callee: lookup ? callee.ir.value : calleeIr,
-        ...(lookup ? { missing: originalCalleeText(node) + ' is not a function' } : {}),
+        ...(lookup || narrowed ? { missing: originalCalleeText(node) + ' is not a function' } : {}),
         args: [...args.map((arg, index) => owned.params[index].startsWith('mut<')
           ? lentArgument(node, index, owned.params[index].slice(4, -1), locals)
           : coerce(arg, owned.params[index], arg.node ?? node.arguments[index])), ...missing] };
       return { type: owned.result, ir: wrapBindings(prefix, call) };
     }
     const signature = fnOf(callee.type);
-    if (!signature) fail(node.expression, 'expected a function value');
+    if (!signature) fail(node.expression, 'expected a function value, got ' + callee.type);
     // A local closure taking lifted locals (see liftedCaptures): this call lends them first.
     const closureLocal = ts.isIdentifier(stripParens(node.expression)) && locals.get(referenced(stripParens(node.expression)));
     const lifted = closureLocal?.closure && liftedParams.get(closureLocal.closure);
@@ -8312,9 +8387,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Local closures still callable at a source range: [{ start, end, reads }] of the current function.
   let closureRegions = [];
 
+  // A function type's compiler type. Several call signatures that lower alike are one type (the
+  // DOM library's and the Node.js declarations' `typeof fetch`).
   function functionType(type) {
-    const [signature] = type.getCallSignatures();
-    if (type.getCallSignatures().length !== 1 || signature.typeParameters?.length || signature.thisParameter) return undefined;
+    const signatures = type.getCallSignatures();
+    if (!signatures.length) return undefined;
+    const types = signatures.map(signatureType);
+    return types.every(lowered => lowered && lowered === types[0]) ? types[0] : undefined;
+  }
+
+  function signatureType(signature) {
+    if (signature.typeParameters?.length || signature.thisParameter) return undefined;
     const params = [];
     const slots = mutSlots.get(signature.declaration);
     for (const [index, param] of signature.parameters.entries()) {
@@ -8342,9 +8425,46 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       params.push(slots?.has(index) && (isCollection(value) || value === 'bytes') ? `mut<${value === 'bytes' ? 'typed<u8>' : value}>` : value);
     }
     const returned = checker.getReturnTypeOfSignature(signature);
-    const result = returned.flags & ts.TypeFlags.Void ? 'void' : toFunc(ownedType(returned));
+    const result = returned.flags & ts.TypeFlags.Void ? 'void' : awaitableResult(returned) ?? toFunc(ownedType(returned));
     if (!result || hasFn(result) || result === 'bytes' || result === 'dataview') return undefined;
     return `fn<${[result, ...params].join(';')}>`;
+  }
+
+  // A function result of a value or a promise of it (`boolean | Promise<boolean>`): a promise,
+  // resolved at once with a value the function returns. Calls await it directly (see
+  // `awaitedResult`), where both take one job.
+  function awaitableResult(type) {
+    // (A union the compiler holds as it is, such as `Item | Promise<Item>`, keeps that type.)
+    if (!type.isUnion?.() || valueType(type)) return undefined;
+    const pending = type.types.filter(promises.isPromiseType);
+    const values = type.types.filter(part => !promises.isPromiseType(part));
+    if (pending.length !== 1 || !values.length) return undefined;
+    // TypeScript flattens the union: `R | Promise<R>` with `R = A | B` is `A | B | Promise<R>`.
+    const [settled] = checker.getTypeArguments(pending[0]);
+    const members = settled?.isUnion() ? settled.types : [settled];
+    if (members.length !== values.length || !values.every(part => members.includes(part))) return undefined;
+    return promises.valueType(pending[0]);
+  }
+
+  // A call whose result is a value or a promise of it is settled where it is made: awaited, or
+  // given to `Promise.resolve` or as an item to `Promise.race`, `all`, `allSettled` or `any`.
+  // There a value and the fulfilled promise holding it take the same jobs; elsewhere they do not
+  // (an async function returning a promise adopts it two jobs later).
+  function awaitedResult(node) {
+    const signature = checker.getResolvedSignature(node);
+    if (!signature || !awaitableResult(checker.getReturnTypeOfSignature(signature))) return;
+    const outer = use => {
+      while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+      return use;
+    };
+    const use = outer(node);
+    const promiseCall = (call, methods) => ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
+      && ts.isIdentifier(call.expression.expression) && call.expression.expression.text === 'Promise'
+      && methods.includes(call.expression.name.text) && call.arguments.length === 1;
+    const settled = ts.isAwaitExpression(use.parent)
+      || promiseCall(use.parent, ['resolve']) && use.parent.arguments[0] === use
+      || ts.isArrayLiteralExpression(use.parent) && promiseCall(outer(use.parent).parent, ['race', 'all', 'allSettled', 'any']);
+    if (!settled) fail(node, 'a call whose result is a value or a promise of it must be awaited directly');
   }
 
   // Wrap numeric Math defaults in a closure matching the parameter's signature.
@@ -12530,6 +12650,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return tuplePattern(decl.name, value, false, locals, importGroups.get(decl));
       }
       if (!mutable && namespaceAlias(decl)) return [];
+      // A local naming a module kept as JavaScript has no value of its own; its members are
+      // read through the package engine. `await import(...)` still waits one job.
+      const jsModule = !mutable && interop.localModule(decl);
+      if (jsModule) {
+        if (!jsModule.awaited) return [];
+        // Loaded as Node loads a CommonJS module (`height` 0); one load state per package.
+        const load = { kind: 'dynamicimport', module: modules.size + jsModule.entry, loaded: false, height: 0 };
+        return [{ kind: 'expr', value: { kind: 'await', value: load, fresh: false } }];
+      }
       if (!mutable && promises.defineThenable(decl)) return [];
       const capability = !mutable && promises.withResolvers(decl, locals);
       if (capability) return capability;
@@ -18114,6 +18243,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
   }
+  // Exported generics with defaults for all their type parameters (see defaultInstance).
+  const exportedModule = checker.getSymbolAtLocation(source);
+  for (const element of exportedModule ? checker.getExportsOfModule(exportedModule) : []) {
+    const fn = funcs.get(canonical(element) ?? element);
+    if (fn?.generic && !fn.exportedInstance) fn.exportedInstance = defaultInstance(fn);
+  }
   // Instances of generic functions, including those other instances call.
   while (pendingInstances.length || pendingDispatch.length || pendingClasses.length) {
     while (pendingClasses.length) emitClass(pendingClasses.shift());
@@ -18152,12 +18287,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       } else if (variable) {
         emitConstant(name, variable, true);
-      } else if (fn?.generic) {
+      } else if (fn?.generic && !fn.exportedInstance) {
         // Compiled per use: an exported generic has no single Rust signature.
       } else if (fn) {
-        const args = fn.params.map((_, index) => '__tsr_m_arg' + index);
-        const signature = fn.params.map((type, index) => ({ name: args[index], type }));
-        emitFunction(name, signature, fn.result, [{ kind: 'return', value: { kind: 'call', name: fn.name,
+        const callable = fn.generic ? fn.exportedInstance : fn;
+        const args = callable.params.map((_, index) => '__tsr_m_arg' + index);
+        const signature = callable.params.map((type, index) => ({ name: args[index], type }));
+        emitFunction(name, signature, callable.result, [{ kind: 'return', value: { kind: 'call', name: callable.name,
           args: args.map(arg => ({ kind: 'variable', name: arg })) } }], true);
       } else {
         fail(element.declarations?.[0] ?? source, 'value export does not resolve to a supported scalar declaration: ' + name);

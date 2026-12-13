@@ -105,6 +105,17 @@ export function requireCalls(source) {
 
 // A package's manifest, found from `fromDirectory` as Node does (`node_modules` of each
 // ancestor directory), without leaving `projectRoot`: { folder, data }.
+// Where a package's own dependencies are looked up. A package the project links from outside
+// its root (a workspace or bun store link: `node_modules/.bun/a@1/node_modules/a`) finds them
+// as Node does from its real location, within the install tree it lives in: the directory
+// holding its outermost `node_modules`.
+function dependencyScope(folder, bound) {
+  if (!bound || insideDirectory(realpathSync.native(bound), folder)) return bound;
+  const parts = folder.split(/[\\/]/u);
+  const at = parts.indexOf('node_modules');
+  return at > 0 ? parts.slice(0, at).join(sep) : folder;
+}
+
 function locatePackage(name, fromDirectory, projectRoot, describe) {
   // Package files already use canonical paths. Normalize the search paths the
   // same way so Windows short names and directory aliases share one boundary.
@@ -208,7 +219,7 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
             found = locatePackage(spec.name, dirname(file), projectRoot, 'package is not installed');
             within = projectRoot;
           }
-        } else found = locatePackage(spec.name, dirname(file), bound, 'package is not installed');
+        } else found = locatePackage(spec.name, dirname(file), dependencyScope(home, bound), 'package is not installed');
       } catch (error) {
         const what = mapped ? `the Node.js built-in ${builtin} (compiled from the package ${mapped}, see --builtin-package)` : `package dependency ${call.specifier}`;
         throw new Error(`${at()}: ${what} cannot be compiled: ${error.message}`);

@@ -453,12 +453,16 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     }
     const link = specifier => {
       if (interop?.interopName(specifier.text)) {
-        fail(call, 'import() of a package kept as JavaScript is unsupported (its loading runs in the package engine); import it statically');
+        interop.dynamicImport(call);
+        return undefined;
       }
       visitDependency(specifier, call, false, true);
       return { target: dependencies.get(specifier), specifier, symbol: checker.getSymbolAtLocation(specifier) };
     };
-    if (ts.isStringLiteralLike(argument)) {
+    if (ts.isStringLiteralLike(argument) && interop?.interopName(argument.text)) {
+      // Kept as JavaScript: the package's module, named by a local (see interop.localModule).
+      link(argument);
+    } else if (ts.isStringLiteralLike(argument)) {
       const commonJs = dynamicUse(call);
       dynamicImports.set(call, { ...link(argument), commonJs });
     } else {
@@ -469,6 +473,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       const choices = paths.map(path => {
         const literal = types?.find(type => ts.isImportTypeNode(type) && type.argument.literal?.text === path)?.argument.literal;
         if (!literal) fail(argument, 'could not link dynamic import alternative ' + path);
+        if (interop?.interopName(literal.text)) fail(argument, 'import() of a package kept as JavaScript takes its name alone');
         const choice = link(literal);
         if (choice.symbol?.exports?.has('export=')) fail(argument, 'dynamic import alternatives require ES modules');
         checkThen(call, checker.getExportsOfModule(choice.symbol));

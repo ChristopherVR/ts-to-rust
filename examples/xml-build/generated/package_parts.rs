@@ -2493,7 +2493,7 @@ fn __tsr_m2_u_insert_before(parent: &Node, node: &Node, child: ::core::option::O
     __tsr_m2_assert_pre_insertion_validity1to5(parent, node, child.clone())?;
     if (parent.with(|o| *o.ref_node_type()) == ::core::option::Option::Some(NODE_DOCUMENT_NODE.with(|v| *v))) && parent.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
         if (_in_document_assertion.clone()).is_some() {
-            { let __tsr_callee = _in_document_assertion.clone().expect("value is not undefined"); (__tsr_callee.0)(parent, node, ::core::option::Option::Some(child.clone()))? };
+            { let __tsr_callee = _in_document_assertion.clone(); { let __tsr_inputs = (parent,node,::core::option::Option::Some(child.clone()),); match __tsr_callee { ::core::option::Option::Some(__tsr_handler) => (__tsr_handler.0)(__tsr_inputs.0, __tsr_inputs.1, __tsr_inputs.2), ::core::option::Option::None => ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", "(_inDocumentAssertion || assertPreInsertionValidityInDocument) is not a function".encode_utf16().collect())) } }? };
         } else {
             __tsr_m2_assert_pre_insertion_validity_in_document(parent, node, ::core::option::Option::Some(child.clone()))?;
         }

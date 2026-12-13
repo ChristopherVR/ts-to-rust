@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { matchesNode, runRust, success, workspace } from './support/interop.mjs';
 
@@ -41,6 +42,44 @@ basics: 3 Hello, Ann. Hello, Bo! 1.0.0
 empties: B null 42 true
 records: 1.5,2 a-b none a-b|(none)|c
 `);
+});
+
+// As upstream's TIFF decoder loads utif: a CommonJS package imported with import() and its
+// module chosen as Node.js gives it (`default` is `module.exports`).
+test('import() of a package kept as JavaScript', async t => {
+  await matchesNode(t, ['counter-kit'], ['counter-kit'], `
+export async function dynamic(): Promise<string> {
+  const imported = await import('counter-kit');
+  const kit = ('default' in imported ? imported.default : imported) as typeof import('counter-kit');
+  return String(kit.add(2, 3)) + ' ' + kit.greet('Cy') + ' ' + kit.range(3).join(',') + ' ' + kit.VERSION;
+}
+`, `dynamic: 5 Hello, Cy. 0,1,4 1.0.0
+`);
+});
+
+// The jobs each import() takes, as Node.js running the program as an ES module (a bundle turns
+// import() into a require two jobs later): 11 for the first import of a CommonJS module, 8 after.
+test('import() of a package kept as JavaScript takes the jobs Node takes', async t => {
+  const space = workspace(t, ['counter-kit']);
+  const body = `
+  const ticks: number[] = [];
+  let chain: Promise<void> = Promise.resolve();
+  for (let i = 0; i < 40; i++) chain = chain.then(() => { ticks.push(i); });
+  const first = await import('counter-kit');
+  const atFirst = ticks.length;
+  const second = await import('counter-kit');
+  const atSecond = ticks.length;
+  await chain;
+  const kit = ('default' in second ? second.default : second) as typeof import('counter-kit');
+  const same = ('default' in first ? first.default : first) as typeof import('counter-kit');
+  return String(atFirst) + ' ' + String(atSecond - atFirst) + ' ' + String(kit.add(1, same.add(1, 1)));`;
+  space.write('entry.ts', `export async function jobs(): Promise<string> {${body}\n}\n`);
+  space.write('node.mjs', `async function jobs() {${body.replace(/ as typeof import\('counter-kit'\)/gu, '')
+    .replace(/: (number\[\]|Promise<void>)/gu, '')}\n}\nconsole.log('jobs: ' + await jobs());\n`);
+  const node = success(spawnSync(process.execPath, ['node.mjs'], { cwd: space.root, encoding: 'utf8' }));
+  assert.equal(node.replace(/\r\n/gu, '\n'), 'jobs: 11 8 3\n');
+  success(space.compile(['counter-kit']));
+  assert.equal(success(runRust(space.read('generated.rs'), ['jobs'])).replace(/\r\n/gu, '\n'), node.replace(/\r\n/gu, '\n'));
 });
 
 test('classes with state, static members and handle identity', async t => {

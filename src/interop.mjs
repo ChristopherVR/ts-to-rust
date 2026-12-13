@@ -258,12 +258,69 @@ export function createInterop(names, env) {
     return true;
   }
 
+  // `import('pkg')` of a selected package, seen while discovering modules: the package loads
+  // with the others kept as JavaScript, and the import resolves to its module.
+  function dynamicImport(call) {
+    const specifier = call.arguments[0];
+    if (call.arguments.length !== 1 || !ts.isStringLiteralLike(specifier)) fail(call, 'import() of an interop package takes its name');
+    const name = interopName(specifier.text);
+    noteDirectory(name, call.getSourceFile().fileName);
+    const index = bundle.entry(specifier.text, call.getSourceFile().fileName);
+    entryModules[index] ??= checker.getSymbolAtLocation(specifier);
+    // Node settles the first import() of a CommonJS module after 11 jobs and later ones after
+    // 8 (see docs/modules/resolution.md); an ES module's count depends on its import graph.
+    const file = bundle.entries[index].file;
+    if ([...bundle.files.values()].find(record => record.id === file)?.format !== 'commonjs') {
+      fail(call, 'import() of a package kept as JavaScript needs a CommonJS package');
+    }
+  }
+
+  const bare = node => {
+    for (;;) {
+      node = env.stripParens(node);
+      if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
+      else return node;
+    }
+  };
+  // A const local naming an interop package's module, for its members (see `importBinding`):
+  // `const m = await import('pkg')`, or the module's default export chosen as Node.js gives a
+  // CommonJS package's (`'default' in m ? m.default : m`). `awaited` marks the first, whose
+  // `await` still suspends.
+  function localModule(declaration) {
+    if (!ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer
+        || !(declaration.parent.flags & ts.NodeFlags.Const)) return undefined;
+    const value = bare(declaration.initializer);
+    if (ts.isAwaitExpression(value)) {
+      const call = bare(value.expression);
+      if (!ts.isCallExpression(call) || call.expression.kind !== K.ImportKeyword || !ts.isStringLiteralLike(call.arguments[0])
+          || !interopName(call.arguments[0].text)) return undefined;
+      const specifier = call.arguments[0].text;
+      return { entry: bundle.entry(specifier, call.getSourceFile().fileName), path: [], namespace: true, label: specifier, awaited: true };
+    }
+    if (!ts.isConditionalExpression(value)) return undefined;
+    const test = bare(value.condition);
+    const module = node => {
+      const symbol = ts.isIdentifier(node) && checker.getSymbolAtLocation(node);
+      const found = symbol?.declarations?.length === 1 && localModule(symbol.declarations[0]);
+      return found && found.path.length === 0 ? { symbol, found } : undefined;
+    };
+    const tested = ts.isBinaryExpression(test) && test.operatorToken.kind === K.InKeyword && ts.isStringLiteralLike(test.left)
+      && test.left.text === 'default' && module(bare(test.right));
+    const chosen = bare(value.whenTrue);
+    const other = module(bare(value.whenFalse));
+    if (!tested || !other || other.symbol !== tested.symbol || !ts.isPropertyAccessExpression(chosen) || chosen.name.text !== 'default'
+        || module(bare(chosen.expression))?.symbol !== tested.symbol) return undefined;
+    return { ...tested.found, path: ['default'], awaited: false };
+  }
+
   // The export path an identifier imported from an interop package names.
   function importBinding(node) {
     if (!ts.isIdentifier(node)) return undefined;
     const symbol = checker.getSymbolAtLocation(node);
     const declaration = symbol?.declarations?.[0];
     if (!declaration) return undefined;
+    const local = localModule(declaration);
+    if (local) return { entry: local.entry, path: local.path, namespace: true, label: local.label };
     let path;
     let statement;
     if (ts.isImportSpecifier(declaration)) {
@@ -952,5 +1009,5 @@ export function createInterop(names, env) {
     return Boolean(declaration && declaration.kind !== K.JSDocSignature && isInteropDeclaration(declaration));
   }
 
-  return { importStatement, valueType, expression, update, ir, isInteropDeclaration, interopName, isInteropCall };
+  return { importStatement, dynamicImport, localModule, valueType, expression, update, ir, isInteropDeclaration, interopName, isInteropCall };
 }

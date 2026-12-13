@@ -46,7 +46,8 @@ Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow co
 - Generic functions and functions with `unknown` or `object` parameters (`object | undefined` too) are compiled once per distinct set of argument types used in the module; an `object` parameter takes the argument's type when it is a class instance or a record with identity, and a dynamic value otherwise. Calls may give explicit type arguments (`brand<Twips>(n)`).
 - A branded primitive (`number & { readonly [brand]: 'twips' }`, with no methods in the object part) is the primitive itself, and ambient `declare const` statements (such as a `unique symbol` brand key) are skipped: they have no run-time value.
 - `typeof` tests on such parameters, and conditions that fold to constants, remove dead branches.
-- Exported generic functions are not exposed.
+- An exported generic function whose type parameters all have defaults (`<F extends File = File>`) is exposed as its instance at the defaults. Other exported generic functions are not exposed.
+- An indexed access on a type parameter (`kind: F['kind']`) takes that property's type in the type the parameter stands for.
 
 ## Function values
 
@@ -94,6 +95,12 @@ function caller(n: number) {
 ```
 
 An arrow returned by an instance method or getter can also capture the instance through `this`. When a class implements a callable interface property with a field or getter, the interface reads it on each access. Saving or destructuring the function keeps the value selected by that read. An implementation may ignore trailing arguments. Callers still evaluate them in order.
+
+A function type returning a value or a promise of it (`(file: File) => boolean | Promise<boolean>`) is a function returning a promise. A plain value is returned as a promise already fulfilled with it. A call of such a function must be awaited, or passed to `Promise.resolve` or as an item to `Promise.race`, `all`, `allSettled` or `any`, where a value and a fulfilled promise take the same jobs. Returning the call from an async function fails at compile time, because Node adopts a returned promise two jobs later than a value.
+
+A function type with several call signatures is supported when every signature has the same compiler type. For example, `typeof fetch` with both the DOM and Node.js declarations is one function type.
+
+An optional function field narrowed by a check (`if (options.label) options.label(x)`) is called directly. If something cleared it after the check, the call raises a catchable `TypeError` (`options.label is not a function`), as in JavaScript. `Object.entries` of a dictionary of function values gives `[key, function]` pairs.
 
 Arrows, function expressions and module functions become owned values when stored or returned; `a || b` and `c ? f : g` of function values are owned when either side is. An owned value is lent to a function-typed parameter (`twice(q.assign, 1)` wraps it in a closure), called as `this.assign(x)`, `f(x)`, `f?.(x)` or `(f || g)(x)`, and `typeof f === 'function'` tests whether an optional one is set.
 
