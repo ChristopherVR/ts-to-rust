@@ -6292,3 +6292,57 @@ export function main(): string {
 }
 `, ['--compile-package', 'sentinel']);
 });
+
+test('JS package initialization evaluates deterministic Date constants and rejects non-deterministic Date calls', async t => {
+  await matchesNode(t, [{ calendar: {
+    'package.json': JSON.stringify({ name: 'calendar', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export declare const EPOCH_MS: number;
+      export declare const PARSED_MS: number;
+      export declare const ISO_LABEL: string;
+      export declare const UTC_LABEL: string;
+      export declare function summary(offsetMs: number): string;
+    `,
+    'index.js': `
+      'use strict';
+      var base = new Date(Date.UTC(2024, 2, 10, 7, 30, 0, 0));
+      var shifted = new Date(base);
+      shifted.setUTCDate(shifted.getUTCDate() + 1);
+      var parsed = new Date('2024-03-10T07:30:00Z');
+      var EPOCH_MS = base.getTime();
+      var PARSED_MS = Date.parse('2024-03-10');
+      var ISO_LABEL = shifted.toISOString();
+      var UTC_LABEL = base.toUTCString();
+      var IS_DATE = base instanceof Date && parsed.getTime() === EPOCH_MS;
+      exports.EPOCH_MS = EPOCH_MS;
+      exports.PARSED_MS = PARSED_MS;
+      exports.ISO_LABEL = ISO_LABEL;
+      exports.UTC_LABEL = UTC_LABEL;
+      exports.summary = function (offsetMs) {
+        return String(EPOCH_MS + offsetMs) + '|' + String(PARSED_MS) + '|' + ISO_LABEL + '|' + UTC_LABEL + '|' + String(IS_DATE);
+      };
+    `,
+  } }], `
+    import { EPOCH_MS, PARSED_MS, ISO_LABEL, UTC_LABEL, summary } from 'calendar';
+    export function main(): string {
+      return [String(EPOCH_MS), String(PARSED_MS), ISO_LABEL, UTC_LABEL, summary(500)].join('::');
+    }
+  `, ['--compile-package', 'calendar']);
+
+  for (const [label, body, dts] of [
+    ['Date.now', 'exports.stamp = Date.now();', 'export declare const stamp: number;\n'],
+    ['new Date()', 'exports.stamp = new Date().getTime();', 'export declare const stamp: number;\n'],
+    ['local Date.parse', "exports.stamp = Date.parse('2024-03-10T02:30');", 'export declare const stamp: number;\n'],
+    ['local getter', 'exports.stamp = new Date(0).getHours();', 'export declare const stamp: number;\n'],
+    ['raw Date export', 'exports.stamp = new Date(0);', 'export declare const stamp: Date;\n'],
+  ]) {
+    const project = workspace(t, [{ 'bad-date': {
+      'package.json': JSON.stringify({ name: 'bad-date', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': dts,
+      'index.js': `'use strict';\n${body}\n`,
+    } }]);
+    project.write('entry.ts', "import { stamp } from 'bad-date';\nexport function main(): string { return String(stamp); }\n");
+    const result = project.compile('--compile-package', 'bad-date');
+    assert.notEqual(result.status, 0, `${label} should fail closed at compile time`);
+  }
+});

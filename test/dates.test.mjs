@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import ts from 'typescript';
+import { evaluatePackage, materialize } from '../src/js-eval.mjs';
 import { compareStrings, rejects } from './support/compare.mjs';
 import { dependencies, matchesNodeIn, runRust } from './support/host.mjs';
 
@@ -763,4 +765,153 @@ export function parsed(): string {
   }
   return out.join('|');
 }`, ['UTC', 'America/New_York', 'Australia/Lord_Howe', 'Asia/Kolkata'].map(TZ => ({ TZ })));
+});
+
+function evalJsModule(code) {
+  const file = 'index.js';
+  const source = ts.createSourceFile(file, code, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
+  const pkg = { entry: file, modules: new Map([[file, { requires: new Map(), builtins: new Map() }]]) };
+  const heap = evaluatePackage(pkg, () => source);
+  const state = heap.modules.get(file);
+  return { heap, state, exports: heap.exportsOf(file) };
+}
+
+test('compile-time JS evaluator supports deterministic Date APIs and UTC methods', () => {
+  const { heap, state, exports } = evalJsModule(`
+    'use strict';
+    exports.typeOfDate = typeof Date;
+    exports.globalSame = globalThis.Date === Date;
+    exports.utcFull = Date.UTC(2024, 0, 15, 12, 30, 45, 500);
+    exports.utcShortYear = Date.UTC(99, 0);
+    exports.utcOneArg = Date.UTC(2024);
+    exports.utcEmpty = Date.UTC();
+    exports.parseDateOnly = Date.parse('2024-03-10');
+    exports.parseZonedZ = Date.parse('2024-03-10T02:30:00Z');
+    exports.parseOffsetColon = Date.parse('2024-03-10T02:30:00.123+05:30');
+    exports.parseOffsetCompact = Date.parse('2024-03-10t02:30-0500');
+    exports.parseExtendedPos = Date.parse('+010000-01-01');
+    exports.parseExtendedNeg = Date.parse('-000001-01-01T00:00:00Z');
+
+    const d = new Date(Date.UTC(2024, 2, 10, 7, 8, 9, 10));
+    const copy = new Date(d);
+    const fromIso = new Date('2024-03-10T07:08:09.010Z');
+    const invalid = new Date(NaN);
+    exports.isInstance = d instanceof Date && d instanceof Object && !(d instanceof Array);
+    exports.distinctCopy = copy !== d && copy.getTime() === d.getTime() && fromIso.getTime() === d.getTime();
+    exports.truthyInvalid = Boolean(invalid);
+    exports.valueOfSame = d.valueOf() === d.getTime();
+    exports.iso = d.toISOString();
+    exports.utcStr = d.toUTCString();
+    exports.gmtSame = d.toGMTString() === d.toUTCString();
+    exports.jsonValid = d.toJSON();
+    exports.jsonInvalid = invalid.toJSON();
+    exports.invalidUtcStr = invalid.toUTCString();
+
+    let invalidIsoError = '';
+    try { invalid.toISOString(); } catch (e) { invalidIsoError = e instanceof RangeError ? e.name : 'other'; }
+    exports.invalidIsoError = invalidIsoError;
+
+    exports.utcParts = [
+      d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay(),
+      d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds(),
+    ].join(',');
+
+    copy.setUTCFullYear(2025, 11, 31);
+    copy.setUTCHours(23, 59, 58, 999);
+    exports.mutatedIso = copy.toISOString();
+    exports.originalUnchanged = d.toISOString();
+
+    const s = new Date(0);
+    s.setUTCMonth(5, 20);
+    s.setUTCDate(21);
+    s.setUTCMinutes(15, 30, 45);
+    s.setUTCSeconds(31, 46);
+    s.setUTCMilliseconds(47);
+    exports.setterIso = s.toISOString();
+    exports.setTimeResult = s.setTime(123456);
+    exports.setTimeUndefined = Number.isNaN(new Date(0).setUTCFullYear(2024, undefined));
+
+    const earlier = new Date(1000);
+    const later = new Date(5000);
+    exports.numericOps = [+earlier, later - earlier, earlier < later, earlier <= later, later > earlier, later >= earlier, later / 1000, Number(earlier)].join('|');
+
+    exports.rawDate = d;
+  `);
+
+  assert.equal(state.status, 'done', state.failure?.message);
+  const read = key => exports.props.get(key).value;
+  assert.equal(read('typeOfDate'), 'function');
+  assert.equal(read('globalSame'), true);
+  assert.equal(read('utcFull'), Date.UTC(2024, 0, 15, 12, 30, 45, 500));
+  assert.equal(read('utcShortYear'), Date.UTC(99, 0));
+  assert.equal(read('utcOneArg'), Date.UTC(2024));
+  assert.ok(Number.isNaN(read('utcEmpty')));
+  assert.equal(read('parseDateOnly'), Date.parse('2024-03-10'));
+  assert.equal(read('parseZonedZ'), Date.parse('2024-03-10T02:30:00Z'));
+  assert.equal(read('parseOffsetColon'), Date.parse('2024-03-10T02:30:00.123+05:30'));
+  assert.equal(read('parseOffsetCompact'), Date.parse('2024-03-10t02:30-0500'));
+  assert.equal(read('parseExtendedPos'), Date.parse('+010000-01-01'));
+  assert.equal(read('parseExtendedNeg'), Date.parse('-000001-01-01T00:00:00Z'));
+  assert.equal(read('isInstance'), true);
+  assert.equal(read('distinctCopy'), true);
+  assert.equal(read('truthyInvalid'), true);
+  assert.equal(read('valueOfSame'), true);
+  assert.equal(read('iso'), '2024-03-10T07:08:09.010Z');
+  assert.equal(read('utcStr'), 'Sun, 10 Mar 2024 07:08:09 GMT');
+  assert.equal(read('gmtSame'), true);
+  assert.equal(read('jsonValid'), '2024-03-10T07:08:09.010Z');
+  assert.equal(read('jsonInvalid'), null);
+  assert.equal(read('invalidUtcStr'), 'Invalid Date');
+  assert.equal(read('invalidIsoError'), 'RangeError');
+  assert.equal(read('utcParts'), '2024,2,10,0,7,8,9,10');
+  assert.equal(read('mutatedIso'), '2025-12-31T23:59:58.999Z');
+  assert.equal(read('originalUnchanged'), '2024-03-10T07:08:09.010Z');
+  assert.equal(read('setterIso'), '1970-06-21T00:15:31.047Z');
+  assert.equal(read('setTimeResult'), 123456);
+  assert.equal(read('setTimeUndefined'), true);
+  assert.equal(read('numericOps'), '1000|4000|true|true|true|true|5|1000');
+
+  assert.deepEqual(materialize(read('utcFull'), heap), { text: String(Date.UTC(2024, 0, 15, 12, 30, 45, 500)) });
+  assert.deepEqual(materialize(read('iso'), heap), { text: '"2024-03-10T07:08:09.010Z"' });
+  assert.deepEqual(materialize(read('rawDate'), heap), { error: 'a Date object' });
+});
+
+test('compile-time JS evaluator fails closed on non-deterministic and local-time Date operations', () => {
+  const cases = [
+    ['Date.now()', 'exports.x = Date.now();'],
+    ['Date() without new', 'exports.x = Date();'],
+    ['new Date() without arguments', 'exports.x = new Date().getTime();'],
+    ['new Date(year, month)', 'exports.x = new Date(2024, 0, 1).getTime();'],
+    ['Date.parse unzoned ISO datetime', "exports.x = Date.parse('2024-03-10T02:30:00');"],
+    ['Date.parse local space datetime', "exports.x = Date.parse('2024-03-10 02:30');"],
+    ['Date.parse legacy string', "exports.x = Date.parse('Jan 2 2020');"],
+    ['Date.parse legacy GMT string', "exports.x = Date.parse('Thu, 01 Jan 1970 00:00:00 GMT');"],
+    ['new Date unzoned ISO datetime', "exports.x = new Date('2024-03-10T02:30').getTime();"],
+    ['new Date legacy string', "exports.x = new Date('Jan 2 2020').getTime();"],
+    ['getFullYear', 'exports.x = new Date(0).getFullYear();'],
+    ['getMonth', 'exports.x = new Date(0).getMonth();'],
+    ['getDate', 'exports.x = new Date(0).getDate();'],
+    ['getDay', 'exports.x = new Date(0).getDay();'],
+    ['getHours', 'exports.x = new Date(0).getHours();'],
+    ['getMinutes', 'exports.x = new Date(0).getMinutes();'],
+    ['getSeconds', 'exports.x = new Date(0).getSeconds();'],
+    ['getMilliseconds', 'exports.x = new Date(0).getMilliseconds();'],
+    ['getTimezoneOffset', 'exports.x = new Date(0).getTimezoneOffset();'],
+    ['setFullYear', 'exports.x = new Date(0).setFullYear(2025);'],
+    ['setHours', 'exports.x = new Date(0).setHours(12);'],
+    ['toString', 'exports.x = new Date(0).toString();'],
+    ['toDateString', 'exports.x = new Date(0).toDateString();'],
+    ['toTimeString', 'exports.x = new Date(0).toTimeString();'],
+    ['toLocaleString', 'exports.x = new Date(0).toLocaleString();'],
+    ['toLocaleDateString', 'exports.x = new Date(0).toLocaleDateString();'],
+    ['toLocaleTimeString', 'exports.x = new Date(0).toLocaleTimeString();'],
+    ['String(date)', 'exports.x = String(new Date(0));'],
+    ['template stringification', 'exports.x = `${new Date(0)}`;'],
+    ['plus stringification', "exports.x = new Date(0) + '';"],
+  ];
+  for (const [label, code] of cases) {
+    const { state } = evalJsModule(code);
+    assert.equal(state.status, 'failed', `${label} should fail closed`);
+    assert.ok(state.failure?.message, `${label} should report a failure message`);
+  }
 });

@@ -190,8 +190,10 @@ A module can construct a Date from explicit arguments, including a timestamp or 
 
 Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse` with an ISO calendar date or an explicitly zoned ISO timestamp. This keeps a local time zone on the build machine from changing the result.
 
+The compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) exposes deterministic `Date` operations: `Date.UTC`, `Date.parse` and `new Date(text)` for ISO calendar dates (`YYYY-MM-DD`, `±YYYYYY-MM-DD`) and explicitly zoned ISO timestamps, `new Date(ms)`, `new Date(date)`, `instanceof Date`, numeric/relational operators (`+date`, `-`, `<`, `<=`, `>`, `>=`), and UTC/timestamp methods (`getTime`, `valueOf`, `toISOString`, `toUTCString`, `toGMTString`, `toJSON`, `getUTC*`, `setTime`, `setUTC*`). Scalar values computed from `Date` during package initialization materialize normally, while exporting a `Date` object itself from package initialization fails closed.
+
 ## Not supported yet
 
 Locale methods reject omitted locales, unrestricted `string` inputs, lists without a guaranteed available locale and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). A broad `Intl.DateTimeFormatOptions` annotation permits arbitrary zone names, so use a record with finite choices instead. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
-Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.
+Initializers that read the current time with `new Date()`, `Date()` or `Date.now()` remain unsupported. In the compile-time evaluator for top-level statements and JavaScript packages, local-timezone constructors (`new Date(year, month, ...)`), unzoned or legacy date strings, local-time methods (`getFullYear`, `getHours`, `getTimezoneOffset`, `toString`, `toLocaleString`, etc.), and materializing a `Date` object directly also fail closed.

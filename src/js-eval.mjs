@@ -11,7 +11,7 @@
 // with primitive arguments only, and objects, arrays, functions, prototypes, property
 // attributes (writable, enumerable, configurable, accessors, freezing) are modelled
 // explicitly. Anything else fails closed with an `Unsupported` error at its source position:
-// I/O (`console`), non-determinism (`Math.random`, `Date`), globals other than the listed
+// I/O (`console`), non-determinism (`Math.random`, `Date.now`, `new Date()`), globals other than the listed
 // built-ins, `this` as the global object, getters and setters of built-ins, changes to
 // built-in objects, class syntax, generators, `eval`, `with`, and unbounded loops (a fixed step
 // budget). An uncaught `throw` at module level also fails: the module cannot load.
@@ -116,6 +116,10 @@ const TYPED_ARRAY_CTORS = new Set(TYPED_ARRAY_NAMES.map(name => globalThis[name]
 const isTypedArrayHost = host => ArrayBuffer.isView(host) && TYPED_ARRAY_CTORS.has(host.constructor);
 export const isTypedArray = value => value instanceof JsHost && isTypedArrayHost(value.host);
 const isBinary = value => isTypedArray(value) || value instanceof JsHost && value.host instanceof ArrayBuffer;
+const isDate = value => value instanceof JsObject && value.date instanceof Date;
+// ISO calendar dates (YYYY-MM-DD, ±YYYYYY-MM-DD) or explicitly zoned ISO timestamps.
+// Restricts load-time parsing so the host time zone can never affect the result.
+const DETERMINISTIC_ISO_DATE = /^(?:\d{4}|[+-]\d{6})-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d))?$/iu;
 const isObject = value => value instanceof JsObject || Array.isArray(value) || value instanceof RegExp;
 const isCallable = value => value instanceof JsFunction || value instanceof JsBuiltin;
 const isPrimitive = value => value === null || (typeof value !== 'object' && typeof value !== 'function');
@@ -160,9 +164,11 @@ export function evaluatePackage(pkg, sourceOf) {
   NumberPrototype.builtin = true;
   const RegExpPrototype = new JsObject(ObjectPrototype);
   RegExpPrototype.builtin = true;
+  const DatePrototype = new JsObject(ObjectPrototype);
+  DatePrototype.builtin = true;
   const hostPrototypes = new Map([[ObjectPrototype, Object.prototype], [FunctionPrototype, Function.prototype],
     [ArrayPrototype, Array.prototype], [StringPrototype, String.prototype], [NumberPrototype, Number.prototype],
-    [RegExpPrototype, RegExp.prototype]]);
+    [RegExpPrototype, RegExp.prototype], [DatePrototype, Date.prototype]]);
 
   function builtin(name, call, construct, length = 0) {
     const fn = new JsBuiltin(FunctionPrototype, name, call, construct);
@@ -686,14 +692,75 @@ export function evaluatePackage(pkg, sourceOf) {
     },
   });
 
+  // Date: deterministic UTC/timestamp operations only. Current-clock (`Date()`, `new Date()`,
+  // `Date.now()`) and local-timezone operations (`new Date(y, m, ...)`, unzoned date-time strings,
+  // legacy date strings, `getFullYear`, `toString`, `toLocaleString`, ...) fail closed.
+  const makeDate = hostDate => {
+    const object = new JsObject(DatePrototype);
+    object.builtin = true;
+    object.extensible = false;
+    object.date = hostDate;
+    return object;
+  };
+  const dateOf = (self, node) => {
+    if (!isDate(self)) throwError(errors.get('TypeError'), 'this is not a Date object.', node);
+    return self.date;
+  };
+  const dateNumberArg = (arg, node) => {
+    if (typeof arg === 'bigint') throwError(errors.get('TypeError'), 'Cannot convert a BigInt value to a number', node);
+    return toNum(arg, node);
+  };
+  const parseDeterministicIso = (value, node, what) => {
+    const text = toStr(value, node);
+    if (!DETERMINISTIC_ISO_DATE.test(text)) {
+      throw new Unsupported(node, `${what} only supports ISO calendar dates (YYYY-MM-DD) and explicitly zoned ISO timestamps at load time`);
+    }
+    return Date.parse(text);
+  };
+  const constructDate = (args, node) => {
+    if (args.length === 0) throw new Unsupported(node, 'new Date() without arguments is non-deterministic at load time');
+    if (args.length > 1) throw new Unsupported(node, 'new Date(year, month, ...) depends on the host time zone and is unsupported at load time');
+    const arg = args[0];
+    if (isDate(arg)) return makeDate(new Date(arg.date.getTime()));
+    if (typeof arg === 'string') return makeDate(new Date(parseDeterministicIso(arg, node, 'new Date()')));
+    if (isPrimitive(arg)) return makeDate(new Date(dateNumberArg(arg, node)));
+    throw new Unsupported(node, 'new Date() of an object is unsupported at load time');
+  };
+  const DateCtor = builtin('Date', (_self, _args, node) => {
+    throw new Unsupported(node, 'Date() without new is non-deterministic at load time');
+  }, constructDate, 7);
+  DateCtor.props.set('prototype', dataProp(DatePrototype, false, false, false));
+  DatePrototype.props.set('constructor', dataProp(DateCtor, true, false, true));
+  method(DateCtor, 'UTC', (_self, args, node) => Date.UTC(...args.slice(0, 7).map(arg => dateNumberArg(arg, node))), 7);
+  method(DateCtor, 'parse', (_self, [value], node) => parseDeterministicIso(value, node, 'Date.parse()'), 1);
+  method(DateCtor, 'now', (_self, _args, node) => {
+    throw new Unsupported(node, 'Date.now() is non-deterministic at load time');
+  }, 0);
+  for (const name of ['getTime', 'valueOf', 'getUTCFullYear', 'getUTCMonth', 'getUTCDate', 'getUTCDay',
+    'getUTCHours', 'getUTCMinutes', 'getUTCSeconds', 'getUTCMilliseconds', 'toUTCString']) {
+    method(DatePrototype, name, (self, _args, node) => Date.prototype[name].call(dateOf(self, node)), 0);
+  }
+  DatePrototype.props.set('toGMTString', dataProp(DatePrototype.props.get('toUTCString').value, true, false, true));
+  method(DatePrototype, 'toISOString', (self, _args, node) => hostCall(() => dateOf(self, node).toISOString(), node), 0);
+  method(DatePrototype, 'toJSON', (self, _args, node) => hostCall(() => dateOf(self, node).toJSON(), node), 1);
+  for (const [name, arity] of [['setTime', 1], ['setUTCFullYear', 3], ['setUTCMonth', 2], ['setUTCDate', 1],
+    ['setUTCHours', 4], ['setUTCMinutes', 3], ['setUTCSeconds', 2], ['setUTCMilliseconds', 1]]) {
+    method(DatePrototype, name, (self, args, node) => {
+      const date = dateOf(self, node);
+      guardWrite(self, node);
+      return Date.prototype[name].apply(date, args.slice(0, arity).map(arg => dateNumberArg(arg, node)));
+    }, arity);
+  }
+  modeledHosts.set(Date, DateCtor);
+
   for (const [ctor, host] of [[ObjectCtor, Object], [ArrayCtor, Array], [StringCtor, String], [NumberCtor, Number], [RegExpCtor, RegExp],
-    [BooleanCtor, Boolean], [FunctionCtor, Function],
+    [DateCtor, Date], [BooleanCtor, Boolean], [FunctionCtor, Function],
     [SymbolCtor, Symbol], [JSONObject, JSON], [MathObject, Math], ...[...errors].map(([name, ctor]) => [ctor, globalThis[name]])]) {
     ctor.builtin = true;
     hostPrototypes.set(ctor, host);
   }
   const globals = new Map([
-    ['Object', ObjectCtor], ['Array', ArrayCtor], ['String', StringCtor], ['Number', NumberCtor], ['RegExp', RegExpCtor],
+    ['Object', ObjectCtor], ['Array', ArrayCtor], ['String', StringCtor], ['Number', NumberCtor], ['RegExp', RegExpCtor], ['Date', DateCtor],
     ['Boolean', BooleanCtor], ['Function', FunctionCtor], ['Symbol', SymbolCtor], ['JSON', JSONObject], ['Math', MathObject], ['undefined', undefined], ['NaN', NaN], ['Infinity', Infinity],
     ['ArrayBuffer', ArrayBufferCtor], ['TextEncoder', TextEncoderCtor], ['TextDecoder', TextDecoderCtor],
     ...[...typedCtors].map(([name, { ctor }]) => [name, ctor]),
@@ -703,7 +770,7 @@ export function evaluatePackage(pkg, sourceOf) {
   // ---- Node.js host ----
   const hostNames = new Map([[Object.prototype, 'Object.prototype'], [Function.prototype, 'Function.prototype'],
     [Array.prototype, 'Array.prototype'], [String.prototype, 'String.prototype'], [Number.prototype, 'Number.prototype'],
-    [RegExp.prototype, 'RegExp.prototype'], ...['Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'RegExp', 'Symbol', 'JSON',
+    [RegExp.prototype, 'RegExp.prototype'], [Date.prototype, 'Date.prototype'], ...['Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'RegExp', 'Date', 'Symbol', 'JSON',
       'Math', 'Error'].map(name => [globalThis[name], name])]);
   // A member of a host object, through its prototype chain, without running accessors:
   // { value } or { get, set }, or undefined.
@@ -839,6 +906,7 @@ export function evaluatePackage(pkg, sourceOf) {
     if (typeof value === 'symbol') throwError(errors.get('TypeError'), 'Cannot convert a Symbol value to a number', node);
     if (isPrimitive(value)) return Number(value);
     if (isBinary(value)) return Number(String(value.host));
+    if (isDate(value)) return value.date.getTime();
     throw new Unsupported(node, 'converting an object to a number at load time');
   }
   const truthy = value => isObject(value) || isCallable(value) ? true : Boolean(value);
@@ -1248,7 +1316,7 @@ export function evaluatePackage(pkg, sourceOf) {
     if (!binding) {
       // A name Node.js does not define at all (`document` in a browser feature test) throws.
       if (!hostGlobal(name)) throwError(errors.get('ReferenceError'), `${name} is not defined`, node);
-      if (name === 'console' || name === 'window' || name === 'Date' || name === 'eval') {
+      if (name === 'console' || name === 'window' || name === 'eval') {
         throw new Unsupported(node, `${name} is not available at load time (I/O, host state or non-determinism)`);
       }
       const value = globalThis[name];
@@ -1579,6 +1647,10 @@ export function evaluatePackage(pkg, sourceOf) {
       case K.InstanceOfKeyword: return instanceOf(left, right, node);
       case K.InKeyword: return has(right, propertyKey(left, node), node);
     }
+    if (operator !== K.PlusToken) {
+      if (isDate(left)) left = left.date.getTime();
+      if (isDate(right)) right = right.date.getTime();
+    }
     primitiveOperands(node, left, right);
     return hostCall(() => {
       switch (operator) {
@@ -1779,12 +1851,13 @@ export function evaluatePackage(pkg, sourceOf) {
         }
         const value = evaluate(node.operand, scope);
         if (node.operator === K.ExclamationToken) return !truthy(value);
-        primitiveOperands(node, value);
+        const operand = isDate(value) ? value.date.getTime() : value;
+        primitiveOperands(node, operand);
         return hostCall(() => {
           switch (node.operator) {
-            case K.MinusToken: return -value;
-            case K.PlusToken: return +value;
-            case K.TildeToken: return ~value;
+            case K.MinusToken: return -operand;
+            case K.PlusToken: return +operand;
+            case K.TildeToken: return ~operand;
             default: throw new Unsupported(node, 'unsupported unary operator at load time');
           }
         }, node);
@@ -2100,6 +2173,7 @@ export function materialize(value, heap, seen = new Set()) {
     return { text: `new ${name}([${parts.join(', ')}])` };
   }
   if (value instanceof JsHost) return { error: value.host instanceof ArrayBuffer ? 'an ArrayBuffer' : 'a host object' };
+  if (isDate(value)) return { error: 'a Date object' };
   if (value instanceof JsObject && value.codec) {
     // A TextEncoder, or a TextDecoder with its canonical encoding and options.
     if (value.codec instanceof TextEncoder) return { text: 'new TextEncoder()' };
