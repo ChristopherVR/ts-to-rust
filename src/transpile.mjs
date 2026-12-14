@@ -3550,6 +3550,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         live.add(stmt);
         queue.push(stmt);
       };
+      const liveImportChoices = receiver => {
+        const seen = new Set();
+        for (;;) {
+          const choices = selectedImportChoices(receiver);
+          if (choices || !ts.isIdentifier(receiver)) return choices;
+          const symbol = checker.getSymbolAtLocation(receiver);
+          const alias = symbol?.valueDeclaration;
+          if (!alias || seen.has(symbol) || !ts.isVariableDeclaration(alias) || !ts.isIdentifier(alias.name)
+              || !(alias.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(alias.parent.parent)
+              || !alias.initializer) return undefined;
+          const initializer = stripParens(alias.initializer);
+          if (!ts.isIdentifier(initializer)) return undefined;
+          // Lowering registers these copies later; do not change namespace bindings here.
+          seen.add(symbol);
+          receiver = initializer;
+        }
+      };
       const scanNode = node => {
         if (ts.isIdentifier(node)) {
           const sym = canonical(checker.getSymbolAtLocation(node));
@@ -3562,7 +3579,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               || ts.isElementAccessExpression(member) && ts.isStringLiteralLike(member.argumentExpression)) && !q(member)) {
             // The checker may not name a function behind a finite-choice namespace.
             // Keep only the called export from each module the import already linked.
-            for (const item of selectedImportChoices(stripParens(member.expression)) ?? []) {
+            for (const item of liveImportChoices(stripParens(member.expression)) ?? []) {
               const target = namespaceMember(member, item.symbol);
               if (target) mark(nonEntryFns.get(target));
             }

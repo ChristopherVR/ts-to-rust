@@ -30358,6 +30358,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         live.add(stmt);
         queue.push(stmt);
       };
+      const liveImportChoices = (receiver) => {
+        const seen = /* @__PURE__ */ new Set();
+        for (; ; ) {
+          const choices = selectedImportChoices(receiver);
+          if (choices || !typescript_default.isIdentifier(receiver)) return choices;
+          const symbol = checker.getSymbolAtLocation(receiver);
+          const alias = symbol?.valueDeclaration;
+          if (!alias || seen.has(symbol) || !typescript_default.isVariableDeclaration(alias) || !typescript_default.isIdentifier(alias.name) || !(alias.parent.flags & typescript_default.NodeFlags.Const) || !typescript_default.isVariableStatement(alias.parent.parent) || !alias.initializer) return void 0;
+          const initializer = stripParens3(alias.initializer);
+          if (!typescript_default.isIdentifier(initializer)) return void 0;
+          seen.add(symbol);
+          receiver = initializer;
+        }
+      };
       const scanNode = (node) => {
         if (typescript_default.isIdentifier(node)) {
           const sym = canonical(checker.getSymbolAtLocation(node));
@@ -30367,7 +30381,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (hasImportChoices && typescript_default.isCallExpression(node) && !q(node)) {
           const member = stripParens3(node.expression);
           if ((typescript_default.isPropertyAccessExpression(member) || typescript_default.isElementAccessExpression(member) && typescript_default.isStringLiteralLike(member.argumentExpression)) && !q(member)) {
-            for (const item of selectedImportChoices(stripParens3(member.expression)) ?? []) {
+            for (const item of liveImportChoices(stripParens3(member.expression)) ?? []) {
               const target = namespaceMember(member, item.symbol);
               if (target) mark(nonEntryFns.get(target));
             }

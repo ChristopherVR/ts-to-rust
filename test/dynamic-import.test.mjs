@@ -155,6 +155,24 @@ export async function run(): Promise<string> {
   'right.ts': 'export const VALUE = 77; export function readValue(n: number): number { return VALUE + n * 2; }',
 }, ['run'], ['run: 42:45/77:85']));
 
+test('immutable copies retain the functions of the selected import namespace', t => traces(t, `
+type Path = './left.js' | './right.js';
+function pick(right: boolean): Path { return right ? './right.js' : './left.js'; }
+async function read(right: boolean, shift: number): Promise<string> {
+  const pending = import(pick(right));
+  const selected = await pending;
+  const alias = selected;
+  const copied = (alias);
+  return copied.VALUE + ':' + copied.readValue(shift);
+}
+export async function run(): Promise<string> {
+  return (await read(false, 3)) + '/' + (await read(true, 4));
+}
+`, {
+  'left.ts': 'export const VALUE = 42; export function readValue(n: number): number { return VALUE + n; }',
+  'right.ts': 'export const VALUE = 77; export function readValue(n: number): number { return VALUE + n * 2; }',
+}, ['run'], ['run: 42:45/77:85']));
+
 test('finite import paths evaluate once and retain the selected live namespace', t => traces(t, LOG + `
 import * as loaded from './loaded.js';
 type Path = './loaded.js' | './lazy.js' | './other.js';
@@ -701,6 +719,8 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /missing export in dynamic import alternative/u],
   ['a rest binding from a selected namespace', "export async function f(path: './entry.js'): Promise<number> { const { ...rest } = await import(path); return rest.N; }",
     /selected namespace destructuring needs plain export names/u],
+  ['a mutable selected alias', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); let alias = m; return alias.N; }\nexport const N = 1;",
+    /selected module namespace object used as a value/u],
   ['an escaping selected alias', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); const alias = m; return alias; }",
     /selected module namespace object used as a value/u],
   ['an escaping selected namespace', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); return m; }",
