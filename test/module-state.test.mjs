@@ -112,6 +112,56 @@ test('module-level state is one shared global, as in JavaScript', async t => {
   await compareStrings(t, STATE, ['counter', 'again', 'scratch', 'reentrant', 'counter']);
 });
 
+test('module typed element updates capture the index once and yield the unconverted number', async t => {
+  await compareStrings(t, `
+const bytes = new Uint8Array(2);
+const floats = new Float32Array(1);
+let calls = 0;
+function index(): number { calls++; return 0; }
+function change(): number { bytes[0] = 100; return 3; }
+function fail(): number { bytes[0] = 8; throw new Error('stop'); }
+export function run(): string {
+  const assigned = (bytes[index()] = 511);
+  const a = (bytes[index()]! += change());
+  const b = bytes[index()]!++;
+  const c = --bytes[index()]!;
+  bytes[index()]! **= 3;
+  bytes[index()]!++;
+  const d = (bytes[index()]! >>= 1);
+  const e = (bytes[7]! += 5);
+  const f = (bytes[7] = -1);
+  const g = (floats[0]! += 0.1);
+  const seen = bytes[0];
+  try { bytes[index()]! *= fail(); } catch { calls++; }
+  return [assigned, a, b, c, d, e, f, g, floats[0]!, seen!, bytes[0]!, calls].join('/');
+}
+`, ['run']);
+});
+
+test('module assignments and prefix and postfix updates return their values in order', async t => {
+  await compareStrings(t, `
+let count = 0;
+let label = 'start';
+let active = false;
+function change(): number { count = 40; return 3; }
+function fail(): number { count = 70; throw new Error('stop'); }
+function next(): number { return ++count; }
+export function updates(): string {
+  const out = [count++, next(), --count, count--, count = 10, count += change(), count <<= 1];
+  count **= 2;
+  out.push(count **= 0.5);
+  const previous = (label += count++);
+  const assigned = (label = 'end');
+  const toggled = (active = !active);
+  try { out.push(count += fail()); } catch { out.push(count); }
+  count = -0;
+  const negative = 1 / count++;
+  return [out.join(','), previous, assigned, label, String(toggled), String(active),
+    String(negative), String(count)].join('|');
+}
+`, ['updates', 'updates']);
+});
+
 // The upstream SHA-1, SHA-256 and SHA-512 modules: each compression function fills a
 // module-level scratch buffer (`const W = new Uint32Array(80)`).
 test('SHA digests with module-level scratch buffers match node:crypto', t => {
@@ -164,6 +214,8 @@ test('mutable module state fails closed where sharing or timing would differ', a
       /exporting mutable module state/u],
     ['copying a shared typed array', 'const T = new Uint32Array(4);\nfunction g(): void { T[0] = 1; }\n'
       + 'export function f(): number { g(); const c = T; return c[0]!; }', /can only be read by element or length/u],
+    ['escaping an array updated through a non-null assertion', 'const T = new Uint8Array(1);\n'
+      + 'export function f(): Uint8Array { T[0]!++; return T; }', /can only be read by element or length/u],
     ['an initializer reaching state', 'let n = 0;\nfunction next(): number { n += 1; return n; }\n'
       + 'const A = [next()];\nexport function f(): number { return A[0]! + n; }', /module initializer that uses mutable module state/u],
     ['iterating a collection a call changes', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'

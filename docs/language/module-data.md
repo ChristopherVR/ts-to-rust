@@ -38,8 +38,8 @@ As with object fields, a lock is held only while one value is read or written: o
 Supported:
 
 - reads (a scalar copy, or one element or the `length` of a typed array);
-- `x = v`, compound assignments, `x++`/`x--` statements;
-- `table[i] = v` with the element type's wrapping;
+- assignments to numbers, strings and booleans as expressions or statements, including numeric compound assignments, string `+=` and numeric prefix and postfix updates;
+- numeric typed array element assignments, compound assignments and prefix and postfix updates. The index runs once. A compound assignment reads the old value before evaluating the right side. Postfix updates return the old number. Other writes return the new number before the element type wraps or rounds it. Out-of-range writes leave the array unchanged;
 - initial values from the initializer or from top-level code run at compile time.
 
 TypeScript's narrowing of such a binding is not trusted (a call may change it).
@@ -56,6 +56,6 @@ A `let` holding a whole collection (`let names: Set<string> | undefined`) is ass
 
 Module constants may hold function values: `export const twice = double` (another name for a module function, compiled as a function with the same body), and records or dictionaries of functions with shorthand properties (`{ double, triple }`).
 
-Fail at conversion: exported `let` bindings (live bindings), returning a `let` collection that is changed in place or as a mutable type (a copy would not be shared), reading a typed array state other than by element or length, in-place methods (`fill`, `set`) and compound element assignments on it, and module initializers that read the state or call a function that may reach it (module data is built lazily, JavaScript builds it at load). A function the initializer only stores (`{ sha1, md5 }` of module functions, an arrow in a table) does not run while the data is built, so it may use module state.
+The compiler rejects exported `let` bindings (live bindings), returning a `let` collection that is changed in place or as a mutable type (a copy would not be shared), copying out a typed array held in a static cell, and module initializers that read the state or call a function that may reach it. Module data is built lazily in Rust and at load time in JavaScript. A function the initializer only stores (`{ sha1, md5 }` of module functions, an arrow in a table) does not run while the data is built, so it may use module state.
 
 Static class fields are lazily initialized shared cells too (see [Classes](classes.md)).

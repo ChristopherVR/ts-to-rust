@@ -120,7 +120,7 @@ export function main(): string {
 test('console preserves primitive types, spreads and assertion arguments on both streams', async t => {
   const { stderr, nodeStderr } = await matchesNode(t, `
 let calls = 0;
-function counted(): number { calls++; return calls; }
+function counted(): number { return ++calls; }
 function numberOrNull(yes: boolean): number | null { return yes ? -0 : null; }
 function optional(yes: boolean): boolean | undefined { return yes ? false : undefined; }
 function nullable(n: number): string | null | undefined {

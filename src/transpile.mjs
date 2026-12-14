@@ -2598,9 +2598,75 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: binding.type, ir };
   }
 
-  // Writes of mutable module state: `x = v`, `x op= v`, `x++`, and `table[i] = v` of a typed
-  // array. The value is evaluated before the write takes the lock.
+  // The module owns this typed array for its lifetime. Capture the index and
+  // old element before evaluating a potentially reentrant RHS. The expression
+  // yields the number before the typed store wraps or rounds it.
+  function stateElementUpdate(update, locals, statement = false) {
+    const binary = ts.isBinaryExpression(update);
+    const op = binary ? update.operatorToken.kind === K.AsteriskAsteriskEqualsToken
+      ? '**=' : assignment.get(update.operatorToken.kind)
+      : update.operator === K.PlusPlusToken ? '+=' : '-=';
+    if (!op) return undefined;
+    let left = stripParens(binary ? update.left : update.operand);
+    if (ts.isNonNullExpression(left)) left = stripParens(left.expression);
+    if (!ts.isElementAccessExpression(left) || q(left)) return undefined;
+    const base = stripParens(left.expression);
+    if (!ts.isIdentifier(base) || locals.has(checker.getSymbolAtLocation(base))) return undefined;
+    const binding = symbols.get(targetSymbol(base));
+    if (!binding?.state || !numericTyped(binding.type)) return undefined;
+    const { ir: input } = stateRead(base, binding);
+    const index = expression(left.argumentExpression, locals);
+    const right = binary ? expression(update.right, locals) : { type: 'f64', ir: numberIr('f64', '1') };
+    if (index.type !== 'f64' || right.type !== 'f64') fail(left, 'typed array writes need a numeric index and value');
+    const store = (key, value) => ({ kind: 'mutate', target: input.target, op: 'typedset', args: [key, value] });
+    if (statement && op === '=') return { type: 'void', ir: store(index.ir, right.ir) };
+    const key = { kind: 'variable', name: '__tsr_index' + chainCount++ };
+    const old = { kind: 'variable', name: '__tsr_old' + chainCount++ };
+    const result = { kind: 'variable', name: '__tsr_result' + chainCount++ };
+    const value = op === '=' ? right.ir : op === '**=' ? { kind: 'pow', left: old, right: right.ir }
+      : { kind: 'binary', op: op.slice(0, -1), left: old, right: right.ir };
+    let then = { kind: 'bind', name: result.name, value, effects: [store(key, result)],
+      then: ts.isPostfixUnaryExpression(update) ? old : result };
+    if (op !== '=') {
+      const read = { kind: 'typedat', input, index: key, float: floatTyped(binding.type) };
+      then = { kind: 'bind', name: old.name, value: { kind: 'bytefallback', left: read,
+        right: { kind: 'nonfinite', value: 'nan' } }, then };
+    }
+    return { type: 'f64', ir: { kind: 'bind', name: key.name, value: index.ir, then } };
+  }
+
+  // Assignment expressions yield the computed value without reading the
+  // binding a second time. For a compound assignment the old value is read
+  // before the RHS, which may write the same binding or throw.
+  function stateValueUpdate(update, locals) {
+    const binary = ts.isBinaryExpression(update);
+    const operand = stripParens(binary ? update.left : update.operand);
+    if (!ts.isIdentifier(operand) || locals.has(checker.getSymbolAtLocation(operand))) return undefined;
+    const binding = symbols.get(targetSymbol(operand));
+    if (!binding?.state || !['f64', 'text', 'bool'].includes(binding.type)) return undefined;
+    const { type, ir: read } = stateRead(operand, binding);
+    const target = read.target;
+    if (!binary) {
+      if (type !== 'f64') fail(operand, 'update requires numeric module state');
+      return { type, ir: { kind: 'mutate', target, op: 'increment', args: [
+        { kind: 'literal', type: 'f64', value: update.operator === K.PlusPlusToken ? '1' : '-1' },
+        { kind: 'literal', type: 'bool', value: String(ts.isPrefixUnaryExpression(update)) },
+      ] } };
+    }
+    const op = update.operatorToken.kind === K.AsteriskAsteriskEqualsToken ? '**=' : assignment.get(update.operatorToken.kind);
+    const right = expression(update.right, locals);
+    const stored = op === '=' ? coerce(right, type, update.right) : combineField(type, op, read, right, update.right);
+    return { type, ir: { kind: 'mutate', target, op: 'setfield', args: [stored] } };
+  }
+
+  // Evaluate the value before taking the lock for the write.
   function stateUpdate(update, locals) {
+    const increment = (ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+      && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken);
+    if (increment || ts.isBinaryExpression(update) && ts.isAssignmentOperator(update.operatorToken.kind)) {
+      const changed = stateElementUpdate(update, locals, true);
+      if (changed) return [{ kind: 'expr', value: changed.ir }];
+    }
     const stateOf = node => {
       node = stripParens(node);
       if (!ts.isIdentifier(node) || locals.has(checker.getSymbolAtLocation(node))) return undefined;
@@ -2609,14 +2675,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       usedData.add(binding);
       return binding;
     };
-    if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
-        && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
-      const binding = stateOf(update.operand);
-      if (!binding) return undefined;
-      if (binding.type !== 'f64') fail(update.operand, 'update requires numeric module state');
-      const target = { kind: 'static', name: binding.irName };
-      return [{ kind: 'store', target, value: { kind: 'binary', op: update.operator === K.PlusPlusToken ? '+' : '-',
-        left: { kind: 'load', target }, right: { kind: 'literal', type: 'f64', value: '1' } } }];
+    if (increment) {
+      const changed = stateValueUpdate(update, locals);
+      return changed && [{ kind: 'expr', value: changed.ir }];
     }
     // A RegExp in module state is a shared handle: a call changes the object, not the state.
     if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression)
@@ -2628,9 +2689,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         failShared(update, shareableKind(binding.type), `changing module state in place with ${update.expression.name.text} is unsupported`);
       }
     }
-    if (!ts.isBinaryExpression(update) || !assignment.has(update.operatorToken.kind)) return undefined;
+    if (!ts.isBinaryExpression(update)) return undefined;
     const left = stripParens(update.left);
-    const op = assignment.get(update.operatorToken.kind);
+    const op = update.operatorToken.kind === K.AsteriskAsteriskEqualsToken ? '**=' : assignment.get(update.operatorToken.kind);
+    if (!op) return undefined;
     if ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left)) && !q(left) && stateOf(left.expression)
         && dictOf(stateOf(left.expression).type)) {
       // `cache[key] = value` of a dictionary in module state.
@@ -2646,13 +2708,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isElementAccessExpression(left) && !q(left)) {
       const binding = stateOf(left.expression);
       if (!binding) return undefined;
-      if (!numericTyped(binding.type)) fail(left, 'element writes of module state need a typed array (or a dictionary)');
-      if (op !== '=') fail(left, 'compound assignment to an element of module state is unsupported; compute the value first');
-      const index = expression(left.argumentExpression, locals);
-      const value = expression(update.right, locals);
-      if (index.type !== 'f64' || value.type !== 'f64') fail(left, 'typed array writes need a numeric index and value');
-      return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'static', name: binding.irName }, op: 'typedset',
-        args: [index.ir, value.ir] } }];
+      fail(left, 'element writes of module state need a typed array (or a dictionary)');
     }
     const binding = stateOf(left);
     if (!binding) return undefined;
@@ -2664,11 +2720,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const value = owned(expression(update.right, locals), update.right);
     if (op === '=') return [{ kind: 'store', target, value: coerce(value, binding.type, update.right) }];
     const read = { kind: 'load', target };
-    if (op === '+=' && binding.type === 'text') {
-      return [{ kind: 'store', target, value: { kind: 'textconcat', left: read, right: toText(value, update.right) } }];
-    }
-    if (binding.type !== 'f64' || value.type !== 'f64') fail(update.right, 'arithmetic assignment requires numbers (or += on a string)');
-    return [{ kind: 'store', target, value: { kind: 'binary', op: op.slice(0, -1), left: read, right: value.ir } }];
+    return [{ kind: 'store', target, value: combineField(binding.type, op, read, value, update.right) }];
   }
 
   // `events.push(x)`, `cache.set(k, v)`, `seen.add(v)`, `.delete(k)`, `.clear()` of a module
@@ -3530,6 +3582,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
                 : undefined;
         if (target) {
           target = stripParens(target);
+          if (ts.isNonNullExpression(target)) target = stripParens(target.expression);
           if (ts.isElementAccessExpression(target)) target = stripParens(target.expression);
           const declaration = ts.isIdentifier(target) && moduleLevelDeclaration(canonical(checker.getSymbolAtLocation(target)));
           if (declaration) changedByFunctions.add(declaration);
@@ -5864,6 +5917,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'dataview', ir: { kind: 'dataview', input: input.ir } };
     }
     if (ts.isParenthesizedExpression(node)) return expression(node.expression, locals);
+    if (ts.isBinaryExpression(node) && (assignment.has(node.operatorToken.kind) || node.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
+      const changed = stateElementUpdate(node, locals) ?? stateValueUpdate(node, locals);
+      if (changed) return changed;
+    }
     if (ts.isBinaryExpression(node) && assignment.has(node.operatorToken.kind)) {
       const left = stripParens(node.left);
       const member = ts.isPropertyAccessExpression(left) && !q(left) && memberAt(left, true);
@@ -5916,6 +5973,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
         && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
+      const state = stateElementUpdate(node, locals) ?? stateValueUpdate(node, locals);
+      if (state) return state;
       const local = ts.isIdentifier(node.operand) && locals.get(checker.getSymbolAtLocation(node.operand));
       const operand = stripParens(node.operand);
       const member = !local && ts.isPropertyAccessExpression(operand) && !q(operand) && memberAt(operand, true);
@@ -18413,6 +18472,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (op === '+=' && type === 'text') return { kind: 'textconcat', left: read, right: toText(value, valueNode) };
     if (type !== 'f64' || value.type !== 'f64') fail(valueNode, 'arithmetic assignment requires numbers (or += on a string)');
+    if (op === '**=') return { kind: 'pow', left: read, right: value.ir };
     return { kind: 'binary', op: op.slice(0, -1), left: read, right: value.ir };
   }
 
