@@ -36,18 +36,18 @@ pub mod __tsr_js {
 
         /// The host's monotonic clock in milliseconds (`performance.now()`).
         pub fn monotonic_ms() -> f64 {
-            unsafe { __tsr_performance_now() }
+            __tsr_performance_now()
         }
 
         /// The host's wall clock in milliseconds since the epoch (`Date.now()`).
         pub fn epoch_ms() -> f64 {
-            unsafe { __tsr_date_now() }
+            __tsr_date_now()
         }
 
         /// 128 bits from the host's `Math.random`, to seed the program's own generator.
         pub fn seed() -> u128 {
             (0..4).fold(0u128, |seed, _| {
-                (seed << 32) | (unsafe { __tsr_math_random() } * 4_294_967_296.0) as u128
+                (seed << 32) | (__tsr_math_random() * 4_294_967_296.0) as u128
             })
         }
 
@@ -58,9 +58,9 @@ pub mod __tsr_js {
             let text = text.strip_suffix('\n').unwrap_or(&text);
             let text = text.strip_suffix('\r').unwrap_or(text);
             if error {
-                unsafe { __tsr_console_error(text) };
+                __tsr_console_error(text);
             } else {
-                unsafe { __tsr_console_log(text) };
+                __tsr_console_log(text);
             }
         }
 
@@ -73,13 +73,13 @@ pub mod __tsr_js {
 
         impl Timeout {
             pub fn cancel(&self) {
-                unsafe { __tsr_clear_timeout(&self.handle) };
+                __tsr_clear_timeout(&self.handle);
             }
         }
 
         pub fn set_timeout(delay: f64, callback: impl FnOnce() + 'static) -> Timeout {
             let callback = Closure::once(callback);
-            let handle = unsafe { __tsr_set_timeout(callback.as_ref(), delay.max(0.0)) };
+            let handle = __tsr_set_timeout(callback.as_ref(), delay.max(0.0));
             Timeout {
                 handle,
                 _callback: callback,
