@@ -1495,6 +1495,11 @@ pub(crate) enum Expr {
         #[serde(default)]
         reverse: bool,
     },
+    /// The arguments of `items.push(...)` are collected before inserting them.
+    ArrayPush {
+        name: String,
+        items: Box<Expr>,
+    },
     /// `items.pop()` on an owned local or a parameter the function changes.
     ArrayPop {
         name: String,
@@ -1511,6 +1516,8 @@ pub(crate) enum Expr {
         count: Option<Box<Expr>>,
         #[serde(default)]
         items: Vec<Expr>,
+        #[serde(default)]
+        spread: Option<Box<Expr>>,
     },
     /// `Object.hasOwn(dict, key)`, or `key in dict` (`inherited`: Object.prototype names too).
     DictHas {

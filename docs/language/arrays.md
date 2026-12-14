@@ -28,8 +28,8 @@ JavaScript reference identity must never become observable with copies: where a 
 
 - Array literals and spreads (`[a, ...xs]`), `.length`, destructuring.
 - Element writes `xs[i] = value` (inside the array or just past its end; other indexes would leave holes or set properties, and panic).
-- `push`, `pop` and `splice(start?, deleteCount?, ...items)` (on a local, or a parameter the function then changes; `splice` takes relative and clamped positions and returns the removed elements, as in JavaScript), `slice`.
-- `join` of string, number, boolean and [Date](dates.md#strings-with-time-zone-names) arrays. The separator is evaluated before the dates are formatted.
+- `push`, `pop`, `splice` and `slice` on local arrays and array parameters. `push` returns the new length. `splice` takes relative and clamped positions and returns the removed items. Both `push(...items)` and `splice(start, deleteCount, ...items)` accept spread insertions. All arguments run before insertion. A spread captures the items at that point, even if a later argument changes the source array.
+- `join` of string, number, boolean and [Date](dates.md#strings-with-time-zone-names) arrays. A missing or `undefined` separator defaults to a comma. The separator is evaluated before reading the elements and formatting dates. Missing or null strings, numbers and booleans produce empty fields.
 - `at(index)`: an integer index (truncated; NaN is 0) counted from the end when negative, `undefined` outside the array.
 - `includes(x, fromIndex?)` uses SameValueZero, so it finds NaN and treats `-0` and `0` as equal. `indexOf(x, fromIndex?)` and `lastIndexOf(x, fromIndex?)` use strict equality. All three search arrays of numbers, strings, booleans and symbols. Negative indices count from the end. Omitting the index starts `lastIndexOf` at the end, while explicitly passing `undefined` starts at zero.
 - `for (const x of xs)` (also over a `Uint8Array`, and over a string by code point, as are `[...text]` and `Array.from(text)`: a surrogate pair is one element, a lone surrogate its own).

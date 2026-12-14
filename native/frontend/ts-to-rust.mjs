@@ -35250,15 +35250,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (pending.length) parts.push({ kind: "arrayliteral", type, items: pending });
         pending = [];
       };
-      for (const item of elements) {
+      const lastEffect = elements.findLastIndex((item) => !isPure(typescript_default.isSpreadElement(item) ? item.expression : item));
+      for (const [index, item] of elements.entries()) {
         if (typescript_default.isOmittedExpression(item)) fail2(item, "array holes are unsupported");
         if (typescript_default.isSpreadElement(item)) {
           const spread = stripAssertions(item.expression);
           if (typescript_default.isArrayLiteralExpression(spread) && !spread.elements.length) continue;
           flush();
           const part = iterableArray(item.expression, locals);
+          const source2 = elementOf(part.type);
+          if (source2 && isCollection(source2) && typescript_default.isCallExpression(item.parent) && typescript_default.isPropertyAccessExpression(item.parent.expression) && ["push", "unshift", "splice"].includes(item.parent.expression.name.text) && !exactCopy(part, item.expression)) {
+            failShared(item, shareableKind(source2), "inserting elements of a collection array would share them in JavaScript");
+          }
+          if (source2 && part.type !== type && definedOf(element) === source2) {
+            const name = "__tsr_item" + chainCount++;
+            const value = coerce({ type: source2, ir: { kind: "variable", name } }, element, item);
+            parts.push({
+              kind: "arraycallback",
+              op: "map",
+              input: part.ir,
+              callback: { type: element, element: name, body: [{ kind: "return", value }] }
+            });
+            continue;
+          }
           if (part.type !== type) fail2(item, `spread of ${part.type} into ${type} is unsupported`);
-          parts.push(part.ir);
+          parts.push(index < lastEffect && part.ir.kind === "variable" ? { kind: "arrayconcat", type, parts: [part.ir] } : part.ir);
         } else {
           pending.push(coerce(owned(expression(item, locals), item), element, item));
         }
@@ -37360,6 +37376,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         } };
       }
     }
+    if (elementOf(receiverType) && name === "push") {
+      const receiver = stripParens3(target.expression);
+      const symbol = typescript_default.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+      const local = symbol && locals.get(symbol);
+      if (local && elementOf(local.type) && !local.loopBorrow && (!local.parameter || local.changes)) {
+        if (iterating.has(symbol)) fail2(node, "an array cannot change while for...of iterates it");
+        return { type: "f64", ir: { kind: "arraypush", name: local.name, items: arrayElements(node.arguments, local.type, locals) } };
+      }
+    }
     if (elementOf(receiverType) && name === "pop" && !node.arguments.length) {
       if (checker.isTupleType(checker.getNonNullableType(typeAt(target.expression)))) fail2(node, "pop of a tuple is unsupported");
       const receiver = stripParens3(target.expression);
@@ -37380,7 +37405,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail2(node, "splice requires a local array or an array parameter the function changes");
       }
       if (iterating.has(symbol)) fail2(node, "an array cannot change while for...of iterates it");
-      if (node.arguments.some((arg) => typescript_default.isSpreadElement(arg))) fail2(node, "spread arguments of splice are unsupported");
+      if (node.arguments.slice(0, 2).some(typescript_default.isSpreadElement)) fail2(node, "splice requires explicit positions before spread insertions");
       const position = (arg, what) => {
         const value = expression(arg, locals);
         if (value.type === "undefined") return { kind: "nonfinite", value: "nan" };
@@ -37388,13 +37413,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return value.ir;
       };
       const [start, count, ...inserted] = node.arguments;
-      const ir2 = {
-        kind: "arraysplice",
-        name: local.name,
-        items: inserted.map((item) => coerce(owned(expression(item, locals), item), elementOf(local.type), item))
-      };
+      const ir2 = { kind: "arraysplice", name: local.name };
       if (start) ir2.start = position(start, "start");
       if (count) ir2.count = position(count, "delete count");
+      if (inserted.some(typescript_default.isSpreadElement)) ir2.spread = arrayElements(inserted, local.type, locals);
+      else ir2.items = inserted.map((item) => coerce(owned(expression(item, locals), item), elementOf(local.type), item));
       return { type: local.type, ir: ir2 };
     }
     if (name === "slice" && typescript_default.isPropertyAccessExpression(stripParens3(target.expression)) && !q(stripParens3(target.expression)) && stripParens3(target.expression).name.text === "buffer" && typescript_default.isIdentifier(stripParens3(target.expression).expression) && node.arguments.length === 2) {
@@ -37433,15 +37456,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if ((readType === "bytes" || numericTyped(readType)) && (searchArray || name === "join" && node.arguments.length <= 1)) {
       const input = expression(target.expression, locals);
       const numbers = { kind: "typedtoarray", input: input.ir };
-      const argument = node.arguments[0] && expression(node.arguments[0], locals);
       if (name === "join") {
-        if (argument && argument.type !== "text") fail2(node.arguments[0], "join needs a string separator");
-        return { type: "text", ir: {
-          kind: "arrayjoin",
-          input: numbers,
-          separator: argument?.ir ?? { kind: "textliteral", units: [44] }
-        } };
+        return joinedArray({ type: arrayOf("f64"), ir: numbers }, node.arguments[0], locals);
       }
+      const argument = node.arguments[0] && expression(node.arguments[0], locals);
       if (argument.type !== "f64") fail2(node.arguments[0], `${name} needs a number argument`);
       return {
         type: name === "includes" ? "bool" : "f64",
@@ -38604,27 +38622,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     fail2(node, "unsupported regular expression call: " + name);
   }
+  function joinedArray(items, argument, locals) {
+    const comma = { kind: "textliteral", units: [44] };
+    const join6 = (a, b) => ({ kind: "arrayjoin", input: a.ir, separator: b.ir });
+    let separator = { type: "text", ir: comma };
+    if (argument && !(isUndefined(argument) && stripParens3(argument).kind !== K16.NullKeyword)) {
+      const value = expression(argument, locals);
+      if (value.type === "optionaltext") {
+        separator = { type: "text", ir: { kind: "bytefallback", left: value.ir, right: comma } };
+      } else if (value.type === "text") separator = value;
+      else fail2(argument, "join separator must be a string or undefined");
+    }
+    const receiver = items.ir.kind === "typedtoarray" ? items.ir.input : items.ir;
+    if (separator.ir.kind !== "textliteral" && receiver.kind === "variable") {
+      const name = "__tsr_separator" + chainCount++;
+      return { type: "text", ir: {
+        kind: "bind",
+        name,
+        value: separator.ir,
+        then: join6(items, { ir: { kind: "variable", name } })
+      } };
+    }
+    if (items.type === arrayOf("date") && separator.ir.kind !== "textliteral" && receiver.kind !== "load") {
+      return { type: "text", ir: dateOperands(items, separator, join6) };
+    }
+    return { type: "text", ir: join6(items, separator) };
+  }
   function regexCall(node, locals) {
     const target = node.expression;
     if (!typescript_default.isPropertyAccessExpression(target) || q(target)) return void 0;
     const name = target.name.text;
     if (name === "join" && node.arguments.length <= 1) {
       const items = expression(target.expression, locals);
-      if (["text", "f64", "bool", "date", "optionaltext", "nullish<text>"].some((element) => items.type === arrayOf(element))) {
-        const separator = node.arguments.length ? expression(node.arguments[0], locals) : { type: "text", ir: { kind: "textliteral", units: [44] } };
-        if (separator.type !== "text") fail2(node, "join separator must be a string");
-        if (items.type === arrayOf("date") && separator.ir.kind !== "textliteral" && items.ir.kind !== "load") {
-          const join6 = (a, b) => ({ kind: "arrayjoin", input: a.ir, separator: b.ir });
-          if (items.ir.kind !== "variable") return { type: "text", ir: dateOperands(items, separator, join6) };
-          const name2 = "__tsr_separator" + chainCount++;
-          return { type: "text", ir: {
-            kind: "bind",
-            name: name2,
-            value: separator.ir,
-            then: join6(items, { ir: { kind: "variable", name: name2 } })
-          } };
-        }
-        return { type: "text", ir: { kind: "arrayjoin", input: items.ir, separator: separator.ir } };
+      const element = elementOf(items.type);
+      if (element === "date" || ["text", "f64", "bool"].includes(nullishOf(element) ?? definedOf(element) ?? element)) {
+        return joinedArray(items, node.arguments[0], locals);
       }
     }
     const text = (argument) => {
@@ -40754,6 +40786,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (elementOf(local2?.type)) {
         if (local2.parameter && !local2.changes) fail2(receiver, "array parameters are borrowed read-only; copy into a local array first");
         if (iterating.has(symbol)) fail2(update, "an array cannot change while for...of iterates it");
+        if (update.arguments.length > 1) {
+          const items = arrayElements(update.arguments, local2.type, locals);
+          return [{ kind: "expr", value: { kind: "arraypush", name: local2.name, items } }];
+        }
         const element = elementOf(local2.type);
         return update.arguments.map((arg) => {
           if (typescript_default.isSpreadElement(arg)) {

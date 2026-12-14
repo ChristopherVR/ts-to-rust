@@ -2222,6 +2222,7 @@ impl<'m> Emitter<'m> {
                         | Expr::CellSet { .. }
                         | Expr::Mutate { .. }
                         | Expr::Bind { .. }
+                        | Expr::ArrayPush { .. }
                         | Expr::ArrayPop { .. }
                         | Expr::ArraySplice { .. }
                         | Expr::Diverge { .. }
@@ -6707,7 +6708,8 @@ impl<'m> Emitter<'m> {
             }
             Expr::ArrayJoin { input, separator } => {
                 let ty = self.expression_type(input, scope)?;
-                let optional_text = ty.element().and_then(Scalar::defined);
+                let optional = ty.element().and_then(Scalar::defined);
+                let nested = optional.and_then(Scalar::defined);
                 let module = self.int_module();
                 // The join of `items` by `separator`, both Rust expressions.
                 type Join<'a> = Box<dyn Fn(&str, &str) -> String + 'a>;
@@ -6716,17 +6718,31 @@ impl<'m> Emitter<'m> {
                         format!("{items}.join({separator})")
                     }),
                     // `null` and `undefined` elements join as empty strings.
-                    Some(_) if optional_text == Some(Scalar::Text) => {
+                    Some(_) if optional == Some(Scalar::Text) => {
                         Box::new(|items: &str, separator: &str| {
                             format!(
                                 "{items}.iter().map(|value| value.as_deref().unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join({separator})"
                             )
                         })
                     }
-                    Some(_) if optional_text.and_then(Scalar::defined) == Some(Scalar::Text) => {
+                    Some(_) if nested == Some(Scalar::Text) => {
                         Box::new(|items: &str, separator: &str| {
                             format!(
                                 "{items}.iter().map(|value| value.as_ref().and_then(|value| value.as_deref()).unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join({separator})"
+                            )
+                        })
+                    }
+                    Some(_) if matches!(nested.or(optional), Some(Scalar::F64 | Scalar::Bool)) => {
+                        let map = if nested.or(optional) == Some(Scalar::F64) {
+                            self.require_helpers(&["number_text"]);
+                            format!("self::{module}::number_text")
+                        } else {
+                            "|b| if b { \"true\" } else { \"false\" }.encode_utf16().collect::<::std::vec::Vec<u16>>()".to_owned()
+                        };
+                        let flatten = if nested.is_some() { ".flatten()" } else { "" };
+                        Box::new(move |items: &str, separator: &str| {
+                            format!(
+                                "{items}.iter().map(|value| value{flatten}.map({map}).unwrap_or_default()).collect::<::std::vec::Vec<_>>().join({separator})"
                             )
                         })
                     }
@@ -7571,11 +7587,27 @@ impl<'m> Emitter<'m> {
                     *nullable,
                 )?
             }
+            Expr::ArrayPush { name, items } => {
+                let (target, ty) = self.mutable_sequence(name, scope, "push")?;
+                if ty.element().is_none() {
+                    return invalid("push requires an array");
+                }
+                let items = self
+                    .owned_value(items, scope)?
+                    .expect(ty, "push arguments")?;
+                (
+                    Scalar::F64,
+                    format!(
+                        "{{ let __tsr_added = {items}; {target}.extend(__tsr_added); {target}.len() as f64 }}"
+                    ),
+                )
+            }
             Expr::ArraySplice {
                 name,
                 start,
                 count,
                 items,
+                spread,
             } => {
                 let Some(local) = scope.get(name).filter(|local| local.mutable) else {
                     return invalid(format!("splice requires a mutable array: {name}"));
@@ -7593,24 +7625,32 @@ impl<'m> Emitter<'m> {
                         None => "::core::option::Option::None".to_owned(),
                     })
                 };
-                let items = items
-                    .iter()
-                    .map(|item| {
-                        self.owned_value(item, scope)?
-                            .expect(element, "spliced element")
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let inserted = if let Some(spread) = spread {
+                    if !items.is_empty() {
+                        return invalid("splice expects either items or a spread array");
+                    }
+                    self.owned_value(spread, scope)?
+                        .expect(local.ty, "splice arguments")?
+                } else {
+                    let items = items
+                        .iter()
+                        .map(|item| {
+                            self.owned_value(item, scope)?
+                                .expect(element, "spliced element")
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    format!("::std::vec![{}]", items.join(", "))
+                };
                 self.require_helpers(&["array_splice"]);
                 let module = self.array_module();
                 (
                     local.ty,
                     format!(
-                        "self::{module}::splice({}{}, {}, {}, ::std::vec![{}])",
-                        if local.borrowed { "" } else { "&mut " },
-                        self.emitted_name(name, scope),
+                        "{{ let __tsr_start = {}; let __tsr_count = {}; let __tsr_items = {inserted}; self::{module}::splice({}{}, __tsr_start, __tsr_count, __tsr_items) }}",
                         position(start)?,
                         position(count)?,
-                        items.join(", ")
+                        if local.borrowed { "" } else { "&mut " },
+                        self.emitted_name(name, scope),
                     ),
                 )
             }

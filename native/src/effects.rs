@@ -728,6 +728,11 @@ impl<'a> Effects<'a> {
                 self.callback(callback);
             }
             Expr::MapFromPairs { input, .. } => self.expression(input),
+            Expr::ArrayPush { name, items } => {
+                self.names.insert(name);
+                self.assigned.insert(name);
+                self.expression(items);
+            }
             Expr::ArrayPop { name, .. } => {
                 self.names.insert(name);
                 self.assigned.insert(name);
@@ -737,10 +742,11 @@ impl<'a> Effects<'a> {
                 start,
                 count,
                 items,
+                spread,
             } => {
                 self.names.insert(name);
                 self.assigned.insert(name);
-                for value in [start, count].into_iter().flatten() {
+                for value in [start, count, spread].into_iter().flatten() {
                     self.expression(value);
                 }
                 self.expressions(items);
