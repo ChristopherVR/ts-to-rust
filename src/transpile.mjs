@@ -7781,9 +7781,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // current function keeps it too, and its own callers must pass fresh values.
   function forwarded(argument) {
     argument = stripParens(argument);
-    const declaration = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument)?.valueDeclaration;
+    const symbol = ts.isIdentifier(argument) ? checker.getSymbolAtLocation(argument) : undefined;
+    const declaration = symbol?.valueDeclaration;
     if (!declaration || !ts.isParameter(declaration) || declaration.parent !== currentFunction
-        || inlinedParams.has(checker.getSymbolAtLocation(argument))) return undefined;
+        || inlinedParams.has(symbol) || changingParams.has(symbol)) return undefined;
     // Only a borrowed Uint8Array parameter, which the call copies (a borrowed array is not
     // owned by this function, so keeping it would need the caller's array).
     if (valueType(checker.getTypeAtLocation(declaration)) !== 'bytes') return undefined;

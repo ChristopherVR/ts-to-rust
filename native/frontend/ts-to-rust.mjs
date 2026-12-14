@@ -16874,7 +16874,40 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
         const target = strip2(node.left);
         const kind = types.typedElementKind(target, env.s);
         if (kind) {
-          const name = compoundHelper(node, kind, node.operatorToken.getText(source).slice(0, -1));
+          const op = node.operatorToken.getText(source).slice(0, -1);
+          const recv = strip2(target.expression);
+          if (typescript_default.isExpressionStatement(node.parent) && typescript_default.isIdentifier(recv)) {
+            const sym = checker.getSymbolAtLocation(recv);
+            let reassigned = false;
+            (function scan2(n) {
+              if (reassigned || !n) return;
+              if (typescript_default.isBinaryExpression(n) && n.operatorToken.kind >= K5.FirstAssignment && n.operatorToken.kind <= K5.LastAssignment && typescript_default.isIdentifier(strip2(n.left)) && checker.getSymbolAtLocation(strip2(n.left)) === sym) {
+                reassigned = true;
+                return;
+              }
+              typescript_default.forEachChild(n, scan2);
+            })(target.argumentExpression);
+            (function scan2(n) {
+              if (reassigned || !n) return;
+              if (typescript_default.isBinaryExpression(n) && n.operatorToken.kind >= K5.FirstAssignment && n.operatorToken.kind <= K5.LastAssignment && typescript_default.isIdentifier(strip2(n.left)) && checker.getSymbolAtLocation(strip2(n.left)) === sym) {
+                reassigned = true;
+                return;
+              }
+              typescript_default.forEachChild(n, scan2);
+            })(node.right);
+            if (!reassigned) {
+              const recvName = localName(sym) ?? recv.text;
+              const idxVar = "__tsr_ci" + node.pos;
+              const oldVar = "__tsr_co" + node.pos;
+              edits.push({ pos: node.getStart(source), end: target.argumentExpression.getStart(source), text: `{ const ${idxVar} = ` });
+              visit(target.argumentExpression);
+              edits.push({ pos: target.argumentExpression.end, end: node.right.getStart(source), text: `; const ${oldVar} = ${recvName}[${idxVar}] ?? NaN; ${recvName}[${idxVar}] = ${oldVar} ${op} (`, after: true });
+              visit(node.right);
+              edits.push({ pos: node.end, end: node.parent.end, text: "); }", after: true });
+              return;
+            }
+          }
+          const name = compoundHelper(node, kind, op);
           edits.push({ pos: node.getStart(source), end: target.getStart(source), text: name + "(" + name + "Read(" });
           visit(target.expression);
           edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ", ", after: true });
@@ -34107,8 +34140,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function forwarded(argument) {
     argument = stripParens3(argument);
-    const declaration = typescript_default.isIdentifier(argument) && checker.getSymbolAtLocation(argument)?.valueDeclaration;
-    if (!declaration || !typescript_default.isParameter(declaration) || declaration.parent !== currentFunction || inlinedParams.has(checker.getSymbolAtLocation(argument))) return void 0;
+    const symbol = typescript_default.isIdentifier(argument) ? checker.getSymbolAtLocation(argument) : void 0;
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || !typescript_default.isParameter(declaration) || declaration.parent !== currentFunction || inlinedParams.has(symbol) || changingParams.has(symbol)) return void 0;
     if (valueType(checker.getTypeAtLocation(declaration)) !== "bytes") return void 0;
     return { declaration: currentFunction, index: currentFunction.parameters.indexOf(declaration) };
   }

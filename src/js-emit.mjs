@@ -3486,7 +3486,42 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         const target = strip(node.left);
         const kind = types.typedElementKind(target, env.s);
         if (kind) {
-          const name = compoundHelper(node, kind, node.operatorToken.getText(source).slice(0, -1));
+          const op = node.operatorToken.getText(source).slice(0, -1);
+          const recv = strip(target.expression);
+          if (ts.isExpressionStatement(node.parent) && ts.isIdentifier(recv)) {
+            const sym = checker.getSymbolAtLocation(recv);
+            let reassigned = false;
+            (function scan(n) {
+              if (reassigned || !n) return;
+              if (ts.isBinaryExpression(n) && n.operatorToken.kind >= K.FirstAssignment && n.operatorToken.kind <= K.LastAssignment
+                  && ts.isIdentifier(strip(n.left)) && checker.getSymbolAtLocation(strip(n.left)) === sym) {
+                reassigned = true;
+                return;
+              }
+              ts.forEachChild(n, scan);
+            })(target.argumentExpression);
+            (function scan(n) {
+              if (reassigned || !n) return;
+              if (ts.isBinaryExpression(n) && n.operatorToken.kind >= K.FirstAssignment && n.operatorToken.kind <= K.LastAssignment
+                  && ts.isIdentifier(strip(n.left)) && checker.getSymbolAtLocation(strip(n.left)) === sym) {
+                reassigned = true;
+                return;
+              }
+              ts.forEachChild(n, scan);
+            })(node.right);
+            if (!reassigned) {
+              const recvName = localName(sym) ?? recv.text;
+              const idxVar = '__tsr_ci' + node.pos;
+              const oldVar = '__tsr_co' + node.pos;
+              edits.push({ pos: node.getStart(source), end: target.argumentExpression.getStart(source), text: `{ const ${idxVar} = ` });
+              visit(target.argumentExpression);
+              edits.push({ pos: target.argumentExpression.end, end: node.right.getStart(source), text: `; const ${oldVar} = ${recvName}[${idxVar}] ?? NaN; ${recvName}[${idxVar}] = ${oldVar} ${op} (`, after: true });
+              visit(node.right);
+              edits.push({ pos: node.end, end: node.parent.end, text: '); }', after: true });
+              return;
+            }
+          }
+          const name = compoundHelper(node, kind, op);
           edits.push({ pos: node.getStart(source), end: target.getStart(source), text: name + '(' + name + 'Read(' });
           visit(target.expression);
           edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ', ', after: true });
