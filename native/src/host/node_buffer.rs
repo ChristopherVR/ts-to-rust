@@ -298,6 +298,37 @@ pub mod __tsr_host_node_buffer {
         index(&buffer.0, i).map(|at| f64::from(data(&buffer.0)[at]))
     }
 
+    pub fn at(buffer: Buffer, i: f64) -> Option<f64> {
+        let i = if i.is_nan() { 0.0 } else { i.trunc() };
+        let view = &buffer.0;
+        let offset = if i < 0.0 {
+            (view.end - view.start) as f64 + i
+        } else {
+            i
+        };
+        optional_get(buffer, offset)
+    }
+
+    pub fn join(buffer: Buffer, separator: &[u16]) -> Vec<u16> {
+        let view = &buffer.0;
+        let mut out = Vec::with_capacity(view.end - view.start);
+        for (i, &byte) in data(view)[view.start..view.end].iter().enumerate() {
+            if i != 0 {
+                out.extend_from_slice(separator);
+            }
+            // A byte has at most three decimal digits. Emit them directly
+            // into the UTF-16 result without allocating a string per byte.
+            if byte >= 100 {
+                out.push(u16::from(b'0' + byte / 100));
+            }
+            if byte >= 10 {
+                out.push(u16::from(b'0' + byte / 10 % 10));
+            }
+            out.push(u16::from(b'0' + byte % 10));
+        }
+        out
+    }
+
     /// Indexed assignment returns its right-hand side, even for ignored writes.
     pub fn set(buffer: Buffer, i: f64, value: f64) -> f64 {
         if let Some(at) = index(&buffer.0, i) {
@@ -306,22 +337,62 @@ pub mod __tsr_host_node_buffer {
         value
     }
 
+    fn relative(view: &View, value: f64) -> usize {
+        let offset = value.trunc();
+        if offset < 0.0 {
+            view.end.saturating_sub((-offset) as usize).max(view.start)
+        } else {
+            view.start.saturating_add(offset as usize).min(view.end)
+        }
+    }
+
     pub fn slice(buffer: Buffer, start: f64, end: f64) -> Buffer {
         let view = &buffer.0;
-        let position = |value: f64| {
-            let offset = value.trunc();
-            if offset < 0.0 {
-                view.end.saturating_sub((-offset) as usize).max(view.start)
-            } else {
-                view.start.saturating_add(offset as usize).min(view.end)
-            }
-        };
-        let start = position(start);
+        let start = relative(view, start);
         Buffer(Arc::new(View {
             data: Arc::clone(&view.data),
             start,
-            end: position(end).max(start),
+            end: relative(view, end).max(start),
         }))
+    }
+
+    pub fn copy_within(buffer: Buffer, to: f64, start: f64, end: f64) -> Buffer {
+        let view = &buffer.0;
+        let to = relative(view, to);
+        let start = relative(view, start);
+        let count = relative(view, end).saturating_sub(start).min(view.end - to);
+        data(view).copy_within(start..start + count, to);
+        buffer
+    }
+
+    pub fn reverse(buffer: Buffer) -> Buffer {
+        let view = &buffer.0;
+        data(view)[view.start..view.end].reverse();
+        buffer
+    }
+
+    pub fn sort(buffer: Buffer) -> Buffer {
+        let view = &buffer.0;
+        data(view)[view.start..view.end].sort_unstable();
+        buffer
+    }
+
+    pub fn swap(buffer: Buffer, width: f64) -> Result<Buffer, Error> {
+        let view = &buffer.0;
+        let width = match width {
+            2.0 => 2,
+            4.0 => 4,
+            8.0 => 8,
+            _ => return Err(range_error("width", width, "2, 4 or 8")),
+        };
+        if !(view.end - view.start).is_multiple_of(width) {
+            let message = ::std::format!("Buffer size must be a multiple of {}-bits", width * 8);
+            return Err(Error::new("RangeError", message.encode_utf16().collect()));
+        }
+        for word in data(view)[view.start..view.end].chunks_exact_mut(width) {
+            word.reverse();
+        }
+        Ok(buffer)
     }
 
     fn position(view: &View, offset: f64, width: usize) -> Result<usize, Error> {

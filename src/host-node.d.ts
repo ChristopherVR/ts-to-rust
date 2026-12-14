@@ -3,6 +3,10 @@
 // what compiled code supports, so anything else is a type error.
 
 interface Buffer extends Uint8Array<ArrayBuffer> {
+  swap16(): this;
+  swap32(): this;
+  swap64(): this;
+  reverse(): this;
   readUInt8(offset?: number): number;
   writeUInt8(value: number, offset?: number): number;
   readUInt16LE(offset?: number): number;

@@ -1941,6 +1941,60 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "buffer.at",
+        NODE_BUFFER,
+        "at",
+        None,
+        [Value(buffer), Number],
+        Returns::Type(optional_number),
+        false
+    ),
+    op!(
+        "buffer.join",
+        NODE_BUFFER,
+        "join",
+        None,
+        [Value(buffer), Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "buffer.copyWithin",
+        NODE_BUFFER,
+        "copy_within",
+        None,
+        [Value(buffer), Number, Number, Number],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "buffer.reverse",
+        NODE_BUFFER,
+        "reverse",
+        None,
+        [Value(buffer)],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "buffer.sort",
+        NODE_BUFFER,
+        "sort",
+        None,
+        [Value(buffer)],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "buffer.swap",
+        NODE_BUFFER,
+        "swap",
+        None,
+        [Value(buffer), Number],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
         "buffer.set",
         NODE_BUFFER,
         "set",

@@ -53,6 +53,69 @@ test('Buffer logical byte assignments distinguish missing and zero and skip unus
   `);
 });
 
+test('Buffer.at and join respect slice boundaries and argument side effects', async t => {
+  await matchesNode(t, `
+    function separator(b: Buffer): string { b[0] = 56; return '🦉'; }
+    function joined(b: Buffer, sep?: string): string { return b.join(sep); }
+    export function run(): string {
+      const b = Buffer.from([0, 1, 2, 255, 0]).slice(1, -1);
+      const out: string[] = [];
+      for (const i of [0, -1, 1.9, -1.9, -0.5, -3, -4, 3, NaN, Infinity, -Infinity]) {
+        out.push(String(b.at(i)));
+      }
+      const empty = Buffer.alloc(0);
+      return [out.join(','), b.join(), b.join(separator(b)), joined(b), joined(b, ''),
+        empty.join('x'), String(empty.at(NaN)), Buffer.from([0, 9, 10, 99, 100, 101, 255]).join()].join('/');
+    }
+  `);
+});
+
+test('Buffer byte reordering mutates only the visible view and returns its original identity', async t => {
+  await matchesNode(t, `
+    function offset(b: Buffer): number { b[0] = 90; return -3; }
+    export function run(): string {
+      const b = Buffer.from([77, 8, 9, 6, 50, 4, 100, 2, 1, 88]);
+      const view = b.subarray(1, -1);
+      const out: string[] = [];
+      out.push(String(view.reverse() === view), b.toString('hex'));
+      out.push(String(view.copyWithin(1, 0, 5) === view), b.toString('hex'));
+      view.copyWithin(offset(view), -Infinity, Infinity);
+      out.push(b.toString('hex'));
+      view.copyWithin(-6, -4, -1);
+      view.copyWithin(NaN, 7, 1);
+      out.push(b.toString('hex'), String(view.sort() === view), b.toString('hex'));
+      out.push(String(view.swap16() === view), b.toString('hex'));
+      out.push(String(view.swap32() === view), b.toString('hex'));
+      out.push(String(view.swap64() === view), b.toString('hex'));
+      out.push(view.sort(undefined).reverse().swap16().toString('hex'));
+      return out.join('/');
+    }
+  `);
+});
+
+test('Buffer swaps validate the entire view before changing any bytes', async t => {
+  await matchesNode(t, `
+    function swap(size: number, width: number): string {
+      const b = Buffer.from('abcdefghijk').slice(1, 1 + size);
+      try {
+        if (width === 2) b.swap16();
+        else if (width === 4) b.swap32();
+        else b.swap64();
+        return b.toString();
+      } catch (error) {
+        return error instanceof Error ? [error.name, error.message, b.toString()].join('/') : 'unexpected';
+      }
+    }
+    export function run(): string {
+      const results: string[] = [];
+      for (const size of [0, 1, 2, 4, 6, 8, 9]) {
+        for (const width of [2, 4, 8]) results.push(swap(size, width));
+      }
+      return results.join('|');
+    }
+  `);
+});
+
 test('legacy Buffer calls and constructors copy bytes and validate numeric sizes', async t => {
   await matchesNode(t, `
     import { Buffer as B } from 'node:buffer';

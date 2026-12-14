@@ -1621,6 +1621,20 @@ export function createHost(ctx) {
     const buffer = lower(receiver, locals, type, 'the Buffer');
     const start = arg => optional(arg, 'f64', bits(0));
     const end = arg => optional(arg, 'f64', { kind: 'nonfinite', value: 'infinity' });
+    if (method === 'at' && args.length === 1) return host('buffer.at', [buffer, start(args[0])], 'optionalnumber');
+    if (method === 'join' && args.length <= 1) {
+      return host('buffer.join', [buffer, optional(args[0], 'text', textLiteral(','))], 'text');
+    }
+    if (method === 'copyWithin' && args.length >= 2 && args.length <= 3) {
+      return host('buffer.copyWithin', [buffer, start(args[0]), start(args[1]), end(args[2])], type);
+    }
+    if (method === 'reverse' && !args.length) return host('buffer.reverse', [buffer], type);
+    if (method === 'sort' && (!args.length || args.length === 1 && ctx.isUndefined(strip(args[0])))) {
+      return host('buffer.sort', [buffer], type);
+    }
+    if (['swap16', 'swap32', 'swap64'].includes(method) && !args.length) {
+      return host('buffer.swap', [buffer, bits(Number(method.slice(4)) / 8)], type);
+    }
     const numeric = /^(read|write)(BigInt|BigUInt|BigUint|Int|UInt|Uint|Float|Double)(8|16|32|64)?(LE|BE)?$/u.exec(method);
     if (numeric) {
       const [, action, format, width, endian] = numeric;
