@@ -893,6 +893,55 @@ export function order(): string {
 `, ['comparisons', 'coercion', 'caught', 'order']);
 });
 
+test('JSON callbacks receive the actual holder, including arrays and the root wrapper', async t => {
+  await compareStrings(t, `
+export function revive(): string {
+  const trace: string[] = [];
+  const result = JSON.parse('{"a":1,"b":2,"xs":[3,4]}', function (key, value) {
+    trace.push(key + '=' + String(this[key] === value) + '/' + String(Array.isArray(this)));
+    if (key === 'a') { this.b = 20; this.extra = 5; }
+    if (key === '0') { this[1] = 40; return undefined; }
+    if (key === '') return this;
+    return value;
+  });
+  return trace.join('|') + JSON.stringify(result);
+}
+export function replace(): string {
+  const data: Record<string, unknown> = { a: 1, b: 2, c: 3, xs: [4, 5] };
+  const trace: string[] = [];
+  const text = JSON.stringify(data, function (key, value) {
+    trace.push(key + '=' + String(this[key] === value));
+    if (key === '') trace.push(String(this[''] === data));
+    if (key === 'a') { this.b = 7; delete this.c; this.late = 8; }
+    if (key === '0') this[1] = 9;
+    return value;
+  });
+  return trace.join('|') + text + JSON.stringify(data);
+}
+export function annotated(): string {
+  const result = JSON.parse('{"tag":2}', function (this: Record<string, unknown>, k, v) {
+    if (k === 'tag') this.k = k;
+    return v;
+  });
+  return JSON.stringify(result);
+}
+export function nested(): string {
+  const result = JSON.parse('{"x":1}', function (key, value) {
+    if (key === 'x') {
+      this.label = 'outer';
+      this.inner = JSON.parse('{"n":2}', function (k, v) {
+        if (k === 'n') this.label = 'inner';
+        return v;
+      });
+      this.copy = JSON.parse('3', () => this.label);
+    }
+    return value;
+  });
+  return JSON.stringify(result);
+}
+`, ['revive', 'replace', 'annotated', 'nested']);
+});
+
 test('dynamic values outside the exact forms fail at conversion', async t => {
   await rejects(t, [
     ['method call', "export function f(x: unknown): string { return String((x as Record<string, unknown>).valueOf()); }\nexport function g(): string { return f(1); }\n", /unsupported/u],
@@ -902,8 +951,7 @@ test('dynamic values outside the exact forms fail at conversion', async t => {
     ['unsupported iterable', "export function f(): string { const a: unknown[] = [...new Set([1])]; return JSON.stringify(a); }\n", /array or string/u],
     ['accessor literal', "export function f(): string { const b: Record<string, unknown> = { get x() { return 1; } }; return JSON.stringify(b); }\n", /accessors/u],
     ['prototype spread', "class C { a = 1; }\nexport function f(): string { const b: Record<string, unknown> = { ...new C() }; return JSON.stringify(b); }\n", /class|cannot become/u],
-    ['reviver using this', "export function f(): string { const x: unknown = JSON.parse('1', function (k, v) { return this; }); return String(x); }\n", /this/u],
-    ['replacer using this', "export function f(): string { return JSON.stringify({ a: 1 }, function (k, v) { return this; }) ?? ''; }\n", /this/u],
+    ['reviver context', "export function f(): string { return JSON.parse('1', function (k: string, v: any, context?: unknown) { return context; }); }\n", /third argument/u],
     ['type guard to a record', "interface P { a: number }\nexport function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.filter((v): v is P => typeof v === 'object').length; return 0; }\n", /type guard/u],
     ['record parameter to dynamic', "interface P { a: number }\nexport function f(p: P): string { const x: Record<string, unknown> = { p }; return JSON.stringify(x); }\n", /share/u],
     ['record used after it became dynamic', "interface P { a: number }\nexport function f(): string { const p: P = { a: 1 }; const x: unknown = p; return JSON.stringify(x) + p.a; }\n", /afterwards/u],

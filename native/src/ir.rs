@@ -1207,7 +1207,7 @@ pub(crate) enum Expr {
         /// replacer): the result is fallible.
         #[serde(default)]
         dynamic: bool,
-        /// A replacer function (`fn<dyn;text;dyn>`, a closure) of a dynamic value.
+        /// A replacer closure (`fn<dyn;dyn;text;dyn>`) taking the holder, key and value.
         #[serde(default)]
         replacer: Option<Box<Expr>>,
         /// An array replacer (a `dyn` array of property names) of a dynamic value.

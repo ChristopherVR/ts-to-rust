@@ -482,7 +482,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     } });
   // Dynamically typed values (src/dynamic.mjs).
   const dynamic = createDynamic({ checker, fail, expression: (node, locals) => expression(node, locals),
-    reasonView, plainLink: node => plainLinks.has(node),
+    reasonView, plainLink: node => plainLinks.has(node), dynamicThis: () => currentThis?.type === DYN,
     valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
     owned: (value, node) => owned(value, node), builtin: identifier => builtin(identifier),
     shorthandValue: (property, locals) => {
@@ -7506,22 +7506,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return [...(shape.items ?? []), ...(shape.fields ?? [])].some(field => jsonDynamic(field.v, seen));
   }
 
-  // A reviver of `JSON.parse` or a replacer function of `JSON.stringify`: a closure taking the
-  // key (a string) and the value (dynamic) and returning a dynamic value. `this` (the holder)
-  // and the reviver's third argument (the source text) are unsupported.
+  // The runtime passes the holder before the key and value. An ordinary
+  // function sees it as `this`. An arrow keeps its enclosing receiver.
   function jsonCallback(node, locals, role) {
     const fnNode = stripParens(node);
     if (!ts.isArrowFunction(fnNode) && !ts.isFunctionExpression(fnNode)) {
       fail(node, `a JSON ${role} must be an arrow function or a function expression`);
     }
-    if (fnNode.parameters.length > 2) fail(fnNode.parameters[2], `the third argument of a JSON ${role} is unsupported`);
-    if (ts.isFunctionExpression(fnNode)) {
-      (function scan(child) {
-        if (child.kind === K.ThisKeyword) fail(child, `this in a JSON ${role} (the object holding the value) is unsupported`);
-        if (!ts.isFunctionLike(child) || ts.isArrowFunction(child)) ts.forEachChild(child, scan);
-      })(fnNode.body);
+    const first = fnNode.parameters[0];
+    const explicit = first && ts.isIdentifier(first.name) && first.name.text === 'this';
+    if (explicit) {
+      const type = checker.getTypeAtLocation(first.name);
+      if (!(type.flags & ts.TypeFlags.Any) && valueType(type) !== DYN) fail(first, 'a JSON callback needs a dynamic this type');
     }
-    return closureExpression(fnNode, locals, 'fn<dyn;text;dyn>', false, { anyDynamic: true }).ir;
+    const parameters = explicit ? fnNode.parameters.slice(1) : fnNode.parameters;
+    if (parameters.length > 2) fail(parameters[2], `the third argument of a JSON ${role} is unsupported`);
+    const name = '__tsr_holder' + chainCount++;
+    const saved = currentThis;
+    if (ts.isFunctionExpression(fnNode)) currentThis = { type: DYN, ir: { kind: 'variable', name } };
+    try {
+      const { ir } = closureExpression(fnNode, locals, 'fn<dyn;text;dyn>', false, { anyDynamic: true, parameters });
+      ir.type = 'fn<dyn;dyn;text;dyn>';
+      ir.params.unshift({ name });
+      return ir;
+    } finally {
+      currentThis = saved;
+    }
   }
 
   // How JSON.stringify writes a value of the TypeScript type `type` (compiled as `irType`).
@@ -9829,8 +9839,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (thisParameter) fail(thisParameter, '`this` is unsupported');
   }
 
-  function closureExpression(fnNode, locals, expected, allowAsync = false, { anyDynamic = false, immediateGenerator = false, handler = false } = {}) {
-    rejectThis(fnNode);
+  function closureExpression(fnNode, locals, expected, allowAsync = false,
+    { anyDynamic = false, immediateGenerator = false, handler = false, parameters = fnNode.parameters } = {}) {
+    if (parameters === fnNode.parameters) rejectThis(fnNode);
     let type = expected;
     if (!type) {
       const contextual = checker.getContextualType(fnNode);
@@ -9849,11 +9860,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!fnNode.body) fail(fnNode, 'a function value needs a body');
     // `(a, ...rest) =>` where the function type has no rest parameter: `rest` gathers the
     // parameters from its position on (none, when the type has fewer).
-    const restIndex = fnNode.parameters.findIndex(param => param.dotDotDotToken);
+    const restIndex = parameters.findIndex(param => param.dotDotDotToken);
     const gathers = restIndex >= 0 && !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode));
-    const named = gathers ? restIndex : fnNode.parameters.length;
+    const named = gathers ? restIndex : parameters.length;
     if (named > signature.params.length) {
-      fail(fnNode.parameters[signature.params.length], 'closure takes more parameters than its function type');
+      fail(parameters[signature.params.length], 'closure takes more parameters than its function type');
     }
     // A nested function declaration that is only called may change its collection parameters
     // in place: they are lent to it (see `mutSlots`).
@@ -9869,7 +9880,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const prologueValues = [];
     const params = signature.params.map((paramType, index) => {
       if (paramType.startsWith('mut<')) {
-        const param = fnNode.parameters[index];
+        const param = parameters[index];
         if (!param || !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
           fail(param ?? fnNode, 'a parameter a nested function changes must be a plain name');
         }
@@ -9877,14 +9888,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         changingParams.add(checker.getSymbolAtLocation(param.name));
         return { name: binding.name };
       }
-      const param = gathers && index >= restIndex ? undefined : fnNode.parameters[index];
+      const param = gathers && index >= restIndex ? undefined : parameters[index];
       if (!param) return { name: '__tsr_arg' + index };
       if (paramType === 'error') {
         return { name: bindLocal(param.name, { type: 'caught', caught: true }, scope).name };
       }
       if (param.dotDotDotToken) {
         // `(...xs: T[]) =>`: the last parameter of a function type with a rest parameter.
-        if (index !== fnNode.parameters.length - 1 || index !== signature.params.length - 1
+        if (index !== parameters.length - 1 || index !== signature.params.length - 1
             || !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode))) {
           fail(param, 'a closure rest parameter needs a function type whose last parameter is a rest parameter');
         }
@@ -9923,8 +9934,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A call passes every parameter of the function type, so the rest array has one element
       // per parameter from its position on. An optional parameter would leave JavaScript's
       // array shorter when a caller omits it, which the function value cannot tell.
-      const param = fnNode.parameters[restIndex];
-      if (restIndex !== fnNode.parameters.length - 1) fail(param, 'a rest parameter must be the last parameter');
+      const param = parameters[restIndex];
+      if (restIndex !== parameters.length - 1) fail(param, 'a rest parameter must be the last parameter');
       const gathered = signature.params.slice(restIndex);
       gathered.forEach(paramType => {
         if (definedOf(paramType) || nullishOf(paramType)) {

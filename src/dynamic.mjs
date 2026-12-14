@@ -107,6 +107,7 @@ export function createDynamic(ctx) {
       if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isDynamic(ctx.typeAt(node.expression))) return true;
       node = node.expression;
     }
+    if (node.kind === K.ThisKeyword && ctx.dynamicThis()) return true;
     // Calls whose `any` results are dynamic values.
     if (ts.isCallExpression(node)) {
       return builtinName(node.expression, 'JSON', ['parse']) || builtinName(node.expression, 'Object', ['values', 'entries'])

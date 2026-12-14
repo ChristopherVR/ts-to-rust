@@ -24872,6 +24872,7 @@ function createDynamic(ctx) {
       if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && isDynamic(ctx.typeAt(node.expression))) return true;
       node = node.expression;
     }
+    if (node.kind === K13.ThisKeyword && ctx.dynamicThis()) return true;
     if (typescript_default.isCallExpression(node)) {
       return builtinName2(node.expression, "JSON", ["parse"]) || builtinName2(node.expression, "Object", ["values", "entries"]) && node.arguments.length === 1 && isDynamicNode(node.arguments[0]);
     }
@@ -28361,6 +28362,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     expression: (node, locals) => expression(node, locals),
     reasonView,
     plainLink: (node) => plainLinks.has(node),
+    dynamicThis: () => currentThis?.type === DYN,
     valueType: (type) => valueType(type),
     typeAt: (node) => typeAt(node),
     stripParens: (node) => stripParens3(node),
@@ -34554,14 +34556,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!typescript_default.isArrowFunction(fnNode) && !typescript_default.isFunctionExpression(fnNode)) {
       fail2(node, `a JSON ${role} must be an arrow function or a function expression`);
     }
-    if (fnNode.parameters.length > 2) fail2(fnNode.parameters[2], `the third argument of a JSON ${role} is unsupported`);
-    if (typescript_default.isFunctionExpression(fnNode)) {
-      (function scan(child) {
-        if (child.kind === K16.ThisKeyword) fail2(child, `this in a JSON ${role} (the object holding the value) is unsupported`);
-        if (!typescript_default.isFunctionLike(child) || typescript_default.isArrowFunction(child)) typescript_default.forEachChild(child, scan);
-      })(fnNode.body);
+    const first = fnNode.parameters[0];
+    const explicit = first && typescript_default.isIdentifier(first.name) && first.name.text === "this";
+    if (explicit) {
+      const type = checker.getTypeAtLocation(first.name);
+      if (!(type.flags & typescript_default.TypeFlags.Any) && valueType(type) !== DYN) fail2(first, "a JSON callback needs a dynamic this type");
     }
-    return closureExpression(fnNode, locals, "fn<dyn;text;dyn>", false, { anyDynamic: true }).ir;
+    const parameters = explicit ? fnNode.parameters.slice(1) : fnNode.parameters;
+    if (parameters.length > 2) fail2(parameters[2], `the third argument of a JSON ${role} is unsupported`);
+    const name = "__tsr_holder" + chainCount++;
+    const saved = currentThis;
+    if (typescript_default.isFunctionExpression(fnNode)) currentThis = { type: DYN, ir: { kind: "variable", name } };
+    try {
+      const { ir: ir2 } = closureExpression(fnNode, locals, "fn<dyn;text;dyn>", false, { anyDynamic: true, parameters });
+      ir2.type = "fn<dyn;dyn;text;dyn>";
+      ir2.params.unshift({ name });
+      return ir2;
+    } finally {
+      currentThis = saved;
+    }
   }
   function jsonShape(type, irType, node) {
     const unsupported2 = (what) => fail2(node, `JSON.stringify of ${what} is unsupported`);
@@ -36583,8 +36596,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const thisParameter = fnNode.parameters.find((param) => typescript_default.isIdentifier(param.name) && param.name.text === "this");
     if (thisParameter) fail2(thisParameter, "`this` is unsupported");
   }
-  function closureExpression(fnNode, locals, expected, allowAsync = false, { anyDynamic = false, immediateGenerator = false, handler = false } = {}) {
-    rejectThis(fnNode);
+  function closureExpression(fnNode, locals, expected, allowAsync = false, { anyDynamic = false, immediateGenerator = false, handler = false, parameters = fnNode.parameters } = {}) {
+    if (parameters === fnNode.parameters) rejectThis(fnNode);
     let type = expected;
     if (!type) {
       const contextual = checker.getContextualType(fnNode);
@@ -36601,11 +36614,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (fnNode.typeParameters?.length) fail2(fnNode, "generic closures are unsupported");
     if (typescript_default.isFunctionExpression(fnNode) && fnNode.name && !immediateGenerator) fail2(fnNode, "named function expressions are unsupported");
     if (!fnNode.body) fail2(fnNode, "a function value needs a body");
-    const restIndex = fnNode.parameters.findIndex((param) => param.dotDotDotToken);
+    const restIndex = parameters.findIndex((param) => param.dotDotDotToken);
     const gathers = restIndex >= 0 && !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode));
-    const named2 = gathers ? restIndex : fnNode.parameters.length;
+    const named2 = gathers ? restIndex : parameters.length;
     if (named2 > signature2.params.length) {
-      fail2(fnNode.parameters[signature2.params.length], "closure takes more parameters than its function type");
+      fail2(parameters[signature2.params.length], "closure takes more parameters than its function type");
     }
     const lends = typescript_default.isFunctionDeclaration(fnNode) && closureKind(fnNode) !== "owned";
     if (!lends && signature2.params.some((param) => param.startsWith("mut<"))) {
@@ -36617,7 +36630,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const prologueValues = [];
     const params = signature2.params.map((paramType, index) => {
       if (paramType.startsWith("mut<")) {
-        const param2 = fnNode.parameters[index];
+        const param2 = parameters[index];
         if (!param2 || !typescript_default.isIdentifier(param2.name) || param2.initializer || param2.dotDotDotToken || param2.questionToken) {
           fail2(param2 ?? fnNode, "a parameter a nested function changes must be a plain name");
         }
@@ -36625,13 +36638,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         changingParams.add(checker.getSymbolAtLocation(param2.name));
         return { name: binding2.name };
       }
-      const param = gathers && index >= restIndex ? void 0 : fnNode.parameters[index];
+      const param = gathers && index >= restIndex ? void 0 : parameters[index];
       if (!param) return { name: "__tsr_arg" + index };
       if (paramType === "error") {
         return { name: bindLocal(param.name, { type: "caught", caught: true }, scope).name };
       }
       if (param.dotDotDotToken) {
-        if (index !== fnNode.parameters.length - 1 || index !== signature2.params.length - 1 || !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode))) {
+        if (index !== parameters.length - 1 || index !== signature2.params.length - 1 || !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode))) {
           fail2(param, "a closure rest parameter needs a function type whose last parameter is a rest parameter");
         }
       }
@@ -36659,8 +36672,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { name: binding.name };
     });
     if (gathers) {
-      const param = fnNode.parameters[restIndex];
-      if (restIndex !== fnNode.parameters.length - 1) fail2(param, "a rest parameter must be the last parameter");
+      const param = parameters[restIndex];
+      if (restIndex !== parameters.length - 1) fail2(param, "a rest parameter must be the last parameter");
       const gathered = signature2.params.slice(restIndex);
       gathered.forEach((paramType) => {
         if (definedOf(paramType) || nullishOf(paramType)) {

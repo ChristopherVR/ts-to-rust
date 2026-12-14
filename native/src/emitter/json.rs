@@ -91,13 +91,13 @@ impl Emitter<'_> {
                         .contains(&(std::ptr::from_ref(replacer) as usize));
                     let closure = self.closure(replacer, *ty, fallible, scope)?;
                     let call = if fallible {
-                        "__tsr_json_replacer(key.to_vec(), value)".to_owned()
+                        "__tsr_json_replacer(holder, key.to_vec(), value)".to_owned()
                     } else {
-                        "::core::result::Result::Ok(__tsr_json_replacer(key.to_vec(), value))"
+                        "::core::result::Result::Ok(__tsr_json_replacer(holder, key.to_vec(), value))"
                             .to_owned()
                     };
                     body.push_str(&format!(
-                        "let mut __tsr_json_replacer = {closure}; __tsr_json_written = __tsr_json_0.json_replaced(out, ::core::option::Option::Some(&mut |key: &[u16], value| {call}), {keys}); "
+                        "let mut __tsr_json_replacer = {closure}; __tsr_json_written = __tsr_json_0.json_replaced(out, ::core::option::Option::Some(&mut |holder, key: &[u16], value| {call}), {keys}); "
                     ));
                 }
                 None if json.keys.is_some() => body.push_str(&format!(

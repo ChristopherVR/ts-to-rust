@@ -1357,7 +1357,7 @@ pub mod __tsr_dyn {
         /// `JSON.stringify(value)` written compactly into `out`: false (nothing written) when
         /// the result is `undefined`.
         pub fn json_write(&self, out: &mut Vec<u16>) -> Result<bool, Thrown> {
-            Json { out, stack: Vec::new(), replacer: None, keys: None }.property(Key::Root, self.clone())
+            self.json_replaced(out, None, None)
         }
 
         /// `JSON.stringify(value, replacer)` written compactly into `out`: `replacer` is called
@@ -1366,10 +1366,11 @@ pub mod __tsr_dyn {
         pub fn json_replaced(
             &self,
             out: &mut Vec<u16>,
-            replacer: Option<&mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>>,
+            replacer: Option<JsonCallback<'_>>,
             keys: Option<Vec<Vec<u16>>>,
         ) -> Result<bool, Thrown> {
-            Json { out, stack: Vec::new(), replacer, keys }.property(Key::Root, self.clone())
+            let holder = replacer.as_ref().map(|_| Value::object(::std::vec![(Vec::new(), self.clone())]));
+            Json { out, stack: Vec::new(), replacer, keys }.property(holder.as_ref().unwrap_or(self), Key::Root, self.clone())
         }
 
         /// `JSON.stringify(value)` of a dynamic value inside a static one: an error (a cycle)
@@ -1442,29 +1443,28 @@ pub mod __tsr_dyn {
         }
     }
 
+    /// A JSON replacer or reviver receives the holder, key and current value.
+    type JsonCallback<'f> = &'f mut dyn FnMut(Value, &[u16], Value) -> Result<Value, Thrown>;
+
     /// SerializeJSONProperty and its helpers, writing compactly (a `space` re-indents the
     /// text afterwards).
-    /// A replacer function of `JSON.stringify` (or a reviver of `JSON.parse`): called with a key
-    /// and a value.
-    type Replacer<'f> = &'f mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>;
-
     struct Json<'a, 'f> {
         out: &'a mut Vec<u16>,
         /// The arrays and objects being written: how each was reached, its identity and its
         /// constructor's name.
         stack: Vec<(Key, *const (), &'static str)>,
-        replacer: Option<Replacer<'f>>,
+        replacer: Option<JsonCallback<'f>>,
         keys: Option<Vec<Vec<u16>>>,
     }
 
     impl Json<'_, '_> {
         /// Writes `value` (reached by `key`); false when it writes nothing (`undefined`).
-        fn property(&mut self, key: Key, value: Value) -> Result<bool, Thrown> {
+        fn property(&mut self, holder: &Value, key: Key, value: Value) -> Result<bool, Thrown> {
             if let Some(Value::Function(_)) = value.own_method("toJSON") {
                 panic!("JSON.stringify of a dynamically typed object whose toJSON is a built-in function is unsupported");
             }
             let value = match self.replacer.as_mut() {
-                Some(replacer) => replacer(&key.text(), value)?,
+                Some(replacer) => replacer(holder.clone(), &key.text(), value)?,
                 None => value,
             };
             match &value {
@@ -1493,7 +1493,7 @@ pub mod __tsr_dyn {
                             self.out.push(44);
                         }
                         let item = value.get_at(index as f64)?;
-                        if !self.property(Key::Index(index), item)? {
+                        if !self.property(&value, Key::Index(index), item)? {
                             self.out.extend(units("null"));
                         }
                     }
@@ -1516,7 +1516,7 @@ pub mod __tsr_dyn {
                         }
                         json_quote(self.out, &key);
                         self.out.push(58);
-                        if self.property(Key::Property(key), item)? {
+                        if self.property(&value, Key::Property(key), item)? {
                             first = false;
                         } else {
                             self.out.truncate(mark);
@@ -1568,7 +1568,7 @@ pub mod __tsr_dyn {
     /// innermost first; an `undefined` result deletes the property.
     pub fn json_revive(
         text: &[u16],
-        reviver: &mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>,
+        reviver: JsonCallback<'_>,
     ) -> Result<Value, Thrown> {
         let root = Value::object(::std::vec![(Vec::new(), json_parse(text)?)]);
         internalize(&root, Vec::new(), reviver)
@@ -1577,7 +1577,7 @@ pub mod __tsr_dyn {
     fn internalize(
         holder: &Value,
         key: Vec<u16>,
-        reviver: &mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>,
+        reviver: JsonCallback<'_>,
     ) -> Result<Value, Thrown> {
         let value = holder.get(&key)?;
         let keys: Vec<Vec<u16>> = match &value {
@@ -1593,7 +1593,7 @@ pub mod __tsr_dyn {
                 value.set(&key, revived)?;
             }
         }
-        reviver(&key, value)
+        reviver(holder.clone(), &key, value)
     }
 
 

@@ -502,7 +502,7 @@ impl Emitter<'_> {
             }
             D::Parse => {
                 let call = match args.get(1) {
-                    // `JSON.parse(text, reviver)`: the reviver is a closure of the key and value.
+                    // `JSON.parse(text, reviver)`: pass the holder as the callback receiver.
                     Some(reviver) => {
                         let Expr::Closure { ty, .. } = reviver else {
                             return invalid("a JSON.parse reviver must be a closure");
@@ -512,13 +512,13 @@ impl Emitter<'_> {
                             .contains(&(std::ptr::from_ref(reviver) as usize));
                         let closure = self.closure(reviver, *ty, fallible, scope)?;
                         let call = if fallible {
-                            "__tsr_reviver(key.to_vec(), value)".to_owned()
+                            "__tsr_reviver(holder, key.to_vec(), value)".to_owned()
                         } else {
-                            "::core::result::Result::Ok(__tsr_reviver(key.to_vec(), value))"
+                            "::core::result::Result::Ok(__tsr_reviver(holder, key.to_vec(), value))"
                                 .to_owned()
                         };
                         format!(
-                            "{{ let mut __tsr_reviver = {closure}; {module}::json_revive({}, &mut |key: &[u16], value| {call}) }}",
+                            "{{ let mut __tsr_reviver = {closure}; {module}::json_revive({}, &mut |holder, key: &[u16], value| {call}) }}",
                             text(0)?
                         )
                     }
