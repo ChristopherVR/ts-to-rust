@@ -18335,6 +18335,25 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
     });
   }
   visit(source);
+  const calledDynamicExports = /* @__PURE__ */ new Set();
+  function recordCalledDynamicExports(caller, { symbol, commonJs }) {
+    if (!symbol || commonJs) return;
+    const exports = checker.getExportsOfModule(symbol);
+    (function scan(node) {
+      if (typescript_default.isCallExpression(node) && !node.questionDotToken) {
+        const member = typescript_default.skipParentheses(node.expression);
+        if (typescript_default.isPropertyAccessExpression(member) && !member.questionDotToken) {
+          const receiver = typescript_default.skipParentheses(member.expression);
+          const binding = typescript_default.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+          if (binding && namespaceImports.get(binding) === symbol) {
+            const called = exports.find((item) => item.name === member.name.text);
+            if (called?.valueDeclaration && typescript_default.isFunctionDeclaration(called.valueDeclaration)) calledDynamicExports.add(called);
+          }
+        }
+      }
+      typescript_default.forEachChild(node, scan);
+    })(caller);
+  }
   function inUnreferencedHelper(call) {
     const file = call.getSourceFile();
     if (file === source) return false;
@@ -18342,7 +18361,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
     while (fn && fn.parent !== file) fn = fn.parent;
     if (!fn || !typescript_default.isFunctionDeclaration(fn) || !fn.name) return false;
     const sym = checker.getSymbolAtLocation(fn.name);
-    if (!sym) return false;
+    if (!sym || calledDynamicExports.has(sym)) return false;
     let referenced = false;
     (function scanFile(node) {
       if (referenced) return;
@@ -18391,7 +18410,9 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       link(argument);
     } else if (typescript_default.isStringLiteralLike(argument)) {
       const commonJs = dynamicUse(call);
-      dynamicImports.set(call, { ...link(argument), commonJs });
+      const imported = { ...link(argument), commonJs };
+      dynamicImports.set(call, imported);
+      recordCalledDynamicExports(call.getSourceFile(), imported);
     } else {
       const paths2 = importChoices(checker, argument);
       if (!paths2) fail3(call, "dynamic import() needs one string literal specifier or a finite union of string literals");

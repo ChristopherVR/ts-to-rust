@@ -680,6 +680,16 @@ export async function run(): Promise<string> {
   'run: literal8 await repeat12 then answer8',
 ]));
 
+test('a literal second hop links through a called dynamic namespace export', t => traces(t, `
+export async function run(): Promise<string> {
+  const bridge = await import('./bridge.js');
+  return await bridge.read();
+}
+`, {
+  'bridge.ts': "export async function read(): Promise<string> { const m = await import('./value.js'); return m.label; }",
+  'value.ts': "export const label = 'linked';",
+}, ['run'], ['run: linked']));
+
 test('computed constant imports link and type-check newly discovered dependencies', t => traces(t, `
 const DIR = './';
 export async function run(): Promise<string> {

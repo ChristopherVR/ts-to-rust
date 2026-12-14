@@ -445,6 +445,26 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   visit(source);
   // A module that only import() loads is visited after the static graph: it loads after every
   // module of that graph has run, so an import of it is no load-time cycle edge.
+  const calledDynamicExports = new Set();
+  function recordCalledDynamicExports(caller, { symbol, commonJs }) {
+    if (!symbol || commonJs) return;
+    const exports = checker.getExportsOfModule(symbol);
+    (function scan(node) {
+      if (ts.isCallExpression(node) && !node.questionDotToken) {
+        const member = ts.skipParentheses(node.expression);
+        if (ts.isPropertyAccessExpression(member) && !member.questionDotToken) {
+          const receiver = ts.skipParentheses(member.expression);
+          const binding = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+          if (binding && namespaceImports.get(binding) === symbol) {
+            const called = exports.find(item => item.name === member.name.text);
+            if (called?.valueDeclaration && ts.isFunctionDeclaration(called.valueDeclaration)) calledDynamicExports.add(called);
+          }
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(caller);
+  }
+
   // A dynamic import() inside an unreferenced top-level function of a non-entry module is dead
   // code for this entry point (e.g. a legacy async loader in a shared helper module).
   function inUnreferencedHelper(call) {
@@ -454,7 +474,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     while (fn && fn.parent !== file) fn = fn.parent;
     if (!fn || !ts.isFunctionDeclaration(fn) || !fn.name) return false;
     const sym = checker.getSymbolAtLocation(fn.name);
-    if (!sym) return false;
+    if (!sym || calledDynamicExports.has(sym)) return false;
     let referenced = false;
     (function scanFile(node) {
       if (referenced) return;
@@ -505,7 +525,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       link(argument);
     } else if (ts.isStringLiteralLike(argument)) {
       const commonJs = dynamicUse(call);
-      dynamicImports.set(call, { ...link(argument), commonJs });
+      const imported = { ...link(argument), commonJs };
+      dynamicImports.set(call, imported);
+      recordCalledDynamicExports(call.getSourceFile(), imported);
     } else {
       const paths = importChoices(checker, argument);
       if (!paths) fail(call, 'dynamic import() needs one string literal specifier or a finite union of string literals');
