@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.52
+
+- Preserve expression results and evaluation order for scalar and typed module updates (f91c0f7)
+
+Built from main commit f91c0f7cbcd16614b87762f881f6829531e6afd7.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
