@@ -3424,7 +3424,7 @@ pub mod __tsr_js {
         use ::wasm_bindgen::prelude::*;
 
         #[wasm_bindgen]
-        extern "C" {
+        unsafe extern "C" {
             #[wasm_bindgen(js_namespace = performance, js_name = now)]
             fn __tsr_performance_now() -> f64;
             #[wasm_bindgen(js_namespace = Date, js_name = now)]
