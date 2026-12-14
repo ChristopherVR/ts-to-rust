@@ -118,14 +118,14 @@ export async function compareWasm(t, source, name, { target = 'node', expected: 
     + `  const [errorName, ...rest] = String(text).split(': ');\n  const error = new Error(rest.join(': '));\n`
     + `  error.name = errorName;\n  throw error;\n}));\n`);
   if (!browserOnly) assert.equal(success(run(process.execPath, ['wasm.cjs'])), expected, 'wasm32 in Node.js');
-  assert.equal(await inBrowser(root), expected, 'wasm32 in Chromium');
+  assert.equal(await inBrowser(root, expected), expected, 'wasm32 in Chromium');
 }
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' };
 
 // Loads the web build in headless Chromium and returns its console lines, as `node.cjs` prints
 // them.
-async function inBrowser(root) {
+async function inBrowser(root, expected) {
   // The page also lists the console lines, for a headed run (TS_TO_RUST_HEADED=1).
   writeFileSync(join(root, 'index.html'), `<!DOCTYPE html><html><head><title>ts-to-rust wasm32</title><link rel="icon" href="data:,"></head>
 <body style="font: 14px monospace; margin: 2em"><h3>${root.replace(/\\/gu, '/')}</h3><pre id="lines"></pre>
@@ -174,6 +174,15 @@ run().then(value => done('result ' + JSON.stringify(value)), text => done('error
     page.on('pageerror', error => lines.push(`pageerror ${error.message}`));
     await page.goto(`http://127.0.0.1:${server.address().port}/index.html`);
     await page.waitForFunction(() => window.__done === true, null, { timeout: 60_000 });
+    // A settled export can still have pending timers. Node waits for them before
+    // exiting, while closing the page here would discard their console output.
+    if (lines.join('\n').length < expected.length) {
+      await page.waitForFunction(size => document.getElementById('lines').textContent.length >= size,
+        expected.length + 1, { timeout: 5_000 }).catch(error => {
+        if (error.name !== 'TimeoutError') throw error;
+        // Return the incomplete trace for the normal equality assertion.
+      });
+    }
     if (headed) await page.waitForTimeout(2_000);
     return lines.join('\n');
   } finally {
