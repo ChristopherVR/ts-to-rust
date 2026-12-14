@@ -147,10 +147,27 @@ export function halves(): string {
 `, ['halves']);
 });
 
+test('subarray.buffer.byteLength reads the full backing length', async t => {
+  await compareStrings(t, `
+function size(a: Uint8Array): number { return a.subarray(1).buffer.byteLength; }
+let trace = '';
+function make(): Uint8Array { trace += 'a'; return new Uint8Array(7); }
+function bound(n: number): number { trace += n; return n; }
+export function lengths(): string {
+  const nested = make().subarray(bound(1), bound(4)).subarray(bound(2)).buffer.byteLength;
+  const part = make().subarray(bound(3));
+  const tail = part.subarray(bound(1), bound(2));
+  const justLength = new Uint8Array(8).subarray(4);
+  return [size(new Uint8Array(5)), size(new Uint8Array(0)), nested,
+    part.byteLength, part.buffer.byteLength, tail.byteLength, tail.buffer.byteLength,
+    justLength.buffer.byteLength].join('/') + trace;
+}
+`, ['lengths']);
+});
+
 test('ArrayBuffer sharing the compiled code cannot reproduce fails closed', async t => {
   await rejects(t, [
     ['a live view after extracting its buffer', 'export function f(): number { const a = new Uint8Array([1]); const b = a.buffer; a[0] = 2; return new Uint8Array(b)[0] ?? 0; }', /share|read more than once|used again/u],
-    ['partial backing store', 'export function f(a: Uint8Array): number { return a.subarray(1).buffer.byteLength; }', /unsupported/u],
     ['a Uint32Array over a buffer', 'export function f(): number { return new Uint32Array(new ArrayBuffer(8)).length; }', /only a Uint8Array can view an ArrayBuffer/u],
     // Stored and used again, a buffer nothing writes is stored as a copy (src/aliases.mjs);
     // one written afterwards would show the write through the stored view.

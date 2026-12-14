@@ -1916,6 +1916,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: 'bind', name, value: constant, effects, then: { kind: 'variable', name } };
   }
 
+  // Subarray narrows a slice but keeps its original buffer. Inline bounds still
+  // run after the receiver, while bounds of a stored view have already run.
+  function byteBacking(bytes, locals, effects) {
+    while (bytes.kind === 'bytesubarray') {
+      effects?.unshift(...bytes.args);
+      bytes = bytes.input;
+    }
+    if (bytes.kind === 'variable') {
+      for (const local of locals.values()) {
+        if (local.name === bytes.name && local.byteBacking) return local.byteBacking;
+      }
+    }
+    return bytes;
+  }
+
   // Convert a lowered value to `target` where TypeScript allows it: a defined value into an
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
@@ -5695,6 +5710,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (input.type === 'bytes' || input.type === 'dataview') {
         const bytes = input.type === 'dataview' && input.ir.kind === 'dataview' ? input.ir.input : input.ir;
         if (input.type === 'dataview' && input.ir.kind !== 'dataview') fail(node, 'byteLength of a DataView parameter is unsupported');
+        if (target !== node.expression && input.type === 'bytes') {
+          const effects = [];
+          const length = { kind: 'bytelength', input: byteBacking(bytes, locals, effects) };
+          return { type: 'f64', ir: effects.length ? constantAfter(length, ...effects) : length };
+        }
         return { type: 'f64', ir: { kind: 'bytelength', input: bytes } };
       }
       if (typedOf(input.type)) {
@@ -13911,6 +13931,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const changes = mutable && (!ts.isIdentifier(decl.name) || reassigned(decl.name));
       const local = bindLocal(decl.name, { type, mutable: changes }, locals);
       const lendsArray = numericTyped(definedOf(type)) && pushedArrays.has(checker.getSymbolAtLocation(decl.name));
+      if (type === 'bytes') {
+        const base = byteBacking(expr.ir, locals);
+        // Name a temporary owner so both the slice and its backing length refer
+        // to the same allocation. Never repeat a call to construct the owner.
+        if (base.kind === 'byteview' && ['typednew', 'call'].includes(base.input.kind)) {
+          const name = '__tsr_byte_owner' + chainCount++;
+          const owner = { kind: 'let', name, type: 'typed<u8>', mutable: false, value: base.input };
+          base.input = { kind: 'variable', name };
+          local.byteBacking = base;
+          return [owner, { kind: 'let', name: local.name, type, mutable: false, value: expr.ir }];
+        }
+        if (base.kind === 'variable' || base.kind === 'byteview' && base.input.kind === 'variable') {
+          local.byteBacking = base;
+        }
+      }
       return { kind: 'let', name: local.name, type, mutable: changes || lendsArray, value: coerce(expr, type, decl.initializer) };
     });
   }
