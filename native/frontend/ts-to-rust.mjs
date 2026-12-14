@@ -17013,7 +17013,12 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
         while (typescript_default.isParenthesizedExpression(outer.parent)) outer = outer.parent;
         const parent = outer.parent;
         const condition = typescript_default.isPrefixUnaryExpression(parent) && parent.operator === K5.ExclamationToken || (typescript_default.isIfStatement(parent) || typescript_default.isWhileStatement(parent) || typescript_default.isDoStatement(parent)) && parent.expression === outer || (typescript_default.isConditionalExpression(parent) || typescript_default.isForStatement(parent)) && parent.condition === outer || (typescript_default.isIfStatement(parent) || typescript_default.isWhileStatement(parent) || typescript_default.isDoStatement(parent)) && parent.expression === outer || typescript_default.isForStatement(parent) && parent.condition === outer;
-        if (condition) {
+        const topBodyDecl = typescript_default.isVariableDeclaration(parent) && parent.initializer === outer && typescript_default.isIdentifier(parent.name) && typescript_default.isVariableDeclarationList(parent.parent) && typescript_default.isVariableStatement(parent.parent.parent) && typescript_default.isBlock(parent.parent.parent.parent) && typescript_default.isFunctionLike(parent.parent.parent.parent.parent);
+        const varInfo = topBodyDecl ? types.variable(parent, classRef, env.s) : void 0;
+        const optionalInit = Boolean(varInfo && (varInfo.nullable === "undefined" || varInfo.nullable === "both"));
+        const callArg = typescript_default.isCallExpression(parent) && parent.arguments.includes(outer);
+        if (optionalInit) {
+        } else if (condition || callArg) {
           edits.push({ pos: node.getStart(source), end: node.getStart(source), text: "(" });
           edits.push({ pos: node.end, end: node.end, text: " ?? NaN)", after: true });
         } else edits.push({ pos: node.end, end: node.end, text: "!", after: true });

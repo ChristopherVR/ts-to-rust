@@ -3645,7 +3645,16 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           || (ts.isConditionalExpression(parent) || ts.isForStatement(parent)) && parent.condition === outer
           || (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === outer
           || ts.isForStatement(parent) && parent.condition === outer;
-        if (condition) {
+        const topBodyDecl = ts.isVariableDeclaration(parent) && parent.initializer === outer && ts.isIdentifier(parent.name)
+          && ts.isVariableDeclarationList(parent.parent) && ts.isVariableStatement(parent.parent.parent)
+          && ts.isBlock(parent.parent.parent.parent) && ts.isFunctionLike(parent.parent.parent.parent.parent);
+        const varInfo = topBodyDecl ? types.variable(parent, classRef, env.s) : undefined;
+        const optionalInit = Boolean(varInfo && (varInfo.nullable === 'undefined' || varInfo.nullable === 'both'));
+        const callArg = ts.isCallExpression(parent) && parent.arguments.includes(outer);
+        if (optionalInit) {
+          // The variable already accepts `undefined` (e.g. `var cln = c[0]` in fflate);
+          // keep the unchecked read optional rather than panicking on an empty typed array.
+        } else if (condition || callArg) {
           edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
           edits.push({ pos: node.end, end: node.end, text: ' ?? NaN)', after: true });
         } else edits.push({ pos: node.end, end: node.end, text: '!', after: true });
