@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.51
+
+- Format primitive console arguments, spreads and assertions on native and wasm targets (b50c62b)
+
+Built from main commit b50c62baaf847d584ff84d4bf8d759e7be557eb1.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
