@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.57
+
+- Preserve local push and splice evaluation order and join optional primitive fields (f70755b)
+
+Built from main commit f70755b7e2ee79c34606523a4162d0dd0ada756d.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
