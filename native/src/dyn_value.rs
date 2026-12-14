@@ -1563,37 +1563,72 @@ pub mod __tsr_dyn {
         }
     }
 
-    /// `JSON.parse(text, reviver)`: the parsed value, then InternalizeJSONProperty from the
-    /// root (`""` of a new object holding it), calling `reviver` with each key and value,
-    /// innermost first; an `undefined` result deletes the property.
+    // Only a reviver accepting a context needs the original tree. Keep the
+    // parsed identities as well as the input slices: an earlier callback can
+    // replace an entire subtree with one that happens to have equal leaves.
+    #[derive(Default)]
+    struct JsonSource<'a> {
+        original: Option<Value>,
+        token: Option<&'a [u16]>,
+        children: ::std::collections::HashMap<Vec<u16>, JsonSource<'a>>,
+    }
+
+    impl JsonSource<'_> {
+        fn unchanged(&self, value: &Value) -> bool {
+            match (&self.original, value) {
+                (Some(Value::Number(a)), Value::Number(b)) => a.to_bits() == b.to_bits(),
+                (Some(original), _) => original.strict_equals(value),
+                _ => false,
+            }
+        }
+    }
+
+    pub fn json_context(token: Option<&[u16]>) -> Value {
+        let mut context = Object::default();
+        if let Some(text) = token {
+            context.define(units("source"), Value::text(text));
+        }
+        context.finish()
+    }
+
+    type Reviver<'f> = &'f mut dyn FnMut(Value, &[u16], Value, Option<&[u16]>) -> Result<Value, Thrown>;
+
+    /// InternalizeJSONProperty starts at the root wrapper, calling the
+    /// reviver innermost first. An undefined result deletes the property.
     pub fn json_revive(
         text: &[u16],
-        reviver: JsonCallback<'_>,
+        track_source: bool,
+        reviver: Reviver<'_>,
     ) -> Result<Value, Thrown> {
-        let root = Value::object(::std::vec![(Vec::new(), json_parse(text)?)]);
-        internalize(&root, Vec::new(), reviver)
+        let mut source = track_source.then(JsonSource::default);
+        let parsed = parse_json(text, source.as_mut())?;
+        let root = Value::object(::std::vec![(Vec::new(), parsed)]);
+        internalize(&root, Vec::new(), source.as_ref(), reviver)
     }
 
     fn internalize(
         holder: &Value,
         key: Vec<u16>,
-        reviver: JsonCallback<'_>,
+        source: Option<&JsonSource<'_>>,
+        reviver: Reviver<'_>,
     ) -> Result<Value, Thrown> {
         let value = holder.get(&key)?;
+        let source = source.filter(|original| original.unchanged(&value));
         let keys: Vec<Vec<u16>> = match &value {
             Value::Array(items) => (0..read(&items.slots).len()).map(|index| number_text(index as f64)).collect(),
             Value::Object(_) => value.keys()?,
             _ => Vec::new(),
         };
         for key in keys {
-            let revived = internalize(&value, key.clone(), reviver)?;
+            let child = source.and_then(|source| source.children.get(&key));
+            let revived = internalize(&value, key.clone(), child, reviver)?;
             if revived.is_undefined() {
                 value.delete(&key)?;
             } else {
                 value.set(&key, revived)?;
             }
         }
-        reviver(holder.clone(), &key, value)
+        reviver(holder.clone(), &key, value, source.and_then(|s| s.token))
     }
 
 
@@ -1611,8 +1646,12 @@ pub mod __tsr_dyn {
 
     /// `JSON.parse(text)`: V8's parser, with its SyntaxError messages.
     pub fn json_parse(text: &[u16]) -> Result<Value, super::__tsr_error::Error> {
+        parse_json(text, None)
+    }
+
+    fn parse_json<'a>(text: &'a [u16], source: Option<&mut JsonSource<'a>>) -> Parsed<Value> {
         let mut parser = Parser { text, at: 0 };
-        let value = parser.value()?;
+        let value = parser.value(source)?;
         parser.space();
         if parser.at < text.len() {
             return Err(parser.positioned("Unexpected non-whitespace character after JSON"));
@@ -1627,7 +1666,7 @@ pub mod __tsr_dyn {
 
     type Parsed<T> = Result<T, super::__tsr_error::Error>;
 
-    impl Parser<'_> {
+    impl<'a> Parser<'a> {
         fn error(message: Vec<u16>) -> super::__tsr_error::Error {
             super::__tsr_error::Error::new("SyntaxError", message)
         }
@@ -1717,18 +1756,26 @@ pub mod __tsr_dyn {
             Self::error(message)
         }
 
-        fn value(&mut self) -> Parsed<Value> {
+        fn value(&mut self, mut source: Option<&mut JsonSource<'a>>) -> Parsed<Value> {
             self.space();
-            match self.peek() {
+            let start = self.at;
+            let value = match self.peek() {
                 Some(34) => Ok(Value::Text(self.string()?)),
                 Some(45 | 48..=57) => self.number(),
-                Some(123) => self.object(),
-                Some(91) => self.array(),
+                Some(123) => self.object(source.as_deref_mut()),
+                Some(91) => self.array(source.as_deref_mut()),
                 Some(116) => self.literal("true", Value::Bool(true)),
                 Some(102) => self.literal("false", Value::Bool(false)),
                 Some(110) => self.literal("null", Value::Null),
                 _ => Err(self.unexpected()),
+            }?;
+            if let Some(source) = source {
+                source.original = Some(value.clone());
+                if !matches!(value, Value::Object(_) | Value::Array(_)) {
+                    source.token = Some(&self.text[start..self.at]);
+                }
             }
+            Ok(value)
         }
 
         fn literal(&mut self, word: &str, value: Value) -> Parsed<Value> {
@@ -1843,7 +1890,7 @@ pub mod __tsr_dyn {
             }
         }
 
-        fn array(&mut self) -> Parsed<Value> {
+        fn array(&mut self, mut source: Option<&mut JsonSource<'a>>) -> Parsed<Value> {
             self.at += 1;
             let mut items = Vec::new();
             self.space();
@@ -1852,7 +1899,8 @@ pub mod __tsr_dyn {
                 return Ok(Value::array(items));
             }
             loop {
-                items.push(self.value()?);
+                let child = source.as_deref_mut().map(|s| s.children.entry(number_text(items.len() as f64)).or_default());
+                items.push(self.value(child)?);
                 self.space();
                 match self.peek() {
                     Some(44) => self.at += 1,
@@ -1865,7 +1913,7 @@ pub mod __tsr_dyn {
             }
         }
 
-        fn object(&mut self) -> Parsed<Value> {
+        fn object(&mut self, mut source: Option<&mut JsonSource<'a>>) -> Parsed<Value> {
             self.at += 1;
             let mut object = Object::default();
             self.space();
@@ -1883,7 +1931,11 @@ pub mod __tsr_dyn {
                     return Err(self.located("Expected ':' after property name"));
                 }
                 self.at += 1;
-                let value = self.value()?;
+                // A duplicate property keeps only its final token or subtree.
+                let child = source.as_deref_mut().map(|s| {
+                    s.children.entry(key.clone()).and_modify(|old| *old = JsonSource::default()).or_default()
+                });
+                let value = self.value(child)?;
                 object.insert(&key, value);
                 self.space();
                 match self.peek() {

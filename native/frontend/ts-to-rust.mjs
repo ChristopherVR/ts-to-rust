@@ -33613,6 +33613,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const contextual = checker.getContextualType(node);
         type = contextual && valueType(contextual);
       }
+      if (!type && (yes.type === DYN || no.type === DYN) && checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.Any) type = DYN;
       if (!type) fail2(node, "conditional branches need a common supported type");
       if ([yes.type, no.type].some((arm) => funcOf(definedOf(arm) ?? arm)) || [yes.ir, no.ir].some((arm) => arm?.kind === "closure")) type = toFunc(type) ?? type;
       return { type, ir: { kind: "conditional", test: test.ir, yes: coerce(yes, type, node.whenTrue), no: coerce(no, type, node.whenFalse) } };
@@ -34374,7 +34375,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (name !== "stringify") fail2(node, `JSON.${name} is unsupported`);
     const [valueNode, replacer, space, ...rest] = node.arguments;
     if (!valueNode || rest.length || node.arguments.some(typescript_default.isSpreadElement)) fail2(node, "JSON.stringify takes a value, a replacer and a space");
-    let value = expression(valueNode, locals);
+    const literal = stripParens3(valueNode);
+    let value = typescript_default.isObjectLiteralExpression(literal) && !literal.properties.length ? dynamic.dataReason(literal, locals) : expression(valueNode, locals);
     const replacing = replacer && !isUndefined(replacer);
     if (replacing) value = dynamic.box(value, valueNode);
     const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
@@ -34563,13 +34565,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!(type.flags & typescript_default.TypeFlags.Any) && valueType(type) !== DYN) fail2(first, "a JSON callback needs a dynamic this type");
     }
     const parameters = explicit ? fnNode.parameters.slice(1) : fnNode.parameters;
-    if (parameters.length > 2) fail2(parameters[2], `the third argument of a JSON ${role} is unsupported`);
+    if (parameters.length > 2 && role !== "reviver") fail2(parameters[2], "the third argument of a JSON replacer is unsupported");
+    if (parameters.length > 3) fail2(parameters[3], "the fourth argument of a JSON reviver is unsupported");
+    const context = parameters[2];
+    if (context) {
+      if (!typescript_default.isIdentifier(context.name) || context.initializer || context.dotDotDotToken) {
+        fail2(context, "the JSON reviver context needs a plain parameter name");
+      }
+      const type = checker.getNonNullableType(checker.getTypeAtLocation(context.name));
+      const fields = checker.getPropertiesOfType(type);
+      if (!(type.flags & typescript_default.TypeFlags.Any) && valueType(type) !== DYN && !(fields.length === 1 && fields[0].name === "source" && fields[0].flags & typescript_default.SymbolFlags.Optional && valueType(checker.getTypeOfSymbol(fields[0])) === "optionaltext")) {
+        fail2(context, "the JSON reviver context needs a dynamic type or { source?: string }");
+      }
+    }
     const name = "__tsr_holder" + chainCount++;
     const saved = currentThis;
     if (typescript_default.isFunctionExpression(fnNode)) currentThis = { type: DYN, ir: { kind: "variable", name } };
     try {
-      const { ir: ir2 } = closureExpression(fnNode, locals, "fn<dyn;text;dyn>", false, { anyDynamic: true, parameters });
-      ir2.type = "fn<dyn;dyn;text;dyn>";
+      const signature2 = context ? "fn<dyn;text;dyn;dyn>" : "fn<dyn;text;dyn>";
+      const { ir: ir2 } = closureExpression(fnNode, locals, signature2, false, { anyDynamic: true, parameters });
+      ir2.type = context ? "fn<dyn;dyn;text;dyn;dyn>" : "fn<dyn;dyn;text;dyn>";
       ir2.params.unshift({ name });
       return ir2;
     } finally {
@@ -36654,9 +36669,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         unpacked.push({ param, entry: { type: paramType, ir: { kind: "variable", name } } });
         return { name };
       }
-      if (param.questionToken && !definedOf(paramType)) fail2(param, "an optional closure parameter needs an optional parameter type");
+      const context = anyDynamic && index === 2;
+      if (param.questionToken && !definedOf(paramType) && !context) fail2(param, "an optional closure parameter needs an optional parameter type");
       const paramChecked = checker.getTypeAtLocation(param.name);
-      const declared = anyDynamic && paramType === DYN && paramChecked.flags & typescript_default.TypeFlags.Any ? DYN : valueType(paramChecked);
+      const declared = context || anyDynamic && paramType === DYN && paramChecked.flags & typescript_default.TypeFlags.Any ? DYN : valueType(paramChecked);
       const accepts = handler && unionOf(funcOf(paramType)?.params[0]);
       const callback = accepts && fnOf(declared);
       const compatible = callback?.result === "void" && callback.params.length === 1 && (unionOf(callback.params[0]) ?? callback.params).every((type2) => accepts.includes(type2));

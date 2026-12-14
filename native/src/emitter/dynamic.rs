@@ -504,21 +504,25 @@ impl Emitter<'_> {
                 let call = match args.get(1) {
                     // `JSON.parse(text, reviver)`: pass the holder as the callback receiver.
                     Some(reviver) => {
-                        let Expr::Closure { ty, .. } = reviver else {
+                        let Expr::Closure { ty, params, .. } = reviver else {
                             return invalid("a JSON.parse reviver must be a closure");
                         };
                         let fallible = self
                             .fallible_closures
                             .contains(&(std::ptr::from_ref(reviver) as usize));
                         let closure = self.closure(reviver, *ty, fallible, scope)?;
-                        let call = if fallible {
-                            "__tsr_reviver(holder, key.to_vec(), value)".to_owned()
+                        let context = params.len() == 4;
+                        let extra = if context {
+                            format!(", {module}::json_context(__tsr_source)")
                         } else {
-                            "::core::result::Result::Ok(__tsr_reviver(holder, key.to_vec(), value))"
-                                .to_owned()
+                            String::new()
                         };
+                        let mut call = format!("__tsr_reviver(holder, key.to_vec(), value{extra})");
+                        if !fallible {
+                            call = format!("::core::result::Result::Ok({call})");
+                        }
                         format!(
-                            "{{ let mut __tsr_reviver = {closure}; {module}::json_revive({}, &mut |holder, key: &[u16], value| {call}) }}",
+                            "{{ let mut __tsr_reviver = {closure}; {module}::json_revive({}, {context}, &mut |holder, key: &[u16], value, __tsr_source| {call}) }}",
                             text(0)?
                         )
                     }
@@ -661,6 +665,12 @@ impl Emitter<'_> {
         let empty = if null { "Null" } else { "Undefined" };
         if depth > 16 {
             return invalid("dynamic box nests too deeply");
+        }
+        // A dynamic read narrowed to an optional or union may itself be a
+        // block. Evaluate it once outside the generated match scrutinee.
+        if value.starts_with('{') && (ty.defined().is_some() || ty.union_members().is_some()) {
+            let boxed = self.boxed("__tsr_box_input", ty, null, depth, shape)?;
+            return Ok(format!("{{ let __tsr_box_input = {value}; {boxed} }}"));
         }
         // The shape of what an optional or an array holds.
         let inner = match shape {

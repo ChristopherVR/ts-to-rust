@@ -942,6 +942,35 @@ export function nested(): string {
 `, ['revive', 'replace', 'annotated', 'nested']);
 });
 
+test('JSON reviver context preserves original primitive tokens until a value is replaced', async t => {
+  await compareStrings(t, String.raw`
+export function tokens(): string {
+  const trace: string[] = [];
+  const text = ' { "n": 9007199254740993, "d":1, "d": 1.00e+2, "s":"\\u0041", "a":[false, true, null, -0, {}] } ';
+  const result = JSON.parse(text, (k, v, context?: { source?: string }) => {
+    trace.push(k + '=' + (context?.source ?? '-'));
+    return k === 'n' ? context?.source : v;
+  });
+  return trace.join('|') + JSON.stringify(result);
+}
+export function changed(): string {
+  const trace: string[] = [];
+  const text = '{"a":1,"b":1,"c":{"x":2},"d":-0,"e":1.0,"list":[2,3]}';
+  JSON.parse(text, function (key, value, context?: any) {
+    if (key === 'a') { this.b = 2; this.c = { x: 2 }; this.d = 0; this.e = 1; }
+    if (key === '0') delete this[1];
+    trace.push(key + '=' + JSON.stringify(context));
+    return value;
+  });
+  return trace.join('|');
+}
+export function root(): string {
+  const raw = JSON.parse('  1.23e-7  ', (k, v, context?: any) => context.source);
+  return String(raw) + JSON.stringify({}) + JSON.stringify({}, (k, v) => v);
+}
+`, ['tokens', 'changed', 'root']);
+});
+
 test('dynamic values outside the exact forms fail at conversion', async t => {
   await rejects(t, [
     ['method call', "export function f(x: unknown): string { return String((x as Record<string, unknown>).valueOf()); }\nexport function g(): string { return f(1); }\n", /unsupported/u],
@@ -951,7 +980,9 @@ test('dynamic values outside the exact forms fail at conversion', async t => {
     ['unsupported iterable', "export function f(): string { const a: unknown[] = [...new Set([1])]; return JSON.stringify(a); }\n", /array or string/u],
     ['accessor literal', "export function f(): string { const b: Record<string, unknown> = { get x() { return 1; } }; return JSON.stringify(b); }\n", /accessors/u],
     ['prototype spread', "class C { a = 1; }\nexport function f(): string { const b: Record<string, unknown> = { ...new C() }; return JSON.stringify(b); }\n", /class|cannot become/u],
-    ['reviver context', "export function f(): string { return JSON.parse('1', function (k: string, v: any, context?: unknown) { return context; }); }\n", /third argument/u],
+    ['extra reviver argument', "export function f(): string { return JSON.parse('1', (k, v, context?: unknown, extra?: unknown) => extra); }\n", /fourth argument/u],
+    ['invalid reviver context', "export function f(): string { return JSON.parse('1', (k, v, context?: number) => context); }\n", /reviver context/u],
+    ['extra replacer argument', "export function f(): string { return JSON.stringify({}, (k, v, extra?: unknown) => extra); }\n", /third argument/u],
     ['type guard to a record', "interface P { a: number }\nexport function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.filter((v): v is P => typeof v === 'object').length; return 0; }\n", /type guard/u],
     ['record parameter to dynamic', "interface P { a: number }\nexport function f(p: P): string { const x: Record<string, unknown> = { p }; return JSON.stringify(x); }\n", /share/u],
     ['record used after it became dynamic', "interface P { a: number }\nexport function f(): string { const p: P = { a: 1 }; const x: unknown = p; return JSON.stringify(x) + p.a; }\n", /afterwards/u],

@@ -113,7 +113,16 @@ A number, string, boolean, `undefined`, `null`, an optional or union of them, or
 
 `JSON.parse(text)` parses as V8 does, into a dynamic value: numbers rounded to the nearest double (`1E400` is `Infinity`, `-0` stays `-0`), strings with every escape and lone surrogates, a repeated key keeping its first position and last value, and `"__proto__"` as an ordinary key. Malformed text throws a `SyntaxError` with V8's message (`Unexpected token 'x', "[1,x]" is not valid JSON`, `Expected ',' or '}' after property value in JSON at position 6 (line 1 column 7)`, `Unexpected end of JSON input`, ...), which a `catch` can read.
 
-`JSON.parse(text, reviver)` visits each property after the values inside it, with the root last under the key `""`. Returning `undefined` deletes the property and leaves a hole for an array element. Any other result replaces the property. The reviver's third argument (the source context) still fails at conversion.
+`JSON.parse(text, reviver)` visits each property after the values inside it, with the root last under the key `""`. Returning `undefined` deletes the property and leaves a hole for an array element. Any other result replaces the property.
+
+The reviver can read the original text of a primitive through `context.source`. This preserves number spelling and string escapes. Objects and arrays receive an empty context, as do values replaced by an earlier callback. With TypeScript's two-argument reviver declaration, mark the third parameter optional.
+
+```ts
+const data = JSON.parse('{"id":9007199254740993}', (key, value, context?: { source?: string }) => {
+  return key === 'id' ? context?.source : value;
+});
+// data.id is the exact string "9007199254740993".
+```
 
 In a reviver or replacer written as `function (key, value) { ... }`, `this` is the object or array holding the property. A change to a sibling is visible when the callback visits it. The root has a wrapper object whose `""` property holds the root value. Arrow functions retain their enclosing `this`.
 
@@ -136,5 +145,5 @@ A replacer works on dynamic values (a static value becomes one first, as above).
 
 The dynamic lane models plain data. What it cannot reproduce exactly fails:
 
-- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array`, methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a reviver requesting its third argument.
+- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array`, methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a destructured or defaulted reviver context parameter.
 - At run time (panics, where JavaScript would keep going in a way not modelled): reading `__proto__` or what a function inherits from `Function.prototype` (`value.toString.call`), setting or deleting a property of a built-in function or a named (non-index) property of an array, calling a built-in function stored as an own property, an own `toString` or `hasOwnProperty` that is not a function when the call is not a chain of names, `this`, property and element reads and calls (V8 names the callee in its message), `map` over a hole, an array longer than 2^26 elements, `for...of` over a dynamic value that is not an array, and a narrowed read of a value of another kind.
