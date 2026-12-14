@@ -2598,9 +2598,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: binding.type, ir };
   }
 
-  // The module owns this typed array for its lifetime. Capture the index and
-  // old element before evaluating a potentially reentrant RHS. The expression
-  // yields the number before the typed store wraps or rounds it.
+  // Capture the index and old element before evaluating a potentially
+  // reentrant RHS. Typed stores wrap or round only after computing the result.
   function stateElementUpdate(update, locals, statement = false) {
     const binary = ts.isBinaryExpression(update);
     const op = binary ? update.operatorToken.kind === K.AsteriskAsteriskEqualsToken
@@ -2613,26 +2612,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const base = stripParens(left.expression);
     if (!ts.isIdentifier(base) || locals.has(checker.getSymbolAtLocation(base))) return undefined;
     const binding = symbols.get(targetSymbol(base));
-    if (!binding?.state || !numericTyped(binding.type)) return undefined;
-    const { ir: input } = stateRead(base, binding);
+    if (!binding?.state) return undefined;
+    const typed = numericTyped(binding.type);
+    const element = typed ? 'f64' : elementOf(binding.type);
+    if (!element || tupleOf(binding.type)) return undefined;
+    if (!typed) {
+      if (!(binding.declaration.parent.flags & ts.NodeFlags.Const) && moduleLetReassigned(binding.declaration)) {
+        fail(left, 'element writes require a module array that is never reassigned');
+      }
+      if (insideCaughtBlock(left)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
+      if (op !== '=' && element !== 'f64') fail(left, 'compound element assignment requires numbers');
+      if (!statement && !['f64', 'bool', 'text'].includes(element)) fail(left, 'use this module array assignment as a statement');
+    }
+    usedData.add(binding);
+    const target = { kind: 'static', name: binding.irName };
     const index = expression(left.argumentExpression, locals);
-    const right = binary ? expression(update.right, locals) : { type: 'f64', ir: numberIr('f64', '1') };
-    if (index.type !== 'f64' || right.type !== 'f64') fail(left, 'typed array writes need a numeric index and value');
-    const store = (key, value) => ({ kind: 'mutate', target: input.target, op: 'typedset', args: [key, value] });
-    if (statement && op === '=') return { type: 'void', ir: store(index.ir, right.ir) };
+    if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');
+    const right = binary ? coerce(owned(expression(update.right, locals), update.right), element, update.right)
+      : numberIr('f64', '1');
+    const store = (key, value) => ({ kind: 'mutate', target, op: typed ? 'typedset' : 'setindex', args: [key, value] });
+    if (statement && op === '=') return { type: 'void', ir: store(index.ir, right) };
     const key = { kind: 'variable', name: '__tsr_index' + chainCount++ };
     const old = { kind: 'variable', name: '__tsr_old' + chainCount++ };
     const result = { kind: 'variable', name: '__tsr_result' + chainCount++ };
-    const value = op === '=' ? right.ir : op === '**=' ? { kind: 'pow', left: old, right: right.ir }
-      : { kind: 'binary', op: op.slice(0, -1), left: old, right: right.ir };
+    const value = op === '=' ? right : op === '**=' ? { kind: 'pow', left: old, right }
+      : { kind: 'binary', op: op.slice(0, -1), left: old, right };
     let then = { kind: 'bind', name: result.name, value, effects: [store(key, result)],
       then: ts.isPostfixUnaryExpression(update) ? old : result };
     if (op !== '=') {
-      const read = { kind: 'typedat', input, index: key, float: floatTyped(binding.type) };
+      const input = { kind: 'load', target };
+      const read = typed ? { kind: 'typedat', input, index: key, float: floatTyped(binding.type) }
+        : { kind: 'arrayat', input, index: key };
       then = { kind: 'bind', name: old.name, value: { kind: 'bytefallback', left: read,
         right: { kind: 'nonfinite', value: 'nan' } }, then };
     }
-    return { type: 'f64', ir: { kind: 'bind', name: key.name, value: index.ir, then } };
+    return { type: element, ir: { kind: 'bind', name: key.name, value: index.ir, then } };
   }
 
   // Assignment expressions yield the computed value without reading the
@@ -2708,7 +2722,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isElementAccessExpression(left) && !q(left)) {
       const binding = stateOf(left.expression);
       if (!binding) return undefined;
-      fail(left, 'element writes of module state need a typed array (or a dictionary)');
+      fail(left, 'element writes of module state need an array, typed array or dictionary');
     }
     const binding = stateOf(left);
     if (!binding) return undefined;
@@ -2749,12 +2763,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const key = keyOf(type);
     const value = mapOf(type)?.[1];
     const args = update.arguments;
-    if (args.some(ts.isSpreadElement)) fail(update, 'spread arguments are unsupported');
     const target = { kind: 'static', name: binding.irName };
-    if (op !== 'push' && !q(update)) {
+    if ((op !== 'push' || args.some(ts.isSpreadElement)) && !q(update)) {
       const changed = stateArrayChange(update, binding, locals, true);
       if (changed) return [{ kind: 'expr', value: changed.ir }];
     }
+    if (args.some(ts.isSpreadElement)) fail(update, 'spread arguments are unsupported');
     if (op === 'push' && elementOf(type)) {
       if (!args.length) return [];
       const items = args.map(arg => coerce(owned(expression(arg, locals), arg), elementOf(type), arg));
@@ -3118,6 +3132,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function stripParens(node) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     return node;
+  }
+
+  // Writes through assertions like `xs[i]!++` still invalidate a snapshot of xs.
+  function changedReceiver(node) {
+    let target;
+    if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target = node.left;
+    else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+        && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target = node.operand;
+    else if (ts.isDeleteExpression(node)) target = node.expression;
+    else return undefined;
+    while (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target)) target = target.expression;
+    if (ts.isElementAccessExpression(target) || ts.isPropertyAccessExpression(target)) return stripParens(target.expression);
   }
 
   function isUndefined(node) {
@@ -15996,47 +16022,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const values = (list, type) => list.map(arg => coerce(owned(expression(arg, locals), arg), type, arg));
     const number = arg => coerce(expression(arg, locals), 'f64', arg);
     const change = (op, lowered, type) => ({ type, ir: { kind: 'mutate', target, op, args: lowered } });
-    const spreadChange = op => {
-      const held = '__tsr_list' + chainCount++;
-      const added = '__tsr_added' + chainCount++;
-      const heldTarget = { kind: 'field', object: { kind: 'variable', name: held }, field: info.items.ir };
-      const addedIr = arrayElements(args, info.items.type, locals);
-      const parts = op === 'push'
-        ? [{ kind: 'load', target: heldTarget }, { kind: 'variable', name: added }]
-        : [{ kind: 'variable', name: added }, { kind: 'load', target: heldTarget }];
-      const mutation = { kind: 'mutate', target: heldTarget, op: 'writeback',
-        args: [{ kind: 'arrayconcat', type: info.items.type, parts }] };
-      if (statement) {
-        return {
-          type: 'void',
-          ir: {
-            kind: 'bind', name: held, value: object.ir,
-            then: { kind: 'bind', name: added, value: addedIr, then: mutation },
-          },
-        };
-      }
-      return {
-        type: 'f64',
-        ir: {
-          kind: 'bind', name: held, value: object.ir,
-          then: {
-            kind: 'bind', name: added, value: addedIr,
-            effects: [mutation],
-            then: { kind: 'arraylength', input: { kind: 'load', target: heldTarget } },
-          },
-        },
-      };
-    };
+    if (args.some(ts.isSpreadElement)) return arrayChangeAt(node, info.items.type, target, locals);
     switch (name) {
       case 'push':
-        if (args.some(ts.isSpreadElement)) return spreadChange('push');
         if (statement && !args.length) return { type: 'void', ir: undefined };
         return statement ? change('push', values(args, element), 'void') : change('pushlength', values(args, element), 'f64');
       case 'pop': case 'shift':
         if (args.length) fail(node, `${name} takes no arguments`);
         return change(name, [], elementRead(info.items.type));
       case 'unshift':
-        if (args.some(ts.isSpreadElement)) return spreadChange('unshift');
         return change('unshift', values(args, element), 'f64');
       case 'splice': {
         if (!statement && info.speciesEffects && !info.plainArraySpecies) {
@@ -18389,7 +18383,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const element = elementOf(type);
     if (!element) fail(node, `${op} requires an array`);
     const args = node.arguments;
-    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    if (args.some(ts.isSpreadElement)) {
+      if (op !== 'push' && op !== 'unshift') fail(node, 'spread arguments are unsupported');
+      return { type: 'f64', ir: { kind: 'mutate', target, op: op + 'spread', args: [arrayElements(args, type, locals)] } };
+    }
     const number = arg => {
       const lowered = expression(arg, locals);
       if (lowered.type !== 'f64') fail(arg, `${op} takes numeric positions`);
@@ -19062,27 +19059,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && classBySymbol.get(targetSymbol(node.expression));
         if (info) into.callees.add(info);
       }
-      if (ts.isBinaryExpression(node) && assignment.has(node.operatorToken.kind)
-          && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))) {
-        const inner = stripParens(node.left.expression);
+      const inner = changedReceiver(node);
+      if (inner) {
         const member = ts.isPropertyAccessExpression(inner) && memberAt(inner, true);
         if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(effectKey(member));
         const state = stateCollectionAt(inner);
         if (state) into.direct.add(state);
         const shared = sharedCollectionAt(inner);
-        if (shared) into.direct.add(shared.items);
-      }
-      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
-        let operand = stripParens(node.operand);
-        while (ts.isNonNullExpression(operand)) operand = stripParens(operand.expression);
-        const shared = ts.isElementAccessExpression(operand) && sharedCollectionAt(stripParens(operand.expression));
-        if (shared) into.direct.add(shared.items);
-      }
-      if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(stripParens(node.expression))) {
-        const state = stateCollectionAt(stripParens(node.expression).expression);
-        if (state) into.direct.add(state);
-        const shared = sharedCollectionAt(stripParens(node.expression).expression);
         if (shared) into.direct.add(shared.items);
       }
       if (namedAccess(node)) {
@@ -19880,14 +19863,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const module of modules.keys()) {
         (function scan(child) {
           if (changed) return;
-          let target;
+          let target = changedReceiver(child);
           if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression)
               && FIELD_MUTATORS.has(child.expression.name.text)) target = child.expression.expression;
-          if ((ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind) || ts.isDeleteExpression(child))
-              && (ts.isElementAccessExpression(stripParens(child.left ?? child.expression))
-                || ts.isPropertyAccessExpression(stripParens(child.left ?? child.expression)))) {
-            target = stripParens(child.left ?? child.expression).expression;
-          }
           while (target && (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))) target = target.expression;
           if (target && ts.isIdentifier(target) && symbols.get(targetSymbol(target)) === binding) changed = true;
           ts.forEachChild(child, scan);

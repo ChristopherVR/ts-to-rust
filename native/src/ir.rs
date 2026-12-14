@@ -166,6 +166,9 @@ pub(crate) enum Mutation {
     TypedSet,
     /// `array.push(values...)` as a value: the new length.
     PushLength,
+    /// Spread arguments collected before changing the receiving array.
+    PushSpread,
+    UnshiftSpread,
     /// `array.pop()`: the last element, or `undefined` when empty.
     Pop,
     PopNullable,

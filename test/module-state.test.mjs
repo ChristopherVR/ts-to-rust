@@ -82,6 +82,46 @@ export function queue(): string {
 `, ['queue', 'queue']);
 });
 
+test('module arrays support indexed assignments, append and numeric updates in evaluation order', async t => {
+  await compareStrings(t, `
+const xs: number[] = [];
+const words = ['old'];
+const flags: boolean[] = [];
+let calls = 0;
+function index(): number { calls++; return 0; }
+function change(): number { xs[0] = 100; return 3; }
+export function run(): string {
+  xs.push(1);
+  xs[0] = 2;
+  const a = (xs[index()]! += change());
+  const b = xs[index()]!++;
+  const c = --xs[index()]!;
+  xs[index()]! **= 2;
+  const appended = (xs[xs.length] = xs[0]! + 1);
+  const missing = xs[xs.length]!++;
+  const label = (words[0] = 'new');
+  words[1] = label + '!';
+  const flag = (flags[0] = true);
+  return [xs.join(','), words.join(','), String(flags[0]), label, String(flag),
+    [a, b, c, appended, missing, calls].join(',')].join('/');
+}
+`, ['run', 'run']);
+});
+
+test('module array spreads capture arguments before the outer push or unshift', async t => {
+  await compareStrings(t, `
+const values = [1, 2];
+function more(): number[] { values.push(3); return [4, 5]; }
+export function run(): string {
+  const a = values.push(...values, ...more(), 6);
+  const b = values.unshift(0, ...values.slice(0, 2), ...more());
+  values.push(...[7, 8]);
+  values.unshift(...[]);
+  return a + '/' + b + '/' + values.join(',');
+}
+`, ['run']);
+});
+
 test('module array sorting snapshots elements and writes them back after comparator effects', async t => {
   await compareStrings(t, `
 const values = [4, 20, 1];
@@ -273,8 +313,12 @@ test('mutable module state fails closed where sharing or timing would differ', a
       + 'export function f(): number { log("a"); for (const e of events) log(e); return events.length; }', /surrounding statement may change/u],
     ['iterating across a sort', 'const events = ["b", "a"];\nfunction reorder(): void { events.sort(); }\n'
       + 'export function f(): string { let s = ""; for (const e of events) { s += e; reorder(); } return s; }', /surrounding statement may change/u],
-    ['an element write into a module array', 'const xs: number[] = [];\nfunction g(): void { xs.push(1); xs[0] = 2; }\n'
-      + 'export function f(): number { g(); return xs.length; }', /element writes of module state need a typed array/u],
+    ['an array write that might create holes in a caught block', 'const xs = [1];\n'
+      + 'export function f(i: number): void { try { xs[i] = 2; } catch {} }', /array element write inside a try/u],
+    ['iterating across a postfix update', 'const xs = [1, 2];\nfunction g(): void { xs[1]!++; }\n'
+      + 'export function f(): number { let n = 0; for (const x of xs) { n += x; g(); } return n; }', /surrounding statement may change/u],
+    ['iterating across a compound update', 'const xs = [1, 2];\nfunction g(): void { xs[1]! **= 2; }\n'
+      + 'export function f(): number { let n = 0; for (const x of xs) { n += x; g(); } return n; }', /surrounding statement may change/u],
     ['iterating a module collection across await', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
       + 'export async function f(): Promise<number> { log("a"); let n = 0; for (const e of events) { n += e.length; await 0; } return n; }', /surrounding statement awaits/u],
     ['reassigning a typed array', 'let T = new Uint32Array(2);\nexport function f(): number { T = new Uint32Array(1); return T.length; }',

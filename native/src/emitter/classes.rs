@@ -1258,6 +1258,7 @@ impl<'m> Emitter<'m> {
                 for (index, value) in args.iter().enumerate() {
                     // Every argument is evaluated before the array changes, as JavaScript does.
                     let expected = match (op, index) {
+                        (Mutation::PushSpread | Mutation::UnshiftSpread, 0) => ty,
                         (Mutation::PushLength | Mutation::Unshift, _)
                         | (Mutation::Fill, 0)
                         | (Mutation::SetIndex, 1) => element,
@@ -1265,7 +1266,7 @@ impl<'m> Emitter<'m> {
                         (Mutation::Splice, index) if index > 2 => element,
                         _ => Scalar::F64,
                     };
-                    let value = if expected == element {
+                    let value = if expected == element || expected == ty {
                         self.owned_value(value, scope)?
                     } else {
                         self.expression(value, scope)?
@@ -1295,6 +1296,13 @@ impl<'m> Emitter<'m> {
                 let relative =
                     |value: &str| format!("self::{module}::relative_index({value}, v.len())");
                 let (result, body) = match (op, values.as_slice()) {
+                    (Mutation::PushSpread, [items]) => {
+                        (Scalar::F64, format!("v.extend({items}); v.len() as f64"))
+                    }
+                    (Mutation::UnshiftSpread, [items]) => (
+                        Scalar::F64,
+                        format!("v.splice(0..0, {items}); v.len() as f64"),
+                    ),
                     (Mutation::PushLength, values) => (
                         Scalar::F64,
                         format!("v.extend([{}]); v.len() as f64", values.join(", ")),
@@ -1382,6 +1390,8 @@ impl<'m> Emitter<'m> {
         matches!(
             op,
             Mutation::PushLength
+                | Mutation::PushSpread
+                | Mutation::UnshiftSpread
                 | Mutation::Pop
                 | Mutation::PopNullable
                 | Mutation::Shift
