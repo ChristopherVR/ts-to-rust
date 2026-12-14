@@ -1074,6 +1074,31 @@ impl<'m> Emitter<'m> {
                 self.require_helpers(&["dict_remove"]);
                 (Scalar::Void, format!("remove({key}.as_slice())"))
             }
+            (Mutation::SetField, [value]) => {
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(ty, "field assignment")?;
+                let value = temp(value, &mut place);
+                let target = match &place.accessor {
+                    Some(field) => format!("o.mut_{field}()"),
+                    None => "v".to_owned(),
+                };
+                let binding = if place.accessor.is_some() { "o" } else { "v" };
+                let assign_and_ret = if ty.is_owned() {
+                    format!("*{target} = {value}.clone(); {value}")
+                } else {
+                    format!("*{target} = {value}; {value}")
+                };
+                let change = if held {
+                    format!("{{ {assign_and_ret} }}")
+                } else {
+                    format!(
+                        "{}.with_mut(|{binding}| {{ {assign_and_ret} }})",
+                        place.receiver
+                    )
+                };
+                return Ok((ty, wrap_prelude(&place.prelude, change)));
+            }
             (
                 Mutation::Increment,
                 [

@@ -2915,6 +2915,9 @@ var SymbolMap = class _SymbolMap {
     this.#map.set(_SymbolMap.key(symbol), value);
     return this;
   }
+  delete(symbol) {
+    return this.#map.delete(_SymbolMap.key(symbol));
+  }
   values() {
     return this.#map.values();
   }
@@ -3367,7 +3370,7 @@ function buildModel(program, pkg, { errors } = {}) {
     let found;
     (function visit(node) {
       if (found) return;
-      if (typescript_default.isIdentifier(node)) {
+      if (typescript_default.isIdentifier(node) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node) && !(typescript_default.isPropertyAssignment(node.parent) && node.parent.name === node)) {
         const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
         if (decl && !(decl.pos >= fn.pos && decl.end <= fn.end)) {
           const owner = typescript_default.findAncestor(decl.parent, isFunctionLike);
@@ -3417,6 +3420,34 @@ function buildModel(program, pkg, { errors } = {}) {
     return a.init !== void 0 ? !b.readonly : a.readonly === b.readonly && a.constant?.text === b.constant.text;
   }
   function importHeap() {
+    for (const info of [...variables.values()]) {
+      if (info.mutableState || info.loadTime) continue;
+      const state = heap.modules.get(info.module.file);
+      if (state?.status !== "done") continue;
+      const value = state.scope.vars.get(info.name)?.value;
+      if (!(value instanceof JsFunction) || value.node.getSourceFile() !== info.module.source || value.node.parent === info.module.source) continue;
+      const prototype = value.props.get("prototype")?.value;
+      if (!(prototype instanceof JsObject) || !ownKeys(prototype).some((key) => key !== "constructor")) continue;
+      if (capturedLocal(value.node)) continue;
+      variables.delete(info.symbol);
+      const classInfo = {
+        name: info.name,
+        symbol: info.symbol,
+        decl: value.node,
+        module: info.module,
+        members: /* @__PURE__ */ new Map(),
+        statics: /* @__PURE__ */ new Map(),
+        base: void 0,
+        superCall: void 0,
+        order: classes.size
+      };
+      classes.set(info.symbol, classInfo);
+      const entry = info.module.declarations.find((d) => d.kind === "variable" && d.info === info);
+      if (entry) {
+        entry.kind = "class";
+        entry.info = classInfo;
+      }
+    }
     const functionValue = (info) => {
       const state = heap.modules.get(info.module.file);
       if (state?.status !== "done") return void 0;
@@ -3928,7 +3959,7 @@ function lookupTables(model, heap, fileOf, isDefaultsCall) {
     const defaults = /* @__PURE__ */ new Map();
     const escaped = /* @__PURE__ */ new Set();
     (function visit(node) {
-      if (typescript_default.isIdentifier(node)) {
+      if (typescript_default.isIdentifier(node) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node) && !(typescript_default.isPropertyAssignment(node.parent) && node.parent.name === node)) {
         const symbol = checker.getSymbolAtLocation(node);
         const ns = module.namespaces.get(symbol) ?? locals.get(symbol);
         if (!ns || !ns.target && !ns.object || node === ns.declaration.name) return;
@@ -8189,7 +8220,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
             if (member.set?.parameters[0]) fromArgument(paramSlot(member.set.parameters[0]), void 0);
           } else {
             const owner = declaringClass(info, property3.name);
-            if (owner) add(propertySlot(owner, property3.name), fromType(type, info));
+            if (owner) add(propertySlot(owner, property3.name), fromType(type, info, void 0, true));
           }
         }
       } else if (runtime.kind === "function" && target.flags & typescript_default.SymbolFlags.Function) {
@@ -8385,8 +8416,23 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       if (TRACE) tracing = argument;
       if (parameter && !parameter.dotDotDotToken) {
         const lit = constantStringKey(argument, context);
+        let argValue = value;
+        const bare = strip2(argument);
+        if (typescript_default.isBinaryExpression(bare) && bare.operatorToken.kind === K4.BarBarToken) {
+          const seeded = checkerSeeds.get(fn)?.params[index];
+          const seededClasses = seeded && classesOf(seeded);
+          if (seededClasses?.length === 1) {
+            const sub = seededClasses[0];
+            const leftClasses = classesOf(typeOf(bare.left, context));
+            const rightClasses = classesOf(typeOf(bare.right, context));
+            if (leftClasses.length === 1 && leftClasses[0] === sub && rightClasses.length === 1 && rightClasses[0] !== sub && chain(sub).includes(rightClasses[0])) {
+              argValue = ["class:" + sub.order];
+              narrowedOrs.set(nodeId(bare) + sfx(bare, context), { sub, base: rightClasses[0] });
+            }
+          }
+        }
         for (const s of suffixes) {
-          add(paramSlot(parameter, s), value);
+          add(paramSlot(parameter, s), argValue);
           fromArgument(paramSlot(parameter, s), argument);
           noteParamLiteral(paramSlot(parameter, s), lit);
         }
@@ -8784,6 +8830,57 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   const nothingReads = /* @__PURE__ */ new Map();
   const nullishOrs = /* @__PURE__ */ new Set();
   const instanceCopies = /* @__PURE__ */ new Map();
+  const scalarCopies = /* @__PURE__ */ new Map();
+  const constructorClones = /* @__PURE__ */ new Map();
+  const narrowedOrs = /* @__PURE__ */ new Map();
+  function scalarInstanceCopy(loop, context) {
+    if (!typescript_default.isIdentifier(strip2(loop.expression)) || !typescript_default.isVariableDeclarationList(loop.initializer) || loop.initializer.declarations.length !== 1) return;
+    const [{ name, initializer }] = loop.initializer.declarations;
+    if (!typescript_default.isIdentifier(name) || initializer) return;
+    const keySym = checker.getSymbolAtLocation(name);
+    const srcId = strip2(loop.expression);
+    const srcSym = checker.getSymbolAtLocation(srcId);
+    if (!keySym || !srcSym) return;
+    const single = (body) => typescript_default.isBlock(body) ? body.statements.length === 1 && body.statements[0] : body;
+    const outerIf = single(loop.statement);
+    if (!outerIf || !typescript_default.isIfStatement(outerIf) || outerIf.elseStatement) return;
+    const hasOwnCall = strip2(outerIf.expression);
+    if (!typescript_default.isCallExpression(hasOwnCall) || hasOwnCall.arguments.length !== 2 || !isSymbolAt(strip2(hasOwnCall.arguments[0]), srcSym) || !isSymbolAt(strip2(hasOwnCall.arguments[1]), keySym)) return;
+    const stmts = typescript_default.isBlock(outerIf.thenStatement) ? outerIf.thenStatement.statements : [outerIf.thenStatement];
+    if (stmts.length !== 2 || !typescript_default.isVariableStatement(stmts[0]) || stmts[0].declarationList.declarations.length !== 1) return;
+    const vDecl = stmts[0].declarationList.declarations[0];
+    if (!typescript_default.isIdentifier(vDecl.name) || !vDecl.initializer) return;
+    const vSym = checker.getSymbolAtLocation(vDecl.name);
+    const keyed = (expr, objSym) => typescript_default.isElementAccessExpression(expr) && !expr.questionDotToken && isSymbolAt(strip2(expr.expression), objSym) && isSymbolAt(strip2(expr.argumentExpression), keySym);
+    if (!keyed(strip2(vDecl.initializer), srcSym)) return;
+    const typeIf = stmts[1];
+    if (!typescript_default.isIfStatement(typeIf) || typeIf.elseStatement) return;
+    const typeTest = strip2(typeIf.expression);
+    if (!typescript_default.isBinaryExpression(typeTest) || ![K4.ExclamationEqualsToken, K4.ExclamationEqualsEqualsToken].includes(typeTest.operatorToken.kind) || !typescript_default.isTypeOfExpression(typeTest.left) || !isSymbolAt(strip2(typeTest.left.expression), vSym) || !typescript_default.isStringLiteral(typeTest.right) || typeTest.right.text !== "object") return;
+    let assignStmt = single(typeIf.thenStatement);
+    if (assignStmt && typescript_default.isIfStatement(assignStmt) && !assignStmt.elseStatement) {
+      assignStmt = single(assignStmt.thenStatement);
+    }
+    if (!assignStmt || !typescript_default.isExpressionStatement(assignStmt)) return;
+    const assign = strip2(assignStmt.expression);
+    if (!typescript_default.isBinaryExpression(assign) || assign.operatorToken.kind !== K4.EqualsToken || !typescript_default.isElementAccessExpression(assign.left) || !typescript_default.isIdentifier(strip2(assign.left.expression)) || !isSymbolAt(strip2(assign.left.argumentExpression), keySym) || !isSymbolAt(strip2(assign.right), vSym)) return;
+    const target = strip2(assign.left.expression);
+    const from = typeOf(srcId, context);
+    const into = typeOf(target, context);
+    if (!from.length || !into.length) return "pending";
+    const fromClasses = classesOf(from);
+    const intoClasses = classesOf(into);
+    if (!fromClasses.length || !intoClasses.length) return;
+    const base = fromClasses.length === 1 ? fromClasses[0] : fromClasses.find((c) => fromClasses.every((o) => chain(o).includes(c)));
+    if (!base || !intoClasses.every((o) => chain(o).includes(base))) return;
+    const depthOf = (info) => {
+      let d = 0;
+      for (let u = info.base; u; u = u.base) d++;
+      return d;
+    };
+    const classes2 = [base, ...subclassesOf(base)].sort((a, b) => depthOf(a) - depthOf(b) || a.order - b.order);
+    return { source: srcId, target, base, classes: classes2, nullable: from.some(isEmpty) };
+  }
   function instanceCopy(loop, context) {
     if (loop.expression.kind !== K4.ThisKeyword || !typescript_default.isVariableDeclarationList(loop.initializer) || loop.initializer.declarations.length !== 1) return;
     const [{ name, initializer }] = loop.initializer.declarations;
@@ -9629,6 +9726,16 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       };
       if (typescript_default.isIfStatement(parent2) && child !== parent2.expression) {
         guard(parent2.expression, child === parent2.thenStatement, child);
+      } else if (typescript_default.isCaseClause(parent2) && child !== parent2.expression && parent2.statements.length > 0 && typescript_default.isBreakStatement(parent2.statements.at(-1)) && typescript_default.isCaseBlock(parent2.parent) && typescript_default.isSwitchStatement(parent2.parent.parent)) {
+        const clauses = parent2.parent.clauses;
+        const prev = clauses[clauses.indexOf(parent2) - 1];
+        const fallsThrough = prev && (!prev.statements.length || ![K4.BreakStatement, K4.ReturnStatement, K4.ThrowStatement].includes(prev.statements.at(-1).kind));
+        const disc = !fallsThrough && strip2(parent2.parent.parent.expression);
+        if (disc && typescript_default.isPropertyAccessExpression(disc) && !disc.questionDotToken && sameRef(refOf(disc.expression), ref) && !assigns(parent2, ref, node)) {
+          const constant = constantValue(strip2(parent2.expression));
+          const kept = constant && classNarrowing(list, disc.name.text, constant.value, true);
+          if (kept?.length) list = kept;
+        }
       } else if (typescript_default.isConditionalExpression(parent2) && child !== parent2.condition) {
         guard(parent2.condition, child === parent2.whenTrue, child);
       } else if (typescript_default.isBinaryExpression(parent2) && child === parent2.right && (parent2.operatorToken.kind === K4.AmpersandAmpersandToken || parent2.operatorToken.kind === K4.BarBarToken)) {
@@ -10046,6 +10153,28 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
           const targets = [...new Set(table.choices.values())];
           for (const target2 of targets) flowArguments(target2.decl, args, context);
           return targets.map((target2) => "class:" + target2.order);
+        }
+        if (typescript_default.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === "constructor") {
+          const receiver = typeOf(target.expression, context);
+          const bases = classesOf(receiver);
+          if (bases.length) {
+            const args = node.arguments ?? [];
+            const depthOf = (info2) => {
+              let d = 0;
+              for (let u = info2.base; u; u = u.base) d++;
+              return d;
+            };
+            const all = [...new Set(bases.flatMap((b) => [b, ...subclassesOf(b)]))].sort((a, b) => depthOf(b) - depthOf(a) || a.order - b.order);
+            const ids2 = args.map((arg, index) => {
+              const id = slot("ctorclone:" + nodeId(node) + sfx(node, context) + ":" + index, "constructor argument");
+              add(id, typeOf(arg, context));
+              return id;
+            });
+            for (const cls of all) flowArguments(cls.decl, args, context);
+            const root2 = bases.length === 1 ? bases[0] : all.at(-1);
+            constructorClones.set(nodeId(node) + sfx(node, context), { base: root2, classes: all, args: ids2, nullable: receiver.some(isEmpty) });
+            return all.map((cls) => "class:" + cls.order);
+          }
         }
         let info = typescript_default.isIdentifier(node.expression) || typescript_default.isPropertyAccessExpression(node.expression) ? model.classOfIdentifier(node.expression) : void 0;
         if (!info && typescript_default.isPropertyAccessExpression(strip2(node.expression))) info = constructorRead(strip2(node.expression), context);
@@ -11336,9 +11465,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         for (const info of instances) {
           const methods = methodsOf(info, key).filter((member) => member.kind === "method");
           const owner = declaringClass(info, key);
-          const held2 = owner ? functionsOf(read(propertySlot(owner, key))) : [];
+          const propValues = owner ? read(propertySlot(owner, key)) : [];
+          const held2 = functionsOf(propValues);
           if (held2.length) {
-            result.push(...callFunctions(held2, node.arguments, context, methods.length ? void 0 : node));
+            result.push(...callFunctions(held2, node.arguments, context, methods.length ? void 0 : node, propValues));
             if (!methods.length) continue;
           }
           if (!methods.length) note(callee, `class ${info.name} has no method ${key}`);
@@ -11790,6 +11920,12 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
           instanceCopies.set(nodeId(statement) + sfx(statement, context), instance);
           return;
         }
+        const scalar = typescript_default.isForInStatement(statement) && scalarInstanceCopy(statement, context);
+        if (scalar === "pending") return;
+        if (scalar) {
+          scalarCopies.set(nodeId(statement) + sfx(statement, context), scalar);
+          return;
+        }
         const copy = copyLoop(statement);
         if (copy) {
           const source = typeOf(copy.source, context);
@@ -11979,6 +12115,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     nullishOrs.clear();
     storedElements.clear();
     instanceCopies.clear();
+    scalarCopies.clear();
+    constructorClones.clear();
+    narrowedOrs.clear();
     copyLoops.clear();
     emptyAnds.clear();
     uncheckedElements.clear();
@@ -13071,6 +13210,30 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     isNullishOr: (node, s = "") => nullishOrs.has(nodeId(node) + s),
     isStoredElement: (node, s = "") => storedElements.has(nodeId(node) + s),
     instanceCopy: (node, s = "") => instanceCopies.get(nodeId(node) + s),
+    scalarCopy: (node, s = "") => {
+      const copy = scalarCopies.get(nodeId(node) + s);
+      if (!copy) return void 0;
+      const fieldsOf = (cls) => {
+        const list = [];
+        for (const key of own.get(cls)) {
+          if (declaringClass(cls, key) !== cls) continue;
+          const member = cls.members.get(key);
+          if (member?.kind === "method" || member?.kind === "accessor") continue;
+          const values = read(propertySlot(cls, key));
+          if (!values.length || !values.some((f) => PRIMITIVES.includes(f) || f === "undefined")) continue;
+          if (!values.every((f) => PRIMITIVES.includes(f) || f === "undefined" || f === "null")) continue;
+          list.push({ key, nullable: values.includes("null") });
+        }
+        return list;
+      };
+      return { ...copy, entries: copy.classes.map((cls) => ({ cls, fields: fieldsOf(cls) })).filter((e) => e.fields.length) };
+    },
+    constructorClone: (node, classRef, s = "") => {
+      const clone = constructorClones.get(nodeId(node) + s);
+      if (!clone) return void 0;
+      return { ...clone, args: clone.args.map((id) => resultFor(id, classRef)) };
+    },
+    narrowedOr: (node, s = "") => narrowedOrs.get(nodeId(node) + s),
     isCopyLoop: (node, s = "") => copyLoops.has(nodeId(node) + s),
     copyLoopMayBeEmpty: (node, s = "") => copyLoops.get(nodeId(node) + s) === true,
     emptyAnd: (node, s = "") => emptyAnds.get(nodeId(node) + s),
@@ -13886,6 +14049,7 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
       }
       if (model.tables.has(child)) return useTable(child, model.tables.get(child));
       if (omittedStatement(child)) return;
+      if (typescript_default.isForInStatement(child) && types.scalarCopy(child)) return;
       if (regexBuilder(child) && !foldRegex(child).error) return;
       if (typescript_default.isIdentifier(child)) {
         runtimeNames?.add(child);
@@ -14031,11 +14195,13 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
         return;
       }
       if (typescript_default.isStatement(node) && (typescript_default.isBlock(node.parent) || typescript_default.isIfStatement(node.parent) && node !== node.parent.expression) && (types.isDead(node, s) || types.isBuiltinDefault(node))) return;
+      if (typescript_default.isForInStatement(node) && types.scalarCopy(node, s)) return;
       if (typescript_default.isIdentifier(node) && !constantRead(node.parent)) {
         const decl = specializedAt(node);
         if (decl) {
           const call = callOf(node);
-          need(decl, call ? types.calleeVariant(call, s) ?? "" : "");
+          const variant = call ? types.calleeVariant(call, s) ?? (types.copiesOf(decl).length === 1 ? types.copiesOf(decl)[0] : "") : "";
+          need(decl, variant);
         }
       }
       typescript_default.forEachChild(node, visit);
@@ -14128,6 +14294,42 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
 `;
         }
         text += '  throw new TypeError("Unknown constructor");\n}\n';
+        factories.set(id, { name, text });
+        return name;
+      },
+      cloneFactory(node, clone, params) {
+        const id = JSON.stringify(["clone", node.pos, params]);
+        if (factories.has(id)) return factories.get(id).name;
+        const name = fresh("tsrCloneCtor" + factories.size);
+        const values = params.map((_, i) => "arg" + i).join(", ");
+        const baseName = this.classValue(clone.base);
+        const active = clone.classes.filter((cls) => cls === clone.base || reachable.has(declarationOf2.get(cls.symbol)));
+        let text = `function ${name}(${["src: " + baseName, ...params].join(", ")}): ${baseName} {
+`;
+        for (const cls of active) {
+          if (cls === clone.base) continue;
+          const clsName = this.classValue(cls);
+          text += `  if (src instanceof ${clsName}) return new ${clsName}(${values});
+`;
+        }
+        text += `  return new ${baseName}(${values});
+}
+`;
+        factories.set(id, { name, text });
+        return name;
+      },
+      narrowOrHelper(sub, base) {
+        const id = JSON.stringify(["narrowOr", sub.order, base.order]);
+        if (factories.has(id)) return factories.get(id).name;
+        const name = fresh("tsrNarrowOr" + factories.size);
+        const subName = this.classValue(sub);
+        const baseName = this.classValue(base);
+        const text = `function ${name}(a: ${subName} | null | undefined, b: ${baseName}): ${subName} {
+  if (a) return a;
+  if (b instanceof ${subName}) return b;
+  throw new TypeError("Unexpected receiver");
+}
+`;
         factories.set(id, { name, text });
         return name;
       },
@@ -16049,6 +16251,38 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
           return;
         }
       }
+      if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K5.BarBarToken) {
+        const narrowed = types.narrowedOr(node, env.s);
+        if (narrowed) {
+          const name = env.narrowOrHelper?.(narrowed.sub, narrowed.base) ?? "tsrNarrowOr" + node.pos;
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: name + "(" });
+          edits.push({ pos: node.left.end, end: node.right.getStart(source), text: ", ", after: true });
+          edits.push({ pos: node.end, end: node.end, text: ")", after: true, outermost: true });
+          visit(node.left);
+          visit(node.right);
+          return;
+        }
+      }
+      if (typescript_default.isCaseClause(node) && node.statements.length > 0 && typescript_default.isBreakStatement(node.statements.at(-1)) && typescript_default.isCaseBlock(node.parent) && typescript_default.isSwitchStatement(node.parent.parent)) {
+        const clauses = node.parent.clauses;
+        const prev = clauses[clauses.indexOf(node) - 1];
+        const fallsThrough = prev && (!prev.statements.length || ![K5.BreakStatement, K5.ReturnStatement, K5.ThrowStatement].includes(prev.statements.at(-1).kind));
+        const disc = !fallsThrough && strip2(node.parent.parent.expression);
+        if (disc && typescript_default.isPropertyAccessExpression(disc) && !disc.questionDotToken && typescript_default.isIdentifier(strip2(disc.expression))) {
+          const constant = types.constantValue(strip2(node.expression));
+          const info = constant && types.impliedClass(disc, constant.value, true, env.s);
+          const body = node.statements.filter((s) => !typescript_default.isBreakStatement(s));
+          if (info && body.length) {
+            const recv = strip2(disc.expression);
+            const recvName = localName(checker.getSymbolAtLocation(recv)) ?? recv.text;
+            const clsName = classValue(info, classRef);
+            const firstPos = body[0].getStart(source);
+            const lastEnd = body.at(-1).end;
+            edits.push({ pos: firstPos, end: firstPos, text: `if (${recvName} instanceof ${clsName}) { ` });
+            edits.push({ pos: lastEnd, end: lastEnd, text: " }", after: true });
+          }
+        }
+      }
       if (typescript_default.isNewExpression(node)) {
         const table2 = typescript_default.isElementAccessExpression(node.expression) && model.constructorTables.get(node.expression.expression);
         if (table2) {
@@ -16064,6 +16298,21 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
             text: args.length ? ", " : ")"
           });
           visit(key);
+          for (const arg of node.arguments ?? []) visit(arg);
+          return;
+        }
+        const clone = types.constructorClone(node, classRef, env.s);
+        if (clone && typescript_default.isPropertyAccessExpression(strip2(node.expression))) {
+          const recv = strip2(node.expression).expression;
+          const params = clone.args.map((arg, i) => "arg" + i + ": " + typed2(arg, node, "constructor argument"));
+          const name = env.cloneFactory?.(node, clone, params) ?? "tsrCloneCtor" + node.pos;
+          edits.push({ pos: node.getStart(source), end: recv.getStart(source), text: name + "(" });
+          edits.push({
+            pos: recv.end,
+            end: node.arguments?.[0]?.getStart(source) ?? node.end,
+            text: (clone.nullable ? "!" : "") + (params.length ? ", " : ")")
+          });
+          visit(recv);
           for (const arg of node.arguments ?? []) visit(arg);
           return;
         }
@@ -16654,6 +16903,26 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
         edits.push({ pos: node.getStart(source), end: node.end, text: "{ " + assignments.join(" ") + " }" });
         return;
       }
+      const scalarCopy = typescript_default.isForInStatement(node) && types.scalarCopy(node, env.s);
+      if (scalarCopy) {
+        const srcExpr = localName(checker.getSymbolAtLocation(scalarCopy.source)) ?? scalarCopy.source.text;
+        const dst = localName(checker.getSymbolAtLocation(scalarCopy.target)) ?? scalarCopy.target.text;
+        const src = "__tsr_src";
+        const parts2 = [`const ${src} = ${srcExpr}!;`];
+        for (const { cls, fields } of scalarCopy.entries) {
+          if (cls !== scalarCopy.base && !reachable.has(declarationOf2.get(cls.symbol))) continue;
+          const liveFields = fields.filter(({ key }) => !cls.members.has(key) || liveMember(key));
+          if (!liveFields.length) continue;
+          const assigns = liveFields.map(({ key, nullable }) => nullable ? `if (${src}.${key} !== null && ${src}.${key} !== ${dst}.${key}) ${dst}.${key} = ${src}.${key};` : `if (${src}.${key} !== ${dst}.${key}) ${dst}.${key} = ${src}.${key};`).join(" ");
+          if (cls === scalarCopy.base) parts2.push(assigns);
+          else {
+            const clsName = classValue(cls, classRef);
+            parts2.push(`if (${src} instanceof ${clsName} && ${dst} instanceof ${clsName}) { ${assigns} }`);
+          }
+        }
+        edits.push({ pos: node.getStart(source), end: node.end, text: "{ " + parts2.join(" ") + " }" });
+        return;
+      }
       if (typescript_default.isForInStatement(node) && types.isCopyLoop(node, env.s)) {
         const { target, source: from } = types.copyLoop(node);
         const guard2 = types.copyLoopMayBeEmpty(node, env.s) ? `if (${from.text}) ` : "";
@@ -16874,7 +17143,14 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
       if (typescript_default.isBinaryExpression(node) && (convertUpdate || types.updatesOptionalNumber(node, env.s))) {
         const target = strip2(node.left);
         const receiver = typescript_default.isPropertyAccessExpression(target) && strip2(target.expression);
-        if (typescript_default.isIdentifier(target) || receiver && (receiver.kind === K5.ThisKeyword || typescript_default.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)))) {
+        const stableChain = (expr) => {
+          if (!expr) return false;
+          if (expr.kind === K5.ThisKeyword) return true;
+          if (typescript_default.isIdentifier(expr)) return !types.changedByClosure(checker.getSymbolAtLocation(expr));
+          if (typescript_default.isPropertyAccessExpression(expr) && !expr.questionDotToken) return stableChain(strip2(expr.expression));
+          return false;
+        };
+        if (typescript_default.isIdentifier(target) || stableChain(receiver)) {
           const name = typescript_default.isIdentifier(target) ? localName(checker.getSymbolAtLocation(target)) ?? target.text : receiver.getText(source) + (types.mayBeEmpty(target) ? "!" : "") + "." + target.name.text;
           visit(node.left);
           const op = node.operatorToken.getText(source).slice(0, -1);
@@ -17020,7 +17296,9 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
         const target = typescript_default.isIdentifier(callee) ? callee : typescript_default.isPropertyAccessExpression(callee) ? callee.name : void 0;
         const decl = target && specializedAt(target);
         if (decl) {
-          const name = env.name(decl, types.calleeVariant(node, env.s) ?? "", target);
+          const copies2 = types.copiesOf(decl);
+          const variant = types.calleeVariant(node, env.s) ?? (copies2.length === 1 ? copies2[0] : "");
+          const name = env.name(decl, variant, target);
           const localExport = typescript_default.isPropertyAccessExpression(callee) && typescript_default.isIdentifier(callee.expression) && callee.expression.text === "exports" && decl.getSourceFile() === source && moduleOf(decl).exports.get(target.text)?.value === decl && !usesThis3(decl);
           if (localExport) edits.push({ pos: callee.getStart(source), end: callee.end, text: name });
           else if (name !== target.text) edits.push({ pos: target.getStart(source), end: target.end, text: name });
@@ -18024,8 +18302,46 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
     });
   }
   visit(source);
+  function inUnreferencedHelper(call) {
+    const file = call.getSourceFile();
+    if (file === source) return false;
+    let fn = call.parent;
+    while (fn && fn.parent !== file) fn = fn.parent;
+    if (!fn || !typescript_default.isFunctionDeclaration(fn) || !fn.name) return false;
+    const sym = checker.getSymbolAtLocation(fn.name);
+    if (!sym) return false;
+    let referenced = false;
+    (function scanFile(node) {
+      if (referenced) return;
+      if (node !== fn.name && typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node) === sym) {
+        referenced = true;
+        return;
+      }
+      typescript_default.forEachChild(node, scanFile);
+    })(file);
+    if (referenced) return false;
+    for (const mod of numbers.keys()) {
+      if (mod === file) continue;
+      for (const stmt of mod.statements) {
+        if (typescript_default.isImportDeclaration(stmt) && dependencies2.get(stmt.moduleSpecifier) === file) {
+          const clause = stmt.importClause;
+          if (!clause) continue;
+          if (clause.namedBindings && typescript_default.isNamespaceImport(clause.namedBindings)) return false;
+          if (clause.namedBindings && typescript_default.isNamedImports(clause.namedBindings)) {
+            if (clause.namedBindings.elements.some((el) => (el.propertyName ?? el.name).text === fn.name.text)) return false;
+          }
+        }
+        if (typescript_default.isExportDeclaration(stmt) && stmt.moduleSpecifier && dependencies2.get(stmt.moduleSpecifier) === file) {
+          if (!stmt.exportClause) return false;
+          if (typescript_default.isNamedExports(stmt.exportClause) && stmt.exportClause.elements.some((el) => (el.propertyName ?? el.name).text === fn.name.text)) return false;
+        }
+      }
+    }
+    return true;
+  }
   for (let index = 0; index < dynamicCalls.length; index++) {
     const call = dynamicCalls[index];
+    if (inUnreferencedHelper(call)) continue;
     const argument = call.arguments[0];
     if (isCommonJs(call.getSourceFile())) {
       fail3(call, "import() in a CommonJS module is unsupported: TypeScript emits it as a require in a promise job, not as Node loads modules");
@@ -19734,7 +20050,21 @@ var HARDEN = `
 'use strict';
 delete globalThis.console;
 delete globalThis.WebAssembly;
-delete globalThis.Date;
+{
+  const RealDate = globalThis.Date;
+  const DeterministicDate = new Proxy(RealDate, {
+    apply() { throw new Error('Date() is non-deterministic at compile time'); },
+    construct(target, args, newTarget) {
+      if (args.length === 0) throw new Error('new Date() without arguments is non-deterministic at compile time');
+      return Reflect.construct(target, args, newTarget);
+    },
+    get(target, prop, receiver) {
+      if (prop === 'now') return () => { throw new Error('Date.now() is non-deterministic at compile time'); };
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  globalThis.Date = DeterministicDate;
+}
 delete globalThis.Intl;
 delete globalThis.WeakRef;
 delete globalThis.FinalizationRegistry;
@@ -19797,7 +20127,10 @@ function transpileForEvaluation(text, fileName, options = {}) {
   }).outputText;
 }
 function runModules(sources, links, entry, prelude = "", asyncFiles = []) {
-  const context = vm.createContext(/* @__PURE__ */ Object.create(null), {
+  const globals = /* @__PURE__ */ Object.create(null);
+  globals.TextDecoder = globalThis.TextDecoder;
+  globals.TextEncoder = globalThis.TextEncoder;
+  const context = vm.createContext(globals, {
     codeGeneration: { strings: true, wasm: false },
     ...asyncFiles.length ? { microtaskMode: "afterEvaluate" } : {}
   });
@@ -23354,6 +23687,7 @@ function createPromiseLowering(ctx) {
       return { kind: "newerror", name: bare.expression.text, message: message.ir };
     }
     const type = ctx.valueType(ctx.typeAt(bare));
+    if (type === "error") return ctx.expression(bare, locals).ir;
     if (["text", "f64", "bool", "bigint", "symbol"].includes(type)) {
       return primitiveReason(type, ctx.expression(bare, locals).ir);
     }
@@ -24282,6 +24616,7 @@ function createDynamic(ctx) {
   }
   function box(value, node) {
     if (value.type === DYN) return value;
+    if (value.type === "error") return { type: DYN, ir: { kind: "errorpart", value: value.ir, part: "data" } };
     if (value.type === "undefined") return { type: DYN, ir: dyn(value.null ? "null" : "undefined") };
     if (!boxable(value.type)) {
       const boxed = node && ctx.boxRecords(value, node);
@@ -26301,7 +26636,7 @@ var STORING = /* @__PURE__ */ new Set([
 ]);
 var SPREADING = /* @__PURE__ */ new Set(["from", "concat"]);
 var IDENTITY_METHODS = /* @__PURE__ */ new Set(["includes", "indexOf", "lastIndexOf", "has", "get", "set", "add", "delete"]);
-function createAliases({ checker, files, isDefaultLibrary, identity }) {
+function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) {
   const allNodes = [];
   const nodes = /* @__PURE__ */ new Map();
   const exprNodes = /* @__PURE__ */ new Map();
@@ -26653,6 +26988,7 @@ function createAliases({ checker, files, isDefaultLibrary, identity }) {
     return void 0;
   }
   function collect(node) {
+    if (skipped?.has(node)) return;
     if (isFunction(node)) {
       const name = memberName(node);
       if (name) {
@@ -26690,6 +27026,7 @@ function createAliases({ checker, files, isDefaultLibrary, identity }) {
   }
   const IDENTITY = /* @__PURE__ */ new Set([K15.EqualsEqualsEqualsToken, K15.ExclamationEqualsEqualsToken, K15.EqualsEqualsToken, K15.ExclamationEqualsToken]);
   function visit(node) {
+    if (skipped?.has(node)) return;
     if (typescript_default.isVariableDeclaration(node) && node.initializer) {
       if (typescript_default.isIdentifier(node.name) ? trackedAt(node.initializer) : true) bind(node.name, trackedAt(node.initializer) ? expr(node.initializer) : heap);
     } else if (typescript_default.isParameter(node)) {
@@ -26802,7 +27139,7 @@ function createAliases({ checker, files, isDefaultLibrary, identity }) {
     for (const statement of file.statements) {
       const modifiers = typescript_default.canHaveModifiers(statement) ? typescript_default.getModifiers(statement) : void 0;
       if (modifiers?.some((modifier) => modifier.kind === K15.ExportKeyword)) {
-        if (typescript_default.isFunctionDeclaration(statement)) exported(statement);
+        if (typescript_default.isFunctionDeclaration(statement) && !skipped?.has(statement)) exported(statement);
         if (typescript_default.isClassDeclaration(statement)) {
           for (const member of statement.members) if (isFunction(member) && member.body) exported(member);
         }
@@ -26838,7 +27175,12 @@ function createAliases({ checker, files, isDefaultLibrary, identity }) {
     // Whether copying the collection (or the bytes) `node` is or views is exact: no code changes
     // any memory it may be, and none compares one by identity.
     copyExact(node) {
-      const known = exprNodes.get(strip3(node));
+      const bare = strip3(node);
+      if (typescript_default.isConditionalExpression(bare)) return this.copyExact(bare.whenTrue) && this.copyExact(bare.whenFalse);
+      if (typescript_default.isBinaryExpression(bare) && [K15.QuestionQuestionToken, K15.BarBarToken].includes(bare.operatorToken.kind)) {
+        return this.copyExact(bare.left) && this.copyExact(bare.right);
+      }
+      const known = exprNodes.get(bare);
       if (!known) return false;
       for (const id of known.pts) if (written2.has(id) || observed.has(id)) return false;
       return true;
@@ -27251,7 +27593,7 @@ function failShared(node, kind, message) {
 }
 function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {}, sharedKinds, reasonBindings, dataReasons, indexedViews) {
   const checker = units ? units.checker : program.getTypeChecker();
-  const isDefaultLibrary = (file) => isDateDeclarationFile(file) || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
+  const isDefaultLibrary = (file) => isDateDeclarationFile(file) || isNodeTypesDeclaration(file) || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
   const regexUses = /* @__PURE__ */ new Map();
   let identifiersByName;
   const keyed = () => units ? new UnitMap(units.key) : /* @__PURE__ */ new Map();
@@ -27344,7 +27686,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const namespaceAliases = /* @__PURE__ */ new Map();
   const hasImportChoices = [...dynamicImports.values()].some((entry) => entry.choices);
   let aliasAnalysis;
-  const aliasesOf = () => aliasAnalysis ??= createAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity });
+  const deadNonEntryFunctions = /* @__PURE__ */ new Set();
+  const aliasesOf = () => aliasAnalysis ??= createAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity, skipped: deadNonEntryFunctions });
   const symbols = keyed();
   const funcs = keyed();
   const constants = keyed();
@@ -28524,6 +28867,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type.flags & F2.ESSymbolLike) return "symbol";
     if (bytes === "Date" && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "date";
     if (bytes === "RegExp" && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "regexp";
+    if (bytes === "Error" && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "error";
     if (type.flags === F2.Undefined) return "unit";
     if (type.flags === F2.Null) return "nullunit";
     if (type.flags & F2.Object && type.getCallSignatures().length && !type.getConstructSignatures().length && !checker.getPropertiesOfType(type).length && !indexes.length) {
@@ -28595,6 +28939,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    if (target === "error") {
+      if (value.type === "caught") return { kind: "caughterror", name: value.ir.name };
+      if (value.type?.startsWith("class<") && errorRoot && value.type === `class<${errorRoot.name}>`) {
+        return { kind: "errorobject", value: value.ir };
+      }
+    }
     const hosted = host.coerce(value, target, node);
     if (hosted) return hosted;
     if ((definedOf(target) ?? target) === "weakkey" && (value.type === "symbol" || value.type === "weakkey" || objectOf(value.type) || sharedRecordOf(value.type)) && !definedOf(value.type)) {
@@ -29950,6 +30300,76 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     })(module, false);
   }
   findSharedRecords();
+  {
+    const nonEntryFns = /* @__PURE__ */ new Map();
+    const byModule = /* @__PURE__ */ new Map();
+    for (const module of modules.keys()) {
+      if (module === source) continue;
+      const list = [];
+      for (const stmt of module.statements) {
+        if (typescript_default.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+          const sym = canonical(checker.getSymbolAtLocation(stmt.name));
+          if (sym) {
+            nonEntryFns.set(sym, stmt);
+            list.push(stmt);
+          }
+        }
+      }
+      byModule.set(module, list);
+    }
+    if (nonEntryFns.size) {
+      const live = /* @__PURE__ */ new Set();
+      const queue = [];
+      const mark = (stmt) => {
+        if (!stmt || live.has(stmt)) return;
+        live.add(stmt);
+        queue.push(stmt);
+      };
+      const scanNode = (node) => {
+        if (typescript_default.isIdentifier(node)) {
+          const sym = canonical(checker.getSymbolAtLocation(node));
+          const target = sym && nonEntryFns.get(sym);
+          if (target) mark(target);
+        }
+        typescript_default.forEachChild(node, scanNode);
+      };
+      for (const module of modules.keys()) {
+        for (const stmt of module.statements) {
+          if (typescript_default.isImportDeclaration(stmt)) {
+            const clause = stmt.importClause;
+            if (clause?.namedBindings && typescript_default.isNamespaceImport(clause.namedBindings)) {
+              const target = dependencies2.get(stmt.moduleSpecifier);
+              for (const fn of byModule.get(target) ?? []) mark(fn);
+            }
+            continue;
+          }
+          if (typescript_default.isExportDeclaration(stmt) && stmt.moduleSpecifier) {
+            const target = dependencies2.get(stmt.moduleSpecifier);
+            if (!stmt.exportClause) {
+              for (const fn of byModule.get(target) ?? []) mark(fn);
+            } else if (typescript_default.isNamedExports(stmt.exportClause) && module === source) {
+              for (const el of stmt.exportClause.elements) {
+                const sym = canonical(checker.getSymbolAtLocation(el.propertyName ?? el.name));
+                if (sym && nonEntryFns.has(sym)) mark(nonEntryFns.get(sym));
+              }
+            }
+            continue;
+          }
+          if (module !== source && typescript_default.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+            if (stmt.modifiers?.some((m) => m.kind === K16.DefaultKeyword)) mark(stmt);
+            continue;
+          }
+          scanNode(stmt);
+        }
+      }
+      while (queue.length) {
+        scanNode(queue.pop().body);
+      }
+      for (const stmt of nonEntryFns.values()) {
+        if (!live.has(stmt)) deadNonEntryFunctions.add(stmt);
+      }
+    }
+  }
   for (const [module, index] of modules) {
     if (module.fileName.endsWith(".cts")) {
       for (const name of availableValueNames(module)) {
@@ -30091,6 +30511,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } else if (typescript_default.isClassDeclaration(statement)) {
       } else if (typescript_default.isFunctionDeclaration(statement) && statement.modifiers?.some((modifier) => modifier.kind === K16.DeclareKeyword)) {
       } else if (typescript_default.isFunctionDeclaration(statement)) {
+        if (deadNonEntryFunctions.has(statement)) continue;
         const exported = ensureModifiers(statement, [K16.ExportKeyword, K16.DefaultKeyword, K16.AsyncKeyword]) && root2;
         declareCallable(
           statement,
@@ -30436,6 +30857,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   };
   const typeAt = (node) => arrayView(chainValues.size && inChain(node) ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node));
   function optionalChain(node, locals) {
+    if (absentGlobalChain(node)) return { type: "undefined", ir: null };
+    if (typescript_default.isPropertyAccessExpression(node) && q(node)) {
+      const base2 = stripAssertions(node.expression);
+      const caught = typescript_default.isIdentifier(base2) && locals.get(checker.getSymbolAtLocation(base2));
+      if (caught?.caught && !["message", "name"].includes(node.name.text)) {
+        const key = node.name.text;
+        return { type: DYN, ir: { kind: "dyn", op: "get", args: [
+          { kind: "caught", name: caught.name, part: "data" },
+          { kind: "textliteral", units: Array.from(key, (c) => c.charCodeAt(0)) }
+        ] } };
+      }
+    }
     const hosted = host.optionalCall(node, locals);
     if (hosted) return hosted;
     const links = [];
@@ -30467,6 +30900,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         then = expression(node, locals);
       } finally {
         chainValues.delete(link.expression);
+      }
+      if (then.type === "void" && typescript_default.isExpressionStatement(node.parent)) {
+        return { type: "void", ir: { kind: "optionalchain", input: base.ir, name, then: then.ir } };
       }
       if (then.type === "void" || then.type === "bytes" || then.type === "dataview") {
         fail2(node, "unsupported optional chain result");
@@ -30648,7 +31084,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (typescript_default.isNonNullExpression(bare)) bare = stripParens3(bare.expression);
     const symbol = typescript_default.isIdentifier(bare) && checker.getSymbolAtLocation(bare);
     const declaration = symbol?.valueDeclaration;
-    if (!declaration || !typescript_default.isVariableDeclaration(declaration) || !declaration.initializer || !(typescript_default.isVariableDeclarationList(declaration.parent) && declaration.parent.flags & typescript_default.NodeFlags.Const)) return void 0;
+    if (!declaration || !typescript_default.isVariableDeclaration(declaration) || !declaration.initializer || !typescript_default.isVariableDeclarationList(declaration.parent) || !(declaration.parent.flags & typescript_default.NodeFlags.Const) && symbol.declarations?.length !== 1) return void 0;
+    if (typescript_default.isVariableStatement(declaration.parent.parent) && declaration.parent.parent.modifiers?.some((m) => m.kind === K16.ExportKeyword)) return void 0;
     if (confinedHandles.has(symbol)) return confinedHandles.get(symbol) ? symbol : void 0;
     const init = stripAssertions(declaration.initializer);
     let confined = typescript_default.isArrayLiteralExpression(init) || typescript_default.isNewExpression(init) || typescript_default.isObjectLiteralExpression(init) || typescript_default.isCallExpression(init) && typescript_default.isPropertyAccessExpression(init.expression) && ["slice", "map", "filter", "flatMap", "concat", "sort", "reverse"].includes(init.expression.name.text) && typescript_default.isArrayLiteralExpression(stripAssertions(init.expression.expression)) === ["sort", "reverse"].includes(init.expression.name.text);
@@ -30662,7 +31099,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent)) at = at.parent;
           const parent = at.parent;
           const receiver = (typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === at;
-          if (nested || !(receiver || readsCollection(child) || typescript_default.isReturnStatement(parent) || readingArgument(at))) confined = false;
+          if (nested || !(receiver || readsCollection(child) || typescript_default.isReturnStatement(parent) || readingArgument(at) || confinedMutatingArgument(at))) confined = false;
           return;
         }
         typescript_default.forEachChild(child, (inner) => scan(inner, nested || typescript_default.isFunctionLike(inner)));
@@ -30674,17 +31111,60 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function readingArgument(node) {
     const call = node.parent;
     if (!typescript_default.isCallExpression(call) || !call.arguments.includes(node) || call.arguments.some(typescript_default.isSpreadElement)) return false;
-    const fn = funcs.get(targetSymbol(stripParens3(call.expression)));
-    const declaration = fn?.declaration;
-    return Boolean(declaration && declaration.body && readingParameter(declaration, call.arguments.indexOf(node)));
+    const callee = stripParens3(call.expression);
+    const fn = funcs.get(targetSymbol(callee));
+    if (fn?.declaration?.body) return readingParameter(fn.declaration, call.arguments.indexOf(node));
+    if (typescript_default.isPropertyAccessExpression(callee) && !q(callee)) {
+      const recvType = safeValueType(typeAt(callee.expression));
+      const cls = classOf(definedOf(recvType) ?? recvType);
+      const info = cls && classList.find((c) => c.name === cls);
+      const member = info && info.methods.find((m) => m.key === callee.name.text);
+      if (member?.kind === "method" && member.decl?.body) {
+        return readingParameter(member.decl, call.arguments.indexOf(node), /* @__PURE__ */ new Set(), info);
+      }
+    }
+    return false;
   }
-  function readingParameter(declaration, index, seen = /* @__PURE__ */ new Set()) {
+  function readingParameter(declaration, index, seen = /* @__PURE__ */ new Set(), ownerClass = void 0) {
     const key = declaration.pos + ":" + index;
     if (seen.has(key)) return true;
     seen.add(key);
     const parameter = declaration.parameters[index];
     if (!parameter || !typescript_default.isIdentifier(parameter.name) || parameter.dotDotDotToken) return false;
     const symbol = checker.getSymbolAtLocation(parameter.name);
+    const fieldReadOnly = (fieldName) => {
+      if (!ownerClass) return false;
+      const fKey = `field:${ownerClass.name}.${fieldName}`;
+      if (seen.has(fKey)) return true;
+      seen.add(fKey);
+      let ok = true;
+      const checkBody = (body) => {
+        if (!body || !ok) return;
+        (function scanField(c) {
+          if (!ok) return;
+          if (typescript_default.isPropertyAccessExpression(c) && c.expression.kind === K16.ThisKeyword && c.name.text === fieldName) {
+            let at = c;
+            while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent)) at = at.parent;
+            const p = at.parent;
+            if (typescript_default.isBinaryExpression(p) && p.operatorToken.kind === K16.EqualsToken && p.left === at) return;
+            if (typescript_default.isPropertyAccessExpression(p) && p.expression === at && !CHANGING_METHODS2.has(p.name.text)) return;
+            if (typescript_default.isElementAccessExpression(p) && p.expression === at && readsCollection(c)) return;
+            if (readsCollection(c) && !typescript_default.isPropertyAccessExpression(p)) return;
+            if (typescript_default.isCallExpression(p) && p.arguments.includes(at)) {
+              const fn = funcs.get(targetSymbol(stripParens3(p.expression)));
+              if (fn?.declaration?.body && readingParameter(fn.declaration, p.arguments.indexOf(at), seen)) return;
+              if (typescript_default.isPropertyAccessExpression(stripParens3(p.expression)) && stripParens3(p.expression).name.text === "set" && p.arguments[0] === at) return;
+            }
+            ok = false;
+            return;
+          }
+          typescript_default.forEachChild(c, scanField);
+        })(body);
+      };
+      checkBody(ownerClass.ctor?.body);
+      for (const m of ownerClass.methods) checkBody(m.decl?.body ?? m.get?.body ?? m.set?.body);
+      return ok;
+    };
     let reading = true;
     (function scan(child) {
       if (!reading) return;
@@ -30695,9 +31175,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at && !CHANGING_METHODS2.has(parent.name.text)) return;
         if (typescript_default.isElementAccessExpression(parent) && parent.expression === at && readsCollection(child)) return;
         if (readsCollection(child) && !typescript_default.isPropertyAccessExpression(parent)) return;
+        if (typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K16.EqualsToken && parent.right === at && typescript_default.isPropertyAccessExpression(stripParens3(parent.left)) && stripParens3(parent.left).expression.kind === K16.ThisKeyword && fieldReadOnly(stripParens3(parent.left).name.text)) return;
         if (typescript_default.isCallExpression(parent) && parent.arguments.includes(at)) {
-          const fn = funcs.get(targetSymbol(stripParens3(parent.expression)));
+          const callee = stripParens3(parent.expression);
+          const fn = funcs.get(targetSymbol(callee));
           if (fn?.declaration?.body && readingParameter(fn.declaration, parent.arguments.indexOf(at), seen)) return;
+          if (ownerClass && typescript_default.isPropertyAccessExpression(callee) && callee.expression.kind === K16.ThisKeyword) {
+            const member = ownerClass.methods.find((m) => m.key === callee.name.text);
+            if (member?.kind === "method" && member.decl?.body && readingParameter(member.decl, parent.arguments.indexOf(at), seen, ownerClass)) return;
+          }
+          if (typescript_default.isPropertyAccessExpression(callee) && callee.name.text === "set" && parent.arguments[0] === at) return;
         }
         reading = false;
         return;
@@ -30706,6 +31193,60 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     })(declaration.body);
     return reading;
   }
+  function confinedMutatingArgument(node) {
+    const call = node.parent;
+    if (!typescript_default.isCallExpression(call) || !call.arguments.includes(node) || call.arguments.some(typescript_default.isSpreadElement)) return false;
+    const fn = funcs.get(targetSymbol(stripParens3(call.expression)));
+    const declaration = fn?.declaration;
+    return Boolean(declaration && declaration.body && confinedMutatingParameter(declaration, call.arguments.indexOf(node)));
+  }
+  function confinedMutatingParameter(declaration, index) {
+    const parameter = declaration.parameters[index];
+    if (!parameter || !typescript_default.isIdentifier(parameter.name) || parameter.dotDotDotToken) return false;
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    let ok = true;
+    (function scan(child, nested) {
+      if (!ok) return;
+      if (typescript_default.isCallExpression(child) || typescript_default.isNewExpression(child)) {
+        if (typescript_default.isCallExpression(child) && typescript_default.isPropertyAccessExpression(child.expression)) {
+          let recv = stripParens3(child.expression.expression);
+          while (typescript_default.isNonNullExpression(recv)) recv = stripParens3(recv.expression);
+          if (!nested && typescript_default.isIdentifier(recv) && checker.getSymbolAtLocation(recv) === symbol) {
+            child.arguments.forEach((arg) => scan(arg, nested));
+            return;
+          }
+        }
+        if (typescript_default.isIdentifier(child.expression) && ["TypeError", "RangeError", "Error", "Number", "String"].includes(child.expression.text)) {
+          child.arguments.forEach((arg) => scan(arg, nested));
+          return;
+        }
+        ok = false;
+        return;
+      }
+      if (typescript_default.isBinaryExpression(child) && typescript_default.isAssignmentOperator(child.operatorToken.kind)) {
+        let left = stripParens3(child.left);
+        while (typescript_default.isNonNullExpression(left)) left = stripParens3(left.expression);
+        if (typescript_default.isElementAccessExpression(left) || typescript_default.isPropertyAccessExpression(left)) {
+          let recv = stripParens3(left.expression);
+          while (typescript_default.isNonNullExpression(recv)) recv = stripParens3(recv.expression);
+          if (!(typescript_default.isIdentifier(recv) && checker.getSymbolAtLocation(recv) === symbol)) {
+            ok = false;
+            return;
+          }
+        }
+      }
+      if (typescript_default.isIdentifier(child) && child !== parameter.name && checker.getSymbolAtLocation(child) === symbol) {
+        let at = child;
+        while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent)) at = at.parent;
+        const parent = at.parent;
+        const receiver = (typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === at;
+        if (nested || !(receiver || readsCollection(child))) ok = false;
+        return;
+      }
+      typescript_default.forEachChild(child, (inner) => scan(inner, nested || typescript_default.isFunctionLike(inner)));
+    })(declaration.body, false);
+    return ok;
+  }
   function confinedStaleCheck(node, symbol) {
     const context = readContext(node);
     const top = typescript_default.isExpressionStatement(context) ? stripParens3(context.expression) : void 0;
@@ -30713,6 +31254,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let receiver;
       if (typescript_default.isCallExpression(child) && typescript_default.isPropertyAccessExpression(child.expression) && CHANGING_METHODS2.has(child.expression.name.text)) {
         receiver = child.expression.expression;
+      } else if (typescript_default.isCallExpression(child) && !child.arguments.some(typescript_default.isSpreadElement)) {
+        const fn = funcs.get(targetSymbol(stripParens3(child.expression)));
+        if (fn?.declaration?.body) {
+          for (let i = 0; i < child.arguments.length; i++) {
+            let arg = stripParens3(child.arguments[i]);
+            while (typescript_default.isNonNullExpression(arg)) arg = stripParens3(arg.expression);
+            if (typescript_default.isIdentifier(arg) && checker.getSymbolAtLocation(arg) === symbol && !readingParameter(fn.declaration, i) && confinedMutatingParameter(fn.declaration, i)) return true;
+          }
+        }
       } else if (typescript_default.isBinaryExpression(child) && typescript_default.isAssignmentOperator(child.operatorToken.kind) && typescript_default.isElementAccessExpression(stripParens3(child.left))) {
         receiver = stripParens3(child.left).expression;
       } else if (typescript_default.isDeleteExpression(child) && typescript_default.isElementAccessExpression(stripParens3(child.expression))) {
@@ -30749,6 +31299,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent) || typescript_default.isAsExpression(at.parent) || typescript_default.isSatisfiesExpression(at.parent)) at = at.parent;
     const parent = at.parent;
     if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at) {
+      if (parent.name.text === "length" && typescript_default.isBinaryExpression(parent.parent) && typescript_default.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent) return false;
       if (sharedCollections.has("typed<view>") && typescript_default.isCallExpression(parent.parent) && typeAt(at).symbol?.name === "DataView") return false;
       return !CHANGING_METHODS2.has(parent.name.text);
     }
@@ -30770,7 +31321,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (callee.name.text === "concat") return true;
       const own = valueType(checker.getTypeAtLocation(node));
       const argument = sharedCollectionOf(definedOf(own) ?? own);
-      return Boolean(argument && typedOf(argument.sharedCollection)) && !["getRandomValues", "encodeInto", "read", "readInto"].includes(callee.name.text);
+      if (!argument || !typedOf(argument.sharedCollection)) return false;
+      if ([
+        "getRandomValues",
+        "encodeInto",
+        "read",
+        "readInto",
+        "push",
+        "unshift",
+        "splice",
+        "fill",
+        "indexOf",
+        "lastIndexOf",
+        "includes",
+        "add",
+        "has",
+        "delete"
+      ].includes(callee.name.text)) return false;
+      if (callee.name.text === "set") {
+        const recvType = safeValueType(typeAt(callee.expression));
+        const recvInner = sharedCollectionOf(definedOf(recvType) ?? recvType)?.sharedCollection ?? recvType;
+        if (mapOf(recvInner)) return false;
+      }
+      return true;
     }
     return false;
   }
@@ -30916,6 +31489,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isNewExpression(node)) {
       const dom = host.domException(node, locals);
       if (dom) return { type: "error", ir: { kind: "newerror", ...dom } };
+      if (typescript_default.isIdentifier(node.expression) && ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError"].includes(node.expression.text) && builtin(node.expression)) {
+        const args = node.arguments ?? [];
+        if (args.length <= 1) {
+          const message = args.length ? expression(args[0], locals) : { type: "text", ir: { kind: "textliteral", units: [] } };
+          if (message.type === "text") return { type: "error", ir: { kind: "newerror", name: node.expression.text, message: message.ir } };
+        }
+      }
     }
     const recordKeys = typescript_default.isObjectLiteralExpression(node) && fixedKeysArgument(node);
     const dynamicValue = !recordKeys && dynamic.expression(node, locals);
@@ -31586,8 +32166,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (input.type !== "typed<u8>") fail2(node, "the backing buffer needs an owned Uint8Array");
       return owned(input, node.expression);
     }
+    if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "byteOffset" && !q(node) && !symbols.has(targetSymbol(node))) {
+      const input = readShared(expression(node.expression, locals), node.expression);
+      if (input.type === "bytes" || typedOf(input.type)) {
+        return { type: "f64", ir: { kind: "literal", type: "f64", value: "0" } };
+      }
+    }
     if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "byteLength" && !q(node) && !symbols.has(targetSymbol(node))) {
-      const input = expression(node.expression, locals);
+      const target = typescript_default.isPropertyAccessExpression(stripParens3(node.expression)) && !q(stripParens3(node.expression)) && stripParens3(node.expression).name.text === "buffer" ? stripParens3(node.expression).expression : node.expression;
+      const input = readShared(expression(target, locals), target);
       const members = unionOf(input.type);
       if (members?.length === 2 && members.some(isRawBufferMember) && members.includes("typed<u8>")) {
         const name = "__tsr_chain" + chainCount++;
@@ -31633,7 +32220,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         };
         if (local.cell && (!definedOf(local.type) || !symbol2.valueDeclaration || (reboundByClosure.has(symbol2) || typescript_default.getContainingFunction(node) !== typescript_default.getContainingFunction(symbol2.valueDeclaration)) && assignedEmpty())) return read;
         if (nullishOf(local.type) && typescript_default.isIdentifier(node)) return narrowNullish(read, node);
-        if (unionAt(local.type) && typescript_default.isIdentifier(node)) return narrowUnion(read, node);
+        if (unionAt(local.type) && typescript_default.isIdentifier(node)) {
+          const narrowed = narrowUnion(read, node);
+          if (narrowed.type !== read.type) return narrowed;
+        }
         const declared = checker.getTypeOfSymbol(symbol2);
         if (definedOf(local.type) && typescript_default.isIdentifier(node) && (mayBeEmpty(declared) || declared.flags & (typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.TypeParameter)) && !mayBeEmpty(checker.getTypeAtLocation(node))) {
           return { type: definedOf(local.type), ir: { kind: "unwrap", value: read.ir } };
@@ -31749,6 +32339,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const value = expression(node.right, locals);
         if (value.type !== "f64") fail2(node.right, "lastIndex must be a number");
         return { type: "f64", ir: { kind: "regexpcall", op: "setlastindex", args: [re.ir, value.ir] } };
+      }
+      const member = typescript_default.isPropertyAccessExpression(target) && !q(target) && memberAt(target, true);
+      if (member?.kind === "field" && !isCollection(member.type) && !hasFn(member.type) && !ctorFieldLocal(target.expression, member)) {
+        const value = coerce(owned(expression(node.right, locals), node.right), member.type, node.right);
+        return { type: member.type, ir: { kind: "mutate", target: fieldTarget(target, member, locals, true), op: "setfield", args: [value] } };
       }
       const local = typescript_default.isIdentifier(target) && locals.get(checker.getSymbolAtLocation(target));
       const collection = local && isCollection(definedOf(local.type) ?? local.type);
@@ -32052,6 +32647,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         fail2(node, "comparing function values is unsupported");
       }
+      if (strictEquality.has(operator) && (left.type === DYN || right.type === DYN)) {
+        const ir2 = { kind: "dyn", op: "equals", args: [dynamic.box(left, node.left).ir, dynamic.box(right, node.right).ir] };
+        return { type: "bool", ir: operator === K16.ExclamationEqualsEqualsToken ? { kind: "unary", op: "!", value: ir2 } : ir2 };
+      }
       if (strictEquality.has(operator) && (unionAt(left.type) || unionAt(right.type))) {
         const union2 = unionAt(left.type) ?? unionAt(right.type);
         const optional = [left.type, right.type].some((type2) => definedOf(type2) || type2 === "undefined");
@@ -32117,6 +32716,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: left.type, ir: { kind: "choose", and: operator === K16.AmpersandAmpersandToken, left: left.ir, right: right.ir } };
       }
       if (operator === K16.BarBarToken && isPure(node.left) && ["undefined", "unit", "nullunit"].includes(left.type)) return right;
+      if (operator === K16.BarBarToken && !definedOf(left.type) && !nullishOf(left.type) && (handleOf(left.type) || funcOf(left.type) || fnOf(left.type) || isCollection(left.type) || left.type === "bytes" || left.type === "symbol")) {
+        return left;
+      }
       if (operator === K16.BarBarToken && !nullishOf(left.type) && ["f64", "text", "bool"].includes(definedOf(left.type) ?? left.type)) {
         const inner = definedOf(left.type) ?? left.type;
         const type = valueType(checker.getTypeAtLocation(node));
@@ -32273,6 +32875,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type, ir: { kind: "conditional", test: test.ir, yes: coerce(yes, type, node.whenTrue), no: coerce(no, type, node.whenFalse) } };
     }
     if (typescript_default.isCallExpression(node)) {
+      if (absentGlobalChain(node)) return { type: "undefined", ir: null };
       if (q(node) || node.typeArguments && !funcs.get(targetSymbol(node.expression))?.generic) {
         fail2(node, "optional and generic calls are not supported");
       }
@@ -32440,29 +33043,120 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               if (!(sibling.pos <= node.pos && node.end <= sibling.end) && !skipped) scan(sibling);
             });
           }
-          if (local && (type === "typed<u8>" || numericTyped(type)) && named2 === 1 && !local.parameter && !local.loopBorrow && !local.viewOf && !local.cell && !symbols.get(canonical(symbol2))?.data) {
-            if (type !== "typed<u8>") {
-              const ir2 = { kind: "arrayslice", input: expression(receiver, locals).ir, start: args[0]?.ir ?? { kind: "literal", type: "f64", value: "0" } };
+          const sharedInfo = type && sharedCollectionOf(type);
+          const rawType = sharedInfo ? sharedInfo.sharedCollection : type;
+          const unescapedShared = () => {
+            if (!sharedInfo) return true;
+            if (confinedHandle(receiver)) return true;
+            const decl = symbol2?.valueDeclaration;
+            if (!decl || !typescript_default.isVariableDeclaration(decl) || !decl.initializer) return false;
+            if (!typescript_default.isNewExpression(stripAssertions(decl.initializer))) return false;
+            if (!currentFunction) return false;
+            let ok = true;
+            const checkEscape = (sym, scope) => {
+              let escaped = false;
+              (function scan2(c) {
+                if (escaped) return;
+                if (typescript_default.isIdentifier(c) && c !== sym.valueDeclaration?.name && checker.getSymbolAtLocation(c) === sym) {
+                  let at = c;
+                  while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent)) at = at.parent;
+                  const p = at.parent;
+                  if (!(typescript_default.isCallExpression(p) && p.expression === at)) escaped = true;
+                  return;
+                }
+                typescript_default.forEachChild(c, scan2);
+              })(scope);
+              return !escaped;
+            };
+            (function scan2(c, enclosingFn) {
+              if (!ok) return;
+              if (typescript_default.isIdentifier(c) && c !== decl.name && checker.getSymbolAtLocation(c) === symbol2) {
+                let at = c;
+                while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent)) at = at.parent;
+                const p = at.parent;
+                const isRecv = (typescript_default.isPropertyAccessExpression(p) || typescript_default.isElementAccessExpression(p)) && p.expression === at;
+                if (!isRecv && !confinedMutatingArgument(at)) {
+                  ok = false;
+                  return;
+                }
+                if (enclosingFn && enclosingFn !== currentFunction) {
+                  const fnName = typescript_default.isFunctionDeclaration(enclosingFn) && enclosingFn.name ? enclosingFn.name : typescript_default.isVariableDeclaration(enclosingFn.parent) && typescript_default.isIdentifier(enclosingFn.parent.name) ? enclosingFn.parent.name : void 0;
+                  if (!(fnName && checkEscape(checker.getSymbolAtLocation(fnName), currentFunction))) ok = false;
+                }
+                return;
+              }
+              typescript_default.forEachChild(c, (inner) => scan2(inner, typescript_default.isFunctionLike(inner) ? inner : enclosingFn));
+            })(currentFunction, currentFunction);
+            return ok;
+          };
+          const nonExportedSafeReturn = () => {
+            if (!sharedInfo || !currentFunction || !typescript_default.isFunctionDeclaration(currentFunction) || !currentFunction.name) return false;
+            if (currentFunction.getSourceFile() === source && currentFunction.modifiers?.some((m) => m.kind === K16.ExportKeyword)) return false;
+            return true;
+          };
+          if (local && (rawType === "typed<u8>" || numericTyped(rawType)) && (unescapedShared() || nonExportedSafeReturn()) && named2 === 1 && (!local.parameter || nonExportedSafeReturn()) && !local.loopBorrow && !local.viewOf && (!local.cell || nonExportedSafeReturn()) && !symbols.get(canonical(symbol2))?.data) {
+            const recv = sharedInfo ? readShared(expression(receiver, locals), receiver) : expression(receiver, locals);
+            if (rawType !== "typed<u8>") {
+              const ir2 = { kind: "arrayslice", input: recv.ir, start: args[0]?.ir ?? { kind: "literal", type: "f64", value: "0" } };
               if (args[1]) ir2.end = args[1].ir;
-              return { type, ir: ir2 };
+              return sharedInfo ? { type, ir: coerce({ type: rawType, ir: ir2 }, type, node) } : { type: rawType, ir: ir2 };
             }
-            const input = { type: "bytes", ir: coerce(expression(receiver, locals), "bytes", receiver) };
-            return { type: "typed<u8>", ir: {
+            const input = { type: "bytes", ir: coerce(recv, "bytes", receiver) };
+            const out = { type: "typed<u8>", ir: {
               kind: "typednew",
               type: "typed<u8>",
               source: { kind: "bytesubarray", input: input.ir, args: args.map((arg) => arg.ir) }
             } };
+            return sharedInfo ? { type, ir: coerce(out, type, node) } : out;
           }
         }
         if (name === "subarray") {
-          if (sharedCollectionAt(receiver) && !aliasesOf().copyExact(node)) {
+          const immediateCopy = typescript_default.isNewExpression(node.parent) && typescript_default.isIdentifier(node.parent.expression) && node.parent.expression.text === "Uint8Array" && builtin(node.parent.expression) && node.parent.arguments?.length === 1 && node.parent.arguments[0] === node || typescript_default.isCallExpression(node.parent) && typescript_default.isPropertyAccessExpression(node.parent.expression) && !q(node.parent.expression) && node.parent.expression.name.text === "set" && node.parent.arguments[0] === node || readingArgument(node);
+          const readOnlyLocalSubarray = () => {
+            const decl = node.parent;
+            if (!typescript_default.isVariableDeclaration(decl) || decl.initializer !== node || !typescript_default.isIdentifier(decl.name)) return false;
+            const recvSym = confinedHandle(receiver);
+            if (!recvSym || !currentFunction) return false;
+            const ltSym = checker.getSymbolAtLocation(decl.name);
+            if (!ltSym) return false;
+            let ltReadOnly = true;
+            (function scanLt(c) {
+              if (!ltReadOnly) return;
+              if (typescript_default.isIdentifier(c) && c !== decl.name && checker.getSymbolAtLocation(c) === ltSym) {
+                let at = c;
+                while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent)) at = at.parent;
+                if (!(readsCollection(c) || readingArgument(at))) ltReadOnly = false;
+                return;
+              }
+              typescript_default.forEachChild(c, scanLt);
+            })(currentFunction);
+            if (!ltReadOnly) return false;
+            const recvBlock = recvSym.valueDeclaration?.parent?.parent?.parent;
+            if (!recvBlock) return false;
+            let writtenAfter = false;
+            (function scanRecv(c) {
+              if (writtenAfter) return;
+              if (c.pos > node.end && typescript_default.isIdentifier(c) && checker.getSymbolAtLocation(c) === recvSym) {
+                if (!readsCollection(c) && !readingArgument(c)) writtenAfter = true;
+                return;
+              }
+              typescript_default.forEachChild(c, scanRecv);
+            })(recvBlock);
+            return !writtenAfter;
+          };
+          const safeSharedSubarray = sharedCollectionAt(receiver) && (immediateCopy || readOnlyLocalSubarray());
+          if (sharedCollectionAt(receiver) && !safeSharedSubarray && !aliasesOf().copyExact(node)) {
             fail2(node, "a subarray of a Uint8Array the program shares and writes is unsupported; use slice for a copy");
           }
           let input = expression(receiver, locals);
           if (input.type === "typed<u8>") input = { type: "bytes", ir: coerce(input, "bytes", receiver) };
           if (input.type !== "bytes" || args.length > 2 || args.some((arg) => arg.type !== "f64"))
             fail2(node, "Uint8Array.subarray requires up to two numeric arguments");
-          return { type: "bytes", ir: { kind: "bytesubarray", input: input.ir, args: args.map((arg) => arg.ir) } };
+          const sub = { kind: "bytesubarray", input: input.ir, args: args.map((arg) => arg.ir) };
+          if (safeSharedSubarray) {
+            return { type: "typed<u8>", ir: { kind: "typednew", type: "typed<u8>", source: sub } };
+          }
+          return { type: "bytes", ir: sub };
         }
         if (["charCodeAt", "charAt", "slice", "codePointAt"].includes(name)) {
           const input = expression(receiver, locals);
@@ -34464,6 +35158,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const purePattern = pattern.elements.every((item) => typescript_default.isOmittedExpression(item) || !item.initializer || isPure(item.initializer));
           const source3 = shared ? purePattern ? consumeShared(entry, shared) : readShared(entry, pattern) : entry;
           unpacked.push(...arrayPattern(shared ? { name: pattern } : { name: pattern, initializer: typescript_default.factory.createIdentifier(name) }, source3, false, scope));
+        } else if (type2 === DYN) {
+          pattern.elements.forEach((item, index2) => {
+            if (typescript_default.isOmittedExpression(item)) return;
+            if (!typescript_default.isIdentifier(item.name) || item.dotDotDotToken || item.initializer) {
+              fail2(item, "array destructuring of a dynamic callback parameter supports plain names");
+            }
+            const local = bindLocal(item.name, { type: DYN, mutable: false }, scope);
+            unpacked.push({
+              kind: "let",
+              name: local.name,
+              type: DYN,
+              mutable: false,
+              value: { kind: "dyn", op: "getat", args: [entry.ir, { kind: "literal", type: "f64", value: String(index2) }] }
+            });
+          });
         } else fail2(pattern, "array destructuring of a callback parameter requires array or tuple elements");
         callback[role] = name;
         return;
@@ -34569,7 +35278,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       params.push(slots?.has(index) && (isCollection(value) || value === "bytes") ? `mut<${value === "bytes" ? "typed<u8>" : value}>` : value);
     }
     const returned2 = checker.getReturnTypeOfSignature(signature2);
-    const result = returned2.flags & typescript_default.TypeFlags.Void ? "void" : awaitableResult(returned2) ?? toFunc(ownedType(returned2));
+    const result = returned2.flags & typescript_default.TypeFlags.Void ? "void" : returned2.flags & typescript_default.TypeFlags.Never ? "never" : awaitableResult(returned2) ?? toFunc(ownedType(returned2));
     if (!result || hasFn(result) || result === "bytes" || result === "dataview") return void 0;
     return `fn<${[result, ...params].join(";")}>`;
   }
@@ -37568,6 +38277,45 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (known || host.typeofPath([name])) return known;
     return chain.slice(1).every((link) => link.questionDotToken) ? "undefined" : void 0;
   }
+  function absentGlobalChain(node) {
+    const links = [];
+    let current = node;
+    while (typescript_default.isCallExpression(current) || typescript_default.isPropertyAccessExpression(current) || typescript_default.isParenthesizedExpression(current) || typescript_default.isAsExpression(current) || typescript_default.isTypeAssertionExpression(current)) {
+      if (typescript_default.isCallExpression(current)) {
+        links.unshift({ call: true, optional: Boolean(current.questionDotToken), args: current.arguments });
+        current = current.expression;
+      } else if (typescript_default.isPropertyAccessExpression(current)) {
+        links.unshift({ prop: current.name.text, optional: Boolean(current.questionDotToken) });
+        current = current.expression;
+      } else {
+        current = current.expression;
+      }
+    }
+    if (!links.length || !typescript_default.isIdentifier(current) || current.text !== "globalThis" || checker.getSymbolAtLocation(current)?.declarations?.some((d) => !d.getSourceFile().isDeclarationFile)) return false;
+    const props = [];
+    let absentAt = -1;
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i];
+      if (absentAt >= 0) {
+        if (!link.optional) return false;
+        continue;
+      }
+      if (link.call) {
+        if (link.optional && props.length === 2 && props[0] === "process" && props[1] === "getBuiltinModule" && link.args.length === 1 && typescript_default.isStringLiteralLike(stripParens3(link.args[0]))) {
+          absentAt = i;
+          continue;
+        }
+        return false;
+      }
+      props.push(link.prop);
+      if (i === 0 && ECMASCRIPT_GLOBALS.has(link.prop)) return false;
+      const known = host.typeofPath(props);
+      if (known === "undefined" || !known && (i === 0 || host.typeofPath(props.slice(0, -1)) === "object")) {
+        absentAt = i;
+      }
+    }
+    return absentAt >= 0 && links.slice(absentAt + 1).every((link) => link.optional);
+  }
   function unionTypeof(value, union2, subject, emit) {
     const outcomes = /* @__PURE__ */ new Map();
     const result = (tag) => {
@@ -37734,9 +38482,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     fail2(node, "condition requires a boolean, number, bigint or string");
   }
+  function isNodeTypesDeclaration(file) {
+    return Boolean(file?.isDeclarationFile && /[\\/]@types[\\/]node[\\/]/u.test(file.fileName));
+  }
+  function isBuiltinDeclarations(decls) {
+    return Boolean(decls?.length) && decls.some((decl) => isDefaultLibrary(decl.getSourceFile())) && decls.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isNodeTypesDeclaration(decl.getSourceFile()));
+  }
   function builtin(identifier) {
-    const declarations2 = checker.getSymbolAtLocation(identifier)?.declarations;
-    return declarations2?.length && declarations2.every((decl) => isDefaultLibrary(decl.getSourceFile()));
+    return isBuiltinDeclarations(checker.getSymbolAtLocation(identifier)?.declarations);
   }
   function isEncoder(node) {
     node = node && stripParens3(node);
@@ -37784,9 +38537,43 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function newTyped(node, locals) {
     const type = `typed<${TYPED_ARRAYS.get(node.expression.text)}>`;
     const args = node.arguments ?? [];
+    if (args.length === 3 && (type === "typed<u8>" || type === "typed<u32>")) {
+      const props = ["buffer", "byteOffset", "byteLength"];
+      const receivers = args.slice(0, type === "typed<u8>" ? 3 : 2).map((arg, i) => {
+        const bare = stripParens3(arg);
+        return typescript_default.isPropertyAccessExpression(bare) && !q(bare) && bare.name.text === props[i] ? stripParens3(bare.expression) : void 0;
+      });
+      if (receivers.every((r) => r && typescript_default.isIdentifier(r)) && receivers.every((r) => referenced(r) === referenced(receivers[0]))) {
+        const raw = expression(receivers[0], locals);
+        if (type === "typed<u8>" && sharedCollectionOf(raw.type)?.sharedCollection === "typed<u8>") return raw;
+        if (type === "typed<u8>" && sharedCollections.has("typed<u8>") && raw.type === "typed<u8>" && raw.ir?.kind === "load" && raw.ir.target?.kind === "field" && raw.ir.target.field === "items") {
+          return { type: classType(sharedCollections.get("typed<u8>")), ir: raw.ir.target.object };
+        }
+        const input = readShared(raw, receivers[0]);
+        if (input.type === "typed<u8>" || input.type === "bytes") {
+          if (type === "typed<u8>") {
+            return { type: "typed<u8>", ir: input.type === "typed<u8>" ? input.ir : { kind: "typednew", type: "typed<u8>", source: input.ir } };
+          }
+          const count = expression(args[2], locals);
+          if (count.type === "f64") {
+            return { type: "typed<u32>", ir: { kind: "byteswords", input: coerce(input, "bytes", receivers[0]), count: count.ir } };
+          }
+        }
+      }
+    }
     if (args.length > 1) fail2(node, "typed arrays over a shared buffer (offset and length arguments) are unsupported");
     if (!args.length) return { type, ir: { kind: "typednew", type, length: { kind: "literal", type: "f64", value: "0" } } };
     if (typescript_default.isSpreadElement(args[0])) fail2(args[0], "spread arguments are unsupported");
+    const arg0 = stripParens3(args[0]);
+    if (type === "typed<u8>" && typescript_default.isPropertyAccessExpression(arg0) && !q(arg0) && arg0.name.text === "buffer") {
+      const raw = expression(arg0.expression, locals);
+      if (sharedCollectionOf(raw.type)?.sharedCollection === "typed<u8>") return raw;
+      if (sharedCollections.has("typed<u8>") && raw.type === "typed<u8>" && raw.ir?.kind === "load" && raw.ir.target?.kind === "field" && raw.ir.target.field === "items") {
+        return { type: classType(sharedCollections.get("typed<u8>")), ir: raw.ir.target.object };
+      }
+      if (raw.type === "bytes") return raw;
+      if (raw.type === "typed<u8>") return owned(raw, arg0.expression);
+    }
     if (isArrayBuffer(checker.getTypeAtLocation(args[0]))) {
       if (type !== "typed<u8>") fail2(node, "only a Uint8Array can view an ArrayBuffer");
       const buffer = expression(args[0], locals);
@@ -37806,7 +38593,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type, ir: { kind: "typednew", type, source: source2.ir } };
   }
   function viewValue(local) {
-    return { type: "dataview", ir: { kind: "dataview", input: { kind: "byteview", input: { kind: "variable", name: local.viewOf.name } } } };
+    const base = sharedCollectionOf(local.viewOf.type)?.sharedCollection === "typed<u8>" ? { kind: "load", target: { kind: "field", object: { kind: "variable", name: local.viewOf.name }, field: "items" } } : { kind: "variable", name: local.viewOf.name };
+    return { type: "dataview", ir: { kind: "dataview", input: { kind: "byteview", input: base } } };
   }
   function viewBacking(node) {
     node = stripParens3(node);
@@ -37898,7 +38686,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const arrayNode = stripParens3(init.expression.expression);
     const arraySymbol = checker.getSymbolAtLocation(arrayNode);
     const array = arraySymbol && locals.get(arraySymbol);
-    if (!array || !(array.type === "typed<u8>" || numericTyped(array.type))) return void 0;
+    const sharedArray = array && sharedCollectionOf(array.type);
+    const rawArrayType = sharedArray ? sharedArray.sharedCollection : array?.type;
+    if (!array || !(rawArrayType === "typed<u8>" || numericTyped(rawArrayType))) return void 0;
     if (array.parameter || array.loopBorrow || array.viewOf || array.cell || array.lent || array.reassignable || symbols.get(canonical(arraySymbol))?.data) {
       fail2(decl, "a window written through must view a typed array local this function owns");
     }
@@ -37940,6 +38730,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (windowUses.some((use) => use.pos < decl.end)) fail2(decl, "a window cannot be used before its declaration");
     const args = init.arguments.map((arg) => expression(arg, locals));
     if (args.some((arg) => arg.type !== "f64")) fail2(init, "subarray takes at most two numbers");
+    if (sharedArray) {
+      const lenExpr = { kind: "arraylength", input: { kind: "load", target: { kind: "field", object: { kind: "variable", name: array.name }, field: "items" } } };
+      const checks = [];
+      if (args[0]) {
+        checks.push({ kind: "binary", op: "!=", left: args[0].ir, right: { kind: "literal", type: "f64", value: "0" } });
+      }
+      if (args[1]) {
+        checks.push({ kind: "binary", op: "!=", left: args[1].ir, right: lenExpr });
+      }
+      const guard = checks.length ? [{
+        kind: "if",
+        test: checks.length === 2 ? { kind: "binary", op: "||", left: checks[0], right: checks[1] } : checks[0],
+        yes: [{ kind: "throw", value: { kind: "newerror", name: "RangeError", message: { kind: "textliteral", units: Array.from("partial subarray window on shared typed array is unsupported", (c) => c.charCodeAt(0)) } } }]
+      }] : [];
+      const local2 = bindLocal(decl.name, { type: array.type, mutable: false }, locals);
+      return [...guard, { kind: "let", name: local2.name, type: array.type, mutable: false, value: { kind: "variable", name: array.name } }];
+    }
     const local = bindLocal(decl.name, { type: array.type, mutable: true, window: array }, locals);
     return [{
       kind: "let",
@@ -38008,7 +38815,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function decoderConfig(ctor) {
     const decls = checker.getSymbolAtLocation(ctor.expression)?.declarations;
-    if (!decls?.length || !decls.every((decl) => isDefaultLibrary(decl.getSourceFile()))) {
+    if (!isBuiltinDeclarations(decls)) {
       fail2(ctor, "expected the built-in TextDecoder");
     }
     const args = ctor.arguments ?? [];
@@ -38524,7 +39331,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const backing = typescript_default.isIdentifier(decl.name) && viewBacking(decl.name);
       if (backing && !mutable) {
         const backingLocal = locals.get(checker.getSymbolAtLocation(backing));
-        if (backingLocal && (backingLocal.type === "typed<u8>" || backingLocal.type === "typed<view>") && !backingLocal.viewOf) {
+        if (backingLocal && (backingLocal.type === "typed<u8>" || backingLocal.type === "typed<view>" || sharedCollectionOf(backingLocal.type)?.sharedCollection === "typed<u8>") && !backingLocal.viewOf) {
           const view = expression(decl.initializer, locals);
           if (view.type !== "dataview") fail2(decl, "unsupported DataView");
           if (view.ir.input?.kind !== "bytewindow") {
@@ -38672,7 +39479,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const freshMethod = typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(stripParens3(node.expression)) && !q(stripParens3(node.expression)) && (["match", "split"].includes(stripParens3(node.expression).name.text) && safeValueType(typeAt(stripParens3(node.expression).expression)) === "text" || ["map", "filter", "slice", "concat", "flatMap"].includes(stripParens3(node.expression).name.text) || stripParens3(node.expression).name.text === "reverse" && fresh(stripParens3(node.expression).expression, false));
           return typescript_default.isArrayLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node) || typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) && (top || typescript_default.isIdentifier(stripParens3(node.expression)) || freshMethod) || freshGroups(typescript_default.isNonNullExpression(node) ? node.expression : node);
         };
-        if ((expr.type === "bytes" || expr.type === "typed<u8>") && !fresh(init, true) && aliasesOf().copyExact(init)) {
+        const copyableBytes = (n) => {
+          n = stripAssertions(n);
+          if (typescript_default.isConditionalExpression(n)) return copyableBytes(n.whenTrue) && copyableBytes(n.whenFalse);
+          return fresh(n, true) || aliasesOf().copyExact(n);
+        };
+        if ((expr.type === "bytes" || expr.type === "typed<u8>") && !fresh(init, true) && copyableBytes(init)) {
           const view = expr.type === "bytes" ? expr.ir : coerce(expr, "bytes", init);
           expr = { type: "typed<u8>", ir: { kind: "typednew", type: "typed<u8>", source: view } };
         } else if (!fresh(init, true) && !(typescript_default.isAwaitExpression(init) && expr.ir.kind === "await") && !writtenBack(decl, init, locals) && exactCopy(expr, init) && !sharedCollections.has(expr.type)) {
@@ -38983,7 +39795,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isCallExpression(update)) {
       const call = expression(update, locals);
       if (call.ir.kind === "foreach") return [call.ir];
-      if (!call.selectedCall && !call.patternCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall") {
+      if (!call.selectedCall && !call.patternCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain") {
         fail2(update, "only calls to module functions can be statements");
       }
       if (call.type === "never") return [{ kind: "expr", value: { kind: "diverge", value: call.ir, type: "void" } }];
@@ -39152,7 +39964,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (inline && dataViewWindow(view)) fail2(view, "DataView writes through a window of the bytes are unsupported");
         if (inline && expression(view, locals).type !== "dataview") fail2(view, "unsupported DataView");
         const backing = viewLocal?.viewOf || inline ? viewBacking(view) : view;
-        const shared = handleAt(view, locals)?.sharedCollection === "typed<view>" && expression(view, locals);
+        const sharedView = handleAt(view, locals)?.sharedCollection === "typed<view>" && expression(view, locals);
+        const sharedBacking = !sharedView && (viewLocal?.viewOf || inline) && handleAt(backing, locals)?.sharedCollection === "typed<u8>" && (() => {
+          const loc = locals.get(checker.getSymbolAtLocation(backing));
+          return loc && { type: loc.type, ir: loc.cell ? { kind: "cellget", cell: { kind: "variable", name: loc.name } } : { kind: "variable", name: loc.name } };
+        })();
+        const shared = sharedView || sharedBacking;
+        const sharedType = sharedView ? "typed<view>" : "typed<u8>";
         if (!shared) target = changeableLocal(backing, "DataView write", locals);
         if (!shared && (!target || !["typed<u8>", "typed<view>"].includes(target.local.type))) {
           fail2(view, "DataView writes need a DataView over the whole buffer of a local Uint8Array");
@@ -39177,7 +39995,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const name = "__tsr_view" + chainCount++;
           return [
             ...steps,
-            { kind: "let", name, type: "typed<view>", mutable: true, value: { kind: "load", target: field } },
+            { kind: "let", name, type: sharedType, mutable: true, value: { kind: "load", target: field } },
             { ...write, name, index: bound[1].read, value: bound[2].read, little: bound[3].read },
             { kind: "store", target: field, value: { kind: "move", name } }
           ];
@@ -42168,6 +42986,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (definedOf(value.type)) fail2(receiver, "changing a collection that may be missing is unsupported here; test it first");
       return { kind: "field", object: value.ir, field: "items" };
     };
+    if (typescript_default.isBinaryExpression(update) && update.operatorToken.kind === K16.EqualsToken) {
+      const left = stripParens3(update.left);
+      if (typescript_default.isPropertyAccessExpression(left) && !q(left) && left.name.text === "length") {
+        const receiver = stripParens3(left.expression);
+        const info = sharedCollections.size ? handleAt(receiver, locals) : void 0;
+        if (info && elementOf(info.sharedCollection)) {
+          const value = coerce(expression(update.right, locals), "f64", update.right);
+          return [{ kind: "expr", value: { kind: "mutate", target: handle(receiver), op: "setlength", args: [value] } }];
+        }
+        const kind = !info && shareableKind(safeValueType(typeAt(receiver)));
+        if (kind && elementOf(kind)) failShared(receiver, kind, "setting array length is supported on shared arrays");
+      }
+    }
     if (typescript_default.isCallExpression(update) && typescript_default.isPropertyAccessExpression(update.expression) && !q(update.expression) && !q(update) && CHANGING_METHODS2.has(update.expression.name.text)) {
       const receiver = stripParens3(update.expression.expression);
       const info = sharedCollections.size ? handleAt(receiver, locals) : void 0;
@@ -42597,16 +43428,99 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let read = node;
     while (typescript_default.isParenthesizedExpression(read.parent) || typescript_default.isNonNullExpression(read.parent)) read = read.parent;
     const parent = read.parent;
-    if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent) && ["length", "size"].includes(parent.name.text)) return;
+    if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent) && ["length", "size", "byteLength", "byteOffset"].includes(parent.name.text)) return;
     if (typescript_default.isForInStatement(parent) && parent.expression === read && dictOf(member.type) && stableDictionaryField(read)) return;
+    if (keyOf(member.type) && typescript_default.isForOfStatement(parent) && parent.expression === read && typescript_default.isVariableDeclarationList(parent.initializer) && parent.initializer.declarations.length === 1) {
+      const bindingName = parent.initializer.declarations[0].name;
+      const keyIdent = typescript_default.isIdentifier(bindingName) ? bindingName : typescript_default.isArrayBindingPattern(bindingName) && bindingName.elements[0] && typescript_default.isBindingElement(bindingName.elements[0]) && typescript_default.isIdentifier(bindingName.elements[0].name) ? bindingName.elements[0].name : void 0;
+      const keySym = keyIdent && checker.getSymbolAtLocation(keyIdent);
+      if (keySym) {
+        const filtered = { direct: /* @__PURE__ */ new Set(), callees: /* @__PURE__ */ new Set() };
+        (function scanDelete(child) {
+          if (typescript_default.isCallExpression(child) && typescript_default.isPropertyAccessExpression(child.expression) && !q(child.expression) && !q(child) && child.expression.name.text === "delete" && child.arguments.length === 1) {
+            const arg = stripParens3(child.arguments[0]);
+            if (typescript_default.isIdentifier(arg) && checker.getSymbolAtLocation(arg) === keySym) {
+              return;
+            }
+          }
+          if (typescript_default.isCallExpression(child) || typescript_default.isNewExpression(child)) {
+            scanEffects(child, filtered);
+            return;
+          }
+          typescript_default.forEachChild(child, scanDelete);
+        })(parent.statement);
+        const filteredEffects = effectsOf(filtered);
+        if (!filteredEffects.has(effectKey(member)) && !filteredEffects.has(ALL_FIELDS)) return;
+      }
+    }
     if (keyOf(member.type) && typescript_default.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent) && ["get", "has"].includes(parent.name.text) && typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent) return;
     if (typescript_default.isSpreadElement(parent) && typescript_default.isArrayLiteralExpression(parent.parent)) return;
-    const consumer = typescript_default.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent) && ["join", "slice", "indexOf", "lastIndexOf", "includes", "at"].includes(parent.name.text) && typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent ? parent.parent.arguments : typescript_default.isElementAccessExpression(parent) && parent.expression === read && !(typescript_default.isBinaryExpression(parent.parent) && typescript_default.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent) && !typescript_default.isDeleteExpression(parent.parent) && !typescript_default.isPrefixUnaryExpression(parent.parent) && !typescript_default.isPostfixUnaryExpression(parent.parent) ? [parent.argumentExpression] : void 0;
+    if (typescript_default.isCallExpression(parent) && parent.arguments[0] === read && typescript_default.isPropertyAccessExpression(parent.expression) && !q(parent.expression) && !q(parent) && parent.expression.name.text === "set") {
+      const used = { direct: /* @__PURE__ */ new Set(), callees: /* @__PURE__ */ new Set() };
+      parent.arguments.slice(1).forEach((arg) => scanEffects(arg, used));
+      const effects2 = effectsOf(used);
+      if (!effects2.has(effectKey(member)) && !effects2.has(ALL_FIELDS)) return;
+    }
+    const consumer = typescript_default.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent) && ["join", "slice", "subarray", "indexOf", "lastIndexOf", "includes", "at"].includes(parent.name.text) && typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent ? parent.parent.arguments : typescript_default.isElementAccessExpression(parent) && parent.expression === read && !(typescript_default.isBinaryExpression(parent.parent) && typescript_default.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent) && !typescript_default.isDeleteExpression(parent.parent) && !typescript_default.isPrefixUnaryExpression(parent.parent) && !typescript_default.isPostfixUnaryExpression(parent.parent) ? [parent.argumentExpression] : void 0;
     if (consumer) {
       const used = { direct: /* @__PURE__ */ new Set(), callees: /* @__PURE__ */ new Set() };
       consumer.forEach((arg) => scanEffects(arg, used));
       const effects2 = effectsOf(used);
       if (!effects2.has(effectKey(member)) && !effects2.has(ALL_FIELDS)) return;
+      if (member.class?.sharedCollection && !effects2.has(ALL_FIELDS)) {
+        let scanConsumer = function(child) {
+          if ((typescript_default.isPrefixUnaryExpression(child) || typescript_default.isPostfixUnaryExpression(child)) && (child.operator === K16.PlusPlusToken || child.operator === K16.MinusMinusToken)) {
+            let operand = stripParens3(child.operand);
+            while (typescript_default.isNonNullExpression(operand)) operand = stripParens3(operand.expression);
+            if (typescript_default.isElementAccessExpression(operand) && distinctConfined(operand.expression)) {
+              scanConsumer(operand.argumentExpression);
+              return;
+            }
+            scanEffects(child, filtered);
+            return;
+          }
+          if (typescript_default.isBinaryExpression(child) && typescript_default.isAssignmentOperator(child.operatorToken.kind)) {
+            let left = stripParens3(child.left);
+            while (typescript_default.isNonNullExpression(left)) left = stripParens3(left.expression);
+            if (typescript_default.isElementAccessExpression(left) && distinctConfined(left.expression)) {
+              scanConsumer(left.argumentExpression);
+              scanConsumer(child.right);
+              return;
+            }
+            scanEffects(child, filtered);
+            return;
+          }
+          if (typescript_default.isCallExpression(child) && typescript_default.isPropertyAccessExpression(child.expression) && !q(child.expression) && !q(child) && FIELD_MUTATORS.has(child.expression.name.text) && distinctConfined(child.expression.expression)) {
+            child.arguments.forEach(scanConsumer);
+            return;
+          }
+          if (typescript_default.isCallExpression(child) && !child.arguments.some(typescript_default.isSpreadElement)) {
+            const fn = funcs.get(targetSymbol(stripParens3(child.expression)));
+            if (fn?.declaration?.body) {
+              for (let i = 0; i < child.arguments.length; i++) {
+                if (distinctConfined(child.arguments[i]) && confinedMutatingParameter(fn.declaration, i)) {
+                  child.arguments.forEach(scanConsumer);
+                  return;
+                }
+              }
+            }
+          }
+          if (typescript_default.isCallExpression(child) || typescript_default.isNewExpression(child) || typescript_default.isDeleteExpression(child)) {
+            scanEffects(child, filtered);
+            return;
+          }
+          typescript_default.forEachChild(child, scanConsumer);
+        };
+        const readSym = typescript_default.isIdentifier(read) ? checker.getSymbolAtLocation(read) : void 0;
+        const distinctConfined = (expr) => {
+          const sym = confinedHandle(expr);
+          return Boolean(sym && sym !== readSym);
+        };
+        const filtered = { direct: /* @__PURE__ */ new Set(), callees: /* @__PURE__ */ new Set() };
+        consumer.forEach(scanConsumer);
+        const filteredEffects = effectsOf(filtered);
+        if (!filteredEffects.has(effectKey(member)) && !filteredEffects.has(ALL_FIELDS)) return;
+      }
     }
     const context = readContext(node);
     const into = { direct: /* @__PURE__ */ new Set(), callees: /* @__PURE__ */ new Set() };
@@ -43929,6 +44843,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function materialize2(value, type, node, depth = 0) {
     if (depth > 64) return void 0;
+    const shared = sharedCollectionOf(type);
+    if (shared) {
+      const inner2 = materialize2(value, shared.sharedCollection, node, depth + 1);
+      return inner2 && { kind: "objnew", class: shared.name, fields: [inner2] };
+    }
     const handle = objectOf(type) === classOf(type) && classOf(type);
     if (handle) {
       if (value === null || typeof value !== "object") return void 0;
@@ -43966,6 +44885,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type === "bigint") return typeof value === "bigint" ? { kind: "literal", type: "bigint", value: String(value) } : void 0;
     if (type === "text") {
       return typeof value === "string" ? { kind: "textliteral", units: Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)) } : void 0;
+    }
+    if (type === "date") {
+      if (tag !== "[object Date]") return void 0;
+      const ms = value.getTime();
+      return { kind: "datecall", op: "newtime", args: [{ kind: "literal", type: "f64", value: String(ms) }] };
     }
     const fields = recordFields(type);
     if (fields) {

@@ -460,6 +460,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       // Statements dead in every copy (and the opening default of an unpassed parameter) lower
       // to nothing: what only they name is not reachable.
       if (omittedStatement(child)) return;
+      if (ts.isForInStatement(child) && types.scalarCopy(child)) return;
       if (regexBuilder(child) && !foldRegex(child).error) return;
       if (ts.isIdentifier(child)) {
         runtimeNames?.add(child);
@@ -637,11 +638,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       // Dead statements lower to nothing and run no copies.
       if (ts.isStatement(node) && (ts.isBlock(node.parent) || ts.isIfStatement(node.parent) && node !== node.parent.expression)
           && (types.isDead(node, s) || types.isBuiltinDefault(node))) return;
+      if (ts.isForInStatement(node) && types.scalarCopy(node, s)) return;
       if (ts.isIdentifier(node) && !constantRead(node.parent)) {
         const decl = specializedAt(node);
         if (decl) {
           const call = callOf(node);
-          need(decl, call ? types.calleeVariant(call, s) ?? '' : '');
+          const variant = call ? (types.calleeVariant(call, s) ?? (types.copiesOf(decl).length === 1 ? types.copiesOf(decl)[0] : '')) : '';
+          need(decl, variant);
         }
       }
       ts.forEachChild(node, visit);
@@ -737,6 +740,34 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           text += `  if (key === ${JSON.stringify(tag)}) return new ${targets.get(info)}(${values});\n`;
         }
         text += '  throw new TypeError("Unknown constructor");\n}\n';
+        factories.set(id, { name, text });
+        return name;
+      },
+      cloneFactory(node, clone, params) {
+        const id = JSON.stringify(['clone', node.pos, params]);
+        if (factories.has(id)) return factories.get(id).name;
+        const name = fresh('tsrCloneCtor' + factories.size);
+        const values = params.map((_, i) => 'arg' + i).join(', ');
+        const baseName = this.classValue(clone.base);
+        const active = clone.classes.filter(cls => cls === clone.base || reachable.has(declarationOf.get(cls.symbol)));
+        let text = `function ${name}(${['src: ' + baseName, ...params].join(', ')}): ${baseName} {\n`;
+        for (const cls of active) {
+          if (cls === clone.base) continue;
+          const clsName = this.classValue(cls);
+          text += `  if (src instanceof ${clsName}) return new ${clsName}(${values});\n`;
+        }
+        text += `  return new ${baseName}(${values});\n}\n`;
+        factories.set(id, { name, text });
+        return name;
+      },
+      narrowOrHelper(sub, base) {
+        const id = JSON.stringify(['narrowOr', sub.order, base.order]);
+        if (factories.has(id)) return factories.get(id).name;
+        const name = fresh('tsrNarrowOr' + factories.size);
+        const subName = this.classValue(sub);
+        const baseName = this.classValue(base);
+        const text = `function ${name}(a: ${subName} | null | undefined, b: ${baseName}): ${subName} {\n`
+          + `  if (a) return a;\n  if (b instanceof ${subName}) return b;\n  throw new TypeError("Unexpected receiver");\n}\n`;
         factories.set(id, { name, text });
         return name;
       },
@@ -2749,6 +2780,40 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           return;
         }
       }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.BarBarToken) {
+        const narrowed = types.narrowedOr(node, env.s);
+        if (narrowed) {
+          const name = env.narrowOrHelper?.(narrowed.sub, narrowed.base) ?? 'tsrNarrowOr' + node.pos;
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: name + '(' });
+          edits.push({ pos: node.left.end, end: node.right.getStart(source), text: ', ', after: true });
+          edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
+          visit(node.left);
+          visit(node.right);
+          return;
+        }
+      }
+      if (ts.isCaseClause(node) && node.statements.length > 0 && ts.isBreakStatement(node.statements.at(-1))
+          && ts.isCaseBlock(node.parent) && ts.isSwitchStatement(node.parent.parent)) {
+        const clauses = node.parent.clauses;
+        const prev = clauses[clauses.indexOf(node) - 1];
+        const fallsThrough = prev && (!prev.statements.length
+          || ![K.BreakStatement, K.ReturnStatement, K.ThrowStatement].includes(prev.statements.at(-1).kind));
+        const disc = !fallsThrough && strip(node.parent.parent.expression);
+        if (disc && ts.isPropertyAccessExpression(disc) && !disc.questionDotToken && ts.isIdentifier(strip(disc.expression))) {
+          const constant = types.constantValue(strip(node.expression));
+          const info = constant && types.impliedClass(disc, constant.value, true, env.s);
+          const body = node.statements.filter(s => !ts.isBreakStatement(s));
+          if (info && body.length) {
+            const recv = strip(disc.expression);
+            const recvName = localName(checker.getSymbolAtLocation(recv)) ?? recv.text;
+            const clsName = classValue(info, classRef);
+            const firstPos = body[0].getStart(source);
+            const lastEnd = body.at(-1).end;
+            edits.push({ pos: firstPos, end: firstPos, text: `if (${recvName} instanceof ${clsName}) { ` });
+            edits.push({ pos: lastEnd, end: lastEnd, text: ' }', after: true });
+          }
+        }
+      }
       if (ts.isNewExpression(node)) {
         const table = ts.isElementAccessExpression(node.expression) && model.constructorTables.get(node.expression.expression);
         if (table) {
@@ -2761,6 +2826,18 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           edits.push({ pos: key.end, end: node.arguments?.[0]?.getStart(source) ?? node.end,
             text: args.length ? ', ' : ')' });
           visit(key);
+          for (const arg of node.arguments ?? []) visit(arg);
+          return;
+        }
+        const clone = types.constructorClone(node, classRef, env.s);
+        if (clone && ts.isPropertyAccessExpression(strip(node.expression))) {
+          const recv = strip(node.expression).expression;
+          const params = clone.args.map((arg, i) => 'arg' + i + ': ' + typed(arg, node, 'constructor argument'));
+          const name = env.cloneFactory?.(node, clone, params) ?? 'tsrCloneCtor' + node.pos;
+          edits.push({ pos: node.getStart(source), end: recv.getStart(source), text: name + '(' });
+          edits.push({ pos: recv.end, end: node.arguments?.[0]?.getStart(source) ?? node.end,
+            text: (clone.nullable ? '!' : '') + (params.length ? ', ' : ')') });
+          visit(recv);
           for (const arg of node.arguments ?? []) visit(arg);
           return;
         }
@@ -3441,6 +3518,28 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         edits.push({ pos: node.getStart(source), end: node.end, text: '{ ' + assignments.join(' ') + ' }' });
         return;
       }
+      const scalarCopy = ts.isForInStatement(node) && types.scalarCopy(node, env.s);
+      if (scalarCopy) {
+        const srcExpr = localName(checker.getSymbolAtLocation(scalarCopy.source)) ?? scalarCopy.source.text;
+        const dst = localName(checker.getSymbolAtLocation(scalarCopy.target)) ?? scalarCopy.target.text;
+        const src = '__tsr_src';
+        const parts = [`const ${src} = ${srcExpr}!;`];
+        for (const { cls, fields } of scalarCopy.entries) {
+          if (cls !== scalarCopy.base && !reachable.has(declarationOf.get(cls.symbol))) continue;
+          const liveFields = fields.filter(({ key }) => !cls.members.has(key) || liveMember(key));
+          if (!liveFields.length) continue;
+          const assigns = liveFields.map(({ key, nullable }) => nullable
+            ? `if (${src}.${key} !== null && ${src}.${key} !== ${dst}.${key}) ${dst}.${key} = ${src}.${key};`
+            : `if (${src}.${key} !== ${dst}.${key}) ${dst}.${key} = ${src}.${key};`).join(' ');
+          if (cls === scalarCopy.base) parts.push(assigns);
+          else {
+            const clsName = classValue(cls, classRef);
+            parts.push(`if (${src} instanceof ${clsName} && ${dst} instanceof ${clsName}) { ${assigns} }`);
+          }
+        }
+        edits.push({ pos: node.getStart(source), end: node.end, text: '{ ' + parts.join(' ') + ' }' });
+        return;
+      }
       // `for (var k in a) o[k] = a[k];` over records: `o = { ...o, ...a };`.
       if (ts.isForInStatement(node) && types.isCopyLoop(node, env.s)) {
         const { target, source: from } = types.copyLoop(node);
@@ -3729,8 +3828,14 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       if (ts.isBinaryExpression(node) && (convertUpdate || types.updatesOptionalNumber(node, env.s))) {
         const target = strip(node.left);
         const receiver = ts.isPropertyAccessExpression(target) && strip(target.expression);
-        if (ts.isIdentifier(target) || receiver && (receiver.kind === K.ThisKeyword
-            || ts.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)))) {
+        const stableChain = expr => {
+          if (!expr) return false;
+          if (expr.kind === K.ThisKeyword) return true;
+          if (ts.isIdentifier(expr)) return !types.changedByClosure(checker.getSymbolAtLocation(expr));
+          if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) return stableChain(strip(expr.expression));
+          return false;
+        };
+        if (ts.isIdentifier(target) || stableChain(receiver)) {
           const name = ts.isIdentifier(target) ? localName(checker.getSymbolAtLocation(target)) ?? target.text
             : receiver.getText(source) + (types.mayBeEmpty(target) ? '!' : '') + '.' + target.name.text;
           visit(node.left);
@@ -3912,7 +4017,9 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         const target = ts.isIdentifier(callee) ? callee : ts.isPropertyAccessExpression(callee) ? callee.name : undefined;
         const decl = target && specializedAt(target);
         if (decl) {
-          const name = env.name(decl, types.calleeVariant(node, env.s) ?? '', target);
+          const copies = types.copiesOf(decl);
+          const variant = types.calleeVariant(node, env.s) ?? (copies.length === 1 ? copies[0] : '');
+          const name = env.name(decl, variant, target);
           // A directly exported local function is emitted as a declaration.
           // Its CommonJS exports object no longer exists in the typed module.
           const localExport = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)

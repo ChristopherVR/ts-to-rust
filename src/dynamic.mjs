@@ -142,6 +142,7 @@ export function createDynamic(ctx) {
   // A static value where a dynamic one is expected.
   function box(value, node) {
     if (value.type === DYN) return value;
+    if (value.type === 'error') return { type: DYN, ir: { kind: 'errorpart', value: value.ir, part: 'data' } };
     if (value.type === 'undefined') return { type: DYN, ir: dyn(value.null ? 'null' : 'undefined') };
     if (!boxable(value.type)) {
       const boxed = node && ctx.boxRecords(value, node);

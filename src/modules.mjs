@@ -445,8 +445,49 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   visit(source);
   // A module that only import() loads is visited after the static graph: it loads after every
   // module of that graph has run, so an import of it is no load-time cycle edge.
+  // A dynamic import() inside an unreferenced top-level function of a non-entry module is dead
+  // code for this entry point (e.g. a legacy async loader in a shared helper module).
+  function inUnreferencedHelper(call) {
+    const file = call.getSourceFile();
+    if (file === source) return false;
+    let fn = call.parent;
+    while (fn && fn.parent !== file) fn = fn.parent;
+    if (!fn || !ts.isFunctionDeclaration(fn) || !fn.name) return false;
+    const sym = checker.getSymbolAtLocation(fn.name);
+    if (!sym) return false;
+    let referenced = false;
+    (function scanFile(node) {
+      if (referenced) return;
+      if (node !== fn.name && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === sym) {
+        referenced = true;
+        return;
+      }
+      ts.forEachChild(node, scanFile);
+    })(file);
+    if (referenced) return false;
+    for (const mod of numbers.keys()) {
+      if (mod === file) continue;
+      for (const stmt of mod.statements) {
+        if (ts.isImportDeclaration(stmt) && dependencies.get(stmt.moduleSpecifier) === file) {
+          const clause = stmt.importClause;
+          if (!clause) continue;
+          if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) return false;
+          if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+            if (clause.namedBindings.elements.some(el => (el.propertyName ?? el.name).text === fn.name.text)) return false;
+          }
+        }
+        if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && dependencies.get(stmt.moduleSpecifier) === file) {
+          if (!stmt.exportClause) return false;
+          if (ts.isNamedExports(stmt.exportClause)
+              && stmt.exportClause.elements.some(el => (el.propertyName ?? el.name).text === fn.name.text)) return false;
+        }
+      }
+    }
+    return true;
+  }
   for (let index = 0; index < dynamicCalls.length; index++) {
     const call = dynamicCalls[index];
+    if (inUnreferencedHelper(call)) continue;
     const argument = call.arguments[0];
     if (isCommonJs(call.getSourceFile())) {
       fail(call, 'import() in a CommonJS module is unsupported: TypeScript emits it as a require in a promise job, not as Node loads modules');

@@ -160,6 +160,7 @@ pub(crate) enum Mutation {
     /// `object.n++` (or `--`, prefix or postfix) of a number field as a value: the
     /// arguments are the literal change and whether the new value is the result.
     Increment,
+    SetField,
     /// `typed[index] = value` of a typed array: converted to the element type; an index
     /// outside the array writes nothing.
     TypedSet,
@@ -1583,6 +1584,11 @@ pub(crate) enum Expr {
     /// The indexes `0..length` of `Array.from({ length })`, as numbers.
     ArrayRange {
         length: Box<Expr>,
+    },
+    /// `new Uint32Array(bytes.buffer, bytes.byteOffset, count)`: read-only 32-bit words from bytes.
+    BytesWords {
+        input: Box<Expr>,
+        count: Box<Expr>,
     },
     /// `new Uint8Array(length)`, or a typed array converted from an array or another typed
     /// array (`new Uint32Array(values)`).

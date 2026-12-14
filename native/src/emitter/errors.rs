@@ -479,10 +479,62 @@ impl Emitter<'_> {
                 return Ok(());
             }
             let leaves = self.leaves(body);
+            // Uninitialized `let mut x: T;` locals definitely assigned by `body` when `catch`
+            // always diverges: return them from the `Ok` arm so rustc proves definite init.
+            let mut init_locals: Vec<String> = Vec::new();
+            if !leaves && self.leaves(&handler.body) && !self.declared.borrow().is_empty() {
+                let declared = self.declared.borrow();
+                for stmt in body {
+                    if let Stmt::Assign { name, .. } = stmt {
+                        let emitted = self.emitted_name(name, scope).to_owned();
+                        if declared.contains(&emitted) && !init_locals.contains(&emitted) {
+                            init_locals.push(emitted);
+                        }
+                    }
+                }
+            }
             let header = self.output.borrow().len();
             self.region(&label, id, false, || {
                 self.block(body, scope, result, depth, in_loop)
             })?;
+            if !init_locals.is_empty() {
+                let tuple = if init_locals.len() == 1 {
+                    init_locals[0].clone()
+                } else {
+                    format!("({})", init_locals.join(", "))
+                };
+                self.line(
+                    depth + 1,
+                    &format!("::core::result::Result::<_, {ERROR_TYPE}>::Ok({tuple})"),
+                );
+                self.line(depth, "} {");
+                scope.enter();
+                let outcome_text = (|| {
+                    let caught = self.bind_caught(handler, scope)?;
+                    let opening = format!("{tuple} = match {label}: {{\n");
+                    self.output
+                        .borrow_mut()
+                        .insert_str(header, &format!("{}{opening}", "    ".repeat(depth)));
+                    self.line(
+                        depth + 1,
+                        "::core::result::Result::Ok(__tsr_v) => __tsr_v,",
+                    );
+                    let pat = caught.as_deref().unwrap_or("_");
+                    self.line(
+                        depth + 1,
+                        &format!("::core::result::Result::Err({pat}) => {{"),
+                    );
+                    self.statements(&handler.body, scope, result, depth + 2, in_loop)?;
+                    self.line(depth + 1, "}");
+                    self.line(depth, "};");
+                    Ok(())
+                })();
+                scope.exit();
+                for name in &init_locals {
+                    self.declared.borrow_mut().remove(name);
+                }
+                return outcome_text;
+            }
             if !leaves {
                 self.line(depth + 1, "::core::result::Result::Ok(())");
             }

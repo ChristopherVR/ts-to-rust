@@ -86,7 +86,8 @@ fn field_write(statement: &Stmt) -> Option<(&str, usize)> {
                         | Mutation::Add
                         | Mutation::Delete
                         | Mutation::Clear
-                        | Mutation::Increment,
+                        | Mutation::Increment
+                        | Mutation::SetField,
                     args,
                 },
         } => {

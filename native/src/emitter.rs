@@ -2237,7 +2237,10 @@ impl<'m> Emitter<'m> {
                 ) && !crate::effects::is_promise_expression(value)
                     && !matches!(
                         value,
-                        Expr::GenReturn { .. } | Expr::GenNext { .. } | Expr::GenResume { .. }
+                        Expr::GenReturn { .. }
+                        | Expr::GenNext { .. }
+                        | Expr::GenResume { .. }
+                        | Expr::OptionalChain { .. }
                     )
                 {
                     return invalid("only calls can be statements");
@@ -3490,6 +3493,13 @@ impl<'m> Emitter<'m> {
             *self.move_now.borrow_mut() = previous;
         }
         let value = value?;
+        if value.ty == Scalar::Void {
+            let body = &value.rust;
+            let rust = format!(
+                "{{ if let ::core::option::Option::Some({emitted}) = {scrutinee} {{ {body}; }} }}"
+            );
+            return Ok((Scalar::Void, rust));
+        }
         let (result, method) = if value.ty.defined().is_some() {
             (value.ty, "and_then")
         } else {
@@ -7940,6 +7950,16 @@ impl<'m> Emitter<'m> {
                     ),
                 )
             }
+            Expr::BytesWords { input, count } => {
+                let bytes = self.expression(input, scope)?.rust;
+                let n = self.expression(count, scope)?.rust;
+                (
+                    Scalar::typed_of(crate::types::Typed::U32),
+                    format!(
+                        "{{ let __tsr_n = ({n}) as usize; ({bytes}).chunks_exact(4).take(__tsr_n).map(|__tsr_c| u32::from_ne_bytes([__tsr_c[0], __tsr_c[1], __tsr_c[2], __tsr_c[3]])).collect::<::std::vec::Vec<u32>>() }}"
+                    ),
+                )
+            }
             Expr::TypedNew {
                 ty,
                 length,
@@ -10597,6 +10617,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::MatchArray { .. }
             | Expr::TextOp { .. }
             | Expr::TypedNew { .. }
+            | Expr::BytesWords { .. }
             | Expr::TextEncode { .. }
             | Expr::BufferView { .. }
             | Expr::Await { fresh: true, .. }

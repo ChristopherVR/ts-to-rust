@@ -1175,6 +1175,10 @@ impl<'a> Effects<'a> {
                 self.fatal |= self.range_errors && array_length_throws(length, true);
                 self.expression(length);
             }
+            Expr::BytesWords { input, count } => {
+                self.expression(input);
+                self.expression(count);
+            }
             Expr::TypedNew {
                 length,
                 source,

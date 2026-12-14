@@ -405,6 +405,7 @@ export function createPromiseLowering(ctx) {
       return { kind: 'newerror', name: bare.expression.text, message: message.ir };
     }
     const type = ctx.valueType(ctx.typeAt(bare));
+    if (type === 'error') return ctx.expression(bare, locals).ir;
     if (['text', 'f64', 'bool', 'bigint', 'symbol'].includes(type)) {
       return primitiveReason(type, ctx.expression(bare, locals).ir);
     }

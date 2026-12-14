@@ -24,7 +24,21 @@ const HARDEN = `
 'use strict';
 delete globalThis.console;
 delete globalThis.WebAssembly;
-delete globalThis.Date;
+{
+  const RealDate = globalThis.Date;
+  const DeterministicDate = new Proxy(RealDate, {
+    apply() { throw new Error('Date() is non-deterministic at compile time'); },
+    construct(target, args, newTarget) {
+      if (args.length === 0) throw new Error('new Date() without arguments is non-deterministic at compile time');
+      return Reflect.construct(target, args, newTarget);
+    },
+    get(target, prop, receiver) {
+      if (prop === 'now') return () => { throw new Error('Date.now() is non-deterministic at compile time'); };
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  globalThis.Date = DeterministicDate;
+}
 delete globalThis.Intl;
 delete globalThis.WeakRef;
 delete globalThis.FinalizationRegistry;
@@ -89,7 +103,10 @@ export function transpileForEvaluation(text, fileName, options = {}) {
 // `entry` in a fresh deterministic context, after `prelude` has run there.
 export function runModules(sources, links, entry, prelude = '', asyncFiles = []) {
   // With async modules (`asyncFiles`), the context runs its own promise jobs after each evaluation.
-  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false },
+  const globals = Object.create(null);
+  globals.TextDecoder = globalThis.TextDecoder;
+  globals.TextEncoder = globalThis.TextEncoder;
+  const context = vm.createContext(globals, { codeGeneration: { strings: true, wasm: false },
     ...asyncFiles.length ? { microtaskMode: 'afterEvaluate' } : {} });
   // Only the async loader drains the realm's job queue under the VM timeout.
   const setup = asyncFiles.length ? HARDEN : HARDEN + 'delete globalThis.Promise;\n';

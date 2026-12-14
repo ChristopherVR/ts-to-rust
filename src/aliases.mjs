@@ -54,7 +54,7 @@ const SPREADING = new Set(['from', 'concat']);
 // Built-in methods whose first argument is compared by identity (as a key, element or search value).
 const IDENTITY_METHODS = new Set(['includes', 'indexOf', 'lastIndexOf', 'has', 'get', 'set', 'add', 'delete']);
 
-export function createAliases({ checker, files, isDefaultLibrary, identity }) {
+export function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) {
   const allNodes = [];
   const nodes = new Map();
   const exprNodes = new Map();
@@ -478,6 +478,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity }) {
 
   // Collect functions by name, and the ones called out of sight.
   function collect(node) {
+    if (skipped?.has(node)) return;
     if (isFunction(node)) {
       const name = memberName(node);
       if (name) {
@@ -518,6 +519,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity }) {
 
   const IDENTITY = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken]);
   function visit(node) {
+    if (skipped?.has(node)) return;
     if (ts.isVariableDeclaration(node) && node.initializer) {
       if (ts.isIdentifier(node.name) ? trackedAt(node.initializer) : true) bind(node.name, trackedAt(node.initializer) ? expr(node.initializer) : heap);
     } else if (ts.isParameter(node)) {
@@ -642,7 +644,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity }) {
     for (const statement of file.statements) {
       const modifiers = ts.canHaveModifiers(statement) ? ts.getModifiers(statement) : undefined;
       if (modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
-        if (ts.isFunctionDeclaration(statement)) exported(statement);
+        if (ts.isFunctionDeclaration(statement) && !skipped?.has(statement)) exported(statement);
         if (ts.isClassDeclaration(statement)) for (const member of statement.members) if (isFunction(member) && member.body) exported(member);
       }
     }
@@ -679,7 +681,12 @@ export function createAliases({ checker, files, isDefaultLibrary, identity }) {
     // Whether copying the collection (or the bytes) `node` is or views is exact: no code changes
     // any memory it may be, and none compares one by identity.
     copyExact(node) {
-      const known = exprNodes.get(strip(node));
+      const bare = strip(node);
+      if (ts.isConditionalExpression(bare)) return this.copyExact(bare.whenTrue) && this.copyExact(bare.whenFalse);
+      if (ts.isBinaryExpression(bare) && [K.QuestionQuestionToken, K.BarBarToken].includes(bare.operatorToken.kind)) {
+        return this.copyExact(bare.left) && this.copyExact(bare.right);
+      }
+      const known = exprNodes.get(bare);
       if (!known) return false;
       for (const id of known.pts) if (written.has(id) || observed.has(id)) return false;
       return true;

@@ -32,6 +32,7 @@ export class SymbolMap {
   get(symbol) { return this.#map.get(SymbolMap.key(symbol)); }
   has(symbol) { return this.#map.has(SymbolMap.key(symbol)); }
   set(symbol, value) { this.#map.set(SymbolMap.key(symbol), value); return this; }
+  delete(symbol) { return this.#map.delete(SymbolMap.key(symbol)); }
   values() { return this.#map.values(); }
   get size() { return this.#map.size; }
 }
@@ -534,7 +535,9 @@ export function buildModel(program, pkg, { errors } = {}) {
     let found;
     (function visit(node) {
       if (found) return;
-      if (ts.isIdentifier(node)) {
+      if (ts.isIdentifier(node)
+          && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+          && !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)) {
         const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
         if (decl && !(decl.pos >= fn.pos && decl.end <= fn.end)) {
           const owner = ts.findAncestor(decl.parent, isFunctionLike);
@@ -587,6 +590,28 @@ export function buildModel(program, pkg, { errors } = {}) {
     return a.init !== undefined ? !b.readonly : a.readonly === b.readonly && a.constant?.text === b.constant.text;
   }
   function importHeap() {
+    // TypeScript-downleveled ES5 classes (`var C = (function () { function C() {} C.prototype.m = ...; return C; }())`):
+    // promote a module variable whose load-time value is a constructor with prototype members to a class.
+    for (const info of [...variables.values()]) {
+      if (info.mutableState || info.loadTime) continue;
+      const state = heap.modules.get(info.module.file);
+      if (state?.status !== 'done') continue;
+      const value = state.scope.vars.get(info.name)?.value;
+      if (!(value instanceof JsFunction) || value.node.getSourceFile() !== info.module.source
+          || value.node.parent === info.module.source) continue;
+      const prototype = value.props.get('prototype')?.value;
+      if (!(prototype instanceof JsObject) || !ownKeys(prototype).some(key => key !== 'constructor')) continue;
+      if (capturedLocal(value.node)) continue;
+      variables.delete(info.symbol);
+      const classInfo = { name: info.name, symbol: info.symbol, decl: value.node, module: info.module,
+        members: new Map(), statics: new Map(), base: undefined, superCall: undefined, order: classes.size };
+      classes.set(info.symbol, classInfo);
+      const entry = info.module.declarations.find(d => d.kind === 'variable' && d.info === info);
+      if (entry) {
+        entry.kind = 'class';
+        entry.info = classInfo;
+      }
+    }
     const functionValue = info => {
       const state = heap.modules.get(info.module.file);
       if (state?.status !== 'done') return undefined;
@@ -1195,7 +1220,9 @@ function lookupTables(model, heap, fileOf, isDefaultsCall) {
     const defaults = new Map();
     const escaped = new Set();
     (function visit(node) {
-      if (ts.isIdentifier(node)) {
+      if (ts.isIdentifier(node)
+          && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+          && !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)) {
         const symbol = checker.getSymbolAtLocation(node);
         const ns = module.namespaces.get(symbol) ?? locals.get(symbol);
         if (!ns || !ns.target && !ns.object || node === ns.declaration.name) return;

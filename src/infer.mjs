@@ -1432,7 +1432,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
             if (member.set?.parameters[0]) fromArgument(paramSlot(member.set.parameters[0]), undefined);
           } else {
             const owner = declaringClass(info, property.name);
-            if (owner) add(propertySlot(owner, property.name), fromType(type, info));
+            if (owner) add(propertySlot(owner, property.name), fromType(type, info, undefined, true));
           }
         }
       } else if (runtime.kind === 'function' && target.flags & ts.SymbolFlags.Function) {
@@ -1671,8 +1671,24 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (TRACE) tracing = argument;
       if (parameter && !parameter.dotDotDotToken) {
         const lit = constantStringKey(argument, context);
+        let argValue = value;
+        const bare = strip(argument);
+        if (ts.isBinaryExpression(bare) && bare.operatorToken.kind === K.BarBarToken) {
+          const seeded = checkerSeeds.get(fn)?.params[index];
+          const seededClasses = seeded && classesOf(seeded);
+          if (seededClasses?.length === 1) {
+            const sub = seededClasses[0];
+            const leftClasses = classesOf(typeOf(bare.left, context));
+            const rightClasses = classesOf(typeOf(bare.right, context));
+            if (leftClasses.length === 1 && leftClasses[0] === sub
+                && rightClasses.length === 1 && rightClasses[0] !== sub && chain(sub).includes(rightClasses[0])) {
+              argValue = ['class:' + sub.order];
+              narrowedOrs.set(nodeId(bare) + sfx(bare, context), { sub, base: rightClasses[0] });
+            }
+          }
+        }
         for (const s of suffixes) {
-          add(paramSlot(parameter, s), value);
+          add(paramSlot(parameter, s), argValue);
           fromArgument(paramSlot(parameter, s), argument);
           noteParamLiteral(paramSlot(parameter, s), lit);
         }
@@ -2113,6 +2129,62 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // closed class needs correlated keys. TypeScript's keyof this can also
   // name fields of derived classes, so emit the proven data fields directly.
   const instanceCopies = new Map();
+  const scalarCopies = new Map();
+  const constructorClones = new Map();
+  const narrowedOrs = new Map();
+  function scalarInstanceCopy(loop, context) {
+    if (!ts.isIdentifier(strip(loop.expression)) || !ts.isVariableDeclarationList(loop.initializer)
+        || loop.initializer.declarations.length !== 1) return;
+    const [{ name, initializer }] = loop.initializer.declarations;
+    if (!ts.isIdentifier(name) || initializer) return;
+    const keySym = checker.getSymbolAtLocation(name);
+    const srcId = strip(loop.expression);
+    const srcSym = checker.getSymbolAtLocation(srcId);
+    if (!keySym || !srcSym) return;
+    const single = body => ts.isBlock(body) ? body.statements.length === 1 && body.statements[0] : body;
+    const outerIf = single(loop.statement);
+    if (!outerIf || !ts.isIfStatement(outerIf) || outerIf.elseStatement) return;
+    const hasOwnCall = strip(outerIf.expression);
+    if (!ts.isCallExpression(hasOwnCall) || hasOwnCall.arguments.length !== 2
+        || !isSymbolAt(strip(hasOwnCall.arguments[0]), srcSym)
+        || !isSymbolAt(strip(hasOwnCall.arguments[1]), keySym)) return;
+    const stmts = ts.isBlock(outerIf.thenStatement) ? outerIf.thenStatement.statements : [outerIf.thenStatement];
+    if (stmts.length !== 2 || !ts.isVariableStatement(stmts[0]) || stmts[0].declarationList.declarations.length !== 1) return;
+    const vDecl = stmts[0].declarationList.declarations[0];
+    if (!ts.isIdentifier(vDecl.name) || !vDecl.initializer) return;
+    const vSym = checker.getSymbolAtLocation(vDecl.name);
+    const keyed = (expr, objSym) => ts.isElementAccessExpression(expr) && !expr.questionDotToken
+      && isSymbolAt(strip(expr.expression), objSym) && isSymbolAt(strip(expr.argumentExpression), keySym);
+    if (!keyed(strip(vDecl.initializer), srcSym)) return;
+    const typeIf = stmts[1];
+    if (!ts.isIfStatement(typeIf) || typeIf.elseStatement) return;
+    const typeTest = strip(typeIf.expression);
+    if (!ts.isBinaryExpression(typeTest) || ![K.ExclamationEqualsToken, K.ExclamationEqualsEqualsToken].includes(typeTest.operatorToken.kind)
+        || !ts.isTypeOfExpression(typeTest.left) || !isSymbolAt(strip(typeTest.left.expression), vSym)
+        || !ts.isStringLiteral(typeTest.right) || typeTest.right.text !== 'object') return;
+    let assignStmt = single(typeIf.thenStatement);
+    if (assignStmt && ts.isIfStatement(assignStmt) && !assignStmt.elseStatement) {
+      assignStmt = single(assignStmt.thenStatement);
+    }
+    if (!assignStmt || !ts.isExpressionStatement(assignStmt)) return;
+    const assign = strip(assignStmt.expression);
+    if (!ts.isBinaryExpression(assign) || assign.operatorToken.kind !== K.EqualsToken
+        || !ts.isElementAccessExpression(assign.left) || !ts.isIdentifier(strip(assign.left.expression))
+        || !isSymbolAt(strip(assign.left.argumentExpression), keySym)
+        || !isSymbolAt(strip(assign.right), vSym)) return;
+    const target = strip(assign.left.expression);
+    const from = typeOf(srcId, context);
+    const into = typeOf(target, context);
+    if (!from.length || !into.length) return 'pending';
+    const fromClasses = classesOf(from);
+    const intoClasses = classesOf(into);
+    if (!fromClasses.length || !intoClasses.length) return;
+    const base = fromClasses.length === 1 ? fromClasses[0] : fromClasses.find(c => fromClasses.every(o => chain(o).includes(c)));
+    if (!base || !intoClasses.every(o => chain(o).includes(base))) return;
+    const depthOf = info => { let d = 0; for (let u = info.base; u; u = u.base) d++; return d; };
+    const classes = [base, ...subclassesOf(base)].sort((a, b) => depthOf(a) - depthOf(b) || a.order - b.order);
+    return { source: srcId, target, base, classes, nullable: from.some(isEmpty) };
+  }
   function instanceCopy(loop, context) {
     if (loop.expression.kind !== K.ThisKeyword || !ts.isVariableDeclarationList(loop.initializer)
         || loop.initializer.declarations.length !== 1) return;
@@ -3124,6 +3196,20 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       };
       if (ts.isIfStatement(parent) && child !== parent.expression) {
         guard(parent.expression, child === parent.thenStatement, child);
+      } else if (ts.isCaseClause(parent) && child !== parent.expression
+          && parent.statements.length > 0 && ts.isBreakStatement(parent.statements.at(-1))
+          && ts.isCaseBlock(parent.parent) && ts.isSwitchStatement(parent.parent.parent)) {
+        const clauses = parent.parent.clauses;
+        const prev = clauses[clauses.indexOf(parent) - 1];
+        const fallsThrough = prev && (!prev.statements.length
+          || ![K.BreakStatement, K.ReturnStatement, K.ThrowStatement].includes(prev.statements.at(-1).kind));
+        const disc = !fallsThrough && strip(parent.parent.parent.expression);
+        if (disc && ts.isPropertyAccessExpression(disc) && !disc.questionDotToken && sameRef(refOf(disc.expression), ref)
+            && !assigns(parent, ref, node)) {
+          const constant = constantValue(strip(parent.expression));
+          const kept = constant && classNarrowing(list, disc.name.text, constant.value, true);
+          if (kept?.length) list = kept;
+        }
       } else if (ts.isConditionalExpression(parent) && child !== parent.condition) {
         guard(parent.condition, child === parent.whenTrue, child);
       } else if (ts.isBinaryExpression(parent) && child === parent.right
@@ -3596,6 +3682,25 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           const targets = [...new Set(table.choices.values())];
           for (const target of targets) flowArguments(target.decl, args, context);
           return targets.map(target => 'class:' + target.order);
+        }
+        if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === 'constructor') {
+          const receiver = typeOf(target.expression, context);
+          const bases = classesOf(receiver);
+          if (bases.length) {
+            const args = node.arguments ?? [];
+            const depthOf = info => { let d = 0; for (let u = info.base; u; u = u.base) d++; return d; };
+            const all = [...new Set(bases.flatMap(b => [b, ...subclassesOf(b)]))]
+              .sort((a, b) => depthOf(b) - depthOf(a) || a.order - b.order);
+            const ids = args.map((arg, index) => {
+              const id = slot('ctorclone:' + nodeId(node) + sfx(node, context) + ':' + index, 'constructor argument');
+              add(id, typeOf(arg, context));
+              return id;
+            });
+            for (const cls of all) flowArguments(cls.decl, args, context);
+            const root = bases.length === 1 ? bases[0] : all.at(-1);
+            constructorClones.set(nodeId(node) + sfx(node, context), { base: root, classes: all, args: ids, nullable: receiver.some(isEmpty) });
+            return all.map(cls => 'class:' + cls.order);
+          }
         }
         let info = ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression)
           ? model.classOfIdentifier(node.expression) : undefined;
@@ -5145,9 +5250,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           const methods = methodsOf(info, key).filter(member => member.kind === 'method');
           // A function value held by a property (`this.assign = options.assign || assign`).
           const owner = declaringClass(info, key);
-          const held = owner ? functionsOf(read(propertySlot(owner, key))) : [];
+          const propValues = owner ? read(propertySlot(owner, key)) : [];
+          const held = functionsOf(propValues);
           if (held.length) {
-            result.push(...callFunctions(held, node.arguments, context, methods.length ? undefined : node));
+            result.push(...callFunctions(held, node.arguments, context, methods.length ? undefined : node, propValues));
             if (!methods.length) continue;
           }
           if (!methods.length) note(callee, `class ${info.name} has no method ${key}`);
@@ -5672,6 +5778,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           instanceCopies.set(nodeId(statement) + sfx(statement, context), instance);
           return;
         }
+        const scalar = ts.isForInStatement(statement) && scalarInstanceCopy(statement, context);
+        if (scalar === 'pending') return;
+        if (scalar) {
+          scalarCopies.set(nodeId(statement) + sfx(statement, context), scalar);
+          return;
+        }
         // `for (k in a) o[k] = a[k]` of records: a spread of `a` into `o` (see copyLoop).
         const copy = copyLoop(statement);
         if (copy) {
@@ -5862,6 +5974,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     nullishOrs.clear();
     storedElements.clear();
     instanceCopies.clear();
+    scalarCopies.clear();
+    constructorClones.clear();
+    narrowedOrs.clear();
     copyLoops.clear();
     emptyAnds.clear();
     uncheckedElements.clear();
@@ -7078,6 +7193,30 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     isNullishOr: (node, s = '') => nullishOrs.has(nodeId(node) + s),
     isStoredElement: (node, s = '') => storedElements.has(nodeId(node) + s),
     instanceCopy: (node, s = '') => instanceCopies.get(nodeId(node) + s),
+    scalarCopy: (node, s = '') => {
+      const copy = scalarCopies.get(nodeId(node) + s);
+      if (!copy) return undefined;
+      const fieldsOf = cls => {
+        const list = [];
+        for (const key of own.get(cls)) {
+          if (declaringClass(cls, key) !== cls) continue;
+          const member = cls.members.get(key);
+          if (member?.kind === 'method' || member?.kind === 'accessor') continue;
+          const values = read(propertySlot(cls, key));
+          if (!values.length || !values.some(f => PRIMITIVES.includes(f) || f === 'undefined')) continue;
+          if (!values.every(f => PRIMITIVES.includes(f) || f === 'undefined' || f === 'null')) continue;
+          list.push({ key, nullable: values.includes('null') });
+        }
+        return list;
+      };
+      return { ...copy, entries: copy.classes.map(cls => ({ cls, fields: fieldsOf(cls) })).filter(e => e.fields.length) };
+    },
+    constructorClone: (node, classRef, s = '') => {
+      const clone = constructorClones.get(nodeId(node) + s);
+      if (!clone) return undefined;
+      return { ...clone, args: clone.args.map(id => resultFor(id, classRef)) };
+    },
+    narrowedOr: (node, s = '') => narrowedOrs.get(nodeId(node) + s),
     isCopyLoop: (node, s = '') => copyLoops.has(nodeId(node) + s),
     copyLoopMayBeEmpty: (node, s = '') => copyLoops.get(nodeId(node) + s) === true,
     emptyAnd: (node, s = '') => emptyAnds.get(nodeId(node) + s),
