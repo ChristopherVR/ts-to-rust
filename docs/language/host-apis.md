@@ -264,12 +264,12 @@ Fails at conversion: other `console` functions, spread arguments, and arguments 
 |---|---|
 | `join(...paths)`, `resolve(...paths)` | Spread arguments of a `string[]` are allowed. `resolve` reads the current directory when it runs and, for `win32.resolve` of a drive-relative path, the `=C:` environment variable, as Node.js does. |
 | `normalize`, `isAbsolute`, `relative`, `dirname`, `basename(path, suffix?)`, `extname`, `toNamespacedPath` | |
-| `parse(path)` | Its `{ root, dir, base, ext, name }` result, as a record. The argument must be free of side effects (a local, a field). |
-| `format({ root, dir, base, ext, name })` | An object literal (each property optional). |
+| `parse(path)` | Returns a `{ root, dir, base, ext, name }` record. The path expression runs once. |
+| `format(parts)` | Accepts a literal or stored record with optional string properties `root`, `dir`, `base`, `ext` and `name`, including the result of `parse`. Literal fields run in source order even when `base` overrides `name` and `ext`. |
 | `sep`, `delimiter` | |
 | `path.posix`, `path.win32` | The variants. The default is `win32` on Windows and `posix` elsewhere, chosen when the program runs. |
 
-A path module object is not a value (`const p = path` fails at conversion), and a path function can only be called. `matchesGlob` and chains such as `path.posix.win32` fail at conversion.
+A path module object is not a value (`const p = path` fails at conversion), and a path function can only be called. Variant chains such as `path.posix.win32` select the last variant. `matchesGlob` fails at conversion.
 
 ## URLs: `URL`, `URLSearchParams` and `node:url`
 

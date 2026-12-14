@@ -5881,6 +5881,42 @@ function createHost(ctx) {
     return void 0;
   }
   const bits = (value) => ({ kind: "literal", type: "f64", value: String(value) });
+  let pathCount = 0;
+  function pathFormat(node, variant, locals) {
+    const bindings = [];
+    const hold = (value) => {
+      const name = "__tsr_path" + pathCount++;
+      bindings.push({ kind: "bind", name, value });
+      return { kind: "variable", name };
+    };
+    const parts = /* @__PURE__ */ new Map();
+    const partValue = (key, value, source) => {
+      if (!["text", "optionaltext", "undefined"].includes(value.type) || value.null) {
+        fail3(source, `the ${key} of path.format must be a string`);
+      }
+      return ctx.coerce(value, "optionaltext", source);
+    };
+    const input = strip3(node);
+    if (typescript_default.isObjectLiteralExpression(input) && input.properties.every((property2) => (typescript_default.isPropertyAssignment(property2) || typescript_default.isShorthandPropertyAssignment(property2)) && typescript_default.isIdentifier(property2.name))) {
+      for (const [key, property2] of literalProperties(input, "path.format", PATH_PARTS)) {
+        const value = typescript_default.isShorthandPropertyAssignment(property2) ? ctx.shorthandValue(property2, locals) : ctx.expression(strip3(property2), locals);
+        parts.set(key, hold(partValue(key, value, property2)));
+      }
+    } else {
+      const value = ctx.expression(input, locals);
+      const fields = ctx.recordFields(value.type);
+      if (!fields) fail3(node, "path.format needs a record of path components");
+      const record = hold(value.ir);
+      for (const field of fields) {
+        if (!PATH_PARTS.includes(field.name)) continue;
+        const ir = { kind: "field", input: record, name: field.name };
+        parts.set(field.name, partValue(field.name, { type: field.type, ir }, node));
+      }
+    }
+    const args = PATH_PARTS.map((key) => parts.get(key) ?? { kind: "undefined", type: "optionaltext" });
+    const result = host("path.format", [variant, ...args], "text");
+    return { type: result.type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result.ir) };
+  }
   function pathCall(node, { variant, name }, locals) {
     const args = node.arguments;
     const v = bits(variant);
@@ -5904,26 +5940,19 @@ function createHost(ctx) {
     }
     if (name === "parse") {
       expect(1);
-      if (!ctx.isPure(strip3(args[0]))) fail3(args[0], "path.parse of an expression with effects is unsupported; parse a local");
       const type = ctx.valueType(checker.getTypeAtLocation(node));
       const fields = type && ctx.recordFields(type);
       if (!fields || fields.length !== 5 || fields.some((field) => !PATH_PARTS.includes(field.name) || field.type !== "text")) {
         fail3(node, "path.parse needs its result typed as { root, dir, base, ext, name } of strings");
       }
-      return { type, ir: { kind: "recordliteral", type, fields: fields.map((field) => host("path.parsePart", [v, bits(PATH_PARTS.indexOf(field.name)), path(args[0])], "text").ir) } };
+      const name2 = "__tsr_path" + pathCount++;
+      const input = { kind: "variable", name: name2 };
+      const then = { kind: "recordliteral", type, fields: fields.map((field) => host("path.parsePart", [v, bits(PATH_PARTS.indexOf(field.name)), input], "text").ir) };
+      return { type, ir: { kind: "bind", name: name2, value: path(args[0]), then } };
     }
     if (name === "format") {
       expect(1);
-      const properties2 = literalProperties(args[0], "path.format", PATH_PARTS);
-      if (!properties2) fail3(args[0], "path.format takes an object literal");
-      const parts = PATH_PARTS.map((part) => {
-        const property2 = properties2.get(part);
-        if (!property2) return { kind: "undefined", type: "optionaltext" };
-        const value = typescript_default.isShorthandPropertyAssignment(property2) ? ctx.shorthandValue(property2, locals) : ctx.expression(strip3(property2), locals);
-        if (value.type !== "text" && value.type !== "optionaltext") fail3(property2, `the ${part} of path.format must be a string`);
-        return ctx.coerce(value, "optionaltext", property2);
-      });
-      return host("path.format", [v, ...parts], "text");
+      return pathFormat(args[0], v, locals);
     }
     expect(1);
     return host(`path.${name}`, [v, path(args[0])], name === "isAbsolute" ? "bool" : "text");

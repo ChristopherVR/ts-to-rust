@@ -134,11 +134,34 @@ export function current(): string {
   await matchesNode(t, source);
 });
 
+test('node:path evaluates parse inputs and format components once in source order', async t => {
+  await matchesNode(t, `
+import path, { posix, win32, format } from 'node:path';
+let trace = '';
+function next(value: string): string { trace += '[' + value + ']'; return value; }
+function make(): path.FormatInputPathObject {
+  trace += 'make';
+  return { dir: '/tmp', name: 'part', ext: 'xml' };
+}
+function render(parts: path.FormatInputPathObject): string { return posix.format(parts); }
+export function roundtrip(): string {
+  const parsed = posix.parse(next('/one/f.txt'));
+  const win = win32.format(win32.parse(next('C:/two/thing.tar.gz')));
+  const mixed = path.win32.posix.format(make());
+  const ordered = format({ ext: next('zip'), name: next('n'), root: next('/'), base: next('b'), dir: next('d') });
+  const stored = { name: 'book', ext: 'xlsx' };
+  const present = { dir: '/home', name: 'sheet' };
+  return [posix.format(parsed), win, mixed, ordered, posix.format(stored), render({ root: '/', base: 'x' }),
+    posix.format({ ...present, ext: 'xml' }), posix.format({ base: undefined, name: 'a' }),
+    path.parse(next('/last')).root, trace].join('|');
+}
+`);
+});
+
 test('node:path forms the layer does not provide fail at conversion', () => {
   const failures = [
     ["import path from 'node:path';\nexport function f(): number { const g = path.join; return g('a').length; }\n", 'path.join can only be called'],
     ["import path from 'node:path';\nexport function f(): string { const p = path; return p.sep; }\n", 'a path module is not a value'],
-    ["import path from 'node:path';\nconst g = (): string => 'x';\nexport const f = () => path.parse(g()).root;\n", 'path.parse of an expression with effects'],
   ];
   for (const [source, message] of failures) {
     const space = workspace({ after() {} });
