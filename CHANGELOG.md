@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.58
+
+- Compile Array.of and collect typed array inputs before mapping or converting (314448e)
+
+Built from main commit 314448e65d529fef4f29f53fadd03c3957842fe5.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
