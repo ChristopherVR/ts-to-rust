@@ -104,6 +104,8 @@ stock value: 79.98
 
 ## Notes
 
-- Dates are built with `Date.UTC`: local time depends on the host time zone, which compiled code
-  does not read, so `new Date(2026, 2, 2)` fails at conversion.
-- The report is formatted by hand; `JSON.stringify` is not supported yet.
+- Dates are built with `Date.UTC` so the timestamps and output are deterministic across host time
+  zones (local-time `Date` operations are also supported; see [Dates](../../docs/language/dates.md#local-time)).
+- The report is formatted by hand for a compact custom layout (`JSON.stringify` is supported for
+  records, arrays, primitives and `Date`s, though not for class instances; see
+  [Strings and regular expressions](../../docs/language/strings.md#jsonstringify)).

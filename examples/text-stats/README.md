@@ -104,9 +104,10 @@ string, and runs `this.words++` and the `counts` update under one lock with one 
 
 ## Notes
 
-- `localeCompare` and `toFixed` are not supported yet, so the comparator uses `<` (code-unit
-  order, which is what `sort()` without a comparator uses too) and the average is rounded with
-  `Math.round(x * 100) / 100`.
+- The tie-breaking comparator uses `<` (UTF-16 code-unit order, matching `sort()` without a
+  comparator) and the average is rounded with `Math.round(x * 100) / 100` to omit trailing zeros
+  (both ASCII `localeCompare` and `toFixed` are also supported; see
+  [Strings](../../docs/language/strings.md) and [Numbers](../../docs/language/numbers.md)).
 - `this.counts.get(word)` and `this.counts.set(word, ...)` work on the field in place (the key is
   evaluated first, then the lookup runs under the object's lock), and `set` copies `word` only
   when it is a new key; see [Classes](../../docs/language/classes.md#collections-in-fields).
