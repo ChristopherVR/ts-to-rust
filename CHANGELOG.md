@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.59
+
+- Preserve Node Buffer byte update results, aliasing and short-circuit assignments (c17b753)
+
+Built from main commit c17b75389de8ec62822c65d844974b7c37c6f43a.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
