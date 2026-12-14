@@ -37904,11 +37904,6 @@ pub mod __tsr_dyn {
         symbols: Vec<(u64, Value)>,
     }
 
-    pub enum PropertyKey {
-        Text(Vec<u16>),
-        Symbol(u64),
-    }
-
     fn insert_symbol(entries: &mut Vec<(u64, Value)>, id: u64, item: Value) {
         if let Some((_, existing)) = entries.iter_mut().find(|(key, _)| *key == id) {
             *existing = item;
@@ -37918,6 +37913,31 @@ pub mod __tsr_dyn {
     }
 
     impl Object {
+        pub fn define(&mut self, key: Vec<u16>, value: Value) {
+            self.insert(&key, value);
+        }
+
+        pub fn define_symbol(&mut self, id: u64, value: Value) {
+            insert_symbol(&mut self.symbols, id, value);
+        }
+
+        /// CopyDataProperties takes the current own enumerable values, including symbols.
+        pub fn spread(&mut self, source: &Value) {
+            if source.is_nullish() { return; }
+            for (key, value) in source.entries().expect("non-nullish spread source") {
+                self.define(key, value);
+            }
+            source.read_symbols(|entries| {
+                for (id, value) in entries {
+                    self.define_symbol(*id, value.clone());
+                }
+            }).expect("non-nullish spread source");
+        }
+
+        pub fn finish(self) -> Value {
+            Value::Object(Arc::new(RwLock::new(self)))
+        }
+
         fn get(&self, key: &[u16]) -> Option<&Value> {
             self.index.get(key).map(|&at| &self.values[at])
         }
@@ -38326,7 +38346,7 @@ pub mod __tsr_dyn {
             Self::slots(items.into_iter().map(Some).collect())
         }
 
-        fn slots(items: Vec<Option<Value>>) -> Self {
+        pub fn slots(items: Vec<Option<Value>>) -> Self {
             Self::Array(Arc::new(Array { slots: RwLock::new(items), symbols: RwLock::default() }))
         }
 
@@ -38336,18 +38356,7 @@ pub mod __tsr_dyn {
             for (key, value) in entries {
                 object.insert(&key, value);
             }
-            Self::Object(Arc::new(RwLock::new(object)))
-        }
-
-        pub fn keyed_object(entries: Vec<(PropertyKey, Value)>) -> Self {
-            let mut object = Object::default();
-            for (key, item) in entries {
-                match key {
-                    PropertyKey::Text(key) => object.insert(&key, item),
-                    PropertyKey::Symbol(id) => insert_symbol(&mut object.symbols, id, item),
-                }
-            }
-            Self::Object(Arc::new(RwLock::new(object)))
+            object.finish()
         }
 
         pub fn with_symbols(self, entries: Vec<(u64, Value)>) -> Self {
@@ -38850,6 +38859,13 @@ pub mod __tsr_dyn {
             }
         }
 
+        /// Evaluate all arguments, including self-spreads, before taking the write lock.
+        pub fn push_many(&self, items: Vec<Value>) -> f64 {
+            let mut slots = write(self.elements());
+            slots.extend(items.into_iter().map(Some));
+            slots.len() as f64
+        }
+
         /// `array.pop()`: the last element (`undefined` for a hole or an empty array).
         pub fn pop(&self) -> Value {
             match self {
@@ -38858,12 +38874,87 @@ pub mod __tsr_dyn {
             }
         }
 
+        pub fn shift(&self) -> Value {
+            let mut slots = write(self.elements());
+            if slots.is_empty() { Value::Undefined } else { slots.remove(0).unwrap_or(Value::Undefined) }
+        }
+
+        pub fn unshift(&self, items: Vec<Value>) -> f64 {
+            let mut slots = write(self.elements());
+            dense(slots.len() + items.len());
+            slots.splice(..0, items.into_iter().map(Some));
+            slots.len() as f64
+        }
+
+        pub fn reverse(&self) -> Value {
+            write(self.elements()).reverse();
+            self.clone()
+        }
+
+        // Coerce positions before taking the write lock. An argument can be
+        // the receiver itself, and converting it to a number reads its slots.
+        fn bound(arg: Option<&Value>, length: usize, default: usize) -> Result<usize, Thrown> {
+            match arg {
+                None | Some(Value::Undefined) => Ok(default),
+                Some(value) => Ok(Self::relative(value.to_number()?, length)),
+            }
+        }
+
+        pub fn fill(&self, args: Vec<Value>) -> Result<Value, Thrown> {
+            let length = self.walk_length();
+            let start = Self::bound(args.get(1), length, 0)?;
+            let end = Self::bound(args.get(2), length, length)?;
+            if start < end {
+                let value = args.into_iter().next().unwrap_or(Value::Undefined);
+                write(self.elements())[start..end].fill(Some(value));
+            }
+            Ok(self.clone())
+        }
+
+        pub fn copy_within(&self, args: Vec<Value>) -> Result<Value, Thrown> {
+            let length = self.walk_length();
+            let to = Self::bound(args.first(), length, 0)?;
+            let from = Self::bound(args.get(1), length, 0)?;
+            let end = Self::bound(args.get(2), length, length)?;
+            let count = end.saturating_sub(from).min(length - to);
+            let mut slots = write(self.elements());
+            for i in 0..count {
+                let offset = if to > from { count - 1 - i } else { i };
+                slots[to + offset] = slots[from + offset].clone();
+            }
+            Ok(self.clone())
+        }
+
+        pub fn splice(&self, args: Vec<Value>) -> Result<Value, Thrown> {
+            let length = self.walk_length();
+            let start = Self::bound(args.first(), length, 0)?;
+            // Only a single argument deletes the entire suffix. A supplied
+            // undefined delete count converts to NaN, hence zero.
+            let count = match args.as_slice() {
+                [] => 0,
+                [_] => length - start,
+                [_, count, ..] => (count.to_number()? as usize).min(length - start),
+            };
+            let insert = args.into_iter().skip(2).map(Some);
+            dense(length - count + insert.len());
+            let mut slots = write(self.elements());
+            Ok(Self::slots(slots.splice(start..start + count, insert).collect()))
+        }
+
         /// The elements of an array (TypeScript proved it one), holes read as `undefined`.
         pub fn snapshot(&self) -> Vec<Value> {
             read(self.elements())
                 .iter()
                 .map(|slot| slot.clone().unwrap_or(Value::Undefined))
                 .collect()
+        }
+
+        pub fn spread_elements(&self, message: &str) -> Result<Vec<Value>, Thrown> {
+            match self {
+                Self::Array(_) => Ok(self.snapshot()),
+                Self::Text(text) => Ok(super::__tsr_text_ops::code_points(text).into_iter().map(Self::Text).collect()),
+                _ => Err(type_error(units(message))),
+            }
         }
 
         /// The length of an array an array method walks, read once before it starts.
@@ -39124,7 +39215,7 @@ pub mod __tsr_dyn {
         /// `JSON.stringify(value)` written compactly into `out`: false (nothing written) when
         /// the result is `undefined`.
         pub fn json_write(&self, out: &mut Vec<u16>) -> Result<bool, Thrown> {
-            Json { out, stack: Vec::new(), replacer: None, keys: None }.property(Key::Root, self.clone())
+            self.json_replaced(out, None, None)
         }
 
         /// `JSON.stringify(value, replacer)` written compactly into `out`: `replacer` is called
@@ -39133,10 +39224,11 @@ pub mod __tsr_dyn {
         pub fn json_replaced(
             &self,
             out: &mut Vec<u16>,
-            replacer: Option<&mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>>,
+            replacer: Option<JsonCallback<'_>>,
             keys: Option<Vec<Vec<u16>>>,
         ) -> Result<bool, Thrown> {
-            Json { out, stack: Vec::new(), replacer, keys }.property(Key::Root, self.clone())
+            let holder = replacer.as_ref().map(|_| Value::object(::std::vec![(Vec::new(), self.clone())]));
+            Json { out, stack: Vec::new(), replacer, keys }.property(holder.as_ref().unwrap_or(self), Key::Root, self.clone())
         }
 
         /// `JSON.stringify(value)` of a dynamic value inside a static one: an error (a cycle)
@@ -39209,29 +39301,28 @@ pub mod __tsr_dyn {
         }
     }
 
+    /// A JSON replacer or reviver receives the holder, key and current value.
+    type JsonCallback<'f> = &'f mut dyn FnMut(Value, &[u16], Value) -> Result<Value, Thrown>;
+
     /// SerializeJSONProperty and its helpers, writing compactly (a `space` re-indents the
     /// text afterwards).
-    /// A replacer function of `JSON.stringify` (or a reviver of `JSON.parse`): called with a key
-    /// and a value.
-    type Replacer<'f> = &'f mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>;
-
     struct Json<'a, 'f> {
         out: &'a mut Vec<u16>,
         /// The arrays and objects being written: how each was reached, its identity and its
         /// constructor's name.
         stack: Vec<(Key, *const (), &'static str)>,
-        replacer: Option<Replacer<'f>>,
+        replacer: Option<JsonCallback<'f>>,
         keys: Option<Vec<Vec<u16>>>,
     }
 
     impl Json<'_, '_> {
         /// Writes `value` (reached by `key`); false when it writes nothing (`undefined`).
-        fn property(&mut self, key: Key, value: Value) -> Result<bool, Thrown> {
+        fn property(&mut self, holder: &Value, key: Key, value: Value) -> Result<bool, Thrown> {
             if let Some(Value::Function(_)) = value.own_method("toJSON") {
                 panic!("JSON.stringify of a dynamically typed object whose toJSON is a built-in function is unsupported");
             }
             let value = match self.replacer.as_mut() {
-                Some(replacer) => replacer(&key.text(), value)?,
+                Some(replacer) => replacer(holder.clone(), &key.text(), value)?,
                 None => value,
             };
             match &value {
@@ -39260,7 +39351,7 @@ pub mod __tsr_dyn {
                             self.out.push(44);
                         }
                         let item = value.get_at(index as f64)?;
-                        if !self.property(Key::Index(index), item)? {
+                        if !self.property(&value, Key::Index(index), item)? {
                             self.out.extend(units("null"));
                         }
                     }
@@ -39283,7 +39374,7 @@ pub mod __tsr_dyn {
                         }
                         json_quote(self.out, &key);
                         self.out.push(58);
-                        if self.property(Key::Property(key), item)? {
+                        if self.property(&value, Key::Property(key), item)? {
                             first = false;
                         } else {
                             self.out.truncate(mark);
@@ -39330,37 +39421,72 @@ pub mod __tsr_dyn {
         }
     }
 
-    /// `JSON.parse(text, reviver)`: the parsed value, then InternalizeJSONProperty from the
-    /// root (`""` of a new object holding it), calling `reviver` with each key and value,
-    /// innermost first; an `undefined` result deletes the property.
+    // Only a reviver accepting a context needs the original tree. Keep the
+    // parsed identities as well as the input slices: an earlier callback can
+    // replace an entire subtree with one that happens to have equal leaves.
+    #[derive(Default)]
+    struct JsonSource<'a> {
+        original: Option<Value>,
+        token: Option<&'a [u16]>,
+        children: ::std::collections::HashMap<Vec<u16>, JsonSource<'a>>,
+    }
+
+    impl JsonSource<'_> {
+        fn unchanged(&self, value: &Value) -> bool {
+            match (&self.original, value) {
+                (Some(Value::Number(a)), Value::Number(b)) => a.to_bits() == b.to_bits(),
+                (Some(original), _) => original.strict_equals(value),
+                _ => false,
+            }
+        }
+    }
+
+    pub fn json_context(token: Option<&[u16]>) -> Value {
+        let mut context = Object::default();
+        if let Some(text) = token {
+            context.define(units("source"), Value::text(text));
+        }
+        context.finish()
+    }
+
+    type Reviver<'f> = &'f mut dyn FnMut(Value, &[u16], Value, Option<&[u16]>) -> Result<Value, Thrown>;
+
+    /// InternalizeJSONProperty starts at the root wrapper, calling the
+    /// reviver innermost first. An undefined result deletes the property.
     pub fn json_revive(
         text: &[u16],
-        reviver: &mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>,
+        track_source: bool,
+        reviver: Reviver<'_>,
     ) -> Result<Value, Thrown> {
-        let root = Value::object(::std::vec![(Vec::new(), json_parse(text)?)]);
-        internalize(&root, Vec::new(), reviver)
+        let mut source = track_source.then(JsonSource::default);
+        let parsed = parse_json(text, source.as_mut())?;
+        let root = Value::object(::std::vec![(Vec::new(), parsed)]);
+        internalize(&root, Vec::new(), source.as_ref(), reviver)
     }
 
     fn internalize(
         holder: &Value,
         key: Vec<u16>,
-        reviver: &mut dyn FnMut(&[u16], Value) -> Result<Value, Thrown>,
+        source: Option<&JsonSource<'_>>,
+        reviver: Reviver<'_>,
     ) -> Result<Value, Thrown> {
         let value = holder.get(&key)?;
+        let source = source.filter(|original| original.unchanged(&value));
         let keys: Vec<Vec<u16>> = match &value {
             Value::Array(items) => (0..read(&items.slots).len()).map(|index| number_text(index as f64)).collect(),
             Value::Object(_) => value.keys()?,
             _ => Vec::new(),
         };
         for key in keys {
-            let revived = internalize(&value, key.clone(), reviver)?;
+            let child = source.and_then(|source| source.children.get(&key));
+            let revived = internalize(&value, key.clone(), child, reviver)?;
             if revived.is_undefined() {
                 value.delete(&key)?;
             } else {
                 value.set(&key, revived)?;
             }
         }
-        reviver(&key, value)
+        reviver(holder.clone(), &key, value, source.and_then(|s| s.token))
     }
 
 
@@ -39378,8 +39504,12 @@ pub mod __tsr_dyn {
 
     /// `JSON.parse(text)`: V8's parser, with its SyntaxError messages.
     pub fn json_parse(text: &[u16]) -> Result<Value, super::__tsr_error::Error> {
+        parse_json(text, None)
+    }
+
+    fn parse_json<'a>(text: &'a [u16], source: Option<&mut JsonSource<'a>>) -> Parsed<Value> {
         let mut parser = Parser { text, at: 0 };
-        let value = parser.value()?;
+        let value = parser.value(source)?;
         parser.space();
         if parser.at < text.len() {
             return Err(parser.positioned("Unexpected non-whitespace character after JSON"));
@@ -39394,7 +39524,7 @@ pub mod __tsr_dyn {
 
     type Parsed<T> = Result<T, super::__tsr_error::Error>;
 
-    impl Parser<'_> {
+    impl<'a> Parser<'a> {
         fn error(message: Vec<u16>) -> super::__tsr_error::Error {
             super::__tsr_error::Error::new("SyntaxError", message)
         }
@@ -39484,18 +39614,26 @@ pub mod __tsr_dyn {
             Self::error(message)
         }
 
-        fn value(&mut self) -> Parsed<Value> {
+        fn value(&mut self, mut source: Option<&mut JsonSource<'a>>) -> Parsed<Value> {
             self.space();
-            match self.peek() {
+            let start = self.at;
+            let value = match self.peek() {
                 Some(34) => Ok(Value::Text(self.string()?)),
                 Some(45 | 48..=57) => self.number(),
-                Some(123) => self.object(),
-                Some(91) => self.array(),
+                Some(123) => self.object(source.as_deref_mut()),
+                Some(91) => self.array(source.as_deref_mut()),
                 Some(116) => self.literal("true", Value::Bool(true)),
                 Some(102) => self.literal("false", Value::Bool(false)),
                 Some(110) => self.literal("null", Value::Null),
                 _ => Err(self.unexpected()),
+            }?;
+            if let Some(source) = source {
+                source.original = Some(value.clone());
+                if !matches!(value, Value::Object(_) | Value::Array(_)) {
+                    source.token = Some(&self.text[start..self.at]);
+                }
             }
+            Ok(value)
         }
 
         fn literal(&mut self, word: &str, value: Value) -> Parsed<Value> {
@@ -39610,7 +39748,7 @@ pub mod __tsr_dyn {
             }
         }
 
-        fn array(&mut self) -> Parsed<Value> {
+        fn array(&mut self, mut source: Option<&mut JsonSource<'a>>) -> Parsed<Value> {
             self.at += 1;
             let mut items = Vec::new();
             self.space();
@@ -39619,7 +39757,8 @@ pub mod __tsr_dyn {
                 return Ok(Value::array(items));
             }
             loop {
-                items.push(self.value()?);
+                let child = source.as_deref_mut().map(|s| s.children.entry(number_text(items.len() as f64)).or_default());
+                items.push(self.value(child)?);
                 self.space();
                 match self.peek() {
                     Some(44) => self.at += 1,
@@ -39632,7 +39771,7 @@ pub mod __tsr_dyn {
             }
         }
 
-        fn object(&mut self) -> Parsed<Value> {
+        fn object(&mut self, mut source: Option<&mut JsonSource<'a>>) -> Parsed<Value> {
             self.at += 1;
             let mut object = Object::default();
             self.space();
@@ -39650,7 +39789,11 @@ pub mod __tsr_dyn {
                     return Err(self.located("Expected ':' after property name"));
                 }
                 self.at += 1;
-                let value = self.value()?;
+                // A duplicate property keeps only its final token or subtree.
+                let child = source.as_deref_mut().map(|s| {
+                    s.children.entry(key.clone()).and_modify(|old| *old = JsonSource::default()).or_default()
+                });
+                let value = self.value(child)?;
                 object.insert(&key, value);
                 self.space();
                 match self.peek() {
@@ -42290,6 +42433,23 @@ pub mod __tsr_async {
 }
 mod __tsr_text_ops {
     use ::std::vec::Vec;
+
+    /// A string's iteration: its code points, a surrogate pair as one element and a lone
+    /// surrogate as another.
+    pub(super) fn code_points(text: &[u16]) -> Vec<Vec<u16>> {
+        let mut points = Vec::new();
+        let mut index = 0;
+        while index < text.len() {
+            let pair = (0xD800..0xDC00).contains(&text[index])
+                && text
+                    .get(index + 1)
+                    .is_some_and(|next| (0xDC00..0xE000).contains(next));
+            let end = index + if pair { 2 } else { 1 };
+            points.push(text[index..end].to_vec());
+            index = end;
+        }
+        points
+    }
 
     pub(super) fn concat(mut left: Vec<u16>, right: &[u16]) -> Vec<u16> {
         left.extend_from_slice(right);

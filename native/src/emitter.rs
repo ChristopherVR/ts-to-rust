@@ -7363,6 +7363,8 @@ impl<'m> Emitter<'m> {
                     Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
                     // A typed callback's return is Infallible even without an error carrier.
                     Expr::Invoke { .. } => true,
+                    // An owned callback consumes Infallible inside its callee binding.
+                    Expr::CallFunc { .. } => false,
                     // `process.exit`.
                     Expr::Host { .. } => false,
                     _ => return invalid("only a call that never returns diverges"),
@@ -7821,11 +7823,16 @@ impl<'m> Emitter<'m> {
                     format!("({held}.0)({})", args.join(", "))
                 };
                 let call = if propagate {
-                    self.propagated(&call).ok_or_else(|| {
+                    let call = self.propagated(&call).ok_or_else(|| {
                         CompileError::InvalidIr(
                             "a function value is called where errors cannot propagate".into(),
                         )
-                    })?
+                    })?;
+                    if result == Scalar::never() {
+                        format!("match {call} {{}}")
+                    } else {
+                        call
+                    }
                 } else {
                     call
                 };

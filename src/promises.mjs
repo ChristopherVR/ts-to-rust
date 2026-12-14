@@ -752,15 +752,19 @@ export function createPromiseLowering(ctx) {
         params: input ? [{ name: argument }] : [], body: [{ kind: 'expr', value: settle }] };
       args.push(ctx.funcOf(param) ? { kind: 'func', type: param, value: closure } : closure);
     }
+    // An always-throwing then method has no successful return path. Mark the
+    // call as diverging so the executor does not append an unreachable Ok(()).
+    const invoke = value => ({ kind: 'expr', value: binding.result === 'never'
+      ? { kind: 'diverge', value, type: 'void' } : value });
     if (binding.lookup) {
       const callable = name + '_then';
       job.getter = true;
       job.body = [
         { kind: 'let', name: callable, type: binding.type, mutable: false, value: binding.lookup(args[0]) },
-        { kind: 'expr', value: { kind: 'callfunc', callee: { kind: 'variable', name: callable }, args: args.slice(1) } }
+        invoke({ kind: 'callfunc', callee: { kind: 'variable', name: callable }, args: args.slice(1) })
       ];
     } else {
-      job.body = [{ kind: 'expr', value: { kind: 'call', name: binding.name, args } }];
+      job.body = [invoke({ kind: 'call', name: binding.name, args })];
     }
     return { type, ir: { kind: 'bind', name, value: receiver, then: job } };
   }
