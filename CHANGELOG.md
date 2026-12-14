@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.54
+
+- Support module array mutations and preserve state when sort comparators throw (bdb3e04)
+
+Built from main commit bdb3e041728f25fed89efba630288a17db3271f2.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
