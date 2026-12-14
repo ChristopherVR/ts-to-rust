@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.49
+
+- Evaluate path.parse and path.format inputs once and accept stored path records (76301a2)
+
+Built from main commit 76301a26197d93728686c3e644cb1145ed6f22b0.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
