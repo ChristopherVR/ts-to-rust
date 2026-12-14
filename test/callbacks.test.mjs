@@ -37,6 +37,7 @@ function success({ status, stdout, stderr }) {
 
 const SOURCE = `
 interface Gd { name: string; formula: string; args: string[] }
+function identity<T>(item: T): T { return item; }
 function g(line: string): Gd {
   const [name, ...rest] = line.trim().split(/\s+/);
   return { name: name!, formula: rest.join(' '), args: rest.slice(1) };
@@ -47,7 +48,7 @@ function check(n: number): number {
 }
 export function demo(lines: string[], limit: number): string {
   const gds = lines.map(g);
-  const names = gds.map(d => d.name);
+  const names = gds.map(d => d.name).map(identity);
   const lengths = gds.map((d, i) => d.args.length * 10 + i);
   const long = gds.filter(d => d.args.length > 1);
   const anyEmpty = gds.some(d => d.formula === '');
@@ -73,7 +74,7 @@ export function nested(rows: number[][]): number {
     .reduce((a, n, i) => a + n * (i + 1), 0);
 }
 export function early(values: number[]): string {
-  return values.map(v => {
+  return values.map(identity).map(v => {
     if (v < 0) return 'neg';
     for (const k of [1, 2, 3]) {
       if (v === k) return 'small' + k;

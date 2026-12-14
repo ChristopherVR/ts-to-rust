@@ -8855,6 +8855,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       callType = dynamicResult;
     }
+    const dynamicMap = op === 'map' && input.ir.kind === 'dyn' && input.ir.op === 'snapshot'
+      && dynamic.isDynamicNode(node);
+    if (dynamicMap) callType = arrayOf(DYN);
     if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN }[op];
     if (op !== 'foreach' && !callType) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
     const result = typedMap ? 'f64' : op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : op === 'reduce' ? callType
@@ -8870,6 +8873,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       spread: op === 'flatmap' });
     if (op === 'foreach') return { type: 'void', ir: { kind: 'foreach', input: input.ir, callback } };
     const ir = { kind: 'arraycallback', op, input: input.ir, callback };
+    // A dynamic result can retain missing slots separately from explicit undefined.
+    if (dynamicMap) {
+      return { type: DYN, ir: { ...ir, op: 'dynmap' } };
+    }
     if (op === 'find' && nullishOf(callType) && definedOf(element)) ir.op = 'findnullable';
     if (reduce) ir.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
     if (guarded && op === 'find') {
@@ -8943,6 +8950,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       callback.body = [{ kind: 'return', value: truthy ? value.ir : coerce(value, result, fnNode) }];
       return callback;
     }
+    // A named mapper keeps its signature even when a sparse result needs to
+    // store each returned primitive as a dynamic value.
+    const referenceResult = (type, ir) => {
+      if (type === result) return ir;
+      if (result === DYN && dynamic.unboxable(type)) return coerce({ type, ir }, result, fnNode);
+      fail(fnNode, 'callback result type does not match');
+    };
     if (ts.isIdentifier(fnNode) && builtin(fnNode) && !reduce && owner !== 'sort' && !isVoid
         && ['Boolean', 'String', 'Number'].includes(fnNode.text)) {
       callback.element = '__tsr_element';
@@ -8950,8 +8964,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let value;
       if (fnNode.text === 'Boolean') {
         if (element === 'bool') value = item;
+        else if (element === DYN) value = { type: 'bool', ir: { kind: 'dyn', op: 'truthy', args: [item.ir] } };
         else if (['f64', 'text', 'bigint'].includes(element) || definedOf(element) || nullishOf(element)
-            || unionAt(element) || element === DYN) {
+            || unionAt(element)) {
           value = { type: 'bool', ir: { kind: 'truthy', value: item.ir } };
         } else if (['undefined', 'unit', 'nullunit'].includes(element)) {
           value = { type: 'bool', ir: FALSE };
@@ -8964,11 +8979,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } else {
         value = toNumber(item, fnNode);
       }
-      if (value.type !== result && !(truthy && value.type === 'bool')) {
-        fail(fnNode, 'callback result type does not match');
-      }
-      callback.body = [{ kind: 'return', value: truthy && value.type !== 'bool'
-        ? { kind: 'truthy', value: value.ir } : value.ir }];
+      callback.body = [{ kind: 'return', value: referenceResult(value.type, value.ir) }];
       return callback;
     }
     if (ts.isIdentifier(fnNode)) {
@@ -8985,29 +8996,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (localSig.params[index] !== types[index]) fail(fnNode, 'callback parameter type does not match the array');
           callback[roles[index]] = name;
         });
-        if (!isVoid && localSig.result !== result && !(truthy && localSig.result === 'bool')) {
-          fail(fnNode, 'callback result type does not match');
-        }
         if (isVoid) fail(fnNode, 'forEach with a function reference is unsupported; use an arrow function');
         const call = { kind: localOwned ? 'callfunc' : 'invoke', callee: { kind: 'variable', name: local.name },
           args: names.map(name => ({ kind: 'variable', name })) };
-        callback.body = [{ kind: 'return', value: truthy && localSig.result !== 'bool' ? { kind: 'truthy', value: call } : call }];
+        callback.body = [{ kind: 'return', value: referenceResult(localSig.result, call) }];
         return callback;
       }
-      const fn = funcs.get(targetSymbol(fnNode));
-      if (!fn || fn.params.length !== arity) {
+      let fn = funcs.get(targetSymbol(fnNode));
+      if (fn?.generic && fn.declaration.parameters.length === arity) {
+        // The callback arguments come from the loop, so there is no source
+        // call expression from which instantiate() could infer their types.
+        const subst = inheritedSubst(typeSubst, fn.subst);
+        const unknownTypes = [];
+        fn.declaration.parameters.forEach((parameter, index) => {
+          const declared = checker.getTypeAtLocation(parameter);
+          if (declared.flags & ts.TypeFlags.Unknown) unknownTypes[index] = types[index];
+          else if (declared.flags & ts.TypeFlags.TypeParameter) subst.set(declared, types[index]);
+        });
+        for (const parameter of fn.declaration.typeParameters ?? []) {
+          if (!subst.has(checker.getTypeAtLocation(parameter))) fail(fnNode, 'cannot infer a supported type for ' + parameter.name.text);
+        }
+        fn = instanceOf(fn, subst, unknownTypes, fnNode);
+      }
+      if (!fn?.params || fn.params.length !== arity) {
         fail(fnNode, `a function passed as a callback must be a known function with exactly ${arity} parameter(s)`);
       }
       names.forEach((name, index) => {
         if (fn.params[index] !== types[index]) fail(fnNode, 'callback parameter type does not match the array');
         callback[roles[index]] = name;
       });
-      if (!isVoid && fn.result !== result && !(truthy && fn.result === 'bool')) {
-        fail(fnNode, 'callback result type does not match');
-      }
       if (isVoid) fail(fnNode, 'forEach with a function reference is unsupported; use an arrow function');
-      callback.body = [{ kind: 'return', value: { kind: 'call', name: callName(fn, supplied),
-        args: names.map(name => ({ kind: 'variable', name })) } }];
+      const call = { kind: 'call', name: callName(fn, supplied), args: names.map(name => ({ kind: 'variable', name })) };
+      callback.body = [{ kind: 'return', value: referenceResult(fn.result, call) }];
       return callback;
     }
     if (!ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !fnNode.name)) {

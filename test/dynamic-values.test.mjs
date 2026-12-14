@@ -4,6 +4,34 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('dynamic map preserves holes and observes later elements at visit time', async t => {
+  await compareStrings(t, `
+function show(item: unknown): string { return typeof item; }
+export function sparse(): string {
+  const items: unknown[] = [1, , 3, undefined, 5, 6];
+  const joined = items.map(item => String(item)).join('/');
+  const kinds = items.map(show).join(',');
+  const keys = Object.keys(items.map(item => Number(item))).join(',');
+  const own = Object.hasOwn(items.map(Boolean), 1);
+  const sliced = items.map(String).slice(1, 4);
+  const json = JSON.stringify(items.map(item => item !== undefined));
+  const visits: number[] = [];
+  const mapped = items.map((item, index): unknown => {
+    visits.push(index);
+    if (index === 0) {
+      delete items[2];
+      items.push(7);
+    }
+    if (index === 3) items.length = 4;
+    return item;
+  });
+  return [joined, kinds, keys, String(own), Object.keys(sliced).join(','), json,
+    visits.join(','), String(mapped.length), Object.keys(mapped).join(','),
+    String(1 in mapped), String(3 in mapped), JSON.stringify(mapped), JSON.stringify(items)].join('|');
+}
+`, ['sparse']);
+});
+
 test('dynamic arrays enumerate named keys after indices and keep them across length changes', async t => {
   await compareStrings(t, `
 type Data = Record<string, unknown>;

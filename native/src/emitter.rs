@@ -3152,6 +3152,16 @@ impl<'m> Emitter<'m> {
             return invalid("reduce takes an accumulator and an initial value");
         }
         let (start, ty, each): (String, Scalar, AfterCallback) = match op {
+            CallbackOp::DynMap => {
+                needs(Scalar::dynamic())?;
+                (
+                    format!("let mut {out} = ::std::vec::Vec::new();"),
+                    Scalar::dynamic(),
+                    Box::new(move |value: &str, _: &str| {
+                        format!("{out}.push(::core::option::Option::Some({value}));")
+                    }),
+                )
+            }
             CallbackOp::Map => {
                 let Some(array) = Scalar::array(result) else {
                     return invalid("map callback result cannot be stored in an array");
@@ -3252,6 +3262,8 @@ impl<'m> Emitter<'m> {
         };
         let result_name = if *op == CallbackOp::Reduce {
             format!("__tsr_acc_{label}")
+        } else if *op == CallbackOp::DynMap {
+            format!("{}::Value::slots(__tsr_out_{label})", dynamic::MODULE)
         } else {
             format!("__tsr_out_{label}")
         };
@@ -4667,6 +4679,9 @@ impl<'m> Emitter<'m> {
                     format!("let {slot} = {live}.element({position});")
                 }
                 Some(CallbackOp::Map) => format!("let {slot} = {live}.mapped({position});"),
+                Some(CallbackOp::DynMap) => format!(
+                    "let ::core::option::Option::Some({slot}) = {live}.visit({position}) else {{ __tsr_out_{label}.push(::core::option::Option::None); continue; }};"
+                ),
                 _ => format!(
                     "let ::core::option::Option::Some({slot}) = {live}.visit({position}) else {{ continue; }};"
                 ),

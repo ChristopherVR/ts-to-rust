@@ -130,7 +130,29 @@ export function createDynamic(ctx) {
   // Whether an expression is dynamic: by its checked type, or `any` of a dynamic value.
   function isDynamicNode(node) {
     const type = ctx.typeAt(node);
-    return ctx.valueType(type) === DYN || anyLike(type) && declaredDynamic(node) || dynamicEntries(node) || view(node);
+    return ctx.valueType(type) === DYN || anyLike(type) && declaredDynamic(node) || dynamicEntries(node)
+      || mappedView(node) || view(node);
+  }
+  // These consumers can read the sparse result directly even when TypeScript
+  // infers a primitive array. A static array passed across a typed boundary
+  // still needs its declared element representation.
+  function mappedView(node) {
+    const call = ctx.stripParens(node);
+    if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)
+        || call.expression.name.text !== 'map') return false;
+    const receiver = call.expression.expression;
+    if (!checker.isArrayType(checker.getTypeAtLocation(receiver)) || !isDynamicNode(receiver)) return false;
+    const type = checker.getTypeAtLocation(call);
+    if (anyLike(type) || isDynamic(type)) return true;
+    if (!checker.isArrayType(type) || !unboxable(ctx.valueType(checker.getTypeArguments(type)[0]))) return false;
+    let parent = call.parent;
+    while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
+    if (ts.isPropertyAccessExpression(parent) && ctx.stripParens(parent.expression) === call) {
+      return ARRAY_READS.has(parent.name.text) || parent.name.text === 'length';
+    }
+    return ts.isCallExpression(parent) && parent.arguments.length > 0 && ctx.stripParens(parent.arguments[0]) === call
+      && (builtinName(parent.expression, 'Object', ['keys', 'values', 'entries', 'hasOwn'])
+        || builtinName(parent.expression, 'JSON', ['stringify']));
   }
   // A dynamic value TypeScript types as a record, class or array of them (`data as Config`, a
   // local bound to one, a property of one): it stays dynamic, a view of the same object, so
