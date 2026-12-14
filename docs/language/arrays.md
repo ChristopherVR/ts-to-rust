@@ -27,6 +27,7 @@ JavaScript reference identity must never become observable with copies: where a 
 ## Supported operations
 
 - Array literals and spreads (`[a, ...xs]`), `.length`, destructuring.
+- `Array.of(a, ...xs, b)` creates a new array, retaining references to the supplied objects. A single numeric argument is an element, so `Array.of(3)` produces `[3]`.
 - Element writes `xs[i] = value` (inside the array or just past its end; other indexes would leave holes or set properties, and panic).
 - `push`, `pop`, `splice` and `slice` on local arrays and array parameters. `push` returns the new length. `splice` takes relative and clamped positions and returns the removed items. Both `push(...items)` and `splice(start, deleteCount, ...items)` accept spread insertions. All arguments run before insertion. A spread captures the items at that point, even if a later argument changes the source array.
 - `join` of string, number, boolean and [Date](dates.md#strings-with-time-zone-names) arrays. A missing or `undefined` separator defaults to a comma. The separator is evaluated before reading the elements and formatting dates. Missing or null strings, numbers and booleans produce empty fields.

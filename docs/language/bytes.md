@@ -23,8 +23,8 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 `Float16Array` uses `Vec<f32>` with every element rounded directly from a JavaScript number to binary16 on assignment. Rust can represent each resulting value exactly in an `f32`. JavaScript `byteLength` counts two bytes per element. A Rust caller supplying an array should pass binary16-rounded values. Include `esnext.float16` in the TypeScript libraries for this type and the corresponding DataView methods.
 
 - `new Uint8Array(length | numberArray | typedArray)`. Lengths use ToIndex. NaN becomes zero and fractions truncate toward zero. Negative integers, infinities and values above the maximum safe integer raise a catchable `RangeError`.
-- `Uint8Array.of(a, b, ...)` (also `Uint32Array.of`, `Int32Array.of`; each number converted as the array stores it).
-- `Uint8Array.from(source, mapFn?)` (also `Uint32Array.from`, `Int32Array.from`) of a number array or typed array, with `mapFn(value, index)` over an array source; each result converted as the typed array stores it.
+- Numeric typed arrays support `of(a, ...values, b)`. Arguments are evaluated in order, then each number is converted to the destination element type.
+- `Uint8Array.from(source, mapFn?)` and the other numeric typed array constructors accept ordinary arrays, typed arrays, Sets, Map keys or values and generators. A mapper can also read a string by Unicode code point. The iterable is exhausted before `mapFn(value, index)` runs. The mapper must return numbers. Passing a `thisArg` is unsupported.
 - `.length`, `.byteLength`, element reads (`undefined` when out of range).
 - Element writes, `x[i] = f(x[i])` and `x[i]++`/`x[i]--` statements (also on number arrays, where they are `x[i] += 1`) with ToUint8/ToInt8/ToUint16/ToInt16/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
 - `.set(source, offset?)` (a catchable `RangeError` before any writes when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.

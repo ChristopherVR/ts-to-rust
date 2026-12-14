@@ -4857,9 +4857,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // SameValue compares a collection's handle, even when its contents agree.
       if (ts.isIdentifier(callee.expression) && callee.expression.text === 'Object'
           && callee.name.text === 'is' && builtin(callee.expression)) return false;
-      // Promise.resolve retains the original object, including subsequent mutations.
-      if (ts.isIdentifier(callee.expression) && callee.expression.text === 'Promise' && builtin(callee.expression)
-          && callee.name.text === 'resolve') return false;
+      // Promise.resolve and Array.of retain their arguments, including subsequent mutations.
+      if (ts.isIdentifier(callee.expression) && builtin(callee.expression)
+          && (callee.expression.text === 'Promise' && callee.name.text === 'resolve'
+            || callee.expression.text === 'Array' && callee.name.text === 'of')) return false;
       if (ts.isIdentifier(callee.expression) && isLibrary(checker.getSymbolAtLocation(callee.expression))
           && isLibrary(checker.getSymbolAtLocation(callee.name))) return true;
       // A built-in method that reads what it is given: `concat`, and the bytes of a typed array
@@ -8334,31 +8335,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function mapCall(node, locals) {
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target) || q(target) || q(node)) return undefined;
-    if (ts.isIdentifier(target.expression) && TYPED_ARRAYS.has(target.expression.text) && builtin(target.expression)
-        && target.name.text === 'of') {
-      // `Uint8Array.of(a, b, ...)`: as `new Uint8Array([a, b, ...])`.
-      const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
-      if (node.arguments.some(ts.isSpreadElement)) fail(node, `${target.expression.text}.of with spread arguments is unsupported`);
-      const items = node.arguments.map(arg => {
-        const value = expression(arg, locals);
-        if (value.type !== 'f64') fail(arg, `${target.expression.text}.of takes numbers`);
-        return value.ir;
-      });
-      return { type, ir: { kind: 'typednew', type, source: { kind: 'arrayliteral', type: arrayOf('f64'), items } } };
+    if (ts.isIdentifier(target.expression) && builtin(target.expression) && target.name.text === 'of') {
+      if (target.expression.text === 'Array') {
+        const type = unshared(valueType(typeAt(node)));
+        if (!elementOf(type)) fail(node, 'Array.of needs a supported element type');
+        return { type, ir: arrayElements(node.arguments, type, locals) };
+      }
+      if (TYPED_ARRAYS.has(target.expression.text)) {
+        const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
+        const source = arrayElements(node.arguments, arrayOf('f64'), locals);
+        return { type, ir: { kind: 'typednew', type, source } };
+      }
     }
     if (ts.isIdentifier(target.expression) && TYPED_ARRAYS.has(target.expression.text) && builtin(target.expression)
         && target.name.text === 'from') {
-      // `Uint8Array.from(source, mapFn?)`: the source's elements (an array or a typed array,
-      // read in order), each passed through `mapFn(value, index)` when given, then converted
-      // as the typed array stores them (ToUint8 for Uint8Array), as `new Uint8Array(numbers)`.
+      // TypedArray.from exhausts an iterable before calling the mapper.
       const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
       if (node.arguments.length < 1 || node.arguments.length > 2 || node.arguments.some(ts.isSpreadElement)) {
         fail(node, `${target.expression.text}.from takes a source and an optional mapping function (no thisArg)`);
       }
-      let source = host.copyBuffer(expression(node.arguments[0], locals));
+      const input = stripParens(node.arguments[0]);
+      const inputType = unshared(valueType(typeAt(input)));
+      const iterator = ts.isCallExpression(input) && ts.isPropertyAccessExpression(input.expression)
+        && ['keys', 'values', 'entries'].includes(input.expression.name.text)
+        && collectionType(input.expression.expression);
+      let source = iterator || inputType === 'text' || setOf(inputType) || yieldedOf(inputType)
+        ? iterableArray(input, locals) : host.copyBuffer(expression(input, locals));
       if (node.arguments.length === 2) {
-        if ((numericTyped(source.type) || source.type === 'bytes') && mathReference(stripAssertions(node.arguments[1]))) {
+        if (numericTyped(source.type) || source.type === 'bytes') {
           source = { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: source.ir } };
+        } else if (elementOf(source.type) && source.ir.kind === 'variable') {
+          // A mapper may change the original local, even shortening it.
+          source = { type: source.type, ir: { kind: 'arrayconcat', type: source.type, parts: [source.ir] } };
         }
         const element = elementOf(source.type);
         if (!element) fail(node.arguments[0], `${target.expression.text}.from with a mapping function needs an array source`);
@@ -14352,27 +14360,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (elementOf(local?.type)) {
         if (local.parameter && !local.changes) fail(receiver, 'array parameters are borrowed read-only; copy into a local array first');
         if (iterating.has(symbol)) fail(update, 'an array cannot change while for...of iterates it');
-        if (update.arguments.length > 1) {
+        if (update.arguments.length > 1 || update.arguments.some(ts.isSpreadElement)) {
           const items = arrayElements(update.arguments, local.type, locals);
           return [{ kind: 'expr', value: { kind: 'arraypush', name: local.name, items } }];
         }
         const element = elementOf(local.type);
-        return update.arguments.map(arg => {
-          if (ts.isSpreadElement(arg)) {
-            const src = readShared(expression(arg.expression, locals), arg.expression);
-            const srcElement = elementOf(src.type);
-            if (!srcElement) fail(arg, 'push spread requires an array');
-            if (isCollection(srcElement) && !exactCopy(src, arg.expression)) {
-              failShared(arg, shareableKind(srcElement), 'pushing elements of a collection array would share them in JavaScript');
-            }
-            const item = '__tsr_push' + forOfEntries++;
-            const input = src.ir.kind === 'variable' && src.ir.name === local.name
-              ? { kind: 'arrayconcat', type: src.type, parts: [src.ir] } : src.ir;
-            return { kind: 'forof', name: item, mutable: false, input,
-              body: [{ kind: 'push', name: local.name, value: coerce({ type: srcElement, ir: { kind: 'variable', name: item } }, element, arg) }] };
-          }
-          return { kind: 'push', name: local.name, value: coerce(owned(expression(arg, locals), arg), element, arg) };
-        });
+        return update.arguments.map(arg => ({ kind: 'push', name: local.name,
+          value: coerce(owned(expression(arg, locals), arg), element, arg) }));
       }
       if (elementOf(definedOf(local?.type) ?? nullishOf(local?.type))) {
         failShared(receiver, shareableKind(local.type), 'push on an optional array local shares it in JavaScript');
