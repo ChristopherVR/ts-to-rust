@@ -32299,7 +32299,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (lowered) return lowered;
     }
     if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K16.InstanceOfKeyword) return instanceOfIr(node, locals);
-    if (typescript_default.isElementAccessExpression(node) && !q(node) && objectOf(valueType(typeAt(node.expression))) && !sharedCollectionAt(node.expression)) {
+    if (typescript_default.isElementAccessExpression(node) && !q(node) && objectOf(valueType(typeAt(node.expression))) && !sharedCollectionAt(node.expression) && !arrayClassAt(node.expression)) {
       const object = expression(node.expression, locals);
       const access = indexAccess(node, locals);
       if (!access) fail2(node, "computed member access on objects is unsupported");
@@ -40709,7 +40709,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const part of [left.argumentExpression, right].filter(Boolean)) {
       (function scan(node) {
         if (typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && isWriteSite(node, local)) {
-          fail2(node, "the array an element write changes cannot also change in its index or value");
+          failShared(node, shareableKind(local.type), "the array an element write changes cannot also change in its index or value");
         }
         typescript_default.forEachChild(node, scan);
       })(part);
@@ -42202,6 +42202,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const object = arrayObject(left.expression, info, locals);
     const element = elementOf(info.items.type);
     if (length) {
+      const amount = !isUpdate && compound === "+=" && stripParens3(update.right);
+      if (amount && typescript_default.isNumericLiteral(amount) && Number(amount.text) > 0) {
+        fail2(update, `increasing the length of a ${info.tsName} creates unsupported holes`);
+      }
       if (!isUpdate && compound === "=") {
         const value = coerce(expression(update.right, locals), "f64", update.right);
         if (statement) {
@@ -44012,6 +44016,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const left = stripParens3(update.left);
       if (typescript_default.isPropertyAccessExpression(left) && !q(left) && left.name.text === "length") {
         const receiver = stripParens3(left.expression);
+        if (arrayClassAt(receiver)) return void 0;
         const info = sharedCollections.size ? handleAt(receiver, locals) : void 0;
         if (info && elementOf(info.sharedCollection)) {
           const value = coerce(expression(update.right, locals), "f64", update.right);
@@ -45052,7 +45057,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!sharedCollections.size) return void 0;
     let bare = stripParens3(node);
     while (typescript_default.isNonNullExpression(bare)) bare = stripParens3(bare.expression);
-    if (typescript_default.isArrayLiteralExpression(bare) || typescript_default.isObjectLiteralExpression(bare) || typescript_default.isNewExpression(bare)) return void 0;
+    if (typescript_default.isArrayLiteralExpression(bare) || typescript_default.isObjectLiteralExpression(bare) || typescript_default.isNewExpression(bare) || arrayClassAt(bare)) return void 0;
     const type = safeValueType(checker.getNonNullableType(typeAt(stripParens3(node))));
     return sharedCollectionOf(definedOf(type) ?? type);
   }

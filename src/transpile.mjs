@@ -5000,7 +5000,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword) return instanceOfIr(node, locals);
     if (ts.isElementAccessExpression(node) && !q(node) && objectOf(valueType(typeAt(node.expression)))
-        && !sharedCollectionAt(node.expression)) {
+        && !sharedCollectionAt(node.expression) && !arrayClassAt(node.expression)) {
       const object = expression(node.expression, locals);
       const access = indexAccess(node, locals);
       if (!access) fail(node, 'computed member access on objects is unsupported');
@@ -14348,7 +14348,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const part of [left.argumentExpression, right].filter(Boolean)) {
       (function scan(node) {
         if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && isWriteSite(node, local)) {
-          fail(node, 'the array an element write changes cannot also change in its index or value');
+          failShared(node, shareableKind(local.type), 'the array an element write changes cannot also change in its index or value');
         }
         ts.forEachChild(node, scan);
       })(part);
@@ -15972,6 +15972,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const object = arrayObject(left.expression, info, locals);
     const element = elementOf(info.items.type);
     if (length) {
+      const amount = !isUpdate && compound === '+=' && stripParens(update.right);
+      if (amount && ts.isNumericLiteral(amount) && Number(amount.text) > 0) {
+        fail(update, `increasing the length of a ${info.tsName} creates unsupported holes`);
+      }
       if (!isUpdate && compound === '=') {
         const value = coerce(expression(update.right, locals), 'f64', update.right);
         if (statement) {
@@ -17812,6 +17816,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const left = stripParens(update.left);
       if (ts.isPropertyAccessExpression(left) && !q(left) && left.name.text === 'length') {
         const receiver = stripParens(left.expression);
+        // The subclass owns its elements even when ordinary arrays use shared handles.
+        if (arrayClassAt(receiver)) return undefined;
         const info = sharedCollections.size ? handleAt(receiver, locals) : undefined;
         if (info && elementOf(info.sharedCollection)) {
           const value = coerce(expression(update.right, locals), 'f64', update.right);
@@ -18949,7 +18955,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!sharedCollections.size) return undefined;
     let bare = stripParens(node);
     while (ts.isNonNullExpression(bare)) bare = stripParens(bare.expression);
-    if (ts.isArrayLiteralExpression(bare) || ts.isObjectLiteralExpression(bare) || ts.isNewExpression(bare)) return undefined;
+    if (ts.isArrayLiteralExpression(bare) || ts.isObjectLiteralExpression(bare) || ts.isNewExpression(bare)
+        || arrayClassAt(bare)) return undefined;
     const type = safeValueType(checker.getNonNullableType(typeAt(stripParens(node))));
     return sharedCollectionOf(definedOf(type) ?? type);
   }

@@ -252,8 +252,11 @@ class Words extends Array<string> {
   describe(): string { return this.tag + ':' + this.join(','); }
 }
 export function arrayChanges(): string {
+  // Sharing ordinary number arrays must not turn Stack's own fields into indices.
+  const ordinary = [1, 2];
+  ordinary.length = 1;
   const s = new Stack('s');
-  let out = s.label + s.length + ',' + made + ',';
+  let out = ordinary.length + ':' + s.label + s.length + ',' + made + ',';
   out += s.push(5, 6) + ',' + s.pop() + ',' + s.shift() + ',' + s.unshift(9) + ',';
   s.splice(1, 1, 7, 8);
   out += s.join('-') + ',';
@@ -495,7 +498,7 @@ test('class features fail closed where they would differ from JavaScript', t => 
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['class L extends Array<number> { constructor() { super(); } }\nexport function f(): number { const l = new L(); l.push(2, 1); return l.splice(1).length; }', /splice of a L makes its result with the class.s constructor/u],
-    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l.length += 2; return l.length; }', /compound assignment of the length of a L is unsupported/u],
+    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l.length += 2; return l.length; }', /increasing the length of a L creates unsupported holes/u],
     ['class L extends Array<number> {}\nexport function f(): number { return new L(3).length; }', /with arguments is unsupported/u],
     ['let n = 0;\nclass L extends Array<number> { constructor() { super(); n++; } }\nexport function f(): number { const l = new L(); l.push(1); return l.map(x => x).length + n; }', /makes its result with the class's constructor \(Symbol.species\)/u],
     ['class L extends Array<number> { constructor() { super(2); } }\nexport function f(): number { return new L().length; }', /super\(...\) of a class extending Array with arguments is unsupported/u],
