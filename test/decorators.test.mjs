@@ -1526,6 +1526,202 @@ export function run(): string { return create(2) + ':' + create(3) + ':' + deriv
 ` });
 });
 
+test('class decorators replacing default-exported classes match JavaScript', t => {
+  for (const experimentalDecorators of [false, true]) {
+    matchesNode(t, {
+      'deco.ts': `export const log: string[] = [];
+export function stamped<T extends new (...args: any[]) => { describe(): string }>(target: T) {
+  return class extends target {
+    stamp: number = 7;
+    describe(): string { return \`stamped(\${super.describe()})\`; }
+  };
+}
+export function tagged(tag: string) {
+  return function <T extends new (...args: any[]) => { describe(): string }>(target: T) {
+    return class extends target {
+      describe(): string { return \`\${tag}:\${super.describe()}\`; }
+    };
+  };
+}
+export function counted<T extends new (...args: any[]) => object>(target: T) {
+  return class extends target {
+    extra: number = 10;
+    constructor(...args: any[]) { super(...args); this.extra += 1; }
+  };
+}
+export function replacePlain(_target: new (...args: any[]) => object) {
+  return class {
+    static version = 9;
+    label(): string { return 'plain'; }
+  };
+}
+`,
+      'named.ts': `import { stamped, tagged } from './deco';
+@tagged('v1')
+@stamped
+export default class Widget {
+  static made: number = 0;
+  name: string;
+  constructor(name: string) {
+    this.name = name;
+    Widget.made += 1;
+  }
+  describe(): string { return this.name; }
+}
+`,
+      'anon.ts': `import { stamped, counted } from './deco';
+@counted
+@stamped
+export default class {
+  static base: number = 4;
+  value: number;
+  constructor(value: number) { this.value = value; }
+  describe(): string { return \`anon(\${this.value})\`; }
+}
+`,
+      'plain.ts': `import { replacePlain } from './deco';
+@replacePlain
+export default class Replaced {
+  label(): string { return 'original'; }
+}
+`,
+      'entry.ts': `import Widget from './named';
+import Anon from './anon';
+import Replaced from './plain';
+
+export function run(): string {
+  const w1 = new Widget('a');
+  const w2 = new Widget('b');
+  Widget.made += 10;
+  const a = new Anon(3);
+  const r = new Replaced();
+  return [
+    w1.describe(), w2.describe(), String(Widget.made), String(w1 instanceof Widget),
+    a.describe(), String(Anon.base), String(a instanceof Anon),
+    r.label(), String(r instanceof Replaced),
+  ].join('|');
+}
+`,
+    }, { experimentalDecorators });
+  }
+});
+
+test('context.access.has works on decorated public, private and optional fields', t => {
+  for (const useDefineForClassFields of [true, false]) {
+    matchesNode(t, {
+      'entry.ts': `const log: string[] = [];
+class Base {
+  kind = 'base';
+}
+const probeBase = new Base();
+
+function checkField(_value: undefined, context: ClassFieldDecoratorContext<Base, unknown>) {
+  context.addInitializer(function (this: Base) {
+    const self = this;
+    log.push(\`\${String(context.name)}:this=\${context.access.has(this)},self=\${context.access.has(self)},base=\${context.access.has(probeBase)}\`);
+  });
+}
+
+class ChildPublic extends Base {
+  y = 1;
+  @checkField x = 2;
+  constructor() { super(); }
+  read(): number { return this.x + this.y; }
+}
+
+class ChildOpt extends Base {
+  @checkField opt?: number;
+  constructor() { super(); }
+}
+
+class ChildPrivate extends Base {
+  @checkField #secret = 5;
+  constructor() { super(); }
+  read(): number { return this.#secret; }
+}
+
+export function run(): string {
+  const a = new ChildPublic();
+  const b = new ChildOpt();
+  const c = new ChildPrivate();
+  return [a.read(), b.opt ?? 0, c.read()].join(',') + '|' + log.join(';');
+}
+`,
+    }, { useDefineForClassFields });
+  }
+});
+
+test('decorators replacing the getter of a static accessor match JavaScript', t => {
+  matchesNode(t, {
+    'entry.ts': `const log: string[] = [];
+
+function tracked(target: ClassAccessorDecoratorTarget<typeof Settings, number>, context: ClassAccessorDecoratorContext<typeof Settings, number>): ClassAccessorDecoratorResult<typeof Settings, number> {
+  const name = String(context.name);
+  return {
+    get(this: typeof Settings): number {
+      log.push('get ' + name);
+      return target.get.call(this) + 10;
+    },
+    set(this: typeof Settings, v: number): void {
+      log.push('set ' + name + ' ' + v);
+      target.set.call(this, v * 2);
+    },
+    init(v: number): number {
+      log.push('init ' + name + ' ' + v);
+      return v + 1;
+    },
+  };
+}
+
+function scaled(factor: number) {
+  return function (target: ClassAccessorDecoratorTarget<typeof Settings, number>, context: ClassAccessorDecoratorContext<typeof Settings, number>): ClassAccessorDecoratorResult<typeof Settings, number> {
+    const name = String(context.name);
+    return {
+      get(this: typeof Settings): number {
+        log.push('scale ' + name);
+        return target.get.call(this) * factor;
+      },
+    };
+  };
+}
+
+function wrapRecord(target: ClassAccessorDecoratorTarget<typeof Settings, { n: number }>, _context: ClassAccessorDecoratorContext<typeof Settings, { n: number }>): ClassAccessorDecoratorResult<typeof Settings, { n: number }> {
+  return {
+    get(this: typeof Settings): { n: number } {
+      const cur = target.get.call(this);
+      return { n: cur.n + 1 };
+    },
+  };
+}
+
+class Settings {
+  @scaled(3) @tracked static accessor level: number = 3;
+  @tracked static accessor #secret: number = 5;
+  @wrapRecord static accessor config: { n: number } = { n: 20 };
+  static {
+    log.push('static ' + Settings.level);
+    Settings.#secret = 6;
+  }
+  static readSecret(): number { return Settings.#secret; }
+  static writeSecret(n: number): void { Settings.#secret = n; }
+}
+
+export function run(): string {
+  const a = Settings.level;
+  Settings.level = 7;
+  const b = Settings.level;
+  const s1 = Settings.readSecret();
+  Settings.writeSecret(9);
+  const s2 = Settings.readSecret();
+  const c1 = Settings.config.n;
+  Settings.config = { n: 30 };
+  const c2 = Settings.config.n;
+  return [a, b, s1, s2, c1, c2].join(',') + '|' + log.join(';');
+}
+`,
+  });
+});
+
 test('decorators, mixins and classes in functions fail closed where they would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
@@ -1558,8 +1754,8 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /runs before this field is initialized, where it cannot use `this`/u],
     ['function dec(t: (this: A) => number, c: ClassMethodDecoratorContext) { console.log(String(c.name)); }\n' + method,
       /cannot load there: .*console is not defined/u],
-    ['function dec(t: undefined, c: ClassFieldDecoratorContext<A, number>) { c.addInitializer(function (this: A) { if (c.access.has(this)) this.y = 3; }); }\nclass A { y = 1; @dec x = 2; }\nexport function f(): number { return new A().y; }',
-      /context.access.has of a field is unsupported/u],
+    ['class Box { v = 1; }\nfunction dec(t: ClassAccessorDecoratorTarget<typeof A, Box>, _c: ClassAccessorDecoratorContext<typeof A, Box>) { return { get(this: typeof A): Box { return t.get.call(this); } }; }\nclass A { @dec static accessor box: Box = new Box(); }\nexport function f(): number { return A.box.v; }',
+      /a static accessor whose getter a decorator replaces must hold a plain value/u],
     ['function dec(t: (this: A) => number, c: ClassMethodDecoratorContext<A>) { return function (this: A): number { return typeof c.addInitializer === "function" ? 1 : 0; }; }\n' + method,
       /context.addInitializer is unsupported at run time/u],
     ['function dec(t: (this: A, n?: number) => number, c: ClassMethodDecoratorContext) { return function (this: A, ...args: [number?]): number { return args.length; }; }\nclass A { @dec m(n?: number): number { return n ?? 0; } }\nexport function f(): number { return new A().m(); }',

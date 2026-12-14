@@ -389,25 +389,39 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       if (!replacing.length) continue;
       const file = node.getSourceFile();
       const statement = ts.isClassDeclaration(node) ? node : node.parent?.parent?.parent;
-      const name = ts.isClassDeclaration(node) ? node.name?.text
+      const modifiers = statement?.modifiers ?? [];
+      const defaulted = modifiers.find(modifier => modifier.kind === K.DefaultKeyword);
+      const isAnonymousDefault = ts.isClassDeclaration(node) && !node.name && Boolean(defaulted);
+      const name = ts.isClassDeclaration(node)
+        ? (node.name?.text ?? (isAnonymousDefault ? fresh('__tsr_default') : undefined))
         : ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name) && !node.name ? node.parent.name.text : undefined;
       if (!name || !ts.isSourceFile(statement.parent) || ts.isVariableStatement(statement) && !(statement.declarationList.flags & ts.NodeFlags.Const)) {
         fail(replacing[0].decorator, 'a class decorator replacing the class needs a class declared at module level (or the value of a module-level const)');
       }
       if (node.typeParameters?.length) fail(replacing[0].decorator, 'a class decorator replacing a generic class is unsupported');
-      const modifiers = statement.modifiers ?? [];
-      if (modifiers.some(modifier => modifier.kind === K.DefaultKeyword)) fail(replacing[0].decorator, 'a class decorator replacing a default-exported class is unsupported');
       const exported = modifiers.find(modifier => modifier.kind === K.ExportKeyword);
       const baseName = fresh(`${name}_decorated`);
       const edits_ = edits.get(file);
       if (exported) edits_.push(blank(file.text, exported.getStart(file), exported.end));
-      if (ts.isClassDeclaration(node)) edits_.push({ start: node.name.getStart(file), end: node.name.end, text: baseName });
-      else {
+      if (defaulted) edits_.push(blank(file.text, defaulted.getStart(file), defaulted.end));
+      if (ts.isClassDeclaration(node)) {
+        if (node.name) edits_.push({ start: node.name.getStart(file), end: node.name.end, text: baseName });
+        else {
+          const classKw = node.getChildren(file).find(token => token.kind === K.ClassKeyword);
+          edits_.push({ start: classKw.end, end: classKw.end, text: ' ' + baseName });
+        }
+      } else {
         // `const C = class { ... };` becomes `const C_decorated = class { ... };`.
         const declarationName = node.parent.name;
         edits_.push({ start: declarationName.getStart(file), end: declarationName.end, text: baseName });
       }
-      const baseType = checker.getTypeAtLocation(ts.isClassDeclaration(node) ? node.name : node.parent.name);
+      const defaultSymbol = isAnonymousDefault
+        ? checker.getSymbolAtLocation(file)?.exports?.get(ts.escapeLeadingUnderscores('default'))
+        : undefined;
+      const baseType = ts.isClassDeclaration(node)
+        ? (node.name ? checker.getTypeAtLocation(node.name) : checker.getTypeOfSymbolAtLocation(defaultSymbol, node))
+        : checker.getTypeAtLocation(node.parent.name);
+      const exportPrefix = exported ? (defaulted ? 'export default ' : 'export ') : '';
       const texts = [];
       const names = [];
       let base = baseName;
@@ -429,7 +443,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
         const className = last ? name : fresh(`${name}_${item.mixin.name}`);
         let text = classText(item.mixin, item.decorator, base, substitutions, className, baseType);
         if (last) text = text.slice(0, -1) + shadowedStatics(node, baseName, replacing.map(entry => entry.mixin.classNode)) + '}';
-        texts.push((last && exported ? 'export ' : '') + text);
+        texts.push((last ? exportPrefix : '') + text);
         names.push(className);
         base = className;
       });
@@ -438,6 +452,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       // extends is read from it.
       // A class replaced by one not extending it is not reachable there: it may have no static
       // fields, whose values would come from there.
+      if (isAnonymousDefault) extra(file, `var ${name} = exports.default;`);
       let anchor = name;
       const links = [...names.slice(0, -1)].reverse().concat(baseName);
       for (const [index, generated] of links.entries()) {
@@ -468,14 +483,22 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
   // replacement's, and `this` in static methods is unsupported), so the replacement's own copy,
   // made as it is defined, reads as JavaScript reads.
   function shadowedStatics(node, baseName, replacementClasses) {
-    const classSymbol = checker.getSymbolAtLocation(ts.isClassDeclaration(node) ? node.name : node.parent.name);
+    const classSymbol = ts.isClassDeclaration(node)
+      ? (node.name ? checker.getSymbolAtLocation(node.name)
+        : checker.getSymbolAtLocation(node.getSourceFile())?.exports?.get(ts.escapeLeadingUnderscores('default')))
+      : checker.getSymbolAtLocation(node.parent.name);
     const writtenNames = new Set();
-    for (const file of files) {
-      (function visit(child) {
-        if (ts.isPropertyAccessExpression(child) && ts.isIdentifier(child.expression)
-            && checker.getSymbolAtLocation(child.expression) === classSymbol && written(child)) writtenNames.add(child.name.text);
-        ts.forEachChild(child, visit);
-      })(file);
+    if (classSymbol) {
+      for (const file of files) {
+        (function visit(child) {
+          if (ts.isPropertyAccessExpression(child) && ts.isIdentifier(child.expression) && written(child)) {
+            let symbol = checker.getSymbolAtLocation(child.expression);
+            if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+            if (symbol === classSymbol) writtenNames.add(child.name.text);
+          }
+          ts.forEachChild(child, visit);
+        })(file);
+      }
     }
     const own = new Set(replacementClasses.flatMap(classNode => classNode.members
       .filter(member => member.name && ts.isIdentifier(member.name)).map(member => member.name.text)));
