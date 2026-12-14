@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.56
+
+- Collect shared array insertions before mutation and allow splice spread items (1b57e8e)
+
+Built from main commit 1b57e8ea0e32c280f4718cabea0f477a12dacae5.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
