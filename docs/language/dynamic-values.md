@@ -87,6 +87,7 @@ Where TypeScript narrows a dynamic value to a static type, the read takes that t
 
 Supported operations on a dynamic value:
 
+- Optional chains can mix guarded and ordinary property reads, computed indexes and supported method calls. In `data?.user.names[i++]`, a nullish `data` skips the remaining accesses and the increment. If `data` exists and `user` is missing, the ordinary `.names` read throws. Parentheses end the chain, so `(data?.user).names` still reads `names` when `data` is nullish. A skipped `delete data?.user.name` returns `true`.
 - `typeof value` (a string) and `typeof value === '...'`.
 - `===`, `!==`, `==` and `!=` with another dynamic value, a string, number, boolean, `undefined` or `null`. Loose equality compares objects by identity when both operands are objects. Against a string, number or boolean it converts the object to a primitive first. For example, a dynamic `[1]` equals `1` loosely, and `null` equals only itself and `undefined`.
 - Truthiness (`if (value)`, `!value`), `value ?? fallback`, `value || fallback`, `value && other` (the results are dynamic values).
@@ -133,5 +134,5 @@ A replacer works on dynamic values (a static value becomes one first, as above):
 
 The dynamic lane models plain data. What it cannot reproduce exactly fails:
 
-- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array`, methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, a property read after `?.` that does not use `?.` itself, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a reviver or replacer using `this`.
+- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array`, methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a reviver or replacer using `this`.
 - At run time (panics, where JavaScript would keep going in a way not modelled): reading `__proto__` or what a function inherits from `Function.prototype` (`value.toString.call`), setting or deleting a property of a built-in function or a named (non-index) property of an array, calling a built-in function stored as an own property, an own `toString` or `hasOwnProperty` that is not a function when the call is not a chain of names, `this`, property and element reads and calls (V8 names the callee in its message), `map` over a hole, an array longer than 2^26 elements, `for...of` over a dynamic value that is not an array, and a narrowed read of a value of another kind.

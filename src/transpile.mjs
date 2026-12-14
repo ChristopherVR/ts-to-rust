@@ -482,7 +482,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     } });
   // Dynamically typed values (src/dynamic.mjs).
   const dynamic = createDynamic({ checker, fail, expression: (node, locals) => expression(node, locals),
-    reasonView,
+    reasonView, plainLink: node => plainLinks.has(node),
     valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
     owned: (value, node) => owned(value, node), builtin: identifier => builtin(identifier),
     shorthandValue: (property, locals) => {

@@ -24975,10 +24975,28 @@ function createDynamic(ctx) {
     if (key.type === "f64") return { op: "getat", ir: key.ir };
     fail3(node.argumentExpression, "a key of a dynamically typed value must be a string or a number");
   }
-  function checkChain(node) {
-    if (!node.questionDotToken && node.flags & typescript_default.NodeFlags.OptionalChain) {
-      fail3(node, "a property read of a dynamically typed value after ?. must use ?. itself");
+  function pendingChain(node) {
+    while (node?.flags & typescript_default.NodeFlags.OptionalChain) {
+      if (node.questionDotToken) return !ctx.plainLink(node);
+      node = node.expression;
     }
+    return false;
+  }
+  function withReceiver(link, locals, use, deleting = false) {
+    const base = link.expression;
+    if (pendingChain(base)) {
+      if (typescript_default.isPropertyAccessExpression(base) || typescript_default.isElementAccessExpression(base)) {
+        if (!dynamicIn(base.expression, locals)) return void 0;
+        return withReceiver(base, locals, (receiver2) => guard(receiver2, base.questionDotToken, void 0, (ir) => {
+          const key = keyOf2(base, locals);
+          return use(dyn(key.op, [ir, key.ir]));
+        }, deleting), deleting);
+      }
+      if (typescript_default.isCallExpression(base)) return call(base, locals, use, deleting);
+      if (typescript_default.isNonNullExpression(base)) return withReceiver(base, locals, use, deleting);
+    }
+    const receiver = lower(base, locals);
+    return receiver.type === DYN ? use(receiver.ir) : void 0;
   }
   function dataReason(node, locals) {
     node = ctx.stripParens(node);
@@ -25089,17 +25107,17 @@ function createDynamic(ctx) {
     if (parts.length === 1) return parts[0];
     return { kind: "arrayconcat", type: dynArrayType, parts };
   }
-  function wrapOptionalCall(receiverIr, name, optionalProp, optionalCall, makeCall) {
-    if (!optionalProp && !optionalCall) return makeCall(receiverIr);
+  function guard(receiverIr, optionalProp, optionalMethod, evaluate, deleting) {
+    if (!optionalProp && !optionalMethod) return evaluate(receiverIr);
     const recvName = fresh("recv");
-    const result = makeCall(varIr(recvName));
-    const isDyn = result.type === DYN;
-    const type = isDyn ? DYN : optionalOf(result.type);
-    const empty = isDyn ? dyn("undefined") : { kind: "undefined", type, annotated: true };
-    const hit = isDyn ? result.ir : { kind: "some", value: result.ir };
-    let body = hit;
-    if (optionalCall) {
-      body = condIr(dyn("isnullish", [dyn("get", [varIr(recvName), textIr(name)])]), empty, body);
+    const result = evaluate(varIr(recvName));
+    if (!result) return void 0;
+    const wrap = !deleting && result.type !== DYN && !ctx.definedOf(result.type);
+    const type = wrap ? optionalOf(result.type) : result.type;
+    const empty = deleting ? boolLit(true) : type === DYN ? dyn("undefined") : { kind: "undefined", type, annotated: true };
+    let body = wrap ? { kind: "some", value: result.ir } : result.ir;
+    if (optionalMethod) {
+      body = condIr(dyn("isnullish", [dyn("get", [varIr(recvName), textIr(optionalMethod)])]), empty, body);
     }
     if (optionalProp) {
       body = condIr(dyn("isnullish", [varIr(recvName)]), empty, body);
@@ -25215,7 +25233,7 @@ function createDynamic(ctx) {
     const inner = build(varIr(recvName));
     return { type: inner.type, ir: bindIr(recvName, receiverIr, inner.ir) };
   }
-  function call(node, locals) {
+  function call(node, locals, continuation, deleting = false) {
     const callee = node.expression;
     const args = node.arguments;
     const one = () => {
@@ -25256,19 +25274,18 @@ function createDynamic(ctx) {
       return { type: { text: "text", number: "f64", truthy: "bool" }[op], ir: dyn(op, [value.ir]) };
     }
     if ((typescript_default.isPropertyAccessExpression(callee) || typescript_default.isElementAccessExpression(callee)) && dynamicIn(callee.expression, locals)) {
-      const optionalProp = Boolean(callee.questionDotToken);
-      const optionalCall = Boolean(node.questionDotToken);
-      if (!optionalProp && !optionalCall && callee.flags & typescript_default.NodeFlags.OptionalChain) checkChain(callee);
       const name = typescript_default.isPropertyAccessExpression(callee) ? callee.name.text : void 0;
+      const invoke = (makeCall) => withReceiver(callee, locals, (receiver) => guard(receiver, callee.questionDotToken, node.questionDotToken && name, (ir) => {
+        const result = makeCall(ir);
+        if (!continuation) return result;
+        if (result.type !== DYN) return void 0;
+        return continuation(result.ir);
+      }, deleting), deleting);
       if (name === "push") {
-        const receiver = lower(callee.expression, locals);
-        if (receiver.type !== DYN) return void 0;
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, (recvIr) => pushCall(recvIr, args, locals));
+        return invoke((recvIr) => pushCall(recvIr, args, locals));
       }
       if (ARRAY_CHANGES.has(name) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
-        const receiver = lower(callee.expression, locals);
-        if (receiver.type !== DYN) return void 0;
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, (recvIr) => {
+        return invoke((recvIr) => {
           if (name === "pop" || name === "shift" || name === "reverse") {
             if (args.length) fail3(node, name + " takes no arguments");
             return { type: DYN, ir: dyn(name, [recvIr]) };
@@ -25280,21 +25297,13 @@ function createDynamic(ctx) {
         });
       }
       if (name === "hasOwnProperty" || name === "toString") {
-        const receiver = lower(callee.expression, locals);
-        if (receiver.type !== DYN) return void 0;
         const printed = calleeText(callee);
         const extra = printed === void 0 ? {} : { name: printed };
         if (name === "toString") {
           if (args.length) fail3(node, "toString of a dynamically typed value takes no arguments");
-          return wrapOptionalCall(
-            receiver.ir,
-            name,
-            optionalProp,
-            optionalCall,
-            (recvIr) => ({ type: "text", ir: dyn("calltostring", [recvIr], extra) })
-          );
+          return invoke((recvIr) => ({ type: "text", ir: dyn("calltostring", [recvIr], extra) }));
         }
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, (recvIr) => {
+        return invoke((recvIr) => {
           const key = lower(one(), locals);
           if (key.type === "f64") return { type: "bool", ir: dyn("hasownproperty", [recvIr, { kind: "numbertext", value: key.ir }], extra) };
           if (!["text", "symbol"].includes(key.type)) fail3(args[0], "hasOwnProperty of a dynamically typed value needs a string, number or symbol key");
@@ -25302,9 +25311,7 @@ function createDynamic(ctx) {
         });
       }
       if (name && ARRAY_READS.has(name) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
-        const receiver = lower(callee.expression, locals);
-        if (receiver.type !== DYN) return void 0;
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, (recvIr) => {
+        return invoke((recvIr) => {
           if (args.some((arg) => typescript_default.isSpreadElement(arg))) return spreadArrayRead(name, recvIr, args, locals);
           const omitted = dyn("undefined");
           const position = (arg) => {
@@ -25460,11 +25467,10 @@ function createDynamic(ctx) {
       }
     }
     if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && dynamicIn(node.expression, locals)) {
-      checkChain(node);
-      const receiver = lower(node.expression, locals);
-      if (receiver.type !== DYN) return void 0;
-      const key = keyOf2(node, locals);
-      return { type: DYN, ir: dyn(key.op, [receiver.ir, key.ir], node.questionDotToken ? { null: true } : {}) };
+      return withReceiver(node, locals, (receiver) => {
+        const key = keyOf2(node, locals);
+        return { type: DYN, ir: dyn(key.op, [receiver, key.ir], node.questionDotToken ? { null: true } : {}) };
+      });
     }
     if (typescript_default.isCallExpression(node)) return call(node, locals);
     if (typescript_default.isDeleteExpression(node)) return deleteExpr(node, locals);
@@ -25653,25 +25659,11 @@ function createDynamic(ctx) {
     if (!(typescript_default.isPropertyAccessExpression(target) || typescript_default.isElementAccessExpression(target)) || !dynamicIn(target.expression, locals)) {
       return void 0;
     }
-    checkChain(target);
-    const receiver = lower(target.expression, locals);
-    if (receiver.type !== DYN) return void 0;
-    if (target.questionDotToken) {
-      const recvName = fresh("recv");
-      const key2 = keyOf2(target, locals);
-      const keyIr2 = key2.op === "get" ? key2.ir : { kind: "numbertext", value: key2.ir };
-      return {
-        type: "bool",
-        ir: bindIr(
-          recvName,
-          receiver.ir,
-          condIr(dyn("isnullish", [varIr(recvName)]), boolLit(true), dyn("delete", [varIr(recvName), keyIr2]))
-        )
-      };
-    }
-    const key = keyOf2(target, locals);
-    const keyIr = key.op === "get" ? key.ir : { kind: "numbertext", value: key.ir };
-    return { type: "bool", ir: dyn("delete", [receiver.ir, keyIr]) };
+    return withReceiver(target, locals, (receiver) => guard(receiver, target.questionDotToken, void 0, (ir) => {
+      const key = keyOf2(target, locals);
+      const keyIr = key.op === "get" ? key.ir : { kind: "numbertext", value: key.ir };
+      return { type: "bool", ir: dyn("delete", [ir, keyIr]) };
+    }, true), true);
   }
   function deletion(node, locals) {
     const expr = deleteExpr(node, locals);
@@ -28368,6 +28360,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail: fail2,
     expression: (node, locals) => expression(node, locals),
     reasonView,
+    plainLink: (node) => plainLinks.has(node),
     valueType: (type) => valueType(type),
     typeAt: (node) => typeAt(node),
     stripParens: (node) => stripParens3(node),

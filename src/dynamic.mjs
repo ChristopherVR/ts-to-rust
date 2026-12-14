@@ -249,12 +249,32 @@ export function createDynamic(ctx) {
     fail(node.argumentExpression, 'a key of a dynamically typed value must be a string or a number');
   }
 
-  // A link of an optional chain without its own `?.` after a dynamic `?.`: JavaScript skips it
-  // when the chain short-circuits, which a dynamic read cannot tell from an `undefined` value.
-  function checkChain(node) {
-    if (!node.questionDotToken && node.flags & ts.NodeFlags.OptionalChain) {
-      fail(node, 'a property read of a dynamically typed value after ?. must use ?. itself');
+  // A static optional prefix can already be guarded by the main lowering.
+  function pendingChain(node) {
+    while (node?.flags & ts.NodeFlags.OptionalChain) {
+      if (node.questionDotToken) return !ctx.plainLink(node);
+      node = node.expression;
     }
+    return false;
+  }
+
+  // Keep the rest of a continuous chain inside each guard. Once a read has
+  // produced undefined we cannot tell a missing key from a skipped access.
+  function withReceiver(link, locals, use, deleting = false) {
+    const base = link.expression;
+    if (pendingChain(base)) {
+      if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
+        if (!dynamicIn(base.expression, locals)) return undefined;
+        return withReceiver(base, locals, receiver => guard(receiver, base.questionDotToken, undefined, ir => {
+          const key = keyOf(base, locals);
+          return use(dyn(key.op, [ir, key.ir]));
+        }, deleting), deleting);
+      }
+      if (ts.isCallExpression(base)) return call(base, locals, use, deleting);
+      if (ts.isNonNullExpression(base)) return withReceiver(base, locals, use, deleting);
+    }
+    const receiver = lower(base, locals);
+    return receiver.type === DYN ? use(receiver.ir) : undefined;
   }
 
   // A fresh nested literal in thrown data or a spread belongs to the same
@@ -378,18 +398,18 @@ export function createDynamic(ctx) {
     return { kind: 'arrayconcat', type: dynArrayType, parts };
   }
 
-  // Wrap a dynamic method call in optional-chaining checks for `obj?.m(...)` and `obj.m?.(...)`.
-  function wrapOptionalCall(receiverIr, name, optionalProp, optionalCall, makeCall) {
-    if (!optionalProp && !optionalCall) return makeCall(receiverIr);
+  // Optional property and optional call tests share one evaluation of the receiver.
+  function guard(receiverIr, optionalProp, optionalMethod, evaluate, deleting) {
+    if (!optionalProp && !optionalMethod) return evaluate(receiverIr);
     const recvName = fresh('recv');
-    const result = makeCall(varIr(recvName));
-    const isDyn = result.type === DYN;
-    const type = isDyn ? DYN : optionalOf(result.type);
-    const empty = isDyn ? dyn('undefined') : { kind: 'undefined', type, annotated: true };
-    const hit = isDyn ? result.ir : { kind: 'some', value: result.ir };
-    let body = hit;
-    if (optionalCall) {
-      body = condIr(dyn('isnullish', [dyn('get', [varIr(recvName), textIr(name)])]), empty, body);
+    const result = evaluate(varIr(recvName));
+    if (!result) return undefined;
+    const wrap = !deleting && result.type !== DYN && !ctx.definedOf(result.type);
+    const type = wrap ? optionalOf(result.type) : result.type;
+    const empty = deleting ? boolLit(true) : type === DYN ? dyn('undefined') : { kind: 'undefined', type, annotated: true };
+    let body = wrap ? { kind: 'some', value: result.ir } : result.ir;
+    if (optionalMethod) {
+      body = condIr(dyn('isnullish', [dyn('get', [varIr(recvName), textIr(optionalMethod)])]), empty, body);
     }
     if (optionalProp) {
       body = condIr(dyn('isnullish', [varIr(recvName)]), empty, body);
@@ -487,7 +507,7 @@ export function createDynamic(ctx) {
     return { type: inner.type, ir: bindIr(recvName, receiverIr, inner.ir) };
   }
 
-  function call(node, locals) {
+  function call(node, locals, continuation, deleting = false) {
     const callee = node.expression;
     const args = node.arguments;
     const one = () => {
@@ -530,19 +550,19 @@ export function createDynamic(ctx) {
       return { type: { text: 'text', number: 'f64', truthy: 'bool' }[op], ir: dyn(op, [value.ir]) };
     }
     if ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) && dynamicIn(callee.expression, locals)) {
-      const optionalProp = Boolean(callee.questionDotToken);
-      const optionalCall = Boolean(node.questionDotToken);
-      if (!optionalProp && !optionalCall && (callee.flags & ts.NodeFlags.OptionalChain)) checkChain(callee);
       const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
+      const invoke = makeCall => withReceiver(callee, locals, receiver =>
+        guard(receiver, callee.questionDotToken, node.questionDotToken && name, ir => {
+          const result = makeCall(ir);
+          if (!continuation) return result;
+          if (result.type !== DYN) return undefined;
+          return continuation(result.ir);
+        }, deleting), deleting);
       if (name === 'push') {
-        const receiver = lower(callee.expression, locals);
-        if (receiver.type !== DYN) return undefined;
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, recvIr => pushCall(recvIr, args, locals));
+        return invoke(recvIr => pushCall(recvIr, args, locals));
       }
       if (ARRAY_CHANGES.has(name) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
-        const receiver = lower(callee.expression, locals);
-        if (receiver.type !== DYN) return undefined;
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, recvIr => {
+        return invoke(recvIr => {
           if (name === 'pop' || name === 'shift' || name === 'reverse') {
             if (args.length) fail(node, name + ' takes no arguments');
             return { type: DYN, ir: dyn(name, [recvIr]) };
@@ -552,17 +572,14 @@ export function createDynamic(ctx) {
         });
       }
       if (name === 'hasOwnProperty' || name === 'toString') {
-        const receiver = lower(callee.expression, locals);
-        if (receiver.type !== DYN) return undefined;
         // V8 names the callee in the TypeError of an own property that is not a function.
         const printed = calleeText(callee);
         const extra = printed === undefined ? {} : { name: printed };
         if (name === 'toString') {
           if (args.length) fail(node, 'toString of a dynamically typed value takes no arguments');
-          return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall,
-            recvIr => ({ type: 'text', ir: dyn('calltostring', [recvIr], extra) }));
+          return invoke(recvIr => ({ type: 'text', ir: dyn('calltostring', [recvIr], extra) }));
         }
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, recvIr => {
+        return invoke(recvIr => {
           const key = lower(one(), locals);
           if (key.type === 'f64') return { type: 'bool', ir: dyn('hasownproperty', [recvIr, { kind: 'numbertext', value: key.ir }], extra) };
           if (!['text', 'symbol'].includes(key.type)) fail(args[0], 'hasOwnProperty of a dynamically typed value needs a string, number or symbol key');
@@ -571,9 +588,7 @@ export function createDynamic(ctx) {
       }
       // Array methods without callbacks, on the array itself.
       if (name && ARRAY_READS.has(name) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
-        const receiver = lower(callee.expression, locals);
-        if (receiver.type !== DYN) return undefined;
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, recvIr => {
+        return invoke(recvIr => {
           if (args.some(arg => ts.isSpreadElement(arg))) return spreadArrayRead(name, recvIr, args, locals);
           const omitted = dyn('undefined');
           // A number argument; an omitted one is `undefined`, and `undefined` passed is 0 (NaN).
@@ -744,11 +759,10 @@ export function createDynamic(ctx) {
       }
     }
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && dynamicIn(node.expression, locals)) {
-      checkChain(node);
-      const receiver = lower(node.expression, locals);
-      if (receiver.type !== DYN) return undefined;
-      const key = keyOf(node, locals);
-      return { type: DYN, ir: dyn(key.op, [receiver.ir, key.ir], node.questionDotToken ? { null: true } : {}) };
+      return withReceiver(node, locals, receiver => {
+        const key = keyOf(node, locals);
+        return { type: DYN, ir: dyn(key.op, [receiver, key.ir], node.questionDotToken ? { null: true } : {}) };
+      });
     }
     if (ts.isCallExpression(node)) return call(node, locals);
     if (ts.isDeleteExpression(node)) return deleteExpr(node, locals);
@@ -944,22 +958,11 @@ export function createDynamic(ctx) {
     if (!(ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) || !dynamicIn(target.expression, locals)) {
       return undefined;
     }
-    checkChain(target);
-    const receiver = lower(target.expression, locals);
-    if (receiver.type !== DYN) return undefined;
-    if (target.questionDotToken) {
-      const recvName = fresh('recv');
+    return withReceiver(target, locals, receiver => guard(receiver, target.questionDotToken, undefined, ir => {
       const key = keyOf(target, locals);
       const keyIr = key.op === 'get' ? key.ir : { kind: 'numbertext', value: key.ir };
-      return {
-        type: 'bool',
-        ir: bindIr(recvName, receiver.ir,
-          condIr(dyn('isnullish', [varIr(recvName)]), boolLit(true), dyn('delete', [varIr(recvName), keyIr]))),
-      };
-    }
-    const key = keyOf(target, locals);
-    const keyIr = key.op === 'get' ? key.ir : { kind: 'numbertext', value: key.ir };
-    return { type: 'bool', ir: dyn('delete', [receiver.ir, keyIr]) };
+      return { type: 'bool', ir: dyn('delete', [ir, keyIr]) };
+    }, true), true);
   }
 
   // `delete value[key]` / `delete value.key` as a statement.

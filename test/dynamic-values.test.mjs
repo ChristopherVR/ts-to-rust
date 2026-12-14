@@ -791,6 +791,60 @@ export function narrowed(): string {
 `, ['ends', 'ranges', 'splicing', 'effects', 'narrowed']);
 });
 
+test('dynamic optional chains skip only the remaining links of a short-circuited chain', async t => {
+  await compareStrings(t, `
+export function reads(): string {
+  const absent = JSON.parse('null');
+  const data = JSON.parse('{"a":{"children":[{"id":7}]},"n":null}');
+  let i = 0;
+  const out = [String(absent?.a.children[i++].id), String(data?.a.children[i++].id),
+    String(data?.n?.children[i++].id), String(data.a?.children[0]?.id), String(i)];
+  try { out.push(String(data?.missing.id)); }
+  catch (e) { out.push(e instanceof TypeError ? e.message : 'wrong error'); }
+  try { out.push(String((absent?.a).id)); }
+  catch (e) { out.push(e instanceof TypeError ? e.message : 'wrong error'); }
+  return out.join('|');
+}
+export function deletes(): string {
+  const empty = JSON.parse('null');
+  const data = JSON.parse('{"a":{"x":1,"y":2,"z":3}}');
+  let i = 0;
+  const out = [String(delete empty?.a[i++]), String(delete data?.a.x), String(i)];
+  delete data?.a.y;
+  try { out.push(String(delete data?.missing.key)); }
+  catch (e) { out.push(e instanceof TypeError ? e.message : 'wrong error'); }
+  return out.join('|') + JSON.stringify(data);
+}
+export function methods(): string {
+  const empty = JSON.parse('null');
+  const data = JSON.parse('{"a":{"x":1},"b":{}}');
+  let i = 0;
+  const out = [String(empty?.a.hasOwnProperty(i++)), String(data?.a.hasOwnProperty('x')),
+    String(data?.b.toString()), String(i)];
+  return out.join('|');
+}
+export function calls(): string {
+  const absent: unknown[] | undefined = JSON.parse('null');
+  const items: unknown[] | undefined = JSON.parse('[1,2,3]');
+  let start = 0;
+  const out = [String(absent?.slice(start++).join('/')), String(items?.slice(start++).join('/')),
+    String(items?.slice(1)?.join?.('-')), String(start)];
+  absent?.reverse().push(start++);
+  items?.reverse().push(start++);
+  return out.join('|') + JSON.stringify(items);
+}
+interface Envelope { data: Record<string, unknown> }
+interface Container { wrapped: Envelope }
+function read(input: Container | undefined): string {
+  return String(input?.wrapped.data.x) + String(input?.wrapped.data?.x);
+}
+export function mixed(): string {
+  const data: Record<string, unknown> = { x: 42 };
+  return read({ wrapped: { data } }) + read(undefined);
+}
+`, ['reads', 'deletes', 'methods', 'calls', 'mixed']);
+});
+
 test('dynamic loose equality follows JavaScript coercion and object identity', async t => {
   await compareStrings(t, `
 export function comparisons(): string {
