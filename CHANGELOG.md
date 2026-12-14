@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.50
+
+- Resolve const aliases, destructuring and optional calls on Node path modules (18f5372)
+
+Built from main commit 18f53724ed0b1637e283ac23a2633306241bb475.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
