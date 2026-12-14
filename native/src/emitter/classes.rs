@@ -1284,7 +1284,13 @@ impl<'m> Emitter<'m> {
                 } else {
                     ty.optional_element()
                 };
-                self.require_helpers(&["relative_index"]);
+                match op {
+                    Mutation::Splice => self.require_helpers(&["relative_index", "clamped_count"]),
+                    Mutation::Fill | Mutation::CopyWithin => {
+                        self.require_helpers(&["relative_index"])
+                    }
+                    _ => {}
+                }
                 let module = self.int_module().to_owned();
                 let relative =
                     |value: &str| format!("self::{module}::relative_index({value}, v.len())");

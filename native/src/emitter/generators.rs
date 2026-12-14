@@ -329,10 +329,13 @@ impl Emitter<'_> {
             }
             Expr::YieldFrom { input } => {
                 let (returned, text) = self.delegation(input, scope)?;
-                if returned == Scalar::Void {
-                    return invalid("the value of yield* of an iterator returning nothing");
-                }
-                (returned, text)
+                // A delegate without a return value completes with JavaScript undefined.
+                let result = if returned == Scalar::Void {
+                    Scalar::unit()
+                } else {
+                    returned
+                };
+                (result, text)
             }
             Expr::StepNew { ty, done, value } => {
                 let Some((yields, returns)) = ty.step_parts() else {
@@ -821,6 +824,26 @@ impl Emitter<'_> {
         }
         let (yields, returns, sent) = parts(self.body_type()?)?;
         let input_ty = self.expression_type(input, scope)?;
+        if input_ty.element() == Some(yields) {
+            // An array's values: an array iterator has no `return()` (a return
+            // completion leaves at once) and no `throw()`.
+            let items = format!("{}.to_vec()", self.array_view(input, scope)?);
+            let (returned, leave) = if returns == Scalar::Void {
+                ("()", self.generator_return(None))
+            } else {
+                (
+                    "__tsr_returned",
+                    self.generator_return(Some("__tsr_returned")),
+                )
+            };
+            let thrown = self.throw_statement(
+                "::core::result::Result::Err(self::__tsr_error::Error::new(\"TypeError\", \"The iterator does not provide a 'throw' method.\".encode_utf16().collect()))",
+            );
+            let text = format!(
+                "for __tsr_value in {items} {{ match {CO}.suspend(__tsr_value).await {{ {GEN}::Resume::Next(_) => {{}} {GEN}::Resume::Return({returned}) => {{ {leave} }} {GEN}::Resume::Throw(_) => {{ {thrown} }} }} }}"
+            );
+            return Ok((Scalar::Void, text));
+        }
         let (inner_yields, inner_returns, inner_sent) = parts(input_ty)?;
         if inner_yields != yields {
             return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
@@ -873,33 +896,6 @@ impl Emitter<'_> {
                 self.line(depth, &self.resumed(&value, returns, false)?);
             }
             Stmt::YieldFrom { input } => {
-                let (ty, returns, _, is_async) = any_parts(self.body_type()?)?;
-                let input_ty = self.expression_type(input, scope)?;
-                if input_ty.element() == Some(ty) && !is_async {
-                    // An array's values: an array iterator has no `return()` (a return
-                    // completion leaves at once) and no `throw()`.
-                    let items = format!("{}.to_vec()", self.array_view(input, scope)?);
-                    let (returned, leave) = if returns == Scalar::Void {
-                        ("()", self.generator_return(None))
-                    } else {
-                        (
-                            "__tsr_returned",
-                            self.generator_return(Some("__tsr_returned")),
-                        )
-                    };
-                    let thrown = self.throw_statement(
-                        "::core::result::Result::Err(self::__tsr_error::Error::new(\"TypeError\", \"The iterator does not provide a 'throw' method.\".encode_utf16().collect()))",
-                    );
-                    self.line(depth, &format!("for __tsr_value in {items} {{"));
-                    self.line(
-                        depth + 1,
-                        &format!(
-                            "match {CO}.suspend(__tsr_value).await {{ {GEN}::Resume::Next(_) => {{}} {GEN}::Resume::Return({returned}) => {{ {leave} }} {GEN}::Resume::Throw(_) => {{ {thrown} }} }}"
-                        ),
-                    );
-                    self.line(depth, "}");
-                    return Ok(());
-                }
                 let (_, text) = self.delegation(input, scope)?;
                 self.line(depth, &format!("{text};"));
             }

@@ -628,11 +628,25 @@ test('JSON.parse errors and dynamic fields match JavaScript', async t => {
   await compareStrings(t, JSON_DATA, ['errors', 'records', 'parameters', 'fields']);
 });
 
+test('dynamic nullish assignment preserves existing values and skips the right side', async t => {
+  await compareStrings(t, `
+export function assign(): string {
+  const x: Record<string, unknown> = {};
+  x['a'] ??= 1;
+  x['a'] ??= (x['skipped'] = 2);
+  x['b'] = null;
+  const value = (x['b'] ??= 3);
+  x['c'] = false;
+  x['c'] ??= 4;
+  return JSON.stringify(x) + ':' + String(value);
+}
+`, ['assign']);
+});
+
 test('dynamic values outside the exact forms fail at conversion', async t => {
   await rejects(t, [
     ['method call', "export function f(x: unknown): string { return String((x as Record<string, unknown>).valueOf()); }\nexport function g(): string { return f(1); }\n", /unsupported/u],
     ['loose equality', "export function f(): boolean { const x: unknown = JSON.parse('1'); return x == 1; }\n", /loose equality/u],
-    ['compound assignment', "export function f(): void { const x: Record<string, unknown> = {}; x['a'] ??= 1; }\n", /unsupported|assignment/u],
     ['proto literal', "export function f(): unknown[] { const x: Record<string, unknown> = { __proto__: null }; return [x]; }\n", /__proto__/u],
     ['spread literal', "export function f(): string { const a: Record<string, unknown> = {}; const b: Record<string, unknown> = { ...a }; return JSON.stringify(b); }\n", /plain properties/u],
     ['reviver using this', "export function f(): string { const x: unknown = JSON.parse('1', function (k, v) { return this; }); return String(x); }\n", /this/u],

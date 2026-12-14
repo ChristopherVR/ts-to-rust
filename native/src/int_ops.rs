@@ -82,6 +82,8 @@ mod __tsr_int_ops {
         index as usize
     }
 
+    // @end-helper
+    // @helper clamped_count
     /// A count (`splice`'s delete count): ToIntegerOrInfinity clamped to `0..=most`.
     pub(super) fn clamped_count(value: f64, most: usize) -> usize {
         let whole = if value.is_nan() { 0.0 } else { value.trunc() };

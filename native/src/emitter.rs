@@ -2262,6 +2262,7 @@ impl<'m> Emitter<'m> {
                     && !matches!(
                         value,
                         Expr::GenReturn { .. }
+                            | Expr::YieldFrom { .. }
                             | Expr::GenNext { .. }
                             | Expr::GenResume { .. }
                             | Expr::OptionalChain { .. }

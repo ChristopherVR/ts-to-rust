@@ -4215,3 +4215,130 @@ export async function views(): Promise<string> {
   return out.join('|');
 }`, /a view of a typed array that changes later/u);
 });
+
+
+test('bare return and fallthrough in adopting async functions and callbacks match Node', async t => {
+  await compare(t, `/// <reference lib="esnext.promise" />\n` + LOG + `
+async function ticks(log: Log): Promise<void> {
+  for (let i = 1; i <= 5; i++) { await 0; log.put('t' + i); }
+}
+async function maybeNum(mode: number, log: Log): Promise<number | undefined> {
+  if (mode === 0) return Promise.resolve<number | undefined>(42);
+  if (mode === 1) {
+    try { return; } finally { log.put('fin'); }
+  }
+  if (mode === 2) return 7;
+}
+async function maybeVoid(mode: number): Promise<void> {
+  if (mode === 0) return Promise.resolve();
+  if (mode === 1) return;
+  if (mode === 2) return undefined;
+}
+async function maybeNullish(mode: number): Promise<number | null | undefined> {
+  if (mode === 0) return Promise.resolve<number | null | undefined>(5);
+  if (mode === 1) return null;
+  if (mode === 2) return;
+}
+function tag(v: number | null | undefined): string {
+  return v === null ? 'null' : v === undefined ? 'undef' : String(v);
+}
+export async function bareReturns(): Promise<string> {
+  const out: string[] = [];
+  for (let m = 0; m < 4; m++) {
+    const log = new Log();
+    const clock = ticks(log);
+    const p = maybeNum(m, log);
+    p.then(v => log.put('num=' + tag(v)));
+    await clock;
+    out.push(log.text);
+  }
+  for (let m = 0; m < 4; m++) {
+    const log = new Log();
+    const clock = ticks(log);
+    maybeVoid(m).then(() => log.put('void'));
+    await clock;
+    out.push(log.text);
+  }
+  const nullish: string[] = [];
+  for (let m = 0; m < 4; m++) nullish.push(tag(await maybeNullish(m)));
+  out.push(nullish.join(','));
+  const thenLog = new Log();
+  const thenClock = ticks(thenLog);
+  Promise.resolve(1).then((n): Promise<number | undefined> | number | undefined => {
+    if (n > 1) return Promise.resolve<number | undefined>(n);
+    return;
+  }).then(v => thenLog.put('then=' + tag(v)));
+  Promise.try((flag: boolean): Promise<number | undefined> | number | undefined => {
+    if (flag) return Promise.resolve<number | undefined>(9);
+    return;
+  }, false).then(v => thenLog.put('try=' + tag(v)));
+  await thenClock;
+  out.push(thenLog.text);
+  return out.join(' | ');
+}`, ['bareReturns']);
+});
+
+test('Promise.withResolvers supports defaults, duplicate bindings and string keys', async t => {
+  await compare(t, `/// <reference lib="es2024.promise" />\n` + LOG + `
+function fallbackPromise(log: Log): Promise<number> {
+  log.put('default-promise');
+  return Promise.resolve(-1);
+}
+export async function destructured(): Promise<string> {
+  const log = new Log();
+  const {
+    promise: p1 = fallbackPromise(log),
+    promise: p2,
+    resolve: r1 = (_v: number | PromiseLike<number>) => { log.put('default-resolve'); },
+    resolve: r2,
+    reject: j1 = (_e?: unknown) => { log.put('default-reject'); },
+    reject: j2,
+  } = Promise.withResolvers<number>();
+  const same = p1 === p2;
+  r1(10);
+  r2(20);
+  j1('ignored');
+  j2('also ignored');
+  const v1 = await p1;
+  const v2 = await p2;
+
+  const { 'promise': ps, "resolve": rs, ['reject']: js } = Promise.withResolvers<string>();
+  js('boom');
+  rs('late');
+  const err = await ps.then(s => 'ok:' + s, e => 'err:' + String(e));
+
+  const { 'promise': pu, 'resolve': ru } = Promise.withResolvers<number | undefined>();
+  ru(undefined);
+  const u = await pu;
+
+  const { promise: pq, resolve: rq } = Promise.withResolvers<void>();
+  queueMicrotask(rq);
+  await pq;
+
+  return [
+    log.text || 'none',
+    String(same),
+    String(v1),
+    String(v2),
+    err,
+    u === undefined ? 'undef' : String(u),
+    'void-ok',
+  ].join('|');
+}`, ['destructured']);
+});
+
+test('no-op finally preserves fulfillment, rejection and Node job order', async t => {
+  await compare(t, LOG + `
+async function ticks(log: Log): Promise<void> {
+  for (let i = 1; i <= 4; i++) { await 0; log.put('t' + i); }
+}
+export async function miscPromises(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log);
+  Promise.resolve(3).finally().then(v => log.put('f1=' + v));
+  Promise.resolve(4).finally(undefined).then(v => log.put('f2=' + v));
+  Promise.reject('bad').finally(null).catch(e => log.put('f3=' + String(e)));
+  await clock;
+  return log.text;
+}`, ['miscPromises']);
+});

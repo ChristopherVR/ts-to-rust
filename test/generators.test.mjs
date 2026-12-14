@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { compareStrings, rejects, success, workspace } from './support/compare.mjs';
+import { compareAwaited, compareStrings, rejects, success, workspace } from './support/compare.mjs';
 
 test('generator expressions evaluate arguments and defaults before lazy iteration', async t => {
   await compareStrings(t, `
@@ -152,6 +152,204 @@ test('generator objects are Send and Sync', t => {
   if (output !== 'Some(0.0) Some([1.0, 4.0, 9.0]) None') throw new Error('unexpected output: ' + output);
 });
 
+test('recursive named generator expressions match Node', async t => {
+  await compareAwaited(t, `
+class Log {
+  text = '';
+  put(s: string): void { this.text += (this.text ? ',' : '') + s; }
+}
+
+export function countdown(): string {
+  const it = (function* walk(n: number): Generator<number> {
+    if (n > 0) {
+      yield n;
+      yield* walk(n - 1);
+    }
+  })(4);
+  return [...it].join(',');
+}
+
+export function withReturnAndDefaults(): string {
+  const step = 2;
+  const it = (function* sum(n: number, acc = 0): Generator<number, number> {
+    if (n <= 0) return acc;
+    yield n;
+    return yield* sum(n - step, acc + n);
+  })(5);
+  const out: string[] = [];
+  for (;;) {
+    const r = it.next();
+    if (r.done) {
+      out.push('done:' + String(r.value));
+      break;
+    }
+    out.push(String(r.value));
+  }
+  return out.join(',');
+}
+
+export function earlyClose(): string {
+  const log = new Log();
+  const it = (function* walk(n: number): Generator<number> {
+    try {
+      yield n;
+      if (n > 1) yield* walk(n - 1);
+    } finally {
+      log.put('f' + n);
+    }
+  })(3);
+  for (const v of it) {
+    log.put('v' + v);
+    if (v === 2) break;
+  }
+  return log.text;
+}
+
+export function zeroParamAndNested(): string {
+  let left = 3;
+  const a = [...(function* tick(): Generator<number> {
+    if (left > 0) {
+      const cur = left;
+      left--;
+      yield cur;
+      yield* tick();
+    }
+  })()];
+  const b = [...(function* outer(n: number): Generator<number> {
+    if (n > 0) {
+      yield* (function* inner(k: number): Generator<number> {
+        if (k > 0) {
+          yield n * 10 + k;
+          yield* inner(k - 1);
+        }
+      })(n);
+      yield* outer(n - 1);
+    }
+  })(2)];
+  return a.join(',') + '|' + b.join(',');
+}
+
+export async function asyncRecursive(): Promise<string> {
+  const out: number[] = [];
+  const it = (async function* walk(n: number): AsyncGenerator<number> {
+    if (n > 0) {
+      yield await Promise.resolve(n);
+      yield* walk(n - 1);
+    }
+  })(3);
+  for await (const v of it) out.push(v);
+  return out.join(',');
+}
+`, ['countdown', 'withReturnAndDefaults', 'earlyClose', 'zeroParamAndNested', 'asyncRecursive']);
+});
+
+test('yield* of void iterators used as a value matches Node', async t => {
+  await compareAwaited(t, `
+class Log {
+  text = '';
+  put(s: string): void { this.text += (this.text ? ',' : '') + s; }
+}
+
+function* emptyGen(): Generator<number> {
+  yield 1;
+  yield 2;
+}
+
+function* withFinally(log: Log, override: boolean): Generator<number> {
+  try {
+    yield 10;
+    yield 20;
+  } finally {
+    log.put('fin');
+    if (override) return;
+  }
+}
+
+function* catchesThrow(log: Log): Generator<number> {
+  try {
+    yield 1;
+  } catch (e) {
+    log.put('caught:' + String(e));
+    yield 2;
+  }
+}
+
+export function basicVoidResult(): string {
+  const log = new Log();
+  function* outer(): Generator<number> {
+    const r = yield* emptyGen();
+    log.put('eq:' + String(r === undefined));
+    log.put('str:' + String(yield* [3, 4]));
+    const opt: number | undefined = yield* emptyGen();
+    log.put('opt:' + String(opt));
+    return yield* emptyGen();
+  }
+  const vals = [...outer()];
+  return vals.join(',') + '|' + log.text;
+}
+
+export function stringAndReturnPropagation(): string {
+  const log = new Log();
+  function* chars(): Generator<string> {
+    const r = yield* 'ab';
+    log.put('str:' + String(r));
+  }
+  const c = [...chars()].join('');
+
+  function* returning(override: boolean): Generator<number, string> {
+    const r = yield* withFinally(log, override);
+    log.put('after:' + String(r));
+    return 'end';
+  }
+  const it1 = returning(false);
+  const a1 = it1.next();
+  const a2 = it1.return('stop');
+  const it2 = returning(true);
+  const b1 = it2.next();
+  const b2 = it2.return('stop');
+  const it3 = returning(false);
+  const c1 = it3.next();
+  const c2 = it3.next();
+  const c3 = it3.next();
+  return [c, String(a1.value), String(a2.done), String(a2.value), String(b1.value), String(b2.done),
+    String(b2.value), String(c1.value), String(c2.value), String(c3.value), log.text].join('|');
+}
+
+export function throwForwarding(): string {
+  const log = new Log();
+  function* outer(): Generator<number> {
+    const r = yield* catchesThrow(log);
+    log.put('res:' + String(r));
+  }
+  const it = outer();
+  const a = it.next();
+  const b = it.throw('boom');
+  const c = it.next();
+  return [String(a.value), String(b.value), String(c.done), log.text].join('|');
+}
+
+async function* aGen(): AsyncGenerator<number> {
+  yield await Promise.resolve(1);
+  yield await Promise.resolve(2);
+}
+
+export async function asyncVoidYieldStar(): Promise<string> {
+  const log = new Log();
+  async function* outer(): AsyncGenerator<number> {
+    const r1 = yield* aGen();
+    log.put('a:' + String(r1));
+    const r2 = yield* emptyGen();
+    log.put('s:' + String(r2));
+    const r3 = yield* [5, 6];
+    log.put('arr:' + String(r3));
+  }
+  const out: number[] = [];
+  for await (const v of outer()) out.push(v);
+  return out.join(',') + '|' + log.text;
+}
+`, ['basicVoidResult', 'stringAndReturnPropagation', 'throwForwarding', 'asyncVoidYieldStar']);
+});
+
 test('generator features outside the supported subset fail at conversion', async t => {
   const gen = 'function* g(): Generator<number> { yield 1; }\n';
   await rejects(t, [
@@ -194,7 +392,5 @@ test('generator features outside the supported subset fail at conversion', async
       /a values\(\) iterator keeps a copy of xs, which changes later/u],
     ['entries() of an array changed later', 'export function f(): number { const xs = [1]; const it = xs.entries(); xs.push(2); return [...it].length; }',
       /an entries\(\) iterator keeps a copy of xs, which changes later/u],
-    ['a recursive generator expression', 'export function f(): number { return [...(function* named(n: number): Generator<number> { yield n; if (n > 0) yield* named(n - 1); })(1)].length; }',
-      /referencing its own name/u],
   ]);
 });

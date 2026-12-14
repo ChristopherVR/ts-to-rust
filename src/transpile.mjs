@@ -4836,6 +4836,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (items) return items;
     const changed = arrayClassCall(node, locals, false);
     if (changed) return changed;
+    const written = arrayClassWrite(node, locals, false);
+    if (written) return written;
     if (isFunctionValue(node)) return closureExpression(node, locals);
     if (node.kind === K.ThisKeyword) return thisValue(node);
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
@@ -15805,21 +15807,54 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const declarations = checker.getSymbolAtLocation(node.expression.name)?.declarations ?? [];
     if (!declarations.length || !declarations.every(decl => isDefaultLibrary(decl.getSourceFile()))) return undefined;
     const args = node.arguments;
-    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    if (args.some(ts.isSpreadElement) && name !== 'push' && name !== 'unshift') fail(node, 'spread arguments are unsupported');
     const object = arrayObject(receiver, info, locals);
     const target = { kind: 'field', object: object.ir, field: info.items.ir };
     const element = elementOf(info.items.type);
     const values = (list, type) => list.map(arg => coerce(owned(expression(arg, locals), arg), type, arg));
     const number = arg => coerce(expression(arg, locals), 'f64', arg);
     const change = (op, lowered, type) => ({ type, ir: { kind: 'mutate', target, op, args: lowered } });
+    const spreadChange = op => {
+      const held = '__tsr_list' + chainCount++;
+      const added = '__tsr_added' + chainCount++;
+      const heldTarget = { kind: 'field', object: { kind: 'variable', name: held }, field: info.items.ir };
+      const addedIr = arrayElements(args, info.items.type, locals);
+      const parts = op === 'push'
+        ? [{ kind: 'load', target: heldTarget }, { kind: 'variable', name: added }]
+        : [{ kind: 'variable', name: added }, { kind: 'load', target: heldTarget }];
+      const mutation = { kind: 'mutate', target: heldTarget, op: 'writeback',
+        args: [{ kind: 'arrayconcat', type: info.items.type, parts }] };
+      if (statement) {
+        return {
+          type: 'void',
+          ir: {
+            kind: 'bind', name: held, value: object.ir,
+            then: { kind: 'bind', name: added, value: addedIr, then: mutation },
+          },
+        };
+      }
+      return {
+        type: 'f64',
+        ir: {
+          kind: 'bind', name: held, value: object.ir,
+          then: {
+            kind: 'bind', name: added, value: addedIr,
+            effects: [mutation],
+            then: { kind: 'arraylength', input: { kind: 'load', target: heldTarget } },
+          },
+        },
+      };
+    };
     switch (name) {
       case 'push':
+        if (args.some(ts.isSpreadElement)) return spreadChange('push');
         if (statement && !args.length) return { type: 'void', ir: undefined };
         return statement ? change('push', values(args, element), 'void') : change('pushlength', values(args, element), 'f64');
       case 'pop': case 'shift':
         if (args.length) fail(node, `${name} takes no arguments`);
         return change(name, [], elementRead(info.items.type));
       case 'unshift':
+        if (args.some(ts.isSpreadElement)) return spreadChange('unshift');
         return change('unshift', values(args, element), 'f64');
       case 'splice': {
         if (!statement && info.speciesEffects && !info.plainArraySpecies) {
@@ -15870,27 +15905,202 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(node, `${name} of a ${info.tsName} is unsupported`);
     }
   }
-  // `list[i] = value` and `list.length = n` statements of an instance of a class extending Array.
-  function arrayClassWrite(update, locals) {
-    if (!ts.isBinaryExpression(update) || !ts.isAssignmentOperator(update.operatorToken.kind)) return undefined;
-    const left = stripParens(update.left);
+  // `list[i] = value`, `list[i] op= value`, `list[i]++`, `list.length = n`, `list.length op= n`,
+  // and `list.length--` of an instance of a class extending Array, in statement or expression position.
+  function arrayClassWrite(update, locals, statement = true) {
+    let left, compound, isUpdate = false, isPrefix = false, incOp;
+    if (ts.isBinaryExpression(update) && ts.isAssignmentOperator(update.operatorToken.kind)) {
+      left = stripParens(update.left);
+      if (ts.isNonNullExpression(left) && update.operatorToken.kind !== K.EqualsToken) left = stripParens(left.expression);
+      compound = update.operatorToken.kind === K.AsteriskAsteriskEqualsToken
+        ? '**=' : assignment.get(update.operatorToken.kind);
+    } else if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+        && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
+      isUpdate = true;
+      isPrefix = ts.isPrefixUnaryExpression(update);
+      incOp = update.operator === K.PlusPlusToken ? '+' : '-';
+      left = stripParens(update.operand);
+      if (ts.isNonNullExpression(left)) left = stripParens(left.expression);
+    } else {
+      return undefined;
+    }
     const index = ts.isElementAccessExpression(left) && !q(left);
     const length = ts.isPropertyAccessExpression(left) && !q(left) && left.name.text === 'length';
     if (!index && !length) return undefined;
     const info = arrayClassAt(left.expression);
     if (!info) return undefined;
-    if (update.operatorToken.kind !== K.EqualsToken) {
-      fail(update, `compound assignment of ${length ? 'the length' : 'an element'} of a ${info.tsName} is unsupported; assign it (list[i] = value, list.length = n)`);
+    if (!isUpdate && !compound) {
+      fail(update, `${ts.tokenToString(update.operatorToken.kind)} on ${length ? 'the length' : 'an element'} of a ${info.tsName} is unsupported`);
     }
     const object = arrayObject(left.expression, info, locals);
-    const target = { kind: 'field', object: object.ir, field: info.items.ir };
+    const element = elementOf(info.items.type);
     if (length) {
-      const value = coerce(expression(update.right, locals), 'f64', update.right);
-      return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'setlength', args: [value] } }];
+      if (!isUpdate && compound === '=') {
+        const value = coerce(expression(update.right, locals), 'f64', update.right);
+        if (statement) {
+          return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'field', object: object.ir, field: info.items.ir }, op: 'setlength', args: [value] } }];
+        }
+        const handleName = '__tsr_list' + chainCount++;
+        const valName = '__tsr_val' + chainCount++;
+        const target = { kind: 'field', object: { kind: 'variable', name: handleName }, field: info.items.ir };
+        return {
+          type: 'f64',
+          ir: {
+            kind: 'bind', name: handleName, value: object.ir,
+            then: {
+              kind: 'bind', name: valName, value,
+              effects: [{ kind: 'mutate', target, op: 'setlength', args: [{ kind: 'variable', name: valName }] }],
+              then: { kind: 'variable', name: valName },
+            },
+          },
+        };
+      }
+      const handleName = '__tsr_list' + chainCount++;
+      const oldName = '__tsr_len' + chainCount++;
+      const target = { kind: 'field', object: { kind: 'variable', name: handleName }, field: info.items.ir };
+      const readLen = { kind: 'arraylength', input: { kind: 'load', target } };
+      const oldRef = { kind: 'variable', name: oldName };
+      let next;
+      if (isUpdate) {
+        next = { kind: 'binary', op: incOp, left: oldRef, right: numberIr('f64', '1') };
+      } else {
+        const right = expression(update.right, locals);
+        if (right.type !== 'f64') fail(update.right, 'compound length assignment requires a number');
+        next = compound === '**='
+          ? { kind: 'pow', left: oldRef, right: right.ir }
+          : { kind: 'binary', op: compound.slice(0, -1), left: oldRef, right: right.ir };
+      }
+      if (statement) {
+        return [
+          { kind: 'let', name: handleName, type: object.type, mutable: false, value: object.ir },
+          { kind: 'let', name: oldName, type: 'f64', mutable: false, value: readLen },
+          { kind: 'expr', value: { kind: 'mutate', target, op: 'setlength', args: [next] } },
+        ];
+      }
+      if (isUpdate && !isPrefix) {
+        return {
+          type: 'f64',
+          ir: {
+            kind: 'bind', name: handleName, value: object.ir,
+            then: {
+              kind: 'bind', name: oldName, value: readLen,
+              effects: [{ kind: 'mutate', target, op: 'setlength', args: [next] }],
+              then: oldRef,
+            },
+          },
+        };
+      }
+      const valName = '__tsr_val' + chainCount++;
+      return {
+        type: 'f64',
+        ir: {
+          kind: 'bind', name: handleName, value: object.ir,
+          then: {
+            kind: 'bind', name: oldName, value: readLen,
+            then: {
+              kind: 'bind', name: valName, value: next,
+              effects: [{ kind: 'mutate', target, op: 'setlength', args: [{ kind: 'variable', name: valName }] }],
+              then: { kind: 'variable', name: valName },
+            },
+          },
+        },
+      };
+    }
+    if (!isUpdate && compound === '=') {
+      const key = coerce(expression(left.argumentExpression, locals), 'f64', left.argumentExpression);
+      const value = coerce(owned(expression(update.right, locals), update.right), element, update.right);
+      if (statement) {
+        return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'field', object: object.ir, field: info.items.ir }, op: 'setindex', args: [key, value] } }];
+      }
+      const handleName = '__tsr_list' + chainCount++;
+      const indexName = '__tsr_index' + chainCount++;
+      const valName = '__tsr_val' + chainCount++;
+      const target = { kind: 'field', object: { kind: 'variable', name: handleName }, field: info.items.ir };
+      return {
+        type: element,
+        ir: {
+          kind: 'bind', name: handleName, value: object.ir,
+          then: {
+            kind: 'bind', name: indexName, value: key,
+            then: {
+              kind: 'bind', name: valName, value,
+              effects: [{ kind: 'mutate', target, op: 'setindex', args: [{ kind: 'variable', name: indexName }, { kind: 'variable', name: valName }] }],
+              then: { kind: 'variable', name: valName },
+            },
+          },
+        },
+      };
+    }
+    const isStringConcat = !isUpdate && compound === '+=' && element === 'text';
+    if (!isStringConcat && element !== 'f64') {
+      fail(update, `compound assignment of an element of a ${info.tsName} requires a number or string Array subclass`);
     }
     const key = coerce(expression(left.argumentExpression, locals), 'f64', left.argumentExpression);
-    const value = coerce(owned(expression(update.right, locals), update.right), elementOf(info.items.type), update.right);
-    return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'setindex', args: [key, value] } }];
+    const handleName = '__tsr_list' + chainCount++;
+    const indexName = '__tsr_index' + chainCount++;
+    const oldName = '__tsr_old' + chainCount++;
+    const target = { kind: 'field', object: { kind: 'variable', name: handleName }, field: info.items.ir };
+    const indexRef = { kind: 'variable', name: indexName };
+    const oldRef = { kind: 'variable', name: oldName };
+    const at = { kind: 'arrayat', input: { kind: 'load', target }, index: indexRef };
+    const readOld = isStringConcat
+      ? { kind: 'bytefallback', left: at, right: { kind: 'textliteral', units: Array.from('undefined', c => c.charCodeAt(0)) } }
+      : { kind: 'bytefallback', left: at, right: { kind: 'nonfinite', value: 'nan' } };
+    let next;
+    if (isUpdate) {
+      next = { kind: 'binary', op: incOp, left: oldRef, right: numberIr('f64', '1') };
+    } else if (isStringConcat) {
+      const right = toText(expression(update.right, locals), update.right);
+      next = { kind: 'textconcat', left: oldRef, right };
+    } else {
+      const right = expression(update.right, locals);
+      if (right.type !== 'f64') fail(update.right, 'compound element assignment requires numbers');
+      next = compound === '**='
+        ? { kind: 'pow', left: oldRef, right: right.ir }
+        : { kind: 'binary', op: compound.slice(0, -1), left: oldRef, right: right.ir };
+    }
+    if (statement) {
+      return [
+        { kind: 'let', name: handleName, type: object.type, mutable: false, value: object.ir },
+        { kind: 'let', name: indexName, type: 'f64', mutable: false, value: key },
+        { kind: 'let', name: oldName, type: element, mutable: false, value: readOld },
+        { kind: 'expr', value: { kind: 'mutate', target, op: 'setindex', args: [indexRef, next] } },
+      ];
+    }
+    if (isUpdate && !isPrefix) {
+      return {
+        type: 'f64',
+        ir: {
+          kind: 'bind', name: handleName, value: object.ir,
+          then: {
+            kind: 'bind', name: indexName, value: key,
+            then: {
+              kind: 'bind', name: oldName, value: readOld,
+              effects: [{ kind: 'mutate', target, op: 'setindex', args: [indexRef, next] }],
+              then: oldRef,
+            },
+          },
+        },
+      };
+    }
+    const valName = '__tsr_val' + chainCount++;
+    return {
+      type: element,
+      ir: {
+        kind: 'bind', name: handleName, value: object.ir,
+        then: {
+          kind: 'bind', name: indexName, value: key,
+          then: {
+            kind: 'bind', name: oldName, value: readOld,
+            then: {
+              kind: 'bind', name: valName, value: next,
+              effects: [{ kind: 'mutate', target, op: 'setindex', args: [indexRef, { kind: 'variable', name: valName }] }],
+              then: { kind: 'variable', name: valName },
+            },
+          },
+        },
+      },
+    };
   }
   // `list.length`, `list[i]`, `list.map(...)`, `for (x of list)`, `[...list]`, `Array.from(list)`
   // of an instance of a class extending Array: its elements, read from its array field.
@@ -18259,8 +18469,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (keyOf(member.type) && ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
         && ['get', 'has'].includes(parent.name.text)
         && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) return;
-    // Spreading into an array literal (`[...x, y]`) copies `x` before any later element runs.
-    if (ts.isSpreadElement(parent) && ts.isArrayLiteralExpression(parent.parent)) return;
+    // Spreading into an array literal (`[...x, y]`) or `push`/`unshift` (`list.push(...x, y)`)
+    // copies `x` before any later element or the mutation runs.
+    if (ts.isSpreadElement(parent) && (ts.isArrayLiteralExpression(parent.parent)
+        || ts.isCallExpression(parent.parent) && ts.isPropertyAccessExpression(parent.parent.expression)
+          && ['push', 'unshift'].includes(parent.parent.expression.name.text))) return;
     // `dst.set(read, offset?)` copies `read` immediately into `dst`; only `offset` runs while `read` is in use.
     if (ts.isCallExpression(parent) && parent.arguments[0] === read
         && ts.isPropertyAccessExpression(parent.expression) && !q(parent.expression) && !q(parent)

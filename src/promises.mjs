@@ -150,7 +150,16 @@ export function createPromiseLowering(ctx) {
     return `optional<${fn}>`;
   }
 
+  const acceptsUndefined = type => type === 'void' || Boolean(ctx.definedOf(type)) || Boolean(type?.startsWith('nullish<'));
+  const bareReturns = new WeakSet();
+  const BARE_RETURN_MARKER = ts.factory.createToken(K.UndefinedKeyword);
+
   function getterReturn(node, locals, result) {
+    if (bareReturns.has(node)) {
+      const inner = promisedOf(result);
+      const value = inner === 'void' ? { kind: 'void' } : { kind: 'undefined', type: inner };
+      return [{ kind: 'return', value: { kind: 'promisevalue', value } }];
+    }
     const getter = ctx.currentFunction();
     if (!getter || !ts.isGetAccessorDeclaration(getter)) return;
     const callable = ctx.unionAt(result)?.members.find(ctx.funcOf);
@@ -229,7 +238,9 @@ export function createPromiseLowering(ctx) {
     if (value.ir?.kind === 'promisereject') return { ...value.ir, type: target };
     if (promisedOf(value.type)) return undefined;
     if (inner === 'void') {
-      if (value.ir?.kind !== 'void') fail(node, `expected ${target}, got ${value.type}`);
+      if (value.ir?.kind !== 'void' && !(value.type === 'undefined' && !value.null) && value.type !== 'unit') {
+        fail(node, `expected ${target}, got ${value.type}`);
+      }
       return { kind: 'promisevalue', value: { kind: 'void' } };
     }
     return { kind: 'promisevalue', value: ctx.coerce(value, inner, node) };
@@ -253,26 +264,37 @@ export function createPromiseLowering(ctx) {
     // result is checked by lowering its returns and needs no adoption job.
     if (ctx.importGroups.has(fnNode.parameters[0]) && returnTypeOf(fnNode).flags & ts.TypeFlags.Primitive) return false;
     if (!ts.isBlock(fnNode.body)) return isPromiseType(ctx.typeAt(fnNode.body)) || isThenable(ctx.typeAt(fnNode.body));
-    let adopt = false;
     for (const statement of returnsOf(fnNode.body)) {
       if (!statement.expression) continue;
       const type = ctx.typeAt(statement.expression);
-      if (isPromiseType(type) || isThenable(type)) adopt = true;
+      if (isPromiseType(type) || isThenable(type)) return true;
     }
-    if (adopt) {
-      const bare = returnsOf(fnNode.body).find(statement => !statement.expression);
-      if (bare) fail(bare, 'a bare `return;` in an async function that also returns a promise is unsupported');
-    }
-    return adopt;
+    return false;
   }
 
   // The statements of a body lowered to return `result`.
   function bodyStatements(fnNode, scope, result) {
     const body = fnNode.body;
     if (ts.isBlock(body)) {
-      const lowered = ctx.lowerList(body.statements, scope, result);
-      if (result === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
-      return lowered;
+      const inner = promisedOf(result);
+      const bares = inner ? returnsOf(body).filter(statement => !statement.expression) : [];
+      if (bares.length) {
+        if (!acceptsUndefined(inner)) fail(bares[0], 'expected a return value');
+        for (const statement of bares) {
+          bareReturns.add(statement);
+          statement.expression = BARE_RETURN_MARKER;
+        }
+      }
+      try {
+        const lowered = ctx.lowerList(body.statements, scope, result);
+        if (result === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
+        return lowered;
+      } finally {
+        for (const statement of bares) {
+          statement.expression = undefined;
+          bareReturns.delete(statement);
+        }
+      }
     }
     if (result === 'void') return ctx.updateIr(body, scope);
     const adopted = returnedThenable(body, scope, result);
@@ -517,25 +539,37 @@ export function createPromiseLowering(ctx) {
     if (!type || call.arguments.length) fail(call, 'Promise.withResolvers needs a supported promise type');
     const resolver = 'resolver<' + promisedOf(type) + '>';
     const fields = new Map();
+    const bound = { promise: [], resolve: [], reject: [] };
     let packet;
     if (ts.isIdentifier(decl.name)) {
       packet = ctx.bindLocal(decl.name, { type, mutable: false, capability: fields }, locals);
     } else if (ts.isObjectBindingPattern(decl.name)) {
       for (const part of decl.name.elements) {
-        const key = (part.propertyName ?? part.name).text;
-        if (!ts.isIdentifier(part.name) || part.initializer || part.dotDotDotToken || fields.has(key)
+        const prop = part.propertyName ?? part.name;
+        const key = ts.isIdentifier(prop) || ts.isStringLiteralLike(prop) ? prop.text
+          : ts.isComputedPropertyName(prop) && ts.isStringLiteralLike(ctx.stripParens(prop.expression))
+            ? ctx.stripParens(prop.expression).text : undefined;
+        if (!ts.isIdentifier(part.name) || part.dotDotDotToken
             || !['promise', 'resolve', 'reject'].includes(key)) fail(part, 'unsupported Promise.withResolvers binding');
         const value = key === 'promise' ? { type } : { type: resolver, resolver: key };
-        fields.set(key, ctx.bindLocal(part.name, { ...value, mutable: false }, locals));
+        bound[key].push(ctx.bindLocal(part.name, { ...value, mutable: false }, locals));
       }
     } else fail(decl.name, 'expected a Promise.withResolvers binding');
-    const name = packet?.name ?? fields.get('promise')?.name ?? ctx.receiverName();
+    const name = packet?.name ?? bound.promise[0]?.name ?? ctx.receiverName();
     const statements = [{ kind: 'let', name, type, mutable: false, value: { kind: 'promisenew', type, body: [] } }];
+    for (const extra of bound.promise.slice(1)) {
+      statements.push({ kind: 'let', name: extra.name, type, mutable: false, value: { kind: 'variable', name } });
+    }
     for (const key of ['resolve', 'reject']) {
-      if (packet) fields.set(key, { name: ctx.receiverName(), type: resolver, resolver: key });
-      if (!fields.has(key)) continue;
-      statements.push({ kind: 'let', name: fields.get(key).name, type: resolver, mutable: false,
-        value: { kind: 'resolverof', value: { kind: 'variable', name } } });
+      if (packet) {
+        const entry = { name: ctx.receiverName(), type: resolver, resolver: key };
+        fields.set(key, entry);
+        bound[key].push(entry);
+      }
+      for (const entry of bound[key]) {
+        statements.push({ kind: 'let', name: entry.name, type: resolver, mutable: false,
+          value: { kind: 'resolverof', value: { kind: 'variable', name } } });
+      }
     }
     return statements;
   }
@@ -576,11 +610,12 @@ export function createPromiseLowering(ctx) {
       return { kind: 'detached', params: [], result: 'void',
         body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject: true, value: errorValue(undefined, locals) } }] };
     }
-    if (promised !== 'void') {
+    if (!acceptsUndefined(promised)) {
       fail(bare, 'a resolve function passed as a callback resolves with undefined; this needs a Promise<void>');
     }
+    const ir = promised === 'void' ? undefined : { kind: 'undefined', type: promised };
     return { kind: 'detached', params: [], result: 'void',
-      body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject: false } }] };
+      body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject: false, ...(ir && { value: ir }) } }] };
   }
 
   // `await new Promise(resolve => setTimeout(resolve, ms));` as a statement: the checker types
@@ -832,8 +867,9 @@ export function createPromiseLowering(ctx) {
       return { type: 'void', ir: { kind: 'settle', name: local.name, reject: true, value: errorValue(arg, locals) } };
     }
     if (!arg) {
-      if (value !== 'void') fail(node, 'resolve needs a value');
-      return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false } };
+      if (!acceptsUndefined(value)) fail(node, 'resolve needs a value');
+      const ir = value === 'void' ? undefined : { kind: 'undefined', type: value };
+      return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false, ...(ir && { value: ir }) } };
     }
     const argType = ctx.typeAt(arg);
     const lowered = isThenable(argType) ? assimilate(arg, locals, true, value) : ctx.expression(arg, locals);
@@ -856,8 +892,13 @@ export function createPromiseLowering(ctx) {
     if (linked && (method === 'then' || !node.arguments.length)) {
       return { type: input.type, ir: { kind: 'promisethen', type: input.type, input: input.ir } };
     }
+    const present = argument => argument && !(ts.isIdentifier(argument) && argument.text === 'undefined')
+      && argument.kind !== K.NullKeyword;
     if (method === 'finally') {
-      if (node.arguments.length !== 1) fail(node, 'finally takes one callback');
+      if (node.arguments.length > 1) fail(node, 'finally takes one callback');
+      if (!present(node.arguments[0])) {
+        return { type: input.type, ir: { kind: 'promisethen', type: input.type, input: input.ir } };
+      }
       const ret = returnTypeOf(plainFunction(node.arguments[0], 'a finally callback'));
       const awaited = isThenable(ret) && checker.getAwaitedType(ret);
       const inner = awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
@@ -873,8 +914,6 @@ export function createPromiseLowering(ctx) {
     const [first, second, ...rest] = node.arguments;
     if (rest.length || method === 'catch' && second) fail(node, `${method} takes too many arguments`);
     const callbacks = method === 'catch' ? [undefined, first] : [first, second];
-    const present = argument => argument && !(ts.isIdentifier(argument) && argument.text === 'undefined')
-      && argument.kind !== K.NullKeyword;
     // Every callback returns the value (or every one returns a promise, adopted).
     const adopt = callbacks.some(callback => present(callback) && adopts(plainFunction(callback, `a ${method} callback`))
       || present(callback) && isAsync(ctx.stripParens(callback)));

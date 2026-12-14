@@ -426,6 +426,171 @@ export function main(): string {
   assert.equal(success(run(executable, [])), expected);
 });
 
+test('Array subclass compound element/length writes, ++/--, and push/unshift spread match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', `
+class Nums extends Array<number> {
+  bump(i: number, delta: number): number {
+    this[i]! += delta;
+    this[i]!++;
+    return this[i]!;
+  }
+  shrink(): number {
+    return this.length--;
+  }
+  appendAll(xs: number[]): number {
+    return this.push(...xs);
+  }
+  prependAll(xs: number[]): number {
+    return this.unshift(...xs);
+  }
+}
+class Words extends Array<string> {}
+
+let recvCalls = 0;
+let idxCalls = 0;
+function getNums(xs: Nums): Nums { recvCalls++; return xs; }
+function getIdx(i: number): number { idxCalls++; return i; }
+function replaceFirst(xs: Nums): number { xs[0] = 100; return 5; }
+function popOne(xs: Nums): number { xs.pop(); return 1; }
+
+export function main(): string {
+  const out: string[] = [];
+
+  // 1. Compound arithmetic, exponentiation, bitwise element writes (statement & expression).
+  const a = new Nums();
+  a.push(10, 20, 3, 25, 12, 5, 16, 7);
+  a[0]! += 5;
+  a[1]! -= 4;
+  a[2]! *= 7;
+  a[3]! /= 5;
+  a[4]! %= 5;
+  a[5]! **= 3;
+  a[6]! >>= 2;
+  a[7]! <<= 1;
+  out.push(a.join(','));
+
+  const b = new Nums();
+  b.push(0b1101, 0b1010, 0b1100, -8);
+  b[0]! &= 0b1011;
+  b[1]! |= 0b0101;
+  b[2]! ^= 0b1010;
+  b[3]! >>>= 1;
+  out.push(b.join(','));
+
+  // Non-null assertion, ++/--, expression position, and out-of-bounds append semantics.
+  const c = new Nums();
+  c.push(1, 2, 3);
+  c[0]! += 10;
+  c[1]!++;
+  ++c[2]!;
+  const postInc = c[0]!++;
+  const preInc = ++c[1]!;
+  const postDec = c[2]!--;
+  const preDec = --c[0]!;
+  const exprAdd = (c[1]! += 4);
+  const exprAssign = (c[2] = 99);
+  c[c.length]! |= 7;
+  c[c.length]! += 1;
+  out.push([postInc, preInc, postDec, preDec, exprAdd, exprAssign].join(':') + ':' + c.join(','));
+
+  // RHS mutates the same element: JS reads old element before evaluating RHS.
+  const d = new Nums();
+  d.push(1);
+  d[0]! += replaceFirst(d);
+  out.push(d.join(','));
+
+  // 2. String Array subclass += (statement, expression, non-null assertion, append).
+  const w = new Words();
+  w.push('hi', 'n=');
+  w[0]! += '!';
+  w[0]! += '?';
+  w[1]! += 42;
+  const ws = (w[0]! += '_end');
+  w[w.length]! += '!';
+  out.push(ws + '|' + w.join(','));
+
+  // 3. Compound length writes and ++/-- on length.
+  const lenList = new Nums();
+  lenList.push(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+  lenList.length >>= 1;
+  const afterSub = (lenList.length -= 2);
+  lenList.length *= 0.5;
+  lenList.length += -1;
+  const oldLen = lenList.length--;
+  const newLen = --lenList.length;
+  out.push([afterSub, oldLen, newLen].join(':') + ':' + lenList.join(','));
+
+  const lenRhs = new Nums();
+  lenRhs.push(1, 2, 3, 4);
+  lenRhs.length -= popOne(lenRhs);
+  const setExpr = (lenRhs.length = 2);
+  out.push(setExpr + ':' + lenRhs.join(','));
+
+  // 4. Single evaluation of receiver and index.
+  recvCalls = 0;
+  idxCalls = 0;
+  const s = new Nums();
+  s.push(10, 20, 30, 40);
+  getNums(s)[getIdx(1)]! += 5;
+  const sPost = getNums(s)[getIdx(2)]!++;
+  getNums(s).length -= 1;
+  const sLenPost = getNums(s).length--;
+  out.push([recvCalls, idxCalls, sPost, sLenPost].join(':') + ':' + s.join(','));
+
+  // 5. Methods on subclass via this.
+  const m = new Nums();
+  m.push(4, 5, 6);
+  const bumped = m.bump(1, 10);
+  const shrunk = m.shrink();
+  const pushedLen = m.appendAll([7, 8]);
+  const unshiftedLen = m.prependAll([1, 2]);
+  out.push([bumped, shrunk, pushedLen, unshiftedLen].join(':') + ':' + m.join(','));
+
+  // 6. Spread in push and unshift (plain array, Array subclass, self-spread, empty spread, expr & stmt, receiver once).
+  const p = new Nums();
+  p.push(1, 2);
+  const q = new Nums();
+  q.push(3, 4);
+  const l1 = p.push(...q, 5);
+  p.push(...[6, 7]);
+  p.push(...[]);
+  const l2 = p.push(99, ...p);
+  const u = new Nums();
+  u.push(10, 20);
+  const l3 = u.unshift(0, ...q, 9);
+  u.unshift(...[100]);
+  const l4 = u.unshift(...u);
+  const popSpread = new Nums();
+  popSpread.push(1, 2, 3);
+  popSpread.push(popSpread.pop()!, ...[4, 5]);
+  recvCalls = 0;
+  getNums(q).push(...[8, 9]);
+  const w2 = new Words();
+  w2.push('a');
+  w2.push(...['b', 'c']);
+  w2.unshift('start', ...w2);
+  out.push([String(l1), String(l2), p.join(','), String(l3), String(l4), u.join(','), popSpread.join(','),
+    String(recvCalls), q.join(','), w2.join(',')].join('|'));
+
+  return out.join('\\n');
+}
+`);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const expected = require(join(root, 'bundle.cjs')).main();
+  success(compile());
+  write('main.rs', [
+    'mod generated;',
+    'fn main() {',
+    '    println!("{}", String::from_utf16(&generated::main()).unwrap());',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])), expected);
+});
+
 test('classes fail closed where Rust would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const counter = 'class Counter { items: number[] = []; count = 0; add(n: number): void { this.items.push(n); } }\n';
@@ -448,6 +613,9 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     ['let seen = 0;\nclass A { static n = 0; static { seen++; A.n = 1; } }\nexport function f(): number { return A.n + seen; }', /a static initialization block may only use its class/u],
     ['class Oops { x = 1; }\nexport function f(): number { if (Math.abs(1) > 0) throw new Oops(); return 1; }', /only objects of classes extending Error can be thrown/u],
     ['class A { m(): number { return 1; } }\nexport function f(): number { const a = new A(); const g = a.m; return g(); }', /a method cannot be used as a value/u],
+    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l[0] ??= 2; return l[0]!; }', /\?\?= on an element of a L is unsupported/u],
+    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l.length ??= 0; return l.length; }', /\?\?= on the length of a L is unsupported/u],
+    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1, 2); l.splice(0, 1, ...[3, 4]); return l.length; }', /spread arguments are unsupported/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

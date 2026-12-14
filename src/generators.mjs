@@ -373,8 +373,8 @@ export function createGeneratorLowering(ctx) {
     if (node.asteriskToken) {
       const input = delegated(node, locals);
       const inner = generatorParts(input.type);
-      if (!inner || inner.returns === 'void') fail(node, 'the value of yield* of an iterator that returns nothing is unsupported');
-      value = { type: async && asyncCompletion(inner) || inner.returns, ir: { kind: 'yieldfrom', input: input.ir } };
+      const result = inner ? (async && asyncCompletion(inner) || inner.returns) : 'void';
+      value = { type: result === 'void' ? 'unit' : result, ir: { kind: 'yieldfrom', input: input.ir } };
     } else {
       if (sent === 'unit') {
         fail(node, 'the value of yield is unsupported where the generator type sends nothing (declare Generator<T, TReturn, TNext>)');
@@ -561,14 +561,46 @@ export function createGeneratorLowering(ctx) {
 
   // `(function* () { ... })()`: a generator made where it is written.
   function immediate(node, fnNode, locals) {
-    if (fnNode.name) {
-      const self = checker.getSymbolAtLocation(fnNode.name);
+    let recursive = false;
+    const selfSymbol = fnNode.name && checker.getSymbolAtLocation(fnNode.name);
+    if (selfSymbol) {
       (function scan(child) {
-        if (ts.isIdentifier(child) && child !== fnNode.name && ctx.referenced(child) === self) {
-          fail(child, 'a generator expression referencing its own name is unsupported');
+        if (recursive) return;
+        if (ts.isIdentifier(child) && child !== fnNode.name && ctx.referenced(child) === selfSymbol) {
+          recursive = true;
         }
         ts.forEachChild(child, scan);
       })(fnNode);
+    }
+    if (recursive) {
+      const fnType = ctx.valueType(checker.getTypeAtLocation(fnNode));
+      const selfType = fnType?.startsWith('fn<') && !fnType.slice(3, -1).includes('fn<')
+        ? 'func<' + fnType.slice(3) : undefined;
+      if (!selfType) fail(fnNode, 'unsupported generator function signature');
+      const selfName = `__tsr_gen_self${adapters++}`;
+      const inner = new Map(locals);
+      inner.set(selfSymbol, { name: selfName, type: selfType, mutable: false });
+      checkArguments(node);
+      const called = ctx.immediateCall(fnNode, node, inner);
+      let funcNode;
+      let cur = called.ir;
+      while (cur?.kind === 'bind') {
+        if (cur.value?.kind === 'func') { funcNode = cur.value; break; }
+        cur = cur.then;
+      }
+      if (!funcNode && cur?.kind === 'callfunc' && cur.callee?.kind === 'func') funcNode = cur.callee;
+      if (!funcNode || funcNode.value?.kind !== 'closure') {
+        fail(fnNode, 'a generator expression referencing its own name must be a plain closure');
+      }
+      funcNode.recursive = true;
+      funcNode.value.body.unshift({
+        kind: 'let',
+        name: selfName,
+        type: funcNode.type,
+        mutable: false,
+        value: { kind: 'funcself', type: funcNode.type },
+      });
+      return called;
     }
     if (fnNode.parameters.length || node.arguments.length) {
       checkArguments(node);
