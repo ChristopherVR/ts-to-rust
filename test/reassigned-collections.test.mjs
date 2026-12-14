@@ -38,10 +38,21 @@ test('collections assigned again match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['main', 'chosen']);
 });
 
+test('a closure sees the latest array assigned to a captured variable', async t => {
+  await compareStrings(t, `
+export function read(): string {
+  let a = [1];
+  const g = (): number => a.length;
+  const before = g();
+  a = [2, 3];
+  return before + '/' + g();
+}
+`, ['read']);
+});
+
 test('assigning a collection that something still refers to fails closed', async t => {
   await rejects(t, [
     ['an alias', 'export function f(): number { let a = [1]; const b = a; a = [2, 3]; return b.length; }', /alias/u],
-    ['a closure', 'export function f(): number { let a = [1]; const g = (): number => a.length; a = [2, 3]; return g(); }', /closure/u],
     ['a view', 'export function f(): number { let a = new Uint8Array(4); const w = a.subarray(1); a = new Uint8Array(2); return w.length; }', /view of a typed array/u],
   ]);
 });

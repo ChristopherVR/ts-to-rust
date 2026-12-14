@@ -144,6 +144,20 @@ test('SHA digests with module-level scratch buffers match node:crypto', t => {
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
 });
 
+test('fill changes the module typed array seen by other functions', async t => {
+  await compareStrings(t, `
+const T = new Uint32Array(2);
+function set(): void { T[0] = 1; }
+function read(): number { return T[0]!; }
+export function run(): string {
+  set();
+  const first = read();
+  T.fill(3);
+  return first + '/' + read() + '/' + T[1];
+}
+`, ['run']);
+});
+
 test('mutable module state fails closed where sharing or timing would differ', async t => {
   await rejects(t, [
     ['an exported let is a live binding', 'export let x = 1;\nexport function f(): number { x++; return x; }',
@@ -152,8 +166,6 @@ test('mutable module state fails closed where sharing or timing would differ', a
       + 'export function f(): number { g(); const c = T; return c[0]!; }', /can only be read by element or length/u],
     ['an initializer reaching state', 'let n = 0;\nfunction next(): number { n += 1; return n; }\n'
       + 'const A = [next()];\nexport function f(): number { return A[0]! + n; }', /module initializer that uses mutable module state/u],
-    ['in-place methods', 'const T = new Uint32Array(2);\nfunction g(): void { T[0] = 1; }\n'
-      + 'export function f(): number { g(); T.fill(3); return T[0]!; }', /changing module state in place with fill/u],
     ['iterating a collection a call changes', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
       + 'export function f(): number { log("a"); for (const e of events) log(e); return events.length; }', /surrounding statement may change/u],
     ['sorting a module collection', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'

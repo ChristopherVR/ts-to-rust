@@ -157,24 +157,50 @@ export function trace(): string {
   ], source);
 });
 
-test('keeping bytes JavaScript would share fails closed', async t => {
-  const prefix = `
+test('kept bytes share writes through locals, windows, DataViews and borrowed parameters', async t => {
+  await compareStrings(t, `
 class Keep {
   private chunks: Uint8Array[] = [];
   add(data: Uint8Array): void { this.chunks.push(data); }
   first(): number { return this.chunks[0]?.[0] ?? -1; }
 }
-`;
-  await rejects(t, [
-    ['a local used after it is kept', prefix + 'export function f(): number { const k = new Keep(); const b = new Uint8Array(2); k.add(b); b[0] = 1; return k.first(); }',
-      /keeps a copy/u],
-    ['a window of a local', prefix + 'export function f(): number { const k = new Keep(); const b = new Uint8Array(2); k.add(b.subarray(0, 1)); return k.first(); }',
-      /keeps a copy/u],
-    ['a view of a kept local used later', prefix + 'export function f(): number { const k = new Keep(); const b = new Uint8Array(2); const v = new DataView(b.buffer); k.add(b); v.setUint8(0, 1); return k.first(); }',
-      /keeps a copy/u],
-    ['an element of an iterated array', prefix + 'export function f(): number { const k = new Keep(); const list = [new Uint8Array(1)]; for (const c of list) k.add(c); return k.first(); }',
-      /keeps a copy/u],
-    ['a borrowed parameter passed on', prefix + 'export function f(b: Uint8Array): number { const k = new Keep(); k.add(b); return k.first(); }\nexport function g(): number { const b = new Uint8Array(1); const r = f(b); b[0] = 2; return r; }',
-      /keeps a copy/u],
-  ]);
+function borrow(b: Uint8Array): number {
+  const k = new Keep();
+  k.add(b);
+  return k.first();
+}
+export function kept(): string {
+  const k = new Keep();
+  const b = new Uint8Array(2);
+  k.add(b);
+  b[0] = 1;
+  return String(k.first());
+}
+export function windowed(): string {
+  const k = new Keep();
+  const b = new Uint8Array([3, 4]);
+  k.add(b.subarray(1, 2));
+  return String(k.first());
+}
+export function viewed(): string {
+  const k = new Keep();
+  const b = new Uint8Array(2);
+  const v = new DataView(b.buffer);
+  k.add(b);
+  v.setUint8(0, 9);
+  return String(k.first());
+}
+export function iterated(): string {
+  const k = new Keep();
+  const list = [new Uint8Array([5])];
+  for (const c of list) k.add(c);
+  return String(k.first());
+}
+export function forwarded(): string {
+  const b = new Uint8Array([7]);
+  const r = borrow(b);
+  b[0] = 2;
+  return String(r) + '/' + b[0];
+}
+`, ['kept', 'windowed', 'viewed', 'iterated', 'forwarded']);
 });
