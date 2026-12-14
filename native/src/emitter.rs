@@ -317,15 +317,20 @@ impl<'m> Emitter<'m> {
     pub(crate) fn compile(module: &'m Module) -> Result<String> {
         let mut globals = HashMap::new();
         let mut reexported_constants = HashSet::new();
+        let mut constant_aliases = HashMap::new();
         let mut has_exports = false;
         for item in &module.items {
             if let Item::Constant {
-                exported: true,
+                name,
+                exported,
                 value: Expr::Variable { name: original },
                 ..
             } = item
             {
-                reexported_constants.insert(original.as_str());
+                constant_aliases.insert(name.as_str(), original.as_str());
+                if *exported {
+                    reexported_constants.insert(original.as_str());
+                }
             }
             let (name, exported, global) = match item {
                 Item::Constant {
@@ -354,6 +359,14 @@ impl<'m> Emitter<'m> {
                 return invalid(format!("duplicate module binding: {name}"));
             }
             has_exports |= exported;
+        }
+        let mut pending: Vec<&str> = reexported_constants.iter().copied().collect();
+        while let Some(cur) = pending.pop() {
+            if let Some(&target) = constant_aliases.get(cur)
+                && reexported_constants.insert(target)
+            {
+                pending.push(target);
+            }
         }
         if !has_exports && !(module.typeonly && module.items.is_empty()) {
             return invalid("module has no exported item");
@@ -1048,10 +1061,16 @@ impl<'m> Emitter<'m> {
                         && *original_ty == *ty
                     {
                         let original = &self.emitted_globals[original.as_str()];
+                        let vis = if *exported {
+                            visibility(true)
+                        } else if self.reexported_constants.contains(name.as_str()) {
+                            "#[doc(hidden)]\npub "
+                        } else {
+                            ""
+                        };
                         writeln!(
                             self.output.borrow_mut(),
-                            "\n{}use self::{original} as {emitted};",
-                            visibility(*exported)
+                            "\n{vis}use self::{original} as {emitted};"
                         )
                         .expect("writing to a String cannot fail");
                     } else {
@@ -4175,8 +4194,14 @@ impl<'m> Emitter<'m> {
                             "let {emitted} = ::std::borrow::ToOwned::to_owned({emitted}); "
                         )
                         .expect("writing to a String cannot fail");
-                        // A borrowed object handle is owned as a handle (no `Deref`).
-                        let deref = if local.ty.is_class() { "" } else { "*" };
+                        // Only slice-backed values (`&[u8]`, `&[u16]`, `&[T]`) deref after `ToOwned`.
+                        let deref = if matches!(local.ty, Scalar::Bytes | Scalar::Text)
+                            || local.ty.element().is_some()
+                        {
+                            "*"
+                        } else {
+                            ""
+                        };
                         write!(inside, "let {emitted} = &{deref}{emitted}; ")
                             .expect("writing to a String cannot fail");
                     } else if local.ty.is_owned() {
@@ -5437,6 +5462,12 @@ impl<'m> Emitter<'m> {
             // A narrowed optional place (`x.as_ref().expect(..)`) is already a reference.
             if matches!(expression, Expr::Unwrap { .. }) {
                 return Ok(place);
+            }
+            if let Expr::Variable { name } = expression
+                && scope.get(name).is_none()
+                && matches!(self.globals.get(name.as_str()), Some(Global::Constant(_)))
+            {
+                return Ok(format!("&*{place}"));
             }
             return Ok(format!("&{place}"));
         }
@@ -6831,6 +6862,24 @@ impl<'m> Emitter<'m> {
                 (
                     *ty,
                     format!("self::__tsr_dict::Dict::<{element}>::from_entries({entries})"),
+                )
+            }
+            Expr::DictMerge { ty, parts } => {
+                let Some(element) = ty.dict_value() else {
+                    return invalid("dictionary spread requires a dictionary type");
+                };
+                if parts.is_empty() {
+                    return invalid("dictionary spread needs a source");
+                }
+                let sources = parts
+                    .iter()
+                    .map(|part| self.owned_value(part, scope)?.expect(*ty, "dictionary spread"))
+                    .collect::<Result<Vec<_>>>()?;
+                self.require_helpers(&["dict_merge"]);
+                let sources = sources.join(", ");
+                (
+                    *ty,
+                    format!("self::__tsr_dict::Dict::<{element}>::from_dicts([{sources}])"),
                 )
             }
             Expr::DictGet {
@@ -10518,6 +10567,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::ArrayLiteral { .. }
             | Expr::ArraySlice { .. }
             | Expr::DictLiteral { .. }
+            | Expr::DictMerge { .. }
             | Expr::DictKeys { .. }
             | Expr::Dyn { op: DynOp::Keys, .. }
             | Expr::DictValues { .. }

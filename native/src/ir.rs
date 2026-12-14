@@ -1288,6 +1288,12 @@ pub(crate) enum Expr {
         ty: Scalar,
         entries: Vec<DictEntry>,
     },
+    /// Ordered parts of a dictionary spread literal (`{ a: 1, ...other }`).
+    DictMerge {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        parts: Vec<Expr>,
+    },
     /// `dict[key]` / `dict.key`: the value, or `undefined` (None) for a missing key.
     DictGet {
         input: Box<Expr>,

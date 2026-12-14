@@ -532,3 +532,69 @@ test('fallible Record<K, Fn> tables, fresh Invoke/CallFunc collections, distinct
     }
   `, ['run']);
 });
+
+test('dict spreads, Object.freeze, method.bind, conditional capturing closures, push spread, ??=, weak-key data and record captures', async t => {
+  await compareStrings(t, `
+    import { REEXPORTED_ITEMS } from './mid';
+    interface Pt { x: number; y: number }
+    interface ShapeDef { name: string; tags: string[] }
+    const FROZEN = Object.freeze([1, 2, 3] as const);
+    const cache = new WeakMap<ShapeDef, number>();
+    const BASE_DEF: ShapeDef = { name: 'base', tags: ['a', 'b'] };
+    const UNUSED_STUB = 1;
+    void UNUSED_STUB;
+
+    class Builder {
+      private prefix: string;
+      constructor(prefix: string) { this.prefix = prefix; }
+      tag(n: number): string { return this.prefix + ':' + String(n); }
+    }
+    function buildList(fn: (b: Builder) => string[]): string[] {
+      return fn(new Builder('p'));
+    }
+    const BUILT = buildList((b) => {
+      const { tag } = { tag: b.tag.bind(b) };
+      return [tag(1), tag(2)];
+    });
+
+    function mergeDict(flag: boolean): Record<string, number> {
+      return { a: 1, ...(flag ? {} : { b: 2 }), c: 3 };
+    }
+    function makeScaler(center: Pt, scale: number): (p: Pt) => number {
+      const sx = scale !== 1 ? (v: number): number => (v - center.x) * scale : (v: number) => v - center.x;
+      return (p: Pt): number => sx(p.x) + (p.y - center.y);
+    }
+    function groupAndPush(items: string[]): string {
+      const buckets: string[][] = [];
+      for (let i = 0; i < items.length; i++) {
+        (buckets[i % 2] ??= []).push(items[i]!);
+      }
+      const flat: string[] = [];
+      for (const b of buckets) flat.push(...b);
+      return flat.join(',');
+    }
+    const LOWER_MAP: ReadonlyMap<string, string> = new Map(
+      ['Alpha', 'Beta'].map((s) => [s.toLowerCase(), s]),
+    );
+
+    export function run(): string {
+      cache.set(BASE_DEF, 99);
+      const d1 = mergeDict(true);
+      const d2 = mergeDict(false);
+      const scaler = makeScaler({ x: 10, y: 2 }, 3);
+      return [
+        String(FROZEN[0] + FROZEN[2]),
+        String(cache.get(BASE_DEF)),
+        BUILT.join('/'),
+        String(Object.keys(d1).length) + ':' + String(d2['b']),
+        String(scaler({ x: 14, y: 5 })),
+        groupAndPush(['x', 'y', 'z']),
+        LOWER_MAP.get('beta') ?? '',
+        REEXPORTED_ITEMS['k'] ?? '',
+      ].join('|');
+    }
+  `, ['run'], {
+    'leaf.ts': `export const LEAF_ITEMS: Record<string, string> = { k: 'ok' };`,
+    'mid.ts': `import { LEAF_ITEMS } from './leaf'; export const REEXPORTED_ITEMS = LEAF_ITEMS;`,
+  });
+});

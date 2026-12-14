@@ -966,7 +966,7 @@ impl<'a> Effects<'a> {
                     self.expression(&entry.value);
                 }
             }
-            Expr::MapMerge { parts, .. } => self.expressions(parts),
+            Expr::DictMerge { parts, .. } | Expr::MapMerge { parts, .. } => self.expressions(parts),
             Expr::MapLiteral { entries, .. } => {
                 for entry in entries {
                     self.expression(&entry.key);
@@ -1398,70 +1398,84 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
             effects.statements(body);
             effects.has_try
         }
-        _ => false,
+        Item::Constant { value, .. } | Item::Static { value, .. } => {
+            let mut effects = Effects::default();
+            effects.expression(value);
+            effects.has_try
+        }
     });
     // Per function: parameter names (by index) and closures bound to locals.
     let mut external_failures = HashSet::new();
     let mut params: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut locals: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
     for item in &module.items {
-        if let Item::Function {
-            name,
-            body,
-            params: declared,
-            ..
-        } = item
-        {
-            params.insert(
+        let (name, initial_expr, initial_body) = match item {
+            Item::Function {
                 name,
-                declared.iter().map(|param| param.name.as_str()).collect(),
-            );
-            for (index, parameter) in declared.iter().enumerate() {
-                if parameter.external_failure {
-                    external_failures.insert((name.as_str(), index));
-                    throws = true;
+                body,
+                params: declared,
+                ..
+            } => {
+                params.insert(
+                    name,
+                    declared.iter().map(|param| param.name.as_str()).collect(),
+                );
+                for (index, parameter) in declared.iter().enumerate() {
+                    if parameter.external_failure {
+                        external_failures.insert((name.as_str(), index));
+                        throws = true;
+                    }
+                }
+                (name.as_str(), None, Some(body.as_slice()))
+            }
+            Item::Constant { name, value, .. } | Item::Static { name, value, .. } => {
+                (name.as_str(), Some(value), None)
+            }
+        };
+        let mut pending: Vec<(Option<usize>, Option<&Expr>, Option<&[Stmt]>)> =
+            vec![(None, initial_expr, initial_body)];
+        while let Some((closure, expr, body)) = pending.pop() {
+            let mut effects = Effects {
+                range_errors: catches,
+                ..Effects::default()
+            };
+            if let Some(body) = body {
+                effects.statements(body);
+            } else if let Some(expr) = expr {
+                effects.expression(expr);
+            }
+            data_view |= effects.data_view;
+            throws |= effects.throws;
+            for (local, expr) in &effects.closures {
+                let address = std::ptr::from_ref(*expr) as usize;
+                if let Some(local) = local {
+                    locals.entry((name, local)).or_default().push(address);
+                }
+                if let Some(body) = nested_body(expr) {
+                    pending.push((Some(address), None, Some(body)));
                 }
             }
-            let mut pending = vec![(None, body.as_slice())];
-            while let Some((closure, body)) = pending.pop() {
-                let mut effects = Effects {
-                    range_errors: catches,
-                    ..Effects::default()
-                };
-                effects.statements(body);
-                data_view |= effects.data_view;
-                throws |= effects.throws;
-                for (local, expr) in &effects.closures {
-                    let address = std::ptr::from_ref(*expr) as usize;
-                    if let Some(local) = local {
-                        locals.entry((name, local)).or_default().push(address);
-                    }
-                    if let Some(body) = nested_body(expr) {
-                        pending.push((Some(address), body));
-                    }
-                }
-                for block in effects.tries {
-                    nodes.push(Node {
-                        owner: name,
-                        closure,
-                        block: Some(block.address),
-                        fatal: block.fatal,
-                        calls: block.calls,
-                        invoked: chained(block.invoked, &block.chains),
-                        passed: Vec::new(),
-                    });
-                }
-                let invoked = chained(effects.invoked, &effects.chains);
+            for block in effects.tries {
                 nodes.push(Node {
                     owner: name,
                     closure,
-                    block: None,
-                    fatal: effects.fatal,
-                    calls: effects.calls,
-                    invoked,
-                    passed: effects.passed,
+                    block: Some(block.address),
+                    fatal: block.fatal,
+                    calls: block.calls,
+                    invoked: chained(block.invoked, &block.chains),
+                    passed: Vec::new(),
                 });
             }
+            let invoked = chained(effects.invoked, &effects.chains);
+            nodes.push(Node {
+                owner: name,
+                closure,
+                block: None,
+                fatal: effects.fatal,
+                calls: effects.calls,
+                invoked,
+                passed: effects.passed,
+            });
         }
     }
     let mut fallible = Fallible {

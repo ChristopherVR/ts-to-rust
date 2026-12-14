@@ -180,6 +180,22 @@ pub mod __tsr_dict {
         }
 
         // @end-helper
+        // @helper dict_merge
+        /// Consume spread dictionary parts in order; later duplicates replace in place.
+        pub fn from_dicts(sources: impl IntoIterator<Item = Self>) -> Self {
+            let mut dict = Self::from_entries(Vec::new());
+            for source in sources {
+                for (index, value) in source.ints {
+                    dict.ints.insert(index, value);
+                }
+                for (key, value) in source.entries {
+                    dict.set(key, value);
+                }
+            }
+            dict
+        }
+
+        // @end-helper
         // @helper dict_values
         pub fn values(&self) -> Vec<T> {
             self.ints
