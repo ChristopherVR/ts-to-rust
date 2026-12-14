@@ -2178,10 +2178,9 @@ export function createHost(ctx) {
     return [{ kind: 'hostupdate', op: 'getRandomValues', name: target.local.name, args: [crypto] }];
   }
 
-  // `console.log(...)` (also `info` and `debug`) or `console.error(...)` (also `warn`) as a
-  // statement, of a first string and further strings or `undefined`: one line, as Node.js's
-  // `util.format` writes it (see native/src/host/console.rs).
-  const CONSOLE = { log: 'log', info: 'log', debug: 'log', error: 'error', warn: 'error' };
+  // Keep the primitive argument types until util.format interprets the first
+  // argument. An array in this IR represents a spread, never an inspected array.
+  const CONSOLE = { log: 'log', info: 'log', debug: 'log', error: 'error', warn: 'error', assert: 'assert' };
   function statement(node, locals) {
     node = strip(node);
     if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
@@ -2191,17 +2190,31 @@ export function createHost(ctx) {
         || !libraryDeclared(checker.getSymbolAtLocation(owner))) return undefined;
     const function_ = Object.hasOwn(CONSOLE, target.name.text) && CONSOLE[target.name.text];
     if (!function_) fail(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
-    if (!node.arguments.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'console output takes a first string and no spread arguments');
-    const args = node.arguments.map((arg, index) => {
-      const value = ctx.expression(strip(arg), locals);
-      if (index === 0) {
-        if (value.type !== 'text') fail(arg, 'console output needs a string first argument');
-        return value.ir;
+    const args = [];
+    const inputs = [...node.arguments];
+    if (function_ === 'assert') {
+      const test = inputs.shift();
+      if (test && ts.isSpreadElement(test)) fail(test, 'console.assert requires a separate condition before a spread');
+      args.push(test ? ctx.condition(test, locals).ir : { kind: 'literal', type: 'bool', value: 'false' });
+    }
+    for (const arg of inputs) {
+      if (ts.isSpreadElement(arg)) {
+        const value = ctx.readShared(ctx.expression(arg.expression, locals), arg.expression);
+        if (value.type === 'text') args.push({ kind: 'textop', op: 'codepoints', input: value.ir });
+        else if (['array<text>', 'array<f64>', 'array<bool>'].includes(value.type)) args.push(value.ir);
+        else fail(arg, 'console spread requires a string or an array of strings, numbers or booleans');
+        continue;
       }
-      if (value.type === 'text' || value.type === 'optionaltext') return value.ir;
-      if (value.type === 'undefined') return ctx.coerce(value, 'optionaltext', arg);
-      fail(arg, 'console output supports strings and undefined; convert other values with String()');
-    });
+      const value = ctx.expression(strip(arg), locals);
+      const optional = { optionaltext: 'text', optionalnumber: 'f64', 'optional<bool>': 'bool', undefined: 'text', nullunit: 'text' };
+      if (Object.hasOwn(optional, value.type)) {
+        args.push(ctx.coerce(value, `nullish<${optional[value.type]}>`, arg));
+      } else if (['text', 'f64', 'bool', 'nullish<text>', 'nullish<f64>', 'nullish<bool>'].includes(value.type)) {
+        args.push(value.ir);
+      } else {
+        fail(arg, 'console output supports strings, numbers, booleans, null and undefined');
+      }
+    }
     return [{ kind: 'expr', value: { kind: 'host', op: 'console.' + function_, args } }];
   }
 

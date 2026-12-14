@@ -7154,7 +7154,7 @@ function createHost(ctx) {
     const crypto = lower(node.expression.expression, locals, "host<crypto>", "the crypto object");
     return [{ kind: "hostupdate", op: "getRandomValues", name: target.local.name, args: [crypto] }];
   }
-  const CONSOLE = { log: "log", info: "log", debug: "log", error: "error", warn: "error" };
+  const CONSOLE = { log: "log", info: "log", debug: "log", error: "error", warn: "error", assert: "assert" };
   function statement(node, locals) {
     node = strip3(node);
     if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
@@ -7163,17 +7163,31 @@ function createHost(ctx) {
     if (target.questionDotToken || !typescript_default.isIdentifier(owner) || owner.text !== "console" || !libraryDeclared(checker.getSymbolAtLocation(owner))) return void 0;
     const function_ = Object.hasOwn(CONSOLE, target.name.text) && CONSOLE[target.name.text];
     if (!function_) fail3(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
-    if (!node.arguments.length || node.arguments.some(typescript_default.isSpreadElement)) fail3(node, "console output takes a first string and no spread arguments");
-    const args = node.arguments.map((arg, index) => {
-      const value = ctx.expression(strip3(arg), locals);
-      if (index === 0) {
-        if (value.type !== "text") fail3(arg, "console output needs a string first argument");
-        return value.ir;
+    const args = [];
+    const inputs = [...node.arguments];
+    if (function_ === "assert") {
+      const test = inputs.shift();
+      if (test && typescript_default.isSpreadElement(test)) fail3(test, "console.assert requires a separate condition before a spread");
+      args.push(test ? ctx.condition(test, locals).ir : { kind: "literal", type: "bool", value: "false" });
+    }
+    for (const arg of inputs) {
+      if (typescript_default.isSpreadElement(arg)) {
+        const value2 = ctx.readShared(ctx.expression(arg.expression, locals), arg.expression);
+        if (value2.type === "text") args.push({ kind: "textop", op: "codepoints", input: value2.ir });
+        else if (["array<text>", "array<f64>", "array<bool>"].includes(value2.type)) args.push(value2.ir);
+        else fail3(arg, "console spread requires a string or an array of strings, numbers or booleans");
+        continue;
       }
-      if (value.type === "text" || value.type === "optionaltext") return value.ir;
-      if (value.type === "undefined") return ctx.coerce(value, "optionaltext", arg);
-      fail3(arg, "console output supports strings and undefined; convert other values with String()");
-    });
+      const value = ctx.expression(strip3(arg), locals);
+      const optional = { optionaltext: "text", optionalnumber: "f64", "optional<bool>": "bool", undefined: "text", nullunit: "text" };
+      if (Object.hasOwn(optional, value.type)) {
+        args.push(ctx.coerce(value, `nullish<${optional[value.type]}>`, arg));
+      } else if (["text", "f64", "bool", "nullish<text>", "nullish<f64>", "nullish<bool>"].includes(value.type)) {
+        args.push(value.ir);
+      } else {
+        fail3(arg, "console output supports strings, numbers, booleans, null and undefined");
+      }
+    }
     return [{ kind: "expr", value: { kind: "host", op: "console." + function_, args } }];
   }
   function domException(node, locals) {

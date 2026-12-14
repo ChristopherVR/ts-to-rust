@@ -47,6 +47,7 @@ class Counter {
 
 export async function ticks(): Promise<string> {
   const counter = new Counter();
+  console.log('start %i %j', counter.count, false, ...['ready', 'now']);
   const cancelled = setTimeout(() => console.log('never'), 3);
   clearTimeout(cancelled);
   await new Promise<void>(resolve => {

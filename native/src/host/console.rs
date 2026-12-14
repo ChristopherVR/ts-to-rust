@@ -1,4 +1,4 @@
-/// `console.log` and `console.error` of strings and `undefined`, embedded in generated code that
+/// Console output of primitive values, embedded in generated code that
 /// uses them (see docs/language/host-apis.md).
 ///
 /// The line is Node.js's `util.format` of the arguments: with more than one argument, the
@@ -111,21 +111,77 @@ pub mod __tsr_host_console {
         out.push(quote);
     }
 
-    /// An argument shown by `util.inspect` (a string not quoted where `util.format` joins it).
-    fn shown(out: &mut Vec<u16>, value: Option<&[u16]>, quoted: bool) {
+    pub enum Arg {
+        Text(Vec<u16>),
+        Number(f64),
+        Bool(bool),
+        Null,
+        Undefined,
+    }
+
+    pub fn nullable<T>(value: Option<Option<T>>, wrap: fn(T) -> Arg) -> Arg {
         match value {
-            Some(text) if quoted => inspect_text(out, text),
-            Some(text) => out.extend_from_slice(text),
-            None => push(out, "undefined"),
+            Some(Some(value)) => wrap(value),
+            Some(None) => Arg::Null,
+            None => Arg::Undefined,
+        }
+    }
+
+    /// An argument shown by `util.inspect` (a string not quoted where `util.format` joins it).
+    fn shown(out: &mut Vec<u16>, value: &Arg, quoted: bool) {
+        match value {
+            Arg::Text(text) if quoted => inspect_text(out, text),
+            Arg::Text(text) => out.extend_from_slice(text),
+            Arg::Number(n) => number(out, *n),
+            Arg::Bool(b) => push(out, if *b { "true" } else { "false" }),
+            Arg::Null => push(out, "null"),
+            Arg::Undefined => push(out, "undefined"),
+        }
+    }
+
+    fn numeric(value: &Arg, specifier: u16) -> f64 {
+        if specifier == 100 {
+            return match value {
+                Arg::Text(text) => super::__tsr_text_ops::to_number(text),
+                Arg::Number(n) => *n,
+                Arg::Bool(b) => f64::from(*b),
+                Arg::Null => 0.0,
+                Arg::Undefined => f64::NAN,
+            };
+        }
+        // parseInt and parseFloat convert numbers to strings first. This
+        // removes the sign of -0 and may produce exponential notation.
+        let digits;
+        let text = match value {
+            Arg::Text(text) => text,
+            Arg::Number(n) => {
+                digits = super::__tsr_int_ops::number_text(*n);
+                &digits
+            }
+            _ => return f64::NAN,
+        };
+        if specifier == 105 {
+            super::__tsr_text_ops::parse_int(text, 0.0)
+        } else {
+            super::__tsr_text_ops::parse_float(text)
         }
     }
 
     /// `util.format(first, ...rest)`.
-    pub fn format(first: &[u16], rest: &[Option<Vec<u16>>]) -> Vec<u16> {
+    fn format(args: &[Arg]) -> Vec<u16> {
+        let mut out = Vec::new();
+        let Some((Arg::Text(first), rest)) = args.split_first() else {
+            for (index, value) in args.iter().enumerate() {
+                if index > 0 {
+                    out.push(32);
+                }
+                shown(&mut out, value, false);
+            }
+            return out;
+        };
         if rest.is_empty() {
             return first.to_vec();
         }
-        let mut out = Vec::new();
         let mut used = 0;
         let mut last = 0;
         let mut index = 0;
@@ -135,37 +191,21 @@ pub mod __tsr_host_console {
                 let next = first[index];
                 if used < rest.len() {
                     let mut text = Vec::new();
-                    let value = rest[used].as_deref();
+                    let value = &rest[used];
                     match next {
                         // 's'
                         115 => shown(&mut text, value, false),
                         // 'j': JSON.stringify (`undefined` gives undefined, shown as such)
                         106 => match value {
-                            Some(value) => super::__tsr_text_ops::json_quote(&mut text, value),
-                            None => push(&mut text, "undefined"),
+                            Arg::Text(value) => super::__tsr_text_ops::json_quote(&mut text, value),
+                            Arg::Number(n) if !n.is_finite() => push(&mut text, "null"),
+                            Arg::Number(n) => text.extend(super::__tsr_int_ops::number_text(*n)),
+                            _ => shown(&mut text, value, false),
                         },
-                        // 'd': Number(value)
-                        100 => number(
-                            &mut text,
-                            value.map_or(f64::NAN, super::__tsr_text_ops::to_number),
-                        ),
+                        // 'd', 'i', 'f'
+                        100 | 105 | 102 => number(&mut text, numeric(value, next)),
                         // 'O', 'o'
                         79 | 111 => shown(&mut text, value, true),
-                        // 'i': parseInt(value)
-                        105 => number(
-                            &mut text,
-                            super::__tsr_text_ops::parse_int(
-                                value.unwrap_or(&[117, 110, 100, 101, 102, 105, 110, 101, 100]),
-                                0.0,
-                            ),
-                        ),
-                        // 'f': parseFloat(value)
-                        102 => number(
-                            &mut text,
-                            super::__tsr_text_ops::parse_float(
-                                value.unwrap_or(&[117, 110, 100, 101, 102, 105, 110, 101, 100]),
-                            ),
-                        ),
                         // 'c': CSS, not shown
                         99 => {}
                         // '%'
@@ -193,7 +233,6 @@ pub mod __tsr_host_console {
             }
             index += 1;
         }
-        let mut values = rest[used..].iter().map(Option::as_deref);
         if last != 0 {
             if last < first.len() {
                 out.extend_from_slice(&first[last..]);
@@ -201,7 +240,7 @@ pub mod __tsr_host_console {
         } else {
             out.extend_from_slice(first);
         }
-        for value in values.by_ref() {
+        for value in &rest[used..] {
             out.push(32);
             shown(&mut out, value, false);
         }
@@ -215,25 +254,42 @@ pub mod __tsr_host_console {
     }
 
     /// `console.log(...)`: a line on standard output.
-    pub fn log(first: &[u16], rest: &[Option<Vec<u16>>]) {
+    pub fn log(args: &[Arg]) {
         // `wasm32` has no standard output: the line goes to the host console.
         #[cfg(target_arch = "wasm32")]
-        super::__tsr_js::write_line(&line(format(first, rest)), false);
+        super::__tsr_js::write_line(&line(format(args)), false);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut stdout = ::std::io::stdout().lock();
-            let _ = stdout.write_all(&line(format(first, rest)));
+            let _ = stdout.write_all(&line(format(args)));
             let _ = stdout.flush();
         }
     }
 
     /// `console.error(...)`: a line on standard error.
-    pub fn error(first: &[u16], rest: &[Option<Vec<u16>>]) {
+    pub fn error(args: &[Arg]) {
+        write_error(format(args));
+    }
+
+    pub fn assert(condition: bool, args: &[Arg]) {
+        if condition {
+            return;
+        }
+        let mut text = Vec::new();
+        push(&mut text, "Assertion failed");
+        match args.first() {
+            Some(Arg::Text(_)) => push(&mut text, ": "),
+            Some(_) => text.push(32),
+            None => {}
+        }
+        text.extend(format(args));
+        write_error(text);
+    }
+
+    fn write_error(text: Vec<u16>) {
         #[cfg(target_arch = "wasm32")]
-        super::__tsr_js::write_line(&line(format(first, rest)), true);
+        super::__tsr_js::write_line(&line(text), true);
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = ::std::io::stderr()
-            .lock()
-            .write_all(&line(format(first, rest)));
+        let _ = ::std::io::stderr().lock().write_all(&line(text));
     }
 }

@@ -142,13 +142,16 @@ export async function matchesNode(t, source, expected) {
     platform: 'node', format: 'cjs', logLevel: 'silent' });
   const exports = Object.keys(createRequire(join(space.root, 'entry.ts'))('./bundle.cjs'));
   space.write('show.cjs', SHOW_JS(exports));
-  const node = success(run(process.execPath, ['show.cjs'], { cwd: space.root }));
+  const nodeRun = run(process.execPath, ['show.cjs'], { cwd: space.root });
+  const node = success(nodeRun);
   success(space.compile());
   // Both run in the workspace, so they see the same current directory.
-  const rust = success(runRust(space.read('generated.rs'), dependencies(space), exports, space.root));
+  const rustRun = runRust(space.read('generated.rs'), dependencies(space), exports, space.root);
+  const rust = success(rustRun);
   assert.equal(rust, node);
   if (expected) assert.equal(rust.replace(/\r\n/gu, '\n'), expected);
-  return { space, lines: rust.replace(/\r\n/gu, '\n').trim().split('\n') };
+  return { space, lines: rust.replace(/\r\n/gu, '\n').trim().split('\n'),
+    stderr: rustRun.stderr, nodeStderr: nodeRun.stderr };
 }
 
 // `matchesNode` with the programs run once for each of `envs` (environment variables such as

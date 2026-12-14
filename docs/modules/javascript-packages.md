@@ -517,9 +517,8 @@ Class discriminants and calls (the DOM's `nodeType`):
   temporary; a value set into an optional `T | null` field is set; `c ? {} : undefined` takes
   the type its context declares; a method of a compiled class read as a truth value
   (`impl && impl.createDocumentType`) is true.
-- `console.log` (`info`, `debug`) and `console.error` (`warn`) of a first string and further
-  strings or `undefined` write the line Node.js's `util.format` makes: the `%s %d %i %f %j %o %O
-  %c %%` specifiers of the first string, and `util.inspect`'s quoting of strings for `%o`/`%O`.
+- [Console output](../language/host-apis.md#console) supports strings, numbers, booleans,
+  `null` and `undefined`, including format specifiers and spread arguments.
 - `s.substr(start, length)` (Annex B); `s.replace('literal', 'replacement')`, whose `$`
   patterns mean what they mean for a string pattern.
 - `(x = value)` as a value, of a local that is not a number, collection or function (`_copy(map,

@@ -3351,13 +3351,22 @@ impl Emitter<'_> {
         ))
     }
 
-    /// `console.log` or `console.error` of a string and further strings or `undefined`.
+    /// Preserve primitive argument types for the console formatter. Spreads
+    /// snapshot their elements before subsequent arguments can change them.
     fn console(&self, function: &str, args: &[Expr], scope: &Scopes) -> Result<(Scalar, String)> {
-        if !matches!(function, "log" | "error") {
+        if !matches!(function, "log" | "error" | "assert") {
             return invalid(format!("unknown console function {function}"));
         }
-        let Some((first, rest)) = args.split_first() else {
-            return invalid("console output takes a first string");
+        let (condition, args) = if function == "assert" {
+            let Some((test, rest)) = args.split_first() else {
+                return invalid("console.assert needs a condition");
+            };
+            let test = self
+                .expression(test, scope)?
+                .expect(Scalar::Bool, "console.assert condition")?;
+            (format!("{test}, "), rest)
+        } else {
+            (String::new(), args)
         };
         self.host_module(CONSOLE)?;
         // The runtime formats with the program's own number and JSON conversions.
@@ -3377,23 +3386,56 @@ impl Emitter<'_> {
             "json_quote",
             "number_text",
         ]);
-        let first = self.host_argument(Param::Text, first, scope)?;
-        let optional = Scalar::optional(Scalar::Text).expect("an optional string");
         let mut values = Vec::new();
-        for arg in rest {
-            let value = self.owned_value(arg, scope)?;
-            values.push(if value.ty == Scalar::Text {
-                format!("::core::option::Option::Some({})", value.rust)
+        let mut spread = false;
+        for arg in args {
+            let ty = self.expression_type(arg, scope)?;
+            let element = ty.element();
+            let nullable = ty.defined().and_then(Scalar::defined);
+            let variant = match element.or(nullable).unwrap_or(ty) {
+                Scalar::Text => "Text",
+                Scalar::F64 => "Number",
+                Scalar::Bool => "Bool",
+                _ => return invalid("unsupported console argument"),
+            };
+            let wrap = format!("self::{CONSOLE}::Arg::{variant}");
+            let item = if let Some(element) = element {
+                spread = true;
+                let view = self.array_view(arg, scope)?;
+                let copy = if element == Scalar::Text {
+                    "cloned"
+                } else {
+                    "copied"
+                };
+                format!("({view}).iter().{copy}().map({wrap})")
             } else {
-                value.expect(optional, "console argument")?
-            });
+                let rust = self.owned_value(arg, scope)?.rust;
+                if nullable.is_some() {
+                    format!("self::{CONSOLE}::nullable({rust}, {wrap})")
+                } else {
+                    format!("{wrap}({rust})")
+                }
+            };
+            values.push((element.is_some(), item));
         }
+        let arguments = if spread {
+            let list = self.fresh_local_name("__tsr_console", scope);
+            let mut block = format!("{{ let mut {list} = ::std::vec::Vec::new(); ");
+            for (many, value) in values {
+                let op = if many { "extend" } else { "push" };
+                block.push_str(&format!("{list}.{op}({value}); "));
+            }
+            format!("&{block}{list} }}")
+        } else {
+            let items = values
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect::<Vec<_>>();
+            format!("&[{}]", items.join(", "))
+        };
         Ok((
             Scalar::Void,
-            format!(
-                "self::{CONSOLE}::{function}({first}, &[{}])",
-                values.join(", ")
-            ),
+            format!("self::{CONSOLE}::{function}({condition}{arguments})"),
         ))
     }
 

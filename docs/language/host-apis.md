@@ -252,9 +252,11 @@ The `node:fs/promises` functions run their work on a thread of their own and set
 
 ## `console`
 
-`console.log(...)`, `console.info(...)` and `console.debug(...)` write a line to standard output; `console.error(...)` and `console.warn(...)` to standard error. The first argument is a string and the others are strings or `undefined`. The line is what Node.js's `util.format` makes of them: with more than one argument, the first string's `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%c` and `%%` take the next arguments (`%o`/`%O` quote and escape a string as `util.inspect` does, splitting a long one after line breaks), and the remaining arguments follow, separated by spaces.
+`console.log(...)`, `console.info(...)` and `console.debug(...)` write a line to standard output. `console.error(...)` and `console.warn(...)` write to standard error. They accept strings, numbers, booleans, `null` and `undefined`, including optional and nullable values. An empty call writes a blank line. You can spread strings and arrays of strings, numbers or booleans.
 
-Fails at conversion: other `console` functions, spread arguments, and arguments of other types (convert them with `String(...)`, which for `-0` and objects differs from what `console` shows).
+When the first argument is a string, Node.js's `util.format` specifiers `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%c` and `%%` apply. Remaining arguments follow, separated by spaces. For example, `console.log('%s %j', -0, -0)` prints `-0 0`.
+
+`console.assert(condition, ...messages)` evaluates all arguments and writes an assertion message to standard error only when the condition is falsy. Pass the condition separately from any spreads. Other console methods and inspecting objects or arrays directly fail at conversion.
 
 ## Node.js paths: `node:path`
 

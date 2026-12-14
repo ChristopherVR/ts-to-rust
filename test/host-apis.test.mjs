@@ -117,6 +117,44 @@ export function main(): string {
 `);
 });
 
+test('console preserves primitive types, spreads and assertion arguments on both streams', async t => {
+  const { stderr, nodeStderr } = await matchesNode(t, `
+let calls = 0;
+function counted(): number { calls++; return calls; }
+function numberOrNull(yes: boolean): number | null { return yes ? -0 : null; }
+function optional(yes: boolean): boolean | undefined { return yes ? false : undefined; }
+function nullable(n: number): string | null | undefined {
+  if (n > 0) return 'text';
+  return n === 0 ? null : undefined;
+}
+export function main(): string {
+  console.log();
+  console.log(undefined, null, false, true, -0, 0, 1e22, NaN, Infinity, -Infinity);
+  console.info(false, '%s', 'literal');
+  console.log('%s %d %i %f %j %O %o', -0, -0, -0, -0, -0, -0, -0);
+  console.log('%s %d %i %f %j %O %o', true, false, true, false, true, false, true);
+  console.log('%s %d %i %f %j %O %o', null, null, null, null, null, null, null);
+  console.log('%i %i %f %d %j %j', 1e22, 1e-7, -2.5, '0x2a', NaN, -Infinity);
+  console.log(numberOrNull(false), optional(false), optional(true), numberOrNull(true));
+  console.log(nullable(1), nullable(0), nullable(-1));
+  const values = [1, 2, 3];
+  const empty: string[] = [];
+  console.log(...empty);
+  console.log(...['%d %s %j'], ...values, ...[true, false], ...'𠮷a');
+  console.debug(counted(), ...[counted(), counted()], counted());
+  console.assert(true, 'skipped %s', counted());
+  console.assert(false, 'number %d', counted());
+  console.assert(false, false, 123);
+  console.assert(false, ...empty);
+  console.assert();
+  console.warn('count %i', calls);
+  console.error(null);
+  return String(calls);
+}
+`);
+  assert.equal(stderr, nodeStderr);
+});
+
 test('structuredClone copies clonable values exactly', async t => {
   await matchesNode(t, `
 interface Point { readonly x: number; readonly y: number; readonly tags: readonly string[] }
@@ -470,6 +508,10 @@ export async function office(): Promise<string> {
 
 test('unsupported host API forms fail closed', async t => {
   await rejects(t, [
+    ['console object inspection', 'export function f(): void { console.log({ name: "x" }); }',
+      /console output supports strings/u],
+    ['console object spread', 'export function f(): void { console.log(...[{ name: "x" }]); }',
+      /console spread requires/u],
     ['AES-GCM', `export async function f(k: CryptoKey): Promise<number> {
   return (await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, new Uint8Array(1))).byteLength;
 }`, /AES-GCM algorithm is not supported by the host layer/u],
