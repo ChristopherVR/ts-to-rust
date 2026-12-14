@@ -539,24 +539,27 @@ impl Emitter<'_> {
             scope.enter();
             let outcome_text = (|| {
                 let caught = self.bind_caught(handler, scope)?;
+                let binding = if handler.body.is_empty() || leaves && caught.is_none() {
+                    "_"
+                } else {
+                    outcome.as_str()
+                };
                 let opening = if leaves {
                     // The block never completes: its outcome is always an error.
-                    let binding = if caught.is_some() {
-                        outcome.as_str()
-                    } else {
-                        "_"
-                    };
                     format!(
                         "let {binding}: ::core::result::Result<::core::convert::Infallible, {ERROR_TYPE}> = {label}: {{\n"
                     )
                 } else {
                     format!(
-                        "let {outcome}: ::core::result::Result<(), {ERROR_TYPE}> = {label}: {{\n"
+                        "let {binding}: ::core::result::Result<(), {ERROR_TYPE}> = {label}: {{\n"
                     )
                 };
                 self.output
                     .borrow_mut()
                     .insert_str(header, &format!("{}{opening}", "    ".repeat(depth)));
+                if handler.body.is_empty() {
+                    return Ok(());
+                }
                 match (&caught, leaves) {
                     (Some(caught), true) => {
                         self.line(depth, "{");

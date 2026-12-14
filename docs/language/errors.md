@@ -22,6 +22,7 @@ title: Errors and exceptions
 - Without `finally`, `return`, `break` and `continue` leave the block directly. With one, they record a completion, the `finally` block runs, and the completion is replayed after it, while a `return`, `throw`, `break` or `continue` in the `finally` block overrides it.
 - A function whose every failure is caught no longer returns `Result`: fallibility is computed per `try` block in the same fixpoint as functions and closures.
 - `try`/`catch`/`finally` work across `await` in async functions.
+- An empty `catch {}` discards the error. Changes made before the throw remain visible and execution continues after the handler.
 
 ### The catch binding
 

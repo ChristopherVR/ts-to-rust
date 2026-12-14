@@ -10,6 +10,26 @@ import { frontEnd } from './support/front-end.mjs';
 import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
+
+test('empty catch clauses discard errors and preserve earlier effects', async t => {
+  await compareStrings(t, `
+function check(fail: boolean): string {
+  if (fail) throw new Error('stop');
+  return 'ok';
+}
+export function run(): string {
+  let result = '';
+  for (const fail of [false, true]) {
+    try { result += 'a'; result += check(fail); result += 'b'; } catch {}
+    try { result += check(!fail); } catch (unused) {}
+    try { throw new Error('ignored'); } catch {}
+    result += '.';
+  }
+  return result;
+}
+`, ['run']);
+});
+
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
 
