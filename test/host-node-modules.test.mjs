@@ -158,13 +158,38 @@ export function roundtrip(): string {
 `);
 });
 
-test('node:path forms the layer does not provide fail at conversion', () => {
+test('node:path aliases retain their variant and respect local shadowing', async t => {
+  await matchesNode(t, `
+import path, { join as joinDefault } from 'node:path';
+import * as ns from 'node:path/posix';
+const paths = path;
+const windows = paths['win32'];
+const { join: combine, sep, delimiter, posix: other } = windows;
+const join = other.join;
+function local(join: string): string { return join; }
+export function aliases(): string {
+  const p = process.getBuiltinModule('node:path');
+  const q = p;
+  const f = q.join;
+  const copy = f;
+  const { dirname, basename: file } = ns;
+  const parse = windows['parse'];
+  const parts = parse(combine('C:/work', 'a.txt'));
+  return [sep, delimiter, join('one', 'two'), local('shadow'), combine('one', 'two'),
+    copy('a', 'b'), joinDefault('a', 'b'), dirname('/one/two.txt'), file('/one/two.txt'),
+    parts.dir, paths['posix']['sep'], windows.posix.win32['join']('one', 'two'),
+    q.sep, f?.('a', 'b'), String(paths?.posix?.join?.('a', 'b').length)].join('|');
+}
+`);
+});
+
+test('node:path forms the layer does not provide fail at conversion', t => {
   const failures = [
-    ["import path from 'node:path';\nexport function f(): number { const g = path.join; return g('a').length; }\n", 'path.join can only be called'],
-    ["import path from 'node:path';\nexport function f(): string { const p = path; return p.sep; }\n", 'a path module is not a value'],
+    ["import path from 'node:path';\nexport function f(): number { let g = path.join; g = path.resolve; return g('a').length; }\n", 'path.join can only be called'],
+    ["import path from 'node:path';\nexport function f(): string { const p = path; return JSON.stringify(p); }\n", 'a path module is not a value'],
   ];
   for (const [source, message] of failures) {
-    const space = workspace({ after() {} });
+    const space = workspace(t);
     space.write('entry.ts', source);
     const { status, stderr } = space.compile();
     assert.notEqual(status, 0, source);
@@ -346,7 +371,7 @@ export function status(): number {
 
 test('getBuiltinModule and process forms the layer cannot make exact fail at conversion', t => {
   const cases = [
-    ['export function f(): string { const p = process.getBuiltinModule("node:path"); const q = p; return q.sep; }', /not a value/u],
+    ['export function f(): string { const p = process.getBuiltinModule("node:path"); let q = p; return q.sep; }', /not a value/u],
     ['const z = process.getBuiltinModule("node:zlib"); export const n = 1;', /does not provide/u],
     ['export function f(name: "fs"): boolean { return process.getBuiltinModule(name).existsSync("x"); }', /name literal/u],
     ['export function f(): string { return JSON.stringify(process.versions); }', /read by name/u],

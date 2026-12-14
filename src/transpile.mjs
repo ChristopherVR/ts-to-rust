@@ -4207,7 +4207,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const links = [];
     for (let current = node; ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)
         || ts.isCallExpression(current) || ts.isNonNullExpression(current); current = current.expression) {
-      if (q(current)) links.push(current);
+      if (q(current) && !host.pathReference(current.expression)) links.push(current);
     }
     // `match.groups?.name` is a named capture read, lowered by itself, and so are the reads of
     // `match.indices?.[i]` and `match.indices?.groups?.name`: the chain starts after them.

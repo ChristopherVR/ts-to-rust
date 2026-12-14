@@ -269,7 +269,9 @@ Fails at conversion: other `console` functions, spread arguments, and arguments 
 | `sep`, `delimiter` | |
 | `path.posix`, `path.win32` | The variants. The default is `win32` on Windows and `posix` elsewhere, chosen when the program runs. |
 
-A path module object is not a value (`const p = path` fails at conversion), and a path function can only be called. Variant chains such as `path.posix.win32` select the last variant. `matchesGlob` fails at conversion.
+Path modules and functions can have local or module-level `const` aliases. For example, `const p = path.win32` and `const { join: combine, sep } = p` keep the Windows variant. Literal bracket access, optional calls and aliases of `process.getBuiltinModule('node:path')` work too. Variant chains such as `path.posix.win32` select the last variant.
+
+The compiler resolves these aliases statically. Use a separate declaration for each alias or destructuring pattern. Mutable aliases, exporting an alias, using the module as data, passing a path function as a callback and `matchesGlob` remain unsupported.
 
 ## URLs: `URL`, `URLSearchParams` and `node:url`
 

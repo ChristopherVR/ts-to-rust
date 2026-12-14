@@ -791,20 +791,32 @@ export function createHost(ctx) {
     return { variant: pathModuleVariant(specifier.text), imported };
   }
 
+  const pathAliases = new Map();
+  function pathKey(node) {
+    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    if (ts.isElementAccessExpression(node)) {
+      const key = strip(node.argumentExpression);
+      if (ts.isStringLiteralLike(key)) return key.text;
+    }
+    return undefined;
+  }
+  const pathVariant = key => key === 'posix' ? 0 : key === 'win32' ? 1 : undefined;
+
   // The variant of a path module object (`path`, `path.posix`, `win32`), if a node is one.
   function pathObject(node) {
     node = strip(node);
     const builtin = builtinModule(node);
     if (builtin !== undefined) return PATH_MODULES.has(builtin) ? pathModuleVariant(builtin) : undefined;
     if (ts.isIdentifier(node)) {
+      const alias = pathAliases.get(checker.getSymbolAtLocation(node));
+      if (alias) return alias.name ? undefined : alias.variant;
       const imported = pathImport(node);
       if (!imported) return undefined;
       if (imported.imported === 'default' || imported.imported === '*') return imported.variant;
-      return { posix: 0, win32: 1 }[imported.imported];
+      return pathVariant(imported.imported);
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && pathObject(node.expression) !== undefined) {
-      return { posix: 0, win32: 1 }[node.name.text];
-    }
+    const variant = pathVariant(pathKey(node));
+    if (variant !== undefined && pathObject(node.expression) !== undefined) return variant;
     return undefined;
   }
 
@@ -812,19 +824,51 @@ export function createHost(ctx) {
   function pathMember(node) {
     node = strip(node);
     if (ts.isIdentifier(node)) {
+      const alias = pathAliases.get(checker.getSymbolAtLocation(node));
+      if (alias) return alias.name ? alias : undefined;
       const imported = pathImport(node);
       if (imported && (PATH_FUNCTIONS.has(imported.imported) || PATH_CONSTANTS.has(imported.imported))) {
         return { variant: imported.variant, name: imported.imported };
       }
       return undefined;
     }
-    if (!ts.isPropertyAccessExpression(node)) return undefined;
+    const name = pathKey(node);
+    if (name === undefined) return undefined;
     const variant = pathObject(node.expression);
     if (variant === undefined) return undefined;
-    const name = node.name.text;
     if (PATH_FUNCTIONS.has(name) || PATH_CONSTANTS.has(name)) return { variant, name };
     if (name !== 'posix' && name !== 'win32') fail(node, `path.${name} is not supported by the host layer`);
     return undefined;
+  }
+
+  // Like imports, immutable path aliases carry only a variant and possibly a
+  // member name. Resolve by symbol so a nested declaration can shadow them.
+  function pathBinding(statement) {
+    const list = statement.declarationList;
+    if (!(list.flags & ts.NodeFlags.Const) || statement.modifiers?.some(m => m.kind === K.ExportKeyword)) return false;
+    const bindings = [];
+    for (const { name, initializer } of list.declarations) {
+      if (!initializer) return false;
+      const variant = pathObject(initializer);
+      if (ts.isIdentifier(name)) {
+        const ref = variant === undefined ? pathMember(initializer) : { variant };
+        if (!ref || PATH_CONSTANTS.has(ref.name)) return false;
+        bindings.push([name, ref]);
+      } else if (ts.isObjectBindingPattern(name) && variant !== undefined) {
+        for (const item of name.elements) {
+          const key = item.propertyName ?? item.name;
+          if (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer
+              || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return false;
+          const selected = pathVariant(key.text);
+          if (selected !== undefined) bindings.push([item.name, { variant: selected }]);
+          else if (PATH_FUNCTIONS.has(key.text) || PATH_CONSTANTS.has(key.text)) {
+            bindings.push([item.name, { variant, name: key.text }]);
+          } else fail(key, `path.${key.text} is not supported by the host layer`);
+        }
+      } else return false;
+    }
+    for (const [id, ref] of bindings) pathAliases.set(checker.getSymbolAtLocation(id), ref);
+    return true;
   }
 
   const bits = value => ({ kind: 'literal', type: 'f64', value: String(value) });
@@ -874,7 +918,6 @@ export function createHost(ctx) {
   function pathCall(node, { variant, name }, locals) {
     const args = node.arguments;
     const v = bits(variant);
-    if (node.questionDotToken) fail(node, 'optional calls of path functions are unsupported');
     if (name === 'join' || name === 'resolve') {
       return host(`path.${name}`, [v, ctx.arrayElements(args, 'array<text>', locals)], 'text');
     }
@@ -921,6 +964,12 @@ export function createHost(ctx) {
     fail(node, `path.${member.name} can only be called`);
   }
 
+  // Static path imports and aliases are always present. An optional chain
+  // through one must not try to materialize the module or function as a value.
+  function pathReference(node) {
+    return pathObject(node) !== undefined || PATH_FUNCTIONS.has(pathMember(node)?.name);
+  }
+
   // `process` (Node.js's global, from its declarations).
   function isProcess(node) {
     node = strip(node);
@@ -953,6 +1002,7 @@ export function createHost(ctx) {
   // Whether a variable statement binds modules from `process.getBuiltinModule` (it has no run-time
   // value: uses of its names are resolved as imports are).
   function moduleBinding(statement) {
+    if (pathBinding(statement)) return true;
     const bound = statement.declarationList.declarations.map(declaration => declaration.initializer
       && builtinCall(declaration.initializer) !== undefined);
     if (!bound.some(Boolean)) return false;
@@ -1594,7 +1644,7 @@ export function createHost(ctx) {
       const member = pathMember(node.expression);
       if (member && PATH_FUNCTIONS.has(member.name)) return pathCall(node, member, locals);
     }
-    if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+    if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const read = pathRead(node);
       if (read) return read;
       if (pathObject(node) !== undefined) fail(node, 'a path module is not a value in compiled code; call its functions');
@@ -2185,5 +2235,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

@@ -5848,37 +5848,76 @@ function createHost(ctx) {
     if (!specifier || !typescript_default.isStringLiteral(specifier) || !PATH_MODULES.has(specifier.text)) return void 0;
     return { variant: pathModuleVariant(specifier.text), imported };
   }
+  const pathAliases = /* @__PURE__ */ new Map();
+  function pathKey(node) {
+    if (typescript_default.isPropertyAccessExpression(node)) return node.name.text;
+    if (typescript_default.isElementAccessExpression(node)) {
+      const key = strip3(node.argumentExpression);
+      if (typescript_default.isStringLiteralLike(key)) return key.text;
+    }
+    return void 0;
+  }
+  const pathVariant = (key) => key === "posix" ? 0 : key === "win32" ? 1 : void 0;
   function pathObject(node) {
     node = strip3(node);
     const builtin = builtinModule(node);
     if (builtin !== void 0) return PATH_MODULES.has(builtin) ? pathModuleVariant(builtin) : void 0;
     if (typescript_default.isIdentifier(node)) {
+      const alias = pathAliases.get(checker.getSymbolAtLocation(node));
+      if (alias) return alias.name ? void 0 : alias.variant;
       const imported = pathImport(node);
       if (!imported) return void 0;
       if (imported.imported === "default" || imported.imported === "*") return imported.variant;
-      return { posix: 0, win32: 1 }[imported.imported];
+      return pathVariant(imported.imported);
     }
-    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && pathObject(node.expression) !== void 0) {
-      return { posix: 0, win32: 1 }[node.name.text];
-    }
+    const variant = pathVariant(pathKey(node));
+    if (variant !== void 0 && pathObject(node.expression) !== void 0) return variant;
     return void 0;
   }
   function pathMember(node) {
     node = strip3(node);
     if (typescript_default.isIdentifier(node)) {
+      const alias = pathAliases.get(checker.getSymbolAtLocation(node));
+      if (alias) return alias.name ? alias : void 0;
       const imported = pathImport(node);
       if (imported && (PATH_FUNCTIONS.has(imported.imported) || PATH_CONSTANTS.has(imported.imported))) {
         return { variant: imported.variant, name: imported.imported };
       }
       return void 0;
     }
-    if (!typescript_default.isPropertyAccessExpression(node)) return void 0;
+    const name = pathKey(node);
+    if (name === void 0) return void 0;
     const variant = pathObject(node.expression);
     if (variant === void 0) return void 0;
-    const name = node.name.text;
     if (PATH_FUNCTIONS.has(name) || PATH_CONSTANTS.has(name)) return { variant, name };
     if (name !== "posix" && name !== "win32") fail3(node, `path.${name} is not supported by the host layer`);
     return void 0;
+  }
+  function pathBinding(statement2) {
+    const list = statement2.declarationList;
+    if (!(list.flags & typescript_default.NodeFlags.Const) || statement2.modifiers?.some((m) => m.kind === K3.ExportKeyword)) return false;
+    const bindings = [];
+    for (const { name, initializer } of list.declarations) {
+      if (!initializer) return false;
+      const variant = pathObject(initializer);
+      if (typescript_default.isIdentifier(name)) {
+        const ref = variant === void 0 ? pathMember(initializer) : { variant };
+        if (!ref || PATH_CONSTANTS.has(ref.name)) return false;
+        bindings.push([name, ref]);
+      } else if (typescript_default.isObjectBindingPattern(name) && variant !== void 0) {
+        for (const item of name.elements) {
+          const key = item.propertyName ?? item.name;
+          if (!typescript_default.isIdentifier(item.name) || item.dotDotDotToken || item.initializer || !(typescript_default.isIdentifier(key) || typescript_default.isStringLiteralLike(key))) return false;
+          const selected = pathVariant(key.text);
+          if (selected !== void 0) bindings.push([item.name, { variant: selected }]);
+          else if (PATH_FUNCTIONS.has(key.text) || PATH_CONSTANTS.has(key.text)) {
+            bindings.push([item.name, { variant, name: key.text }]);
+          } else fail3(key, `path.${key.text} is not supported by the host layer`);
+        }
+      } else return false;
+    }
+    for (const [id, ref] of bindings) pathAliases.set(checker.getSymbolAtLocation(id), ref);
+    return true;
   }
   const bits = (value) => ({ kind: "literal", type: "f64", value: String(value) });
   let pathCount = 0;
@@ -5920,7 +5959,6 @@ function createHost(ctx) {
   function pathCall(node, { variant, name }, locals) {
     const args = node.arguments;
     const v = bits(variant);
-    if (node.questionDotToken) fail3(node, "optional calls of path functions are unsupported");
     if (name === "join" || name === "resolve") {
       return host(`path.${name}`, [v, ctx.arrayElements(args, "array<text>", locals)], "text");
     }
@@ -5963,6 +6001,9 @@ function createHost(ctx) {
     if (PATH_CONSTANTS.has(member.name)) return host(`path.${member.name}`, [bits(member.variant)], "text");
     fail3(node, `path.${member.name} can only be called`);
   }
+  function pathReference(node) {
+    return pathObject(node) !== void 0 || PATH_FUNCTIONS.has(pathMember(node)?.name);
+  }
   function isProcess(node) {
     node = strip3(node);
     if (!typescript_default.isIdentifier(node) || node.text !== "process") return false;
@@ -5987,6 +6028,7 @@ function createHost(ctx) {
     return builtinCall(declaration.initializer);
   }
   function moduleBinding(statement2) {
+    if (pathBinding(statement2)) return true;
     const bound = statement2.declarationList.declarations.map((declaration) => declaration.initializer && builtinCall(declaration.initializer) !== void 0);
     if (!bound.some(Boolean)) return false;
     const declarations2 = statement2.declarationList.declarations;
@@ -6584,7 +6626,7 @@ function createHost(ctx) {
       const member = pathMember(node.expression);
       if (member && PATH_FUNCTIONS.has(member.name)) return pathCall(node, member, locals);
     }
-    if (typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node)) {
+    if (typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) {
       const read = pathRead(node);
       if (read) return read;
       if (pathObject(node) !== void 0) fail3(node, "a path module is not a value in compiled code; call its functions");
@@ -7151,7 +7193,7 @@ function createHost(ctx) {
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()) || isDefaultLibrary(decl.getSourceFile()));
   };
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
 
 // src/infer.mjs
@@ -31665,7 +31707,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (hosted) return hosted;
     const links = [];
     for (let current = node; typescript_default.isPropertyAccessExpression(current) || typescript_default.isElementAccessExpression(current) || typescript_default.isCallExpression(current) || typescript_default.isNonNullExpression(current); current = current.expression) {
-      if (q(current)) links.push(current);
+      if (q(current) && !host.pathReference(current.expression)) links.push(current);
     }
     const indicesBase = (inner) => typescript_default.isPropertyAccessExpression(inner) && inner.name.text === "indices" && valueType(typeAt(inner.expression)) === "match";
     const itself = (candidate) => {
