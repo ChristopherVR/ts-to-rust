@@ -3,6 +3,8 @@
 // what compiled code supports, so anything else is a type error.
 
 interface Buffer extends Uint8Array<ArrayBuffer> {
+  equals(otherBuffer: Uint8Array): boolean;
+  compare(target: Uint8Array, targetStart?: number, targetEnd?: number, sourceStart?: number, sourceEnd?: number): number;
   swap16(): this;
   swap32(): this;
   swap64(): this;
@@ -77,6 +79,7 @@ interface Buffer extends Uint8Array<ArrayBuffer> {
   subarray(start?: number, end?: number): Buffer;
 }
 interface BufferConstructor {
+  compare(buf1: Uint8Array, buf2: Uint8Array): number;
   new (size: number): Buffer;
   new (input: string | ArrayLike<number>, encoding?: string): Buffer;
   new (input: ArrayBuffer, byteOffset?: number, length?: number): Buffer;

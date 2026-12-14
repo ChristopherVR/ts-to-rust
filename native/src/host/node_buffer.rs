@@ -289,6 +289,90 @@ pub mod __tsr_host_node_buffer {
         (buffer.0.end - buffer.0.start) as f64
     }
 
+    fn compare_views(
+        source: &View,
+        a: ::core::ops::Range<usize>,
+        target: &View,
+        b: ::core::ops::Range<usize>,
+    ) -> f64 {
+        // Lock a shared backing store once. Acquire distinct locks in address
+        // order so concurrent comparisons can read both views without copying.
+        let order = if Arc::ptr_eq(&source.data, &target.data) {
+            let bytes = data(source);
+            bytes[a].cmp(&bytes[b])
+        } else if Arc::as_ptr(&source.data) < Arc::as_ptr(&target.data) {
+            let left = data(source);
+            left[a].cmp(&data(target)[b])
+        } else {
+            let right = data(target);
+            data(source)[a].cmp(&right[b])
+        };
+        match order {
+            ::core::cmp::Ordering::Less => -1.0,
+            ::core::cmp::Ordering::Equal => 0.0,
+            ::core::cmp::Ordering::Greater => 1.0,
+        }
+    }
+
+    pub fn compare(source: Buffer, target: Buffer) -> f64 {
+        let (a, b) = (&source.0, &target.0);
+        compare_views(a, a.start..a.end, b, b.start..b.end)
+    }
+
+    fn comparison_range(
+        view: &View,
+        start: f64,
+        end: Option<f64>,
+        start_name: &str,
+        end_name: &str,
+    ) -> Result<::core::ops::Range<usize>, Error> {
+        if start.fract() != 0.0 {
+            return Err(range_error(start_name, start, "an integer"));
+        }
+        if !valid_size(start) {
+            return Err(range_error(start_name, start, SIZE_RANGE));
+        }
+        let len = view.end - view.start;
+        let end = end.unwrap_or(len as f64);
+        if end.fract() != 0.0 {
+            return Err(range_error(end_name, end, "an integer"));
+        }
+        if !(0.0..=len as f64).contains(&end) {
+            return Err(range_error(
+                end_name,
+                end,
+                &::std::format!(">= 0 && <= {len}"),
+            ));
+        }
+        // A start past the end denotes an empty slice.
+        Ok(view.start + start.min(end) as usize..view.start + end as usize)
+    }
+
+    pub fn compare_range(
+        source: Buffer,
+        target: Buffer,
+        target_start: f64,
+        target_end: Option<f64>,
+        source_start: f64,
+        source_end: Option<f64>,
+    ) -> Result<f64, Error> {
+        let b = comparison_range(
+            &target.0,
+            target_start,
+            target_end,
+            "targetStart",
+            "targetEnd",
+        )?;
+        let a = comparison_range(
+            &source.0,
+            source_start,
+            source_end,
+            "sourceStart",
+            "sourceEnd",
+        )?;
+        Ok(compare_views(&source.0, a, &target.0, b))
+    }
+
     fn index(view: &View, i: f64) -> Option<usize> {
         (i.fract() == 0.0 && i >= 0.0 && i < (view.end - view.start) as f64)
             .then(|| view.start + i as usize)

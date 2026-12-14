@@ -1941,6 +1941,31 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "buffer.compare",
+        NODE_BUFFER,
+        "compare",
+        None,
+        [Value(buffer), Value(buffer)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "buffer.compareRange",
+        NODE_BUFFER,
+        "compare_range",
+        None,
+        [
+            Value(buffer),
+            Value(buffer),
+            Number,
+            Value(optional_number),
+            Number,
+            Value(optional_number)
+        ],
+        Returns::Type(number),
+        true
+    ),
+    op!(
         "buffer.at",
         NODE_BUFFER,
         "at",

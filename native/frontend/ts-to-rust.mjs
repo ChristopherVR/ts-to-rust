@@ -6253,6 +6253,37 @@ function createHost(ctx) {
     if (bounds[1]) ir.end = bounds[1];
     return { type: input.type, ir };
   }
+  function captureView(ir, bind) {
+    if (ir.kind === "variable") return ir;
+    if (ir.kind === "bytesubarray") return { ...ir, input: captureView(ir.input, bind), args: ir.args.map(bind) };
+    if (ir.kind === "dataview") return { ...ir, input: captureView(ir.input, bind) };
+    if (ir.kind === "bytewindow") {
+      const window = { ...ir, input: captureView(ir.input, bind), offset: bind(ir.offset) };
+      if (ir.length) window.length = bind(ir.length);
+      return { ...window, length: bind({ kind: "bytelength", input: window }) };
+    }
+    if (ir.kind === "byteview") return { ...ir, input: captureView(ir.input, bind) };
+    return bind(ir);
+  }
+  function asBuffer(item, node, operation) {
+    const buffer = "host<buffer>";
+    const message = operation + " needs Buffers or Uint8Arrays";
+    const bytes = (source) => host("buffer.fromBytes", [{ kind: "typednew", type: "typed<u8>", source }], buffer).ir;
+    if (item.type === buffer) return item.ir;
+    if (item.type === "typed<u8>" || item.type === "bytes") return bytes(item.ir);
+    const members = ctx.unionOf(item.type);
+    if (!members?.includes(buffer) || members.length !== 2) fail3(node, message);
+    const other = members.find((type) => type !== buffer);
+    const get = (type) => ({ kind: "union", op: "get", type, value: item.ir });
+    const data = ctx.consumeShared({ type: other, ir: get(other) });
+    if (data.type !== "typed<u8>") fail3(node, message);
+    return {
+      kind: "conditional",
+      test: { kind: "union", op: "is", type: buffer, value: item.ir },
+      yes: get(buffer),
+      no: bytes(data.ir)
+    };
+  }
   function binaryParts(args, locals, options) {
     const buffer = options ? "host<blob>" : "host<buffer>";
     const buffers = "array<" + buffer + ">";
@@ -6265,54 +6296,30 @@ function createHost(ctx) {
       return { kind: "variable", name };
     };
     const bytes = (source) => host(
-      options ? "blob.fromBytes" : "buffer.fromBytes",
+      "blob.fromBytes",
       [{ kind: "typednew", type: "typed<u8>", source }],
       buffer
     ).ir;
-    const capture = (ir2) => {
-      if (ir2.kind === "variable") return ir2;
-      if (ir2.kind === "bytesubarray") return { ...ir2, input: capture(ir2.input), args: ir2.args.map(bind) };
-      if (ir2.kind === "dataview") return { ...ir2, input: capture(ir2.input) };
-      if (ir2.kind === "bytewindow") {
-        const window = { ...ir2, input: capture(ir2.input), offset: bind(ir2.offset) };
-        if (ir2.length) window.length = bind(ir2.length);
-        return { ...window, length: bind({ kind: "bytelength", input: window }) };
-      }
-      if (ir2.kind === "byteview") return { ...ir2, input: capture(ir2.input) };
-      return bind(ir2);
-    };
     const part = (value, node) => {
       const item = ctx.consumeShared(options ? ctx.blobBytes(value) : value);
+      if (!options) return asBuffer(item, node, "Buffer.concat");
       if (item.type === buffer) return item.ir;
       if (item.type === "typed<u8>" || item.type === "bytes") return bytes(item.ir);
       const members = ctx.unionOf(item.type);
-      if (options) {
-        if (item.type === "text") return host("blob.fromText", [item.ir, native], buffer).ir;
-        if (/^typed<[iuf]\d+>$/u.test(item.type)) return host("blob.fromTyped", [item.ir], buffer).ir;
-        if (item.type === "dataview" || item.type === "typed<view>") {
-          return host("blob.fromView", [ctx.coerce(item, "dataview", node)], buffer).ir;
-        }
-        if (item.type === "host<buffer>") return host("blob.fromBytes", [copyBuffer(item).ir], buffer).ir;
-        if (!members) fail3(node, "Blob parts must be strings, numeric typed arrays, DataViews, ArrayBuffers, Buffers or Blobs");
-        const variants = members.map((type) => part({ type, ir: { kind: "union", op: "get", type, value: item.ir } }, node));
-        return variants.reduceRight((no, yes, index) => ({
-          kind: "conditional",
-          yes,
-          no,
-          test: { kind: "union", op: "is", type: members[index], value: item.ir }
-        }));
+      if (item.type === "text") return host("blob.fromText", [item.ir, native], buffer).ir;
+      if (/^typed<[iuf]\d+>$/u.test(item.type)) return host("blob.fromTyped", [item.ir], buffer).ir;
+      if (item.type === "dataview" || item.type === "typed<view>") {
+        return host("blob.fromView", [ctx.coerce(item, "dataview", node)], buffer).ir;
       }
-      if (!members?.includes(buffer) || members.length !== 2) fail3(node, "Buffer.concat needs Buffers or Uint8Arrays");
-      const other = members.find((type) => type !== buffer);
-      const get = (type) => ({ kind: "union", op: "get", type, value: item.ir });
-      const data = ctx.consumeShared({ type: other, ir: get(other) });
-      if (data.type !== "typed<u8>") fail3(node, "Buffer.concat needs Buffers or Uint8Arrays");
-      return {
+      if (item.type === "host<buffer>") return host("blob.fromBytes", [copyBuffer(item).ir], buffer).ir;
+      if (!members) fail3(node, "Blob parts must be strings, numeric typed arrays, DataViews, ArrayBuffers, Buffers or Blobs");
+      const variants = members.map((type) => part({ type, ir: { kind: "union", op: "get", type, value: item.ir } }, node));
+      return variants.reduceRight((no, yes, index) => ({
         kind: "conditional",
-        test: { kind: "union", op: "is", type: buffer, value: item.ir },
-        yes: get(buffer),
-        no: bytes(data.ir)
-      };
+        yes,
+        no,
+        test: { kind: "union", op: "is", type: members[index], value: item.ir }
+      }));
     };
     const array = (node, spread) => {
       const value = ctx.expression(node, locals);
@@ -6352,7 +6359,7 @@ function createHost(ctx) {
         if (window) items.push(part(window, item));
         else {
           const value = ctx.expression(strip3(item), locals);
-          items.push(part({ type: value.type, ir: capture(value.ir) }, item));
+          items.push(part({ type: value.type, ir: captureView(value.ir, bind) }, item));
         }
       }
       values = parts.length === 1 ? parts[0] : parts.length ? { kind: "arrayconcat", type: buffers, parts } : { kind: "arrayliteral", type: buffers, items: [] };
@@ -6521,6 +6528,37 @@ function createHost(ctx) {
       fail3(arg, "unsupported Buffer argument of type " + value.type);
     };
     const encoding = (arg) => optional(arg, "text", textLiteral("utf8"));
+    if (method === "compare" && (constructor ? args.length === 2 : args.length >= 1 && args.length <= 5) || !constructor && method === "equals" && args.length === 1) {
+      const bindings = [];
+      const bind = (value) => {
+        const name = "__tsr_compare" + concatCount++;
+        bindings.push({ kind: "bind", name, value });
+        return { kind: "variable", name };
+      };
+      const operand = (arg) => {
+        const value = ctx.expression(strip3(arg), locals);
+        const ir = value.type === type ? bind(value.ir) : captureView(value.ir, bind);
+        return asBuffer(ctx.consumeShared({ type: value.type, ir }), arg, "Buffer." + method);
+      };
+      const inputs = constructor ? [operand(args[0]), operand(args[1])] : [operand(receiver), operand(args[0])];
+      const ranged = !constructor && args.length > 1;
+      if (ranged) {
+        const end2 = (arg) => arg ? ctx.coerce(ctx.expression(strip3(arg), locals), "optionalnumber", arg) : none("optionalnumber");
+        inputs.push(
+          bind(optional(args[1], "f64", bits(0))),
+          bind(end2(args[2])),
+          bind(optional(args[3], "f64", bits(0))),
+          bind(end2(args[4]))
+        );
+      }
+      const compared = host(ranged ? "buffer.compareRange" : "buffer.compare", inputs, "f64").ir;
+      const result = method === "equals" ? { kind: "binary", op: "===", left: compared, right: bits(0) } : compared;
+      return {
+        type: method === "equals" ? "bool" : "f64",
+        selectedCall: true,
+        ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result)
+      };
+    }
     if (constructor) {
       if (method === "alloc" && args.length >= 1 && args.length <= 3) {
         const size = lower(args[0], locals, "f64", "size");

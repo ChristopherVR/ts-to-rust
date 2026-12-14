@@ -116,6 +116,79 @@ test('Buffer swaps validate the entire view before changing any bytes', async t 
   `);
 });
 
+test('Buffer.compare and equals compare unsigned bytes across views and plain Uint8Arrays', async t => {
+  await matchesNode(t, `
+    import { Buffer as B } from 'node:buffer';
+    export function run(): string {
+      const all = B.from([99, 255, 1, 255, 1, 2]);
+      const left = all.subarray(1, 3);
+      const right = all.subarray(3);
+      const same = new Uint8Array([0, 255, 1, 0]).subarray(1, 3);
+      const short = new Uint8Array([255]);
+      const empty = B.alloc(0);
+      return [String(left.equals(same)), String(left.equals(right)), String(left.equals(left)),
+        String(left.equals(right.slice(0, 2))), String(left === right), String(left.compare(left)),
+        [B.compare(short, left), Buffer.compare(same, left), B.compare(right, same), B.compare(left, short),
+          B.compare(left, B.from([1])), B.compare(short, same), empty.compare(left), left.compare(empty),
+          empty.compare(empty), left.compare(right, 0, 2), right.compare(left, 0, 2, 0, 2),
+          all.compare(all, 3, 5, 1, 3), left.compare(right, 5), left.compare(right, 2, 1, 10, 1)].join(',')].join('/');
+    }
+  `);
+});
+
+test('Buffer.compare reads Uint8Array and union inputs after later arguments run', async t => {
+  await matchesNode(t, `
+    function update(data: Uint8Array): Buffer {
+      data[0] = 9;
+      return Buffer.from([9, 8]);
+    }
+    function start(data: Uint8Array): number { data[0] = 7; return 0; }
+    function check(value: Buffer | Uint8Array, reference: Buffer): string {
+      return String(Buffer.compare(value, reference)) + String(reference.equals(value));
+    }
+    export function run(): string {
+      const data = new Uint8Array([1, 8]);
+      const b = Buffer.from([7, 8]);
+      const first = Buffer.compare(data, update(data));
+      const second = b.compare(data, start(data), undefined, undefined, 2);
+      return [String(first), String(second), check(data, b), check(b, b), check(Buffer.from([7]), b)].join('/');
+    }
+  `);
+});
+
+test('Buffer.compare rejects arrays and non-byte typed arrays', t => {
+  const space = workspace(t);
+  for (const code of ['Buffer.compare([1], Buffer.alloc(1))', 'Buffer.alloc(2).compare(new Uint16Array(2))',
+    'Number(Buffer.alloc(1).equals(new ArrayBuffer(1)))']) {
+    space.write('entry.ts', `export function run(): number { return ${code}; }`);
+    const result = space.compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /TS2345/u);
+  }
+});
+
+test('Buffer.compare validates ranges after arguments run and reports Node errors', async t => {
+  await matchesNode(t, `
+    function check(a: number, b?: number, c?: number, d?: number): string {
+      const x = Buffer.from([5, 6, 7]);
+      const y = Buffer.from([8, 9]);
+      try { return String(x.compare(y, a, b, c, d)); }
+      catch (error) { return error instanceof Error ? error.name + '/' + error.message : 'bad'; }
+    }
+    let trace = '';
+    function mark(b: Buffer, n: number): number { trace += n; b[0] = 10; return n; }
+    export function run(): string {
+      const x = Buffer.from([1, 2]);
+      const y = Buffer.from([3, 4]);
+      const cmp = x.compare(y, mark(x, 0), mark(y, 2), mark(x, 0), mark(y, 2));
+      try { x.compare(y, mark(y, -1), mark(y, 5)); } catch { trace += '!'; }
+      return [trace, String(cmp), check(0), check(-1), check(1, 3), check(1, -1),
+        check(0, 2, -2), check(0, 2, 0, 4), check(0, 2, 3), check(1.5), check(Infinity),
+        check(NaN), check(2 ** 53), check(2 ** 32), check(0, undefined, 0, 1.5)].join('|');
+    }
+  `);
+});
+
 test('legacy Buffer calls and constructors copy bytes and validate numeric sizes', async t => {
   await matchesNode(t, `
     import { Buffer as B } from 'node:buffer';
