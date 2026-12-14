@@ -42,6 +42,19 @@ Objects keep JavaScript's own-property order: keys that are array indexes (`"0"`
 
 Arrays have JavaScript's holes: writing past the end (`list[9] = x`), growing `length` and `delete list[i]` leave holes, which read as `undefined` but are not own properties (`i in list` is false, `Object.keys` skips them). `JSON.stringify` writes a hole as `null` and `join` as an empty string; `indexOf`, `lastIndexOf`, `forEach`, `filter`, `some`, `every`, `reduce` and `flatMap` skip holes, while `includes`, `find`, `findIndex` and `for...of` read them as `undefined`; `slice` and `concat` keep them. Setting `length` truncates or extends the array; a length that is not a whole number below 2^32 throws `RangeError: Invalid array length`, and deleting `length` throws a `TypeError`. An array longer than 2^26 elements (which JavaScript would store sparsely) panics.
 
+## Spreads and holes in literals
+
+In a dynamic object literal, `{ ...source, key: value }` copies the source's own enumerable string and symbol properties before evaluating `value`. A later property can replace an earlier one without changing its position. Spreading `null` or `undefined` adds nothing. Arrays contribute present indexes only, and strings contribute one property per UTF-16 code unit. A spread copies an own `"__proto__"` key as data.
+
+In a dynamic array literal, an omitted element leaves a hole. Spreading an array reads each hole as `undefined` and creates a present element. Spreading a string iterates Unicode code points. Both kinds of spread are shallow, so nested dynamic objects keep their identity.
+
+```ts
+const source: unknown[] = [, 'x'];
+const array: unknown[] = [...source, , ...'😀'];
+const object: Record<string, unknown> = { ...source };
+// Object.keys(array) gives ['0', '1', '3'] and Object.keys(object) gives ['1'].
+```
+
 ## Records as dynamic values
 
 Plain dynamic objects can carry symbol keys. Use `Record<PropertyKey, unknown>` when both string and symbol keys are needed. A [record with an open symbol index](records.md#dictionaries) can become dynamic when the index holds strings, numbers or booleans, including optional values. For a local `const` initialized with an object literal, the original binding and its local `const` aliases can stay in use as typed views of the same object.
@@ -75,11 +88,11 @@ Where TypeScript narrows a dynamic value to a static type, the read takes that t
 Supported operations on a dynamic value:
 
 - `typeof value` (a string) and `typeof value === '...'`.
-- `value === other` and `!==` with another dynamic value, a primitive, `undefined` or `null`; `value == null` and `value != null` (and with `undefined`).
+- `===`, `!==`, `==` and `!=` with another dynamic value, a string, number, boolean, `undefined` or `null`. Loose equality compares objects by identity when both operands are objects. Against a string, number or boolean it converts the object to a primitive first. For example, a dynamic `[1]` equals `1` loosely, and `null` equals only itself and `undefined`.
 - Truthiness (`if (value)`, `!value`), `value ?? fallback`, `value || fallback`, `value && other` (the results are dynamic values).
 - Property reads `value.key`, `value[key]` (a string or number key) and `value?.key`; on an array, indexes and `length`; on a string, indexes and `length`. Reading a property of `undefined` or `null` throws JavaScript's `TypeError` (`Cannot read properties of undefined (reading 'key')`), which a `catch` sees; so do setting a property of `undefined`, `null` or a primitive (`Cannot create property 'x' on string 'abc'`), `delete` of a string's index or `length`, `in` on a primitive, and `Object.keys`/`values`/`entries`/`hasOwn` of `undefined` or `null`, each with V8's message. In a program without a `catch` the error ends the program, as an uncaught exception does.
 - Compound assignments and updates on dynamic properties evaluate the receiver and key once. Logical assignments such as `value[key] ??= item` evaluate the right side only when needed.
-- `value.key = item` and `value[key] = item` on an object, and on an array at any index or `length`; `array.push(item)`, `array.pop()`; `delete value.key`.
+- `value.key = item` and `value[key] = item` on an object, and on an array at any index or `length`. `array.push(...items)` evaluates all arguments before appending them, including when an argument spreads the array itself. `array.pop()` and `delete value.key` are also supported.
 - `key in value` (an inherited name such as `'toString' in value` is found), `Object.hasOwn(value, key)`, `value.hasOwnProperty(key)`, `Object.keys`, `Object.values` and `Object.entries` (with JavaScript's key order).
 - `value.toString()` and `value.hasOwnProperty(key)`: an own property of that name that is not a function throws V8's `TypeError` naming the call (`o.toString is not a function`, `data.items[0].toString is not a function`). `value.constructor === Object` (or `Array`, `String`, `Number`, `Boolean`).
 - An inherited property read as a value (`value.toString`, `list['map']`, `value.constructor`) is the built-in function: `typeof` gives `'function'`, `===` compares which function it is (`({}).toString === [].toString` is false, `''.trimLeft === ''.trimStart` is true), `name` and `length` read its name and arity, `String` gives `function toString() { [native code] }`, and `JSON.stringify` skips it (or writes `null` in an array). The prototypes' property lists are Node 24's.
@@ -119,5 +132,5 @@ A replacer works on dynamic values (a static value becomes one first, as above):
 
 The dynamic lane models plain data. What it cannot reproduce exactly fails:
 
-- At conversion: calling other methods of a dynamic value (narrow it to a static type first), loose equality other than with `null`/`undefined`, `instanceof` other than `Array`, spreads, methods, accessors and `__proto__` in dynamic object literals, spreads and holes in dynamic array literals, a property read after `?.` that does not use `?.` itself, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a reviver or replacer using `this`.
+- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array`, methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, a property read after `?.` that does not use `?.` itself, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a reviver or replacer using `this`.
 - At run time (panics, where JavaScript would keep going in a way not modelled): reading `__proto__` or what a function inherits from `Function.prototype` (`value.toString.call`), setting or deleting a property of a built-in function or a named (non-index) property of an array, calling a built-in function stored as an own property, an own `toString` or `hasOwnProperty` that is not a function when the call is not a chain of names, `this`, property and element reads and calls (V8 names the callee in its message), `map` over a hole, an array longer than 2^26 elements, `for...of` over a dynamic value that is not an array, and a narrowed read of a value of another kind.

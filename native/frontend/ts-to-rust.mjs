@@ -24989,7 +24989,9 @@ function createDynamic(ctx) {
   function objectLiteral(node, locals, reason = false) {
     const args = [];
     for (const property2 of node.properties) {
-      if (typescript_default.isPropertyAssignment(property2) || typescript_default.isShorthandPropertyAssignment(property2)) {
+      if (typescript_default.isSpreadAssignment(property2)) {
+        args.push(dyn("spread", [dataReason(property2.expression, locals).ir]));
+      } else if (typescript_default.isPropertyAssignment(property2) || typescript_default.isShorthandPropertyAssignment(property2)) {
         let key;
         const name = property2.name;
         if (typescript_default.isIdentifier(name) || typescript_default.isStringLiteral(name) || typescript_default.isNoSubstitutionTemplateLiteral(name)) key = textIr(name.text);
@@ -25000,33 +25002,39 @@ function createDynamic(ctx) {
           else if (computed.type === "f64") key = { kind: "numbertext", value: computed.ir };
           else fail3(name, "a computed key of a dynamically typed object must be a string or a number");
         } else fail3(name, "unsupported property name in a dynamically typed object");
-        if (typescript_default.isIdentifier(name) && name.text === "__proto__" && typescript_default.isPropertyAssignment(property2)) {
+        if (name.text === "__proto__" && typescript_default.isPropertyAssignment(property2)) {
           fail3(name, "__proto__ in an object literal sets its prototype, which dynamically typed objects do not model");
         }
         const valueNode = typescript_default.isShorthandPropertyAssignment(property2) ? property2.name : property2.initializer;
         const value = typescript_default.isShorthandPropertyAssignment(property2) ? ctx.shorthandValue(property2, locals) : reason ? dataReason(valueNode, locals) : lower(valueNode, locals);
         args.push(key, box(value, valueNode).ir);
       } else {
-        fail3(property2, "a dynamically typed object literal supports only plain properties (no spreads, methods or accessors)");
+        fail3(property2, "a dynamically typed object literal supports plain properties and spreads (no methods or accessors)");
       }
     }
     return { type: DYN, ir: dyn("object", args) };
   }
   function arrayLiteral(node, locals, reason = false) {
     const items = node.elements.map((item) => {
-      if (typescript_default.isSpreadElement(item) || typescript_default.isOmittedExpression(item)) {
-        fail3(item, "a dynamically typed array literal supports only plain elements (no spreads or holes)");
-      }
+      if (typescript_default.isOmittedExpression(item)) return dyn("hole");
+      if (typescript_default.isSpreadElement(item)) return dyn("spread", [spreadToDynArray(item, locals)]);
       return (reason ? dataReason(item, locals) : dynamicOf(item, locals)).ir;
     });
     return { type: DYN, ir: dyn("array", items) };
   }
   const builtinName2 = (callee, object, names) => typescript_default.isPropertyAccessExpression(callee) && !callee.questionDotToken && typescript_default.isIdentifier(callee.expression) && callee.expression.text === object && ctx.builtin(callee.expression) && names.includes(callee.name.text);
   function spreadToDynArray(arg, locals) {
-    const value = lower(arg.expression, locals);
-    if (value.type === DYN) return dyn("snapshot", [value.ir]);
+    const source = ctx.stripParens(arg.expression);
+    const value = typescript_default.isArrayLiteralExpression(source) ? arrayLiteral(source, locals, true) : lower(arg.expression, locals);
+    if (value.type === DYN) {
+      const message = typescript_default.isCallExpression(source) ? (calleeText(source.expression) ?? "value") + " is not a function or its return value is not iterable" : (calleeText(source) ?? "value") + " is not iterable";
+      return dyn("iterate", [value.ir], { name: message });
+    }
     const element = ctx.elementOf(value.type);
     if (element === DYN) return value.ir;
+    if (element && !unboxable(element) && element !== "nullunit") {
+      return dyn("snapshot", [box(value, arg.expression).ir]);
+    }
     if (element && boxable(element)) {
       const elName = fresh("el");
       const declared = checker.getTypeAtLocation(arg.expression);
@@ -25056,7 +25064,7 @@ function createDynamic(ctx) {
         }
       };
     }
-    fail3(arg, "spread argument of a dynamically typed array method must be an array or string");
+    fail3(arg, "a dynamically typed array spread must be an array or string");
   }
   function argsToDynArray(args, locals) {
     const dynArrayType = ctx.arrayOf(DYN);
@@ -25102,33 +25110,7 @@ function createDynamic(ctx) {
     if (args.length === 1 && !typescript_default.isSpreadElement(args[0])) {
       return { type: "f64", ir: dyn("push", [receiverIr, dynamicOf(args[0], locals).ir]) };
     }
-    if (args.length === 0) {
-      return { type: "f64", ir: dyn("number", [dyn("get", [receiverIr, textIr("length")])]) };
-    }
-    const build = (recvRef) => {
-      const itemsIr = argsToDynArray(args, locals);
-      const accName = fresh("acc");
-      const elName = fresh("el");
-      return {
-        type: "f64",
-        ir: {
-          kind: "arraycallback",
-          op: "reduce",
-          input: itemsIr,
-          initial: dyn("number", [dyn("get", [recvRef, textIr("length")])]),
-          callback: {
-            accumulator: accName,
-            element: elName,
-            type: "f64",
-            body: [{ kind: "return", value: dyn("push", [recvRef, varIr(elName)]) }]
-          }
-        }
-      };
-    };
-    if (receiverIr.kind === "variable") return build(receiverIr);
-    const recvName = fresh("recv");
-    const inner = build(varIr(recvName));
-    return { type: inner.type, ir: bindIr(recvName, receiverIr, inner.ir) };
+    return { type: "f64", ir: dyn("pushmany", [receiverIr, argsToDynArray(args, locals)]) };
   }
   function spreadArrayRead(name, receiverIr, args, locals) {
     if (name === "concat") {
@@ -25440,17 +25422,15 @@ function createDynamic(ctx) {
       const right = lower(node.right, locals);
       if (left.type !== DYN && right.type !== DYN) return void 0;
       let ir;
-      if (loose) {
-        const [value, other] = left.type === DYN ? [left, right] : [right, left];
-        if (other.type !== "undefined") fail3(node, "loose equality of a dynamically typed value is supported only with null or undefined; use ===");
-        ir = dyn("isnullish", [value.ir]);
+      if (loose && (left.type === "undefined" || right.type === "undefined")) {
+        ir = dyn("isnullish", [left.type === DYN ? left.ir : right.ir]);
       } else {
         for (const [side, sideNode] of [[left, node.left], [right, node.right]]) {
           if (side.type !== DYN && side.type !== "undefined" && !unboxable(side.type)) {
             fail3(sideNode, `comparing a dynamically typed value with ${side.type} is unsupported`);
           }
         }
-        ir = dyn("equals", [box(left, node.left).ir, box(right, node.right).ir]);
+        ir = dyn(loose ? "looseequals" : "equals", [box(left, node.left).ir, box(right, node.right).ir]);
       }
       return { type: "bool", ir: negate ? { kind: "unary", op: "!", value: ir } : ir };
     }
@@ -40554,7 +40534,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isCallExpression(update)) {
       const call = expression(update, locals);
       if (call.ir.kind === "foreach") return [call.ir];
-      if (!call.selectedCall && !call.patternCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain") {
+      if (!call.selectedCall && !call.patternCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pushmany", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain") {
         fail2(update, "only calls to module functions can be statements");
       }
       if (call.type === "never") return [{ kind: "expr", value: { kind: "diverge", value: call.ir, type: "void" } }];
@@ -40998,13 +40978,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let child = node;
     while (typescript_default.isParenthesizedExpression(child.parent) || typescript_default.isAsExpression(child.parent) || typescript_default.isTypeAssertionExpression(child.parent) || typescript_default.isNonNullExpression(child.parent)) child = child.parent;
     const parent = child.parent;
-    if (stored && typescript_default.isBinaryExpression(parent) && [
-      K16.QuestionQuestionToken,
-      K16.BarBarToken,
-      K16.AmpersandAmpersandToken,
-      K16.EqualsEqualsToken,
-      K16.ExclamationEqualsToken
-    ].includes(parent.operatorToken.kind)) return true;
+    if (typescript_default.isBinaryExpression(parent)) {
+      const op = parent.operatorToken.kind;
+      if (op === K16.EqualsEqualsToken || op === K16.ExclamationEqualsToken) return true;
+      if (stored && [K16.QuestionQuestionToken, K16.BarBarToken, K16.AmpersandAmpersandToken].includes(op)) return true;
+    }
     if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === child) return true;
     if (typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K16.InKeyword && parent.right === child) return true;
     return typescript_default.isCallExpression(parent) && typescript_default.isPropertyAccessExpression(parent.expression) && typescript_default.isIdentifier(parent.expression.expression) && ["Array", "Object", "JSON"].includes(parent.expression.expression.text) && builtin(parent.expression.expression);

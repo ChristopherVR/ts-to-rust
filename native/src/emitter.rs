@@ -2232,6 +2232,7 @@ impl<'m> Emitter<'m> {
                                 | DynOp::SetAt
                                 | DynOp::Delete
                                 | DynOp::Push
+                                | DynOp::PushMany
                                 | DynOp::Pop
                                 | DynOp::Parse,
                             ..

@@ -643,12 +643,143 @@ export function assign(): string {
 `, ['assign']);
 });
 
+test('dynamic object spreads copy enumerable strings and symbols in source order', async t => {
+  await compareStrings(t, `
+type Data = Record<PropertyKey, unknown>;
+export function merge(): string {
+  const a = Symbol('x');
+  const b = Symbol('x');
+  const child: Data = { n: 1 };
+  const source: Data = { z: 1, [a]: child, child, 9: 'nine', ['__proto__']: 7 };
+  const patch: Data = { [b]: undefined, z: 3, 2: 'two' };
+  const copy: Data = { first: 0, ...source, middle: (source.z = 2), ...patch, [a]: 4 };
+  child.n = 5;
+  const keys = Object.getOwnPropertySymbols(copy);
+  return [JSON.stringify(copy), String(source.z), String(copy.child === child),
+    String(copy[a]), String(keys[0] === a), String(keys[1] === b), String(b in copy),
+    String(Object.hasOwn(copy, '__proto__'))].join('|');
+}
+export function snapshot(): string {
+  const src: Data = { before: 1 };
+  const copy: Data = { ...src, after: (src.before = 2) };
+  const absent: Data = JSON.parse('null');
+  const text: Data = JSON.parse('"a😀"');
+  const arr: Data = JSON.parse('[1,2,3]');
+  const key = Symbol('k');
+  arr[key] = 'hello';
+  delete arr[1];
+  const entries: Data = { ...absent, ...text, ...arr };
+  return JSON.stringify(copy) + JSON.stringify(entries) + String(entries[key]);
+}
+`, ['merge', 'snapshot']);
+});
+
+test('dynamic array literals preserve holes and densify each spread at its evaluation point', async t => {
+  await compareStrings(t, `
+export function sparse(): string {
+  const child: Record<string, unknown> = { n: 1 };
+  const src: unknown[] = [, child, , undefined, ,];
+  const result: unknown[] = [, ...src, src.push(9), , ...src, ,];
+  child.n = 2;
+  return [String(src.length), Object.keys(src).join(','), String(result.length),
+    Object.keys(result).join(','), JSON.stringify(result), String(result[2] === child),
+    String(0 in result), String(1 in result)].join('|');
+}
+export function mixed(): string {
+  const nums = [1, 2, 3];
+  const word = 'a😀b';
+  const matrix = [[1], [2]];
+  const nested: unknown[] = [...nums, ...word, ...[, 'end'], ...[], , ...matrix];
+  return JSON.stringify(nested) + Object.keys(nested).join(',') + nums.join(',');
+}
+export function iterables(): string {
+  const word = JSON.parse('"a😀b"');
+  const bad = JSON.parse('null');
+  const seen: unknown[] = [...word];
+  try {
+    const items: unknown[] = [seen.push(1), ...bad, seen.push(2)];
+    return JSON.stringify(items);
+  } catch (e) {
+    return JSON.stringify(seen) + (e instanceof TypeError ? e.message : 'wrong error');
+  }
+}
+`, ['sparse', 'mixed', 'iterables']);
+});
+
+test('dynamic push collects spread arguments before appending, including self-spreads', async t => {
+  await compareStrings(t, `
+export function append(): string {
+  const source: unknown[] = [, 'x'];
+  const array: unknown[] = [...source, , ...'😀'];
+  const object: Record<string, unknown> = { ...source };
+  const out: unknown[] = [];
+  out.push(...array, ...source);
+  out.push(...out);
+  out.push();
+  const length = source.push(...source, source.push(4), ...source);
+  return String(object[1] == 'x') + Object.keys(array).join(',') + Object.keys(object).join(',')
+    + JSON.stringify(out) + String(length) + JSON.stringify(source) + Object.keys(source).join(',');
+}
+`, ['append']);
+});
+
+test('dynamic loose equality follows JavaScript coercion and object identity', async t => {
+  await compareStrings(t, `
+export function comparisons(): string {
+  const obj: Record<string, unknown> = {};
+  const values: unknown[] = [undefined, null, false, true, 0, 1, -0, NaN, Infinity, '', '  ',
+    '0', '01', '0x1', 'true', 'Infinity', [], [1], ['01'], [null], [1, 2], obj, obj, {}, '[object Object]'];
+  let out = '';
+  for (const a of values) {
+    for (const b of values) {
+      out += a == b ? '1' : '0';
+    }
+    out += a != 1 ? 'a' : 'b';
+    out += false == a ? 'c' : 'd';
+    out += '01' != a ? 'e' : 'f';
+  }
+  return out;
+}
+export function coercion(): string {
+  const bad: Record<string, unknown> = { toString: 1 };
+  const alias: unknown = bad;
+  const missing: unknown = JSON.parse('null');
+  const other: unknown = {};
+  const before = String(bad == alias) + String(bad != other) + String(bad == missing);
+  const a: unknown[] = [1];
+  const same = a == JSON.parse('"1"');
+  try {
+    return String(alias == 1);
+  } catch (e) {
+    return before + String(same) + (e instanceof TypeError ? e.message : 'wrong error');
+  }
+}
+export function caught(): string {
+  try {
+    throw 9007199254740993n;
+  } catch (e) {
+    return String(e == '0x20000000000001') + String(e == 9007199254740992)
+      + String(e == '9007199254740993.0');
+  }
+}
+export function order(): string {
+  const list: unknown[] = [1];
+  const record: Record<string, unknown> = { left: list };
+  // Coercion sees the mutation performed by the right operand.
+  return String(record.left == (list[0] = 2)) + JSON.stringify(list);
+}
+`, ['comparisons', 'coercion', 'caught', 'order']);
+});
+
 test('dynamic values outside the exact forms fail at conversion', async t => {
   await rejects(t, [
     ['method call', "export function f(x: unknown): string { return String((x as Record<string, unknown>).valueOf()); }\nexport function g(): string { return f(1); }\n", /unsupported/u],
-    ['loose equality', "export function f(): boolean { const x: unknown = JSON.parse('1'); return x == 1; }\n", /loose equality/u],
+    ['comparison with class', "class C { x = 1; }\nexport function f(): boolean { const x: unknown = JSON.parse('1'); return x == new C(); }\n", /comparing a dynamically typed value/u],
     ['proto literal', "export function f(): unknown[] { const x: Record<string, unknown> = { __proto__: null }; return [x]; }\n", /__proto__/u],
-    ['spread literal', "export function f(): string { const a: Record<string, unknown> = {}; const b: Record<string, unknown> = { ...a }; return JSON.stringify(b); }\n", /plain properties/u],
+    ['quoted proto literal', "export function f(): unknown { const x: Record<string, unknown> = { ...{ '__proto__': null } }; return x; }\n", /__proto__/u],
+    ['unsupported iterable', "export function f(): string { const a: unknown[] = [...new Set([1])]; return JSON.stringify(a); }\n", /array or string/u],
+    ['accessor literal', "export function f(): string { const b: Record<string, unknown> = { get x() { return 1; } }; return JSON.stringify(b); }\n", /accessors/u],
+    ['prototype spread', "class C { a = 1; }\nexport function f(): string { const b: Record<string, unknown> = { ...new C() }; return JSON.stringify(b); }\n", /class|cannot become/u],
     ['reviver using this', "export function f(): string { const x: unknown = JSON.parse('1', function (k, v) { return this; }); return String(x); }\n", /this/u],
     ['replacer using this', "export function f(): string { return JSON.stringify({ a: 1 }, function (k, v) { return this; }) ?? ''; }\n", /this/u],
     ['type guard to a record', "interface P { a: number }\nexport function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.filter((v): v is P => typeof v === 'object').length; return 0; }\n", /type guard/u],

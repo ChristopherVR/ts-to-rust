@@ -1089,6 +1089,8 @@ impl<'a> Effects<'a> {
                             | D::Keys
                             | D::Values
                             | D::Entries
+                            | D::Iterate
+                            | D::LooseEquals
                             | D::Text
                             | D::Number
                             | D::Join

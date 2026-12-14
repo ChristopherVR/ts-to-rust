@@ -413,6 +413,8 @@ pub(crate) enum DynOp {
     Truthy,
     /// `left === right`.
     Equals,
+    /// `left == right`, including ToPrimitive on objects compared to primitives.
+    LooseEquals,
     /// `value[key]` of a string key, and of a number key.
     Get,
     GetAt,
@@ -429,6 +431,8 @@ pub(crate) enum DynOp {
     Entries,
     /// `array.push(item)`.
     Push,
+    /// `array.push(...items)` with all arguments evaluated before the first write.
+    PushMany,
     /// `value.hasOwnProperty(key)`, `value.toString()`, and `value.constructor === name` (the
     /// name of a built-in constructor).
     HasOwnProperty,
@@ -437,6 +441,8 @@ pub(crate) enum DynOp {
     /// The elements of a `dyn` array as an array of `dyn` values, for the array methods that
     /// read it.
     Snapshot,
+    /// Array or string iteration for a spread, as an array of dynamic values.
+    Iterate,
     /// `array.pop()`.
     Pop,
     /// Array methods of a `dyn` array: `[array, separator?]`, `[array, value, from?]`,
@@ -457,10 +463,13 @@ pub(crate) enum DynOp {
     IsInteger,
     IsSafeInteger,
     IsNan,
-    /// An array literal of `dyn` items.
+    /// An array literal of `dyn` items, holes and spreads.
     Array,
-    /// An object literal: keys (strings) and values alternate.
+    /// An object literal: key/value pairs interleaved with spreads.
     Object,
+    /// Literal entries only. A spread holds an array of dynamic elements or a dynamic object source.
+    Hole,
+    Spread,
     /// `JSON.parse(text)` of a string: throws its SyntaxError.
     Parse,
     /// `left ?? right`, `left || right`, `left && right`.

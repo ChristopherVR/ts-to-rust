@@ -14167,7 +14167,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!call.selectedCall && !call.patternCall && call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host'
           && !(call.ir.kind === 'datecall' && (call.ir.op.startsWith('set') || call.ir.op === 'toisostring'))
-          && !(call.ir.kind === 'dyn' && ['push', 'pop', 'parse'].includes(call.ir.op))
+          && !(call.ir.kind === 'dyn' && ['push', 'pushmany', 'pop', 'parse'].includes(call.ir.op))
           && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall' && call.ir.kind !== 'optionalchain') {
         fail(update, 'only calls to module functions can be statements');
       }
@@ -14664,8 +14664,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (ts.isParenthesizedExpression(child.parent) || ts.isAsExpression(child.parent) || ts.isTypeAssertionExpression(child.parent)
         || ts.isNonNullExpression(child.parent)) child = child.parent;
     const parent = child.parent;
-    if (stored && ts.isBinaryExpression(parent) && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken,
-      K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(parent.operatorToken.kind)) return true;
+    if (ts.isBinaryExpression(parent)) {
+      const op = parent.operatorToken.kind;
+      if (op === K.EqualsEqualsToken || op === K.ExclamationEqualsToken) return true;
+      if (stored && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken].includes(op)) return true;
+    }
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === child) return true;
     if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InKeyword && parent.right === child) return true;
     return ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)

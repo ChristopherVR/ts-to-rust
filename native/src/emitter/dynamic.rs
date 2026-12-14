@@ -22,6 +22,8 @@ pub(super) fn throws(op: DynOp) -> bool {
             | D::CallToString
             | D::ConstructorIs
             | D::Keys
+            | D::Iterate
+            | D::LooseEquals
             | D::Text
             | D::Number
             | D::Join
@@ -34,7 +36,13 @@ pub(super) const MODULE: &str = "self::__tsr_dyn";
 impl Emitter<'_> {
     /// Marks the runtime as used: it formats numbers and strings with the shared helpers.
     fn dyn_runtime(&self) -> &'static str {
-        self.require_helpers(&["number_text", "to_number", "text_space", "json_quote"]);
+        self.require_helpers(&[
+            "number_text",
+            "to_number",
+            "text_space",
+            "json_quote",
+            "code_points",
+        ]);
         let _ = self.int_module();
         let _ = self.text_module();
         MODULE
@@ -43,9 +51,14 @@ impl Emitter<'_> {
     /// The runtime source, with the helper modules it calls named.
     pub(super) fn dyn_source(&self) -> String {
         self.dyn_runtime();
-        include_str!("../dyn_value.rs")
+        let mut source = include_str!("../dyn_value.rs")
             .replace("__TSR_INT__", self.int_module())
-            .replace("__TSR_TEXT__", self.text_module())
+            .replace("__TSR_TEXT__", self.text_module());
+        // Only loose comparisons need the bigint runtime for caught bigint reasons.
+        if self.output.borrow().contains(".loose_equals(") {
+            source.push_str(include_str!("../dyn_equality.rs"));
+        }
+        source
     }
 
     /// A runtime call returning `Result<T, Error>`: its `TypeError` propagates where a
@@ -140,7 +153,9 @@ impl Emitter<'_> {
             | D::HasOwn
             | D::HasOwnProperty
             | D::Push
+            | D::PushMany
             | D::Equals
+            | D::LooseEquals
             | D::Coalesce
             | D::Or
             | D::And
@@ -220,6 +235,12 @@ impl Emitter<'_> {
                 let left = receiver()?;
                 let right = self.dyn_receiver(&args[1], scope)?;
                 (Scalar::Bool, format!("{left}.strict_equals(&{right})"))
+            }
+            D::LooseEquals => {
+                let left = self.dyn_value(&args[0], scope)?;
+                let right = self.dyn_receiver(&args[1], scope)?;
+                let call = format!("({left}).loose_equals(&{right})");
+                (Scalar::Bool, self.dyn_throwing(call, propagate))
             }
             D::Get | D::GetAt => {
                 let target = receiver()?;
@@ -358,12 +379,18 @@ impl Emitter<'_> {
                     format!("{target}.concat(::std::vec![{}])", items.join(", ")),
                 )
             }
-            D::Snapshot => {
+            D::Snapshot | D::Iterate => {
                 let target = receiver()?;
                 let Some(array) = Scalar::array(value) else {
                     return invalid("no array of dynamic values");
                 };
-                (array, format!("{target}.snapshot()"))
+                let items = if op == D::Iterate {
+                    let message = name.unwrap_or("value is not iterable");
+                    self.dyn_throwing(format!("{target}.spread_elements({message:?})"), propagate)
+                } else {
+                    format!("{target}.snapshot()")
+                };
+                (array, items)
             }
             D::Keys if ty == Scalar::array(Scalar::symbol()) => {
                 let keys = self.dyn_throwing(format!("{}.symbol_keys()", receiver()?), true);
@@ -397,6 +424,11 @@ impl Emitter<'_> {
                 let item = self.dyn_value(&args[1], scope)?;
                 (Scalar::F64, format!("{target}.push({item})"))
             }
+            D::PushMany => {
+                let target = self.dyn_value(&args[0], scope)?;
+                let items = self.dyn_elements(&args[1], scope)?;
+                (Scalar::F64, format!("({target}).push_many({items})"))
+            }
             D::Text => (
                 Scalar::Text,
                 self.dyn_throwing(format!("{}.to_text()", receiver()?), propagate),
@@ -409,39 +441,37 @@ impl Emitter<'_> {
             D::IsInteger => (Scalar::Bool, format!("{}.is_integer()", receiver()?)),
             D::IsSafeInteger => (Scalar::Bool, format!("{}.is_safe_integer()", receiver()?)),
             D::IsNan => (Scalar::Bool, format!("{}.is_nan()", receiver()?)),
-            D::Array => {
-                let items = args
-                    .iter()
-                    .map(|arg| self.dyn_value(arg, scope))
-                    .collect::<Result<Vec<_>>>()?;
-                (
-                    value,
-                    format!("{module}::Value::array(::std::vec![{}])", items.join(", ")),
-                )
-            }
+            D::Array => (value, self.dyn_array_literal(args, scope)?),
+            D::Hole | D::Spread => return invalid("unexpected literal entry"),
             D::Object => {
-                if !args.len().is_multiple_of(2) {
-                    return invalid("an object literal pairs keys with values");
+                if args.is_empty() {
+                    return Ok((value, format!("{module}::Object::default().finish()")));
                 }
-                let mut entries = Vec::new();
-                for pair in args.chunks(2) {
-                    let key = self.expression(&pair[0], scope)?;
-                    let key = if key.ty == Scalar::symbol() {
-                        format!("{module}::PropertyKey::Symbol(({}).id())", key.rust)
+                let mut body = format!("{{ let mut __tsr_obj = {module}::Object::default(); ");
+                let mut entries = args.iter();
+                while let Some(key) = entries.next() {
+                    if let Some(source) = Self::dyn_spread(key)? {
+                        let source = self.dyn_receiver(source, scope)?;
+                        body.push_str(&format!("__tsr_obj.spread(&{source}); "));
+                        continue;
+                    }
+                    let Some(item) = entries.next() else {
+                        return invalid("an object literal pairs keys with values");
+                    };
+                    let key = self.expression(key, scope)?;
+                    let item = self.dyn_value(item, scope)?;
+                    if key.ty == Scalar::symbol() {
+                        body.push_str(&format!(
+                            "__tsr_obj.define_symbol(({}).id(), {item}); ",
+                            key.rust
+                        ));
                     } else {
                         let key = key.expect(Scalar::Text, "object key")?;
-                        format!("{module}::PropertyKey::Text({key})")
-                    };
-                    let item = self.dyn_value(&pair[1], scope)?;
-                    entries.push(format!("({key}, {item})"));
+                        body.push_str(&format!("__tsr_obj.define({key}, {item}); "));
+                    }
                 }
-                (
-                    value,
-                    format!(
-                        "{module}::Value::keyed_object(::std::vec![{}])",
-                        entries.join(", ")
-                    ),
-                )
+                body.push_str("__tsr_obj.finish() }");
+                (value, body)
             }
             D::Parse => {
                 let call = match args.get(1) {
@@ -519,6 +549,75 @@ impl Emitter<'_> {
                 }
             }
         })
+    }
+
+    fn dyn_spread(entry: &Expr) -> Result<Option<&Expr>> {
+        let Expr::Dyn {
+            op: DynOp::Spread,
+            args,
+            ..
+        } = entry
+        else {
+            return Ok(None);
+        };
+        let [source] = args.as_slice() else {
+            return invalid("a literal spread needs one source");
+        };
+        Ok(Some(source))
+    }
+
+    fn dyn_elements(&self, source: &Expr, scope: &Scopes) -> Result<String> {
+        let items = self.owned_value(source, scope)?;
+        if Some(items.ty) != Scalar::array(Scalar::dynamic()) {
+            return invalid("an array spread needs dynamic elements");
+        }
+        Ok(items.rust)
+    }
+
+    fn dyn_array_literal(&self, args: &[Expr], scope: &Scopes) -> Result<String> {
+        let mut body = String::new();
+        let mut slots = Vec::new();
+        for entry in args {
+            if let Some(source) = Self::dyn_spread(entry)? {
+                let items = self.dyn_elements(source, scope)?;
+                if body.is_empty() {
+                    body = format!(
+                        "{{ let mut __tsr_slots = ::std::vec![{}]; ",
+                        slots.join(", ")
+                    );
+                } else if !slots.is_empty() {
+                    body.push_str(&format!("__tsr_slots.extend([{}]); ", slots.join(", ")));
+                }
+                slots.clear();
+                body.push_str(&format!(
+                    "__tsr_slots.extend(({items}).into_iter().map(::core::option::Option::Some)); "
+                ));
+            } else if let Expr::Dyn {
+                op: DynOp::Hole,
+                args,
+                ..
+            } = entry
+            {
+                if !args.is_empty() {
+                    return invalid("an array hole takes no arguments");
+                }
+                slots.push("::core::option::Option::None".to_owned());
+            } else {
+                let item = self.dyn_value(entry, scope)?;
+                slots.push(format!("::core::option::Option::Some({item})"));
+            }
+        }
+        if body.is_empty() {
+            return Ok(format!(
+                "{MODULE}::Value::slots(::std::vec![{}])",
+                slots.join(", ")
+            ));
+        }
+        if !slots.is_empty() {
+            body.push_str(&format!("__tsr_slots.extend([{}]); ", slots.join(", ")));
+        }
+        body.push_str(&format!("{MODULE}::Value::slots(__tsr_slots) }}"));
+        Ok(body)
     }
 
     /// A static value of type `ty` as a `dyn` value. `null`: an optional's `None` is `null`.

@@ -46,11 +46,6 @@ pub mod __tsr_dyn {
         symbols: Vec<(u64, Value)>,
     }
 
-    pub enum PropertyKey {
-        Text(Vec<u16>),
-        Symbol(u64),
-    }
-
     fn insert_symbol(entries: &mut Vec<(u64, Value)>, id: u64, item: Value) {
         if let Some((_, existing)) = entries.iter_mut().find(|(key, _)| *key == id) {
             *existing = item;
@@ -60,6 +55,31 @@ pub mod __tsr_dyn {
     }
 
     impl Object {
+        pub fn define(&mut self, key: Vec<u16>, value: Value) {
+            self.insert(&key, value);
+        }
+
+        pub fn define_symbol(&mut self, id: u64, value: Value) {
+            insert_symbol(&mut self.symbols, id, value);
+        }
+
+        /// CopyDataProperties takes the current own enumerable values, including symbols.
+        pub fn spread(&mut self, source: &Value) {
+            if source.is_nullish() { return; }
+            for (key, value) in source.entries().expect("non-nullish spread source") {
+                self.define(key, value);
+            }
+            source.read_symbols(|entries| {
+                for (id, value) in entries {
+                    self.define_symbol(*id, value.clone());
+                }
+            }).expect("non-nullish spread source");
+        }
+
+        pub fn finish(self) -> Value {
+            Value::Object(Arc::new(RwLock::new(self)))
+        }
+
         fn get(&self, key: &[u16]) -> Option<&Value> {
             self.index.get(key).map(|&at| &self.values[at])
         }
@@ -468,7 +488,7 @@ pub mod __tsr_dyn {
             Self::slots(items.into_iter().map(Some).collect())
         }
 
-        fn slots(items: Vec<Option<Value>>) -> Self {
+        pub fn slots(items: Vec<Option<Value>>) -> Self {
             Self::Array(Arc::new(Array { slots: RwLock::new(items), symbols: RwLock::default() }))
         }
 
@@ -478,18 +498,7 @@ pub mod __tsr_dyn {
             for (key, value) in entries {
                 object.insert(&key, value);
             }
-            Self::Object(Arc::new(RwLock::new(object)))
-        }
-
-        pub fn keyed_object(entries: Vec<(PropertyKey, Value)>) -> Self {
-            let mut object = Object::default();
-            for (key, item) in entries {
-                match key {
-                    PropertyKey::Text(key) => object.insert(&key, item),
-                    PropertyKey::Symbol(id) => insert_symbol(&mut object.symbols, id, item),
-                }
-            }
-            Self::Object(Arc::new(RwLock::new(object)))
+            object.finish()
         }
 
         pub fn with_symbols(self, entries: Vec<(u64, Value)>) -> Self {
@@ -992,6 +1001,13 @@ pub mod __tsr_dyn {
             }
         }
 
+        /// Evaluate all arguments, including self-spreads, before taking the write lock.
+        pub fn push_many(&self, items: Vec<Value>) -> f64 {
+            let mut slots = write(self.elements());
+            slots.extend(items.into_iter().map(Some));
+            slots.len() as f64
+        }
+
         /// `array.pop()`: the last element (`undefined` for a hole or an empty array).
         pub fn pop(&self) -> Value {
             match self {
@@ -1006,6 +1022,14 @@ pub mod __tsr_dyn {
                 .iter()
                 .map(|slot| slot.clone().unwrap_or(Value::Undefined))
                 .collect()
+        }
+
+        pub fn spread_elements(&self, message: &str) -> Result<Vec<Value>, Thrown> {
+            match self {
+                Self::Array(_) => Ok(self.snapshot()),
+                Self::Text(text) => Ok(super::__TSR_TEXT__::code_points(text).into_iter().map(Self::Text).collect()),
+                _ => Err(type_error(units(message))),
+            }
         }
 
         /// The length of an array an array method walks, read once before it starts.
