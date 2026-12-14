@@ -14271,6 +14271,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (yielded) return yielded;
     const dynamicUpdate = dynamic.update(update, locals);
     if (dynamicUpdate) return dynamicUpdate;
+    const byteUpdate = host.bufferUpdate(update, locals);
+    if (byteUpdate) return [{ kind: 'expr', value: byteUpdate.ir }];
     if ((ts.isPostfixUnaryExpression(update) || ts.isPrefixUnaryExpression(update))
         && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken) && ts.isIdentifier(update.operand)) {
       // `n++` of a bigint local, as a statement: `n = n + 1n`.

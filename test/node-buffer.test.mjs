@@ -2,6 +2,57 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { dependencies, matchesNode, runRust, success, workspace } from './support/host.mjs';
 
+test('Buffer byte assignments and updates evaluate the receiver and index once before the RHS', async t => {
+  await matchesNode(t, `
+    import { Buffer as B } from 'node:buffer';
+    let trace = '';
+    function view(b: B): B { trace += 'v'; return b.slice(1); }
+    function index(): number { trace += 'i'; return 0; }
+    function change(b: B): number { trace += 'r'; b[1] = 80; return 3; }
+    function fail(b: B): number { trace += 'f'; b[1] = 44; throw new Error('stop'); }
+    export function run(): string {
+      const b = B.from([11, 255, 8]);
+      const a = (view(b)[index()]! += change(b));
+      const first = b[1]!;
+      const c = view(b)[index()]!++;
+      const d = --view(b)[index()]!;
+      const e = (view(b)[index()] = 511);
+      const f = ++b[1]!;
+      b[1]!--;
+      const g = (b[1]! >>>= 2);
+      b[2]! **= 3;
+      b[2]! ^= 11;
+      const before = b.toString('hex');
+      try { view(b)[index()]! *= fail(b); } catch { trace += 'c'; }
+      const h = (b[8] = -4);
+      const i = b[-1]!++;
+      const j = (b[NaN]! += 3);
+      const k = (b[1.5]! |= 7);
+      return [trace, [a, first, c, d, e, f, g, h, i, j, k].join(','), before, b.toString('hex')].join('/');
+    }
+  `);
+});
+
+test('Buffer logical byte assignments distinguish missing and zero and skip unused operands', async t => {
+  await matchesNode(t, `
+    let calls = 0;
+    function next(): number { return 255 + ++calls; }
+    export function run(): string {
+      const b = Buffer.from([0, 2]);
+      const a = (b[0] ??= next());
+      const c = (b[0] &&= next());
+      const d = (b[0] ||= next());
+      const e = (b[1] ||= next());
+      const f = (b[1] &&= next());
+      const g = (b[9] ??= next());
+      const h = (b[9] &&= next());
+      b[9] ||= next();
+      return [String(a), String(c), String(d), String(e), String(f), String(g), String(h),
+        String(calls), b.toString('hex')].join('/');
+    }
+  `);
+});
+
 test('legacy Buffer calls and constructors copy bytes and validate numeric sizes', async t => {
   await matchesNode(t, `
     import { Buffer as B } from 'node:buffer';

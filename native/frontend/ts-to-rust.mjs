@@ -5753,15 +5753,6 @@ function createHost(ctx) {
     }
   }
   function assignment2(node, locals) {
-    if (typescript_default.isBinaryExpression(node) && typescript_default.isElementAccessExpression(node.left) && interfaceAt(node.left.expression) === "Buffer") {
-      if (node.operatorToken.kind !== K3.EqualsToken) fail3(node, "only = assigns a Buffer byte");
-      const args = [
-        lower(node.left.expression, locals, "host<buffer>", "the Buffer"),
-        lower(node.left.argumentExpression, locals, "f64", "the byte index"),
-        lower(node.right, locals, "f64", "the byte")
-      ];
-      return [{ kind: "expr", value: host("buffer.set", args, "f64").ir }];
-    }
     if (!typescript_default.isBinaryExpression(node) || !typescript_default.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return void 0;
     if (isProcess(node.left.expression) && node.left.name.text === "exitCode") {
       if (node.operatorToken.kind !== K3.EqualsToken) fail3(node, "only = assigns process.exitCode");
@@ -6461,6 +6452,44 @@ function createHost(ctx) {
     if (wraps && other) fail3(name, "an ArrayBuffer wrapped by Buffer cannot be shared with other kinds of views or consumers");
     return wraps;
   }
+  let byteCount = 0;
+  function bufferUpdate(node, locals) {
+    const binary = typescript_default.isBinaryExpression(node);
+    const increment = (typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && (node.operator === K3.PlusPlusToken || node.operator === K3.MinusMinusToken);
+    if (!increment && !(binary && typescript_default.isAssignmentOperator(node.operatorToken.kind))) return void 0;
+    let left = strip3(binary ? node.left : node.operand);
+    while (typescript_default.isNonNullExpression(left)) left = strip3(left.expression);
+    if (!typescript_default.isElementAccessExpression(left) || left.questionDotToken || interfaceAt(left.expression) !== "Buffer") return void 0;
+    const op = binary ? typescript_default.tokenToString(node.operatorToken.kind) : node.operator === K3.PlusPlusToken ? "+=" : "-=";
+    const buffer = lower(left.expression, locals, "host<buffer>", "the Buffer");
+    const index = lower(left.argumentExpression, locals, "f64", "the byte index");
+    const right = binary ? lower(node.right, locals, "f64", "the byte") : bits(1);
+    if (op === "=") return host("buffer.set", [buffer, index, right], "f64");
+    const bindings = [];
+    const bind = (value2) => {
+      const name = "__tsr_byte" + byteCount++;
+      bindings.push({ kind: "bind", name, value: value2 });
+      return { kind: "variable", name };
+    };
+    const view = bind(buffer);
+    const key = bind(index);
+    const read = host("buffer.optionalGet", [view, key], "optionalnumber").ir;
+    const write = (value2) => host("buffer.set", [view, key, value2], "f64").ir;
+    const result = (ir, type = "f64") => ({ type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) });
+    if (op === "??=") return result({ kind: "bytefallback", left: read, right: write(right) });
+    if (op === "||=" || op === "&&=") {
+      const previous = bind(read);
+      const value2 = { kind: "bytefallback", left: previous, right: bits(0) };
+      const test = { kind: "binary", op: "===", left: value2, right: bits(0) };
+      if (op === "||=") return result({ kind: "conditional", test, yes: write(right), no: value2 });
+      return result({ kind: "conditional", test, yes: previous, no: { kind: "some", value: write(right) } }, "optionalnumber");
+    }
+    const old = bind({ kind: "bytefallback", left: read, right: { kind: "nonfinite", value: "nan" } });
+    const value = op === "**=" ? { kind: "pow", left: old, right } : { kind: "binary", op: op.slice(0, -1), left: old, right };
+    if (!typescript_default.isPostfixUnaryExpression(node)) return result(write(value));
+    bindings.at(-1).effects = [write(value)];
+    return result(old);
+  }
   function bufferExpression(node, locals) {
     const type = "host<buffer>";
     if (typescript_default.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "Buffer") {
@@ -6616,7 +6645,7 @@ function createHost(ctx) {
       const drawn = canvas.expression(node, locals);
       if (drawn) return drawn;
     }
-    const buffer = bufferExpression(node, locals) ?? blobExpression(node, locals);
+    const buffer = bufferUpdate(node, locals) ?? bufferExpression(node, locals) ?? blobExpression(node, locals);
     if (buffer) return buffer;
     const located = moduleLocation(node);
     if (located) return located;
@@ -7207,7 +7236,7 @@ function createHost(ctx) {
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()) || isDefaultLibrary(decl.getSourceFile()));
   };
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, bufferUpdate, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
 
 // src/infer.mjs
@@ -40709,6 +40738,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (yielded) return yielded;
     const dynamicUpdate = dynamic.update(update, locals);
     if (dynamicUpdate) return dynamicUpdate;
+    const byteUpdate = host.bufferUpdate(update, locals);
+    if (byteUpdate) return [{ kind: "expr", value: byteUpdate.ir }];
     if ((typescript_default.isPostfixUnaryExpression(update) || typescript_default.isPrefixUnaryExpression(update)) && (update.operator === K16.PlusPlusToken || update.operator === K16.MinusMinusToken) && typescript_default.isIdentifier(update.operand)) {
       const local2 = locals.get(checker.getSymbolAtLocation(update.operand));
       if (local2?.type === "bigint" && local2.mutable && !local2.cell) {

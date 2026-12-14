@@ -691,12 +691,6 @@ export function createHost(ctx) {
 
   // `url.href = value` and the other setters, as a statement.
   function assignment(node, locals) {
-    if (ts.isBinaryExpression(node) && ts.isElementAccessExpression(node.left) && interfaceAt(node.left.expression) === 'Buffer') {
-      if (node.operatorToken.kind !== K.EqualsToken) fail(node, 'only = assigns a Buffer byte');
-      const args = [lower(node.left.expression, locals, 'host<buffer>', 'the Buffer'),
-        lower(node.left.argumentExpression, locals, 'f64', 'the byte index'), lower(node.right, locals, 'f64', 'the byte')];
-      return [{ kind: 'expr', value: host('buffer.set', args, 'f64').ir }];
-    }
     if (!ts.isBinaryExpression(node) || !ts.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return undefined;
     if (isProcess(node.left.expression) && node.left.name.text === 'exitCode') {
       if (node.operatorToken.kind !== K.EqualsToken) fail(node, 'only = assigns process.exitCode');
@@ -1465,6 +1459,49 @@ export function createHost(ctx) {
     return wraps;
   }
 
+  // Hold the view and key across the read and write. The RHS can change the
+  // same storage through an alias. buffer.set returns the unconverted number.
+  let byteCount = 0;
+  function bufferUpdate(node, locals) {
+    const binary = ts.isBinaryExpression(node);
+    const increment = (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken);
+    if (!increment && !(binary && ts.isAssignmentOperator(node.operatorToken.kind))) return undefined;
+    let left = strip(binary ? node.left : node.operand);
+    while (ts.isNonNullExpression(left)) left = strip(left.expression);
+    if (!ts.isElementAccessExpression(left) || left.questionDotToken || interfaceAt(left.expression) !== 'Buffer') return undefined;
+    const op = binary ? ts.tokenToString(node.operatorToken.kind) : node.operator === K.PlusPlusToken ? '+=' : '-=';
+    const buffer = lower(left.expression, locals, 'host<buffer>', 'the Buffer');
+    const index = lower(left.argumentExpression, locals, 'f64', 'the byte index');
+    const right = binary ? lower(node.right, locals, 'f64', 'the byte') : bits(1);
+    if (op === '=') return host('buffer.set', [buffer, index, right], 'f64');
+    const bindings = [];
+    const bind = value => {
+      const name = '__tsr_byte' + byteCount++;
+      bindings.push({ kind: 'bind', name, value });
+      return { kind: 'variable', name };
+    };
+    const view = bind(buffer);
+    const key = bind(index);
+    const read = host('buffer.optionalGet', [view, key], 'optionalnumber').ir;
+    const write = value => host('buffer.set', [view, key, value], 'f64').ir;
+    const result = (ir, type = 'f64') => ({ type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) });
+    if (op === '??=') return result({ kind: 'bytefallback', left: read, right: write(right) });
+    if (op === '||=' || op === '&&=') {
+      const previous = bind(read);
+      const value = { kind: 'bytefallback', left: previous, right: bits(0) };
+      const test = { kind: 'binary', op: '===', left: value, right: bits(0) };
+      if (op === '||=') return result({ kind: 'conditional', test, yes: write(right), no: value });
+      return result({ kind: 'conditional', test, yes: previous, no: { kind: 'some', value: write(right) } }, 'optionalnumber');
+    }
+    const old = bind({ kind: 'bytefallback', left: read, right: { kind: 'nonfinite', value: 'nan' } });
+    const value = op === '**=' ? { kind: 'pow', left: old, right }
+      : { kind: 'binary', op: op.slice(0, -1), left: old, right };
+    if (!ts.isPostfixUnaryExpression(node)) return result(write(value));
+    bindings.at(-1).effects = [write(value)];
+    return result(old);
+  }
+
   function bufferExpression(node, locals) {
     const type = 'host<buffer>';
     if (ts.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Buffer') {
@@ -1634,7 +1671,7 @@ export function createHost(ctx) {
       const drawn = canvas.expression(node, locals);
       if (drawn) return drawn;
     }
-    const buffer = bufferExpression(node, locals) ?? blobExpression(node, locals);
+    const buffer = bufferUpdate(node, locals) ?? bufferExpression(node, locals) ?? blobExpression(node, locals);
     if (buffer) return buffer;
     const located = moduleLocation(node);
     if (located) return located;
@@ -2248,5 +2285,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
