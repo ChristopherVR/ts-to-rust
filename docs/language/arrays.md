@@ -45,7 +45,9 @@ JavaScript reference identity must never become observable with copies: where a 
 
 `sort(compare?)` and `reverse()` change the array in place and return it, so they apply to a fresh array (`[...xs].sort(...)`, a literal or a call result), as a statement to a local array the function owns, or as a value to a local array used no more (`groups.push(ids.sort(compare))` moves the sorted array out of `ids`). Sorting a parameter, or another array that other references hold, sorts a [shared handle](sharing.md).
 
-Sorting is stable and takes O(n log n) comparisons. With a comparator it is V8's TimSort, so the comparator is called with the same arguments in the same order as in Node, and a comparator that is inconsistent or has side effects gives the same result. A comparator is inlined (it may throw and use other locals, but not the array being sorted) and a NaN result counts as zero; without one, elements compare as strings by UTF-16 code units (string, number and boolean arrays only).
+Sorting is stable and takes O(n log n) comparisons. With a comparator it is V8's TimSort, so the comparator is called with the same arguments in the same order as in Node. A NaN result counts as zero. Without a comparator, elements compare as strings by UTF-16 code units (string, number and boolean arrays only).
+
+A comparator can use other locals. It can access the array being sorted through a shared handle or a [module-level constant](module-data.md#module-level-collections). If it throws, the sort stops before writing back the sorted elements. The error reaches the surrounding `catch` and `finally` blocks.
 
 ## Element reads
 

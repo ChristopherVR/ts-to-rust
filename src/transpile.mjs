@@ -2723,6 +2723,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return [{ kind: 'store', target, value: combineField(binding.type, op, read, value, update.right) }];
   }
 
+  // Only a const binding is guaranteed to still hold the receiver after an
+  // argument or comparator runs. A result aliasing the array needs a handle.
+  function stateArrayChange(node, binding, locals, statement) {
+    const type = binding.type;
+    const element = elementOf(type);
+    if (!element || tupleOf(type) || !(binding.declaration.parent.flags & ts.NodeFlags.Const)) return undefined;
+    const op = node.expression.name.text;
+    const self = ['fill', 'copyWithin', 'sort', 'reverse'].includes(op);
+    if (self ? !statement : !['push', 'pop', 'shift', 'unshift', 'splice'].includes(op)) return undefined;
+    usedData.add(binding);
+    const target = { kind: 'static', name: binding.irName };
+    if (op === 'sort' || op === 'reverse') {
+      const sorted = orderedArray(node, element, { kind: 'load', target }, locals);
+      return { type: 'void', ir: { kind: 'mutate', target, op: 'writeback', args: [sorted] } };
+    }
+    return arrayChangeAt(node, type, target, locals);
+  }
+
   // `events.push(x)`, `cache.set(k, v)`, `seen.add(v)`, `.delete(k)`, `.clear()` of a module
   // state collection: one locked change, its arguments evaluated first.
   function stateMutation(update, binding, locals) {
@@ -2733,6 +2751,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = update.arguments;
     if (args.some(ts.isSpreadElement)) fail(update, 'spread arguments are unsupported');
     const target = { kind: 'static', name: binding.irName };
+    if (op !== 'push' && !q(update)) {
+      const changed = stateArrayChange(update, binding, locals, true);
+      if (changed) return [{ kind: 'expr', value: changed.ir }];
+    }
     if (op === 'push' && elementOf(type)) {
       if (!args.length) return [];
       const items = args.map(arg => coerce(owned(expression(arg, locals), arg), elementOf(type), arg));
@@ -5075,6 +5097,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const read = { type: dictRead(access.field.type), ir: { kind: 'dictget',
         input: { kind: 'load', target: { kind: 'field', object: object.ir, field: access.field.ir } }, key: access.key } };
       return narrowNullish(narrowRead(read, node), node);
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression) && !q(node)
+        && CHANGING_METHODS.has(node.expression.name.text)) {
+      const receiver = stripParens(node.expression.expression);
+      const binding = stateCollectionAt(receiver);
+      if (binding && !locals.has(checker.getSymbolAtLocation(receiver))) {
+        const changed = stateArrayChange(node, binding, locals, false);
+        if (changed) return changed;
+      }
     }
     if (ts.isCallExpression(node) && sharedCollections.size && ts.isPropertyAccessExpression(node.expression)
         && !q(node.expression) && !q(node)
@@ -18113,9 +18144,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `xs.sort(compare?)` and `xs.reverse()` of a shared array, as V8 does them: the elements are
   // copied, the copy is sorted (the comparator sees, and may change, the array itself), and the
   // sorted elements are written back over the first positions. The value is the same array.
-  function sharedSort(node, receiver, info, locals) {
+  function orderedArray(node, element, input, locals) {
     const op = node.expression.name.text;
-    const element = elementOf(info.sharedCollection);
     if (!element) fail(node, `${op} requires an array`);
     const args = node.arguments;
     if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
@@ -18123,19 +18153,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (op === 'sort' && !args.length && !['text', 'f64', 'bool'].includes(element)) {
       fail(node, 'sort without a comparator compares strings; supported for string, number and boolean arrays');
     }
+    const sorted = { kind: 'arraysort', input };
+    if (op === 'reverse') sorted.reverse = true;
+    else if (args.length) sorted.callback = lowerCallback(args[0], locals, { element, result: 'f64', owner: 'sort' });
+    return sorted;
+  }
+
+  function sharedSort(node, receiver, info, locals) {
+    const element = elementOf(info.sharedCollection);
     const value = definedReceiver(expression(receiver, locals), receiver);
     if (definedOf(value.type)) fail(receiver, 'changing a collection that may be missing is unsupported here; test it first');
     if (value.type === info.sharedCollection) {
-      const sorted = { kind: 'arraysort', input: value.ir };
-      if (op === 'reverse') sorted.reverse = true;
-      else if (args.length) sorted.callback = lowerCallback(args[0], locals, { element, result: 'f64', owner: 'sort' });
-      return { type: value.type, ir: sorted };
+      return { type: value.type, ir: orderedArray(node, element, value.ir, locals) };
     }
     const name = '__tsr_sorted' + chainCount++;
     const target = { kind: 'field', object: { kind: 'variable', name }, field: 'items' };
-    const sorted = { kind: 'arraysort', input: { kind: 'load', target } };
-    if (op === 'reverse') sorted.reverse = true;
-    else if (args.length) sorted.callback = lowerCallback(args[0], locals, { element, result: 'f64', owner: 'sort' });
+    const sorted = orderedArray(node, element, { kind: 'load', target }, locals);
     return { type: value.type, ir: { kind: 'bind', name, value: value.ir,
       effects: [{ kind: 'mutate', target, op: 'writeback', args: [sorted] }], then: { kind: 'variable', name } } };
   }
@@ -18341,37 +18374,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // change of the collection the handle holds, under its lock, after every argument is evaluated.
   // The value is the call's result.
   function sharedArrayChange(node, receiver, info, locals) {
-    const op = node.expression.name.text;
-    const element = elementOf(info.sharedCollection);
-    if (!element) fail(node, `${op} requires an array`);
-    const args = node.arguments;
-    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
     const raw = definedReceiver(expression(receiver, locals), receiver);
     if (definedOf(raw.type)) fail(receiver, 'changing a collection that may be missing is unsupported here; test it first');
     const value = raw.type === info.sharedCollection
       ? { type: classType(info), ir: { kind: 'objnew', class: info.name, fields: [raw.ir] } }
       : raw;
     const target = { kind: 'field', object: value.ir, field: 'items' };
+    const change = arrayChangeAt(node, info.sharedCollection, target, locals);
+    return change.type === 'void' ? { type: value.type, ir: change.ir } : change;
+  }
+
+  function arrayChangeAt(node, type, target, locals) {
+    const op = node.expression.name.text;
+    const element = elementOf(type);
+    if (!element) fail(node, `${op} requires an array`);
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
     const number = arg => {
       const lowered = expression(arg, locals);
       if (lowered.type !== 'f64') fail(arg, `${op} takes numeric positions`);
       return lowered.ir;
     };
     const items = list => list.map(arg => coerce(owned(expression(arg, locals), arg), element, arg));
-    const removed = definedOf(element) ? element : optionalOf(element);
     if (op === 'pop' || op === 'shift') {
       if (args.length) fail(node, `${op} takes no arguments`);
-      return { type: removed, ir: { kind: 'mutate', target, op, args: [] } };
+      return { type: elementRead(type), ir: { kind: 'mutate', target, op, args: [] } };
     }
+    if (op === 'push') return { type: 'f64', ir: { kind: 'mutate', target, op: 'pushlength', args: items(args) } };
     if (op === 'unshift') return { type: 'f64', ir: { kind: 'mutate', target, op, args: items(args) } };
     if (op === 'fill') {
       if (!args.length || args.length > 3) fail(node, 'fill takes a value and optional bounds');
       const [fill, ...bounds] = args;
       const filled = coerce(owned(expression(fill, locals), fill), element, fill);
-      const positions = bounds.map(number);
-      if (positions.length < 2) positions.push(...[{ kind: 'literal', type: 'f64', value: '0' },
-        { kind: 'nonfinite', value: 'infinity' }].slice(positions.length));
-      return { type: value.type, ir: { kind: 'mutate', target, op: 'fill', args: [filled, ...positions] } };
+      const start = bounds[0] && !isUndefined(bounds[0]) ? number(bounds[0]) : numberIr('f64', '0');
+      const end = bounds[1] && !isUndefined(bounds[1]) ? number(bounds[1]) : { kind: 'nonfinite', value: 'infinity' };
+      return { type: 'void', ir: { kind: 'mutate', target, op: 'fill', args: [filled, start, end] } };
     }
     if (op === 'copyWithin') {
       if (args.length > 3) fail(node, 'copyWithin takes a target, start and optional end');
@@ -18379,13 +18416,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const to = positions[0] ?? { kind: 'literal', type: 'f64', value: '0' };
       const start = positions[1] ?? { kind: 'literal', type: 'f64', value: '0' };
       const end = positions[2] ?? { kind: 'nonfinite', value: 'infinity' };
-      return { type: value.type, ir: { kind: 'mutate', target, op: 'copywithin', args: [to, start, end] } };
+      return { type: 'void', ir: { kind: 'mutate', target, op: 'copywithin', args: [to, start, end] } };
     }
     // splice: no arguments deletes nothing; a start alone deletes to the end.
     const start = args.length ? number(args[0]) : { kind: 'literal', type: 'f64', value: '0' };
     const counted = { kind: 'literal', type: 'bool', value: String(args.length !== 1) };
     const count = args.length >= 2 ? number(args[1]) : { kind: 'literal', type: 'f64', value: '0' };
-    return { type: info.sharedCollection, ir: { kind: 'mutate', target, op, args: [start, counted, count, ...items(args.slice(2))] } };
+    return { type, ir: { kind: 'mutate', target, op, args: [start, counted, count, ...items(args.slice(2))] } };
   }
 
   // The shared collection class of a receiver that holds a handle: by its type, except that a

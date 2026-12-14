@@ -57,6 +57,57 @@ test('module-level collections changed by functions are shared state', async t =
   await compareStrings(t, COLLECTIONS, ['collections']);
 });
 
+test('module arrays preserve mutation order, removed elements and returned lengths', async t => {
+  await compareStrings(t, `
+const names: string[] = [];
+function nest(): string { names.push('inner'); return 'outer'; }
+function fail(): string { names.unshift('before'); throw new Error('stop'); }
+export function queue(): string {
+  const empty = names.pop() ?? 'empty';
+  const length = names.push('one', nest(), 'two');
+  const first = names.shift() ?? '-';
+  const front = names.unshift('a', 'b');
+  const removed = names.splice(-3, 2, 'x', 'y', 'z');
+  const last = names.pop() ?? '-';
+  names.fill('v', -2, undefined);
+  names.copyWithin(1, 0, 3);
+  try { names.push('skipped', fail()); } catch {}
+  const tail = names.splice(2);
+  const size = names.push();
+  names.shift();
+  names.pop();
+  return [empty, String(length), first, String(front), removed.join(), last, tail.join(),
+    String(size), names.join()].join('/');
+}
+`, ['queue', 'queue']);
+});
+
+test('module array sorting snapshots elements and writes them back after comparator effects', async t => {
+  await compareStrings(t, `
+const values = [4, 20, 1];
+let added = false;
+export function order(): string {
+  values.sort();
+  const lexical = values.join();
+  values.reverse();
+  const reversed = values.join();
+  values.sort((a, b) => {
+    if (!added) { added = true; values.push(8); }
+    return a - b;
+  });
+  const numeric = values.join();
+  try {
+    values.sort((a, b) => {
+      values.push(99);
+      if (a !== b) throw new Error('stop');
+      return 0;
+    });
+  } catch {}
+  return [lexical, reversed, numeric, values.join()].join('/');
+}
+`, ['order']);
+});
+
 const STATE = `
 let count = 0;
 let label = 'n';
@@ -220,8 +271,8 @@ test('mutable module state fails closed where sharing or timing would differ', a
       + 'const A = [next()];\nexport function f(): number { return A[0]! + n; }', /module initializer that uses mutable module state/u],
     ['iterating a collection a call changes', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
       + 'export function f(): number { log("a"); for (const e of events) log(e); return events.length; }', /surrounding statement may change/u],
-    ['sorting a module collection', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
-      + 'export function f(): number { log("a"); events.sort(); return events.length; }', /changing module state in place with sort/u],
+    ['iterating across a sort', 'const events = ["b", "a"];\nfunction reorder(): void { events.sort(); }\n'
+      + 'export function f(): string { let s = ""; for (const e of events) { s += e; reorder(); } return s; }', /surrounding statement may change/u],
     ['an element write into a module array', 'const xs: number[] = [];\nfunction g(): void { xs.push(1); xs[0] = 2; }\n'
       + 'export function f(): number { g(); return xs.length; }', /element writes of module state need a typed array/u],
     ['iterating a module collection across await', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'

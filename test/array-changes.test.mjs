@@ -3,6 +3,28 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('an error from a comparator call reaches catch and finally without writing back the sort', async t => {
+  await compareStrings(t, `
+function compare(a: number, b: number): number {
+  if (a === 2) throw new Error('stop');
+  return a - b;
+}
+export function run(): string {
+  const items = [4, 3, 2, 1];
+  let trace = '';
+  try {
+    items.sort((a, b) => compare(a, b));
+    trace += 'sorted';
+  } catch (err) {
+    if (err instanceof Error) trace += err.message;
+  } finally {
+    trace += '/' + items.join();
+  }
+  return trace;
+}
+`, ['run']);
+});
+
 const SOURCE = `function show(items: readonly number[]): string {
   return '[' + items.join(',') + ']';
 }

@@ -3331,14 +3331,21 @@ impl<'m> Emitter<'m> {
         }
         let label = self.loop_labels.get();
         self.loop_labels.set(label + 1);
-        // An owned local sorted in place is taken out of its binding and written back.
+        // A catch or finally can observe the original array after a failed sort.
+        let fails = callback.is_some_and(|cb| crate::effects::body_fails(&cb.body, &self.fallible));
+        let preserve = fails && self.catching();
         let values = match input {
             Expr::Variable { name }
                 if scope
                     .get(name)
                     .is_some_and(|local| local.mutable && !local.borrowed) =>
             {
-                format!("::core::mem::take(&mut {})", self.emitted_name(name, scope))
+                let name = self.emitted_name(name, scope);
+                if preserve {
+                    format!("{name}.clone()")
+                } else {
+                    format!("::core::mem::take(&mut {name})")
+                }
             }
             _ => self.owned_value(input, scope)?.expect(ty, "sorted array")?,
         };
@@ -3406,6 +3413,10 @@ impl<'m> Emitter<'m> {
             let emitted = self.emitted_name(name, &inner);
             prologue.push(format!("let {emitted} = {reference}{items}[{position}];"));
         }
+        // TimSort calls a Rust closure. Its errors must leave the closure
+        // before they can reach a catch or finally around the sort call.
+        let frames = self.frames.take();
+        let fallible = self.current_fallible.replace(fails);
         let saved = self.output.replace(String::new());
         self.callbacks
             .borrow_mut()
@@ -3420,6 +3431,8 @@ impl<'m> Emitter<'m> {
         });
         self.callbacks.borrow_mut().pop();
         let body = self.output.replace(saved);
+        self.current_fallible.set(fallible);
+        self.frames.replace(frames);
         outcome?;
         if !tail && !self.leaves(&callback.body) {
             return invalid("every path through a callback must end in a return");
@@ -3430,14 +3443,13 @@ impl<'m> Emitter<'m> {
             String::new()
         };
         // A comparator that may throw stops the sort with its error; the array is unchanged.
-        let fails = crate::effects::body_fails(&callback.body, &self.fallible);
-        let (error, finish) = if fails {
-            (self.error_type(), "?".to_owned())
+        let error = if fails {
+            self.error_type()
         } else {
-            ("::core::convert::Infallible".to_owned(), String::new())
+            "::core::convert::Infallible".to_owned()
         };
         let sorted = if fails {
-            format!("{order}{finish}")
+            self.must_propagate(&order)?
         } else {
             format!(
                 "match {order} {{ ::core::result::Result::Ok(order) => order, ::core::result::Result::Err(never) => match never {{}} }}"

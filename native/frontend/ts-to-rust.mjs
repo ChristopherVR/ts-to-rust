@@ -30453,6 +30453,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const read = { kind: "load", target };
     return [{ kind: "store", target, value: combineField(binding.type, op, read, value, update.right) }];
   }
+  function stateArrayChange(node, binding, locals, statement) {
+    const type = binding.type;
+    const element = elementOf(type);
+    if (!element || tupleOf(type) || !(binding.declaration.parent.flags & typescript_default.NodeFlags.Const)) return void 0;
+    const op = node.expression.name.text;
+    const self = ["fill", "copyWithin", "sort", "reverse"].includes(op);
+    if (self ? !statement : !["push", "pop", "shift", "unshift", "splice"].includes(op)) return void 0;
+    usedData.add(binding);
+    const target = { kind: "static", name: binding.irName };
+    if (op === "sort" || op === "reverse") {
+      const sorted = orderedArray(node, element, { kind: "load", target }, locals);
+      return { type: "void", ir: { kind: "mutate", target, op: "writeback", args: [sorted] } };
+    }
+    return arrayChangeAt(node, type, target, locals);
+  }
   function stateMutation(update, binding, locals) {
     const op = update.expression.name.text;
     const type = binding.type;
@@ -30461,6 +30476,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = update.arguments;
     if (args.some(typescript_default.isSpreadElement)) fail2(update, "spread arguments are unsupported");
     const target = { kind: "static", name: binding.irName };
+    if (op !== "push" && !q(update)) {
+      const changed = stateArrayChange(update, binding, locals, true);
+      if (changed) return [{ kind: "expr", value: changed.ir }];
+    }
     if (op === "push" && elementOf(type)) {
       if (!args.length) return [];
       const items = args.map((arg) => coerce(owned(expression(arg, locals), arg), elementOf(type), arg));
@@ -32467,6 +32486,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         key: access.key
       } };
       return narrowNullish(narrowRead(read, node), node);
+    }
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && !q(node.expression) && !q(node) && CHANGING_METHODS2.has(node.expression.name.text)) {
+      const receiver = stripParens3(node.expression.expression);
+      const binding = stateCollectionAt(receiver);
+      if (binding && !locals.has(checker.getSymbolAtLocation(receiver))) {
+        const changed2 = stateArrayChange(node, binding, locals, false);
+        if (changed2) return changed2;
+      }
     }
     if (typescript_default.isCallExpression(node) && sharedCollections.size && typescript_default.isPropertyAccessExpression(node.expression) && !q(node.expression) && !q(node) && ["pop", "shift", "unshift", "splice", "fill", "copyWithin", "sort", "reverse"].includes(node.expression.name.text)) {
       const receiver = stripParens3(node.expression.expression);
@@ -44395,9 +44422,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return void 0;
   }
-  function sharedSort(node, receiver, info, locals) {
+  function orderedArray(node, element, input, locals) {
     const op = node.expression.name.text;
-    const element = elementOf(info.sharedCollection);
     if (!element) fail2(node, `${op} requires an array`);
     const args = node.arguments;
     if (args.some(typescript_default.isSpreadElement)) fail2(node, "spread arguments are unsupported");
@@ -44405,19 +44431,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (op === "sort" && !args.length && !["text", "f64", "bool"].includes(element)) {
       fail2(node, "sort without a comparator compares strings; supported for string, number and boolean arrays");
     }
+    const sorted = { kind: "arraysort", input };
+    if (op === "reverse") sorted.reverse = true;
+    else if (args.length) sorted.callback = lowerCallback(args[0], locals, { element, result: "f64", owner: "sort" });
+    return sorted;
+  }
+  function sharedSort(node, receiver, info, locals) {
+    const element = elementOf(info.sharedCollection);
     const value = definedReceiver(expression(receiver, locals), receiver);
     if (definedOf(value.type)) fail2(receiver, "changing a collection that may be missing is unsupported here; test it first");
     if (value.type === info.sharedCollection) {
-      const sorted2 = { kind: "arraysort", input: value.ir };
-      if (op === "reverse") sorted2.reverse = true;
-      else if (args.length) sorted2.callback = lowerCallback(args[0], locals, { element, result: "f64", owner: "sort" });
-      return { type: value.type, ir: sorted2 };
+      return { type: value.type, ir: orderedArray(node, element, value.ir, locals) };
     }
     const name = "__tsr_sorted" + chainCount++;
     const target = { kind: "field", object: { kind: "variable", name }, field: "items" };
-    const sorted = { kind: "arraysort", input: { kind: "load", target } };
-    if (op === "reverse") sorted.reverse = true;
-    else if (args.length) sorted.callback = lowerCallback(args[0], locals, { element, result: "f64", owner: "sort" });
+    const sorted = orderedArray(node, element, { kind: "load", target }, locals);
     return { type: value.type, ir: {
       kind: "bind",
       name,
@@ -44618,37 +44646,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail2(node, `typed array ${op} on a shared typed array is unsupported`);
   }
   function sharedArrayChange(node, receiver, info, locals) {
-    const op = node.expression.name.text;
-    const element = elementOf(info.sharedCollection);
-    if (!element) fail2(node, `${op} requires an array`);
-    const args = node.arguments;
-    if (args.some(typescript_default.isSpreadElement)) fail2(node, "spread arguments are unsupported");
     const raw = definedReceiver(expression(receiver, locals), receiver);
     if (definedOf(raw.type)) fail2(receiver, "changing a collection that may be missing is unsupported here; test it first");
     const value = raw.type === info.sharedCollection ? { type: classType(info), ir: { kind: "objnew", class: info.name, fields: [raw.ir] } } : raw;
     const target = { kind: "field", object: value.ir, field: "items" };
+    const change = arrayChangeAt(node, info.sharedCollection, target, locals);
+    return change.type === "void" ? { type: value.type, ir: change.ir } : change;
+  }
+  function arrayChangeAt(node, type, target, locals) {
+    const op = node.expression.name.text;
+    const element = elementOf(type);
+    if (!element) fail2(node, `${op} requires an array`);
+    const args = node.arguments;
+    if (args.some(typescript_default.isSpreadElement)) fail2(node, "spread arguments are unsupported");
     const number = (arg) => {
       const lowered = expression(arg, locals);
       if (lowered.type !== "f64") fail2(arg, `${op} takes numeric positions`);
       return lowered.ir;
     };
     const items = (list) => list.map((arg) => coerce(owned(expression(arg, locals), arg), element, arg));
-    const removed = definedOf(element) ? element : optionalOf2(element);
     if (op === "pop" || op === "shift") {
       if (args.length) fail2(node, `${op} takes no arguments`);
-      return { type: removed, ir: { kind: "mutate", target, op, args: [] } };
+      return { type: elementRead(type), ir: { kind: "mutate", target, op, args: [] } };
     }
+    if (op === "push") return { type: "f64", ir: { kind: "mutate", target, op: "pushlength", args: items(args) } };
     if (op === "unshift") return { type: "f64", ir: { kind: "mutate", target, op, args: items(args) } };
     if (op === "fill") {
       if (!args.length || args.length > 3) fail2(node, "fill takes a value and optional bounds");
       const [fill, ...bounds] = args;
       const filled = coerce(owned(expression(fill, locals), fill), element, fill);
-      const positions = bounds.map(number);
-      if (positions.length < 2) positions.push(...[
-        { kind: "literal", type: "f64", value: "0" },
-        { kind: "nonfinite", value: "infinity" }
-      ].slice(positions.length));
-      return { type: value.type, ir: { kind: "mutate", target, op: "fill", args: [filled, ...positions] } };
+      const start2 = bounds[0] && !isUndefined(bounds[0]) ? number(bounds[0]) : numberIr("f64", "0");
+      const end = bounds[1] && !isUndefined(bounds[1]) ? number(bounds[1]) : { kind: "nonfinite", value: "infinity" };
+      return { type: "void", ir: { kind: "mutate", target, op: "fill", args: [filled, start2, end] } };
     }
     if (op === "copyWithin") {
       if (args.length > 3) fail2(node, "copyWithin takes a target, start and optional end");
@@ -44656,12 +44685,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const to = positions[0] ?? { kind: "literal", type: "f64", value: "0" };
       const start2 = positions[1] ?? { kind: "literal", type: "f64", value: "0" };
       const end = positions[2] ?? { kind: "nonfinite", value: "infinity" };
-      return { type: value.type, ir: { kind: "mutate", target, op: "copywithin", args: [to, start2, end] } };
+      return { type: "void", ir: { kind: "mutate", target, op: "copywithin", args: [to, start2, end] } };
     }
     const start = args.length ? number(args[0]) : { kind: "literal", type: "f64", value: "0" };
     const counted = { kind: "literal", type: "bool", value: String(args.length !== 1) };
     const count = args.length >= 2 ? number(args[1]) : { kind: "literal", type: "f64", value: "0" };
-    return { type: info.sharedCollection, ir: { kind: "mutate", target, op, args: [start, counted, count, ...items(args.slice(2))] } };
+    return { type, ir: { kind: "mutate", target, op, args: [start, counted, count, ...items(args.slice(2))] } };
   }
   function handleAt(receiver, locals) {
     let bare = stripParens3(receiver);

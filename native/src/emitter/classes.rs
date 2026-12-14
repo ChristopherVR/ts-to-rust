@@ -1350,15 +1350,11 @@ impl<'m> Emitter<'m> {
                     ),
                     _ => return invalid("unsupported in-place array change"),
                 };
-                let target = match &place.accessor {
-                    Some(field) => format!("o.mut_{field}()"),
-                    None => "v".to_owned(),
+                let closure = match &place.accessor {
+                    Some(field) => format!("|o| {{ let v = o.mut_{field}(); {body} }}"),
+                    None => format!("|v| {{ {body} }}"),
                 };
-                let binding = if place.accessor.is_some() { "o" } else { "v" };
-                let change = format!(
-                    "{}.with_mut(|{binding}| {{ let v = {target}; {body} }})",
-                    place.receiver
-                );
+                let change = format!("{}.with_mut({closure})", place.receiver);
                 return Ok((result, wrap_prelude(&place.prelude, change)));
             }
             _ => return invalid("unsupported in-place change of a field"),
