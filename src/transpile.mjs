@@ -3556,6 +3556,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const target = sym && nonEntryFns.get(sym);
           if (target) mark(target);
         }
+        if (hasImportChoices && ts.isCallExpression(node) && !q(node)) {
+          const member = stripParens(node.expression);
+          if ((ts.isPropertyAccessExpression(member)
+              || ts.isElementAccessExpression(member) && ts.isStringLiteralLike(member.argumentExpression)) && !q(member)) {
+            // The checker may not name a function behind a finite-choice namespace.
+            // Keep only the called export from each module the import already linked.
+            for (const item of selectedImportChoices(stripParens(member.expression)) ?? []) {
+              const target = namespaceMember(member, item.symbol);
+              if (target) mark(nonEntryFns.get(target));
+            }
+          }
+        }
         ts.forEachChild(node, scanNode);
       };
       for (const module of modules.keys()) {
@@ -4211,12 +4223,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  function selectedImportChoices(receiver, call = awaitedImport(receiver)) {
+    return (call ? dynamicImports.get(call) : namespaceOf(receiver))?.choices;
+  }
+
   // Link one member per possible module. Only the selected arm executes, so
   // arguments and state reads stay on the correct side of the await.
   function selectedImport(node, member, locals) {
     const receiver = stripParens(member.expression);
     const call = awaitedImport(receiver);
-    const choices = (call ? dynamicImports.get(call) : namespaceOf(receiver))?.choices;
+    const choices = selectedImportChoices(receiver, call);
     if (!choices) return;
     const key = call ? expression(receiver, locals).ir : namespaceId(receiver, locals);
     let type;

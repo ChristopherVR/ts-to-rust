@@ -139,6 +139,22 @@ async function traces(t, entry, modules, names, expected, nodeNext = false) {
 
 test('import() settles when Node 24 settles it', t => traces(t, ENTRY, MODULES, ['first', 'joined', 'again'], EXPECTED));
 
+test('finite import retains the concrete functions called through its namespace', t => traces(t, `
+type Path = './left.js' | './right.js';
+function pick(right: boolean): Path { return right ? './right.js' : './left.js'; }
+async function read(right: boolean, shift: number): Promise<string> {
+  const pending = import(pick(right));
+  const selected = await pending;
+  return selected.VALUE + ':' + selected.readValue(shift);
+}
+export async function run(): Promise<string> {
+  return (await read(false, 3)) + '/' + (await read(true, 4));
+}
+`, {
+  'left.ts': 'export const VALUE = 42; export function readValue(n: number): number { return VALUE + n; }',
+  'right.ts': 'export const VALUE = 77; export function readValue(n: number): number { return VALUE + n * 2; }',
+}, ['run'], ['run: 42:45/77:85']));
+
 test('finite import paths evaluate once and retain the selected live namespace', t => traces(t, LOG + `
 import * as loaded from './loaded.js';
 type Path = './loaded.js' | './lazy.js' | './other.js';

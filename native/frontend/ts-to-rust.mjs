@@ -30364,6 +30364,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const target = sym && nonEntryFns.get(sym);
           if (target) mark(target);
         }
+        if (hasImportChoices && typescript_default.isCallExpression(node) && !q(node)) {
+          const member = stripParens3(node.expression);
+          if ((typescript_default.isPropertyAccessExpression(member) || typescript_default.isElementAccessExpression(member) && typescript_default.isStringLiteralLike(member.argumentExpression)) && !q(member)) {
+            for (const item of selectedImportChoices(stripParens3(member.expression)) ?? []) {
+              const target = namespaceMember(member, item.symbol);
+              if (target) mark(nonEntryFns.get(target));
+            }
+          }
+        }
         typescript_default.forEachChild(node, scanNode);
       };
       for (const module of modules.keys()) {
@@ -30948,10 +30957,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       plainLinks.delete(link);
     }
   }
+  function selectedImportChoices(receiver, call = awaitedImport(receiver)) {
+    return (call ? dynamicImports.get(call) : namespaceOf(receiver))?.choices;
+  }
   function selectedImport(node, member, locals) {
     const receiver = stripParens3(member.expression);
     const call = awaitedImport(receiver);
-    const choices = (call ? dynamicImports.get(call) : namespaceOf(receiver))?.choices;
+    const choices = selectedImportChoices(receiver, call);
     if (!choices) return;
     const key = call ? expression(receiver, locals).ir : namespaceId(receiver, locals);
     let type;
