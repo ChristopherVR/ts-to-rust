@@ -5436,7 +5436,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           })(currentFunction);
           return empty;
         };
-        if (local.cell && (!definedOf(local.type) || !symbol.valueDeclaration || assignedEmpty())) return read;
+        if (local.cell && (!definedOf(local.type) || !symbol.valueDeclaration
+            || (reboundByClosure.has(symbol) || ts.getContainingFunction(node) !== ts.getContainingFunction(symbol.valueDeclaration))
+              && assignedEmpty())) return read;
         if (nullishOf(local.type) && ts.isIdentifier(node)) return narrowNullish(read, node);
         if (unionAt(local.type) && ts.isIdentifier(node)) return narrowUnion(read, node);
         // TypeScript proved this read of an optional local is defined (for example after an

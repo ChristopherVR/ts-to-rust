@@ -280,6 +280,23 @@ export function buildModel(program, pkg, { errors } = {}) {
       ts.forEachChild(node, child => visit(child, nested));
     })(source, false);
   }
+  // A top-level function declaration replaced at load time (e.g. feature-detected `__set__ = ...`)
+  // uses the live function from module initialization when no function body reassigns it.
+  for (const info of functions.values()) {
+    if (runtimeWrites.has(info.symbol)) continue;
+    const state = heap.modules.get(info.module.file);
+    const live = state?.status === 'done' ? state.scope.vars.get(info.name)?.value : undefined;
+    let env = live instanceof JsFunction ? live.scope : undefined;
+    while (env && env !== state?.scope && !env.vars?.size) env = env.parent;
+    if (live instanceof JsFunction && live.node !== info.decl
+        && (ts.isFunctionExpression(live.node) || ts.isArrowFunction(live.node))
+        && live.node.body && env === state.scope) {
+      const prev = info.decl;
+      info.decl = live.node;
+      const entry = info.module.declarations.find(d => d.kind === 'function' && d.info === info && d.node === prev);
+      if (entry) entry.node = live.node;
+    }
+  }
 
   // Pass 2: the remaining top-level statements.
   for (const module of modules.values()) {

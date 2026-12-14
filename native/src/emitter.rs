@@ -5463,12 +5463,6 @@ impl<'m> Emitter<'m> {
             if matches!(expression, Expr::Unwrap { .. }) {
                 return Ok(place);
             }
-            if let Expr::Variable { name } = expression
-                && scope.get(name).is_none()
-                && matches!(self.globals.get(name.as_str()), Some(Global::Constant(_)))
-            {
-                return Ok(format!("&*{place}"));
-            }
             return Ok(format!("&{place}"));
         }
         Ok(format!(

@@ -77,8 +77,8 @@ export function callerArguments(program, sources) {
       const decl = checker.getResolvedSignature(node)?.declaration;
       if (decl?.getSourceFile().isDeclarationFile && !program.isSourceFileDefaultLibrary(decl.getSourceFile())) {
         const key = signatureKey(decl);
-        if (!calls.has(key)) calls.set(key, { params: new Map(), sites: [] });
-        const { params, sites } = calls.get(key);
+        if (!calls.has(key)) calls.set(key, { params: new Map(), sites: [], props: new Map() });
+        const { params, sites, props } = calls.get(key);
         const args = node.arguments ?? [];
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
             && !args.some(ts.isSpreadElement)) sites.push({ name: node.expression.name, count: args.length });
@@ -86,6 +86,16 @@ export function callerArguments(program, sources) {
         decl.parameters.filter(param => !ts.isIdentifier(param.name) || param.name.text !== 'this').forEach((param, index) => {
           const arg = args[index];
           if (arg && ts.isSpreadElement(arg)) spread = true;
+          if (arg && !spread && ts.isObjectLiteralExpression(strip(arg))) {
+            if (!props.has(index)) props.set(index, new Set());
+            const names = props.get(index);
+            for (const prop of strip(arg).properties) {
+              if ((ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop) || ts.isMethodDeclaration(prop))
+                  && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))) {
+                names.add(prop.name.text);
+              }
+            }
+          }
           const fact = arg && !spread && !param.dotDotDotToken ? argumentKind(param, arg) : undefined;
           if (!params.has(index)) params.set(index, fact);
           else if (params.get(index) !== fact) params.set(index, undefined);
@@ -952,10 +962,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     add(id, fromType(inner, info));
     return ['promise:' + find(id)];
   }
-  function fromType(type, thisClass) {
+  function fromType(type, thisClass, passedProps, allowFn = false) {
     if (!type) return [];
     if (type.flags & (F.Any | F.Unknown)) return [];
-    if (type.isUnion()) return type.types.flatMap(part => fromType(part, thisClass));
+    if (type.isUnion()) {
+      const parts = type.types.flatMap(part => fromType(part, thisClass, passedProps, allowFn));
+      if (parts.some(f => f.startsWith('fn:')) && parts.some(f => !f.startsWith('fn:') && f !== 'undefined' && f !== 'null')) {
+        return parts.filter(f => !f.startsWith('fn:'));
+      }
+      return parts;
+    }
     if (type.flags & F.NumberLike) return ['number'];
     if (type.flags & F.StringLike) return ['string'];
     if (type.flags & F.BooleanLike) return ['boolean'];
@@ -1018,19 +1034,21 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         && !checker.getIndexInfosOfType(type).length && checker.getPropertiesOfType(type).length
         && !(type.symbol?.declarations ?? []).some(inLibrary)) {
       const key = 'trec:' + checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
-      if (declaredRecords.has(key)) return ['record:' + find(declaredRecords.get(key))];
-      const root = slot(key, 'record');
-      declaredRecords.set(key, root);
+      const existing = declaredRecords.has(key);
+      const root = existing ? declaredRecords.get(key) : slot(key, 'record');
+      if (!existing) declaredRecords.set(key, root);
       const info = recordInfo(root);
       for (const property of checker.getPropertiesOfType(type)) {
         if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) continue;
+        const seedFn = Boolean(passedProps?.has(property.name));
+        if (existing && !seedFn) continue;
         // A field declared with values of several kinds (`mtime?: Date | string | number`), or of
-        // a type with no facts (`any`, a function), is a field without seeded values: the code
-        // that writes it is the evidence.
-        const facts = fromType(checker.getTypeOfSymbol(property), thisClass);
+        // a type with no facts (`any`, an unpassed function), is a field without seeded values:
+        // the code that writes it is the evidence.
+        const facts = fromType(checker.getTypeOfSymbol(property), thisClass, undefined, seedFn);
         const kinds = new Set(facts.filter(fact => fact !== 'undefined' && fact !== 'null').map(fact => fact.replace(/:.*/u, '')));
         const seeded = kinds.size <= 1 || facts.every(fact => PRIMITIVES.includes(fact) || fact === 'null' || fact === 'undefined' || fact === 'lib:Date');
-        const field = slot(`${key}:${property.name}`, property.name);
+        const field = recordInfo(root).fields.get(property.name) ?? slot(`${key}:${property.name}`, property.name);
         recordInfo(root).fields.set(property.name, field);
         if (property.flags & ts.SymbolFlags.Optional) {
           recordInfo(root).optional.add(property.name);
@@ -1041,9 +1059,35 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       void info;
       return ['record:' + find(root)];
     }
+    // A declared single-signature function type (`(source: string) => string`,
+    // `interface ErrorHandlerFunction { (level: ..., msg: string, context: any): void }`),
+    // seeded only for option properties the consumer actually passes.
+    const calls = allowFn && (type.flags & F.Object) ? type.getCallSignatures() : [];
+    if (calls.length === 1 && !type.getConstructSignatures().length && !checker.getPropertiesOfType(type).length) {
+      const sig = calls[0];
+      const decl = sig.declaration;
+      if (decl?.getSourceFile().isDeclarationFile && !inLibrary(decl) && !sig.typeParameters?.length
+          && decl.parameters && decl.parameters.every(p => ts.isIdentifier(p.name) && !p.dotDotDotToken)) {
+        const fact = fnFact(decl);
+        if (!declaredFunctions.has(decl)) {
+          declaredFunctions.add(decl);
+          sig.getParameters().forEach((param, index) => {
+            const pNode = decl.parameters[index];
+            if (!pNode) return;
+            const pFacts = fromType(checker.getTypeOfSymbol(param), thisClass);
+            if (pFacts.length) add(paramSlot(pNode), pFacts);
+            if (pNode.questionToken) add(paramSlot(pNode), ['undefined']);
+          });
+          const rFacts = fromType(sig.getReturnType(), thisClass);
+          if (rFacts.length) add(returnSlot(decl), rFacts);
+        }
+        return [fact];
+      }
+    }
     return [];
   }
   const declaredRecords = new Map();
+  const declaredFunctions = new Set();
   function hasAny(type, depth = 0) {
     if (!type || depth > 4) return false;
     if (type.flags & F.Any) return true;
@@ -1205,7 +1249,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const js = fn.parameters[index];
         if (!js || index >= count) return;
         const declared = checker.getTypeOfSymbol(parameter);
-        let facts = declaredPromise(declared, paramSlot(js, suffix), info) ?? fromType(declared, info);
+        const passedProps = signature.declaration && seeds.argumentsAt?.get(signatureKey(signature.declaration))?.props?.get(index);
+        let facts = declaredPromise(declared, paramSlot(js, suffix), info) ?? fromType(declared, info, passedProps);
         // A constrained generic such as T extends 'text' | 'bytes' still
         // identifies one runtime primitive kind.
         if (!facts.length && declared.flags & F.TypeParameter) {
@@ -1568,6 +1613,45 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   }
 
   // `suffixes`: the copies of `fn` that receive the arguments.
+  const paramLiterals = new Map();
+  function noteParamLiteral(id, lit) {
+    const cur = paramLiterals.get(id);
+    if (cur === null) return;
+    if (lit === undefined) {
+      if (cur !== null) {
+        paramLiterals.set(id, null);
+        changed = true;
+      }
+      return;
+    }
+    if (!cur) {
+      paramLiterals.set(id, new Set([lit]));
+      changed = true;
+    } else if (!cur.has(lit)) {
+      cur.add(lit);
+      changed = true;
+    }
+  }
+  function constantStringKey(node, context) {
+    if (!node) return undefined;
+    node = strip(node);
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isIdentifier(node)) {
+      const sym = checker.getSymbolAtLocation(node);
+      const decl = sym?.valueDeclaration;
+      if (decl && ts.isParameter(decl) && !assignedVars.has(sym)) {
+        const lits = paramLiterals.get(paramSlot(decl, sfx(node, context)));
+        if (lits && lits.size === 1) return [...lits][0];
+      }
+      return undefined;
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken) {
+      const left = constantStringKey(node.left, context);
+      const right = constantStringKey(node.right, context);
+      if (left !== undefined && right !== undefined) return left + right;
+    }
+    return undefined;
+  }
   function flowArguments(fn, args, context, suffixes = [''], callback = false) {
     if (!argumentCounts.has(fn)) argumentCounts.set(fn, new Set());
     argumentCounts.get(fn).add(args.some(ts.isSpreadElement) ? -1 : args.length);
@@ -1586,9 +1670,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (callback) add(callbackPosition(fn, suffixes[0], index), value);
       if (TRACE) tracing = argument;
       if (parameter && !parameter.dotDotDotToken) {
+        const lit = constantStringKey(argument, context);
         for (const s of suffixes) {
           add(paramSlot(parameter, s), value);
           fromArgument(paramSlot(parameter, s), argument);
+          noteParamLiteral(paramSlot(parameter, s), lit);
         }
       }
     });
@@ -2671,6 +2757,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // Statements walked in some copy: a dead statement never walked is dead in every copy.
   const walkedStatements = new Set();
   const voidReturns = new Set();
+  const voidCalls = new Set();
+  const fixedPropertyKeys = new Map();
   const deadStatements = new Set();
   function markDead(statement, suffix) {
     deadCode.add(nodeId(statement) + suffix);
@@ -3429,7 +3517,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       }
       case K.BinaryExpression: return binary(node, context);
       case K.AwaitExpression: return fulfilled(typeOf(node.expression, context));
-      case K.CallExpression: return call(node, context);
+      case K.CallExpression: {
+        const result = call(node, context);
+        if (!result.length || result.every(fact => fact === 'undefined')) {
+          voidCalls.add(nodeId(node) + sfx(node, context));
+        }
+        return result;
+      }
       case K.NewExpression: {
         const exported = model.exportedGlobal(strip(node.expression));
         const target = strip(node.expression);
@@ -4497,6 +4591,20 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (element === undefined && recordsOf(object).length && dictionaryKey(target, index, context)) {
         if (object.every(fact => fact.startsWith('record:'))) dictionaryWrites.add(nodeId(target) + sfx(target, context));
         for (const root of recordsOf(object)) add(makeDictionary(root), value);
+      } else if (element === undefined && classesOf(object).length && constantStringKey(target.argumentExpression, context)
+          && /^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(constantStringKey(target.argumentExpression, context))) {
+        const fixedKey = constantStringKey(target.argumentExpression, context);
+        fixedPropertyKeys.set(nodeId(target) + sfx(target, context), fixedKey);
+        hoistToCommon(classesOf(object), fixedKey, true);
+        for (const info of classesOf(object)) {
+          let owner = declaringClass(info, fixedKey);
+          if (!owner) {
+            own.get(info).add(fixedKey);
+            changed = true;
+            owner = info;
+          }
+          add(propertySlot(owner, fixedKey), value);
+        }
       } else if (element === undefined && classesOf(object).length && index.length && index.every(fact => fact === 'number' || fact === 'undefined')) {
         // An element write may run with an index that inference cannot prove defined; the
         // lowering asserts it.
@@ -5770,6 +5878,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     emptyElements.clear();
     walkedStatements.clear();
     voidReturns.clear();
+    voidCalls.clear();
+    fixedPropertyKeys.clear();
     callbackCalls.clear();
     deadStatements.clear();
     walkedVariants.clear();
@@ -6959,6 +7069,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // some copy): JavaScript throws a TypeError there.
     mayBeEmpty: node => (receivers.get(node) ?? []).some(isEmpty),
     isVoidReturn: (node, s = '') => voidReturns.has(nodeId(node) + s),
+    isVoidCall: (node, s = '') => voidCalls.has(nodeId(node) + s),
+    fixedPropertyKey: (node, s = '') => fixedPropertyKeys.get(nodeId(node) + s),
     isMixedIndexKey: (node, s = '') => mixedIndexKeys.has(nodeId(node) + s),
     isNanOperand: (node, s = '') => nanOperands.has(nodeId(node) + s),
     isAlwaysTaken: (node, s = '') => alwaysTaken.has(nodeId(node) + s),

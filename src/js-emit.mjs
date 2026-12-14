@@ -1483,7 +1483,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         out.add(`  __tsr_${key}: ${type} = undefined;\n` + accessors(key, type), info.decl.getStart(source));
         continue;
       }
-      out.add(assigned.has(key) ? `  ${ov(key)}${key}: ${type};\n` : `  ${ov(key)}${key}: ${type} = undefined;\n`, info.decl.getStart(source));
+      out.add(assigned.has(key) ? `  ${ov(key)}${key}: ${type};\n`
+        : `  ${ov(key)}${key}: ${type} = ${type === 'number' ? '0' : 'undefined'};\n`, info.decl.getStart(source));
     }
     // Prototype data of a field hoisted onto a base class is assigned by the constructor instead
     // (TypeScript classes cannot redeclare the field). That is the same value as long as no base
@@ -2420,7 +2421,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
     const read = /\bundefined$/u.test(element) ? 'list[index]' : 'list[index]!';
     // `find` reads every index below `length` (a missing one is \`undefined\`, which the read asserts).
     const text = method === 'find' ? `export function ${name}(list: ${listType}, predicate: ${given}): ${element} | undefined {
-  const length = list.length;
+  const length = list.length ?? 0;
   for (let index = 0; index < length; index++) {
     const value: ${element} = ${read};
     if (predicate(value)) return value;
@@ -2429,7 +2430,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
 }
 ` : method === 'filter' ? `export function ${name}(list: ${listType}, predicate: ${given}): ${elements} {
   const found: ${elements} = [];
-  const length = list.length;
+  const length = list.length ?? 0;
   for (let index = 0; index < length; index++) {
     if (index in list) {
       const value: ${element} = ${read};
@@ -2439,7 +2440,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
   return found;
 }
 ` : `export function ${name}(list: ${listType}, item: ${given}): number {
-  const length = list.length;
+  const length = list.length ?? 0;
   for (let index = 0; index < length; index++) {
     if (index in list && list[index] === item) return index;
   }
@@ -2581,6 +2582,19 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       if (ts.isReturnStatement(node) && types.isVoidReturn(node, env.s)) {
         const pos = node.expression.getStart(source);
         edits.push({ pos, end: pos, text: 'void ' });
+      }
+      // A void call tested for truthiness (`callback(n) ? a : b`) always evaluates to undefined (falsy).
+      if (ts.isCallExpression(node) && inTest(node) && types.isVoidCall(node, env.s)) {
+        const start = node.getStart(source);
+        edits.push({ pos: start, end: start, text: '(' });
+        edits.push({ pos: node.end, end: node.end, text: ', false)', after: true, outermost: true });
+      }
+      // A computed class property write whose key resolves to a single identifier (`object['$$' + key] = value`).
+      if (ts.isElementAccessExpression(node) && types.fixedPropertyKey(node, env.s)) {
+        const key = types.fixedPropertyKey(node, env.s);
+        visit(node.expression);
+        edits.push({ pos: node.expression.end, end: node.end, text: '.' + key });
+        return;
       }
       const operand = ts.isExpression(node) && types.recordOperand(node, env.s, classRef);
       if (operand) {

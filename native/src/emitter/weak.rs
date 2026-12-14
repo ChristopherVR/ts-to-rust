@@ -101,7 +101,17 @@ impl Emitter<'_> {
             {
                 return invalid(format!("a weak key or target must be an object, got {ty}"));
             }
-            self.record_borrow(arg, scope)
+            let borrowed = self.record_borrow(arg, scope)?;
+            if let Expr::Variable { name } = arg
+                && scope.get(name).is_none()
+                && matches!(
+                    self.globals.get(name.as_str()),
+                    Some(super::Global::Constant(_))
+                )
+            {
+                return Ok(format!("&*{}", borrowed.trim_start_matches('&')));
+            }
+            Ok(borrowed)
         };
         Ok(match op {
             WeakOp::ToKey => {
