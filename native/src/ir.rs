@@ -180,6 +180,8 @@ pub(crate) enum Mutation {
     /// `array.splice(start, deleteCount?, items...)` (the arguments are the start, whether a
     /// delete count is given, the delete count, then the items): the removed elements.
     Splice,
+    /// Start, delete count and the evaluated array of insertion arguments.
+    SpliceSpread,
     /// `array.fill(value, start, end)` (`start` and `end` as JavaScript defaults them).
     Fill,
     /// `array.copyWithin(target, start, end)` including overlapping ranges.

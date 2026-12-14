@@ -615,7 +615,7 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     ['class A { m(): number { return 1; } }\nexport function f(): number { const a = new A(); const g = a.m; return g(); }', /a method cannot be used as a value/u],
     ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l[0] ??= 2; return l[0]!; }', /\?\?= on an element of a L is unsupported/u],
     ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l.length ??= 0; return l.length; }', /\?\?= on the length of a L is unsupported/u],
-    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1, 2); l.splice(0, 1, ...[3, 4]); return l.length; }', /spread arguments are unsupported/u],
+    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); const positions: [number, number] = [0, 1]; l.splice(...positions); return l.length; }', /splice requires explicit positions/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

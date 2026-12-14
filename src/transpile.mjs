@@ -5135,7 +5135,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isCallExpression(node) && sharedCollections.size && ts.isPropertyAccessExpression(node.expression)
         && !q(node.expression) && !q(node)
-        && ['pop', 'shift', 'unshift', 'splice', 'fill', 'copyWithin', 'sort', 'reverse'].includes(node.expression.name.text)) {
+        && ['push', 'pop', 'shift', 'unshift', 'splice', 'fill', 'copyWithin', 'sort', 'reverse'].includes(node.expression.name.text)) {
       const receiver = stripParens(node.expression.expression);
       const info = handleAt(receiver, locals);
       if (info && elementOf(info.sharedCollection)) {
@@ -16015,14 +16015,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const declarations = checker.getSymbolAtLocation(node.expression.name)?.declarations ?? [];
     if (!declarations.length || !declarations.every(decl => isDefaultLibrary(decl.getSourceFile()))) return undefined;
     const args = node.arguments;
-    if (args.some(ts.isSpreadElement) && name !== 'push' && name !== 'unshift') fail(node, 'spread arguments are unsupported');
+    if (args.some(ts.isSpreadElement) && !['push', 'unshift', 'splice'].includes(name)) fail(node, 'spread arguments are unsupported');
     const object = arrayObject(receiver, info, locals);
     const target = { kind: 'field', object: object.ir, field: info.items.ir };
     const element = elementOf(info.items.type);
     const values = (list, type) => list.map(arg => coerce(owned(expression(arg, locals), arg), type, arg));
     const number = arg => coerce(expression(arg, locals), 'f64', arg);
     const change = (op, lowered, type) => ({ type, ir: { kind: 'mutate', target, op, args: lowered } });
-    if (args.some(ts.isSpreadElement)) return arrayChangeAt(node, info.items.type, target, locals);
+    if (name !== 'splice' && args.some(ts.isSpreadElement)) return arrayChangeAt(node, info.items.type, target, locals);
     switch (name) {
       case 'push':
         if (statement && !args.length) return { type: 'void', ir: undefined };
@@ -16037,6 +16037,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fail(node, `splice of a ${info.tsName} makes its result with the class's constructor (Symbol.species), which here has effects`);
         }
         if (!args.length) fail(node, 'splice needs a start index');
+        if (args.some(ts.isSpreadElement)) return arrayChangeAt(node, info.items.type, target, locals);
         const [start, count, ...items] = args;
         return change('splice', [number(start), { kind: 'literal', type: 'bool', value: String(Boolean(count)) },
           count && !isUndefined(count) ? number(count) : numberIr('f64', '0'), ...values(items, element)], info.items.type);
@@ -17980,7 +17981,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const op = update.expression.name.text;
       const type = info.sharedCollection;
       const args = update.arguments;
-      if (args.some(ts.isSpreadElement) && op !== 'push') fail(update, 'spread arguments are unsupported');
+      if (args.some(ts.isSpreadElement) && !['push', 'unshift', 'splice'].includes(op)) fail(update, 'spread arguments are unsupported');
       if ((op === 'sort' || op === 'reverse') && elementOf(type)) {
         const sorted = sharedSort(update, receiver, info, locals);
         const { ir } = sorted;
@@ -18017,26 +18018,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!args.length) return settled;
         const target = handle(receiver);
         if (args.some(ts.isSpreadElement)) {
-          const steps = [...settled];
-          const recvName = '__tsr_push_recv' + forOfEntries++;
-          const recvTarget = target.object.kind === 'variable' ? target
-            : (steps.push({ kind: 'let', name: recvName, type: classType(info), mutable: false, value: target.object }),
-               { kind: 'field', object: { kind: 'variable', name: recvName }, field: 'items' });
-          for (const arg of args) {
-            if (ts.isSpreadElement(arg)) {
-              const src = readShared(expression(arg.expression, locals), arg.expression);
-              const srcElement = elementOf(src.type);
-              if (!srcElement) fail(arg, 'push spread requires an array');
-              const item = '__tsr_push' + forOfEntries++;
-              steps.push({ kind: 'forof', name: item, mutable: false, input: src.ir,
-                body: [{ kind: 'expr', value: { kind: 'mutate', target: recvTarget, op: 'push',
-                  args: [coerce({ type: srcElement, ir: { kind: 'variable', name: item } }, element, arg)] } }] });
-            } else {
-              steps.push({ kind: 'expr', value: { kind: 'mutate', target: recvTarget, op: 'push',
-                args: [coerce(owned(expression(arg, locals), arg), element, arg)] } });
-            }
-          }
-          return steps;
+          return [...settled, { kind: 'expr', value: arrayChangeAt(update, type, target, locals).ir }];
         }
         const items = args.map(arg => coerce(owned(expression(arg, locals), arg), element, arg));
         return [...settled, { kind: 'expr', value: { kind: 'mutate', target, op: 'push', args: items } }];
@@ -18383,7 +18365,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const element = elementOf(type);
     if (!element) fail(node, `${op} requires an array`);
     const args = node.arguments;
-    if (args.some(ts.isSpreadElement)) {
+    if (args.some(ts.isSpreadElement) && op !== 'splice') {
       if (op !== 'push' && op !== 'unshift') fail(node, 'spread arguments are unsupported');
       return { type: 'f64', ir: { kind: 'mutate', target, op: op + 'spread', args: [arrayElements(args, type, locals)] } };
     }
@@ -18416,9 +18398,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'void', ir: { kind: 'mutate', target, op: 'copywithin', args: [to, start, end] } };
     }
     // splice: no arguments deletes nothing; a start alone deletes to the end.
+    if (args.slice(0, 2).some(ts.isSpreadElement)) fail(node, 'splice requires explicit positions before spread insertions');
     const start = args.length ? number(args[0]) : { kind: 'literal', type: 'f64', value: '0' };
     const counted = { kind: 'literal', type: 'bool', value: String(args.length !== 1) };
-    const count = args.length >= 2 ? number(args[1]) : { kind: 'literal', type: 'f64', value: '0' };
+    const count = args.length >= 2 && !isUndefined(args[1]) ? number(args[1]) : numberIr('f64', '0');
+    if (args.some(ts.isSpreadElement)) {
+      return { type, ir: { kind: 'mutate', target, op: 'splicespread', args: [start, count, arrayElements(args.slice(2), type, locals)] } };
+    }
     return { type, ir: { kind: 'mutate', target, op, args: [start, counted, count, ...items(args.slice(2))] } };
   }
 
@@ -18665,7 +18651,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // copies `x` before any later element or the mutation runs.
     if (ts.isSpreadElement(parent) && (ts.isArrayLiteralExpression(parent.parent)
         || ts.isCallExpression(parent.parent) && ts.isPropertyAccessExpression(parent.parent.expression)
-          && ['push', 'unshift'].includes(parent.parent.expression.name.text))) return;
+          && ['push', 'unshift', 'splice'].includes(parent.parent.expression.name.text))) return;
     // `dst.set(read, offset?)` copies `read` immediately into `dst`; only `offset` runs while `read` is in use.
     if (ts.isCallExpression(parent) && parent.arguments[0] === read
         && ts.isPropertyAccessExpression(parent.expression) && !q(parent.expression) && !q(parent)

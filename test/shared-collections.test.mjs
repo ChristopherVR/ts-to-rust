@@ -1,6 +1,41 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('shared array insertions evaluate spread arguments once and before any insertion', async t => {
+  await compareStrings(t, `
+function fail(): number { throw new Error('stop'); }
+function append(xs: number[]): number { xs.push(9); return xs.length; }
+export function run(): string {
+  const xs = [1, 2];
+  const alias = xs;
+  alias.push(3, ...xs, xs.length);
+  const before = xs.join();
+  try { alias.push(0, ...xs, fail()); } catch {}
+  const after = xs.join();
+  const size = alias.push(...xs, append(xs));
+  const front = alias.unshift(0, ...xs.slice(0, 2));
+  alias.unshift(...[6, 7]);
+  return [before, after, String(size), String(front), xs.join(), String(alias === xs)].join('/');
+}
+`, ['run']);
+});
+
+test('splice accepts spread insertions on shared arrays and array subclasses', async t => {
+  await compareStrings(t, `
+class List extends Array<number> {}
+export function run(): string {
+  const xs = [1, 2, 3];
+  const alias = xs;
+  const removed = alias.splice(-2, 1, 7, ...xs, 8);
+  const list = new List();
+  list.push(1, 2);
+  list.splice(0, 1, ...[3, 4]);
+  const other = list.splice(1, 2, ...list, ...[]);
+  return [removed.join(), xs.join(), other.join(), list.join()].join('/');
+}
+`, ['run']);
+});
+
 // `sort` and `reverse` change the array in place and return it: as the last use of an owned
 // local, the result is the local's own array.
 const SORT_RESULTS = `

@@ -117,7 +117,8 @@ export function run(): string {
   const b = values.unshift(0, ...values.slice(0, 2), ...more());
   values.push(...[7, 8]);
   values.unshift(...[]);
-  return a + '/' + b + '/' + values.join(',');
+  const removed = values.splice(2, 3, ...values, ...more());
+  return a + '/' + b + '/' + values.join(',') + '/' + removed.join(',');
 }
 `, ['run']);
 });

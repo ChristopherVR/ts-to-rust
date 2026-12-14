@@ -10656,7 +10656,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::DictValues { .. }
             | Expr::DictEntries { .. }
             | Expr::ArraySplice { .. }
-            | Expr::Mutate { op: crate::ir::Mutation::Splice, .. }
+            | Expr::Mutate { op: crate::ir::Mutation::Splice | crate::ir::Mutation::SpliceSpread, .. }
             | Expr::MapLiteral { .. }
             | Expr::MapMerge { .. }
             | Expr::SetFrom { .. }

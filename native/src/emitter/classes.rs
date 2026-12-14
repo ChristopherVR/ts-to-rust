@@ -1258,7 +1258,8 @@ impl<'m> Emitter<'m> {
                 for (index, value) in args.iter().enumerate() {
                     // Every argument is evaluated before the array changes, as JavaScript does.
                     let expected = match (op, index) {
-                        (Mutation::PushSpread | Mutation::UnshiftSpread, 0) => ty,
+                        (Mutation::PushSpread | Mutation::UnshiftSpread, 0)
+                        | (Mutation::SpliceSpread, 2) => ty,
                         (Mutation::PushLength | Mutation::Unshift, _)
                         | (Mutation::Fill, 0)
                         | (Mutation::SetIndex, 1) => element,
@@ -1286,7 +1287,9 @@ impl<'m> Emitter<'m> {
                     ty.optional_element()
                 };
                 match op {
-                    Mutation::Splice => self.require_helpers(&["relative_index", "clamped_count"]),
+                    Mutation::Splice | Mutation::SpliceSpread => {
+                        self.require_helpers(&["relative_index", "clamped_count"])
+                    }
                     Mutation::Fill | Mutation::CopyWithin => {
                         self.require_helpers(&["relative_index"])
                     }
@@ -1325,6 +1328,13 @@ impl<'m> Emitter<'m> {
                             "let start = {}; let count = if {counted} {{ self::{module}::clamped_count({count}, v.len() - start) }} else {{ v.len() - start }}; v.splice(start..start + count, [{}]).collect::<{ty}>()",
                             relative(start),
                             items.join(", ")
+                        ),
+                    ),
+                    (Mutation::SpliceSpread, [start, count, items]) => (
+                        ty,
+                        format!(
+                            "let start = {}; let count = self::{module}::clamped_count({count}, v.len() - start); v.splice(start..start + count, {items}).collect::<{ty}>()",
+                            relative(start),
                         ),
                     ),
                     (Mutation::Fill, [value, start, end]) => (
@@ -1398,6 +1408,7 @@ impl<'m> Emitter<'m> {
                 | Mutation::ShiftNullable
                 | Mutation::Unshift
                 | Mutation::Splice
+                | Mutation::SpliceSpread
                 | Mutation::Fill
                 | Mutation::CopyWithin
                 | Mutation::SetIndex
