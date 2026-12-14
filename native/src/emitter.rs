@@ -873,9 +873,33 @@ impl<'m> Emitter<'m> {
         if output.contains("__tsr_js::") {
             if !output.contains("pub mod __tsr_js {") {
                 output.push('\n');
-                output.push_str(include_str!("host/js.rs"));
+                if module.virtualclock {
+                    output.push_str(
+                        "pub mod __tsr_js {\n\
+    #![allow(dead_code)]\n\
+    #[cfg(target_arch = \"wasm32\")]\n\
+    pub fn monotonic_ms() -> f64 { 0.0 }\n\
+    #[cfg(target_arch = \"wasm32\")]\n\
+    pub fn epoch_ms() -> f64 { 0.0 }\n\
+    #[cfg(target_arch = \"wasm32\")]\n\
+    pub fn seed() -> u128 { 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210 }\n\
+    #[cfg(target_arch = \"wasm32\")]\n\
+    pub fn write_line(_bytes: &[u8], _error: bool) {}\n\
+    #[cfg(target_arch = \"wasm32\")]\n\
+    pub struct Timeout;\n\
+    #[cfg(target_arch = \"wasm32\")]\n\
+    impl Timeout { pub fn cancel(&self) {} }\n\
+    #[cfg(target_arch = \"wasm32\")]\n\
+    pub fn set_timeout(_delay: f64, _callback: impl FnOnce() + 'static) -> Timeout { Timeout }\n\
+}\n",
+                    );
+                } else {
+                    output.push_str(include_str!("host/js.rs"));
+                    crates.push(host::WASM_BINDGEN);
+                }
+            } else {
+                crates.push(host::WASM_BINDGEN);
             }
-            crates.push(host::WASM_BINDGEN);
         }
         if output.contains("__tsr_catch!(") {
             let header = output.find('\n').map_or(0, |index| index + 1);
