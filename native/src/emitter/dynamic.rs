@@ -24,6 +24,9 @@ pub(super) fn throws(op: DynOp) -> bool {
             | D::Keys
             | D::Iterate
             | D::LooseEquals
+            | D::Fill
+            | D::CopyWithin
+            | D::Splice
             | D::Text
             | D::Number
             | D::Join
@@ -154,6 +157,10 @@ impl Emitter<'_> {
             | D::HasOwnProperty
             | D::Push
             | D::PushMany
+            | D::Unshift
+            | D::Fill
+            | D::CopyWithin
+            | D::Splice
             | D::Equals
             | D::LooseEquals
             | D::Coalesce
@@ -419,15 +426,35 @@ impl Emitter<'_> {
                 )
             }
             D::Pop => (value, format!("{}.pop()", receiver()?)),
+            D::Shift => (value, format!("{}.shift()", receiver()?)),
+            D::Reverse => (value, format!("{}.reverse()", receiver()?)),
             D::Push => {
                 let target = receiver()?;
                 let item = self.dyn_value(&args[1], scope)?;
                 (Scalar::F64, format!("{target}.push({item})"))
             }
-            D::PushMany => {
+            D::PushMany | D::Unshift => {
                 let target = self.dyn_value(&args[0], scope)?;
                 let items = self.dyn_elements(&args[1], scope)?;
-                (Scalar::F64, format!("({target}).push_many({items})"))
+                let method = if op == D::PushMany {
+                    "push_many"
+                } else {
+                    "unshift"
+                };
+                (Scalar::F64, format!("({target}).{method}({items})"))
+            }
+            D::Fill | D::CopyWithin | D::Splice => {
+                let target = self.dyn_value(&args[0], scope)?;
+                let items = self.dyn_elements(&args[1], scope)?;
+                let method = match op {
+                    D::Fill => "fill",
+                    D::CopyWithin => "copy_within",
+                    _ => "splice",
+                };
+                (
+                    value,
+                    self.dyn_throwing(format!("({target}).{method}({items})"), propagate),
+                )
             }
             D::Text => (
                 Scalar::Text,

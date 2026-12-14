@@ -539,11 +539,17 @@ export function createDynamic(ctx) {
         if (receiver.type !== DYN) return undefined;
         return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, recvIr => pushCall(recvIr, args, locals));
       }
-      if (name === 'pop' && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
-        if (args.length) fail(node, 'pop takes no arguments');
+      if (ARRAY_CHANGES.has(name) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
         const receiver = lower(callee.expression, locals);
         if (receiver.type !== DYN) return undefined;
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, recvIr => ({ type: DYN, ir: dyn('pop', [recvIr]) }));
+        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, recvIr => {
+          if (name === 'pop' || name === 'shift' || name === 'reverse') {
+            if (args.length) fail(node, name + ' takes no arguments');
+            return { type: DYN, ir: dyn(name, [recvIr]) };
+          }
+          return { type: name === 'unshift' ? 'f64' : DYN,
+            ir: dyn(name.toLowerCase(), [recvIr, argsToDynArray(args, locals)]) };
+        });
       }
       if (name === 'hasOwnProperty' || name === 'toString') {
         const receiver = lower(callee.expression, locals);
@@ -605,11 +611,12 @@ export function createDynamic(ctx) {
       }
       // A method of an array TypeScript proved (`Array.isArray`) taking a callback.
       if (snapshot(callee.expression)) return undefined;
-      fail(node, 'calling methods of a dynamically typed value is unsupported (narrow it to a static type first; push, toString, hasOwnProperty and the array methods that only read are supported)');
+      fail(node, 'calling this method of a dynamically typed value is unsupported (narrow it to a static type first)');
     }
     return undefined;
   }
 
+  const ARRAY_CHANGES = new Set(['pop', 'shift', 'unshift', 'reverse', 'fill', 'copyWithin', 'splice']);
   // Array methods that read the array without changing it: without callbacks (run by the
   // runtime), and with callbacks (run by the static array lane over the array in place).
   const ARRAY_READS = new Set(['at', 'concat', 'includes', 'indexOf', 'join', 'lastIndexOf', 'slice']);
@@ -902,6 +909,13 @@ export function createDynamic(ctx) {
 
   // Statements that change a dynamic value: `value.key = item`, `value[key] op= item`, `value.key++`.
   function update(node, locals) {
+    // Handle mutations before the static array statement paths (especially reverse).
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && (ARRAY_CHANGES.has(node.expression.name.text) || node.expression.name.text === 'push')
+        && dynamicIn(node.expression.expression, locals)) {
+      const mutation = call(node, locals);
+      if (mutation) return [{ kind: 'expr', value: mutation.ir }];
+    }
     if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
         && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
       const inc = incrementExpr(node, locals);

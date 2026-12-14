@@ -25265,11 +25265,19 @@ function createDynamic(ctx) {
         if (receiver.type !== DYN) return void 0;
         return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, (recvIr) => pushCall(recvIr, args, locals));
       }
-      if (name === "pop" && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
-        if (args.length) fail3(node, "pop takes no arguments");
+      if (ARRAY_CHANGES.has(name) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
         const receiver = lower(callee.expression, locals);
         if (receiver.type !== DYN) return void 0;
-        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, (recvIr) => ({ type: DYN, ir: dyn("pop", [recvIr]) }));
+        return wrapOptionalCall(receiver.ir, name, optionalProp, optionalCall, (recvIr) => {
+          if (name === "pop" || name === "shift" || name === "reverse") {
+            if (args.length) fail3(node, name + " takes no arguments");
+            return { type: DYN, ir: dyn(name, [recvIr]) };
+          }
+          return {
+            type: name === "unshift" ? "f64" : DYN,
+            ir: dyn(name.toLowerCase(), [recvIr, argsToDynArray(args, locals)])
+          };
+        });
       }
       if (name === "hasOwnProperty" || name === "toString") {
         const receiver = lower(callee.expression, locals);
@@ -25331,10 +25339,11 @@ function createDynamic(ctx) {
         });
       }
       if (snapshot(callee.expression)) return void 0;
-      fail3(node, "calling methods of a dynamically typed value is unsupported (narrow it to a static type first; push, toString, hasOwnProperty and the array methods that only read are supported)");
+      fail3(node, "calling this method of a dynamically typed value is unsupported (narrow it to a static type first)");
     }
     return void 0;
   }
+  const ARRAY_CHANGES = /* @__PURE__ */ new Set(["pop", "shift", "unshift", "reverse", "fill", "copyWithin", "splice"]);
   const ARRAY_READS = /* @__PURE__ */ new Set(["at", "concat", "includes", "indexOf", "join", "lastIndexOf", "slice"]);
   const READING_METHODS2 = /* @__PURE__ */ new Set([
     ...ARRAY_READS,
@@ -25615,6 +25624,10 @@ function createDynamic(ctx) {
     });
   }
   function update(node, locals) {
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && (ARRAY_CHANGES.has(node.expression.name.text) || node.expression.name.text === "push") && dynamicIn(node.expression.expression, locals)) {
+      const mutation = call(node, locals);
+      if (mutation) return [{ kind: "expr", value: mutation.ir }];
+    }
     if ((typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && (node.operator === K13.PlusPlusToken || node.operator === K13.MinusMinusToken)) {
       const inc = incrementExpr(node, locals);
       return inc ? [{ kind: "expr", value: inc.ir }] : void 0;

@@ -723,6 +723,74 @@ export function append(): string {
 `, ['append']);
 });
 
+test('dynamic array mutators retain sparse slots, aliasing and argument order', async t => {
+  await compareStrings(t, `
+function describe(xs: unknown[]): string {
+  return JSON.stringify(xs) + '/' + Object.keys(xs).join(',');
+}
+export function ends(): string {
+  const xs: unknown[] = [, undefined, 3];
+  const alias = xs;
+  const out = [String(xs.shift()), describe(xs), String(xs.unshift()), String(xs.unshift(0, ...alias))];
+  alias.reverse();
+  out.push(describe(xs), String(xs.reverse() === alias), describe(alias));
+  xs.unshift(...xs);
+  xs.shift();
+  const empty: unknown[] = [];
+  out.push(describe(alias), String(empty.shift()), String(empty.unshift(...empty)));
+  return out.join('|');
+}
+export function ranges(): string {
+  const xs: unknown[] = [0, , 2, 3, , 5];
+  const child: Record<string, unknown> = { v: 1 };
+  const out = [String(xs.copyWithin(1, 0, 5) === xs), describe(xs)];
+  xs.copyWithin(-5.9, 2.1, undefined);
+  out.push(describe(xs), String(xs.fill(child, -4, -1) === xs));
+  child.v = 7;
+  out.push(describe(xs), String(xs[3] === child));
+  xs.fill(6, Infinity, 0);
+  xs.copyWithin(NaN, -Infinity, -2);
+  out.push(describe(xs));
+  xs.fill(undefined, 0, undefined);
+  out.push(describe(xs));
+  return out.join('|');
+}
+export function splicing(): string {
+  const xs: unknown[] = [0, , 2, undefined, 4, , 6];
+  const alias = xs;
+  const removed = xs.splice(1.9, 4, 'a', 'b');
+  const out = [describe(removed), describe(alias)];
+  xs.splice(-2, 0, ...xs);
+  out.push(describe(xs), describe(xs.splice(1, NaN)), describe(xs.splice(-3)), describe(alias));
+  out.push(describe(xs.splice(0, Infinity)), describe(xs));
+  return out.join('|');
+}
+export function effects(): string {
+  const xs: unknown[] = [1, 2, 3];
+  const bad = JSON.parse('{"toString":false}');
+  try {
+    xs.fill(4, bad, xs.push(5));
+    return 'no error';
+  } catch (e) {
+    return (e instanceof TypeError ? e.message : 'wrong error') + describe(xs);
+  }
+}
+export function narrowed(): string {
+  const data: unknown = JSON.parse('[1,2,3,4]');
+  if (!Array.isArray(data)) return 'other';
+  const start = JSON.parse('"-2"');
+  const count = JSON.parse('null');
+  const args: unknown[] = ['a', 'b'];
+  const removed = data.splice(start, count, ...args);
+  const out = [describe(data), describe(removed)];
+  data.copyWithin(0, 2, 5);
+  data.fill('z', start);
+  out.push(describe(data), String(data.shift()), String(data.unshift(...args)));
+  return out.join('|');
+}
+`, ['ends', 'ranges', 'splicing', 'effects', 'narrowed']);
+});
+
 test('dynamic loose equality follows JavaScript coercion and object identity', async t => {
   await compareStrings(t, `
 export function comparisons(): string {

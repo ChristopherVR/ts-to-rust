@@ -1016,6 +1016,73 @@ pub mod __tsr_dyn {
             }
         }
 
+        pub fn shift(&self) -> Value {
+            let mut slots = write(self.elements());
+            if slots.is_empty() { Value::Undefined } else { slots.remove(0).unwrap_or(Value::Undefined) }
+        }
+
+        pub fn unshift(&self, items: Vec<Value>) -> f64 {
+            let mut slots = write(self.elements());
+            dense(slots.len() + items.len());
+            slots.splice(..0, items.into_iter().map(Some));
+            slots.len() as f64
+        }
+
+        pub fn reverse(&self) -> Value {
+            write(self.elements()).reverse();
+            self.clone()
+        }
+
+        // Coerce positions before taking the write lock. An argument can be
+        // the receiver itself, and converting it to a number reads its slots.
+        fn bound(arg: Option<&Value>, length: usize, default: usize) -> Result<usize, Thrown> {
+            match arg {
+                None | Some(Value::Undefined) => Ok(default),
+                Some(value) => Ok(Self::relative(value.to_number()?, length)),
+            }
+        }
+
+        pub fn fill(&self, args: Vec<Value>) -> Result<Value, Thrown> {
+            let length = self.walk_length();
+            let start = Self::bound(args.get(1), length, 0)?;
+            let end = Self::bound(args.get(2), length, length)?;
+            if start < end {
+                let value = args.into_iter().next().unwrap_or(Value::Undefined);
+                write(self.elements())[start..end].fill(Some(value));
+            }
+            Ok(self.clone())
+        }
+
+        pub fn copy_within(&self, args: Vec<Value>) -> Result<Value, Thrown> {
+            let length = self.walk_length();
+            let to = Self::bound(args.first(), length, 0)?;
+            let from = Self::bound(args.get(1), length, 0)?;
+            let end = Self::bound(args.get(2), length, length)?;
+            let count = end.saturating_sub(from).min(length - to);
+            let mut slots = write(self.elements());
+            for i in 0..count {
+                let offset = if to > from { count - 1 - i } else { i };
+                slots[to + offset] = slots[from + offset].clone();
+            }
+            Ok(self.clone())
+        }
+
+        pub fn splice(&self, args: Vec<Value>) -> Result<Value, Thrown> {
+            let length = self.walk_length();
+            let start = Self::bound(args.first(), length, 0)?;
+            // Only a single argument deletes the entire suffix. A supplied
+            // undefined delete count converts to NaN, hence zero.
+            let count = match args.as_slice() {
+                [] => 0,
+                [_] => length - start,
+                [_, count, ..] => (count.to_number()? as usize).min(length - start),
+            };
+            let insert = args.into_iter().skip(2).map(Some);
+            dense(length - count + insert.len());
+            let mut slots = write(self.elements());
+            Ok(Self::slots(slots.splice(start..start + count, insert).collect()))
+        }
+
         /// The elements of an array (TypeScript proved it one), holes read as `undefined`.
         pub fn snapshot(&self) -> Vec<Value> {
             read(self.elements())

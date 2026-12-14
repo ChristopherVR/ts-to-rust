@@ -443,8 +443,14 @@ pub(crate) enum DynOp {
     Snapshot,
     /// Array or string iteration for a spread, as an array of dynamic values.
     Iterate,
-    /// `array.pop()`.
+    /// Array mutations. The variadic methods take an array of evaluated arguments.
     Pop,
+    Shift,
+    Unshift,
+    Reverse,
+    Fill,
+    CopyWithin,
+    Splice,
     /// Array methods of a `dyn` array: `[array, separator?]`, `[array, value, from?]`,
     /// `[array, start?, end?]`, `[array, index]`, `[array, ...items]`. A `dyn` `undefined`
     /// operand stands for an omitted argument.

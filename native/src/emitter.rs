@@ -2234,6 +2234,12 @@ impl<'m> Emitter<'m> {
                                 | DynOp::Push
                                 | DynOp::PushMany
                                 | DynOp::Pop
+                                | DynOp::Shift
+                                | DynOp::Unshift
+                                | DynOp::Reverse
+                                | DynOp::Fill
+                                | DynOp::CopyWithin
+                                | DynOp::Splice
                                 | DynOp::Parse,
                             ..
                         }

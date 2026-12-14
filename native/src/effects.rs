@@ -1091,6 +1091,9 @@ impl<'a> Effects<'a> {
                             | D::Entries
                             | D::Iterate
                             | D::LooseEquals
+                            | D::Fill
+                            | D::CopyWithin
+                            | D::Splice
                             | D::Text
                             | D::Number
                             | D::Join
