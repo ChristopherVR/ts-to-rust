@@ -4673,9 +4673,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
                 && !readingParameter(fn.declaration, i) && confinedMutatingParameter(fn.declaration, i)) return true;
           }
         }
-      } else if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind)
-          && ts.isElementAccessExpression(stripParens(child.left))) {
-        receiver = stripParens(child.left).expression;
+      } else if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind)) {
+        let lhs = stripParens(child.left);
+        while (ts.isNonNullExpression(lhs)) lhs = stripParens(lhs.expression);
+        if (ts.isElementAccessExpression(lhs)) receiver = lhs.expression;
       } else if (ts.isDeleteExpression(child) && ts.isElementAccessExpression(stripParens(child.expression))) {
         receiver = stripParens(child.expression).expression;
       } else if ((ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child))
@@ -5007,26 +5008,30 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isCallExpression(node) && sharedCollections.size && ts.isPropertyAccessExpression(node.expression)
         && !q(node.expression) && !q(node)
-        && ['pop', 'shift', 'unshift', 'splice', 'fill', 'sort', 'reverse'].includes(node.expression.name.text)) {
+        && ['pop', 'shift', 'unshift', 'splice', 'fill', 'copyWithin', 'sort', 'reverse'].includes(node.expression.name.text)) {
       const receiver = stripParens(node.expression.expression);
       const info = handleAt(receiver, locals);
       if (info && elementOf(info.sharedCollection)) {
         const op = node.expression.name.text;
         if (op === 'sort' || op === 'reverse') return sharedSort(node, receiver, info, locals);
-        if (op !== 'fill') return sharedArrayChange(node, receiver, info, locals);
-        // `xs.fill(v)` as a value is the same array.
+        if (op !== 'fill' && op !== 'copyWithin') return sharedArrayChange(node, receiver, info, locals);
+        // `xs.fill(v)` and `xs.copyWithin(...)` as values are the same array.
         const change = sharedArrayChange(node, receiver, info, locals);
         const name = '__tsr_filled' + chainCount++;
         const { target, ...rest } = change.ir;
         return { type: change.type, ir: { kind: 'bind', name, value: target.object,
           effects: [{ ...rest, target: { ...target, object: { kind: 'variable', name } } }], then: { kind: 'variable', name } } };
       }
+      if (info && numericTyped(info.sharedCollection)
+          && ['fill', 'copyWithin', 'sort', 'reverse'].includes(node.expression.name.text)) {
+        return sharedTypedChange(node, receiver, info, locals);
+      }
     }
-    // An in-place change (`shift`, `unshift`, `splice`, `fill`) of an array the value model
+    // An in-place change (`shift`, `unshift`, `splice`, `fill`, `copyWithin`) of an array the value model
     // cannot change here is supported on a shared array's handle (see `sharedArrayChange`):
     // the array's kind becomes shared.
     const inPlace = ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression) && !q(node)
-      && ['shift', 'unshift', 'splice', 'fill'].includes(node.expression.name.text)
+      && ['shift', 'unshift', 'splice', 'fill', 'copyWithin'].includes(node.expression.name.text)
       && !(ts.isNewExpression(stripAssertions(node.expression.expression)) || ts.isArrayLiteralExpression(stripAssertions(node.expression.expression))
         || ts.isCallExpression(stripAssertions(node.expression.expression)))
       && shareableKind(valueType(typeAt(node.expression.expression)));
@@ -9770,9 +9775,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return true;
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) {
       if (sharedCollectionOf(local.type)) return false;
-      const grand = parent.parent;
-      if (ts.isBinaryExpression(grand) && ts.isAssignmentOperator(grand.operatorToken.kind) && grand.left === parent) return true;
-      if (ts.isPropertyAccessExpression(parent) && ts.isCallExpression(grand) && grand.expression === parent
+      let access = parent;
+      while (ts.isParenthesizedExpression(access.parent) || ts.isNonNullExpression(access.parent)) access = access.parent;
+      const grand = access.parent;
+      if (ts.isBinaryExpression(grand) && ts.isAssignmentOperator(grand.operatorToken.kind) && grand.left === access) return true;
+      if ((ts.isPrefixUnaryExpression(grand) || ts.isPostfixUnaryExpression(grand))
+          && (grand.operator === K.PlusPlusToken || grand.operator === K.MinusMinusToken)) return true;
+      if (ts.isPropertyAccessExpression(parent) && ts.isCallExpression(grand) && grand.expression === access
           && CHANGING_METHODS.has(parent.name.text)) return true;
     }
     const callable = fnOf(definedOf(local.type) ?? local.type);
@@ -14190,13 +14199,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           value: coerce(owned(expression(right, locals), right), dictOf(local.type), right) }];
       }
     }
-    if (ts.isElementAccessExpression(left) && !q(left) && assignment.has(operatorToken.kind)) {
-      const changed = elementWrite(left, assignment.get(operatorToken.kind), right, locals);
-      if (changed) return changed;
-      const base = stripParens(left.expression);
-      const binding = ts.isIdentifier(base) && locals.get(checker.getSymbolAtLocation(base));
-      const view = nullishOf(binding?.type) ?? definedOf(binding?.type);
-      if (numericTyped(view)) failShared(base, shareableKind(view), 'writing through an optional typed array needs a shared view');
+    let elemLeft = stripParens(left);
+    if (ts.isNonNullExpression(elemLeft) && operatorToken.kind !== K.EqualsToken) elemLeft = stripParens(elemLeft.expression);
+    if (ts.isElementAccessExpression(elemLeft) && !q(elemLeft)
+        && (assignment.has(operatorToken.kind) || operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
+      if (operatorToken.kind === K.AsteriskAsteriskEqualsToken) {
+        const kind = shareableKind(safeValueType(typeAt(elemLeft.expression)));
+        if (kind && (elementOf(kind) === 'f64' || numericTyped(kind))) {
+          failShared(elemLeft, kind, 'compound exponentiation element write is supported on shared collections');
+        }
+      } else {
+        const changed = elementWrite(elemLeft, assignment.get(operatorToken.kind), right, locals);
+        if (changed) return changed;
+        const base = stripParens(elemLeft.expression);
+        const binding = ts.isIdentifier(base) && locals.get(checker.getSymbolAtLocation(base));
+        const view = nullishOf(binding?.type) ?? definedOf(binding?.type);
+        if (numericTyped(view)) failShared(base, shareableKind(view), 'writing through an optional typed array needs a shared view');
+      }
     }
     const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
     if (operatorToken.kind === K.AsteriskAsteriskEqualsToken && local?.mutable && local.type === 'bigint' && !local.cell) {
@@ -17577,8 +17596,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ...ir.effects.map(value => ({ kind: 'expr', value }))];
       }
       if (numericTyped(type)) {
+        if (op === 'sort' || op === 'reverse' || op === 'copyWithin') {
+          return [{ kind: 'expr', value: sharedTypedChange(update, receiver, info, locals, true).ir }];
+        }
         // `set(source, offset?)` and `fill(v, start?, end?)` under the handle's lock (the source
-        // is read first: it may be the same array). Reordering is not supported yet.
+        // is read first: it may be the same array).
         if (op !== 'set' && op !== 'fill') fail(update, `typed array ${op} on a shared typed array is unsupported`);
         const lowered = args.map(arg => expression(arg, locals));
         if (op === 'set') {
@@ -17593,7 +17615,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'mutate', target: handle(receiver), op: op === 'set' ? 'typedcopy' : 'typedfill',
           args: lowered.map(value => value.ir) } }];
       }
-      if (['pop', 'shift', 'unshift', 'splice', 'fill'].includes(op)) {
+      if (['pop', 'shift', 'unshift', 'splice', 'fill', 'copyWithin'].includes(op)) {
         return [{ kind: 'expr', value: sharedArrayChange(update, receiver, info, locals).ir }];
       }
       if (op === 'push') {
@@ -17639,7 +17661,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: 'expr', value: { kind: 'mutate', target, op, args: lowered } }];
     }
     if (!sharedCollections.size) return undefined;
-    if (ts.isBinaryExpression(update) && assignment.has(update.operatorToken.kind)) {
+    if (ts.isBinaryExpression(update) && (assignment.has(update.operatorToken.kind)
+        || update.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
       let left = stripParens(update.left);
       // `xs[i]! += v`: the assertion is erased; a missing element reads as undefined (NaN).
       if (ts.isNonNullExpression(left) && update.operatorToken.kind !== K.EqualsToken) left = stripParens(left.expression);
@@ -17666,10 +17689,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const value = coerce(owned(expression(update.right, locals), update.right), elementOf(type), update.right);
         return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'setindex', args: [index.ir, value] } }];
       }
-      const compound = assignment.get(update.operatorToken.kind);
+      const compound = update.operatorToken.kind === K.AsteriskAsteriskEqualsToken
+        ? '**=' : assignment.get(update.operatorToken.kind);
       if ((elementOf(type) === 'f64' || numericTyped(type)) && ts.isElementAccessExpression(left)
-          && ['+=', '-=', '*=', '/=', '%='].includes(compound)) {
-        // `xs[i] += v`: the handle and index are evaluated once, then the element is read (NaN
+          && compound && compound !== '=') {
+        // `xs[i] op= v`: the handle and index are evaluated once, then the element is read (NaN
         // when missing), then the right side, and the result is written back.
         if (insideCaughtBlock(left) && !numericTyped(type)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
         const object = definedReceiver(expression(receiver, locals), receiver);
@@ -17684,7 +17708,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const read = { kind: 'bytefallback', left: old, right: { kind: 'nonfinite', value: 'nan' } };
         const right = expression(update.right, locals);
         if (right.type !== 'f64') fail(update.right, 'compound element assignment requires numbers');
-        const value = { kind: 'binary', op: compound.slice(0, -1), left: read, right: right.ir };
+        const value = compound === '**='
+          ? { kind: 'pow', left: read, right: right.ir }
+          : { kind: 'binary', op: compound.slice(0, -1), left: read, right: right.ir };
         return [
           { kind: 'let', name: handleName, type: object.type, mutable: false, value: object.ir },
           { kind: 'let', name: indexName, type: 'f64', mutable: false, value: index.ir },
@@ -17747,17 +17773,217 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       effects: [{ kind: 'mutate', target, op: 'writeback', args: [sorted] }], then: { kind: 'variable', name } } };
   }
 
-  // `pop()`, `shift()`, `unshift(...items)`, `splice(start?, count?, ...items)` and
-  // `fill(value, start?, end?)` of a shared array: one change of the collection the handle
-  // holds, under its lock, after every argument is evaluated. The value is the call's result.
+  // Default numeric comparator for TypedArray.prototype.sort() without a comparefn:
+  // ascending numerical order, with -0 before +0 and NaN last for floating-point typed arrays.
+  function defaultTypedSortCallback(isFloat) {
+    const a = { kind: 'variable', name: '__tsr_cmp_a' };
+    const b = { kind: 'variable', name: '__tsr_cmp_b' };
+    const negOne = { kind: 'literal', type: 'f64', value: '-1' };
+    const zero = { kind: 'literal', type: 'f64', value: '0' };
+    const one = { kind: 'literal', type: 'f64', value: '1' };
+    const invA = { kind: 'binary', op: '/', left: one, right: a };
+    const invB = { kind: 'binary', op: '/', left: one, right: b };
+    const cmpOrder = {
+      kind: 'conditional',
+      test: { kind: 'binary', op: '<', left: a, right: b },
+      yes: negOne,
+      no: {
+        kind: 'conditional',
+        test: { kind: 'binary', op: '>', left: a, right: b },
+        yes: one,
+        no: isFloat ? {
+          kind: 'conditional',
+          test: { kind: 'binary', op: '===', left: a, right: zero },
+          yes: {
+            kind: 'conditional',
+            test: { kind: 'binary', op: '<', left: invA, right: invB },
+            yes: negOne,
+            no: {
+              kind: 'conditional',
+              test: { kind: 'binary', op: '>', left: invA, right: invB },
+              yes: one,
+              no: zero,
+            },
+          },
+          no: zero,
+        } : zero,
+      },
+    };
+    const expr = isFloat ? {
+      kind: 'conditional',
+      test: { kind: 'binary', op: '!==', left: a, right: a },
+      yes: { kind: 'conditional', test: { kind: 'binary', op: '!==', left: b, right: b }, yes: zero, no: one },
+      no: { kind: 'conditional', test: { kind: 'binary', op: '!==', left: b, right: b }, yes: negOne, no: cmpOrder },
+    } : cmpOrder;
+    return {
+      element: '__tsr_cmp_a',
+      other: '__tsr_cmp_b',
+      type: 'f64',
+      body: [{ kind: 'return', value: expr }],
+    };
+  }
+
+  // `sort(compare?)`, `reverse()`, `copyWithin(target, start, end?)`, and `fill(v, start?, end?)`
+  // of a shared typed array. Always evaluates the handle once, mutates in place under the lock,
+  // and returns the same handle.
+  function sharedTypedChange(node, receiver, info, locals, statement = false) {
+    const op = node.expression.name.text;
+    const type = info.sharedCollection;
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    const raw = definedReceiver(expression(receiver, locals), receiver);
+    if (definedOf(raw.type)) fail(receiver, 'changing a collection that may be missing is unsupported here; test it first');
+    const value = raw.type === type
+      ? { type: classType(info), ir: { kind: 'objnew', class: info.name, fields: [raw.ir] } }
+      : raw;
+    const name = '__tsr_typed' + chainCount++;
+    const target = { kind: 'field', object: { kind: 'variable', name }, field: 'items' };
+    const handleRef = { kind: 'variable', name };
+    const finish = mutation => statement ? { then: mutation } : { effects: [mutation], then: handleRef };
+    const resultType = statement ? 'void' : value.type;
+    if (op === 'fill') {
+      if (!args.length || args.length > 3) fail(node, 'fill takes a number and optional numeric bounds');
+      const lowered = args.map((arg, index) => {
+        if (index > 0 && isUndefined(arg)) {
+          return { type: 'f64', ir: index === 1 ? { kind: 'literal', type: 'f64', value: '0' } : { kind: 'nonfinite', value: 'infinity' } };
+        }
+        return expression(arg, locals);
+      });
+      if (lowered.some(v => v.type !== 'f64')) fail(node, 'fill takes a number and optional numeric bounds');
+      return {
+        type: resultType,
+        ir: {
+          kind: 'bind', name, value: value.ir,
+          ...finish({ kind: 'mutate', target, op: 'typedfill', args: lowered.map(v => v.ir) }),
+        },
+      };
+    }
+    if (op === 'sort' || op === 'reverse') {
+      if (args.length > (op === 'sort' ? 1 : 0)) fail(node, `unsupported ${op} arguments`);
+      const snapshot = { kind: 'typedtoarray', input: { kind: 'load', target } };
+      const reordered = { kind: 'arraysort', input: snapshot };
+      if (op === 'reverse') {
+        reordered.reverse = true;
+      } else if (args.length && !isUndefined(args[0])) {
+        reordered.callback = lowerCallback(args[0], locals, { element: 'f64', result: 'f64', owner: 'sort' });
+      } else {
+        reordered.callback = defaultTypedSortCallback(floatTyped(type));
+      }
+      const converted = { kind: 'typednew', type, source: reordered };
+      return {
+        type: resultType,
+        ir: {
+          kind: 'bind', name, value: value.ir,
+          ...finish({ kind: 'mutate', target, op: 'writeback', args: [converted] }),
+        },
+      };
+    }
+    if (op === 'copyWithin') {
+      if (args.length > 3) fail(node, 'copyWithin takes a target, start and optional end');
+      const zero = { kind: 'literal', type: 'f64', value: '0' };
+      const inf = { kind: 'nonfinite', value: 'infinity' };
+      const number = arg => {
+        const lowered = expression(arg, locals);
+        if (lowered.type !== 'f64') fail(arg, 'copyWithin takes numeric positions');
+        return lowered.ir;
+      };
+      const toArg = args[0] && !isUndefined(args[0]) ? number(args[0]) : zero;
+      const startArg = args[1] && !isUndefined(args[1]) ? number(args[1]) : zero;
+      const endArg = args[2] && !isUndefined(args[2]) ? number(args[2]) : inf;
+      const toArgName = '__tsr_cw_to_arg' + chainCount++;
+      const startArgName = '__tsr_cw_start_arg' + chainCount++;
+      const endArgName = '__tsr_cw_end_arg' + chainCount++;
+      const lenName = '__tsr_cw_len' + chainCount++;
+      const toName = '__tsr_cw_to' + chainCount++;
+      const fromName = '__tsr_cw_from' + chainCount++;
+      const finName = '__tsr_cw_fin' + chainCount++;
+      const countName = '__tsr_cw_count' + chainCount++;
+      const lenRef = { kind: 'variable', name: lenName };
+      const toRef = { kind: 'variable', name: toName };
+      const fromRef = { kind: 'variable', name: fromName };
+      const finRef = { kind: 'variable', name: finName };
+      const countRef = { kind: 'variable', name: countName };
+      const relative = argName => {
+        const v = { kind: 'variable', name: argName };
+        const intName = '__tsr_cw_int' + chainCount++;
+        const i = { kind: 'variable', name: intName };
+        return {
+          kind: 'bind',
+          name: intName,
+          value: {
+            kind: 'conditional',
+            test: { kind: 'binary', op: '!==', left: v, right: v },
+            yes: zero,
+            no: { kind: 'math', name: 'trunc', value: v },
+          },
+          then: {
+            kind: 'conditional',
+            test: { kind: 'binary', op: '<', left: i, right: zero },
+            yes: { kind: 'extremum', op: 'max', args: [{ kind: 'binary', op: '+', left: lenRef, right: i }, zero] },
+            no: { kind: 'extremum', op: 'min', args: [i, lenRef] },
+          },
+        };
+      };
+      const countExpr = {
+        kind: 'extremum',
+        op: 'max',
+        args: [
+          zero,
+          {
+            kind: 'extremum',
+            op: 'min',
+            args: [
+              { kind: 'binary', op: '-', left: finRef, right: fromRef },
+              { kind: 'binary', op: '-', left: lenRef, right: toRef },
+            ],
+          },
+        ],
+      };
+      const slice = {
+        kind: 'arrayslice',
+        input: { kind: 'load', target },
+        start: fromRef,
+        end: { kind: 'binary', op: '+', left: fromRef, right: countRef },
+      };
+      const inner = {
+        kind: 'bind',
+        name: countName,
+        value: countExpr,
+        ...finish({ kind: 'mutate', target, op: 'typedcopy', args: [slice, toRef] }),
+      };
+      const bindings = [
+        [name, value.ir],
+        [toArgName, toArg],
+        [startArgName, startArg],
+        [endArgName, endArg],
+        [lenName, { kind: 'arraylength', input: { kind: 'load', target } }],
+        [toName, relative(toArgName)],
+        [fromName, relative(startArgName)],
+        [finName, relative(endArgName)],
+      ];
+      return {
+        type: resultType,
+        ir: bindings.reduceRight((then, [bName, bVal]) => ({ kind: 'bind', name: bName, value: bVal, then }), inner),
+      };
+    }
+    fail(node, `typed array ${op} on a shared typed array is unsupported`);
+  }
+
+  // `pop()`, `shift()`, `unshift(...items)`, `splice(start?, count?, ...items)`,
+  // `fill(value, start?, end?)`, and `copyWithin(target, start, end?)` of a shared array: one
+  // change of the collection the handle holds, under its lock, after every argument is evaluated.
+  // The value is the call's result.
   function sharedArrayChange(node, receiver, info, locals) {
     const op = node.expression.name.text;
     const element = elementOf(info.sharedCollection);
     if (!element) fail(node, `${op} requires an array`);
     const args = node.arguments;
     if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
-    const value = definedReceiver(expression(receiver, locals), receiver);
-    if (definedOf(value.type)) fail(receiver, 'changing a collection that may be missing is unsupported here; test it first');
+    const raw = definedReceiver(expression(receiver, locals), receiver);
+    if (definedOf(raw.type)) fail(receiver, 'changing a collection that may be missing is unsupported here; test it first');
+    const value = raw.type === info.sharedCollection
+      ? { type: classType(info), ir: { kind: 'objnew', class: info.name, fields: [raw.ir] } }
+      : raw;
     const target = { kind: 'field', object: value.ir, field: 'items' };
     const number = arg => {
       const lowered = expression(arg, locals);
@@ -17779,6 +18005,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (positions.length < 2) positions.push(...[{ kind: 'literal', type: 'f64', value: '0' },
         { kind: 'nonfinite', value: 'infinity' }].slice(positions.length));
       return { type: value.type, ir: { kind: 'mutate', target, op: 'fill', args: [filled, ...positions] } };
+    }
+    if (op === 'copyWithin') {
+      if (args.length > 3) fail(node, 'copyWithin takes a target, start and optional end');
+      const positions = args.map(arg => isUndefined(arg) ? undefined : number(arg));
+      const to = positions[0] ?? { kind: 'literal', type: 'f64', value: '0' };
+      const start = positions[1] ?? { kind: 'literal', type: 'f64', value: '0' };
+      const end = positions[2] ?? { kind: 'nonfinite', value: 'infinity' };
+      return { type: value.type, ir: { kind: 'mutate', target, op: 'copywithin', args: [to, start, end] } };
     }
     // splice: no arguments deletes nothing; a start alone deletes to the end.
     const start = args.length ? number(args[0]) : { kind: 'literal', type: 'f64', value: '0' };

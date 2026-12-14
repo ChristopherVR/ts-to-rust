@@ -589,3 +589,231 @@ export function wrapped(): string {
 test('arrays changed by a callee or wrapped in a union argument match JavaScript', async t => {
   await compareStrings(t, PASSED_ON, ['spliced', 'wrapped']);
 });
+
+// Shared array copyWithin: statement & expression forms, aliasing, negative/overlapping/edge bounds,
+// non-numeric elements, owned arrays triggering sharing, and fresh slice().copyWithin().
+const ARRAY_COPY_WITHIN = `
+export function copyWithinNumbers(): string {
+  const xs = [1, 2, 3, 4, 5];
+  const ys = xs;
+  // Forward overlapping (target > start): [1, 2, 3, 4, 5] -> [1, 1, 2, 3, 5]
+  ys.copyWithin(1, 0, 3);
+  const a1 = xs.join(',');
+  // Backward overlapping (target < start) in expression position + identity check
+  const ret = ys.copyWithin(0, 2);
+  const a2 = xs.join(',') + ':' + (ret === xs);
+  // Negative indices and end omitted / undefined
+  const zs = [10, 20, 30, 40, 50];
+  const ws = zs;
+  const same = ws.copyWithin(-2, -4, -1) === zs;
+  const a3 = zs.join(',') + ':' + same;
+  ws.copyWithin(0, 3, undefined);
+  const a4 = zs.join(',');
+  // Edge cases: NaN, Infinity, -Infinity, fractional, start >= end, target >= len, empty
+  const es = [1, 2, 3, 4];
+  const ea = es;
+  ea.copyWithin(NaN, 2.9, Infinity);
+  const a5 = es.join(',');
+  ea.copyWithin(1, 3, 1);
+  ea.copyWithin(10, 0, 2);
+  ea.copyWithin(-10, -1, 4);
+  const a6 = es.join(',');
+  const empty: number[] = [];
+  const e2 = empty;
+  e2.copyWithin(0, 0);
+  // Fresh slice().copyWithin() when number[] is shared
+  const sliced = xs.slice().copyWithin(0, 3).join(',');
+  return [a1, a2, a3, a4, a5, a6, String(empty.length), sliced].join(' | ');
+}
+
+export function copyWithinStringsAndOwned(): string {
+  const words = ['a', 'b', 'c', 'd', 'e'];
+  const alias = words;
+  const chained = alias.copyWithin(2, 0, 2).copyWithin(0, -2);
+  // Owned array (no alias) calling copyWithin shares its kind automatically
+  const solo = [100, 200, 300, 400];
+  solo.copyWithin(1, 2);
+  return words.join('') + ':' + (chained === words) + ' ' + solo.join(',');
+}
+`;
+
+test('copyWithin on shared arrays matches JavaScript', async t => {
+  await compareStrings(t, ARRAY_COPY_WITHIN, ['copyWithinNumbers', 'copyWithinStringsAndOwned']);
+});
+
+// Shared array & typed array compound element writes with bitwise operators and **=.
+const COMPOUND_BITWISE_POW = `
+export function bitwiseAndPowArrays(): string {
+  const xs = [0b1101, 0b1010, 0b0110, 1, -8, -1, 2, 3];
+  const ys = xs;
+  let i = 0;
+  ys[i++]! &= 0b0111;       // 0b0101 = 5
+  ys[i++]! |= 0b0101;       // 0b1111 = 15
+  ys[i++]! ^= 0b1111;       // 0b1001 = 9
+  ys[i++]! <<= 35;          // 1 << (35 & 31) = 8
+  ys[i++]! >>= 1;           // -4
+  ys[i++]! >>>= 1;          // 2147483647
+  ys[i++]! **= 10;          // 1024
+  ys[i++]! **= 0.5;         // sqrt(3)
+  // Out-of-bounds at end (reads undefined -> NaN)
+  const zs = [5];
+  const ws = zs;
+  ws[1]! |= 7;              // NaN | 7 = 7
+  ws[2]! **= 0;             // NaN ** 0 = 1
+  ws[3]! **= 2;             // NaN ** 2 = NaN
+  // Evaluation order: old value is read before right-hand side mutates the array
+  const ev = [4, 2];
+  const evAlias = ev;
+  const bump = (): number => { evAlias[0] = 99; return 3; };
+  ev[0]! **= bump();        // 4 ** 3 = 64 (not 99 ** 3)
+  const flip = (): number => { evAlias[1] = 100; return 1; };
+  ev[1]! |= flip();         // 2 | 1 = 3 (not 100 | 1)
+  return [
+    xs.map((x) => String(x)).join(','),
+    String(i),
+    zs.map((x) => String(x)).join(','),
+    ev.join(','),
+  ].join(' | ');
+}
+
+export function bitwiseAndPowTyped(): string {
+  const u8 = new Uint8Array([0b1101, 0b1010, 2, 200]);
+  const u8a = u8;
+  u8a[0]! &= 0b0111;
+  u8a[1]! |= 0b0101;
+  u8a[2]! **= 3;
+  u8a[3]! <<= 1;            // wraps mod 256
+  u8a[99]! |= 5;            // out-of-bounds ignored
+  const i32 = new Int32Array([-8, -1, 5]);
+  const i32a = i32;
+  i32a[0]! >>= 1;
+  i32a[1]! >>>= 1;
+  i32a[2]! ^= 0b1111;
+  const u32 = new Uint32Array([-1, 3]);
+  const u32a = u32;
+  u32a[0]! >>>= 1;
+  u32a[1]! **= 4;
+  return [u8.join(','), i32.join(','), u32.join(',')].join(' | ');
+}
+`;
+
+test('compound bitwise and exponentiation element writes on shared arrays and typed arrays match JavaScript', async t => {
+  await compareStrings(t, COMPOUND_BITWISE_POW, ['bitwiseAndPowArrays', 'bitwiseAndPowTyped']);
+});
+
+// Shared typed array sort(compare?), reverse(), copyWithin(target, start, end?), and fill() as value.
+const SHARED_TYPED_METHODS = `
+export function typedSortAndReverse(): string {
+  // Default numeric sort (10 > 2, unlike Array.prototype.sort)
+  const u8 = new Uint8Array([10, 2, 255, 0, 100, 1]);
+  const u8a = u8;
+  const s1 = u8a.sort();
+  const r1 = u8.reverse();
+  // Signed integer sort & custom comparator
+  const i16 = new Int16Array([300, -5, -32768, 0, 32767, -1]);
+  const i16a = i16;
+  i16a.sort();
+  const afterDefault = i16.join(',');
+  const s2 = i16a.sort((a, b) => b - a);
+  // Float64Array: -0 before +0, NaN last, -Infinity / +Infinity
+  const f64 = new Float64Array([0, NaN, -0, Infinity, -Infinity, 2.5, -1.5, NaN]);
+  const f64a = f64;
+  f64a.sort();
+  const f64Info = [...f64].map((v) => Object.is(v, -0) ? '-0' : String(v)).join(',');
+  f64a.reverse();
+  const f64Rev = [...f64].map((v) => Object.is(v, -0) ? '-0' : String(v)).join(',');
+  // Comparator mutating the shared typed array (V8 snapshot + writeback)
+  const mut = new Uint32Array([40, 10, 30, 20]);
+  const mutA = mut;
+  let calls = 0;
+  mutA.sort((a, b) => {
+    calls++;
+    mut[0] = 999;
+    return a - b;
+  });
+  // Fresh slice().sort() when typed<u8> is shared
+  const sliced = u8.slice().sort().join(',');
+  // Empty typed array
+  const empty = new Uint8Array(0);
+  const emptyA = empty;
+  emptyA.sort();
+  emptyA.reverse();
+  return [
+    u8.join(','),
+    String(s1 === u8) + String(r1 === u8),
+    afterDefault,
+    i16.join(','),
+    String(s2 === i16),
+    f64Info,
+    f64Rev,
+    mut.join(',') + ':' + (calls > 0),
+    sliced,
+    String(empty.length),
+  ].join(' | ');
+}
+
+export function typedCopyWithinAndChain(): string {
+  const u8 = new Uint8Array([1, 2, 3, 4, 5]);
+  const u8a = u8;
+  // Forward overlap
+  u8a.copyWithin(1, 0, 3);
+  const a1 = u8.join(',');
+  // Backward overlap + return identity
+  const ret = u8a.copyWithin(0, 2);
+  const a2 = u8.join(',') + ':' + (ret === u8);
+  // Negative indices & undefined end & chaining with reverse/fill/sort
+  const i32 = new Int32Array([10, 20, 30, 40, 50]);
+  const i32a = i32;
+  const same = i32a.copyWithin(-2, -4, -1) === i32;
+  const a3 = i32.join(',') + ':' + same;
+  i32a.copyWithin(0, 3, undefined);
+  const a4 = i32.join(',');
+  // Edge cases: NaN, Infinity, -Infinity, start >= end, target >= len, empty
+  const f32 = new Float32Array([1, 2, 3, 4]);
+  const f32a = f32;
+  f32a.copyWithin(NaN, 2.7, Infinity);
+  const a5 = f32.join(',');
+  f32a.copyWithin(1, 3, 1);
+  f32a.copyWithin(10, 0, 2);
+  f32a.copyWithin(-10, -1, 4);
+  const a6 = f32.join(',');
+  // Chaining reverse -> copyWithin -> fill -> sort
+  const ch = new Uint8Array([5, 4, 3, 2, 1]);
+  const cha = ch;
+  const chSame = cha.reverse().copyWithin(0, 2, 4).fill(9, 4).sort((a, b) => b - a) === ch;
+  // Empty typed array copyWithin
+  const empty = new Uint8Array(0);
+  const emptyA = empty;
+  emptyA.copyWithin(0, 0);
+  // Argument evaluation order
+  const ord = new Uint8Array([1, 2, 3, 4]);
+  const ordA = ord;
+  let step = 0;
+  const next = (v: number): number => { step = step * 10 + v; return v; };
+  ordA.copyWithin(next(1), next(2), next(4));
+  return [a1, a2, a3, a4, a5, a6, ch.join(',') + ':' + chSame, String(empty.length), ord.join(',') + ':' + step].join(' | ');
+}
+
+function sortThrowing(u: Uint8Array): void {
+  u.sort((a, b) => {
+    if (a === 1 || b === 1) throw new Error('stop');
+    return a - b;
+  });
+}
+
+export function typedSortThrow(): string {
+  const u8 = new Uint8Array([3, 1, 2]);
+  const u8a = u8;
+  let caught = 'none';
+  try {
+    sortThrowing(u8a);
+  } catch (e) {
+    caught = (e as Error).message;
+  }
+  return caught + ':' + u8.join(',');
+}
+`;
+
+test('sort, reverse and copyWithin on shared typed arrays match JavaScript', async t => {
+  await compareStrings(t, SHARED_TYPED_METHODS, ['typedSortAndReverse', 'typedCopyWithinAndChain', 'typedSortThrow']);
+});
