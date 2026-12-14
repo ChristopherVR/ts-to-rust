@@ -4,6 +4,46 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('dynamic arrays enumerate named keys after indices and keep them across length changes', async t => {
+  await compareStrings(t, `
+type Data = Record<string, unknown>;
+export function named(): string {
+  const list: Data = JSON.parse('[10,20]');
+  const alias = list;
+  list.label = 'start';
+  list['01'] = 'leading';
+  list[-1] = 'negative';
+  alias['4294967295'] = 'limit';
+  alias[1.5] = undefined;
+  alias[3] = 30;
+  list.label = 'last';
+  const out = [String(alias.length), JSON.stringify(Object.entries(list)), JSON.stringify(list),
+    String(Object.hasOwn(list, 1.5)), String(Object.hasOwn(alias, -1)), String('01' in alias), String(alias[-1])];
+  delete list.label;
+  list.length = 1;
+  alias.label = 'again';
+  const copy: Data = { ...list };
+  out.push(Object.keys(alias).join(','), JSON.stringify(Object.values(alias)), JSON.stringify(copy));
+  if (Array.isArray(list)) {
+    const sliced = list.slice();
+    list.reverse();
+    out.push(Object.keys(sliced).join(','), String('label' in sliced), String(alias.label));
+  }
+  return out.join('|');
+}
+export function inherited(): string {
+  const data: Data = JSON.parse('[1,2]');
+  data['join'] = false;
+  const out = [String(data), data.toString(), typeof data['join']];
+  delete data['join'];
+  out.push(String(data), typeof data['join'], String(Object.hasOwn(data, 'join')));
+  data['toString'] = 7;
+  try { out.push(String(data)); } catch (e) { out.push(String(e)); }
+  return out.join('|');
+}
+`, ['named', 'inherited']);
+});
+
 test('dynamic arrays keep own symbols distinct from indexed elements across aliases', async t => {
   await compareStrings(t, `
 type Data = Record<PropertyKey, unknown>;

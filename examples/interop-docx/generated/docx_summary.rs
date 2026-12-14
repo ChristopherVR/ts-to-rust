@@ -867,7 +867,7 @@ pub mod __tsr_js {
         const row = [object, array ? object.length : -1];
         for (const key of Reflect.ownKeys(object)) {
           if (array && key === 'length') continue;
-          if (typeof key !== 'string' || (array && (String(key >>> 0) !== key || +key >= 4294967295))) return [];
+          if (typeof key !== 'string') return [];
           const d = Object.getOwnPropertyDescriptor(object, key);
           if (!d.enumerable || !('value' in d) || typeof d.value === 'function') return [];
           if (d.value !== null && typeof d.value === 'object') pending.add(d.value);
@@ -37890,7 +37890,7 @@ pub mod __tsr_dyn {
     pub struct Array {
         // Only indexed elements participate in length, holes and array copies.
         slots: RwLock<Vec<Option<Value>>>,
-        symbols: RwLock<Vec<(u64, Value)>>,
+        properties: RwLock<Object>,
     }
 
     /// The own properties of a plain object, in insertion order.
@@ -38347,7 +38347,7 @@ pub mod __tsr_dyn {
         }
 
         pub fn slots(items: Vec<Option<Value>>) -> Self {
-            Self::Array(Arc::new(Array { slots: RwLock::new(items), symbols: RwLock::default() }))
+            Self::Array(Arc::new(Array { slots: RwLock::new(items), properties: RwLock::default() }))
         }
 
         /// An object literal: each key set in turn (a repeated key keeps its first position).
@@ -38368,7 +38368,7 @@ pub mod __tsr_dyn {
         fn read_symbols<T>(&self, visit: impl FnOnce(&[(u64, Value)]) -> T) -> Result<T, Thrown> {
             match self {
                 Self::Object(object) => Ok(visit(&read(object).symbols)),
-                Self::Array(array) => Ok(visit(&read(&array.symbols))),
+                Self::Array(array) => Ok(visit(&read(&array.properties).symbols)),
                 Self::Undefined | Self::Null => Err(not_object()),
                 _ => Ok(visit(&[])),
             }
@@ -38387,7 +38387,7 @@ pub mod __tsr_dyn {
         pub fn set_symbol(&self, id: u64, item: Value) -> Result<(), Thrown> {
             match self {
                 Self::Object(object) => insert_symbol(&mut write(object).symbols, id, item),
-                Self::Array(array) => insert_symbol(&mut write(&array.symbols), id, item),
+                Self::Array(array) => write(&array.properties).define_symbol(id, item),
                 Self::Undefined | Self::Null => return Err(not_object()),
                 _ => panic!("symbol writes require a plain dynamic object or array"),
             }
@@ -38397,7 +38397,7 @@ pub mod __tsr_dyn {
         pub fn delete_symbol(&self, id: u64) -> Result<bool, Thrown> {
             match self {
                 Self::Object(object) => write(object).symbols.retain(|(key, _)| *key != id),
-                Self::Array(array) => write(&array.symbols).retain(|(key, _)| *key != id),
+                Self::Array(array) => write(&array.properties).symbols.retain(|(key, _)| *key != id),
                 Self::Undefined | Self::Null => return Err(not_object()),
                 _ => {}
             }
@@ -38426,10 +38426,16 @@ pub mod __tsr_dyn {
                 Self::Array(items) => {
                     dense(length);
                     let mut slots = vec![None; length];
+                    let mut properties = Object::default();
                     for (key, item) in entries {
-                        slots[array_index(&key).expect("validated array index") as usize] = Some(item);
+                        if let Some(index) = array_index(&key) {
+                            slots[index as usize] = Some(item);
+                        } else {
+                            properties.define(key, item);
+                        }
                     }
                     *write(&items.slots) = slots;
+                    *write(&items.properties) = properties;
                 }
                 Self::Object(object) => {
                     let mut next = Object::default();
@@ -38550,15 +38556,17 @@ pub mod __tsr_dyn {
                     }
                 }
                 Self::Array(items) => {
-                    let items = read(&items.slots);
                     if let Some(index) = array_index(key) {
-                        return Ok(items
+                        return Ok(read(&items.slots)
                             .get(index as usize)
                             .and_then(Option::clone)
                             .unwrap_or(Value::Undefined));
                     }
                     if is(key, "length") {
-                        return Ok(Value::Number(items.len() as f64));
+                        return Ok(Value::Number(read(&items.slots).len() as f64));
+                    }
+                    if let Some(value) = read(&items.properties).get(key) {
+                        return Ok(value.clone());
                     }
                 }
                 Self::Text(text) => {
@@ -38627,7 +38635,11 @@ pub mod __tsr_dyn {
                         dense(length);
                         write(&items.slots).resize_with(length, || None);
                     } else {
-                        unsupported("setting the named property", key);
+                        let mut properties = write(&items.properties);
+                        if is(key, "__proto__") && properties.get(key).is_none() {
+                            unsupported("setting the named property", key);
+                        }
+                        properties.insert(key, item);
                     }
                 }
                 Self::Function(_) | Self::Reason(_) => unsupported("setting the property", key),
@@ -38696,6 +38708,8 @@ pub mod __tsr_dyn {
                         return Err(type_error(units(
                             "Cannot delete property 'length' of [object Array]",
                         )));
+                    } else {
+                        write(&items.properties).remove(key);
                     }
                     Ok(true)
                 }
@@ -38729,9 +38743,11 @@ pub mod __tsr_dyn {
                 Self::Undefined | Self::Null => return Err(not_object()),
                 Self::Object(object) => read(object).get(key).is_some(),
                 Self::Array(items) => {
-                    let items = read(&items.slots);
-                    array_index(key).is_some_and(|index| matches!(items.get(index as usize), Some(Some(_))))
-                        || is(key, "length")
+                    if let Some(index) = array_index(key) {
+                        matches!(read(&items.slots).get(index as usize), Some(Some(_)))
+                    } else {
+                        is(key, "length") || read(&items.properties).get(key).is_some()
+                    }
                 }
                 Self::Text(text) => self.text_own(text, key),
                 Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack")
@@ -38743,11 +38759,12 @@ pub mod __tsr_dyn {
             })
         }
 
-        /// The own data property `method` of a plain object, which a call of `value.method()`
+        /// The own data property `method` of an object or array, which a call of `value.method()`
         /// would call instead of the inherited one.
         fn own_method(&self, method: &str) -> Option<Value> {
             match self {
                 Self::Object(object) => read(object).get(&units(method)).cloned(),
+                Self::Array(array) => read(&array.properties).get(&units(method)).cloned(),
                 _ => None,
             }
         }
@@ -38825,11 +38842,16 @@ pub mod __tsr_dyn {
                         .map(|at| (object.keys[at].clone(), object.values[at].clone()))
                         .collect()
                 }
-                Self::Array(items) => read(&items.slots)
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, item)| Some((number_text(index as f64), item.clone()?)))
-                    .collect(),
+                Self::Array(items) => {
+                    let mut entries: Vec<_> = read(&items.slots)
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, item)| Some((number_text(index as f64), item.clone()?)))
+                        .collect();
+                    let properties = read(&items.properties);
+                    entries.extend(properties.keys.iter().cloned().zip(properties.values.iter().cloned()));
+                    entries
+                }
                 Self::Text(text) => text
                     .iter()
                     .enumerate()
@@ -39160,6 +39182,19 @@ pub mod __tsr_dyn {
             match self {
                 Self::Object(_) => out.extend(self.object_primitive()?),
                 Self::Array(items) => {
+                    if !read(&items.properties).keys.is_empty() {
+                        if self.own_method("toString").is_some() {
+                            out.extend(self.object_primitive()?);
+                            return Ok(());
+                        }
+                        if let Some(join) = self.own_method("join") {
+                            if matches!(join, Self::Function(_)) {
+                                unsupported("calling the own method", &units("join"));
+                            }
+                            out.extend(units("[object Array]"));
+                            return Ok(());
+                        }
+                    }
                     // Array.prototype.join: a cycle is joined as the empty string.
                     let id = Arc::as_ptr(items).cast::<()>();
                     if open.contains(&id) {

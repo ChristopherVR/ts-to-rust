@@ -247,6 +247,8 @@ test('data reasons retain identity and mutations across package calls, callbacks
     'index.js': `
       const item = { count: 1 };
       const reason = { message: 42, name: false, item, alias: item, list: [, 'two'] };
+      reason.list.label = 'before';
+      reason.list['01'] = item;
       exports.fail = () => { throw reason; };
       exports.change = () => ++reason.item.count;
       const graph = { rows: Array.from({ length: 512 }, (_, i) => ({ i })) };
@@ -266,7 +268,10 @@ test('data reasons retain identity and mutations across package calls, callbacks
       exports.rejected = () => Promise.reject(reason);
       exports.observe = job => job.catch(e => {
         const same = e === reason;
-        const result = [same, e.item === e.alias, 0 in e.list, JSON.stringify(e)].join('/');
+        const result = [same, e.item === e.alias, 0 in e.list, e.list.label, e.list['01'] === e.item,
+          Object.keys(e.list), JSON.stringify(e)].join('/');
+        delete e.list.label;
+        e.list.extra = 'after';
         e.item.count = 21;
         return result;
       });
@@ -306,8 +311,10 @@ export function callbackData(): string {
 export async function asyncData(): Promise<string> {
   try { await rejected(); } catch (e: any) {
     e.item.count = 9;
+    const before = e.list.label;
+    e.list.label = 'changed';
     const result = await observe(Promise.reject<number>(e));
-    return result + '/' + String(e.alias.count);
+    return String(before) + '/' + result + '/' + String(e.alias.count) + '/' + typeof e.list.label + '/' + String(e.list.extra);
   }
   return 'ok';
 }

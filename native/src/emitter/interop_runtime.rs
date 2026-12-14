@@ -738,7 +738,7 @@ pub mod __tsr_js {
         const row = [object, array ? object.length : -1];
         for (const key of Reflect.ownKeys(object)) {
           if (array && key === 'length') continue;
-          if (typeof key !== 'string' || (array && (String(key >>> 0) !== key || +key >= 4294967295))) return [];
+          if (typeof key !== 'string') return [];
           const d = Object.getOwnPropertyDescriptor(object, key);
           if (!d.enumerable || !('value' in d) || typeof d.value === 'function') return [];
           if (d.value !== null && typeof d.value === 'object') pending.add(d.value);

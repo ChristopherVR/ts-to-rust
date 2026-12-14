@@ -49,9 +49,11 @@ export function createDynamic(ctx) {
   function isArrayLikeType(type) {
     if (!type) return false;
     if (checker.isArrayType(type)) return true;
+    // Array.isArray(record) narrows to Record<string, unknown> & any[].
+    if (type.isIntersection()) return type.types.some(isArrayLikeType);
     if (type.isUnion()) {
       const nonNull = type.types.filter(part => !(part.flags & (F.Undefined | F.Null | F.Void)));
-      return nonNull.length > 0 && nonNull.every(part => checker.isArrayType(part));
+      return nonNull.length > 0 && nonNull.every(isArrayLikeType);
     }
     return false;
   }
@@ -540,7 +542,8 @@ export function createDynamic(ctx) {
       const value = lower(args[0], locals);
       const key = lower(args[1], locals);
       if (value.type !== DYN) return undefined;
-      if (!['text', 'symbol'].includes(key.type)) fail(args[1], 'Object.hasOwn of a dynamically typed value needs a string or symbol key');
+      if (key.type === 'f64') return { type: 'bool', ir: dyn('hasown', [value.ir, { kind: 'numbertext', value: key.ir }]) };
+      if (!['text', 'symbol'].includes(key.type)) fail(args[1], 'Object.hasOwn of a dynamically typed value needs a string, number or symbol key');
       return { type: 'bool', ir: dyn('hasown', [value.ir, key.ir]) };
     }
     if (ts.isIdentifier(callee) && ['String', 'Number', 'Boolean'].includes(callee.text) && ctx.builtin(callee)
