@@ -1393,6 +1393,8 @@ pub(crate) fn function_values(module: &Module) -> HashSet<&str> {
 /// function-typed parameter can fail when some caller passes a function value that can; a
 /// closure can fail when its body can (a `throw` in it leaves the closure, not its owner).
 pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) {
+    type EffectsWorkItem<'a> = (Option<usize>, Option<&'a Expr>, Option<&'a [Stmt]>);
+
     let mut nodes = Vec::new();
     let mut data_view = false;
     let mut throws = false;
@@ -1436,8 +1438,7 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
                 (name.as_str(), Some(value), None)
             }
         };
-        let mut pending: Vec<(Option<usize>, Option<&Expr>, Option<&[Stmt]>)> =
-            vec![(None, initial_expr, initial_body)];
+        let mut pending: Vec<EffectsWorkItem<'_>> = vec![(None, initial_expr, initial_body)];
         while let Some((closure, expr, body)) = pending.pop() {
             let mut effects = Effects {
                 range_errors: catches,

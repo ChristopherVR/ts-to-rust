@@ -2262,9 +2262,9 @@ impl<'m> Emitter<'m> {
                     && !matches!(
                         value,
                         Expr::GenReturn { .. }
-                        | Expr::GenNext { .. }
-                        | Expr::GenResume { .. }
-                        | Expr::OptionalChain { .. }
+                            | Expr::GenNext { .. }
+                            | Expr::GenResume { .. }
+                            | Expr::OptionalChain { .. }
                     )
                 {
                     return invalid("only calls can be statements");
@@ -6901,7 +6901,10 @@ impl<'m> Emitter<'m> {
                 }
                 let sources = parts
                     .iter()
-                    .map(|part| self.owned_value(part, scope)?.expect(*ty, "dictionary spread"))
+                    .map(|part| {
+                        self.owned_value(part, scope)?
+                            .expect(*ty, "dictionary spread")
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 self.require_helpers(&["dict_merge"]);
                 let sources = sources.join(", ");

@@ -515,10 +515,7 @@ impl Emitter<'_> {
                     self.output
                         .borrow_mut()
                         .insert_str(header, &format!("{}{opening}", "    ".repeat(depth)));
-                    self.line(
-                        depth + 1,
-                        "::core::result::Result::Ok(__tsr_v) => __tsr_v,",
-                    );
+                    self.line(depth + 1, "::core::result::Result::Ok(__tsr_v) => __tsr_v,");
                     let pat = caught.as_deref().unwrap_or("_");
                     self.line(
                         depth + 1,
