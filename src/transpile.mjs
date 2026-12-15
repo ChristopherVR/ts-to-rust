@@ -465,7 +465,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     readShared: (value, node) => readShared(value, node),
     consumeShared: value => consumeShared(value),
     rawBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
-    byteLengthIr,
+    byteLengthIr, numericTyped,
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
     staticDecoder: node => staticDecoder(node),

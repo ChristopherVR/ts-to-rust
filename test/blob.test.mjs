@@ -59,6 +59,28 @@ test('Blob snapshots native-endian typed array bytes including binary16, signed 
   `);
 });
 
+test('Blob snapshots clamped bytes and subarrays after options without retaining live views', async t => {
+  await matchesNode(t, `
+    function change(a: Uint8ClampedArray<ArrayBuffer>): string {
+      a[2] = 7.5;
+      return 'BINARY/DATA';
+    }
+    export async function run(): Promise<string> {
+      const data = new Uint8ClampedArray([-10, 1.5, 2.5, 128.5, 300, NaN]);
+      const window = data.subarray(1, -1);
+      const before = new Blob([data, window]);
+      const after = new Blob([window, data.subarray(-5).subarray(1, 3),
+        new Uint8ClampedArray([254.5, Infinity, -1]).subarray(0, 2), data.subarray(5, 2)],
+        { type: change(data) });
+      data.fill(42);
+      const parts = [new Uint8ClampedArray([1.5]), new Uint8ClampedArray([3.5, 4.5])];
+      const combined = new Blob([...parts, after, new Blob(parts)]);
+      return [(await before.bytes()).join(','), (await after.bytes()).join(','), after.type,
+        (await combined.bytes()).join(','), String(combined.size), data.join(',')].join('/');
+    }
+  `);
+});
+
 test('Blob captures typed subarray bounds once and reads the visible window after options', async t => {
   await matchesNode(t, `
     class Trace {
@@ -198,9 +220,10 @@ test('Blob snapshots follow argument evaluation and promise jobs retain chunk or
   `);
 });
 
-test('Blob methods reject unsupported streams and mutation of reused promise results', t => {
+test('Blobs reject BigInt arrays, unsupported streams and mutation of reused promise results', t => {
   const space = workspace(t);
   for (const [code, reason] of [
+    ['const b = new Blob([new BigInt64Array(1)]); await b.text();', /unsupported|BigInt64Array/u],
     ["const b = new Blob(['x']); b.stream();", /unsupported|not supported/u],
     ["const b = new Blob(['x']); const p = b.bytes(); const bytes = await p; bytes[0] = 9;", /every await/u],
   ]) {

@@ -1231,7 +1231,7 @@ export function createHost(ctx) {
 
   let concatCount = 0;
   // Snapshot the receiver and bounds of a numeric subarray at creation. The
-  // slice is consumed later by Blob construction or Buffer.byteLength.
+  // slice is consumed later by the Blob or Buffer operation.
   function numericWindow(node, locals, hold) {
     node = strip(node);
     if (ts.isIdentifier(node)) return locals.get(checker.getSymbolAtLocation(node))?.numericWindow;
@@ -1239,7 +1239,7 @@ export function createHost(ctx) {
         || node.expression.questionDotToken || node.expression.name.text !== 'subarray') return undefined;
     const source = strip(node.expression.expression);
     const symbol = checker.getTypeAtLocation(source).getSymbol();
-    if (!symbol || !libraryDeclared(symbol) || !/^(?:Int(?:8|16|32)|Uint(?:16|32)|Float(?:16|32|64))Array$/u.test(symbol.name)) {
+    if (!symbol || !libraryDeclared(symbol) || !/^(?:Int(?:8|16|32)|Uint(?:8Clamped|16|32)|Float(?:16|32|64))Array$/u.test(symbol.name)) {
       return undefined;
     }
     if (node.arguments.length > 2 || node.arguments.some(ts.isSpreadElement)) fail(node, 'subarray takes up to two bounds');
@@ -1317,7 +1317,7 @@ export function createHost(ctx) {
       if (item.type === 'typed<u8>' || item.type === 'bytes') return bytes(item.ir);
       const members = ctx.unionOf(item.type);
       if (item.type === 'text') return host('blob.fromText', [item.ir, native], buffer).ir;
-      if (/^typed<[iuf]\d+>$/u.test(item.type)) return host('blob.fromTyped', [item.ir], buffer).ir;
+      if (ctx.numericTyped(item.type)) return host('blob.fromTyped', [item.ir], buffer).ir;
       if (item.type === 'dataview' || item.type === 'typed<view>') {
         return host('blob.fromView', [ctx.coerce(item, 'dataview', node)], buffer).ir;
       }
@@ -1525,7 +1525,7 @@ export function createHost(ctx) {
     const capture = arg => {
       const value = ctx.expression(strip(arg), locals);
       if (value.type === 'undefined' && ctx.isPure(arg)) return value;
-      const ir = value.type === 'typed<u8>' || value.type === 'bytes'
+      const ir = ctx.numericTyped(value.type) || value.type === 'bytes' || value.type === 'array<f64>'
         ? captureView(value.ir, bind) : bind(value.ir);
       return ctx.consumeShared({ type: value.type, ir });
     };
@@ -1711,17 +1711,21 @@ export function createHost(ctx) {
       }
       if (method === 'from' && args.length >= 1 && args.length <= 2) {
         const arg = strip(args[0]);
-        const input = ctx.readShared(ctx.expression(arg, locals), arg);
+        const { bind, capture, result } = bufferArguments(locals);
+        const input = numericWindow(arg, locals, value => bind(value.ir))
+          ?? (args[1] ? capture(arg) : ctx.readShared(ctx.expression(arg, locals), arg));
         if (legacy && input.type === 'f64' && args.length === 1) return host('buffer.alloc', [input.ir], type);
-        if (input.type === 'text') return host('buffer.fromText', [input.ir, encoding(args[1])], type);
+        if (input.type === 'text') return result(type, host('buffer.fromText', [input.ir, encoding(args[1])], type).ir);
+        // A non-string input ignores the encoding, but evaluating that
+        // expression can still change the bytes that Buffer.from will copy.
+        if (args[1]) bind(encoding(args[1]));
         let bytes;
         if (input.type === type) bytes = host('buffer.bytes', [input.ir], 'typed<u8>').ir;
-        else if ((input.type === 'array<f64>' || input.type === 'bytes' || /^typed<[iuf]\d+>$/u.test(input.type))
+        else if ((input.type === 'array<f64>' || input.type === 'bytes' || ctx.numericTyped(input.type))
             && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
           bytes = { kind: 'typednew', type: 'typed<u8>', source: input.ir };
         }
-        if (bytes) return args.length === 1 ? host('buffer.fromBytes', [bytes], type)
-          : host('buffer.fromBytesWithEncoding', [bytes, encoding(args[1])], type);
+        if (bytes) return result(type, host('buffer.fromBytes', [bytes], type).ir);
       }
       fail(node, 'unsupported arguments to Buffer.' + method);
     }

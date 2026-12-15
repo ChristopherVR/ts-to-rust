@@ -1905,15 +1905,6 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
-        "buffer.fromBytesWithEncoding",
-        NODE_BUFFER,
-        "from_bytes_with_encoding",
-        None,
-        [Value(bytes), Text],
-        Returns::Type(buffer),
-        false
-    ),
-    op!(
         "buffer.bytes",
         NODE_BUFFER,
         "bytes",

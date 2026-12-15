@@ -307,10 +307,6 @@ pub mod __tsr_host_node_buffer {
         false
     }
 
-    pub fn from_bytes_with_encoding(bytes: Vec<u8>, _: &[u16]) -> Buffer {
-        from_bytes(bytes)
-    }
-
     pub fn from_bytes(bytes: Vec<u8>) -> Buffer {
         Buffer(Arc::new(View {
             start: 0,

@@ -6231,7 +6231,7 @@ function createHost(ctx) {
     if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isPropertyAccessExpression(node.expression) || node.expression.questionDotToken || node.expression.name.text !== "subarray") return void 0;
     const source = strip3(node.expression.expression);
     const symbol = checker.getTypeAtLocation(source).getSymbol();
-    if (!symbol || !libraryDeclared(symbol) || !/^(?:Int(?:8|16|32)|Uint(?:16|32)|Float(?:16|32|64))Array$/u.test(symbol.name)) {
+    if (!symbol || !libraryDeclared(symbol) || !/^(?:Int(?:8|16|32)|Uint(?:8Clamped|16|32)|Float(?:16|32|64))Array$/u.test(symbol.name)) {
       return void 0;
     }
     if (node.arguments.length > 2 || node.arguments.some(typescript_default.isSpreadElement)) fail3(node, "subarray takes up to two bounds");
@@ -6307,7 +6307,7 @@ function createHost(ctx) {
       if (item.type === "typed<u8>" || item.type === "bytes") return bytes(item.ir);
       const members = ctx.unionOf(item.type);
       if (item.type === "text") return host("blob.fromText", [item.ir, native], buffer).ir;
-      if (/^typed<[iuf]\d+>$/u.test(item.type)) return host("blob.fromTyped", [item.ir], buffer).ir;
+      if (ctx.numericTyped(item.type)) return host("blob.fromTyped", [item.ir], buffer).ir;
       if (item.type === "dataview" || item.type === "typed<view>") {
         return host("blob.fromView", [ctx.coerce(item, "dataview", node)], buffer).ir;
       }
@@ -6508,7 +6508,7 @@ function createHost(ctx) {
     const capture = (arg) => {
       const value = ctx.expression(strip3(arg), locals);
       if (value.type === "undefined" && ctx.isPure(arg)) return value;
-      const ir = value.type === "typed<u8>" || value.type === "bytes" ? captureView(value.ir, bind) : bind(value.ir);
+      const ir = ctx.numericTyped(value.type) || value.type === "bytes" || value.type === "array<f64>" ? captureView(value.ir, bind) : bind(value.ir);
       return ctx.consumeShared({ type: value.type, ir });
     };
     const bound = (arg) => arg ? bind(ctx.coerce(ctx.expression(strip3(arg), locals), "optionalnumber", arg)) : none("optionalnumber");
@@ -6697,15 +6697,17 @@ function createHost(ctx) {
       }
       if (method === "from" && args.length >= 1 && args.length <= 2) {
         const arg = strip3(args[0]);
-        const input = ctx.readShared(ctx.expression(arg, locals), arg);
+        const { bind, capture, result } = bufferArguments(locals);
+        const input = numericWindow(arg, locals, (value) => bind(value.ir)) ?? (args[1] ? capture(arg) : ctx.readShared(ctx.expression(arg, locals), arg));
         if (legacy && input.type === "f64" && args.length === 1) return host("buffer.alloc", [input.ir], type);
-        if (input.type === "text") return host("buffer.fromText", [input.ir, encoding(args[1])], type);
+        if (input.type === "text") return result(type, host("buffer.fromText", [input.ir, encoding(args[1])], type).ir);
+        if (args[1]) bind(encoding(args[1]));
         let bytes;
         if (input.type === type) bytes = host("buffer.bytes", [input.ir], "typed<u8>").ir;
-        else if ((input.type === "array<f64>" || input.type === "bytes" || /^typed<[iuf]\d+>$/u.test(input.type)) && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
+        else if ((input.type === "array<f64>" || input.type === "bytes" || ctx.numericTyped(input.type)) && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
           bytes = { kind: "typednew", type: "typed<u8>", source: input.ir };
         }
-        if (bytes) return args.length === 1 ? host("buffer.fromBytes", [bytes], type) : host("buffer.fromBytesWithEncoding", [bytes, encoding(args[1])], type);
+        if (bytes) return result(type, host("buffer.fromBytes", [bytes], type).ir);
       }
       fail3(node, "unsupported arguments to Buffer." + method);
     }
@@ -28618,6 +28620,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     consumeShared: (value) => consumeShared(value),
     rawBytes: (value) => isRawBufferMember(value.type) ? { type: "typed<u8>", ir: rawBufferBytes(value.ir) } : value,
     byteLengthIr,
+    numericTyped,
     coerce: (value, target, node) => coerce(value, target, node),
     stripAssertions: (node) => stripAssertions(node),
     isPure: (node) => isPure(node),

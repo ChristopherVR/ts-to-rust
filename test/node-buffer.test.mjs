@@ -116,6 +116,44 @@ test('Buffer swaps validate the entire view before changing any bytes', async t 
   `);
 });
 
+test('Buffer constructors copy Uint8ClampedArray bytes and byteLength measures clamped windows', async t => {
+  await matchesNode(t, `
+    export function run(): string {
+      const input = new Uint8ClampedArray([-1, 1.5, 2.5, 300]);
+      const count = Buffer.byteLength(input.subarray(1, -1));
+      const copy = Buffer.from(input);
+      const part = Buffer.from(input.subarray(2));
+      const legacy = new Buffer(input);
+      input.fill(7);
+      return [String(count), copy.toString('hex'), part.toString('hex'), legacy.toString('hex'), input.join(',')].join('/');
+    }
+  `);
+});
+
+test('Buffer.from copies elements after ignored encodings and converts wider windows one element at a time', async t => {
+  await matchesNode(t, `
+    let trace = '';
+    function first(): number { trace += 's'; return 1; }
+    function change(a: Uint16Array): string { trace += 'i'; a[1] = 0x345; return 'bad'; }
+    function clamp(a: Uint8ClampedArray): string { trace += 'c'; a[1] = 3.5; return 'bad'; }
+    function bytes(a: Uint8Array): string { trace += 'a'; a[0] = 20; return 'utf8'; }
+    function buffer(b: Buffer): string { trace += 'b'; b[1] = 65; return 'hex'; }
+    export function run(): string {
+      const data = new Uint16Array([0, 258, 511, 17]);
+      const wide = Buffer.from(data.subarray(first(), 3), change(data));
+      const limited = new Uint8ClampedArray([1, 256, 3]);
+      const fromClamped = Buffer.from(limited, clamp(limited));
+      const a = new Uint8Array([5, 6]);
+      const fromBytes = Buffer.from(a, bytes(a));
+      const b = Buffer.from('hi');
+      const fromBuffer = Buffer.from(b, buffer(b));
+      b[1] = 67;
+      return [trace, wide.toString('hex'), fromClamped.toString('hex'),
+        fromBytes.toString('hex'), fromBuffer.toString(), b.toString()].join('/');
+    }
+  `);
+});
+
 test('Buffer.byteLength counts visible bytes for typed arrays, DataViews and raw buffers', async t => {
   await matchesNode(t, `
     import { Buffer as B } from 'node:buffer';
