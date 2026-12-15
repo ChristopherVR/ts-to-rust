@@ -3,6 +3,7 @@
 // Run the same source through esbuild/V8 and the local compiler + rustc -O.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -32,8 +33,6 @@ const here = directory(values.save);
 const previous = values.compare && directory(values.compare);
 if (previous) {
   assert.notEqual(here.toLowerCase(), previous.toLowerCase(), 'Choose distinct benchmark directories');
-  assert.deepEqual(JSON.parse(readFileSync(join(previous, 'config.json'), 'utf8')), { size, simd: values.simd },
-    'Use the same size and Wasm SIMD settings on both sides');
 }
 mkdirSync(here, { recursive: true });
 
@@ -45,10 +44,17 @@ function run(cmd, args, cwd = here) {
   return result.stdout.trim();
 }
 
+const sources = createHash('sha256').update(readFileSync(fileURLToPath(import.meta.url)));
 for (const file of ['test/fixtures/sha/sha1.ts', 'test/fixtures/sha/sha256.ts',
   'test/fixtures/sha/sha512.ts', 'examples/checksums/ts/checksums.ts',
   'scripts/bench/loops.ts', 'scripts/bench/workloads.ts', 'scripts/bench/driver.rs']) {
   copyFileSync(join(root, file), join(here, file.split('/').at(-1)));
+  sources.update(readFileSync(join(root, file)));
+}
+const config = { size, simd: values.simd, sources: sources.digest('hex'), rustc: run('rustc', ['-V']) };
+if (previous) {
+  assert.deepEqual(JSON.parse(readFileSync(join(previous, 'config.json'), 'utf8')), config,
+    'Rebuild the baseline with the same workloads, driver, Rust version, input size and Wasm SIMD settings');
 }
 const input = join(here, 'entry.ts');
 writeFileSync(input, [
@@ -64,7 +70,7 @@ const flags = ['--edition=2024', '-O', '-C', 'codegen-units=1', 'driver.rs'];
 run('rustc', [...flags, '-o', 'native' + suffix]);
 const simd = values.simd ? ['-C', 'target-feature=+simd128'] : [];
 run('rustc', [...flags, ...simd, '--target', 'wasm32-unknown-unknown', '--crate-type', 'cdylib', '-o', 'bench.wasm']);
-writeFileSync(join(here, 'config.json'), JSON.stringify({ size, simd: values.simd }) + '\n');
+writeFileSync(join(here, 'config.json'), JSON.stringify(config) + '\n');
 const outfile = join(here, 'entry.cjs');
 await build({ entryPoints: [input], outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node22' });
 const ts = createRequire(import.meta.url)(outfile);
