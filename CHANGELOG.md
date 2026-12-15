@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.77
+
+- Link nested literal spreads and holes in Promise.all import groups (d156e92)
+
+Built from main commit d156e92a29d8c1adad6ce4a2924ef73954c33b7a.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
