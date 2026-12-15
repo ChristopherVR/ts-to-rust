@@ -38,11 +38,14 @@ pub mod __tsr_host_fetch {
     /// A header list (Fetch's): names are compared without case, kept lowercase, and read in
     /// name order with the values of one name joined by `, ` (`Set-Cookie` values apart).
     #[derive(Clone, Debug, Default)]
-    pub struct Headers(Arc<Mutex<Vec<(String, String)>>>);
+    pub struct Headers {
+        list: Arc<Mutex<Vec<(String, String)>>>,
+        immutable: bool,
+    }
 
     impl PartialEq for Headers {
         fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.0, &other.0)
+            Arc::ptr_eq(&self.list, &other.list)
         }
     }
 
@@ -67,6 +70,20 @@ pub mod __tsr_host_fetch {
     }
 
     impl Headers {
+        fn from_pairs(pairs: Vec<(String, String)>, immutable: bool) -> Headers {
+            Headers {
+                list: Arc::new(Mutex::new(pairs)),
+                immutable,
+            }
+        }
+
+        fn check_mutable(&self) -> Result<(), Error> {
+            if self.immutable {
+                return Err(type_error("immutable"));
+            }
+            Ok(())
+        }
+
         pub fn new() -> Headers {
             Headers::default()
         }
@@ -82,13 +99,15 @@ pub mod __tsr_host_fetch {
 
         pub fn append(&self, name: &[u16], value: &[u16]) -> Result<(), Error> {
             let pair = header(name, value)?;
-            lock(&self.0).push(pair);
+            self.check_mutable()?;
+            lock(&self.list).push(pair);
             Ok(())
         }
 
         pub fn set(&self, name: &[u16], value: &[u16]) -> Result<(), Error> {
             let (name, value) = header(name, value)?;
-            let mut list = lock(&self.0);
+            self.check_mutable()?;
+            let mut list = lock(&self.list);
             match list.iter().position(|(other, _)| *other == name) {
                 Some(first) => {
                     list[first].1 = value;
@@ -103,15 +122,17 @@ pub mod __tsr_host_fetch {
             Ok(())
         }
 
-        pub fn delete(&self, name: &[u16]) {
+        pub fn delete(&self, name: &[u16]) -> Result<(), Error> {
+            self.check_mutable()?;
             let name = text(name).to_ascii_lowercase();
-            lock(&self.0).retain(|(other, _)| *other != name);
+            lock(&self.list).retain(|(other, _)| *other != name);
+            Ok(())
         }
 
         /// `headers.get(name)`: the values of the name joined by `, `, or `null`.
         pub fn get(&self, name: &[u16]) -> Option<Vec<u16>> {
             let name = text(name).to_ascii_lowercase();
-            let list = lock(&self.0);
+            let list = lock(&self.list);
             let values: Vec<&str> = list
                 .iter()
                 .filter(|(other, _)| *other == name)
@@ -122,12 +143,12 @@ pub mod __tsr_host_fetch {
 
         pub fn has(&self, name: &[u16]) -> bool {
             let name = text(name).to_ascii_lowercase();
-            lock(&self.0).iter().any(|(other, _)| *other == name)
+            lock(&self.list).iter().any(|(other, _)| *other == name)
         }
 
         /// `headers.getSetCookie()`.
         pub fn set_cookies(&self) -> Vec<Vec<u16>> {
-            lock(&self.0)
+            lock(&self.list)
                 .iter()
                 .filter(|(name, _)| name == "set-cookie")
                 .map(|(_, value)| units(value))
@@ -137,7 +158,7 @@ pub mod __tsr_host_fetch {
         /// The entries `for...of`, `entries()`, `keys()` and `forEach` visit: sorted by name,
         /// one per name with its values joined (each `Set-Cookie` value on its own).
         pub fn entries(&self) -> Vec<(Vec<u16>, Vec<u16>)> {
-            let mut list = lock(&self.0).clone();
+            let mut list = lock(&self.list).clone();
             list.sort_by(|a, b| a.0.cmp(&b.0));
             let mut out: Vec<(String, String)> = Vec::new();
             for (name, value) in list {
@@ -163,7 +184,7 @@ pub mod __tsr_host_fetch {
         }
 
         fn pairs(&self) -> Vec<(String, String)> {
-            lock(&self.0).clone()
+            lock(&self.list).clone()
         }
     }
 
@@ -173,18 +194,14 @@ pub mod __tsr_host_fetch {
 
     #[derive(Debug)]
     struct Inner {
+        kind: String,
         status: u16,
         status_text: String,
         url: String,
         redirected: bool,
         headers: Headers,
-        /// `None` once read (`bodyUsed`).
-        body: Mutex<Option<Vec<u8>>>,
-        /// Whether the body is null (`response.body` is `null`): a response to `HEAD`, or of
-        /// status 101, 103, 204, 205 or 304, or one constructed without a body.
-        null_body: bool,
-        /// Whether a reader of `response.body` holds the body.
-        locked: ::std::sync::atomic::AtomicBool,
+        /// Cloning replaces the stream. A null body never becomes used.
+        body: Mutex<Option<BodyStream>>,
     }
 
     impl PartialEq for Response {
@@ -195,22 +212,22 @@ pub mod __tsr_host_fetch {
 
     impl Response {
         fn received(
+            kind: String,
             status: u16,
             status_text: String,
             url: String,
             redirected: bool,
             headers: Vec<(String, String)>,
-            body: Vec<u8>,
+            body: Option<Vec<u8>>,
         ) -> Response {
             Response(Arc::new(Inner {
+                kind,
                 status,
                 status_text,
                 url,
                 redirected,
-                headers: Headers(Arc::new(Mutex::new(headers))),
-                body: Mutex::new(Some(body)),
-                null_body: [101, 103, 204, 205, 304].contains(&status),
-                locked: ::std::sync::atomic::AtomicBool::new(false),
+                headers: Headers::from_pairs(headers, true),
+                body: Mutex::new(body.map(|bytes| BodyStream::new(Arc::new(bytes)))),
             }))
         }
 
@@ -239,16 +256,25 @@ pub mod __tsr_host_fetch {
         }
 
         pub fn body_used(&self) -> bool {
-            lock(&self.0.body).is_none()
+            lock(&self.0.body)
+                .as_ref()
+                .is_some_and(|stream| lock(&stream.0).disturbed)
         }
 
         /// Takes the body, or fails as undici does once it has been read or a reader holds it.
         fn take(&self) -> Result<Vec<u8>, Error> {
-            let unusable = || type_error("Body is unusable: Body has already been read");
-            if self.0.locked.load(::std::sync::atomic::Ordering::SeqCst) {
-                return Err(unusable());
+            let body = lock(&self.0.body);
+            let Some(stream) = body.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let mut state = lock(&stream.0);
+            if state.locked || state.disturbed {
+                return Err(type_error("Body is unusable: Body has already been read"));
             }
-            lock(&self.0.body).take().ok_or_else(unusable)
+            state.locked = true;
+            state.disturbed = true;
+            state.finish(false);
+            Ok(Arc::unwrap_or_clone(::core::mem::take(&mut state.bytes)))
         }
 
         /// `response.arrayBuffer()` and `response.bytes()`.
@@ -266,14 +292,133 @@ pub mod __tsr_host_fetch {
         }
     }
 
-    /// `response.body`: a stream of the body's bytes, which a reader reads in chunks of up to
-    /// 64 KiB (the body has arrived whole, so a chunk is never short of the rest).
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct BodyStream(Response);
+    pub fn response_type(response: Response) -> Vec<u16> {
+        units(&response.0.kind)
+    }
 
-    /// A reader of `response.body`.
+    pub fn response_error() -> Response {
+        Response::received(
+            String::from("error"),
+            0,
+            String::new(),
+            String::new(),
+            false,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// The entire payload has arrived. Tee the stream by sharing its immutable
+    /// bytes, with a separate lock, disturbance flag and offset for each branch.
+    pub fn response_clone(response: Response) -> Result<Response, Error> {
+        let inner = &response.0;
+        let mut body = lock(&inner.body);
+        let branch = if let Some(stream) = body.as_ref() {
+            let mut old = lock(&stream.0);
+            if old.locked || old.disturbed {
+                return Err(type_error(
+                    "Response.clone: Body has already been consumed.",
+                ));
+            }
+            // An earlier response.body reference stays locked to the tee.
+            old.locked = true;
+            let bytes = ::core::mem::take(&mut old.bytes);
+            let tee = Arc::new(Mutex::new(Tee {
+                parent: old.tee.take(),
+                ..Tee::default()
+            }));
+            drop(old);
+            *body = Some(BodyStream::branch(bytes.clone(), tee.clone()));
+            Some(BodyStream::branch(bytes, tee))
+        } else {
+            None
+        };
+        Ok(Response(Arc::new(Inner {
+            kind: inner.kind.clone(),
+            status: inner.status,
+            status_text: inner.status_text.clone(),
+            url: inner.url.clone(),
+            redirected: inner.redirected,
+            headers: Headers::from_pairs(inner.headers.pairs(), inner.headers.immutable),
+            body: Mutex::new(branch),
+        })))
+    }
+
     #[derive(Clone, Debug)]
-    pub struct BodyReader(Arc<ReaderState>);
+    pub struct BodyStream(Arc<Mutex<StreamState>>);
+
+    #[derive(Debug, Default)]
+    struct StreamState {
+        bytes: Arc<Vec<u8>>,
+        offset: usize,
+        locked: bool,
+        disturbed: bool,
+        tee: Option<Arc<Mutex<Tee>>>,
+    }
+
+    /// A cancelled branch waits for the source to close. The source closes
+    /// when a branch reaches EOF or all branches have cancelled.
+    #[derive(Debug, Default)]
+    struct Tee {
+        parent: Option<Arc<Mutex<Tee>>>,
+        closed: bool,
+        pending: Vec<Promise<()>>,
+    }
+
+    impl StreamState {
+        fn finish(&mut self, cancelled: bool) -> Promise<()> {
+            let mut source = self.tee.take();
+            let mut pending = Vec::new();
+            while let Some(tee) = source {
+                let mut tee = lock(&tee);
+                if tee.closed {
+                    break;
+                }
+                if cancelled && tee.pending.is_empty() {
+                    let done = Promise::pending();
+                    pending.push(done.clone());
+                    tee.pending = pending;
+                    return done;
+                }
+                // Both branches cancelled, or one hit EOF. Follow the input
+                // through earlier clones before settling waiting cancellations.
+                tee.closed = true;
+                pending.append(&mut tee.pending);
+                source = tee.parent.take();
+            }
+            for done in pending {
+                done.resolve_value(());
+            }
+            Promise::resolved(())
+        }
+    }
+
+    impl BodyStream {
+        fn new(bytes: Arc<Vec<u8>>) -> Self {
+            Self(Arc::new(Mutex::new(StreamState {
+                bytes,
+                ..StreamState::default()
+            })))
+        }
+
+        fn branch(bytes: Arc<Vec<u8>>, tee: Arc<Mutex<Tee>>) -> Self {
+            Self(Arc::new(Mutex::new(StreamState {
+                bytes,
+                tee: Some(tee),
+                ..StreamState::default()
+            })))
+        }
+    }
+
+    impl PartialEq for BodyStream {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    /// Releasing a reader detaches it from the stream. Cancelling leaves it attached.
+    #[derive(Clone, Debug)]
+    pub struct BodyReader(Arc<Mutex<Option<BodyStream>>>);
 
     impl PartialEq for BodyReader {
         fn eq(&self, other: &Self) -> bool {
@@ -281,16 +426,6 @@ pub mod __tsr_host_fetch {
         }
     }
 
-    #[derive(Debug)]
-    struct ReaderState {
-        response: Response,
-        /// The bytes not read yet, once the first read took the body; `None` before it.
-        rest: Mutex<Option<(Vec<u8>, usize)>>,
-        /// Whether the reader was cancelled or released.
-        closed: ::std::sync::atomic::AtomicBool,
-    }
-
-    /// What `reader.read()` gives: `{ done, value }`.
     #[derive(Clone, Debug, PartialEq)]
     pub struct ReadResult {
         done: bool,
@@ -300,87 +435,73 @@ pub mod __tsr_host_fetch {
     const CHUNK: usize = 64 * 1024;
 
     pub fn response_body(response: Response) -> Option<BodyStream> {
-        (!response.0.null_body).then_some(BodyStream(response))
+        lock(&response.0.body).clone()
     }
 
     pub fn stream_locked(stream: BodyStream) -> bool {
-        stream.0.0.locked.load(::std::sync::atomic::Ordering::SeqCst)
+        lock(&stream.0).locked
     }
 
-    /// `stream.getReader()`: throws once a reader holds the stream.
     pub fn stream_reader(stream: BodyStream) -> Result<BodyReader, Error> {
-        if stream.0.0.locked.swap(true, ::std::sync::atomic::Ordering::SeqCst) {
+        let mut state = lock(&stream.0);
+        if state.locked {
             return Err(type_error("Invalid state: ReadableStream is locked"));
         }
-        Ok(BodyReader(Arc::new(ReaderState {
-            response: stream.0,
-            rest: Mutex::new(None),
-            closed: ::std::sync::atomic::AtomicBool::new(false),
-        })))
+        state.locked = true;
+        drop(state);
+        Ok(BodyReader(Arc::new(Mutex::new(Some(stream)))))
     }
 
-    /// `stream.cancel()`: drops the body (it then reads as used); rejects once a reader holds it.
+    fn cancel(state: &mut StreamState) -> Promise<()> {
+        state.disturbed = true;
+        state.bytes = Arc::default();
+        state.offset = 0;
+        state.finish(true)
+    }
+
     pub fn stream_cancel(stream: BodyStream) -> Promise<()> {
-        if stream.0.0.locked.load(::std::sync::atomic::Ordering::SeqCst) {
+        let mut state = lock(&stream.0);
+        if state.locked {
             return Promise::rejected(type_error("Invalid state: ReadableStream is locked"));
         }
-        lock(&stream.0.0.body).take();
-        Promise::attempt(Ok(()))
+        cancel(&mut state)
     }
 
-    /// `reader.read()`: the next chunk, or `{ done: true }` once the body has been read (or the
-    /// reader cancelled).
     pub fn reader_read(reader: BodyReader) -> Promise<ReadResult> {
-        let done = ReadResult {
-            done: true,
-            value: None,
+        let attached = lock(&reader.0);
+        let Some(stream) = attached.as_ref() else {
+            return Promise::rejected(type_error(
+                "Invalid state: The reader is not attached to a stream",
+            ));
         };
-        if reader.0.closed.load(::std::sync::atomic::Ordering::SeqCst) {
-            return Promise::attempt(Ok(done));
+        let mut state = lock(&stream.0);
+        state.disturbed = true;
+        let end = state.bytes.len().min(state.offset + CHUNK);
+        let value = (end > state.offset).then(|| state.bytes[state.offset..end].to_vec());
+        state.offset = end;
+        if value.is_none() {
+            state.finish(false);
         }
-        let mut rest = lock(&reader.0.rest);
-        if rest.is_none() {
-            let body = lock(&reader.0.response.0.body).take().unwrap_or_default();
-            *rest = Some((body, 0));
-        }
-        let Some((bytes, offset)) = rest.as_mut() else {
-            return Promise::attempt(Ok(done));
-        };
-        if *offset >= bytes.len() {
-            return Promise::attempt(Ok(done));
-        }
-        let end = bytes.len().min(*offset + CHUNK);
-        let value = bytes[*offset..end].to_vec();
-        *offset = end;
         Promise::attempt(Ok(ReadResult {
-            done: false,
-            value: Some(value),
+            done: value.is_none(),
+            value,
         }))
     }
 
-    /// `reader.cancel()`: later reads are done.
     pub fn reader_cancel(reader: BodyReader) -> Promise<()> {
-        reader.0.closed.store(true, ::std::sync::atomic::Ordering::SeqCst);
-        lock(&reader.0.rest).take();
-        lock(&reader.0.response.0.body).take();
-        Promise::attempt(Ok(()))
+        let attached = lock(&reader.0);
+        let Some(stream) = attached.as_ref() else {
+            return Promise::rejected(type_error(
+                "Invalid state: The reader is not attached to a stream",
+            ));
+        };
+        cancel(&mut lock(&stream.0))
     }
 
-    /// `reader.releaseLock()`: the stream can take another reader (which continues after what
-    /// this one read).
     pub fn reader_release(reader: BodyReader) {
-        if reader.0.closed.swap(true, ::std::sync::atomic::Ordering::SeqCst) {
-            return;
+        if let Some(stream) = lock(&reader.0).take() {
+            lock(&stream.0).locked = false;
         }
-        if let Some((bytes, offset)) = lock(&reader.0.rest).take() {
-            *lock(&reader.0.response.0.body) = Some(bytes[offset..].to_vec());
-        }
-        reader
-            .0
-            .response
-            .0
-            .locked
-            .store(false, ::std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn result_done(result: ReadResult) -> bool {
@@ -427,13 +548,14 @@ pub mod __tsr_host_fetch {
         }
         Ok(Response(Arc::new(Inner {
             status,
-            status_text: status_text.map(|status_text| text(&status_text)).unwrap_or_default(),
+            status_text: status_text
+                .map(|status_text| text(&status_text))
+                .unwrap_or_default(),
             url: String::new(),
             redirected: false,
-            headers: Headers(Arc::new(Mutex::new(pairs))),
-            body: Mutex::new(Some(if has_body { body } else { Vec::new() })),
-            null_body: !has_body,
-            locked: ::std::sync::atomic::AtomicBool::new(false),
+            kind: String::from("default"),
+            headers: Headers::from_pairs(pairs, false),
+            body: Mutex::new(has_body.then(|| BodyStream::new(Arc::new(body)))),
         })))
     }
 
@@ -489,6 +611,10 @@ pub mod __tsr_host_fetch {
         Headers::new()
     }
 
+    pub fn headers_copy(headers: Headers) -> Headers {
+        Headers::from_pairs(headers.pairs(), false)
+    }
+
     pub fn headers_of(names: Vec<Vec<u16>>, values: Vec<Vec<u16>>) -> Result<Headers, Error> {
         Headers::of(names, values)
     }
@@ -501,8 +627,8 @@ pub mod __tsr_host_fetch {
         headers.set(name, value)
     }
 
-    pub fn headers_delete(headers: Headers, name: &[u16]) {
-        headers.delete(name);
+    pub fn headers_delete(headers: Headers, name: &[u16]) -> Result<(), Error> {
+        headers.delete(name)
     }
 
     pub fn headers_get(headers: Headers, name: &[u16]) -> Option<Vec<u16>> {
@@ -730,16 +856,19 @@ pub mod __tsr_host_fetch {
             method
         };
         let headers = match (init.headers, &base) {
-            (Some(headers), _) => Headers(Arc::new(Mutex::new(headers.pairs()))),
-            (None, Some(base)) => Headers(Arc::new(Mutex::new(base.headers.pairs()))),
+            (Some(headers), _) => headers_copy(headers),
+            (None, Some(base)) => headers_copy(base.headers.clone()),
             (None, None) => Headers::new(),
         };
         let body = match (init.body, &base) {
             (Some((body, body_type)), _) => {
                 if let Some(body_type) = body_type
-                    && !headers.pairs().iter().any(|(name, _)| name == "content-type")
+                    && !headers
+                        .pairs()
+                        .iter()
+                        .any(|(name, _)| name == "content-type")
                 {
-                    lock(&headers.0).push((String::from("content-type"), text(&body_type)));
+                    lock(&headers.list).push((String::from("content-type"), text(&body_type)));
                 }
                 Some(body)
             }
@@ -749,14 +878,19 @@ pub mod __tsr_host_fetch {
         if body.is_some() && (method == "GET" || method == "HEAD") {
             return Err(type_error("Request with GET/HEAD method cannot have body."));
         }
-        let mut options = base.as_ref().map(|base| base.options.clone()).unwrap_or_default();
+        let mut options = base
+            .as_ref()
+            .map(|base| base.options.clone())
+            .unwrap_or_default();
         options.extend(init.options);
         Ok(Outgoing {
             method,
             url,
             headers,
             body,
-            signal: init.signal.or_else(|| base.and_then(|base| base.signal.clone())),
+            signal: init
+                .signal
+                .or_else(|| base.and_then(|base| base.signal.clone())),
             options,
         })
     }
@@ -902,13 +1036,16 @@ pub mod __tsr_host_fetch {
         // The final URL as WHATWG serializes it (ureq's URI keeps the request's form).
         let url = super::__tsr_host_url::parse(&units(&url), None)
             .map_or(url, |parsed| text(&super::__tsr_host_url::get(0, parsed)));
+        let null_body =
+            request.method == "HEAD" || [101, 103, 204, 205, 304].contains(&status.as_u16());
         Ok(Response::received(
+            String::from("basic"),
             status.as_u16(),
             status_text,
             url,
             redirected,
             headers,
-            body,
+            (!null_body).then_some(body),
         ))
     }
 
@@ -991,8 +1128,10 @@ pub mod __tsr_host_fetch {
             fn input_consume(&mut self, amount: usize) {
                 let consumed = &self.buffers.input()[..amount.min(self.buffers.input().len())];
                 if consumed.starts_with(b"HTTP/") && consumed.ends_with(b"\r\n\r\n") {
-                    *self.head.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) =
-                        consumed.to_vec();
+                    *self
+                        .head
+                        .lock()
+                        .unwrap_or_else(::std::sync::PoisonError::into_inner) = consumed.to_vec();
                 }
                 self.buffers.input_consume(amount);
             }
@@ -1033,7 +1172,8 @@ pub mod __tsr_host_fetch {
                 while sent < amount {
                     let target = self.inner.buffers().output();
                     let part = (amount - sent).min(target.len());
-                    target[..part].copy_from_slice(&self.buffers.buffers.output()[sent..sent + part]);
+                    target[..part]
+                        .copy_from_slice(&self.buffers.buffers.output()[sent..sent + part]);
                     self.inner.transmit_output(part, timeout)?;
                     sent += part;
                 }
@@ -1060,7 +1200,9 @@ pub mod __tsr_host_fetch {
         /// The reason phrase and the header fields of a response head, as undici reports
         /// them: a value without its leading whitespace, but with any trailing whitespace.
         pub(super) fn parse(head: &[u8]) -> Option<(String, Vec<(String, String)>)> {
-            let mut lines = head.split(|&byte| byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+            let mut lines = head
+                .split(|&byte| byte == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
             let status = lines.next()?;
             let mut parts = status.splitn(3, |&byte| byte == b' ');
             parts.next()?;
@@ -1071,7 +1213,10 @@ pub mod __tsr_host_fetch {
                 let colon = line.iter().position(|&byte| byte == b':')?;
                 let name = super::latin1(&line[..colon]).to_ascii_lowercase();
                 let value = &line[colon + 1..];
-                let start = value.iter().position(|&byte| byte != b' ' && byte != b'\t').unwrap_or(value.len());
+                let start = value
+                    .iter()
+                    .position(|&byte| byte != b' ' && byte != b'\t')
+                    .unwrap_or(value.len());
                 headers.push((name, super::latin1(&value[start..])));
             }
             Some((reason, headers))
@@ -1130,6 +1275,8 @@ pub mod __tsr_host_fetch {
             let done = done.clone();
             let fail = fail.clone();
             Closure::once(move |response: JsValue| {
+                let kind = get(&response, "type").as_string().unwrap_or_default();
+                let null_body = get(&response, "body").is_null();
                 let status = get(&response, "status").as_f64().unwrap_or(0.0) as u16;
                 let status_text = get(&response, "statusText").as_string().unwrap_or_default();
                 let url = get(&response, "url").as_string().unwrap_or_default();
@@ -1158,12 +1305,13 @@ pub mod __tsr_host_fetch {
                     let body = ::js_sys::Uint8Array::new(&buffer).to_vec();
                     if let Some(done) = done.borrow_mut().take() {
                         done.done(Ok(Response::received(
+                            kind,
                             status,
                             status_text,
                             url,
                             redirected,
                             headers,
-                            body,
+                            (!null_body).then_some(body),
                         )));
                     }
                 });

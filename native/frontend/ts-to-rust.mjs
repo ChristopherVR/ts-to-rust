@@ -5138,7 +5138,9 @@ var HOST_TYPES = new Map([
     arrayBuffer: "function",
     bytes: "function",
     json: "function",
-    blob: "function"
+    blob: "function",
+    clone: "function",
+    type: "string"
   } }],
   ["Request", { type: "host<request>", members: { url: "string", method: "string", headers: "object" } }],
   ["RequestInit", { type: "host<requestinit>", members: {} }],
@@ -7273,7 +7275,8 @@ function createHost(ctx) {
       if (kind === "Headers") {
         if (args2.length > 1) fail3(node, "Headers takes one init");
         if (!args2.length || ctx.isUndefined(strip3(args2[0]))) return host("headers.new", [], "host<headers>");
-        return { type: "host<headers>", ir: headerList(args2[0], locals, "Headers init") };
+        const init = headerList(args2[0], locals, "Headers init");
+        return fetchOwner(args2[0]) === "Headers" ? host("headers.copy", [init], "host<headers>") : { type: "host<headers>", ir: init };
       }
       if (kind === "Request") {
         if (!args2.length || args2.length > 2) fail3(node, "Request takes an input and an init");
@@ -7300,8 +7303,13 @@ function createHost(ctx) {
       }
       return host("response.new", [hasBody, body, bodyType, status2, statusText, headers], "host<response>");
     }
+    if (callee && typescript_default.isPropertyAccessExpression(callee) && globalName(callee.expression) === "Response") {
+      if (callee.name.text === "error" && !node.arguments.length) return host("response.error", [], "host<response>");
+      fail3(node, `Response.${callee.name.text} is not supported by the host layer`);
+    }
     const FIELDS = {
       Response: {
+        type: "text",
         status: "f64",
         ok: "bool",
         statusText: "text",
@@ -7352,6 +7360,7 @@ function createHost(ctx) {
     };
     if (owner === "Response") {
       noArguments();
+      if (method === "clone") return host("response.clone", [receiver], "host<response>");
       if (method === "text") return host("response.text", [receiver], "promise<text>");
       if (method === "arrayBuffer" || method === "bytes") return host("response.bytes", [receiver], "promise<typed<u8>>");
       if (method === "json") return host("response.json", [receiver], "promise<dyn>");

@@ -44,7 +44,7 @@ const HOST_TYPES = new Map([
     forEach: 'function', keys: 'function', values: 'function', entries: 'function' } }],
   ['Response', { type: 'host<response>', members: { status: 'number', ok: 'boolean', statusText: 'string', url: 'string',
     redirected: 'boolean', headers: 'object', bodyUsed: 'boolean', body: 'object', text: 'function', arrayBuffer: 'function',
-    bytes: 'function', json: 'function', blob: 'function' } }],
+    bytes: 'function', json: 'function', blob: 'function', clone: 'function', type: 'string' } }],
   ['Request', { type: 'host<request>', members: { url: 'string', method: 'string', headers: 'object' } }],
   ['RequestInit', { type: 'host<requestinit>', members: {} }],
   ['ReadableStream', { type: 'host<bodystream>', members: { locked: 'boolean', getReader: 'function', cancel: 'function' } }],
@@ -2331,7 +2331,8 @@ export function createHost(ctx) {
       if (kind === 'Headers') {
         if (args.length > 1) fail(node, 'Headers takes one init');
         if (!args.length || ctx.isUndefined(strip(args[0]))) return host('headers.new', [], 'host<headers>');
-        return { type: 'host<headers>', ir: headerList(args[0], locals, 'Headers init') };
+        const init = headerList(args[0], locals, 'Headers init');
+        return fetchOwner(args[0]) === 'Headers' ? host('headers.copy', [init], 'host<headers>') : { type: 'host<headers>', ir: init };
       }
       if (kind === 'Request') {
         if (!args.length || args.length > 2) fail(node, 'Request takes an input and an init');
@@ -2358,8 +2359,12 @@ export function createHost(ctx) {
       }
       return host('response.new', [hasBody, body, bodyType, status, statusText, headers], 'host<response>');
     }
+    if (callee && ts.isPropertyAccessExpression(callee) && globalName(callee.expression) === 'Response') {
+      if (callee.name.text === 'error' && !node.arguments.length) return host('response.error', [], 'host<response>');
+      fail(node, `Response.${callee.name.text} is not supported by the host layer`);
+    }
     const FIELDS = {
-      Response: { status: 'f64', ok: 'bool', statusText: 'text', url: 'text', redirected: 'bool', headers: 'host<headers>',
+      Response: { type: 'text', status: 'f64', ok: 'bool', statusText: 'text', url: 'text', redirected: 'bool', headers: 'host<headers>',
         bodyUsed: 'bool', body: 'optional<host<bodystream>>' },
       Request: { url: 'text', method: 'text', headers: 'host<headers>' },
       ReadableStream: { locked: 'bool' },
@@ -2396,6 +2401,7 @@ export function createHost(ctx) {
     const noArguments = () => { if (args.length) fail(node, `${owner}.${method} takes no arguments`); };
     if (owner === 'Response') {
       noArguments();
+      if (method === 'clone') return host('response.clone', [receiver], 'host<response>');
       if (method === 'text') return host('response.text', [receiver], 'promise<text>');
       if (method === 'arrayBuffer' || method === 'bytes') return host('response.bytes', [receiver], 'promise<typed<u8>>');
       if (method === 'json') return host('response.json', [receiver], 'promise<dyn>');

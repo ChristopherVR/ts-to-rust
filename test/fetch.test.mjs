@@ -6,6 +6,80 @@ import { httpFixture as fixture, matchesNode } from './support/host.mjs';
 
 const program = (base, body) => `const BASE = ${JSON.stringify(base)};\n${body}`;
 
+test('Response clones isolate headers and stream state and preserve immutable responses', async t => {
+  const base = await fixture(t);
+  await matchesNode(t, program(base, `
+let cancelled = false;
+function cloneStatus(response: Response): string {
+  try { return response.clone().type; } catch (e) { return String(e); }
+}
+function guarded(h: Headers): string {
+  let result = '';
+  try { h.set('x-test', 'yes'); } catch (e) { result += String(e); }
+  try { h.append('x-test', 'no'); } catch (e) { result += String(e); }
+  try { h.delete('x-test'); } catch (e) { result += String(e); }
+  return result + h.has('x-test');
+}
+export async function clones(): Promise<string> {
+  const r = new Response('café', {status: 201, statusText: 'Created', headers: { 'X-A': 'a' }});
+  const previous = r.body;
+  const copy = r.clone();
+  copy.headers.set('x-a', 'b');
+  const facts = [r.type, copy.type, String(copy.status), copy.statusText, String(r === copy),
+    String(r.body === previous), String(previous?.locked), String(r.body?.locked),
+    String(r.headers.get('x-a')), String(copy.headers.get('x-a')), String(r.bodyUsed)];
+  const third = copy.clone();
+  const original = await r.text();
+  facts.push(original, String(r.bodyUsed), String(r.body?.locked), cloneStatus(r), String(copy.bodyUsed));
+  cancelled = false;
+  const pending = third.body!.cancel().then(() => { cancelled = true; });
+  await Promise.resolve();
+  facts.push(String(cancelled), String(third.bodyUsed), cloneStatus(third), await copy.text());
+  await pending;
+  facts.push(String(cancelled));
+  return facts.join('|');
+}
+export async function readers(): Promise<string> {
+  const r = new Response('hello');
+  const reader = r.body!.getReader();
+  const facts = [cloneStatus(r), String(r.bodyUsed)];
+  reader.releaseLock();
+  const copy = r.clone();
+  const again = r.body!.getReader();
+  await again.read();
+  await again.read();
+  again.releaseLock();
+  facts.push(String(r.bodyUsed), String(r.body?.locked), cloneStatus(r));
+  try { await r.text(); } catch (e) { facts.push(String(e)); }
+  const last = copy.body!.getReader();
+  await last.cancel();
+  facts.push(String(copy.body?.locked), String(copy.bodyUsed));
+  last.releaseLock();
+  facts.push(String(copy.body?.locked), cloneStatus(copy));
+  return facts.join('|');
+}
+export async function empty(): Promise<string> {
+  const error = Response.error();
+  const other = error.clone();
+  const headers = new Headers(other.headers);
+  headers.append('x-own', 'yes');
+  const none = new Response(null, {status: 204});
+  return [error.type, other.type, String(other.status), String(other.ok), String(other.body === null),
+    guarded(error.headers), guarded(other.headers), String(error.headers.has('x-own')), String(headers.has('x-own')),
+    await error.text(), await error.text(), String(error.bodyUsed), await none.text(), cloneStatus(none),
+    String(none.bodyUsed), String(none.clone().body === null)].join('|');
+}
+export async function network(): Promise<string> {
+  const original = await fetch(BASE + '/redirect');
+  const copy = original.clone();
+  const head = await fetch(BASE + '/text', { method: 'HEAD' });
+  return [copy.type, String(copy.redirected), String(copy.url === original.url), String(copy.status),
+    guarded(copy.headers), String((await copy.text()) === (await original.text())),
+    String(head.body === null), await head.text(), String(head.bodyUsed)].join('|');
+}
+`));
+});
+
 test('fetch reads responses like Node', async t => {
   const base = await fixture(t);
   await matchesNode(t, program(base, `

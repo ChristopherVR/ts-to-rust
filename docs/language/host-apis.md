@@ -403,8 +403,10 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 | `fetch` as a value | `fetch`, `globalThis.fetch` and their `.bind(globalThis)`, as a value of type `typeof fetch` (a parameter, an option such as `options.fetch ?? globalThis.fetch`). A `string`, `URL` or `Request` is passed where it takes `RequestInfo \| URL`. |
 | `new Request(input, init?)`, `url`, `method`, `headers` | `fetch(request, init?)` sends it, the init's members replacing the request's. An invalid request throws what `fetch` would reject with. |
 | `new Response(body?, init?)` | A body as `init.body` takes, `init.status` (200 to 599, else a `RangeError`), `statusText` and `headers`. |
-| `response.status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the server's reason phrase. |
-| `response.text()`, `arrayBuffer()`, `bytes()`, `json()`, `blob()` | A body reads once; a second read rejects with `TypeError: Body is unusable: Body has already been read`. `text()` and `json()` drop a UTF-8 byte order mark; `json()` gives a [dynamic value](dynamic-values.md), parsed as `JSON.parse` does; `blob()`'s type is the response's MIME type. gzip bodies are decoded. |
+| `Response.error()` | An error response with status 0, immutable headers and a null body. |
+| `response.type`, `status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the server's reason phrase. Headers on a fetched response are immutable. `new Headers(response.headers)` makes a mutable copy. |
+| `response.clone()` | Copies status, URL and headers. The two responses have independent streams. Cloning a locked or previously read body throws a `TypeError`. |
+| `response.text()`, `arrayBuffer()`, `bytes()`, `json()`, `blob()` | A non-null body reads once. A second read rejects with `TypeError: Body is unusable: Body has already been read`. Reading a null body leaves `bodyUsed` false. `text()` and `json()` drop a UTF-8 byte order mark. `json()` gives a [dynamic value](dynamic-values.md), parsed as `JSON.parse` does. `blob()`'s type is the response's MIME type. gzip bodies are decoded. |
 | `response.body`, `getReader()`, `reader.read()`, `cancel()`, `releaseLock()`, `locked` | `null` for a body-less status (101, 103, 204, 205, 304) or a `Response` made without one. `read()` gives `{ done, value }`, destructured or read as members; `value` is the chunk once TypeScript has narrowed `done` to false. |
 | `new Headers(init?)`, `get`, `has`, `set`, `append`, `delete`, `getSetCookie`, `keys`, `values` | Names are case-insensitive; `get` joins repeated values with `, `, except `set-cookie` (see `getSetCookie`). An invalid name or value throws undici's `TypeError`. |
 
@@ -412,7 +414,9 @@ Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `
 
 The response arrives whole before `fetch` resolves (natively and on `wasm32`); `response.body` then reads it in chunks of up to 64 KiB. Chunk boundaries differ between runs in Node.js as well, so a program cannot depend on them, but a size limit checked while reading does not stop the download early. Natively, `statusText` is the server's reason phrase and a received header value keeps trailing whitespace, as in undici (the response head is read as received, before ureq parses it). In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
 
-`FormData` bodies, `Response.json(...)`/`Response.error()`/`Response.redirect(...)`, `response.clone()`, and streams other than a response's body fail at conversion.
+Cloning locks the previous `response.body` stream and replaces it with a fresh branch. A cancellation on one branch can wait for the other branch to finish reading or cancel. Releasing a reader's lock allows another reader to continue at the same offset and preserves `bodyUsed`.
+
+`FormData` bodies, `Response.json(...)`, `Response.redirect(...)` and streams other than a response's body fail at conversion.
 
 ## Canvas
 

@@ -549,6 +549,33 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "response.error",
+        FETCH,
+        "response_error()",
+        None,
+        [],
+        Returns::Type(response),
+        false
+    ),
+    op!(
+        "response.type",
+        FETCH,
+        "response_type",
+        None,
+        [Value(response)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "response.clone",
+        FETCH,
+        "response_clone",
+        None,
+        [Value(response)],
+        Returns::Type(response),
+        true
+    ),
+    op!(
         "response.new",
         FETCH,
         "response_new",
@@ -709,6 +736,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "headers.copy",
+        FETCH,
+        "headers_copy",
+        None,
+        [Value(headers)],
+        Returns::Type(headers),
+        false
+    ),
+    op!(
         "headers.of",
         FETCH,
         "headers_of",
@@ -742,7 +778,7 @@ const OPS: &[Op] = &[
         None,
         [Value(headers), Text],
         Returns::Type(void),
-        false
+        true
     ),
     op!(
         "headers.get",

@@ -125,6 +125,8 @@ async function failure(run: () => Promise<Response>): Promise<string> {
 }
 export async function main(): Promise<string> {
   const text = await fetch(BASE + '/text');
+  const copy = text.clone();
+  console.log(String(copy.type === text.type), String(copy.bodyUsed), await copy.text(), String(text.bodyUsed), Response.error().type);
   console.log(String(text.status), String(text.ok), String(text.redirected), String(text.headers.get('x-a')),
     String(text.headers.has('x-missing')), String(text.bodyUsed));
   console.log('[' + await text.text() + ']', String(text.bodyUsed));
