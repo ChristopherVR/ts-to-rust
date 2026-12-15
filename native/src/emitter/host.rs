@@ -11,6 +11,33 @@ use super::{Emitter, Result, Scopes, invalid};
 use crate::ir::Expr;
 use crate::types::{Host, Scalar, Typed};
 
+// Preserve the runtime kind even if formatting would give two values the
+// same text. Only a string in the first position is a format string.
+fn console_wrapper(ty: Scalar) -> Result<String> {
+    let arg = format!("self::{CONSOLE}::Arg");
+    if let Some(members) = ty.union_members() {
+        let path = super::union_path(ty);
+        let mut arms = Vec::new();
+        for member in members {
+            let variant = ty.union_variant(member).expect("a union member");
+            let value = if member == Scalar::symbol() {
+                format!("{arg}::Symbol(value.text())")
+            } else {
+                format!("{}(value)", console_wrapper(member)?)
+            };
+            arms.push(format!("{path}::{variant}(value) => {value}"));
+        }
+        return Ok(format!("|item: {ty}| match item {{ {} }}", arms.join(", ")));
+    }
+    Ok(match ty {
+        Scalar::Text => format!("{arg}::Text"),
+        Scalar::F64 => format!("{arg}::Number"),
+        Scalar::Bool => format!("{arg}::Bool"),
+        _ if ty == Scalar::symbol() => format!("|item: {ty}| {arg}::Symbol(item.text())"),
+        _ => return invalid("unsupported console argument"),
+    })
+}
+
 /// How an operation's argument is passed to its runtime function.
 #[derive(Clone, Copy)]
 enum Param {
@@ -3607,17 +3634,12 @@ impl Emitter<'_> {
                 return invalid("console.dir does not take a spread");
             }
             let nullable = ty.defined().and_then(Scalar::defined);
-            let variant = match element.or(nullable).unwrap_or(ty) {
-                Scalar::Text => "Text",
-                Scalar::F64 => "Number",
-                Scalar::Bool => "Bool",
-                _ => return invalid("unsupported console argument"),
-            };
-            let wrap = format!("self::{CONSOLE}::Arg::{variant}");
+            let scalar = element.or(nullable).unwrap_or(ty);
+            let wrap = console_wrapper(scalar)?;
             let item = if let Some(element) = element {
                 spread = true;
                 let view = self.array_view(arg, scope)?;
-                let copy = if element == Scalar::Text {
+                let copy = if element == Scalar::Text || element.union_members().is_some() {
                     "cloned"
                 } else {
                     "copied"
@@ -3627,6 +3649,8 @@ impl Emitter<'_> {
                 let rust = self.owned_value(arg, scope)?.rust;
                 if nullable.is_some() {
                     format!("self::{CONSOLE}::nullable({rust}, {wrap})")
+                } else if scalar.union_members().is_some() || scalar == Scalar::symbol() {
+                    format!("self::{CONSOLE}::argument({rust}, {wrap})")
                 } else {
                     format!("{wrap}({rust})")
                 }

@@ -48,6 +48,8 @@ class Counter {
 export async function ticks(): Promise<string> {
   const counter = new Counter();
   console.group('timers');
+  const args: (string | symbol | number)[] = ['job %s %d', Symbol('ticks'), 4];
+  console.log(...args);
   console.log('start %i %j', counter.count, false, ...['ready', 'now']);
   const cancelled = setTimeout(() => console.log('never'), 3);
   clearTimeout(cancelled);

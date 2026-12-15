@@ -178,6 +178,38 @@ export function main(): string {
   assert.equal(stderr, nodeStderr);
 });
 
+test('console formatting keeps symbol and primitive union tags through nulls and spreads', async t => {
+  const { stderr, nodeStderr } = await matchesNode(t, `
+type Value = string | number | boolean | symbol;
+function show(item: Value, maybe?: Value): void {
+  console.log(item, '%s', maybe);
+  console.log('%s/%d/%i/%f/%o/%O/%j/%c', item, item, item, item, item, item, item, item);
+  console.dir(maybe);
+}
+function nullable(value: symbol | null | undefined): void {
+  console.warn('%o %j', value, value);
+}
+export function main(): string {
+  const key = Symbol('key');
+  show(key, false);
+  show('%d', 3);
+  show(-0, Symbol.for('named'));
+  show(true);
+  nullable(key);
+  nullable(null);
+  nullable(undefined);
+  console.log(Symbol('%d'), 10);
+  console.assert(false, key);
+  const symbols: symbol[] = [key, Symbol(), Symbol.iterator];
+  const values: Value[] = ['%s %d %j', key, true, key, false, -0];
+  console.log(...symbols);
+  console.log(...values);
+  return 'ok';
+}
+`);
+  assert.equal(stderr, nodeStderr);
+});
+
 test('console groups indent both streams across calls and preserve empty and multiline labels', async t => {
   const { stderr, nodeStderr } = await matchesNode(t, `
 function nested(): void {
@@ -588,6 +620,8 @@ test('unsupported host API forms fail closed', async t => {
       /console.dir.*options/u],
     ['console object spread', 'export function f(): void { console.log(...[{ name: "x" }]); }',
       /console spread requires/u],
+    ['console mixed collection', 'export function f(value: string | number[]): void { console.log(value); }',
+      /console output supports strings/u],
     ['AES-GCM', `export async function f(k: CryptoKey): Promise<number> {
   return (await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, new Uint8Array(1))).byteLength;
 }`, /AES-GCM algorithm is not supported by the host layer/u],

@@ -113,10 +113,15 @@ pub mod __tsr_host_console {
 
     pub enum Arg {
         Text(Vec<u16>),
+        Symbol(Vec<u16>),
         Number(f64),
         Bool(bool),
         Null,
         Undefined,
+    }
+
+    pub fn argument<T>(value: T, wrap: fn(T) -> Arg) -> Arg {
+        wrap(value)
     }
 
     pub fn nullable<T>(value: Option<Option<T>>, wrap: fn(T) -> Arg) -> Arg {
@@ -131,7 +136,7 @@ pub mod __tsr_host_console {
     fn shown(out: &mut Vec<u16>, value: &Arg, quoted: bool) {
         match value {
             Arg::Text(text) if quoted => inspect_text(out, text),
-            Arg::Text(text) => out.extend_from_slice(text),
+            Arg::Text(text) | Arg::Symbol(text) => out.extend_from_slice(text),
             Arg::Number(n) => number(out, *n),
             Arg::Bool(b) => push(out, if *b { "true" } else { "false" }),
             Arg::Null => push(out, "null"),
@@ -146,7 +151,7 @@ pub mod __tsr_host_console {
                 Arg::Number(n) => *n,
                 Arg::Bool(b) => f64::from(*b),
                 Arg::Null => 0.0,
-                Arg::Undefined => f64::NAN,
+                Arg::Undefined | Arg::Symbol(_) => f64::NAN,
             };
         }
         // parseInt and parseFloat convert numbers to strings first. This
@@ -197,6 +202,7 @@ pub mod __tsr_host_console {
                         115 => shown(&mut text, value, false),
                         // 'j': JSON.stringify (`undefined` gives undefined, shown as such)
                         106 => match value {
+                            Arg::Symbol(_) => push(&mut text, "undefined"),
                             Arg::Text(value) => super::__tsr_text_ops::json_quote(&mut text, value),
                             Arg::Number(n) if !n.is_finite() => push(&mut text, "null"),
                             Arg::Number(n) => text.extend(super::__tsr_int_ops::number_text(*n)),
@@ -316,6 +322,7 @@ pub mod __tsr_host_console {
             Some(Arg::Bool(value)) => *value,
             Some(Arg::Number(value)) => *value != 0.0 && !value.is_nan(),
             Some(Arg::Text(value)) => !value.is_empty(),
+            Some(Arg::Symbol(_)) => true,
             _ => false,
         };
         assert(condition, args.get(1..).unwrap_or_default());

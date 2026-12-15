@@ -7383,6 +7383,7 @@ function createHost(ctx) {
     groupCollapsed: "group",
     groupEnd: "group_end"
   };
+  const consolePrimitive = (type) => (ctx.unionOf(type) ?? [type]).every((member) => ["text", "f64", "bool", "symbol"].includes(member));
   function statement(node, locals) {
     node = strip3(node);
     if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
@@ -7408,18 +7409,18 @@ function createHost(ctx) {
         const value2 = ctx.numericUnionElements(source) ?? source;
         if (value2.type === "text") args.push({ kind: "textop", op: "codepoints", input: value2.ir });
         else if (value2.type === "bytes" || ctx.numericTyped(value2.type)) args.push({ kind: "typedtoarray", input: value2.ir });
-        else if (["array<text>", "array<f64>", "array<bool>"].includes(value2.type)) args.push(value2.ir);
-        else fail3(arg, "console spread requires a string, a numeric typed array, a Buffer or an array of strings, numbers or booleans");
+        else if (consolePrimitive(ctx.elementOf(value2.type))) args.push(value2.ir);
+        else fail3(arg, "console spread requires a string, a numeric typed array, a Buffer or an array of strings, numbers, booleans or symbols");
         continue;
       }
       const value = ctx.expression(strip3(arg), locals);
-      const optional = { optionaltext: "text", optionalnumber: "f64", "optional<bool>": "bool", undefined: "text", nullunit: "text" };
-      if (Object.hasOwn(optional, value.type)) {
-        args.push(ctx.coerce(value, `nullish<${optional[value.type]}>`, arg));
-      } else if (["text", "f64", "bool", "nullish<text>", "nullish<f64>", "nullish<bool>"].includes(value.type)) {
+      const optional = ["undefined", "nullunit"].includes(value.type) ? "text" : ctx.definedOf(value.type);
+      if (optional && consolePrimitive(optional)) {
+        args.push(ctx.coerce(value, `nullish<${optional}>`, arg));
+      } else if (consolePrimitive(ctx.nullishOf(value.type) ?? value.type)) {
         args.push(value.ir);
       } else {
-        fail3(arg, "console output supports strings, numbers, booleans, null and undefined");
+        fail3(arg, "console output supports strings, numbers, booleans, symbols, null and undefined");
       }
     }
     return [{ kind: "expr", value: { kind: "host", op: leadingSpread ? "console.assert_spread" : "console." + function_, args } }];
@@ -28712,6 +28713,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     byteLengthIr,
     numericTyped,
     numericUnionElements,
+    elementOf,
+    nullishOf,
     changeableLocal,
     coerce: (value, target, node) => coerce(value, target, node),
     stripAssertions: (node) => stripAssertions(node),

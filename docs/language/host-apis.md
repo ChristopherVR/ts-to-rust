@@ -263,7 +263,9 @@ The `node:fs/promises` functions run their work on a thread of their own and set
 
 ## `console`
 
-`console.log(...)`, `console.info(...)`, `console.debug(...)` and `console.dirxml(...)` write a line to standard output. `console.error(...)` and `console.warn(...)` write to standard error. They accept strings, numbers, booleans, `null` and `undefined`, including optional and nullable values. An empty call writes a blank line. You can spread strings, numeric typed arrays, Buffers and arrays of strings, numbers or booleans. Each spread captures its elements before the next argument runs.
+`console.log(...)`, `console.info(...)`, `console.debug(...)` and `console.dirxml(...)` write a line to standard output. `console.error(...)` and `console.warn(...)` write to standard error. They accept strings, numbers, booleans, symbols, `null` and `undefined`, including unions and optional values. An empty call writes a blank line. You can spread strings, numeric typed arrays, Buffers and arrays of strings, numbers, booleans or symbols. Each spread captures its elements before the next argument runs.
+
+Only an initial string supplies format specifiers. A symbol prints as `Symbol(description)`, including for `%s` and `%o`. Numeric specifiers produce `NaN` for a symbol and `%j` produces `undefined`.
 
 When the first argument is a string, Node.js's `util.format` specifiers `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%c` and `%%` apply. Remaining arguments follow, separated by spaces. For example, `console.log('%s %j', -0, -0)` prints `-0 0`.
 

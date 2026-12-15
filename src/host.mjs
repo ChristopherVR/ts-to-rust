@@ -2414,6 +2414,8 @@ export function createHost(ctx) {
     log: 'log', info: 'log', debug: 'log', dirxml: 'log', error: 'error', warn: 'error', assert: 'assert',
     dir: 'dir', group: 'group', groupCollapsed: 'group', groupEnd: 'group_end',
   };
+  const consolePrimitive = type => (ctx.unionOf(type) ?? [type])
+    .every(member => ['text', 'f64', 'bool', 'symbol'].includes(member));
   function statement(node, locals) {
     node = strip(node);
     if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
@@ -2440,18 +2442,18 @@ export function createHost(ctx) {
         const value = ctx.numericUnionElements(source) ?? source;
         if (value.type === 'text') args.push({ kind: 'textop', op: 'codepoints', input: value.ir });
         else if (value.type === 'bytes' || ctx.numericTyped(value.type)) args.push({ kind: 'typedtoarray', input: value.ir });
-        else if (['array<text>', 'array<f64>', 'array<bool>'].includes(value.type)) args.push(value.ir);
-        else fail(arg, 'console spread requires a string, a numeric typed array, a Buffer or an array of strings, numbers or booleans');
+        else if (consolePrimitive(ctx.elementOf(value.type))) args.push(value.ir);
+        else fail(arg, 'console spread requires a string, a numeric typed array, a Buffer or an array of strings, numbers, booleans or symbols');
         continue;
       }
       const value = ctx.expression(strip(arg), locals);
-      const optional = { optionaltext: 'text', optionalnumber: 'f64', 'optional<bool>': 'bool', undefined: 'text', nullunit: 'text' };
-      if (Object.hasOwn(optional, value.type)) {
-        args.push(ctx.coerce(value, `nullish<${optional[value.type]}>`, arg));
-      } else if (['text', 'f64', 'bool', 'nullish<text>', 'nullish<f64>', 'nullish<bool>'].includes(value.type)) {
+      const optional = ['undefined', 'nullunit'].includes(value.type) ? 'text' : ctx.definedOf(value.type);
+      if (optional && consolePrimitive(optional)) {
+        args.push(ctx.coerce(value, `nullish<${optional}>`, arg));
+      } else if (consolePrimitive(ctx.nullishOf(value.type) ?? value.type)) {
         args.push(value.ir);
       } else {
-        fail(arg, 'console output supports strings, numbers, booleans, null and undefined');
+        fail(arg, 'console output supports strings, numbers, booleans, symbols, null and undefined');
       }
     }
     return [{ kind: 'expr', value: { kind: 'host', op: leadingSpread ? 'console.assert_spread' : 'console.' + function_, args } }];
