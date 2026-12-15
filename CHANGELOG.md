@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.73
+
+- Support grouped console output, primitive inspection and typed spreads on native and Wasm (3171505)
+
+Built from main commit 3171505268eba9595216cd0db5c2b8259f60cf71.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
