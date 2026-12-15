@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.85
+
+- Preserve URL receiver and read order for compound and logical assignments (bf9f522)
+
+Built from main commit bf9f522ab6f31cc04c9cad07a0ee7b6b10f6d86b.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
