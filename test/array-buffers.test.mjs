@@ -2,6 +2,22 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('DataView parameters report their visible byteLength in numbers and integer loops', async t => {
+  await compareStrings(t, `
+function describe(view: DataView): string {
+  const count = view.byteLength;
+  let sum = 0;
+  for (let i = 0; i < count; i++) sum += view.getUint8(i);
+  return view.byteLength + '/' + sum;
+}
+export function sizes(): string {
+  const data = Uint8Array.of(1, 2, 3, 4, 5);
+  return [describe(new DataView(data.buffer, 1, 3)), describe(new DataView(data.buffer, 3)),
+    describe(new DataView(data.buffer, 5, 0)), describe(new DataView(new ArrayBuffer(2)))].join(',');
+}
+`, ['sizes']);
+});
+
 test('ArrayBuffer and typed array lengths throw catchable RangeErrors before fill', async t => {
   await compareStrings(t, `
 function make(n: number): Uint8Array { return new Uint8Array(n); }
@@ -167,6 +183,7 @@ export function lengths(): string {
 
 test('ArrayBuffer sharing the compiled code cannot reproduce fails closed', async t => {
   await rejects(t, [
+    ['an unknown backing size behind a borrowed DataView', 'export function f(v: DataView): number { return v.buffer.byteLength; }', /backing buffer length/u],
     ['a live view after extracting its buffer', 'export function f(): number { const a = new Uint8Array([1]); const b = a.buffer; a[0] = 2; return new Uint8Array(b)[0] ?? 0; }', /share|read more than once|used again/u],
     ['a Uint32Array over a buffer', 'export function f(): number { return new Uint32Array(new ArrayBuffer(8)).length; }', /only a Uint8Array can view an ArrayBuffer/u],
     // Stored and used again, a buffer nothing writes is stored as a copy (src/aliases.mjs);

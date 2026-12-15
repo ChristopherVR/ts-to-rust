@@ -1275,9 +1275,7 @@ impl Emitter<'_> {
                 Int::new(IntTy::I64, range, format!("{input}.len() as i64"), false)
             }
             Expr::ByteLength { input } => {
-                let input = self
-                    .expression(input, scope)?
-                    .expect(Scalar::Bytes, "byte input")?;
+                let input = self.expression(input, scope)?.byte_slice()?;
                 Int::new(IntTy::I64, range, format!("({input}).len() as i64"), false)
             }
             _ => return invalid("internal: unsupported integer expression"),

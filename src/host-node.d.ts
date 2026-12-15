@@ -92,7 +92,7 @@ interface BufferConstructor {
   from(input: ArrayBuffer, byteOffset?: number, length?: number): Buffer;
   alloc(size: number, fill?: number | string | Uint8Array, encoding?: string): Buffer;
   concat(list: readonly (Buffer | Uint8Array)[], totalLength?: number): Buffer;
-  byteLength(input: string | Buffer, encoding?: string): number;
+  byteLength(input: string | ArrayBuffer | ArrayBufferView, encoding?: string): number;
   from(input: string | ArrayLike<number>, encoding?: string): Buffer;
   isBuffer(value: unknown): value is Buffer;
   isEncoding(encoding: string): boolean;

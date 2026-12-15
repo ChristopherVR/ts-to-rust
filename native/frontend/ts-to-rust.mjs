@@ -6225,9 +6225,9 @@ function createHost(ctx) {
     return method === "includes" ? { type: "bool", ir: { kind: "binary", op: ">=", left: ir, right: bits(0) } } : { type: "f64", ir };
   }
   let concatCount = 0;
-  function blobWindow(node, locals, hold) {
+  function numericWindow(node, locals, hold) {
     node = strip3(node);
-    if (typescript_default.isIdentifier(node)) return locals.get(checker.getSymbolAtLocation(node))?.blobWindow;
+    if (typescript_default.isIdentifier(node)) return locals.get(checker.getSymbolAtLocation(node))?.numericWindow;
     if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isPropertyAccessExpression(node.expression) || node.expression.questionDotToken || node.expression.name.text !== "subarray") return void 0;
     const source = strip3(node.expression.expression);
     const symbol = checker.getTypeAtLocation(source).getSymbol();
@@ -6235,10 +6235,10 @@ function createHost(ctx) {
       return void 0;
     }
     if (node.arguments.length > 2 || node.arguments.some(typescript_default.isSpreadElement)) fail3(node, "subarray takes up to two bounds");
-    let input = blobWindow(source, locals, hold);
+    let input = numericWindow(source, locals, hold);
     if (!input) {
       if (typescript_default.isIdentifier(source) && locals.get(checker.getSymbolAtLocation(source))?.reassignable) {
-        fail3(source, "a Blob subarray needs a stable typed array binding");
+        fail3(source, "a numeric subarray needs a stable typed array binding");
       }
       const value = ctx.expression(source, locals);
       input = ctx.consumeShared({ type: value.type, ir: value.ir.kind === "variable" ? value.ir : hold(value) });
@@ -6246,7 +6246,7 @@ function createHost(ctx) {
     const bounds = node.arguments.map((arg) => {
       if (ctx.isUndefined(strip3(arg))) return void 0;
       const value = ctx.expression(strip3(arg), locals);
-      if (value.type !== "f64") fail3(arg, "a Blob subarray bound must be a number");
+      if (value.type !== "f64") fail3(arg, "a numeric subarray bound must be a number");
       return hold(value);
     });
     const ir = { kind: "arrayslice", input: input.ir, start: bounds[0] ?? bits(0) };
@@ -6301,7 +6301,7 @@ function createHost(ctx) {
       buffer
     ).ir;
     const part = (value, node) => {
-      const item = ctx.consumeShared(options ? ctx.blobBytes(value) : value);
+      const item = ctx.consumeShared(options ? ctx.rawBytes(value) : value);
       if (!options) return asBuffer(item, node, "Buffer.concat");
       if (item.type === buffer) return item.ir;
       if (item.type === "typed<u8>" || item.type === "bytes") return bytes(item.ir);
@@ -6355,7 +6355,7 @@ function createHost(ctx) {
           items = [];
           parts.push({ kind: "arrayliteral", type: buffers, items });
         }
-        const window = options && blobWindow(item, locals, (value) => bind(value.ir));
+        const window = options && numericWindow(item, locals, (value) => bind(value.ir));
         if (window) items.push(part(window, item));
         else {
           const value = ctx.expression(strip3(item), locals);
@@ -6451,6 +6451,7 @@ function createHost(ctx) {
       if (typescript_default.isIdentifier(child) && child !== name && checker.getSymbolAtLocation(child) === symbol) {
         const parent = child.parent;
         if (bufferFactory(parent) && parent.arguments?.[0] === child) wraps = true;
+        else if (typescript_default.isCallExpression(parent) && parent.arguments[0] === child && typescript_default.isPropertyAccessExpression(parent.expression) && parent.expression.name.text === "byteLength" && globalName(parent.expression.expression) === "Buffer") return;
         else if (!(typescript_default.isPropertyAccessExpression(parent) && parent.expression === child && parent.name.text === "byteLength")) other = true;
       }
       typescript_default.forEachChild(child, visit);
@@ -6517,6 +6518,37 @@ function createHost(ctx) {
       ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir)
     });
     return { bind, capture, bound, result };
+  }
+  function bufferByteLength(args, locals, encoding) {
+    const { bind, result } = bufferArguments(locals);
+    const input = numericWindow(args[0], locals, (value2) => bind(value2.ir)) ?? ctx.expression(strip3(args[0]), locals);
+    if (input.type === "text") return host("buffer.byteLength", [input.ir, encoding(args[1])], "f64");
+    const binary = (value2) => {
+      if (value2.type === "host<buffer>") return host("buffer.length", [value2.ir], "f64").ir;
+      const length2 = ctx.byteLengthIr(ctx.consumeShared(ctx.rawBytes(value2)));
+      if (!length2) fail3(args[0], "Buffer.byteLength needs a string, Buffer, ArrayBuffer or byte view");
+      return length2;
+    };
+    const members = ctx.unionOf(input.type);
+    if (!members) {
+      const length2 = binary(input);
+      if (!args[1]) return result("f64", length2);
+      const held = bind(length2);
+      bind(encoding(args[1]));
+      return result("f64", held);
+    }
+    const value = bind(input.ir);
+    const name = bind(encoding(args[1]));
+    const length = (type) => {
+      const ir = { kind: "union", op: "get", type, value };
+      return type === "text" ? host("buffer.byteLength", [ir, name], "f64").ir : binary({ type, ir });
+    };
+    return result("f64", members.slice(0, -1).reduceRight((no, type) => ({
+      kind: "conditional",
+      test: { kind: "union", op: "is", type, value },
+      yes: length(type),
+      no
+    }), length(members.at(-1))));
   }
   function bufferFill(receiver, args, locals, encoding, allocate = false) {
     const { bind, capture, bound, result } = bufferArguments(locals);
@@ -6616,9 +6648,7 @@ function createHost(ctx) {
         return bufferFill(size, args.slice(1), locals, encoding, true);
       }
       if (method === "byteLength" && args.length >= 1 && args.length <= 2) {
-        const input = ctx.expression(strip3(args[0]), locals);
-        if (input.type === "text") return host("buffer.byteLength", [input.ir, encoding(args[1])], "f64");
-        if (input.type === type && args.length === 1) return host("buffer.length", [input.ir], "f64");
+        return bufferByteLength(args, locals, encoding);
       }
       if (method === "concat" && args.length >= 1 && args.length <= 2) {
         return binaryParts(args, locals);
@@ -7333,7 +7363,7 @@ function createHost(ctx) {
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()) || isDefaultLibrary(decl.getSourceFile()));
   };
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, bufferUpdate, blobWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, bufferUpdate, numericWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
 
 // src/infer.mjs
@@ -28567,7 +28597,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
     consumeShared: (value) => consumeShared(value),
-    blobBytes: (value) => isRawBufferMember(value.type) ? { type: "typed<u8>", ir: rawBufferBytes(value.ir) } : value,
+    rawBytes: (value) => isRawBufferMember(value.type) ? { type: "typed<u8>", ir: rawBufferBytes(value.ir) } : value,
+    byteLengthIr,
     coerce: (value, target, node) => coerce(value, target, node),
     stripAssertions: (node) => stripAssertions(node),
     isPure: (node) => isPure(node),
@@ -29876,6 +29907,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function constantAfter(constant, ...effects) {
     const name = "__tsr_constant" + chainCount++;
     return { kind: "bind", name, value: constant, effects, then: { kind: "variable", name } };
+  }
+  function byteLengthIr({ type, ir: ir2 }) {
+    if (type === "bytes" || type === "dataview") {
+      return { kind: "bytelength", input: ir2.kind === "dataview" ? ir2.input : ir2 };
+    }
+    const kind = typedOf(type);
+    if (!kind) return void 0;
+    const length = { kind: "arraylength", input: ir2 };
+    const size = { u8: 1, u8c: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[kind];
+    return size === 1 ? length : { kind: "binary", op: "*", left: length, right: numberIr("f64", String(size)) };
   }
   function byteBacking(bytes, locals, effects) {
     while (bytes.kind === "bytesubarray") {
@@ -33264,21 +33305,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           no: { kind: "arraylength", input: get("typed<u8>") }
         } } };
       }
-      if (input.type === "bytes" || input.type === "dataview") {
-        const bytes = input.type === "dataview" && input.ir.kind === "dataview" ? input.ir.input : input.ir;
-        if (input.type === "dataview" && input.ir.kind !== "dataview") fail2(node, "byteLength of a DataView parameter is unsupported");
-        if (target !== node.expression && input.type === "bytes") {
-          const effects = [];
-          const length = { kind: "bytelength", input: byteBacking(bytes, locals, effects) };
-          return { type: "f64", ir: effects.length ? constantAfter(length, ...effects) : length };
-        }
-        return { type: "f64", ir: { kind: "bytelength", input: bytes } };
+      if (target !== node.expression && input.type === "dataview" && input.ir.kind !== "dataview") {
+        fail2(node, "the backing buffer length of a DataView parameter is unsupported");
       }
-      if (typedOf(input.type)) {
-        const length = { kind: "arraylength", input: input.ir };
-        const size = { u8: 1, u8c: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[typedOf(input.type)];
-        return { type: "f64", ir: size === 1 ? length : { kind: "binary", op: "*", left: length, right: { kind: "literal", type: "f64", value: String(size) } } };
+      if (target !== node.expression && input.type === "bytes") {
+        const effects = [];
+        const length2 = { kind: "bytelength", input: byteBacking(input.ir, locals, effects) };
+        return { type: "f64", ir: effects.length ? constantAfter(length2, ...effects) : length2 };
       }
+      const length = byteLengthIr(input);
+      if (length) return { type: "f64", ir: length };
     }
     const constant = numericConstant(node);
     if (constant !== void 0) return { type: "f64", ir: numberIr("f64", constant) };
@@ -40529,14 +40565,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!mutable && typescript_default.isCallExpression(initializer) && typescript_default.isPropertyAccessExpression(initializer.expression) && initializer.expression.name.text === "subarray" && Number.isFinite(blobSnapshotEnd(decl))) {
         const statements = [];
-        const part = host.blobWindow(initializer, locals, (value) => {
+        const part = host.numericWindow(initializer, locals, (value) => {
           const name = "__tsr_blob_bound" + chainCount++;
           locals.set(Symbol(name), { name, type: value.type, mutable: false });
           statements.push({ kind: "let", name, type: value.type, value: value.ir, mutable: false });
           return { kind: "variable", name };
         });
         if (part) {
-          bindLocal(decl.name, { type: part.type, mutable: false, blobWindow: part }, locals);
+          bindLocal(decl.name, { type: part.type, mutable: false, numericWindow: part }, locals);
           return statements;
         }
       }

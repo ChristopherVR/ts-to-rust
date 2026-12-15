@@ -65,6 +65,14 @@ struct Rendered {
 }
 
 impl Rendered {
+    fn byte_slice(self) -> Result<String> {
+        if self.ty == Scalar::DataView {
+            Ok(self.rust)
+        } else {
+            self.expect(Scalar::Bytes, "byte input")
+        }
+    }
+
     fn expect(self, ty: Scalar, context: &str) -> Result<String> {
         if self.ty != ty {
             return invalid(format!("{context} requires {ty}, got {}", self.ty));
@@ -9452,9 +9460,7 @@ impl<'m> Emitter<'m> {
                 (Scalar::Bytes, rust)
             }
             Expr::ByteLength { input } => {
-                let value = self
-                    .expression(input, scope)?
-                    .expect(Scalar::Bytes, "byte input")?;
+                let value = self.expression(input, scope)?.byte_slice()?;
                 (Scalar::F64, wrap(format!("({value}).len() as f64")))
             }
             Expr::ByteAt {

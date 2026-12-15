@@ -116,6 +116,56 @@ test('Buffer swaps validate the entire view before changing any bytes', async t 
   `);
 });
 
+test('Buffer.byteLength counts visible bytes for typed arrays, DataViews and raw buffers', async t => {
+  await matchesNode(t, `
+    import { Buffer as B } from 'node:buffer';
+    let trace = '';
+    function encoding(): string { trace += 'e'; return 'hex'; }
+    function start(): number { trace += 's'; return 1; }
+    function length(view: DataView): number { return B.byteLength(view, encoding()); }
+    function lengthOf(value: string | Buffer | Uint8Array): number {
+      return B.byteLength(value, encoding());
+    }
+    export function run(): string {
+      const bytes = Uint8Array.of(1, 2, 3, 4, 5);
+      const numbers = new Int16Array([1, 2, 3, 4, 5]);
+      const counts = [B.byteLength(bytes.subarray(start(), 4), encoding()), Buffer.byteLength(numbers),
+        B.byteLength(numbers.subarray(1, 3)), B.byteLength(new Float64Array(4)), B.byteLength(new Uint8ClampedArray(3)),
+        B.byteLength(new ArrayBuffer(19)), B.byteLength(new DataView(new ArrayBuffer(10))),
+        B.byteLength(new DataView(bytes.buffer, start(), 2), encoding()),
+        length(new DataView(bytes.buffer, 3)), B.byteLength(B.alloc(5), encoding()),
+        lengthOf('abcd'), lengthOf(B.from('hello')), lengthOf(bytes)];
+      return counts.join(',') + '/' + trace;
+    }
+  `);
+});
+
+test('Buffer.byteLength keeps raw backing sizes distinct and checks windows before encoding', async t => {
+  await matchesNode(t, `
+    let trace = '';
+    function encoding(): string { trace += 'e'; return 'bad'; }
+    function raw(value: ArrayBuffer | Uint8Array): number { return Buffer.byteLength(value); }
+    export function run(): string {
+      const backing = new ArrayBuffer(11);
+      const view = Buffer.from(backing, 2, 3);
+      const bytes = Uint8Array.of(1, 2, 3);
+      try { Buffer.byteLength(new DataView(bytes.buffer, 4), encoding()); }
+      catch (e) { trace += e instanceof RangeError ? 'range' : 'other'; }
+      const lengths = [Buffer.byteLength(backing), Buffer.byteLength(view), raw(new ArrayBuffer(7)),
+        raw(bytes), Buffer.byteLength(new DataView(bytes.buffer, 3), encoding())];
+      return lengths.join(',') + '/' + trace;
+    }
+  `);
+});
+
+test('Buffer.byteLength rejects ordinary array inputs', t => {
+  const space = workspace(t);
+  space.write('entry.ts', 'export function run(): number { return Buffer.byteLength([1, 2]); }');
+  const result = space.compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /TS2345/u);
+});
+
 test('Buffer.fill and Buffer.alloc preserve union patterns and evaluate ignored encodings', async t => {
   await matchesNode(t, `
     function show(size: number, pattern?: string | number | Buffer | Uint8Array): string {

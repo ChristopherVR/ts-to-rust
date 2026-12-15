@@ -110,7 +110,7 @@ A NaN that arithmetic produced (`0 / 0`, `Infinity - Infinity`, `Math.sqrt(-1)`)
 
 ### Borrowed views
 
-Built-in `DataView` parameters are borrowed byte slices covering only the view's visible bytes. A checked constructor also accepts the exact idiom `new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)` for one `Uint8Array` binding.
+Built-in `DataView` parameters are borrowed byte slices covering only the view's visible bytes. Use `view.byteLength` to read the size of that slice. The full backing size (`view.buffer.byteLength`) is unavailable through a borrowed parameter. A checked constructor also accepts the exact idiom `new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)` for one `Uint8Array` binding.
 
 `new DataView(buffer, offset, length?)` reads a window of an `ArrayBuffer` binding. For a `Uint8Array`, use `new DataView(bytes.buffer, bytes.byteOffset + offset, length?)`. Owned bytes also allow `new DataView(bytes.buffer, offset, length?)`. Offsets and lengths use ToIndex. A window outside a known complete buffer raises a catchable `RangeError`. A window past the end of a borrowed `Uint8Array` can panic because JavaScript may have access to more bytes in its backing buffer.
 

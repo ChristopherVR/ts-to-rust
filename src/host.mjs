@@ -1231,10 +1231,10 @@ export function createHost(ctx) {
 
   let concatCount = 0;
   // Snapshot the receiver and bounds of a numeric subarray at creation. The
-  // actual slice is copied when the Blob consumes the part, after the options.
-  function blobWindow(node, locals, hold) {
+  // slice is consumed later by Blob construction or Buffer.byteLength.
+  function numericWindow(node, locals, hold) {
     node = strip(node);
-    if (ts.isIdentifier(node)) return locals.get(checker.getSymbolAtLocation(node))?.blobWindow;
+    if (ts.isIdentifier(node)) return locals.get(checker.getSymbolAtLocation(node))?.numericWindow;
     if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)
         || node.expression.questionDotToken || node.expression.name.text !== 'subarray') return undefined;
     const source = strip(node.expression.expression);
@@ -1243,10 +1243,10 @@ export function createHost(ctx) {
       return undefined;
     }
     if (node.arguments.length > 2 || node.arguments.some(ts.isSpreadElement)) fail(node, 'subarray takes up to two bounds');
-    let input = blobWindow(source, locals, hold);
+    let input = numericWindow(source, locals, hold);
     if (!input) {
       if (ts.isIdentifier(source) && locals.get(checker.getSymbolAtLocation(source))?.reassignable) {
-        fail(source, 'a Blob subarray needs a stable typed array binding');
+        fail(source, 'a numeric subarray needs a stable typed array binding');
       }
       const value = ctx.expression(source, locals);
       input = ctx.consumeShared({ type: value.type, ir: value.ir.kind === 'variable' ? value.ir : hold(value) });
@@ -1254,7 +1254,7 @@ export function createHost(ctx) {
     const bounds = node.arguments.map(arg => {
       if (ctx.isUndefined(strip(arg))) return undefined;
       const value = ctx.expression(strip(arg), locals);
-      if (value.type !== 'f64') fail(arg, 'a Blob subarray bound must be a number');
+      if (value.type !== 'f64') fail(arg, 'a numeric subarray bound must be a number');
       return hold(value);
     });
     const ir = { kind: 'arrayslice', input: input.ir, start: bounds[0] ?? bits(0) };
@@ -1311,7 +1311,7 @@ export function createHost(ctx) {
     const bytes = source => host('blob.fromBytes',
       [{ kind: 'typednew', type: 'typed<u8>', source }], buffer).ir;
     const part = (value, node) => {
-      const item = ctx.consumeShared(options ? ctx.blobBytes(value) : value);
+      const item = ctx.consumeShared(options ? ctx.rawBytes(value) : value);
       if (!options) return asBuffer(item, node, 'Buffer.concat');
       if (item.type === buffer) return item.ir;
       if (item.type === 'typed<u8>' || item.type === 'bytes') return bytes(item.ir);
@@ -1361,7 +1361,7 @@ export function createHost(ctx) {
           items = [];
           parts.push({ kind: 'arrayliteral', type: buffers, items });
         }
-        const window = options && blobWindow(item, locals, value => bind(value.ir));
+        const window = options && numericWindow(item, locals, value => bind(value.ir));
         if (window) items.push(part(window, item));
         else {
           const value = ctx.expression(strip(item), locals);
@@ -1459,6 +1459,8 @@ export function createHost(ctx) {
       if (ts.isIdentifier(child) && child !== name && checker.getSymbolAtLocation(child) === symbol) {
         const parent = child.parent;
         if (bufferFactory(parent) && parent.arguments?.[0] === child) wraps = true;
+        else if (ts.isCallExpression(parent) && parent.arguments[0] === child && ts.isPropertyAccessExpression(parent.expression)
+            && parent.expression.name.text === 'byteLength' && globalName(parent.expression.expression) === 'Buffer') return;
         else if (!(ts.isPropertyAccessExpression(parent) && parent.expression === child && parent.name.text === 'byteLength')) other = true;
       }
       ts.forEachChild(child, visit);
@@ -1532,6 +1534,37 @@ export function createHost(ctx) {
     const result = (type, ir) => ({ type, selectedCall: true,
       ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) });
     return { bind, capture, bound, result };
+  }
+
+  function bufferByteLength(args, locals, encoding) {
+    const { bind, result } = bufferArguments(locals);
+    const input = numericWindow(args[0], locals, value => bind(value.ir)) ?? ctx.expression(strip(args[0]), locals);
+    if (input.type === 'text') return host('buffer.byteLength', [input.ir, encoding(args[1])], 'f64');
+    const binary = value => {
+      if (value.type === 'host<buffer>') return host('buffer.length', [value.ir], 'f64').ir;
+      const length = ctx.byteLengthIr(ctx.consumeShared(ctx.rawBytes(value)));
+      if (!length) fail(args[0], 'Buffer.byteLength needs a string, Buffer, ArrayBuffer or byte view');
+      return length;
+    };
+    const members = ctx.unionOf(input.type);
+    if (!members) {
+      // A view's length is fixed. Evaluate it before the ignored encoding
+      // so constructor errors and side effects keep their original order.
+      const length = binary(input);
+      if (!args[1]) return result('f64', length);
+      const held = bind(length);
+      bind(encoding(args[1]));
+      return result('f64', held);
+    }
+    const value = bind(input.ir);
+    const name = bind(encoding(args[1]));
+    const length = type => {
+      const ir = { kind: 'union', op: 'get', type, value };
+      return type === 'text' ? host('buffer.byteLength', [ir, name], 'f64').ir : binary({ type, ir });
+    };
+    return result('f64', members.slice(0, -1).reduceRight((no, type) => ({
+      kind: 'conditional', test: { kind: 'union', op: 'is', type, value }, yes: length(type), no,
+    }), length(members.at(-1))));
   }
 
   function bufferFill(receiver, args, locals, encoding, allocate = false) {
@@ -1626,9 +1659,7 @@ export function createHost(ctx) {
         return bufferFill(size, args.slice(1), locals, encoding, true);
       }
       if (method === 'byteLength' && args.length >= 1 && args.length <= 2) {
-        const input = ctx.expression(strip(args[0]), locals);
-        if (input.type === 'text') return host('buffer.byteLength', [input.ir, encoding(args[1])], 'f64');
-        if (input.type === type && args.length === 1) return host('buffer.length', [input.ir], 'f64');
+        return bufferByteLength(args, locals, encoding);
       }
       if (method === 'concat' && args.length >= 1 && args.length <= 2) {
         return binaryParts(args, locals);
@@ -2376,5 +2407,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

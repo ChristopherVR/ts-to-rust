@@ -464,7 +464,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
     consumeShared: value => consumeShared(value),
-    blobBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
+    rawBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
+    byteLengthIr,
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
     staticDecoder: node => staticDecoder(node),
@@ -1914,6 +1915,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function constantAfter(constant, ...effects) {
     const name = '__tsr_constant' + chainCount++;
     return { kind: 'bind', name, value: constant, effects, then: { kind: 'variable', name } };
+  }
+
+  function byteLengthIr({ type, ir }) {
+    if (type === 'bytes' || type === 'dataview') {
+      return { kind: 'bytelength', input: ir.kind === 'dataview' ? ir.input : ir };
+    }
+    const kind = typedOf(type);
+    if (!kind) return undefined;
+    const length = { kind: 'arraylength', input: ir };
+    const size = { u8: 1, u8c: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[kind];
+    return size === 1 ? length : { kind: 'binary', op: '*', left: length, right: numberIr('f64', String(size)) };
   }
 
   // Subarray narrows a slice but keeps its original buffer. Inline bounds still
@@ -5818,22 +5830,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           yes: { kind: 'arraylength', input: rawBufferBytes(get(rawBufferMember())) },
           no: { kind: 'arraylength', input: get('typed<u8>') } } } };
       }
-      if (input.type === 'bytes' || input.type === 'dataview') {
-        const bytes = input.type === 'dataview' && input.ir.kind === 'dataview' ? input.ir.input : input.ir;
-        if (input.type === 'dataview' && input.ir.kind !== 'dataview') fail(node, 'byteLength of a DataView parameter is unsupported');
-        if (target !== node.expression && input.type === 'bytes') {
-          const effects = [];
-          const length = { kind: 'bytelength', input: byteBacking(bytes, locals, effects) };
-          return { type: 'f64', ir: effects.length ? constantAfter(length, ...effects) : length };
-        }
-        return { type: 'f64', ir: { kind: 'bytelength', input: bytes } };
+      if (target !== node.expression && input.type === 'dataview' && input.ir.kind !== 'dataview') {
+        fail(node, 'the backing buffer length of a DataView parameter is unsupported');
       }
-      if (typedOf(input.type)) {
-        const length = { kind: 'arraylength', input: input.ir };
-        const size = { u8: 1, u8c: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[typedOf(input.type)];
-        return { type: 'f64', ir: size === 1 ? length
-          : { kind: 'binary', op: '*', left: length, right: { kind: 'literal', type: 'f64', value: String(size) } } };
+      if (target !== node.expression && input.type === 'bytes') {
+        const effects = [];
+        const length = { kind: 'bytelength', input: byteBacking(input.ir, locals, effects) };
+        return { type: 'f64', ir: effects.length ? constantAfter(length, ...effects) : length };
       }
+      const length = byteLengthIr(input);
+      if (length) return { type: 'f64', ir: length };
     }
     const constant = numericConstant(node);
     if (constant !== undefined) return { type: 'f64', ir: numberIr('f64', constant) };
@@ -13901,14 +13907,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!mutable && ts.isCallExpression(initializer) && ts.isPropertyAccessExpression(initializer.expression)
           && initializer.expression.name.text === 'subarray' && Number.isFinite(blobSnapshotEnd(decl))) {
         const statements = [];
-        const part = host.blobWindow(initializer, locals, value => {
+        const part = host.numericWindow(initializer, locals, value => {
           const name = '__tsr_blob_bound' + chainCount++;
           locals.set(Symbol(name), { name, type: value.type, mutable: false });
           statements.push({ kind: 'let', name, type: value.type, value: value.ir, mutable: false });
           return { kind: 'variable', name };
         });
         if (part) {
-          bindLocal(decl.name, { type: part.type, mutable: false, blobWindow: part }, locals);
+          bindLocal(decl.name, { type: part.type, mutable: false, numericWindow: part }, locals);
           return statements;
         }
       }
