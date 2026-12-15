@@ -92,18 +92,18 @@ impl self::__tsr_object::Object for TextStatsTsrObject {}
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
 pub fn text_stats_new() -> TextStats {
     let mut __tsr_field_counts: self::__tsr_map::Map<::std::vec::Vec<::core::primitive::u16>, f64>;
-    let mut __tsr_field_lines: f64;
-    let mut __tsr_field_blank_lines: f64;
-    let mut __tsr_field_words: f64;
-    let mut __tsr_field_characters: f64;
+    let mut __tsr_field_lines: i32;
+    let mut __tsr_field_blank_lines: i32;
+    let mut __tsr_field_words: i32;
+    let mut __tsr_field_characters: i32;
     let mut __tsr_field_longest_line: ::std::vec::Vec<::core::primitive::u16>;
     __tsr_field_counts = self::__tsr_map::Map::<::std::vec::Vec<::core::primitive::u16>, f64>::new();
-    __tsr_field_lines = 0_f64;
-    __tsr_field_blank_lines = 0_f64;
-    __tsr_field_words = 0_f64;
-    __tsr_field_characters = 0_f64;
+    __tsr_field_lines = 0_i32;
+    __tsr_field_blank_lines = 0_i32;
+    __tsr_field_words = 0_i32;
+    __tsr_field_characters = 0_i32;
     __tsr_field_longest_line = ::std::vec![];
-    let this: TextStats = self::__tsr_object::Handle::new(TextStatsTsrObject::TextStats { counts: __tsr_field_counts, lines: __tsr_field_lines, blank_lines: __tsr_field_blank_lines, words: __tsr_field_words, characters: __tsr_field_characters, longest_line: __tsr_field_longest_line });
+    let this: TextStats = self::__tsr_object::Handle::new(TextStatsTsrObject::TextStats { counts: __tsr_field_counts, lines: f64::from(__tsr_field_lines), blank_lines: f64::from(__tsr_field_blank_lines), words: f64::from(__tsr_field_words), characters: f64::from(__tsr_field_characters), longest_line: __tsr_field_longest_line });
     this
 }
 

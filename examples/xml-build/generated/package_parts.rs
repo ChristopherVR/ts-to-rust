@@ -1864,10 +1864,10 @@ fn __tsr_m2_validate_and_extract(__tsr_in_namespace: ::core::option::Option<::st
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
 fn node_list_new() -> NodeList {
     let mut __tsr_field_u_u_tsru_index: self::__tsr_dict::Dict<::core::option::Option<Node>>;
-    let mut __tsr_field_u_u_tsru_length: f64;
+    let mut __tsr_field_u_u_tsru_length: i32;
     __tsr_field_u_u_tsru_index = self::__tsr_dict::Dict::<::core::option::Option<Node>>::from_entries(::std::vec::Vec::new());
-    __tsr_field_u_u_tsru_length = 0_f64;
-    let this: NodeList = self::__tsr_object::Handle::new(NodeListTsrObject::NodeList { tsr_index: __tsr_field_u_u_tsru_index, tsr_length: __tsr_field_u_u_tsru_length });
+    __tsr_field_u_u_tsru_length = 0_i32;
+    let this: NodeList = self::__tsr_object::Handle::new(NodeListTsrObject::NodeList { tsr_index: __tsr_field_u_u_tsru_index, tsr_length: f64::from(__tsr_field_u_u_tsru_length) });
     this
 }
 
@@ -1898,13 +1898,13 @@ fn named_node_map_new() -> NamedNodeMap {
     let mut __tsr_field_u_ns_index: self::__tsr_dict::Dict<::core::option::Option<SharedDict1>>;
     let mut __tsr_field_u_no_ns_index: SharedDict1;
     #[allow(unused_assignments)] let mut __tsr_field_u_owner_element: ::core::option::Option<Node> = ::core::option::Option::None;
-    let mut __tsr_field_length: f64;
+    let mut __tsr_field_length: i32;
     __tsr_field_u_u_tsru_index = self::__tsr_dict::Dict::<::core::option::Option<Node>>::from_entries(::std::vec::Vec::new());
     __tsr_field_u_owner_element.take();
-    __tsr_field_length = 0_f64;
+    __tsr_field_length = 0_i32;
     __tsr_field_u_ns_index = self::__tsr_dict::Dict::<::core::option::Option<SharedDict1>>::from_entries(::std::vec::Vec::new());
     __tsr_field_u_no_ns_index = shared_dict1_new(&self::__tsr_dict::Dict::<::core::option::Option<Node>>::from_entries(::std::vec::Vec::new()));
-    let this: NamedNodeMap = self::__tsr_object::Handle::new(NamedNodeMapTsrObject::NamedNodeMap { tsr_index: __tsr_field_u_u_tsru_index, ns_index: __tsr_field_u_ns_index, no_ns_index: __tsr_field_u_no_ns_index, owner_element: __tsr_field_u_owner_element, length: __tsr_field_length });
+    let this: NamedNodeMap = self::__tsr_object::Handle::new(NamedNodeMapTsrObject::NamedNodeMap { tsr_index: __tsr_field_u_u_tsru_index, ns_index: __tsr_field_u_ns_index, no_ns_index: __tsr_field_u_no_ns_index, owner_element: __tsr_field_u_owner_element, length: f64::from(__tsr_field_length) });
     this
 }
 
@@ -2060,14 +2060,14 @@ fn node_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
     __tsr_field_node_type.take();
@@ -2095,18 +2095,18 @@ fn node_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body.is_none() {
         __tsr_m2_check_symbol(symbol)?;
     }
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Node { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Node { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
     ::core::result::Result::Ok(this)
 }
 
@@ -2229,14 +2229,14 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let mut __tsr_field_content_type: ::std::vec::Vec<::core::primitive::u16>;
     #[allow(unused_assignments)] let mut __tsr_field_guid: ::core::option::Option<f64> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_implementation: ::core::option::Option<DOMImplementation> = ::core::option::Option::None;
@@ -2270,14 +2270,14 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_1.is_none() {
         __tsr_m2_check_symbol(symbol_1)?;
     }
@@ -2291,7 +2291,7 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
     let opt: Record3 = { let __tsr_byte_optional = options.clone(); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => Record3 { content_type: ::core::option::Option::None } } };
     __tsr_field_content_type = ::std::vec![];
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Document { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node, content_type: __tsr_field_content_type, guid: __tsr_field_guid, implementation: __tsr_field_implementation, doctype: __tsr_field_doctype });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Document { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), content_type: __tsr_field_content_type, guid: __tsr_field_guid, implementation: __tsr_field_implementation, doctype: __tsr_field_doctype });
     this.with_mut(|o| {
         { let __tsr_value = ::core::option::Option::Some(this.clone()); *o.mut_owner_document() = __tsr_value; }
         { let __tsr_value = match opt.content_type.clone() { ::core::option::Option::Some(__tsr_choice) if !__tsr_choice.is_empty() => __tsr_choice, _ => __TSR_M3_MIME_TYPE.xml_application.clone() }; *o.mut_content_type() = __tsr_value; }
@@ -2618,14 +2618,14 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let symbol_2: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
     let __tsr_skip_body_2: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
@@ -2655,14 +2655,14 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_2.is_none() {
         __tsr_m2_check_symbol(symbol_2)?;
     }
@@ -2670,7 +2670,7 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     __tsr_field_attributes = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
     __tsr_field_u_ns_map = ::core::option::Option::Some(shared_dict2_new(&self::__tsr_dict::Dict::<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>::from_entries(::std::vec::Vec::new())));
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Element { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Element { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
     ::core::result::Result::Ok(this)
 }
 
@@ -2744,14 +2744,14 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     #[allow(unused_assignments)] let mut __tsr_field_specified: ::core::option::Option<bool> = ::core::option::Option::None;
     let symbol_3: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
     let __tsr_skip_body_3: ::core::option::Option<bool> = ::core::option::Option::Some(true);
@@ -2782,14 +2782,14 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_3.is_none() {
         __tsr_m2_check_symbol(symbol_3)?;
     }
@@ -2799,7 +2799,7 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_owner_element = ::core::option::Option::Some(::core::option::Option::None);
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Attr { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node, specified: __tsr_field_specified });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Attr { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), specified: __tsr_field_specified });
     ::core::result::Result::Ok(this)
 }
 
@@ -2832,14 +2832,14 @@ fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let mut __tsr_field_u_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     #[allow(unused_assignments)] let mut __tsr_field_length: ::core::option::Option<f64> = ::core::option::Option::None;
     let symbol_4: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
@@ -2871,14 +2871,14 @@ fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_4.is_none() {
         __tsr_m2_check_symbol(symbol_4)?;
     }
@@ -2887,7 +2887,7 @@ fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>
     if __tsr_skip_body.is_none() {
         __tsr_m2_check_symbol(symbol)?;
     }
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::CharacterData { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node, data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::CharacterData { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -2949,14 +2949,14 @@ fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let mut __tsr_field_u_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     #[allow(unused_assignments)] let mut __tsr_field_length: ::core::option::Option<f64> = ::core::option::Option::None;
     let symbol_5: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
@@ -2990,14 +2990,14 @@ fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_6.is_none() {
         __tsr_m2_check_symbol(symbol_6)?;
     }
@@ -3011,7 +3011,7 @@ fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     if __tsr_skip_body.is_none() {
         __tsr_m2_check_symbol(symbol)?;
     }
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Text { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node, data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Text { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -3044,14 +3044,14 @@ fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let mut __tsr_field_u_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     #[allow(unused_assignments)] let mut __tsr_field_length: ::core::option::Option<f64> = ::core::option::Option::None;
     let symbol_7: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
@@ -3085,14 +3085,14 @@ fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_8.is_none() {
         __tsr_m2_check_symbol(symbol_8)?;
     }
@@ -3104,7 +3104,7 @@ fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     __tsr_field_node_name = ::core::option::Option::Some(::std::vec![35, 99, 111, 109, 109, 101, 110, 116]);
     __tsr_field_node_type = ::core::option::Option::Some(8_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Comment { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node, data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Comment { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -3137,14 +3137,14 @@ fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let mut __tsr_field_u_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     #[allow(unused_assignments)] let mut __tsr_field_length: ::core::option::Option<f64> = ::core::option::Option::None;
     let symbol_9: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
@@ -3180,14 +3180,14 @@ fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_11.is_none() {
         __tsr_m2_check_symbol(symbol_11)?;
     }
@@ -3204,7 +3204,7 @@ fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     __tsr_field_node_name = ::core::option::Option::Some(::std::vec![35, 99, 100, 97, 116, 97, 45, 115, 101, 99, 116, 105, 111, 110]);
     __tsr_field_node_type = ::core::option::Option::Some(4_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::CDATASection { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node, data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::CDATASection { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -3237,14 +3237,14 @@ fn document_type_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let symbol_12: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
     let __tsr_skip_body_12: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
@@ -3274,20 +3274,20 @@ fn document_type_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_12.is_none() {
         __tsr_m2_check_symbol(symbol_12)?;
     }
     __tsr_field_node_type = ::core::option::Option::Some(10_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::DocumentType { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::DocumentType { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
     ::core::result::Result::Ok(this)
 }
 
@@ -3320,14 +3320,14 @@ fn document_fragment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let symbol_13: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
     let __tsr_skip_body_13: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
@@ -3357,21 +3357,21 @@ fn document_fragment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_13.is_none() {
         __tsr_m2_check_symbol(symbol_13)?;
     }
     __tsr_field_node_name = ::core::option::Option::Some(::std::vec![35, 100, 111, 99, 117, 109, 101, 110, 116, 45, 102, 114, 97, 103, 109, 101, 110, 116]);
     __tsr_field_node_type = ::core::option::Option::Some(11_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::DocumentFragment { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::DocumentFragment { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
     ::core::result::Result::Ok(this)
 }
 
@@ -3404,14 +3404,14 @@ fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::res
     #[allow(unused_assignments)] let mut __tsr_field_namespace_uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     let mut __tsr_field_prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_local_name: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
-    let mut __tsr_field_elemen_tu_node: f64;
-    let mut __tsr_field_tex_tu_node: f64;
-    let mut __tsr_field_cdat_au_sectio_nu_node: f64;
-    let mut __tsr_field_processin_gu_instructio_nu_node: f64;
-    let mut __tsr_field_commen_tu_node: f64;
-    let mut __tsr_field_documen_tu_node: f64;
-    let mut __tsr_field_documen_tu_typ_eu_node: f64;
-    let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
+    let mut __tsr_field_elemen_tu_node: i32;
+    let mut __tsr_field_tex_tu_node: i32;
+    let mut __tsr_field_cdat_au_sectio_nu_node: i32;
+    let mut __tsr_field_processin_gu_instructio_nu_node: i32;
+    let mut __tsr_field_commen_tu_node: i32;
+    let mut __tsr_field_documen_tu_node: i32;
+    let mut __tsr_field_documen_tu_typ_eu_node: i32;
+    let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let mut __tsr_field_u_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     #[allow(unused_assignments)] let mut __tsr_field_length: ::core::option::Option<f64> = ::core::option::Option::None;
     let symbol_14: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
@@ -3445,14 +3445,14 @@ fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::res
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_local_name = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_elemen_tu_node = 1_f64;
-    __tsr_field_tex_tu_node = 3_f64;
-    __tsr_field_cdat_au_sectio_nu_node = 4_f64;
-    __tsr_field_processin_gu_instructio_nu_node = 7_f64;
-    __tsr_field_commen_tu_node = 8_f64;
-    __tsr_field_documen_tu_node = 9_f64;
-    __tsr_field_documen_tu_typ_eu_node = 10_f64;
-    __tsr_field_documen_tu_fragmen_tu_node = 11_f64;
+    __tsr_field_elemen_tu_node = 1_i32;
+    __tsr_field_tex_tu_node = 3_i32;
+    __tsr_field_cdat_au_sectio_nu_node = 4_i32;
+    __tsr_field_processin_gu_instructio_nu_node = 7_i32;
+    __tsr_field_commen_tu_node = 8_i32;
+    __tsr_field_documen_tu_node = 9_i32;
+    __tsr_field_documen_tu_typ_eu_node = 10_i32;
+    __tsr_field_documen_tu_fragmen_tu_node = 11_i32;
     if __tsr_skip_body_15.is_none() {
         __tsr_m2_check_symbol(symbol_15)?;
     }
@@ -3463,7 +3463,7 @@ fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::res
     }
     __tsr_field_node_type = ::core::option::Option::Some(7_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::ProcessingInstruction { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node, data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::ProcessingInstruction { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 

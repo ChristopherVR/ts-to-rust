@@ -26,7 +26,7 @@ pub fn crc32(data: &[::core::primitive::u8]) -> f64 {
     {
         let mut i: i64 = 0_i64;
         while i < ((data).len() as i64) {
-            crc = i64::from((CRC_TABLE.as_slice().get((((crc as i32) ^ i32::from((data).get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined"))) & 255_i32) as usize).copied().expect("value is not undefined") as i32) ^ (((crc as u32) >> 8) as i32));
+            crc = i64::from((CRC_TABLE.as_slice().get((((crc as i32) ^ i32::from((data)[i as usize])) & 255_i32) as usize).copied().expect("value is not undefined") as i32) ^ (((crc as u32) >> 8) as i32));
             i += 1_i64;
         }
     }
