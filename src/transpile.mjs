@@ -699,6 +699,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     isWriteSite: (node, local) => isWriteSite(node, local), dataRoot: node => dataRoot(node),
     currentFunction: () => currentFunction, pushedArrays: () => pushedArrays,
     collectionType: node => collectionType(node), iterableArray: (node, locals) => iterableArray(node, locals),
+    mapOf, setOf, tupleFromFields,
     recordFields: type => recordFields(type), tupleOf: type => tupleOf(type),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile),
     ownedClosure: (fnNode, locals, type, async) => ownedFunction(closureExpression(fnNode, locals, type, async), toFunc(type), fnNode),
@@ -8280,7 +8281,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const [key, value] = mapOf(type);
     const pairType = checker.getTypeAtLocation(source);
     const pair = checker.isArrayType(pairType) && checker.getTypeArguments(pairType)[0];
-    if (!ts.isArrayLiteralExpression(source) && pair && checker.isTupleType(pair) && pair.target.fixedLength === 2
+    if ((!ts.isArrayLiteralExpression(source) || source.elements.some(ts.isSpreadElement))
+        && pair && checker.isTupleType(pair) && pair.target.fixedLength === 2
         && !pair.target.hasRestElement && pair.target.elementFlags.every(flag => flag & ts.ElementFlags.Required)) {
       // `new Map(pairs)` of an array of [key, value] tuples.
       const input = readShared(expression(source, locals), source);
@@ -8314,8 +8316,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type, ir: { kind: 'mapliteral', type, entries } };
   }
 
-  // What `[...node]`, `Array.from(node)` and `new Set(node)` iterate, as an array: an array, a
-  // Set's values, or a Map's keys or values. [key, value] entries (tuples) are unsupported.
+  // Materialize the iterable now. A later change to the source cannot affect this snapshot.
   function iterableArray(node, locals) {
     node = stripParens(node);
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression) && !q(node)
@@ -8324,7 +8325,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const type = collectionType(node.expression.expression);
       const method = node.expression.name.text;
       if (method === 'entries') {
-        const iterator = generators.entries(node, locals);
+        const iterator = generators.entries(node, locals, true);
         return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: 'gendrain', input: iterator.ir } };
       }
       const input = expression(node.expression.expression, locals).ir;
@@ -8349,7 +8350,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: arrayOf(yieldedOf(input.type)), ir: { kind: 'gendrain', input: input.ir } };
     }
     if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: 'mapkeys', input: expression(node, locals).ir } };
-    if (mapOf(type)) fail(node, 'spreading a Map makes [key, value] entries, which are unsupported; use keys() or values()');
+    if (mapOf(type)) {
+      const iterator = generators.collectionInput(expression(node, locals), node, true);
+      return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: 'gendrain', input: iterator.ir } };
+    }
     if (elementOf(type)) return expression(node, locals);
     if (unionOf(type)?.every(numericSequence)) {
       const elements = numericUnionElements(expression(node, locals));
@@ -8429,12 +8433,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (node.arguments.length === 2 && !node.arguments.some(ts.isSpreadElement)) {
         // `Array.from(iterable, (value, index) => ...)`: as `map` over the iterated values. An
         // array is iterated in place (a callback that changes it fails, as for `map`); a string's
-        // code points cannot change; a Set, Map keys or values, or a typed array are read from a
+        // code points cannot change; a Set, Map or typed array is read from a
         // copy, exact only while the callback cannot reach the source, so it may not name it.
         // Keep generators and live iterators lazy so each step precedes its mapper call.
         const sourceNode = stripParens(node.arguments[0]);
         const collectionCall = ts.isCallExpression(sourceNode) && ts.isPropertyAccessExpression(sourceNode.expression)
-          && ['keys', 'values'].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
+          && ['keys', 'values', 'entries'].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
         const type = valueType(checker.getTypeAtLocation(node));
         if (!elementOf(type)) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
@@ -8453,8 +8457,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression)) root = stripParens(root.expression.expression);
           while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = stripParens(root.expression);
           const symbol = ts.isIdentifier(root) && checker.getSymbolAtLocation(root);
-          if (!symbol) fail(node.arguments[0], 'Array.from with a mapping function needs its source held by a name');
-          (function scan(child) {
+          const fresh = ts.isNewExpression(root) && ts.isIdentifier(root.expression)
+            && ['Map', 'Set'].includes(root.expression.text) && builtin(root.expression);
+          if (!symbol && !fresh) fail(node.arguments[0], 'Array.from with a mapping function needs its source held by a name');
+          if (symbol) (function scan(child) {
             if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
               fail(child, 'an Array.from mapping function cannot use the collection it reads');
             }
@@ -8664,7 +8670,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const binding = list.declarations[0].name;
     const names = [];
-    if (part === 'entries') {
+    const wholePair = part === 'entries' && ts.isIdentifier(binding);
+    if (part === 'entries' && !wholePair) {
       if (!ts.isArrayBindingPattern(binding) || binding.elements.length > 2) {
         fail(binding, params ? 'URLSearchParams entries need [key, value] destructuring' : 'for...of over a Map needs [key, value] destructuring');
       }
@@ -8675,7 +8682,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         names.push(element.name);
       });
-    } else {
+    } else if (!wholePair) {
       if (!ts.isIdentifier(binding)) fail(binding, params ? 'URLSearchParams keys and values need one name' : 'for...of over Map keys or values, or a Set, needs one name');
       names.push(part === 'keys' ? binding : undefined, part === 'values' ? binding : undefined);
     }
@@ -8687,10 +8694,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!params) loopBorrowed.add(checker.getSymbolAtLocation(names[index]));
       return bindLocal(names[index], { type: types[index], mutable: false, loopBorrow: !params }, bodyScope).name;
     });
-    const iterated = !params && ts.isIdentifier(source) && checker.getSymbolAtLocation(source);
+    const symbol = !params && ts.isIdentifier(source) && checker.getSymbolAtLocation(source);
+    const iterated = iterating.has(symbol) ? undefined : symbol;
     if (iterated) iterating.add(iterated);
     try {
       const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+      if (wholePair) {
+        const iterator = generators.collectionInput(input, source, true);
+        const pair = bindLocal(binding, { type: yieldedOf(iterator.type), mutable: false }, bodyScope);
+        const body = lowerList(statements, bodyScope, result, true);
+        generators.checkSuspendedLoop(node, input.ir);
+        return generators.forOf(iterator, { name: pair.name, mutable: false }, body);
+      }
       const body = lowerList(statements, bodyScope, result, true);
       generators.checkSuspendedLoop(node, input.ir);
       const ir = { kind: 'forofmap', input: input.ir, body };
@@ -8717,7 +8732,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         result: 'optionalnumber', void: true, owner: 'URLSearchParams' });
       return [{ kind: 'foreach', input: input.ir, callback }];
     }
-    const iterated = ts.isIdentifier(stripParens(receiver)) && checker.getSymbolAtLocation(stripParens(receiver));
+    const symbol = ts.isIdentifier(stripParens(receiver)) && checker.getSymbolAtLocation(stripParens(receiver));
+    const iterated = iterating.has(symbol) ? undefined : symbol;
     if (iterated) iterating.add(iterated);
     try {
       const callback = lowerCallback(call.arguments[0], locals, { element: mapOf(type)?.[1] ?? keyOf(type),

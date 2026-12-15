@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
 
 const SOURCE = `
 const NAMES = ['Rect', 'roundRect', 'Ellipse', 'rect'] as const;
@@ -21,6 +21,54 @@ export function pairs(): string {
 
 test('new Map from arrays of [key, value] tuples, in functions and module data', async t => {
   await compareStrings(t, SOURCE, ['pairs']);
+});
+
+test('Map snapshots and whole pair loops preserve order, tuple types and independent entries', async t => {
+  await compareStrings(t, SOURCE + `
+export function snapshots(): string {
+  const m = new Map<string, number>([['x', 1], ['y', 2], ['x', 3]]);
+  const initial = [...m];
+  m.delete('x');
+  m.set('x', 4);
+  const copy = new Map([...m]);
+  const entries = Array.from(m.entries());
+  const mapped = Array.from(m, ([key, value], i) => key + (value + i));
+  const fresh = Array.from(new Map(m), ([key, value]) => key + value);
+  let out = '';
+  for (const pair of m) out += pair[0] + pair[1];
+  m.clear();
+  for (const pair of copy.entries()) out += pair[0] + pair[1];
+  return out + '|' + initial.map(([k,v]) => k+v).join() + '|' + entries.map(p => p[0]+p[1]).join()
+    + '|' + mapped.join() + '|' + fresh.join() + '|' + Array.from(m).length;
+}
+export function homogeneous(): string {
+  const words = Array.from(BY_LOWER);
+  let result = words.map(pair => pair.join(':')).join(',');
+  for (const pair of BY_LOWER) result += pair.join('/');
+  const numbers = new Map<number, number>([[-0, 2], [NaN, 4], [NaN, 7]]);
+  return result + Array.from(numbers, pair => String(1 / pair[0]) + '=' + pair[1]).join();
+}
+`, ['snapshots', 'homogeneous']);
+});
+
+test('Map and Set default iterators support explicit steps, delegation and async iteration', async t => {
+  await compareAwaited(t, SOURCE + `
+function* pairsOf(): Generator<[string, number]> { yield* WEIGHTS; }
+const SET = new Set<string>(['x', 'y', 'x']);
+function* valuesOf(): Generator<string> { yield* SET; }
+function list(pairs: Iterable<[string, number]>, values: Iterable<string>): string {
+  return Array.from(pairs, ([k,v]) => k+v).join() + [...values].join();
+}
+export async function iterators(): Promise<string> {
+  const it = WEIGHTS[Symbol.iterator]();
+  const first = it.next();
+  let result = first.done ? '' : first.value[0];
+  for (const pair of it) result += String(pair[1]);
+  for await (const [key, value] of WEIGHTS) result += key + value;
+  for await (const item of SET) result += item;
+  return result + [...pairsOf()].map(p => p[0] + p[1]).join() + [...SET[Symbol.iterator]()].join() + [...valuesOf()].join() + list(WEIGHTS, SET);
+}
+`, ['iterators']);
 });
 
 test('new Map from pairs of the wrong shape fails closed', async t => {

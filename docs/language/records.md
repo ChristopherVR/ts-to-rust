@@ -87,8 +87,8 @@ Supported:
 - `new Map()`, `new Map([[k, v], ...])`, `new Map(map)`, `new Set()`, `new Set(iterable)`.
 - `new Map(pairs)` also takes an array of `[key, value]` tuples (for example `new Map(NAMES.map((name) => [name.toLowerCase(), name]))`), including in module data, where `map`, `filter`, `flatMap` and similar array and string methods over other data are allowed. Pairs whose types differ from the Map fail at conversion.
 - `get`, `has`, `size`, `set`/`add` (statements, chainable), `delete`, `clear`.
-- `for (const [k, v] of map)`, `keys()`/`values()`/`entries()` loops, `for (const v of set)`, `forEach`.
-- `[...x]` or `Array.from(x)` of Sets and Map keys or values.
+- `for (const [k, v] of map)`, `for (const pair of map)`, `keys()`/`values()`/`entries()` loops, `for (const v of set)`, `forEach`.
+- `[...map]` and `Array.from(map)` produce fresh `[key, value]` pairs in insertion order. `Array.from(map, ([k, v], i) => ...)` maps those pairs. Spread and `Array.from` also accept Sets and the collections' keys, values and entries.
 
 Like arrays, a local owns its collection, parameters borrow it (`&mut` when the function changes it) and module-level collections are read-only data; a kind of collection the program aliases and changes is a [shared handle](sharing.md).
 
@@ -104,7 +104,7 @@ so nothing can observe that JavaScript changed the stored array itself.
 
 ### Not supported
 
-Changing a collection while it is iterated, object keys (reference identity), `[key, value]` tuples outside `for...of`, iterator objects (other than reading a Map's or Set's first entry, `map.keys().next()`; see [Generators and iteration](generators.md)), and changing a Map or Set read out of another value fail at conversion. A Map or Set type with an unsupported key or value names it in the error.
+Changing a collection while it is iterated and using object keys (reference identity) fail at conversion. Stored [iterators](generators.md) require a collection that stays unchanged. A Map or Set type with an unsupported key or value names it in the error.
 
 ## Weak collections and references
 

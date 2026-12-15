@@ -223,8 +223,9 @@ export function createGeneratorLowering(ctx) {
   }
 
   // Strings are immutable. URLSearchParams must retain the original list.
-  function iterableInput(value) {
+  function iterableInput(value, node) {
     if (value.type === 'host<urlsearchparams>') return paramsIterator(value);
+    if (ctx.collectionType(node)) return collectionInput(value, node);
     return value.type === 'text'
       ? { type: 'array<text>', ir: { kind: 'textop', op: 'codepoints', input: value.ir, args: [] } }
       : value;
@@ -242,7 +243,7 @@ export function createGeneratorLowering(ctx) {
   // sync iterator of values or promises (an async-from-sync iterator, whose values are
   // awaited). An array is copied when the loop starts, exact only while nothing can change it.
   function asyncIterable(value, node) {
-    value = iterableInput(value);
+    value = iterableInput(value, node);
     const parts = generatorParts(value.type);
     if (parts?.async) return value;
     const element = ctx.elementOf(value.type) ?? parts?.yields;
@@ -332,7 +333,7 @@ export function createGeneratorLowering(ctx) {
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    let input = iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
+    let input = iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression), node.expression);
     const source = async && ctx.asyncClassIterator(input, node.expression, true);
     if (source) input = source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator;
     // In an async generator, an array or sync iterator goes through an async-from-sync
@@ -620,12 +621,16 @@ export function createGeneratorLowering(ctx) {
     for (const arg of node.arguments) checkCopied(arg, 'a generator');
   }
 
-  // An array (or a Set's values) where an iterator is expected: an iterator over a copy. A
+  // An array, Map or Set where an iterator is expected: an iterator over a copy. A
   // generator returning or sent values where an iterator returning and sent nothing is
   // expected: an adapter forwarding to it (another object, though, to `===`).
   function fromArray(value, target, node) {
     const yields = yieldedOf(target);
     if (!yields || target !== generatorType({ yields })) return undefined;
+    if (ctx.mapOf(value.type) || ctx.setOf(value.type)) {
+      const iterator = collectionInput(value, node);
+      if (iterator.type === target) return iterator.ir;
+    }
     if (ctx.elementOf(value.type) === yields) {
       checkCopied(node, 'an iterator over an array');
       return { kind: 'genfromarray', input: value.ir };
@@ -992,7 +997,7 @@ export function createGeneratorLowering(ctx) {
   // `entries()` of an array, Map or Set: an iterator over copies of its `[key, value]` tuples
   // (`[index, element]`, `[value, value]` of a Set), taken when it is made (exact only while
   // nothing can change the collection).
-  function entries(node, locals) {
+  function entries(node, locals, immediate = false) {
     const receiverNode = node.expression.expression;
     const receiver = ctx.collectionType(receiverNode) || ctx.valueType(ctx.typeAt(receiverNode));
     if (!ctx.collectionType(receiverNode) && !ctx.elementOf(receiver)) return undefined;
@@ -1003,9 +1008,26 @@ export function createGeneratorLowering(ctx) {
     if (!fields || fields.length !== 2 || type !== generatorType({ yields: entry })) {
       fail(node, `unsupported entries() iterator type: ${checker.typeToString(ctx.typeAt(node))}`);
     }
-    checkCopied(receiverNode, 'an entries() iterator');
+    if (!immediate) checkCopied(receiverNode, 'an entries() iterator');
     const input = ctx.expression(receiverNode, locals);
     return { type, ir: { kind: 'genentries', input: input.ir, entry } };
+  }
+
+  // The default Map iterator produces the same tuple shapes as entries().
+  // A Set's default iterator yields its values, once each.
+  function collectionInput(input, node, immediate = false) {
+    const type = ctx.mapOf(input.type) || ctx.setOf(input.type) ? input.type : ctx.collectionType(node);
+    if (!immediate) checkCopied(node, 'a collection iterator');
+    const element = ctx.setOf(type);
+    if (element) {
+      return { type: generatorType({ yields: element }),
+        ir: { kind: 'genfromarray', input: { kind: 'mapkeys', input: input.ir } } };
+    }
+    const [key, value] = ctx.mapOf(type);
+    if (value === 'bytes' || value === 'dataview' || ctx.hasFn(value)) fail(node, 'unsupported Map entry tuple value: ' + value);
+    const entry = key === value ? 'array<' + key + '>'
+      : ctx.tupleFromFields([{ name: '_0', type: key }, { name: '_1', type: value }]);
+    return { type: generatorType({ yields: entry }), ir: { kind: 'genentries', input: input.ir, entry } };
   }
 
   function paramsIterator(input, method = 'entries') {
@@ -1024,9 +1046,11 @@ export function createGeneratorLowering(ctx) {
     if (ts.isElementAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken && !node.arguments.length) {
       const key = ctx.stripParens(callee.argumentExpression);
       if (ts.isPropertyAccessExpression(key) && key.name.text === 'iterator' && ts.isIdentifier(key.expression)
-          && key.expression.text === 'Symbol' && libraryDeclared(checker.getSymbolAtLocation(key.expression))
-          && ctx.valueType(ctx.typeAt(callee.expression)) === 'host<urlsearchparams>') {
-        return paramsIterator(ctx.expression(callee.expression, locals));
+          && key.expression.text === 'Symbol' && libraryDeclared(checker.getSymbolAtLocation(key.expression))) {
+        if (ctx.valueType(ctx.typeAt(callee.expression)) === 'host<urlsearchparams>') {
+          return paramsIterator(ctx.expression(callee.expression, locals));
+        }
+        if (ctx.collectionType(callee.expression)) return collectionInput(ctx.expression(callee.expression, locals), callee.expression);
       }
     }
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length
@@ -1132,6 +1156,6 @@ export function createGeneratorLowering(ctx) {
   }
 
   return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
-    isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator,
+    isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator, collectionInput,
     checkSuspendedLoop };
 }
