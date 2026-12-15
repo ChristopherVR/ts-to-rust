@@ -60,7 +60,7 @@ const stepOf = type => {
 };
 // Library types compiled as iterators.
 const ITERATORS = new Set(['Generator', 'Iterable', 'IterableIterator', 'Iterator', 'IteratorObject',
-  'ArrayIterator', 'MapIterator', 'SetIterator', 'StringIterator']);
+  'ArrayIterator', 'MapIterator', 'SetIterator', 'StringIterator', 'URLSearchParamsIterator']);
 const ASYNC_ITERATORS = new Set(['AsyncGenerator', 'AsyncIterable', 'AsyncIterableIterator', 'AsyncIterator',
   'AsyncIteratorObject']);
 const RESULTS = new Set(['IteratorYieldResult', 'IteratorReturnResult']);
@@ -222,9 +222,9 @@ export function createGeneratorLowering(ctx) {
     return ctx.coerce(awaited, result, node.expression);
   }
 
-  // String iterators advance by code point. Strings are immutable, so the same array
-  // adapter can represent them across suspension points without observing a stale copy.
-  function stringIteratorInput(value) {
+  // Strings are immutable. URLSearchParams must retain the original list.
+  function iterableInput(value) {
+    if (value.type === 'host<urlsearchparams>') return paramsIterator(value);
     return value.type === 'text'
       ? { type: 'array<text>', ir: { kind: 'textop', op: 'codepoints', input: value.ir, args: [] } }
       : value;
@@ -242,7 +242,7 @@ export function createGeneratorLowering(ctx) {
   // sync iterator of values or promises (an async-from-sync iterator, whose values are
   // awaited). An array is copied when the loop starts, exact only while nothing can change it.
   function asyncIterable(value, node) {
-    value = stringIteratorInput(value);
+    value = iterableInput(value);
     const parts = generatorParts(value.type);
     if (parts?.async) return value;
     const element = ctx.elementOf(value.type) ?? parts?.yields;
@@ -332,7 +332,7 @@ export function createGeneratorLowering(ctx) {
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    let input = stringIteratorInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
+    let input = iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
     const source = async && ctx.asyncClassIterator(input, node.expression, true);
     if (source) input = source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator;
     // In an async generator, an array or sync iterator goes through an async-from-sync
@@ -1008,16 +1008,32 @@ export function createGeneratorLowering(ctx) {
     return { type, ir: { kind: 'genentries', input: input.ir, entry } };
   }
 
+  function paramsIterator(input, method = 'entries') {
+    const entry = method === 'entries' ? 'array<text>' : 'text';
+    const ir = { kind: 'genentries', input: input.ir, entry };
+    if (method !== 'entries') ir.part = method;
+    return { type: generatorType({ yields: entry }), ir };
+  }
+
   // `array.values()`, `array.keys()`, `map.keys()`, `map.values()`, `set.values()` as iterator
   // objects (outside for...of and spread, which read them directly): an iterator over a copy
   // of the values, exact only while nothing can change the collection (JavaScript's iterators
   // see changes made while they are alive). Undefined for other calls.
   function collectionIterator(node, locals) {
     const callee = node.expression;
+    if (ts.isElementAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken && !node.arguments.length) {
+      const key = ctx.stripParens(callee.argumentExpression);
+      if (ts.isPropertyAccessExpression(key) && key.name.text === 'iterator' && ts.isIdentifier(key.expression)
+          && key.expression.text === 'Symbol' && libraryDeclared(checker.getSymbolAtLocation(key.expression))
+          && ctx.valueType(ctx.typeAt(callee.expression)) === 'host<urlsearchparams>') {
+        return paramsIterator(ctx.expression(callee.expression, locals));
+      }
+    }
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length
         || !['keys', 'values', 'entries'].includes(callee.name.text)) return undefined;
     const method = callee.name.text;
     const receiver = ctx.valueType(ctx.typeAt(callee.expression));
+    if (receiver === 'host<urlsearchparams>') return paramsIterator(ctx.expression(callee.expression, locals), method);
     if (method === 'entries') return entries(node, locals);
     let array;
     if (ctx.collectionType(callee.expression)) {
@@ -1116,6 +1132,6 @@ export function createGeneratorLowering(ctx) {
   }
 
   return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
-    isGenerator, resultOf, resolvedResult, containsIterator,
+    isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator,
     checkSuspendedLoop };
 }

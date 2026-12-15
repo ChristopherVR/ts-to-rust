@@ -286,6 +286,67 @@ export function callbacks(): string {
 `);
 });
 
+test('stored URLSearchParams iterators resume after break, exhaustion and query replacement', async t => {
+  await matchesNode(t, `
+/// <reference lib="dom.iterable" />
+export function cursors(): string {
+  const url = new URL('https://host/?a=1&a=2&b=3');
+  const params = url.searchParams;
+  const keys = params.keys();
+  const alias = keys;
+  const pairs = params.entries();
+  const first = keys.next();
+  const seen: string[] = [];
+  if (!first.done) seen.push(first.value);
+  for (const pair of pairs) {
+    seen.push(pair[0] + pair[1]);
+    break;
+  }
+  url.search = 'x=4&y=5&z=6';
+  seen.push([...alias].join(','), String(keys.next().done));
+  params.append('late', '7');
+  const after = keys.next();
+  if (!after.done) seen.push(after.value);
+  for (const [key, value] of pairs) seen.push(key + value);
+  const values = params.values();
+  params.set('x', 'new');
+  seen.push(Array.from(values).join(','));
+  return seen.join('|');
+}
+export function snapshots(): string {
+  const p = new URLSearchParams('x=1&x=2&y=3');
+  const pairs = [...p];
+  const values = [...p.values()];
+  const keys = Array.from(p.keys());
+  const entries = Array.from(p.entries());
+  p.set('x', 'changed');
+  let out = '';
+  for (const pair of p) out += pair[0] + pair[1];
+  for (const pair of p.entries()) out += pair[1];
+  return [new URLSearchParams(pairs).toString(), new URLSearchParams(entries).toString(),
+    values.join(','), keys.join(','), out].join('|');
+}
+function* forward(params: URLSearchParams): Generator<[string, string]> {
+  yield* params;
+}
+export async function delegated(): Promise<string> {
+  const p = new URLSearchParams('a=1&b=2');
+  const iter = p[Symbol.iterator]();
+  const first = iter.next();
+  let out = first.done ? '' : first.value[1];
+  for (const pair of forward(p)) {
+    out += pair[0];
+    if (pair[0] === 'a') p.append('c', '3');
+  }
+  for await (const [name, value] of p) {
+    out += name + value;
+    if (value === '2') p.set('c', 'new');
+  }
+  return out + '|' + new URLSearchParams([...iter]).toString();
+}
+`);
+});
+
 test('URLSearchParams iteration works with the compiler declarations without DOM', t => {
   const space = workspace(t);
   const config = JSON.parse(space.read('tsconfig.json'));

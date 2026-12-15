@@ -26290,7 +26290,8 @@ var ITERATORS = /* @__PURE__ */ new Set([
   "ArrayIterator",
   "MapIterator",
   "SetIterator",
-  "StringIterator"
+  "StringIterator",
+  "URLSearchParamsIterator"
 ]);
 var ASYNC_ITERATORS = /* @__PURE__ */ new Set([
   "AsyncGenerator",
@@ -26412,7 +26413,8 @@ function createGeneratorLowering(ctx) {
     const awaited = inner ? { type: inner, ir: { kind: "await", value: value.ir, fresh: true } } : { type: value.type, ir: { kind: "await", value: ctx.owned(value, node.expression).ir, fresh: true } };
     return ctx.coerce(awaited, result, node.expression);
   }
-  function stringIteratorInput(value) {
+  function iterableInput(value) {
+    if (value.type === "host<urlsearchparams>") return paramsIterator(value);
     return value.type === "text" ? { type: "array<text>", ir: { kind: "textop", op: "codepoints", input: value.ir, args: [] } } : value;
   }
   function asyncCompletion(parts) {
@@ -26421,7 +26423,7 @@ function createGeneratorLowering(ctx) {
     if (value) return value === "void" || ctx.definedOf(value) ? value : ctx.optionalOf(value);
   }
   function asyncIterable(value, node) {
-    value = stringIteratorInput(value);
+    value = iterableInput(value);
     const parts = generatorParts(value.type);
     if (parts?.async) return value;
     const element = ctx.elementOf(value.type) ?? parts?.yields;
@@ -26489,7 +26491,7 @@ function createGeneratorLowering(ctx) {
   }
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    let input = stringIteratorInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
+    let input = iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
     const source = async && ctx.asyncClassIterator(input, node.expression, true);
     if (source) input = source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator;
     const awaited = (type) => async && promisedOf(type ?? "") || type;
@@ -27071,11 +27073,24 @@ function createGeneratorLowering(ctx) {
     const input = ctx.expression(receiverNode, locals);
     return { type, ir: { kind: "genentries", input: input.ir, entry } };
   }
+  function paramsIterator(input, method = "entries") {
+    const entry = method === "entries" ? "array<text>" : "text";
+    const ir = { kind: "genentries", input: input.ir, entry };
+    if (method !== "entries") ir.part = method;
+    return { type: generatorType({ yields: entry }), ir };
+  }
   function collectionIterator(node, locals) {
     const callee = node.expression;
+    if (typescript_default.isElementAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken && !node.arguments.length) {
+      const key = ctx.stripParens(callee.argumentExpression);
+      if (typescript_default.isPropertyAccessExpression(key) && key.name.text === "iterator" && typescript_default.isIdentifier(key.expression) && key.expression.text === "Symbol" && libraryDeclared(checker.getSymbolAtLocation(key.expression)) && ctx.valueType(ctx.typeAt(callee.expression)) === "host<urlsearchparams>") {
+        return paramsIterator(ctx.expression(callee.expression, locals));
+      }
+    }
     if (!typescript_default.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length || !["keys", "values", "entries"].includes(callee.name.text)) return void 0;
     const method = callee.name.text;
     const receiver = ctx.valueType(ctx.typeAt(callee.expression));
+    if (receiver === "host<urlsearchparams>") return paramsIterator(ctx.expression(callee.expression, locals), method);
     if (method === "entries") return entries(node, locals);
     let array;
     if (ctx.collectionType(callee.expression)) {
@@ -27196,6 +27211,7 @@ function createGeneratorLowering(ctx) {
     resultOf,
     resolvedResult,
     containsIterator,
+    paramsIterator,
     checkSuspendedLoop
   };
 }
@@ -35836,6 +35852,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const iterator = classIterator(expression(node, locals), node);
       return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: "gendrain", input: iterator.ir } };
     }
+    if (type === "host<urlsearchparams>") {
+      const input = generators.paramsIterator(expression(node, locals));
+      return { type: arrayOf(yieldedOf(input.type)), ir: { kind: "gendrain", input: input.ir } };
+    }
     if (yieldedOf(type)) {
       const input = expression(node, locals);
       if (!yieldedOf(input.type)) fail2(node, "expected an iterator");
@@ -35909,7 +35929,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const sourceNode = stripParens3(node.arguments[0]);
         const collectionCall = typescript_default.isCallExpression(sourceNode) && typescript_default.isPropertyAccessExpression(sourceNode.expression) && ["keys", "values"].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
-        if (classOf(sourceType) || yieldedOf(sourceType)) fail2(node.arguments[0], "Array.from of an iterator with a mapping function is unsupported");
+        if (classOf(sourceType) || yieldedOf(sourceType) || sourceType === "host<urlsearchparams>") {
+          fail2(node.arguments[0], "Array.from of an iterator with a mapping function is unsupported");
+        }
         const part2 = iterableArray(node.arguments[0], locals);
         if (!elementOf(sourceType) && sourceType !== "text") {
           let root2 = stripParens3(node.arguments[0]);
@@ -36095,6 +36117,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = collectionType(source2, true);
     if (!type) return void 0;
     const params = type === "host<urlsearchparams>";
+    if (params && part === "entries" && typescript_default.isVariableDeclarationList(node.initializer) && typescript_default.isIdentifier(node.initializer.declarations[0].name)) return void 0;
     if (setOf(type)) {
       if (part === "entries" && source2 !== stripParens3(node.expression)) return void 0;
       part = "keys";
@@ -42140,6 +42163,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       let input = expression(iteratedNode, locals);
+      if (input.type === "host<urlsearchparams>") input = generators.paramsIterator(input);
       const source2 = node.awaitModifier && asyncClassIterator(input, node.expression);
       const methods = source2?.methods;
       input = source2?.iterator ?? classIterator(input, node.expression) ?? input;

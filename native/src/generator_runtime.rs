@@ -404,9 +404,9 @@ pub mod __tsr_gen {
     }
 
     impl<T: Send + 'static, R: Default + Send + 'static, N: Default + Send + 'static> Gen<T, R, N> {
-        /// An array iterator's values as an iterator typed to return `R` and be sent `N`
-        /// (which it ignores; an async-from-sync iterator over an array in `yield*`).
-        pub fn from_items(items: Vec<T>) -> Self {
+        /// A collection iterator. Poll the source even after a done result:
+        /// a live URLSearchParams iterator can acquire more entries.
+        pub fn from_items(items: impl IntoIterator<Item = T, IntoIter: Send + 'static>) -> Self {
             // Collection iterators have neither return nor throw. Leaving a
             // loop early must leave their remaining elements available.
             let iter = Mutex::new(items.into_iter());

@@ -8336,6 +8336,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const iterator = classIterator(expression(node, locals), node);
       return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: 'gendrain', input: iterator.ir } };
     }
+    if (type === 'host<urlsearchparams>') {
+      const input = generators.paramsIterator(expression(node, locals));
+      return { type: arrayOf(yieldedOf(input.type)), ir: { kind: 'gendrain', input: input.ir } };
+    }
     if (yieldedOf(type)) {
       // Every value an iterator has left (a generator runs to its end).
       const input = expression(node, locals);
@@ -8430,7 +8434,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const collectionCall = ts.isCallExpression(sourceNode) && ts.isPropertyAccessExpression(sourceNode.expression)
           && ['keys', 'values'].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
-        if (classOf(sourceType) || yieldedOf(sourceType)) fail(node.arguments[0], 'Array.from of an iterator with a mapping function is unsupported');
+        if (classOf(sourceType) || yieldedOf(sourceType) || sourceType === 'host<urlsearchparams>') {
+          fail(node.arguments[0], 'Array.from of an iterator with a mapping function is unsupported');
+        }
         const part = iterableArray(node.arguments[0], locals);
         if (!elementOf(sourceType) && sourceType !== 'text') {
           let root = stripParens(node.arguments[0]);
@@ -8635,6 +8641,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = collectionType(source, true);
     if (!type) return undefined;
     const params = type === 'host<urlsearchparams>';
+    // Whole pairs use the iterator path to bind a fresh array per step.
+    if (params && part === 'entries' && ts.isVariableDeclarationList(node.initializer)
+        && ts.isIdentifier(node.initializer.declarations[0].name)) return undefined;
     if (setOf(type)) {
       // `set.entries()`: `[value, value]` tuples, through an entries() iterator.
       if (part === 'entries' && source !== stripParens(node.expression)) return undefined;
@@ -15390,6 +15399,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       let input = expression(iteratedNode, locals);
+      if (input.type === 'host<urlsearchparams>') input = generators.paramsIterator(input);
       // `for await` over an async iterator written by hand: its own next() and return().
       const source = node.awaitModifier && asyncClassIterator(input, node.expression);
       const methods = source?.methods;

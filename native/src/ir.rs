@@ -1913,11 +1913,12 @@ pub(crate) enum Expr {
         ret: Option<Box<Expr>>,
         throw: Option<Box<Expr>>,
     },
-    /// `entries()` of an array, Map or Set as an iterator over (copied) `[key, value]` tuple
-    /// records of type `entry` (`[index, element]`, `[key, value]`, `[value, value]`).
+    /// Copied entries of an array, Map or Set, or a live URLSearchParams
+    /// iterator (optionally projecting just the keys or values).
     GenEntries {
         input: Box<Expr>,
         entry: Scalar,
+        part: Option<String>,
     },
     /// An owned function value (`func<..>`) made from a closure (which owns copies of what it
     /// captures; locals it shares with its function are cells) or a module function.
