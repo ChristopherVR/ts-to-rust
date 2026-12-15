@@ -255,12 +255,110 @@ function inlineWriters(owner) {
   }
 }
 
+// Fusing array callbacks changes when they run relative to one another.
+// Accept only arithmetic on the current arguments, with no calls, free
+// variables, indexing, mutations or array-position parameters.
+function scalarCallback(callback, args) {
+  const [stmt] = callback.body;
+  if (callback.body.length !== 1 || stmt.kind !== 'return' || callback.index) return;
+  const used = new Set();
+  function copy(expr) {
+    if (expr.kind === 'variable' && args.has(expr.name)) {
+      const arg = args.get(expr.name);
+      if (used.has(expr.name) && arg.kind !== 'variable') return;
+      used.add(expr.name);
+      return { ...arg };
+    }
+    if (expr.kind === 'literal' && expr.type === 'f64') return expr;
+    if (expr.kind === 'group' || expr.kind === 'unary') {
+      const value = copy(expr.value);
+      if (value) return { ...expr, value };
+    }
+    if (expr.kind === 'binary') {
+      const left = copy(expr.left);
+      const right = copy(expr.right);
+      if (left && right) return { ...expr, left, right };
+    }
+  }
+  const result = copy(stmt.value);
+  if (used.size === args.size) return result;
+}
+
+// Turn an optional filter and map followed by a numeric reduction into one
+// loop. Also remove a preceding, otherwise unused copy from a byte slice.
+function fuseReduction(owner) {
+  const { body, params } = owner;
+  const last = body.at(-1);
+  const reduce = last?.kind === 'return' && last.value;
+  if (reduce?.kind !== 'arraycallback' || reduce.op !== 'reduce'
+      || reduce.callback.type !== 'f64' || reduce.initial?.kind !== 'literal') return;
+  const map = reduce.input.kind === 'arraycallback' && reduce.input.op === 'map' && reduce.input;
+  const before = map ? map.input : reduce.input;
+  const filter = before.kind === 'arraycallback' && before.op === 'filter' && before;
+  const source = filter ? filter.input : before;
+  if (source.kind !== 'variable' || (map && map.callback.type !== 'f64')) return;
+  const name = source.name;
+  const init = body.at(-3);
+  const loop = body.at(-2);
+  const push = loop?.kind === 'forof' && loop.body[0];
+  const bytes = init?.kind === 'let' && init.name === name && init.type === 'array<f64>'
+    && init.value.kind === 'arrayliteral' && !init.value.items.length
+    && push?.kind === 'push' && push.name === name && push.value.kind === 'variable'
+    && push.value.name === loop.name && loop.body.length === 1 && loop.input.kind === 'variable'
+    && params.some(p => p.name === loop.input.name && p.type === 'bytes');
+  if (!bytes && ((!map && !filter) || !params.some(p => p.name === name && p.type === 'array<f64>'))) return;
+
+  const names = new Set();
+  walk(owner, node => { if (node.name) names.add(node.name); });
+  const variable = name => ({ kind: 'variable', name });
+  const number = value => ({ kind: 'literal', type: 'f64', value });
+  const fresh = base => {
+    while (names.has(base)) base += '_';
+    return base;
+  };
+  const acc = fresh('__tsr_total');
+  const x = fresh('__tsr_element');
+  const element = variable(x);
+  const unary = op => scalarCallback(op.callback, new Map([[op.callback.element, element]]));
+  const test = filter && unary(filter);
+  const mapped = map && unary(map);
+  if ((filter && !test) || (map && !mapped)) return;
+  const { callback } = reduce;
+  const value = scalarCallback(callback, new Map([[callback.accumulator, variable(acc)],
+    [callback.element, map ? { kind: 'group', value: mapped } : element]]));
+  if (value?.kind !== 'binary' || !['+', '-', '*', '/', '%'].includes(value.op)
+      || value.left.kind !== 'variable' || value.left.name !== acc) return;
+  const step = { kind: 'assign', name: acc, op: value.op + '=', value: value.right };
+  const each = test ? [{ kind: 'if', test, yes: [step] }] : [step];
+  let replacement;
+  if (bytes) {
+    const i = fresh('__tsr_i');
+    const input = loop.input;
+    const read = { kind: 'byteat', input, index: variable(i) };
+    replacement = {
+      kind: 'for',
+      init: [{ kind: 'let', name: i, type: 'f64', mutable: true, value: number('0') }],
+      test: { kind: 'binary', op: '<', left: variable(i), right: { kind: 'bytelength', input } },
+      update: [{ kind: 'assign', name: i, op: '+=', value: number('1') }],
+      body: [{ kind: 'let', name: x, type: 'f64', mutable: false, value: { kind: 'unwrap', value: read } }, ...each],
+    };
+  } else {
+    replacement = { kind: 'forof', name: x, mutable: false, input: source, body: each };
+  }
+  body.splice(bytes ? -3 : -1, bytes ? 3 : 1,
+    { kind: 'let', name: acc, type: 'f64', mutable: true, value: reduce.initial },
+    replacement, { kind: 'return', value: variable(acc) });
+}
+
 export function optimizeNumericLoops(ir) {
   const helpers = new Map();
   const buffers = new Map();
   const constants = new Map();
   for (const item of ir.items) {
-    if (item.kind === 'function') inlineWriters(item);
+    if (item.kind === 'function') {
+      inlineWriters(item);
+      fuseReduction(item);
+    }
     if (bitHelper(item)) helpers.set(item.name, item);
     if (item.kind === 'static' && !item.exported && item.value.kind === 'literal'
         && (item.type === 'f64' || item.type === 'bool')) constants.set(item.name, new Set());
