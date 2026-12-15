@@ -3,6 +3,14 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.96
+
+- Regenerate the front-end bundle (9c058a8)
+- Fix wasm timeOrigin, class-declared cause fields, and stale rejection tests (5554b6c)
+- Support Error cause and AggregateError, AES-GCM/AES-KW, node:os, and expanded fs/process/console APIs (fefc712)
+
+Built from main commit 9c058a8e6f4d59c77317fe6481e49f70325e804c.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
