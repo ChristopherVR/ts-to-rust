@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { importMetaField, namedImportsOnly } from './host.mjs';
+import { importMetaField, moduleLocationValue, namedImportsOnly } from './host.mjs';
 import { isCompiledPackageFile, setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits } from './source-edits.mjs';
 import { allowlistedPackages, insideDirectory, splitPackage } from './package-resolution.mjs';
@@ -57,21 +57,36 @@ function resolveSpecifiers(requests, fail) {
   }
 }
 
-// Only erase a local binding if all uses are calls we can resolve here.
-// Track symbols so another scope can freely reuse the same name.
-function resolverBinding(statement) {
+// Keep location fields as ordinary string constants. Only erase a resolver
+// binding when all uses are calls, typeof checks or further local aliases.
+function metaBinding(statement, checker, isResolver) {
   const list = statement.declarationList;
   if (!(list.flags & ts.NodeFlags.Const) || list.flags & ts.NodeFlags.Using || list.declarations.length !== 1 || statement.modifiers?.length) return;
   const { name, initializer } = list.declarations[0];
   if (!initializer) return;
   const value = ts.skipParentheses(initializer);
-  if (ts.isIdentifier(name) && importMetaField(value) === 'resolve') return name;
-  if (ts.isMetaProperty(value) && value.keywordToken === K.ImportKeyword
-      && ts.isObjectBindingPattern(name) && name.elements.length === 1) {
-    const [field] = name.elements;
-    if (!field.initializer && !field.dotDotDotToken && ts.isIdentifier(field.name)
-        && (field.propertyName ?? field.name).text === 'resolve') return field.name;
+  if (ts.isIdentifier(name) && isResolver(value)) return { aliases: [name], text: ';' };
+  function location(id, key, type = 'string') {
+    const path = moduleLocationValue(statement.getSourceFile().fileName, key);
+    return `const ${id.getText()}: ${type} = ${JSON.stringify(path)};`;
   }
+  if (ts.isIdentifier(name)) {
+    const direct = importMetaField(value);
+    if (direct) return { aliases: [], text: location(name, direct, list.declarations[0].type?.getText()) };
+    return;
+  }
+  if (!ts.isMetaProperty(value) || value.keywordToken !== K.ImportKeyword || !ts.isObjectBindingPattern(name)) return;
+  const aliases = [];
+  const fields = [];
+  for (const field of name.elements) {
+    if (field.initializer || field.dotDotDotToken || !ts.isIdentifier(field.name)) return;
+    const property = field.propertyName ?? field.name;
+    const key = ts.isComputedPropertyName(property) ? modulePropertyKey(checker, property.expression) : property.text;
+    if (key === 'resolve') aliases.push(field.name);
+    else if (['url', 'dirname', 'filename'].includes(key)) fields.push(location(field.name, key));
+    else return;
+  }
+  return { aliases, text: fields.join(' ') || ';' };
 }
 
 function importChoices(checker, argument) {
@@ -138,13 +153,14 @@ export function linkConstantImports(program, host, fail) {
       // Find aliases before rewriting calls. In particular, erasing a binding
       // must not let an earlier reference silently select an outer binding.
       const resolvers = new Map();
+      const metaStatements = new Set();
       (function collect(node) {
         if (ts.isVariableStatement(node)) {
-          const name = resolverBinding(node);
-          const symbol = name && checker.getSymbolAtLocation(name);
-          if (symbol) {
-            resolvers.set(symbol, node);
-            edits.push({ start: node.getStart(file), end: node.end, text: ';' });
+          const binding = metaBinding(node, checker, isResolver);
+          if (binding) {
+            for (const alias of binding.aliases) resolvers.set(checker.getSymbolAtLocation(alias), node);
+            metaStatements.add(node);
+            edits.push({ start: node.getStart(file), end: node.end, text: binding.text });
             return;
           }
         }
@@ -159,7 +175,7 @@ export function linkConstantImports(program, host, fail) {
         return Boolean(statement);
       }
       (function scan(node) {
-        if (resolvers.size && ts.isVariableStatement(node) && resolverBinding(node)) return;
+        if (metaStatements.has(node)) return;
         if (resolvers.size && ts.isIdentifier(node)) {
           const symbol = ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
             : ts.isExportSpecifier(node.parent) ? checker.getExportSpecifierLocalTargetSymbol(node.parent)

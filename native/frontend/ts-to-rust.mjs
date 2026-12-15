@@ -18447,17 +18447,34 @@ function resolveSpecifiers(requests, fail3) {
     });
   }
 }
-function resolverBinding(statement) {
+function metaBinding(statement, checker, isResolver) {
   const list = statement.declarationList;
   if (!(list.flags & typescript_default.NodeFlags.Const) || list.flags & typescript_default.NodeFlags.Using || list.declarations.length !== 1 || statement.modifiers?.length) return;
   const { name, initializer } = list.declarations[0];
   if (!initializer) return;
   const value = typescript_default.skipParentheses(initializer);
-  if (typescript_default.isIdentifier(name) && importMetaField(value) === "resolve") return name;
-  if (typescript_default.isMetaProperty(value) && value.keywordToken === K6.ImportKeyword && typescript_default.isObjectBindingPattern(name) && name.elements.length === 1) {
-    const [field] = name.elements;
-    if (!field.initializer && !field.dotDotDotToken && typescript_default.isIdentifier(field.name) && (field.propertyName ?? field.name).text === "resolve") return field.name;
+  if (typescript_default.isIdentifier(name) && isResolver(value)) return { aliases: [name], text: ";" };
+  function location(id, key, type = "string") {
+    const path = moduleLocationValue(statement.getSourceFile().fileName, key);
+    return `const ${id.getText()}: ${type} = ${JSON.stringify(path)};`;
   }
+  if (typescript_default.isIdentifier(name)) {
+    const direct = importMetaField(value);
+    if (direct) return { aliases: [], text: location(name, direct, list.declarations[0].type?.getText()) };
+    return;
+  }
+  if (!typescript_default.isMetaProperty(value) || value.keywordToken !== K6.ImportKeyword || !typescript_default.isObjectBindingPattern(name)) return;
+  const aliases = [];
+  const fields = [];
+  for (const field of name.elements) {
+    if (field.initializer || field.dotDotDotToken || !typescript_default.isIdentifier(field.name)) return;
+    const property2 = field.propertyName ?? field.name;
+    const key = typescript_default.isComputedPropertyName(property2) ? modulePropertyKey(checker, property2.expression) : property2.text;
+    if (key === "resolve") aliases.push(field.name);
+    else if (["url", "dirname", "filename"].includes(key)) fields.push(location(field.name, key));
+    else return;
+  }
+  return { aliases, text: fields.join(" ") || ";" };
 }
 function importChoices(checker, argument) {
   const type = checker.getTypeAtLocation(argument);
@@ -18522,20 +18539,21 @@ function linkConstantImports(program, host, fail3) {
       const strings = /* @__PURE__ */ new Map();
       const paths = /* @__PURE__ */ new Set();
       const resolvers = /* @__PURE__ */ new Map();
+      const metaStatements = /* @__PURE__ */ new Set();
       (function collect(node) {
         if (typescript_default.isVariableStatement(node)) {
-          const name = resolverBinding(node);
-          const symbol = name && checker.getSymbolAtLocation(name);
-          if (symbol) {
-            resolvers.set(symbol, node);
-            edits.push({ start: node.getStart(file), end: node.end, text: ";" });
+          const binding = metaBinding(node, checker, isResolver);
+          if (binding) {
+            for (const alias of binding.aliases) resolvers.set(checker.getSymbolAtLocation(alias), node);
+            metaStatements.add(node);
+            edits.push({ start: node.getStart(file), end: node.end, text: binding.text });
             return;
           }
         }
         typescript_default.forEachChild(node, collect);
       })(file);
       (function scan(node) {
-        if (resolvers.size && typescript_default.isVariableStatement(node) && resolverBinding(node)) return;
+        if (metaStatements.has(node)) return;
         if (resolvers.size && typescript_default.isIdentifier(node)) {
           const symbol = typescript_default.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent) : typescript_default.isExportSpecifier(node.parent) ? checker.getExportSpecifierLocalTargetSymbol(node.parent) : checker.getSymbolAtLocation(node);
           if (resolvers.has(symbol)) fail3(node, "import.meta.resolve alias cannot escape its local calls");
