@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.83
+
+- Keep URLSearchParams iterators live across suspension, early exits and exhaustion (1238c93)
+
+Built from main commit 1238c9350805867425be9afeec71b2c7415f9f5c.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
