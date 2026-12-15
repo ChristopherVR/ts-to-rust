@@ -1732,9 +1732,11 @@ impl Emitter<'_> {
         let Some((input @ Expr::Variable { name }, index, true)) = indexed(expr) else {
             return Ok(None);
         };
-        if scope
-            .get(name)
-            .is_none_or(|local| local.ty != Scalar::Bytes)
+        // Small literal indexes already have a direct first/get path.
+        if literal(index).is_some_and(|n| u16::try_from(n).is_ok())
+            || scope
+                .get(name)
+                .is_none_or(|local| local.ty != Scalar::Bytes)
             || self.int_range(index, scope).is_none()
         {
             return Ok(None);
