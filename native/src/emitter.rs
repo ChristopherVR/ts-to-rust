@@ -84,6 +84,8 @@ impl Rendered {
 #[derive(Clone, Default)]
 struct Scopes {
     frames: Vec<HashMap<String, (Local, String)>>,
+    /// Emitted names of borrowed UTF-16 slices in enclosing split loops.
+    text_slices: Vec<String>,
     /// Number locals held as Rust integers, per frame (see `integers`).
     ints: Vec<HashMap<String, integers::IntLocal>>,
 }
@@ -190,8 +192,9 @@ pub(crate) struct Emitter<'m> {
     lent_text: HashSet<(&'m str, usize)>,
     /// Closures (by address) whose bodies can fail.
     fallible_closures: HashSet<usize>,
-    /// Locals an assignment used as a value assigns (by IR name).
-    value_assigned: HashSet<String>,
+    storage: crate::effects::Storage<'m>,
+    /// Bound the stack space we reserve for fixed arrays in each function.
+    stack_remaining: std::cell::Cell<usize>,
     /// Function-valued locals in scope, by emitted name.
     function_locals: RefCell<HashMap<String, FunctionLocal>>,
     /// Per enclosing closure, innermost last: the locals it captures (it cannot move them).
@@ -455,7 +458,8 @@ impl<'m> Emitter<'m> {
             fallible,
             data_view,
             throws,
-            value_assigned: crate::effects::value_assigned_names(module),
+            storage: crate::effects::storage(module),
+            stack_remaining: std::cell::Cell::new(0),
             data_view_helper: std::cell::OnceCell::new(),
             current_fallible: std::cell::Cell::new(false),
             decode_helper: std::cell::OnceCell::new(),
@@ -1075,6 +1079,17 @@ impl<'m> Emitter<'m> {
                 value,
             } => {
                 let emitted = &self.emitted_globals[name.as_str()];
+                if !*exported
+                    && !self.reexported_constants.contains(name.as_str())
+                    && let Some((array, init)) = self.fixed_array(name, *ty, value, false)
+                {
+                    writeln!(
+                        self.output.borrow_mut(),
+                        "\nstatic {emitted}: {array} = {init};"
+                    )
+                    .expect("writing to a String cannot fail");
+                    return Ok(());
+                }
                 if let (Scalar::Text, Expr::TextLiteral { units }) = (*ty, value) {
                     writeln!(
                         self.output.borrow_mut(),
@@ -1231,6 +1246,7 @@ impl<'m> Emitter<'m> {
                 let used = crate::effects::used_names(body);
                 let function_uses = crate::effects::function_value_uses(body);
                 self.declares.set(false);
+                self.stack_remaining.set(4096);
                 for (index, parameter) in params.iter().enumerate() {
                     let lent = self.lent_text.contains(&(name.as_str(), index));
                     let borrowed = (parameter.ty.is_composite() || parameter.ty.is_class())
@@ -1648,6 +1664,13 @@ impl<'m> Emitter<'m> {
     ) -> Result<()> {
         let mut index = 0;
         while index < items.len() {
+            if index > 0
+                && matches!(&items[index], Stmt::For { .. })
+                && self.integer_sum(&items[index - 1], &items[index], scope, depth)?
+            {
+                index += 1;
+                continue;
+            }
             if let Stmt::Let {
                 name,
                 ty,
@@ -2042,14 +2065,22 @@ impl<'m> Emitter<'m> {
                         "an array local must own a fresh array; aliasing is unsupported",
                     );
                 }
-                let expr = if data {
-                    self.owned_value(value, scope)?
-                } else if !unread && matches!(*ty, Scalar::Bytes | Scalar::DataView) {
-                    self.local_byte_view(value, scope, depth)?
+                let fixed = (!unread)
+                    .then(|| self.fixed_array(name, *ty, value, true))
+                    .flatten();
+                let (declaration, expr) = if let Some(array) = fixed {
+                    array
                 } else {
-                    self.expression(value, scope)?
-                }
-                .expect(*ty, "local initializer")?;
+                    let expr = if data {
+                        self.owned_value(value, scope)?
+                    } else if !unread && matches!(*ty, Scalar::Bytes | Scalar::DataView) {
+                        self.local_byte_view(value, scope, depth)?
+                    } else {
+                        self.expression(value, scope)?
+                    }
+                    .expect(*ty, "local initializer")?;
+                    (ty.to_string(), expr)
+                };
                 self.bind_local(
                     scope,
                     name,
@@ -2068,7 +2099,7 @@ impl<'m> Emitter<'m> {
                     return Ok(());
                 }
                 let qualifier = if *mutable { "mut " } else { "" };
-                let value_assigned = self.value_assigned.contains(name.as_str());
+                let value_assigned = self.storage.value_assigned.contains(name.as_str());
                 // Keep the initializer's effects even when the next statement discards its value.
                 let overwritten = matches!(next, Some(Stmt::Assign { name: target, op: Assign::Set, value })
                     if target == name && !crate::effects::expression_reads(value).contains_key(name.as_str()));
@@ -2088,7 +2119,7 @@ impl<'m> Emitter<'m> {
                 };
                 self.line(
                     depth,
-                    &format!("{allow}let {qualifier}{name}: {ty} = {expr};"),
+                    &format!("{allow}let {qualifier}{name}: {declaration} = {expr};"),
                 );
             }
             Stmt::Assign { name, op, value } => {
@@ -2159,6 +2190,18 @@ impl<'m> Emitter<'m> {
                 if let Some(binary) = op.binary().filter(|binary| binary.is_bitwise()) {
                     let call = self.integer_call(binary, name, &expr);
                     self.line(depth, &format!("{name} = {call};"));
+                } else if let Some(binary) = op.binary()
+                    && let Expr::Binary {
+                        op: inner, left, ..
+                    } = integers::strip(value)
+                    && binary == *inner
+                    && matches!(integers::strip(left), Expr::Variable { name } if name == local_name)
+                {
+                    // The repeated operand in x += x + y is intentional.
+                    self.line(
+                        depth,
+                        &format!("{name} {op} ::core::convert::identity({expr});"),
+                    );
                 } else if *op == Assign::Set
                     && matches!(value, Expr::Undefined { .. })
                     && !self.late_locals.borrow().contains(local_name)
@@ -2458,90 +2501,123 @@ impl<'m> Emitter<'m> {
                 body,
                 labels,
             } => {
-                let (element, items, taken) = match self.expression_type(input, scope)? {
-                    Scalar::Bytes => (
-                        Scalar::F64,
-                        format!(
-                            "{}.iter().copied().map(::core::primitive::f64::from)",
-                            self.render_expression(input, scope, true)?
-                                .expect(Scalar::Bytes, "iterated bytes")?
-                        ),
-                        false,
-                    ),
-                    ty if ty
-                        .typed()
-                        .is_some_and(|kind| kind != crate::types::Typed::View) =>
-                    {
-                        (
+                // A one-code-unit split yields subslices, including empty leading
+                // and trailing ones. Borrow them only while the source is stable.
+                let split = if !*mutable
+                    && let Expr::TextOp {
+                        op: crate::ir::TextOp::Split,
+                        input: text,
+                        args,
+                    } = input
+                    && let [Expr::TextLiteral { units }] = args.as_slice()
+                    && let [unit] = units.as_slice()
+                    && let Expr::Variable { name: source } = &**text
+                    && scope
+                        .get(source)
+                        .is_some_and(|local| local.ty == Scalar::Text && !local.mutable)
+                    && !crate::effects::assigned_names(body).contains(source.as_str())
+                    && crate::effects::only_text_views(body, name)
+                {
+                    Some(format!(
+                        "{}.split(|&unit| unit == {unit})",
+                        self.text_view(text, scope)?
+                    ))
+                } else {
+                    None
+                };
+                let slice = split.is_some();
+                let (element, items, taken) = if let Some(items) = split {
+                    (Scalar::Text, items, false)
+                } else {
+                    match self.expression_type(input, scope)? {
+                        Scalar::Bytes => (
                             Scalar::F64,
                             format!(
-                                "{}.iter().copied(){}",
-                                self.array_view(input, scope)?,
-                                number_map(ty)
+                                "{}.iter().copied().map(::core::primitive::f64::from)",
+                                self.render_expression(input, scope, true)?
+                                    .expect(Scalar::Bytes, "iterated bytes")?
                             ),
                             false,
-                        )
-                    }
-                    ty if !*mutable
-                        && let Expr::RegexCall {
-                            op: RegexOp::MatchAll,
-                            regex,
-                            input: searched,
-                            args,
-                        } = input
-                        && args.is_empty()
-                        && *regex < self.regexes.len()
-                        && moves::only_match_reads(body, name) =>
-                    {
-                        // Matches only read are found one at a time, borrowing the string.
-                        self.used_regexes.borrow_mut().insert(*regex);
-                        let searched = self.text_view(searched, scope)?;
-                        for statement in moves::copied_captures(body, name) {
-                            let buffer =
-                                format!("__tsr_capture_{}", self.capture_buffers.borrow().len());
-                            self.line(
+                        ),
+                        ty if ty
+                            .typed()
+                            .is_some_and(|kind| kind != crate::types::Typed::View) =>
+                        {
+                            (
+                                Scalar::F64,
+                                format!(
+                                    "{}.iter().copied(){}",
+                                    self.array_view(input, scope)?,
+                                    number_map(ty)
+                                ),
+                                false,
+                            )
+                        }
+                        ty if !*mutable
+                            && let Expr::RegexCall {
+                                op: RegexOp::MatchAll,
+                                regex,
+                                input: searched,
+                                args,
+                            } = input
+                            && args.is_empty()
+                            && *regex < self.regexes.len()
+                            && moves::only_match_reads(body, name) =>
+                        {
+                            // Matches only read are found one at a time, borrowing the string.
+                            self.used_regexes.borrow_mut().insert(*regex);
+                            let searched = self.text_view(searched, scope)?;
+                            for statement in moves::copied_captures(body, name) {
+                                let buffer = format!(
+                                    "__tsr_capture_{}",
+                                    self.capture_buffers.borrow().len()
+                                );
+                                self.line(
                                 depth,
                                 &format!("let mut {buffer}: ::std::vec::Vec<u16> = ::std::vec::Vec::new();"),
                             );
-                            self.capture_buffers
-                                .borrow_mut()
-                                .push((statement as *const Stmt as usize, buffer));
+                                self.capture_buffers
+                                    .borrow_mut()
+                                    .push((statement as *const Stmt as usize, buffer));
+                            }
+                            let element = ty.element().expect("matchAll gives an array");
+                            (
+                                element,
+                                format!(
+                                    "self::__tsr_regex::matches(&__TSR_REGEX_{regex}, {searched})"
+                                ),
+                                false,
+                            )
                         }
-                        let element = ty.element().expect("matchAll gives an array");
-                        (
-                            element,
-                            format!("self::__tsr_regex::matches(&__TSR_REGEX_{regex}, {searched})"),
-                            false,
-                        )
-                    }
-                    ty if !*mutable
-                        && ty.element().is_some_and(Scalar::is_owned)
-                        && self.takes_elements(input, name, body) =>
-                    {
-                        // A fresh array's elements are taken out of it, for the body to keep.
-                        let items = self
-                            .expression(input, scope)?
-                            .expect(ty, "iterated array")?;
-                        let element = ty.element().expect("checked element");
-                        (element, format!("({items}).into_iter()"), true)
-                    }
-                    ty => {
-                        let Some(element) = ty.element() else {
-                            return invalid("for...of requires an array or a Uint8Array");
-                        };
-                        // An immutable string element is borrowed from the array; uses clone it.
-                        let adapter = if !element.is_owned() {
-                            ".copied()"
-                        } else if *mutable {
-                            ".cloned()"
-                        } else {
-                            ""
-                        };
-                        (
-                            element,
-                            format!("{}.iter(){adapter}", self.array_view(input, scope)?),
-                            false,
-                        )
+                        ty if !*mutable
+                            && ty.element().is_some_and(Scalar::is_owned)
+                            && self.takes_elements(input, name, body) =>
+                        {
+                            // A fresh array's elements are taken out of it, for the body to keep.
+                            let items = self
+                                .expression(input, scope)?
+                                .expect(ty, "iterated array")?;
+                            let element = ty.element().expect("checked element");
+                            (element, format!("({items}).into_iter()"), true)
+                        }
+                        ty => {
+                            let Some(element) = ty.element() else {
+                                return invalid("for...of requires an array or a Uint8Array");
+                            };
+                            // An immutable string element is borrowed from the array; uses clone it.
+                            let adapter = if !element.is_owned() {
+                                ".copied()"
+                            } else if *mutable {
+                                ".cloned()"
+                            } else {
+                                ""
+                            };
+                            (
+                                element,
+                                format!("{}.iter(){adapter}", self.array_view(input, scope)?),
+                                false,
+                            )
+                        }
                     }
                 };
                 scope.enter();
@@ -2558,6 +2634,9 @@ impl<'m> Emitter<'m> {
                     let qualifier = if *mutable { "mut " } else { "" };
                     let source = name;
                     let name = self.emitted_name(name, scope).to_owned();
+                    if slice {
+                        scope.text_slices.push(name.clone());
+                    }
                     if taken && let Some(last) = moves::last_use(body, source) {
                         self.moving
                             .borrow_mut()
@@ -2568,6 +2647,9 @@ impl<'m> Emitter<'m> {
                     self.loop_body(header, depth, Loop::Plain, labels, || {
                         self.block(body, scope, result, depth, Loop::Plain)
                     })?;
+                    if slice {
+                        scope.text_slices.pop();
+                    }
                     self.line(depth, "}");
                     Ok(())
                 })();
@@ -2625,7 +2707,12 @@ impl<'m> Emitter<'m> {
                 let emitted = self.emitted_name(name, scope).to_owned();
                 self.declared.borrow_mut().insert(emitted.clone());
                 self.declares.set(true);
-                self.line(depth, &format!("let mut {emitted}: {ty};"));
+                if let Some(local) = self.planned_int(node) {
+                    scope.mark_int(name, local);
+                    self.line(depth, &format!("let mut {emitted}: {};", local.rust()));
+                } else {
+                    self.line(depth, &format!("let mut {emitted}: {ty};"));
+                }
             }
             Stmt::TypedSet {
                 name,
@@ -2729,6 +2816,15 @@ impl<'m> Emitter<'m> {
                 else {
                     return invalid("set requires a typed array");
                 };
+                // Two distinct local slices are already disjoint. Keep snapshot
+                // semantics for overlapping windows and effectful offsets.
+                let borrow = matches!(source, Expr::Variable { name: input }
+                    if input != name && scope.get(input).is_some_and(|local| local.ty == ty
+                        || (local.ty == Scalar::Bytes && kind == crate::types::Typed::U8)))
+                    && matches!(
+                        offset,
+                        None | Some(Expr::Literal { .. } | Expr::Variable { .. })
+                    );
                 let source = self.typed_set_source(kind, ty, source, scope)?;
                 let offset = match offset {
                     Some(offset) => self
@@ -2739,12 +2835,13 @@ impl<'m> Emitter<'m> {
                 let source_name = self.fresh_local_name("__tsr_source", scope);
                 let offset_name = self.fresh_local_name("__tsr_offset", scope);
                 self.require_helpers(&["typed_copy"]);
+                let (clone, reference) = if borrow { ("", "") } else { (".to_vec()", "&") };
                 let call = self.typed_copy_result(format!(
-                    "self::{}::copy(&mut {emitted}[..], &{source_name}, {offset_name})",
+                    "self::{}::copy(&mut {emitted}[..], {reference}{source_name}, {offset_name})",
                     self.typed_module()
                 ))?;
                 self.line(depth, &format!(
-                    "{{ let {source_name} = {source}.to_vec(); let {offset_name} = {offset}; {call}; }}"
+                    "{{ let {source_name} = {source}{clone}; let {offset_name} = {offset}; {call}; }}"
                 ));
             }
             Stmt::HostUpdate { op, name, args } => {
@@ -5941,6 +6038,14 @@ impl<'m> Emitter<'m> {
     }
 
     fn text_view(&self, expression: &Expr, scope: &Scopes) -> Result<String> {
+        // Constants folded across modules may be wrapped in a group.
+        let expression = integers::strip(expression);
+        if let Expr::Variable { name } = expression
+            && let Some(emitted) = scope.emitted(name)
+            && scope.text_slices.iter().any(|slice| slice == emitted)
+        {
+            return Ok(emitted.to_owned());
+        }
         if let Expr::TextLiteral { units } = expression {
             return Ok(format!("{units:?}.as_slice()"));
         }

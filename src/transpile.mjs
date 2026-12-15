@@ -17,6 +17,7 @@ import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './ge
 import { createDynamic, DYN } from './dynamic.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
+import { optimizeNumericLoops } from './numeric-loops.mjs';
 
 const K = ts.SyntaxKind;
 const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic or used as values. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
@@ -20526,6 +20527,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     .some(match => sharedCollectionByName.has(match[1]))) {
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);
   }
+  optimizeNumericLoops(ir);
   if (!sharedRecords.size) return ir;
   // Values of shared records are objects of their synthetic classes.
   if (interopIr && sharedRecords.size && [...JSON.stringify(interopIr).matchAll(/record<([A-Za-z0-9]+)>|"name":"([A-Za-z0-9]+)"/gu)]

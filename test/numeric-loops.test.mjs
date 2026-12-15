@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { compareStrings, success, workspace } from './support/compare.mjs';
+
+const loops = readFileSync(new URL('../scripts/bench/loops.ts', import.meta.url), 'utf8');
+
+test('integer reductions, hashes and split iterators match Node on short and long inputs', async t => {
+  await compareStrings(t, loops + `
+function bytes(data: Uint8Array): string {
+  return [byteSum(data), squareSum(data), differences(data), highBytes(data),
+    histogram(data), hash(data), rolling(data)].join(',');
+}
+function lines(text: string): string {
+  let out = '';
+  for (const line of text.split('\\n')) {
+    out += String(line.length) + '/' + String(line.charCodeAt(0)) + ',';
+  }
+  return out + ':' + lineCount(text) + ':' + textHash(text) + ':' + lineStarts(text);
+}
+export function measure(): string {
+  const full = new Uint8Array(70000).fill(255);
+  return bytes(new Uint8Array(0)) + '|' + bytes(new Uint8Array([2, 255, 128, 0, 3, 129]))
+    + '|' + bytes(full) + '|' + lines('') + '|' + lines('\\n<文\\n\\n😀\\ud800\\n<\\n');
+}
+`, ['measure']);
+});
+
+test('counted loops preserve effects, rounding, missing characters and split snapshots', async t => {
+  await compareStrings(t, `
+function selected(text: string): string {
+  let total = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    total += code * code;
+  }
+  let missing = 0;
+  for (let i = 0; i < text.length; i++) missing += text.charCodeAt(i + 1);
+  let skipped = 0;
+  for (let i = 0; i < text.length; i++) {
+    i++;
+    skipped += text.charCodeAt(i);
+  }
+  let snapshot = text;
+  let size = 0;
+  for (const line of snapshot.split(',')) {
+    snapshot = 'z';
+    size += line.length;
+  }
+  let shortened = text;
+  let tail = 0;
+  for (let i = 0; i < shortened.length; i++) {
+    shortened = '';
+    tail += shortened.charCodeAt(i);
+  }
+  return [total, missing, skipped, size, tail].join(',') + snapshot;
+}
+function totals(data: Uint8Array): string {
+  let rounded = 0;
+  for (let i = 0; i < data.length; i++) rounded += data[i]! === 0 ? 1 : 9007199254740992;
+  let previous = 0;
+  for (let i = 0; i < data.length; i++) previous += previous + data[i]!;
+  let calls = 0;
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) sum += data[calls++]!;
+  let half = 0.5;
+  for (let i = 0; i < data.length; i++) half += data[i]!;
+  return [rounded, previous, calls, sum, half].join(',');
+}
+export function run(): string {
+  return totals(new Uint8Array([1, 0, 0, 0, 0])) + '/' + selected(',a,,b,c') + '/' + selected('');
+}
+`, ['run']);
+});
+
+test('module arrays keep state on early reads, partial fills, shared and reentrant uses', async t => {
+  await compareStrings(t, `
+const early = new Uint32Array(4);
+const partial = new Uint32Array(4);
+const shared = new Uint32Array(4);
+const recursive = new Uint32Array(4);
+function restore(n: number): number {
+  for (let i = 0; i < 4; i++) recursive[i] = n + i;
+  if (n > 1) restore(n - 1);
+  return recursive[0]!;
+}
+function observe(): number { return shared[3]!; }
+export function run(): string {
+  for (let i = 0; i < 4; i++) early[i] = early[i]! + i + 1;
+  for (let i = 0; i < 3; i++) partial[i] = i;
+  partial[3] = partial[3]! + 1;
+  for (let i = 0; i < 4; i++) shared[i] = i + 4;
+  return [early[1]!, partial[3]!, observe(), restore(3)].join(',');
+}
+`, ['run', 'run', 'run']);
+});
+
+test('bit helpers evaluate their arguments once and fixed tables keep integer conversions', async t => {
+  await compareStrings(t, `
+const table = new Uint32Array([4294967296, -1, 2147483648, 7]);
+function rotate(x: number, n: number): number { return (x << n) | (x >>> (32 - n)); }
+function mix(x: number, y: number): number { return (y + x + y) | 0; }
+function read(i: number): number { return table[i]!; }
+export function run(): string {
+  let n = 0;
+  const first = mix(n++, n++);
+  const second = rotate(read(n++), 3);
+  let i = 0;
+  const next = () => ++i;
+  const result = mix(next(), next());
+  return [first, second, n, result, i, read(0), read(1), read(2)].join(',');
+}
+`, ['run']);
+});
+
+test('private scratch arrays, integer sums and literal lookups avoid shared cells and temporary vectors', t => {
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', loops + `
+import { alphabet } from './chars';
+const scratch = new Uint32Array(8);
+const table = new Uint32Array([1, 3, 5, 7]);
+function turn(x: number, n: number): number { return (x >>> n) | (x << (32 - n)); }
+export function encode(seed: number): string {
+  for (let i = 0; i < 4; i++) scratch[i] = seed + table[i]!;
+  for (let i = 4; i < 8; i++) scratch[i] = turn(scratch[i - 4]!, 1);
+  let text = '';
+  for (let i = 0; i < 8; i++) text += alphabet[scratch[i]! & 3]!;
+  return text;
+}
+`);
+  write('chars.ts', "export const alphabet = 'abcd';");
+  success(compile());
+  const rust = read('generated.rs');
+  assert.match(rust, /let mut scratch: \[u32; 8\]/u);
+  assert.match(rust, /static TABLE: \[u32; 4\]/u);
+  assert.match(rust, /text\.push\(/u);
+  assert.match(rust, /\.sum::<u32>\(\)/u);
+  assert.match(rust, /\.split\(\|&unit\|/u);
+  assert.doesNotMatch(rust, /fn turn\(|::char_code_at\(|::int32_value\(/u);
+  success(compile(['--target', 'browser']));
+});

@@ -15,8 +15,10 @@
 //! Anything not proved stays `f64`, so the output is bit-for-bit what JavaScript computes.
 
 use super::{Emitter, Result, Scopes, UNWRAP_MESSAGE, invalid};
-use crate::ir::{Assign, Binary, Expr, Extremum, Scalar, Stmt, Unary};
+use crate::ir::{Assign, Binary, Expr, Extremum, Math, MathCall, Scalar, Stmt, Unary};
 use std::collections::{HashMap, HashSet};
+
+mod loops;
 
 /// Doubles represent every integer of magnitude at most 2^53 exactly.
 const SAFE: i128 = 1 << 53;
@@ -114,6 +116,12 @@ pub(super) struct IntLocal {
     range: Range,
 }
 
+impl IntLocal {
+    pub(super) fn rust(self) -> &'static str {
+        self.ty.rust()
+    }
+}
+
 /// Whether an expression is an integer, and in which range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Eval {
@@ -126,11 +134,14 @@ enum Eval {
 /// What ranges names and typed arrays have.
 trait Env {
     fn local(&self, name: &str) -> Eval;
+    fn in_bounds(&self, _expr: &Expr) -> bool {
+        false
+    }
     /// The values the elements of the typed array `input` can take.
     fn elements(&self, input: &Expr) -> Range;
 }
 
-fn strip(mut expr: &Expr) -> &Expr {
+pub(super) fn strip(mut expr: &Expr) -> &Expr {
     while let Expr::Group { value } = expr {
         expr = value;
     }
@@ -183,7 +194,11 @@ fn element_read(expr: &Expr) -> Option<(&Expr, &Expr, bool)> {
     let Expr::Unwrap { value } = strip(expr) else {
         return None;
     };
-    match &**value {
+    indexed(value)
+}
+
+fn indexed(value: &Expr) -> Option<(&Expr, &Expr, bool)> {
+    match value {
         Expr::TypedAt {
             input,
             index,
@@ -196,6 +211,21 @@ fn element_read(expr: &Expr) -> Option<(&Expr, &Expr, bool)> {
         } if matches!(&**input, Expr::Variable { .. }) => Some((input, index, true)),
         _ => None,
     }
+}
+
+/// Dividing an exact integer by a power of two is exact in binary64. An arithmetic
+/// right shift rounds down, including for negative values.
+fn floor_shift(value: &Expr) -> Option<(&Expr, u32)> {
+    let Expr::Binary {
+        op: Binary::Div,
+        left,
+        right,
+    } = strip(value)
+    else {
+        return None;
+    };
+    let n = u64::try_from(literal(right)?).ok()?;
+    (n > 1 && n.is_power_of_two()).then(|| (&**left, n.trailing_zeros()))
 }
 
 fn combine(left: Eval, right: Eval, op: impl FnOnce(Range, Range) -> Option<Range>) -> Eval {
@@ -293,7 +323,61 @@ fn range(expr: &Expr, env: &dyn Env) -> Eval {
         return Eval::Int(if bytes { BYTE } else { env.elements(input) });
     }
     match strip(expr) {
-        Expr::Variable { name } => env.local(name),
+        Expr::Variable { name } | Expr::Move { name } => env.local(name),
+        expr @ Expr::TextCharCodeAt { .. } if env.in_bounds(expr) => {
+            Eval::Int(Range { lo: 0, hi: 65535 })
+        }
+        Expr::DataViewRead {
+            width: 1 | 2 | 4,
+            signed,
+            float: false,
+            bigint: false,
+            ..
+        } => Eval::Int(if *signed { INT32 } else { UINT32 }),
+        Expr::MathCall {
+            name: MathCall::Imul,
+            args,
+        } if args.len() == 2 => Eval::Int(INT32),
+        Expr::Math {
+            name: Math::Clz32, ..
+        } => Eval::Int(Range { lo: 0, hi: 32 }),
+        Expr::Math {
+            name: Math::Abs,
+            value,
+        } => match range(value, env) {
+            Eval::Int(r) => Eval::Int(Range {
+                lo: 0,
+                hi: r.lo.abs().max(r.hi.abs()),
+            }),
+            other => other,
+        },
+        Expr::Math {
+            name: Math::Floor,
+            value,
+        } => {
+            let Some((input, shift)) = floor_shift(value) else {
+                return Eval::Not;
+            };
+            match range(input, env) {
+                Eval::Int(r) => Eval::Int(Range {
+                    lo: r.lo >> shift,
+                    hi: r.hi >> shift,
+                }),
+                other => other,
+            }
+        }
+        Expr::ByteFallback { left, right } => {
+            let (Some((input, index, bytes)), Some(default)) = (indexed(left), literal(right))
+            else {
+                return Eval::Not;
+            };
+            let elements = if bytes { BYTE } else { env.elements(input) };
+            Eval::Int(if env.in_bounds(index) {
+                elements
+            } else {
+                elements.join(Range::point(default))
+            })
+        }
         Expr::Unary {
             op: Unary::BitNot,
             value,
@@ -320,17 +404,17 @@ fn range(expr: &Expr, env: &dyn Env) -> Eval {
                         i128::from(a.hi) - i128::from(b.lo),
                     )
                 }),
-                // Non-negative factors: never `-0`. A literal zero factor is left to `f64`.
+                // A negative factor times zero would lose the sign of -0.
                 Binary::Mul if literal(left) != Some(0) && literal(right) != Some(0) => {
                     combine(a, b, |a, b| {
-                        (a.lo >= 0 && b.lo >= 0)
-                            .then(|| {
-                                Range::checked(
-                                    i128::from(a.lo) * i128::from(b.lo),
-                                    i128::from(a.hi) * i128::from(b.hi),
-                                )
-                            })
-                            .flatten()
+                        let zero = |r: Range| r.lo <= 0 && r.hi >= 0;
+                        if (a.lo < 0 && zero(b)) || (b.lo < 0 && zero(a)) {
+                            return None;
+                        }
+                        let products = [a.lo, a.hi]
+                            .map(|x| [b.lo, b.hi].map(|y| i128::from(x) * i128::from(y)));
+                        let values = products.into_iter().flatten();
+                        Range::checked(values.clone().min()?, values.max()?)
                     })
                 }
                 // A non-negative dividend and a divisor of at least 2: `%` of integers is exact.
@@ -422,6 +506,8 @@ fn resolve(visible: &[(&str, Binding)], name: &str) -> Option<Binding> {
 
 #[derive(Default)]
 struct Collected<'a> {
+    /// Addresses of charCodeAt calls and array subscripts proved in bounds.
+    bounded_reads: HashSet<usize>,
     /// Every binding of the body: its name, and whether it is a number `let`.
     bindings: HashMap<Binding, (&'a str, bool)>,
     /// Writes to bindings, with the bindings their values can read.
@@ -434,9 +520,6 @@ struct Collected<'a> {
     frames: Vec<Visible<'a>>,
     /// Updates of `while` counters found before their loop body is walked, by address.
     pending: HashMap<usize, (&'a str, Write<'a>)>,
-    /// For the function body and each closure body being walked, innermost last: the names
-    /// used inside closures nested in it. A binding of such a name is shared with a closure.
-    nested: Vec<HashSet<&'a str>>,
 }
 
 impl<'a> Collected<'a> {
@@ -452,11 +535,7 @@ impl<'a> Collected<'a> {
     }
 
     fn bind(&mut self, name: &'a str, binding: Binding, number: bool) {
-        let shared = self
-            .nested
-            .last()
-            .is_some_and(|nested| nested.contains(name));
-        self.bindings.insert(binding, (name, number && !shared));
+        self.bindings.insert(binding, (name, number));
         if self.frames.is_empty() {
             self.frames.push(Vec::new());
         }
@@ -482,7 +561,7 @@ impl<'a> Collected<'a> {
     }
 
     fn expression(&mut self, expr: &'a Expr) {
-        self.changed(crate::effects::expression_assigned(expr));
+        self.changed(crate::effects::expression_opaque(expr));
         // The own locals of a closure or callback are planned too, in its scope.
         for (params, body) in crate::effects::expression_bodies(expr) {
             self.nested_body(&params, body);
@@ -498,9 +577,7 @@ impl<'a> Collected<'a> {
                 false,
             );
         }
-        self.nested.push(crate::effects::nested_names(body));
         self.block(body);
-        self.nested.pop();
         self.frames.pop();
     }
 
@@ -547,7 +624,7 @@ impl<'a> Collected<'a> {
                 };
                 self.write(name, write);
             }
-            Stmt::Declare { name, .. } => self.bind(name, address, false),
+            Stmt::Declare { name, ty } => self.bind(name, address, *ty == Scalar::F64),
             Stmt::If { test, yes, no } => {
                 self.expression(test);
                 self.block(yes);
@@ -581,6 +658,7 @@ impl<'a> Collected<'a> {
                 body,
                 ..
             } => {
+                loops::collect_bounded_reads(statement, &mut self.bounded_reads);
                 self.frames.push(Vec::new());
                 self.statements(init);
                 if let Some(test) = test {
@@ -647,6 +725,7 @@ impl<'a> Collected<'a> {
             Stmt::Return { value } | Stmt::Expr { value } => self.expression(value),
             Stmt::ForEach { input, callback } => {
                 self.expression(input);
+                self.changed(crate::effects::used_names(&callback.body));
                 let params: Vec<&str> = [
                     &callback.accumulator,
                     &callback.element,
@@ -667,6 +746,7 @@ impl<'a> Collected<'a> {
             | Stmt::Unreachable => {}
             other => {
                 self.changed(crate::effects::assigned_names(std::slice::from_ref(other)));
+                self.changed(crate::effects::nested_names(std::slice::from_ref(other)));
             }
         }
     }
@@ -747,12 +827,17 @@ enum State {
 }
 
 struct PlanEnv<'p, 'a> {
+    bounded_reads: &'p HashSet<usize>,
     states: &'p HashMap<Binding, State>,
     /// The bindings the evaluated expression can read.
     visible: &'p [(&'a str, Binding)],
 }
 
 impl Env for PlanEnv<'_, '_> {
+    fn in_bounds(&self, expr: &Expr) -> bool {
+        self.bounded_reads
+            .contains(&(std::ptr::from_ref(expr) as usize))
+    }
     fn local(&self, name: &str) -> Eval {
         match resolve(self.visible, name).and_then(|binding| self.states.get(&binding)) {
             Some(State::Known(range, _)) => Eval::Int(*range),
@@ -849,15 +934,13 @@ fn written(write: &Write<'_>, current: Range, env: &dyn Env) -> Eval {
 /// sharing a name with one is left alone, as are locals used inside closures and callbacks.
 #[derive(Default)]
 pub(super) struct Plan {
+    bounded_reads: HashSet<usize>,
     locals: HashMap<Binding, IntLocal>,
     counters: HashSet<usize>,
 }
 
 pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
-    let mut collected = Collected {
-        nested: vec![crate::effects::nested_names(body)],
-        ..Collected::default()
-    };
+    let mut collected = Collected::default();
     collected.block(body);
     let mut states: HashMap<Binding, State> = collected
         .bindings
@@ -891,6 +974,7 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
             let mut out = false;
             for (_, write, visible) in writes.iter().filter(|(target, ..)| *target == binding) {
                 let env = PlanEnv {
+                    bounded_reads: &collected.bounded_reads,
                     states: &states,
                     visible,
                 };
@@ -949,6 +1033,7 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
         })
         .collect();
     Plan {
+        bounded_reads: collected.bounded_reads,
         locals,
         counters: collected.counters,
     }
@@ -1036,6 +1121,13 @@ struct ScopeEnv<'e, 'm> {
 }
 
 impl Env for ScopeEnv<'_, '_> {
+    fn in_bounds(&self, expr: &Expr) -> bool {
+        self.emitter
+            .int_plan
+            .borrow()
+            .bounded_reads
+            .contains(&(std::ptr::from_ref(expr) as usize))
+    }
     fn local(&self, name: &str) -> Eval {
         self.scope
             .int(name)
@@ -1065,6 +1157,77 @@ impl Env for ScopeEnv<'_, '_> {
 }
 
 impl Emitter<'_> {
+    /// Directly indexed integer arrays need no heap allocation or LazyLock. Keep
+    /// exported arrays and any that can escape on the ordinary Vec path.
+    pub(super) fn fixed_array(
+        &self,
+        name: &str,
+        ty: Scalar,
+        expr: &Expr,
+        local: bool,
+    ) -> Option<(String, String)> {
+        use crate::types::Typed;
+        let Expr::TypedNew {
+            ty: actual,
+            length,
+            source,
+            buffer: false,
+            fill: None,
+        } = expr
+        else {
+            return None;
+        };
+        if ty != *actual || self.storage.needs_vec.contains(name) {
+            return None;
+        }
+        let kind = ty.typed()?;
+        let width = match kind {
+            Typed::U8 | Typed::I8 => 1,
+            Typed::U16 | Typed::I16 => 2,
+            Typed::U32 | Typed::I32 => 4,
+            _ => return None,
+        };
+        let (n, init) = match (length.as_deref(), source.as_deref()) {
+            (Some(len), None) => {
+                let n = usize::try_from(literal(len)?).ok()?;
+                (n, format!("[0; {n}]"))
+            }
+            (
+                None,
+                Some(Expr::ArrayLiteral {
+                    ty: Scalar::NumberArray,
+                    items,
+                }),
+            ) => {
+                let values = items
+                    .iter()
+                    .map(|item| {
+                        let n = literal(item)?;
+                        Some(match kind {
+                            Typed::I8 => (n as i8).to_string(),
+                            Typed::U8 => (n as u8).to_string(),
+                            Typed::I16 => (n as i16).to_string(),
+                            Typed::U16 => (n as u16).to_string(),
+                            Typed::I32 => (n as i32).to_string(),
+                            Typed::U32 => (n as u32).to_string(),
+                            _ => unreachable!(),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (items.len(), format!("[{}]", values.join(", ")))
+            }
+            _ => return None,
+        };
+        if n == 0 || n > 4096 {
+            return None;
+        }
+        if local {
+            self.stack_remaining
+                .set(self.stack_remaining.get().checked_sub(n * width)?);
+        }
+        Some((format!("[{}; {n}]", kind.rust()), init))
+    }
+
     /// Computes the integer locals of a function body about to be emitted.
     pub(super) fn plan_integers(&self, body: &[Stmt], scope: &Scopes) {
         *self.int_plan.borrow_mut() = plan(body, |name| scope.get(name).is_some());
@@ -1158,7 +1321,95 @@ impl Emitter<'_> {
         }
         let expr = strip(expr);
         Ok(match expr {
-            Expr::Variable { name } => {
+            Expr::TextCharCodeAt { input, args } => {
+                let text = self.text_view(input, scope)?;
+                let index = if let Some(i) = self.int_expression(&args[0], scope)? {
+                    i.operand()
+                } else {
+                    self.render_expression(&args[0], scope, true)?
+                        .expect(Scalar::F64, "charCodeAt index")?
+                };
+                Int::new(
+                    IntTy::I32,
+                    range,
+                    format!("i32::from({text}[{index} as usize])"),
+                    true,
+                )
+            }
+            Expr::DataViewRead { signed, .. } => {
+                // The checked DataView helper returns an exactly representable
+                // integer. Keep its error handling and skip ToUint32/ToInt32.
+                let value = self
+                    .expression(expr, scope)?
+                    .expect(Scalar::F64, "integer DataView read")?;
+                let ty = if *signed { IntTy::I32 } else { IntTy::U32 };
+                Int::new(ty, range, format!("{value} as {}", ty.rust()), false)
+            }
+            Expr::MathCall {
+                name: MathCall::Imul,
+                args,
+            } => {
+                let a = self.int32_operand(&args[0], scope)?;
+                let b = self.int32_operand(&args[1], scope)?;
+                Int::new(
+                    IntTy::I32,
+                    range,
+                    format!("{a}.wrapping_mul({})", unparen(&b)),
+                    true,
+                )
+            }
+            Expr::Math {
+                name: Math::Clz32,
+                value,
+            } => {
+                let input = self.uint32_operand(value, scope)?;
+                Int::new(IntTy::U32, range, format!("{input}.leading_zeros()"), true)
+            }
+            Expr::Math {
+                name: Math::Abs,
+                value,
+            } => {
+                // Widen before abs: abs(i32::MIN) does not fit in i32.
+                let input = self.int_operand(value, scope)?.operand_as(IntTy::I64);
+                Int::new(IntTy::I64, range, format!("{input}.abs()"), true)
+            }
+            Expr::Math {
+                name: Math::Floor,
+                value,
+            } => {
+                let (input, shift) = floor_shift(value).expect("proved power-of-two divisor");
+                let input = self.int_operand(input, scope)?.operand_as(IntTy::I64);
+                Int::new(IntTy::I64, range, format!("{input} >> {shift}"), false)
+            }
+            Expr::ByteFallback { left, right } => {
+                let (input, index, bytes) = indexed(left).expect("proved indexed read");
+                if self
+                    .int_plan
+                    .borrow()
+                    .bounded_reads
+                    .contains(&(std::ptr::from_ref(index) as usize))
+                {
+                    return self.element_read(input, index, bytes, range, scope);
+                }
+                let default = literal(right).expect("proved integer default");
+                let items = if bytes {
+                    format!(
+                        "({})",
+                        self.expression(input, scope)?
+                            .expect(Scalar::Bytes, "byte input")?
+                    )
+                } else {
+                    self.array_view(input, scope)?
+                };
+                let read = self.element_at(&items, index, ".copied()", scope)?;
+                Int::new(
+                    IntTy::I64,
+                    range,
+                    format!("{read}.map_or({default}_i64, i64::from)"),
+                    true,
+                )
+            }
+            Expr::Variable { name } | Expr::Move { name } => {
                 let Some(local) = scope.int(name) else {
                     return invalid("internal: integer local without a plan");
                 };
@@ -1361,8 +1612,18 @@ impl Emitter<'_> {
         } else {
             self.array_view(input, scope)?
         };
-        let read = self.element_at(&items, index, ".copied()", scope)?;
-        let read = format!("{read}.expect({UNWRAP_MESSAGE})");
+        let read = if self
+            .int_plan
+            .borrow()
+            .bounded_reads
+            .contains(&(std::ptr::from_ref(index) as usize))
+            && let Some(index) = self.int_expression(index, scope)?
+        {
+            format!("{items}[{} as usize]", index.operand())
+        } else {
+            let read = self.element_at(&items, index, ".copied()", scope)?;
+            format!("{read}.expect({UNWRAP_MESSAGE})")
+        };
         let ty = if range.within(INT32) {
             IntTy::I32
         } else {
@@ -1569,7 +1830,17 @@ impl Emitter<'_> {
             }
             _ => {
                 let worth = match strip(expr) {
-                    Expr::Variable { name } => scope.int(name).is_some(),
+                    Expr::Variable { name } | Expr::Move { name } => scope.int(name).is_some(),
+                    Expr::MathCall {
+                        name: MathCall::Imul,
+                        ..
+                    }
+                    | Expr::Math {
+                        name: Math::Clz32, ..
+                    }
+                    | Expr::ByteFallback { .. }
+                    | Expr::TextCharCodeAt { .. } => true,
+                    Expr::Math { value, .. } => self.worth(value, scope),
                     Expr::Binary { op, .. } if op.is_bitwise() => true,
                     Expr::Unary {
                         op: Unary::BitNot, ..
@@ -1600,7 +1871,17 @@ impl Emitter<'_> {
             return true;
         }
         match strip(expr) {
-            Expr::Variable { name } => scope.int(name).is_some(),
+            Expr::Variable { name } | Expr::Move { name } => scope.int(name).is_some(),
+            Expr::MathCall {
+                name: MathCall::Imul,
+                ..
+            }
+            | Expr::Math {
+                name: Math::Clz32, ..
+            } => true,
+            Expr::Math { value, .. } => self.worth(value, scope),
+            Expr::ByteFallback { left, .. } => indexed(left).is_some(),
+            Expr::TextCharCodeAt { .. } => self.int_range(expr, scope).is_some(),
             Expr::Binary { op, .. } if op.is_bitwise() => true,
             Expr::Unary {
                 op: Unary::BitNot, ..

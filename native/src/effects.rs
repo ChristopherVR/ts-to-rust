@@ -70,6 +70,11 @@ struct Effects<'a> {
     data_view: bool,
     calls: Vec<&'a str>,
     names: HashSet<&'a str>,
+    /// When collecting storage requirements, omit direct indexed reads and
+    /// writes. Nested bodies still report every name they capture.
+    skip_subscripts: bool,
+    /// Ignore uses that take a string as a slice, to check a split iterator.
+    skip_text_views: bool,
     /// Locals the body changes: assignments, pushes, keyed sets and increments.
     assigned: HashSet<&'a str>,
     /// Locals assigned by an assignment used as a value.
@@ -165,24 +170,52 @@ pub(crate) fn assigned_names(body: &[Stmt]) -> HashSet<&str> {
     effects.assigned
 }
 
-/// The locals of a module's functions that an assignment used as a value assigns (their
-/// first value may go unread).
-pub(crate) fn value_assigned_names(module: &Module) -> HashSet<String> {
-    let mut names = HashSet::new();
+#[derive(Default)]
+pub(crate) struct Storage<'a> {
+    /// An assignment used as a value may leave the initializer unread.
+    pub value_assigned: HashSet<&'a str>,
+    /// Any use other than direct indexing may require a Vec. A collision with a
+    /// name in another scope conservatively rules out fixed storage for both.
+    pub needs_vec: HashSet<&'a str>,
+}
+
+pub(crate) fn storage(module: &Module) -> Storage<'_> {
+    let mut storage = Storage::default();
     for item in &module.items {
-        if let Item::Function { body, .. } = item {
-            let mut effects = Effects::default();
-            effects.statements(body);
-            names.extend(effects.value_assigned.into_iter().map(str::to_owned));
+        let mut effects = Effects {
+            skip_subscripts: true,
+            ..Effects::default()
+        };
+        match item {
+            Item::Function { body, params, .. } => {
+                for param in params {
+                    if let Some(default) = &param.default {
+                        effects.expression(default);
+                    }
+                }
+                effects.statements(body);
+            }
+            Item::Constant { value, .. } | Item::Static { value, .. } => effects.expression(value),
         }
+        storage.value_assigned.extend(effects.value_assigned);
+        storage.needs_vec.extend(effects.names);
     }
-    names
+    storage
 }
 
 pub(crate) fn used_names(body: &[Stmt]) -> HashSet<&str> {
     let mut effects = Effects::default();
     effects.statements(body);
     effects.names
+}
+
+pub(crate) fn only_text_views(body: &[Stmt], name: &str) -> bool {
+    let mut effects = Effects {
+        skip_text_views: true,
+        ..Effects::default()
+    };
+    effects.statements(body);
+    !effects.names.contains(name) && !effects.nested.contains(name)
 }
 
 /// Every name used inside a body's closures, callbacks, async blocks and other nested bodies
@@ -197,6 +230,15 @@ pub(crate) fn nested_names(body: &[Stmt]) -> HashSet<&str> {
 pub(crate) fn expression_assigned(expr: &Expr) -> HashSet<&str> {
     let mut effects = Effects::default();
     effects.expression(expr);
+    effects.assigned
+}
+
+/// Bindings that cannot be tracked as integer locals across this expression.
+/// Resolve the names at the use site so names from disjoint scopes stay separate.
+pub(crate) fn expression_opaque(expr: &Expr) -> HashSet<&str> {
+    let mut effects = Effects::default();
+    effects.expression(expr);
+    effects.assigned.extend(effects.nested);
     effects.assigned
 }
 
@@ -483,7 +525,9 @@ impl<'a> Effects<'a> {
                 | Stmt::ArraySet {
                     name, index, value, ..
                 } => {
-                    self.names.insert(name);
+                    if !self.skip_subscripts {
+                        self.names.insert(name);
+                    }
                     self.assigned.insert(name);
                     self.expression(index);
                     self.expression(value);
@@ -862,6 +906,16 @@ impl<'a> Effects<'a> {
                     self.expression(length);
                 }
             }
+            Expr::TextLength { input }
+                if self.skip_text_views && matches!(&**input, Expr::Variable { .. }) => {}
+            Expr::TextCharCodeAt { input, args }
+            | Expr::TextCharAt { input, args }
+            | Expr::TextCodePointAt { input, args }
+            | Expr::TextSlice { input, args }
+                if self.skip_text_views && matches!(&**input, Expr::Variable { .. }) =>
+            {
+                self.expressions(args)
+            }
             Expr::ByteSubarray { input, args }
             | Expr::TextCharCodeAt { input, args }
             | Expr::TextCharAt { input, args }
@@ -876,8 +930,11 @@ impl<'a> Effects<'a> {
                 position,
                 ..
             } => {
-                self.expression(input);
-                self.expression(needle);
+                for text in [input, needle] {
+                    if !self.skip_text_views || !matches!(&**text, Expr::Variable { .. }) {
+                        self.expression(text);
+                    }
+                }
                 if let Some(position) = position {
                     self.expression(position);
                 }
@@ -1075,7 +1132,9 @@ impl<'a> Effects<'a> {
                 self.expression(radix);
             }
             Expr::TypedAt { input, index, .. } => {
-                self.expression(input);
+                if !self.skip_subscripts || !matches!(&**input, Expr::Variable { .. }) {
+                    self.expression(input);
+                }
                 self.expression(index);
             }
             Expr::Dyn { op, args, .. } => {

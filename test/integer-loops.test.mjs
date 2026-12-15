@@ -52,6 +52,17 @@ export function shl(a: number, b: number): number { return a << b; }
 export function shr(a: number, b: number): number { return a >> b; }
 export function ushr(a: number, b: number): number { return a >>> b; }
 export function not(a: number): number { return ~a; }
+export function imul(a: number, b: number): number { return Math.imul(a, b); }
+export function signedProduct(a: number, b: number): number { return (a | 0) * (b | 0); }
+export function scaled(a: number): number { return (a | 0) * 4194303; }
+export function rounded(a: number): number { return Math.floor((a | 0) / 8); }
+export function absolute(a: number): number { return Math.abs(a | 0); }
+export function zeros(a: number): number { return Math.clz32(a); }
+export function fallback(bytes: Uint8Array, i: number): number { return bytes[i] ?? -7; }
+export function signedFallback(i: number): number {
+  const table = new Int32Array([2147483648, 4294967295, -123]);
+  return table[i] ?? 4294967295;
+}
 export function compound(a: number, b: number): number {
   let x = a;
   x &= b | 0xff00;
@@ -137,17 +148,19 @@ test('JavaScript integer operators and C-style loops match JavaScript bit-for-bi
 
   const lines = [];
   const rust = [];
+  const binary = ['and', 'or', 'xor', 'compound', 'imul', 'signedProduct'];
+  const unary = ['not', 'scaled', 'rounded', 'absolute', 'zeros', 'signedFallback'];
   for (const a of values) {
     for (const b of values) {
-      lines.push(['and', 'or', 'xor', 'compound'].map(name => bits(js[name](a, b))).join(','));
-      rust.push(`p(&[${['and', 'or', 'xor', 'compound'].map(name => `g::${name}(${rustNumber(a)}, ${rustNumber(b)})`).join(', ')}]);`);
+      lines.push(binary.map(name => bits(js[name](a, b))).join(','));
+      rust.push(`p(&[${binary.map(name => `g::${name}(${rustNumber(a)}, ${rustNumber(b)})`).join(', ')}]);`);
     }
     for (const b of shifts) {
       lines.push(['shl', 'shr', 'ushr'].map(name => bits(js[name](a, b))).join(','));
       rust.push(`p(&[${['shl', 'shr', 'ushr'].map(name => `g::${name}(${rustNumber(a)}, ${rustNumber(b)})`).join(', ')}]);`);
     }
-    lines.push(bits(js.not(a)));
-    rust.push(`p(&[g::not(${rustNumber(a)})]);`);
+    lines.push([...unary.map(name => js[name](a)), js.fallback(Uint8Array.of(17, 255), a)].map(bits).join(','));
+    rust.push(`p(&[${unary.map(name => `g::${name}(${rustNumber(a)})`).join(', ')}, g::fallback(&[17,255], ${rustNumber(a)})]);`);
   }
   for (const buffer of buffers) {
     const bytes = Uint8Array.from(buffer);

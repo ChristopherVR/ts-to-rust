@@ -62,7 +62,7 @@ fn plain_text(expr: &Expr) -> bool {
         Expr::Unwrap { value } => matches!(
             &**value,
             Expr::TextOp { op: TextOp::Index, input, args }
-                if matches!(&**input, Expr::Variable { .. })
+                if matches!(super::integers::strip(input), Expr::Variable { .. } | Expr::TextLiteral { .. })
                     && args.len() == 1
                     && plain_number(&args[0])
         ),
