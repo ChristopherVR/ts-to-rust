@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.81
+
+- Copy URLSearchParams and preserve query initializer order and row errors (e0d8892)
+
+Built from main commit e0d8892d619a35043405be9da2d17475053333a2.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
