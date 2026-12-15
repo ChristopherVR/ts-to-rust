@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.67
+
+- Copy overlapping Buffer views and write through mutable Uint8Array destinations (6c40b58)
+
+Built from main commit 6c40b585edf0625ac871b81f075bd6c06241effd.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
