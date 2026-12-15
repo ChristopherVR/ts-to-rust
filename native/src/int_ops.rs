@@ -1,4 +1,35 @@
 mod __tsr_int_ops {
+    // @helper polynomial
+    /// Four steps of h = h * K + x, evaluated modulo 2^32. The independent
+    /// products shorten the chain of multiplies that depend on the last h.
+    pub(super) fn polynomial<const K: u32, T: Copy + Into<u32>>(mut h: u32, input: &[T]) -> u32 {
+        let k2 = K.wrapping_mul(K);
+        let k3 = k2.wrapping_mul(K);
+        let k4 = k3.wrapping_mul(K);
+        let (groups, tail) = input.as_chunks::<4>();
+        for &[a, b, c, d] in groups {
+            let term = a.into().wrapping_mul(k3)
+                .wrapping_add(b.into().wrapping_mul(k2))
+                .wrapping_add(c.into().wrapping_mul(K))
+                .wrapping_add(d.into());
+            h = h.wrapping_mul(k4).wrapping_add(term);
+        }
+        for &unit in tail {
+            h = h.wrapping_mul(K).wrapping_add(unit.into());
+        }
+        h
+    }
+
+    // @end-helper
+    // @helper sum_bytes
+    pub(super) fn sum_bytes(input: &[u8]) -> f64 {
+        if input.len() <= (u32::MAX / u32::from(u8::MAX)) as usize {
+            return f64::from(input.iter().copied().map(u32::from).sum::<u32>());
+        }
+        input.iter().fold(0.0, |total, &byte| total + f64::from(byte))
+    }
+
+    // @end-helper
     // @helper uint32
     /// ECMAScript ToUint32: NaN and infinities become zero, other values truncate toward zero
     /// and wrap modulo 2^32. `rem_euclid` on binary64 is exact, so no precision is lost.

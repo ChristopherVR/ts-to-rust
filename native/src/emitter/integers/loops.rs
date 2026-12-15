@@ -3,25 +3,43 @@
 
 use super::super::Local;
 use super::{
-    Assign, Binary, Emitter, Expr, HashSet, IntLocal, IntTy, LENGTH_MAX, Range, Result, SAFE,
-    Scalar, Scopes, Stmt, literal, strip,
+    Assign, Binary, Emitter, Expr, HashSet, IntLocal, IntTy, LENGTH_MAX, MathCall, Range, Result,
+    SAFE, Scalar, Scopes, Stmt, literal, strip,
 };
 
 struct Counted<'a> {
     counter: &'a str,
     start: i64,
+    step: i64,
+    // The loop condition proves counter + trailing < length.
+    trailing: i64,
     length: &'a Expr,
     input: &'a str,
     body: &'a [Stmt],
 }
 
-/// A fresh non-negative counter stepping by one up to a single sequence's length.
+/// A counter alone or with a constant offset.
+fn offset(expr: &Expr, counter: &str) -> Option<i64> {
+    let variable = |expr| matches!(strip(expr), Expr::Variable { name } if name == counter);
+    match strip(expr) {
+        Expr::Binary { op, left, right } if variable(left) => match op {
+            Binary::Add => literal(right),
+            Binary::Sub => literal(right).map(|k| -k),
+            _ => None,
+        },
+        _ if variable(expr) => Some(0),
+        _ => None,
+    }
+}
+
+/// A fresh non-negative counter with a fixed positive stride. This includes
+/// fixed-size records such as `i + 3 < bytes.length; i += 4`.
 fn counted(stmt: &Stmt) -> Option<Counted<'_>> {
     let Stmt::For {
         init,
         test:
             Some(Expr::Binary {
-                op: Binary::Lt,
+                op: op @ (Binary::Lt | Binary::Le),
                 left,
                 right,
             }),
@@ -55,11 +73,13 @@ fn counted(stmt: &Stmt) -> Option<Counted<'_>> {
         return None;
     };
     let start = literal(value)?;
+    let step = literal(step)?;
+    let trailing = offset(left, counter)? - i64::from(*op == Binary::Le);
     if name != counter
         || !labels.is_empty()
         || !(0..=LENGTH_MAX).contains(&start)
-        || literal(step) != Some(1)
-        || !matches!(strip(left), Expr::Variable { name } if name == counter)
+        || !(0..=LENGTH_MAX).contains(&trailing)
+        || !(1..=i64::from(u32::MAX)).contains(&step)
     {
         return None;
     }
@@ -75,6 +95,8 @@ fn counted(stmt: &Stmt) -> Option<Counted<'_>> {
     (input != counter).then_some(Counted {
         counter,
         start,
+        step,
+        trailing,
         length,
         input,
         body,
@@ -82,14 +104,26 @@ fn counted(stmt: &Stmt) -> Option<Counted<'_>> {
 }
 
 impl Counted<'_> {
+    /// Each proved subscript uses the source and counter exactly once. When
+    /// these account for every read of both bindings, rebasing the subscript
+    /// on each whole record cannot change what the loop observes.
+    fn whole_records(&self, reads: usize) -> bool {
+        if reads == 0
+            || self.start != 0
+            || !(2..=256).contains(&self.step)
+            || self.trailing + 1 != self.step
+            || !matches!(self.length, Expr::ByteLength { .. })
+        {
+            return false;
+        }
+        let (counts, _) = crate::effects::read_counts(self.body);
+        counts.get(self.input) == Some(&reads) && counts.get(self.counter) == Some(&reads)
+    }
+
     fn valid_index(&self, input: &Expr, index: &Expr) -> bool {
-        let counter =
-            |index| matches!(strip(index), Expr::Variable { name } if name == self.counter);
         matches!(input, Expr::Variable { name } if name == self.input)
-            && (counter(index)
-                || matches!(strip(index),
-                Expr::Binary { op: Binary::Sub, left, right } if counter(left)
-                    && literal(right).is_some_and(|offset| (0..=self.start).contains(&offset))))
+            && offset(index, self.counter)
+                .is_some_and(|k| (-self.start..=self.trailing).contains(&k))
     }
 
     // Restrict the proof to scalar expressions without writes, calls to user
@@ -154,7 +188,230 @@ pub(super) fn collect_bounded_reads(stmt: &Stmt, into: &mut HashSet<usize>) {
     }
 }
 
+/// The coefficient of h modulo 2^32, in h * k, Math.imul(h, k), or
+/// (h << n) +/- h. Shifts and imul already wrap. An ordinary multiply and
+/// subsequent addition must both be exact even for the largest input unit.
+fn coefficient(expr: &Expr, name: &str) -> Option<u32> {
+    let state = |value| matches!(strip(value), Expr::Variable { name: read } if read == name);
+    match strip(expr) {
+        Expr::Binary {
+            op: Binary::Mul,
+            left,
+            right,
+        } if state(left) => {
+            let factor = literal(right)?;
+            (i128::from(factor).abs() * i128::from(u32::MAX) + i128::from(u16::MAX) <= SAFE)
+                .then_some(factor as u32)
+        }
+        Expr::MathCall {
+            name: MathCall::Imul,
+            args,
+        } if let [left, right] = args.as_slice()
+            && state(left) =>
+        {
+            Some(literal(right)? as u32)
+        }
+        Expr::Binary {
+            op: op @ (Binary::Add | Binary::Sub),
+            left,
+            right,
+        } if state(right)
+            && let Expr::Binary {
+                op: Binary::Shl,
+                left,
+                right,
+            } = strip(left)
+            && state(left) =>
+        {
+            let power = 1_u32.wrapping_shl(literal(right)? as u32);
+            Some(if *op == Binary::Sub {
+                power - 1
+            } else {
+                power + 1
+            })
+        }
+        _ => None,
+    }
+}
+
+impl Counted<'_> {
+    /// Exactly one unit per step, with no holes, fallible reads or side effects.
+    fn unit(&self, expr: &Expr) -> Option<&Expr> {
+        let index = |value| matches!(strip(value), Expr::Variable { name } if name == self.counter);
+        match (self.length, strip(expr)) {
+            (Expr::TextLength { input }, Expr::TextCharCodeAt { input: text, args })
+                if matches!(args.as_slice(), [i] if index(i))
+                    && matches!(&**text, Expr::Variable { name } if name == self.input) =>
+            {
+                Some(input)
+            }
+            (Expr::ByteLength { input }, value) => {
+                let read = match value {
+                    Expr::Unwrap { value } => value,
+                    Expr::ByteFallback { left, right } if literal(right).is_some() => left,
+                    _ => return None,
+                };
+                let (bytes, i, _) = super::indexed(read)?;
+                (index(i) && matches!(bytes, Expr::Variable { name } if name == self.input))
+                    .then_some(input)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Emitter<'_> {
+    /// Group a linear recurrence into independent partial products only
+    /// when the input and state are both known to be integral.
+    fn polynomial(
+        &self,
+        loop_: &Counted<'_>,
+        state: &str,
+        ty: IntTy,
+        scope: &Scopes,
+        depth: usize,
+    ) -> Result<bool> {
+        let [
+            Stmt::Assign {
+                name,
+                op: Assign::Set,
+                value,
+            },
+        ] = loop_.body
+        else {
+            return Ok(false);
+        };
+        if name != state
+            || name == loop_.counter
+            || name == loop_.input
+            || loop_.start != 0
+            || loop_.step != 1
+            || loop_.trailing != 0
+        {
+            return Ok(false);
+        }
+        let Expr::Binary { op, left, right } = strip(value) else {
+            return Ok(false);
+        };
+        if literal(right) != Some(0)
+            || !matches!(
+                (op, ty),
+                (Binary::BitOr, IntTy::I32) | (Binary::UShr, IntTy::U32)
+            )
+        {
+            return Ok(false);
+        }
+        let Expr::Binary {
+            op: Binary::Add,
+            left,
+            right,
+        } = strip(left)
+        else {
+            return Ok(false);
+        };
+        let Some(factor) = coefficient(left, state) else {
+            return Ok(false);
+        };
+        let Some(input) = loop_.unit(right) else {
+            return Ok(false);
+        };
+        let data = match scope.get(loop_.input).map(|local| local.ty) {
+            Some(Scalar::Text) if matches!(loop_.length, Expr::TextLength { .. }) => {
+                self.text_view(input, scope)?
+            }
+            Some(Scalar::Bytes) if matches!(loop_.length, Expr::ByteLength { .. }) => self
+                .expression(input, scope)?
+                .expect(Scalar::Bytes, "iterated bytes")?,
+            _ => return Ok(false),
+        };
+        self.require_helpers(&["polynomial"]);
+        let module = self.int_module();
+        let target = self.emitted_name(name, scope);
+        let (cast_in, cast_out) = if ty == IntTy::I32 {
+            (" as u32", " as i32")
+        } else {
+            ("", "")
+        };
+        self.line(depth, &format!("{target} = self::{module}::polynomial::<{factor}, _>({target}{cast_in}, {data}){cast_out};"));
+        Ok(true)
+    }
+
+    /// A simple byte iteration can consume the original slice directly.
+    /// Neither operation below can mutate the input or run user code.
+    pub(in super::super) fn byte_iteration(
+        &self,
+        previous: &Stmt,
+        stmt: &Stmt,
+        scope: &Scopes,
+        depth: usize,
+    ) -> Result<bool> {
+        let Stmt::ForOf {
+            name: byte,
+            mutable: false,
+            input,
+            body,
+            labels,
+        } = stmt
+        else {
+            return Ok(false);
+        };
+        let [
+            Stmt::Assign {
+                name,
+                op: Assign::Add,
+                value,
+            },
+        ] = body.as_slice()
+        else {
+            return Ok(false);
+        };
+        let Stmt::Let {
+            name: local,
+            mutable: true,
+            ty,
+            value: initial,
+            ..
+        } = previous
+        else {
+            return Ok(false);
+        };
+        if name != local
+            || byte == name
+            || !labels.is_empty()
+            || !matches!(input, Expr::Variable { name } if scope.get(name).is_some_and(|v| v.ty == Scalar::Bytes))
+        {
+            return Ok(false);
+        }
+        let is_byte = |expr| matches!(strip(expr), Expr::Variable { name } if name == byte);
+        let target = self.emitted_name(name, scope);
+        let data = self
+            .expression(input, scope)?
+            .expect(Scalar::Bytes, "iterated bytes")?;
+        let line = match (*ty, strip(value)) {
+            (Scalar::F64, term)
+                if is_byte(term) && literal(initial) == Some(0) && scope.int(name).is_none() =>
+            {
+                self.require_helpers(&["sum_bytes"]);
+                format!(
+                    "{target} += self::{}::sum_bytes({data});",
+                    self.int_module()
+                )
+            }
+            (
+                Scalar::Text,
+                Expr::TextFromCodes {
+                    args,
+                    points: false,
+                },
+            ) if matches!(args.as_slice(), [arg] if is_byte(arg)) => {
+                format!("{target}.extend(({data}).iter().copied().map(u16::from));")
+            }
+            _ => return Ok(false),
+        };
+        self.line(depth, &line);
+        Ok(true)
+    }
+
     /// Sum a pure integer term for each index. Only a zero initializer immediately
     /// followed by this loop qualifies, with no other use of the running total.
     /// The fallback adds in the original order if precision could be lost.
@@ -175,12 +432,15 @@ impl Emitter<'_> {
         else {
             return Ok(false);
         };
-        if literal(value) != Some(0) || outer.int(sum).is_some() || outer.get(sum).is_none() {
-            return Ok(false);
-        }
         let Some(loop_) = counted(stmt) else {
             return Ok(false);
         };
+        if let Some(local) = outer.int(sum) {
+            return self.polynomial(&loop_, sum, local.ty, outer, depth);
+        }
+        if literal(value) != Some(0) || outer.get(sum).is_none() {
+            return Ok(false);
+        }
         let Some((last, prefix)) = loop_.body.split_last() else {
             return Ok(false);
         };
@@ -200,10 +460,11 @@ impl Emitter<'_> {
         else {
             return Ok(false);
         };
+        let mut reads = Vec::new();
         if name != sum
             || sum == loop_.counter
             || sum == loop_.input
-            || !loop_.unchanged(loop_.body, &mut Vec::new())
+            || !loop_.unchanged(loop_.body, &mut reads)
             || crate::effects::used_names(prefix).contains(sum.as_str())
             || test
                 .is_some_and(|expr| crate::effects::expression_names(expr).contains(sum.as_str()))
@@ -281,7 +542,10 @@ impl Emitter<'_> {
         let Some(length) = self.int_expression(loop_.length, outer)? else {
             return Ok(false);
         };
-        let bound = length.operand_as(IntTy::I64);
+        let mut bound = length.operand_as(IntTy::I64);
+        if loop_.trailing != 0 {
+            bound.push_str(&format!(" - {}_i64", loop_.trailing));
+        }
         let index = if used.contains(loop_.counter) {
             &index
         } else {
@@ -291,10 +555,30 @@ impl Emitter<'_> {
         let items = self.fresh_local_name("__tsr_terms", &scope);
         let start = loop_.start;
         self.line(depth, "{");
-        self.line(
-            depth + 1,
-            &format!("let {items} = ({start}_i64..{bound}).map(|{index}| {{"),
-        );
+        if loop_.whole_records(reads.len())
+            && outer
+                .get(loop_.input)
+                .is_some_and(|local| local.ty == Scalar::Bytes)
+        {
+            let data = self.emitted_name(loop_.input, outer);
+            let stride = loop_.step;
+            bound = format!("({data}.len() as i64 / {stride}_i64)");
+            self.line(
+                depth + 1,
+                &format!("let {items} = {data}.as_chunks::<{stride}>().0.iter().map(|{data}| {{"),
+            );
+            self.line(depth + 2, &format!("let {index} = 0_i64;"));
+        } else {
+            let step = if loop_.step == 1 {
+                String::new()
+            } else {
+                format!(".step_by({})", loop_.step)
+            };
+            self.line(
+                depth + 1,
+                &format!("let {items} = ({start}_i64..{bound}){step}.map(|{index}| {{"),
+            );
+        }
         for line in locals {
             self.line(depth + 2, &line);
         }

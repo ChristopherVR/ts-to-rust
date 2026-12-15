@@ -5,6 +5,86 @@ import { compareStrings, success, workspace } from './support/compare.mjs';
 
 const loops = readFileSync(new URL('../scripts/bench/loops.ts', import.meta.url), 'utf8');
 
+const recurrences = `
+function unsigned(bytes: Uint8Array): number {
+  let h = 4294967295;
+  for (let i = 0; i < bytes.length; i++) h = (h * 257 + bytes[i]!) >>> 0;
+  return h;
+}
+function signed(bytes: Uint8Array): number {
+  let h = -13;
+  for (let i = 0; i < bytes.length; i++) h = (Math.imul(h, 2654435761) + bytes[i]!) | 0;
+  return h;
+}
+function shifted(text: string): number {
+  let h = -1;
+  for (let i = 0; i < text.length; i++) h = ((h << 35) + h + text.charCodeAt(i)) | 0;
+  return h;
+}
+function rounded(text: string): number {
+  let h = 2147483647;
+  for (let i = 0; i < text.length; i++) h = (h * 2654435761 + text.charCodeAt(i)) | 0;
+  return h;
+}
+function short(text: string): number {
+  let h = 1;
+  for (let i = 0; i + 1 < text.length; i++) h = (h * 3 + text.charCodeAt(i)) | 0;
+  return h;
+}
+function unchecked(text: string): number {
+  let h = 4;
+  for (let i = 0; i < text.length; i++) h = (h * 17 + text.charCodeAt(i + 1)) | 0;
+  return h;
+}
+export function recurrences(): string {
+  const source = new Uint8Array([255, 0, 3, 66, 9, 8, 64, 2, 127, 253, 1, 42, 7, 0, 0, 0, 12, 9]);
+  let s = '';
+  for (let i = 0; i <= source.length; i++) {
+    const data = source.slice(0, i);
+    const text = '😀\\ud800abcdefghijk123456'.slice(0, i);
+    s += [unsigned(data), signed(data), shifted(text), rounded(text), short(text), unchecked(text)].join(',') + '|';
+  }
+  return s;
+}
+`;
+
+test('grouped recurrences preserve remainders, shifts, seeds, wraparound and double rounding', async t => {
+  await compareStrings(t, recurrences, ['recurrences']);
+});
+
+test('only exact whole-input recurrences can be regrouped', t => {
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', recurrences);
+  success(compile());
+  const rust = read('generated.rs');
+  assert.match(rust, /::polynomial::<257, _>/u);
+  assert.match(rust, /::polynomial::<2654435761, _>/u);
+  assert.match(rust, /::polynomial::<9, _>/u);
+  assert.equal(rust.match(/::polynomial::/gu)?.length, 3);
+});
+
+test('strided records and partial final groups keep their original index bounds', async t => {
+  await compareStrings(t, `
+function records(data: Uint8Array): string {
+  let pairs = 0;
+  for (let i = 0; i + 2 <= data.length; i += 2) pairs += data[i]! + data[i + 1]!;
+  let padded = 0;
+  for (let i = 1; i + 1 < data.length; i += 3) padded += data[i - 1]! + data[i + 1]! + (data[i + 2] ?? 37);
+  let count = 0;
+  for (let i = 0; i + 3 < data.length; i += 4) if (data[i]! > 0) count += i;
+  let sum = 0;
+  for (let i = 0; i < data.length; i += 4) sum += data[i]!;
+  return [pairs, padded, count, sum].join(',');
+}
+export function strides(): string {
+  const all = new Uint8Array([0, 12, 8, 157, 2, 92, 255, 6, 99, 0, 1, 1, 8, 9, 7, 3, 4]);
+  let result = '';
+  for (let n = 0; n <= all.length; n++) result += records(all.slice(0, n)) + '|';
+  return result;
+}
+`, ['strides']);
+});
+
 test('integer reductions, hashes and split iterators match Node on short and long inputs', async t => {
   await compareStrings(t, loops + `
 function bytes(data: Uint8Array): string {
