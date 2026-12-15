@@ -6980,6 +6980,52 @@ pub mod __tsr_dict {
                 self.entries.push((key, value));
             }
         }
+    }
+
+    impl<E: Clone> Dict<Vec<E>> {
+        pub fn push_group(&mut self, key: Vec<u16>, item: E) {
+            assert!(
+                !"__proto__".encode_utf16().eq(key.iter().copied()),
+                "setting __proto__ changes the prototype in JavaScript"
+            );
+            if let Some(index) = array_index(&key) {
+                self.ints.entry(index).or_default().push(item);
+            } else if let Some(&position) = self.index.get(&key) {
+                self.entries[position].1.push(item);
+            } else {
+                self.index.insert(key.clone(), self.entries.len());
+                self.entries.push((key, ::std::vec![item]));
+            }
+        }
+    }
+
+    impl<E: Clone> Dict<Option<Vec<E>>> {
+        pub fn push_group_opt(&mut self, key: Vec<u16>, item: E) {
+            assert!(
+                !"__proto__".encode_utf16().eq(key.iter().copied()),
+                "setting __proto__ changes the prototype in JavaScript"
+            );
+            if let Some(index) = array_index(&key) {
+                match self.ints.get_mut(&index) {
+                    Some(Some(list)) => list.push(item),
+                    _ => {
+                        self.ints.insert(index, Some(::std::vec![item]));
+                    }
+                }
+            } else if let Some(&position) = self.index.get(&key) {
+                if let Some(list) = self.entries[position].1.as_mut() {
+                    list.push(item);
+                } else {
+                    self.entries[position].1 = Some(::std::vec![item]);
+                }
+            } else {
+                self.index.insert(key.clone(), self.entries.len());
+                self.entries.push((key, Some(::std::vec![item])));
+            }
+        }
+    }
+
+    impl<T: Clone> Dict<T> {
 
         pub fn get(&self, key: &[u16]) -> Option<T> {
             if let Some(index) = array_index(key) {

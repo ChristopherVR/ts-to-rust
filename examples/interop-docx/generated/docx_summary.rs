@@ -37855,6 +37855,85 @@ pub mod __tsr_host_fs {
         make(&path_of(path), recursive)
     }
 
+    fn append(path: &str, data: &[u8]) -> Result<(), Error> {
+        use ::std::io::Write;
+        if ::std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(failure(IS_DIRECTORY, "open", Some(path)));
+        }
+        let mut file = ::std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| io_failure(&error, "open", path))?;
+        file.write_all(data)
+            .map_err(|error| io_failure(&error, "write", path))
+    }
+
+    fn remove_file(path: &str) -> Result<(), Error> {
+        ::std::fs::remove_file(path).map_err(|error| io_failure(&error, "unlink", path))
+    }
+
+    fn remove_entry(path: &str, recursive: bool, force: bool) -> Result<(), Error> {
+        match ::std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    if !recursive {
+                        return Err(failure(
+                            ("ERR_FS_EISDIR", "Path is a directory"),
+                            "rm",
+                            Some(path),
+                        ));
+                    }
+                    ::std::fs::remove_dir_all(path).map_err(|error| io_failure(&error, "rm", path))
+                } else {
+                    ::std::fs::remove_file(path).map_err(|error| io_failure(&error, "rm", path))
+                }
+            }
+            Err(error) if force && error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_failure(&error, "rm", path)),
+        }
+    }
+
+    fn rename_entry(old_path: &str, new_path: &str) -> Result<(), Error> {
+        ::std::fs::rename(old_path, new_path).map_err(|error| io_failure(&error, "rename", old_path))
+    }
+
+    fn copy_entry(src: &str, dest: &str) -> Result<(), Error> {
+        ::std::fs::copy(src, dest)
+            .map(|_| ())
+            .map_err(|error| io_failure(&error, "copyfile", src))
+    }
+
+    /// `appendFileSync(path, text)`.
+    pub fn append_file_text(path: &[u16], data: &[u16]) -> Result<(), Error> {
+        append(&path_of(path), String::from_utf16_lossy(data).as_bytes())
+    }
+
+    /// `appendFileSync(path, bytes)`.
+    pub fn append_file_bytes(path: &[u16], data: &[u8]) -> Result<(), Error> {
+        append(&path_of(path), data)
+    }
+
+    /// `unlinkSync(path)`.
+    pub fn unlink(path: &[u16]) -> Result<(), Error> {
+        remove_file(&path_of(path))
+    }
+
+    /// `rmSync(path, { recursive, force })`.
+    pub fn rm(path: &[u16], recursive: bool, force: bool) -> Result<(), Error> {
+        remove_entry(&path_of(path), recursive, force)
+    }
+
+    /// `renameSync(oldPath, newPath)`.
+    pub fn rename(old_path: &[u16], new_path: &[u16]) -> Result<(), Error> {
+        rename_entry(&path_of(old_path), &path_of(new_path))
+    }
+
+    /// `copyFileSync(src, dest)`.
+    pub fn copy_file(src: &[u16], dest: &[u16]) -> Result<(), Error> {
+        copy_entry(&path_of(src), &path_of(dest))
+    }
+
 }
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 pub mod __tsr_dyn {

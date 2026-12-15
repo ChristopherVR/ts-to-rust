@@ -251,9 +251,14 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 | `readFileSync(path)`, `readFile(path)` | The file's bytes, a `Uint8Array`. |
 | `readFileSync(path, encoding)`, `readFile(path, encoding)` | `encoding` is the literal `'utf8'`, `'utf-8'` or `'latin1'` (or `{ encoding }`): malformed UTF-8 reads as U+FFFD, and a byte order mark is kept, as in Node.js. |
 | `writeFileSync(path, data)`, `writeFile(path, data)` | A string is written as UTF-8 (a lone surrogate as U+FFFD); a `Uint8Array` as is. |
+| `appendFileSync(path, data)`, `appendFile(path, data)` | Appends a string (UTF-8) or `Uint8Array` to a file, creating it if needed. |
 | `existsSync(path)` | Never throws. |
 | `readdirSync(path)`, `readdir(path)` | Entry names, sorted on POSIX systems as libuv sorts them and in the file system's order on Windows, as Node.js lists them. |
 | `mkdirSync(path, { recursive })`, `mkdir(path, { recursive })` | The result (the first directory made) is not available. |
+| `unlinkSync(path)`, `unlink(path)` | Removes a file. |
+| `rmSync(path, { recursive, force })`, `rm(path, { recursive, force })` | Removes a file or directory. |
+| `renameSync(oldPath, newPath)`, `rename(oldPath, newPath)` | Renames a file or directory. |
+| `copyFileSync(src, dest)`, `copyFile(src, dest)` | Copies a file. |
 
 A program without `@types/node` sees the compiler's own declarations of exactly these functions (`src/host-node.d.ts`), so anything else is a type error; with `@types/node`, other functions and forms fail at conversion. Paths are strings (a lone surrogate becomes U+FFFD, as Node.js converts it); a path with a null byte panics.
 
@@ -335,6 +340,8 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.env.NAME`, `process.env[name]` | `string \| undefined`, read from the environment when the expression runs. `process.env` itself is not a value, and assigning to it fails at conversion. |
 | `process.cwd()` | |
 | `process.platform` | Node.js's name of the operating system the program runs on (`'win32'`, `'linux'`, `'darwin'`, ...). |
+| `process.arch` | Node.js's CPU architecture name (`'x64'`, `'arm64'`, ...). |
+| `process.pid` | The current process identifier. |
 | `process.version` | `'v24.14.1'`, the Node.js release the host layer is verified against. |
 | `process.versions.NAME` | Node.js 24.14.1's versions (`node`, `v8`, `uv`, `unicode`, `tz`, ...), read by name. |
 | `process.exitCode` | Reads, and `process.exitCode = code` (a number or `undefined`). Node.js's validation: a code that is not a safe integer throws its `RangeError` (`The value of "code" is out of range. ...`), and the code is kept as a 32-bit integer (`2 ** 32 + 5` reads as 5). |
@@ -375,10 +382,17 @@ A random version 4 UUID in lowercase hexadecimal.
 | Call | Notes |
 |---|---|
 | `digest(algorithm, data)` | `SHA-1`, `SHA-256`, `SHA-384`, `SHA-512`. The name is a string (or `{ name }`) computed at run time, matched ignoring ASCII case; another name rejects with `NotSupportedError: Unrecognized algorithm name`. |
-| `importKey('raw', key, { name: 'AES-CBC' }, extractable, usages)` | 128-, 192- and 256-bit keys. Usages outside `encrypt`, `decrypt`, `wrapKey`, `unwrapKey`, a key of another length and empty usages reject with Node.js's `SyntaxError`/`DataError` messages, in Node.js's order. |
+| `importKey('raw', key, { name: 'AES-CBC' \| 'AES-CTR' }, extractable, usages)` | 128-, 192- and 256-bit keys. Usages outside `encrypt`, `decrypt`, `wrapKey`, `unwrapKey`, a key of another length and empty usages reject with Node.js's `SyntaxError`/`DataError` messages, in Node.js's order. |
+| `importKey('raw', key, 'PBKDF2' \| 'HKDF', false, usages)` | KDF base keys (`deriveBits`, `deriveKey`). |
 | `importKey('raw', key, { name: 'HMAC', hash }, extractable, usages)` | `hash` is a string or `{ name }` computed at run time. Usages `sign`/`verify`; an empty key rejects with `DataError: Zero-length key is not supported`. |
+| `exportKey('raw', key)` | Exports an extractable AES or HMAC key as an `ArrayBuffer`. |
+| `generateKey({ name: 'AES-CBC' \| 'AES-CTR', length } \| { name: 'HMAC', hash, length? }, extractable, usages)` | Generates a random symmetric key using `getrandom`. |
 | `encrypt({ name: 'AES-CBC', iv }, key, data)` / `decrypt(...)` | PKCS #7 padding, as Web Crypto always uses. A 16-byte IV is required; a decryption whose padding or length is invalid rejects with `OperationError: The operation failed for an operation-specific reason`. |
+| `encrypt({ name: 'AES-CTR', counter, length }, key, data)` / `decrypt(...)` | 16-byte counter and counter bit length 1 to 128. |
+| `deriveBits({ name: 'PBKDF2', salt, iterations, hash } \| { name: 'HKDF', hash, salt, info }, baseKey, length)` | Derives bits with PBKDF2-HMAC or HKDF. |
+| `deriveKey(kdfAlgorithm, baseKey, { name: 'AES-CBC' \| 'AES-CTR', length }, extractable, usages)` | Derives an AES-CBC or AES-CTR `CryptoKey`. |
 | `sign('HMAC', key, data)` / `verify('HMAC', key, signature, data)` | `verify` compares in constant time; a signature of another length is `false`. |
+| `key.type`, `key.extractable`, `key.usages` | Inspects the `CryptoKey`'s metadata. |
 
 Algorithm names other than `digest`'s must be string literals (or `{ name: '...' }` literals), and usages an array literal, so the operation is known at compile time. The results are `ArrayBuffer`s; see the next section.
 
@@ -395,7 +409,7 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 | `input` | A string or a `URL`. An invalid URL rejects with `TypeError: Failed to parse URL from ...`; schemes other than `http` and `https` reject with `TypeError: fetch failed`. |
 | `init.method` | A method token. `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are upper-cased in any case, others are sent as written; `CONNECT`, `TRACE` and `TRACK` reject. |
 | `init.headers` | An object literal of strings, an array literal of `[name, value]` pairs, or a `Headers`. |
-| `init.body` | A string (UTF-8, `text/plain;charset=UTF-8`), a `Uint8Array`, `URLSearchParams` (`application/x-www-form-urlencoded;charset=UTF-8`) or a `Blob` (its `type`, if any). A content type the headers set wins. A body with `GET` or `HEAD` rejects. |
+| `init.body` | A string (UTF-8, `text/plain;charset=UTF-8`), a `Uint8Array`, `URLSearchParams` (`application/x-www-form-urlencoded;charset=UTF-8`), `FormData` (`multipart/form-data`) or a `Blob` (its `type`, if any). A content type the headers set wins. A body with `GET` or `HEAD` rejects. |
 | `init.signal` | An `AbortSignal` (or `undefined`). One that has aborted rejects with its reason; one that aborts later rejects the pending fetch with its reason. |
 | `init.redirect` | `'follow'` (up to 20 redirects), `'error'` (a redirect rejects with `TypeError: fetch failed`) or `'manual'` (the redirect response itself). |
 | `init.credentials`, `referrerPolicy`, `referrer`, `mode`, `cache`, `integrity`, `priority`, `keepalive` | Passed to a JavaScript host's `fetch` on `wasm32`; native requests send no cookies or referrer, as Node.js does. |
@@ -420,7 +434,7 @@ Cloning locks the previous `response.body` stream and replaces it with a fresh b
 
 `Response.json` and `new Response` accept a literal init object. Its members run in source order. The same conversion limits as `JSON.stringify` apply to class instances and records with mutable fields.
 
-`FormData` bodies and streams other than a response's body fail at conversion.
+Streams other than a response's body fail at conversion. `FormData` supports string fields (`append`, `set`, `get`, `getAll`, `has`, `delete`, `keys`, `values`, `entries`, `forEach`, `for...of`) and multipart encoding as a `fetch`/`Request`/`Response` body.
 
 ## Canvas
 
@@ -457,11 +471,11 @@ Text needs fonts, which a native program does not have, so `fillText`, `strokeTe
 
 Everything not listed above fails at conversion, among them:
 
-- Web Crypto: AES-GCM, AES-CTR, AES-KW, PBKDF2, HKDF, RSA, ECDSA, Ed25519, `generateKey`, `deriveBits`, `deriveKey`, `exportKey`, `wrapKey`, formats other than `'raw'`, `CryptoKey` properties (`algorithm`, `usages`, ...), and algorithm parameters computed at run time;
+- Web Crypto: AES-GCM, AES-KW, RSA, ECDSA, Ed25519, `wrapKey`, formats other than `'raw'`, `CryptoKey.algorithm`, and algorithm parameters computed at run time;
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
-- `FormData`, `AbortSignal` events other than `abort` listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members, the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
+- `AbortSignal` events other than `abort` listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members (besides `now()` and `timeOrigin`), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
 ### Compression
 

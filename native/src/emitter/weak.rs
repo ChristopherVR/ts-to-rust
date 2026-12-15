@@ -79,12 +79,12 @@ impl Emitter<'_> {
             }
             _ => None,
         };
-        let receiver = || -> Result<(String, &'static str, Scalar, Option<Scalar>)> {
+        let receiver = || -> Result<(String, Scalar, &'static str, Scalar, Option<Scalar>)> {
             let (rust, ty) = self.receiver(&args[0], scope)?;
             let Some((kind, key, value)) = ty.weak_parts() else {
                 return invalid(format!("expected a weak collection or reference, got {ty}"));
             };
-            Ok((rust, kind, key, value))
+            Ok((rust, ty, kind, key, value))
         };
         // An object argument, borrowed: a key, a target or an unregister token.
         let object = |arg: &Expr, expected: Option<Scalar>| -> Result<String> {
@@ -220,7 +220,7 @@ impl Emitter<'_> {
                 )
             }
             WeakOp::Get => {
-                let (rust, kind, key, value) = receiver()?;
+                let (rust, _, kind, key, value) = receiver()?;
                 let (Some(value), "weakmap") = (value, kind) else {
                     return invalid("get needs a WeakMap");
                 };
@@ -238,7 +238,7 @@ impl Emitter<'_> {
                 )
             }
             WeakOp::Has | WeakOp::Delete => {
-                let (rust, kind, key, _) = receiver()?;
+                let (rust, _, kind, key, _) = receiver()?;
                 if !matches!(kind, "weakmap" | "weakset") {
                     return invalid("has and delete need a WeakMap or a WeakSet");
                 }
@@ -249,7 +249,7 @@ impl Emitter<'_> {
                 )
             }
             WeakOp::Set => {
-                let (rust, kind, key, value) = receiver()?;
+                let (rust, recv_ty, kind, key, value) = receiver()?;
                 let (Some(value), "weakmap") = (value, kind) else {
                     return invalid("set needs a WeakMap");
                 };
@@ -263,14 +263,14 @@ impl Emitter<'_> {
                 let map = self.fresh_local_name("__tsr_weak", scope);
                 let check = self.check_weak_symbol(key, &key_name, MAP_ERROR);
                 (
-                    Scalar::Void,
+                    recv_ty,
                     format!(
-                        "{{ let {map} = &{rust}; let {key_name} = {key_value}; let {held} = {stored}; {check}{map}.set({key_name}, {held}) }}"
+                        "{{ let {map} = ({rust}).clone(); let {key_name} = {key_value}; let {held} = {stored}; {check}{map}.set({key_name}, {held}); {map} }}"
                     ),
                 )
             }
             WeakOp::Add => {
-                let (rust, kind, key, _) = receiver()?;
+                let (rust, recv_ty, kind, key, _) = receiver()?;
                 if kind != "weakset" {
                     return invalid("add needs a WeakSet");
                 }
@@ -279,14 +279,14 @@ impl Emitter<'_> {
                 let value = object(&args[1], Some(key))?;
                 let check = self.check_weak_symbol(key, &name, SET_ERROR);
                 (
-                    Scalar::Void,
+                    recv_ty,
                     format!(
-                        "{{ let {set} = &{rust}; let {name} = {value}; {check}{set}.add({name}) }}"
+                        "{{ let {set} = ({rust}).clone(); let {name} = {value}; {check}{set}.add({name}); {set} }}"
                     ),
                 )
             }
             WeakOp::Deref => {
-                let (rust, kind, key, _) = receiver()?;
+                let (rust, _, kind, key, _) = receiver()?;
                 if kind != "weakref" {
                     return invalid("deref needs a WeakRef");
                 }
@@ -296,7 +296,7 @@ impl Emitter<'_> {
                 (result, format!("{rust}.deref()"))
             }
             WeakOp::Register => {
-                let (rust, kind, held_ty, _) = receiver()?;
+                let (rust, _, kind, held_ty, _) = receiver()?;
                 if kind != "finreg" {
                     return invalid("register needs a FinalizationRegistry");
                 }
@@ -351,7 +351,7 @@ impl Emitter<'_> {
                 )
             }
             WeakOp::Unregister => {
-                let (rust, kind, ..) = receiver()?;
+                let (rust, _, kind, ..) = receiver()?;
                 if kind != "finreg" {
                     return invalid("unregister needs a FinalizationRegistry");
                 }

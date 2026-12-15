@@ -126,6 +126,7 @@ pub(crate) enum Host {
     UrlSearchParams,
     Response,
     Headers,
+    FormData,
     Request,
     RequestInit,
     FetchInput,
@@ -140,7 +141,7 @@ pub(crate) enum Host {
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 23] = [
+    const ALL: [(Self, &'static str, &'static str); 24] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -181,6 +182,11 @@ impl Host {
             "self::__tsr_host_fetch::Response",
         ),
         (Self::Headers, "headers", "self::__tsr_host_fetch::Headers"),
+        (
+            Self::FormData,
+            "formdata",
+            "self::__tsr_host_formdata::FormData",
+        ),
         (Self::Request, "request", "self::__tsr_host_fetch::Request"),
         (
             Self::RequestInit,

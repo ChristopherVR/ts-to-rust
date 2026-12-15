@@ -24,16 +24,17 @@ const HOST_TYPES = new Map([
   ['Buffer', { type: 'host<buffer>', members: { length: 'number', byteLength: 'number',
     slice: 'function', subarray: 'function', toString: 'function' } }],
   ['Crypto', { type: 'host<crypto>', members: { subtle: 'object', getRandomValues: 'function', randomUUID: 'function' } }],
-  ['SubtleCrypto', { type: 'host<subtle>', members: { digest: 'function', importKey: 'function', encrypt: 'function',
+  ['SubtleCrypto', { type: 'host<subtle>', members: { digest: 'function', importKey: 'function', exportKey: 'function',
+    generateKey: 'function', deriveBits: 'function', deriveKey: 'function', encrypt: 'function',
     decrypt: 'function', sign: 'function', verify: 'function' } }],
-  ['CryptoKey', { type: 'host<cryptokey>', members: {} }],
+  ['CryptoKey', { type: 'host<cryptokey>', members: { type: 'string', extractable: 'boolean', usages: 'object' } }],
   ['AbortController', { type: 'host<abortcontroller>', members: { signal: 'object', abort: 'function' } }],
   ['AbortSignal', { type: 'host<abortsignal>', members: { aborted: 'boolean', throwIfAborted: 'function',
     addEventListener: 'function', removeEventListener: 'function' } }],
   // Only `performance.now()` (see `expression`); the object is not a value.
-  ['Performance', { members: { now: 'function' } }],
+  ['Performance', { members: { now: 'function', timeOrigin: 'number' } }],
   // Node.js's `process`: its members are read where they are used (see `processExpression`).
-  ['Process', { members: { argv: 'object', env: 'object', cwd: 'function', platform: 'string', version: 'string',
+  ['Process', { members: { argv: 'object', env: 'object', cwd: 'function', platform: 'string', arch: 'string', pid: 'number', version: 'string',
     versions: 'object', exit: 'function', getBuiltinModule: 'function' } }],
   ['TextDecoder', { type: 'host<textdecoder>', members: { decode: 'function', encoding: 'string', fatal: 'boolean', ignoreBOM: 'boolean' } }],
   ['URL', { type: 'host<url>', members: { href: 'string', origin: 'string', protocol: 'string', username: 'string',
@@ -54,6 +55,9 @@ const HOST_TYPES = new Map([
     releaseLock: 'function' } }],
   ['Headers', { type: 'host<headers>', members: { append: 'function', delete: 'function', get: 'function',
     getSetCookie: 'function', has: 'function', set: 'function', keys: 'function', values: 'function',
+    entries: 'function', forEach: 'function' } }],
+  ['FormData', { type: 'host<formdata>', members: { append: 'function', delete: 'function', get: 'function',
+    getAll: 'function', has: 'function', set: 'function', keys: 'function', values: 'function',
     entries: 'function', forEach: 'function' } }],
   ...CANVAS_TYPES,
 ]);
@@ -81,12 +85,13 @@ const HOST_GLOBALS = new Map([
   ['fetch', { typeof: 'function' }],
   ['Response', { typeof: 'function' }],
   ['Headers', { typeof: 'function' }],
+  ['FormData', { typeof: 'function' }],
   ['Request', { typeof: 'function' }],
 ]);
 // The interfaces of fetch the host layer provides (see `fetchExpression`).
-const FETCH_INTERFACES = new Set(['Response', 'Request', 'Headers', 'ReadableStream', 'ReadableStreamDefaultReader']);
+const FETCH_INTERFACES = new Set(['Response', 'Request', 'Headers', 'FormData', 'ReadableStream', 'ReadableStreamDefaultReader']);
 // Interfaces Node.js's declarations (`@types/node`, undici's types) declare beside the DOM's.
-const NODE_DECLARED = new Set(['Blob', 'Response', 'Headers', 'Request', 'RequestInit', 'ReadableStream',
+const NODE_DECLARED = new Set(['Blob', 'Response', 'Headers', 'FormData', 'Request', 'RequestInit', 'ReadableStream',
   'ReadableStreamDefaultReader']);
 // `process.versions` of the Node.js release the host layer is verified against.
 const NODE_VERSIONS = Object.freeze({ node: '24.14.1', acorn: '8.15.0', ada: '3.4.2', amaro: '1.1.7', ares: '1.34.6',
@@ -229,7 +234,7 @@ export function createHost(ctx) {
     if (ts.isIdentifier(node)) {
       const hostName = hostValue(node);
       if (hostName === 'Buffer' || hostName === 'Blob') return hostName;
-      if (['fetch', 'Response', 'Headers', 'Request'].includes(node.text) && fetchDeclared(node)) return node.text;
+      if (['fetch', 'Response', 'Headers', 'FormData', 'Request'].includes(node.text) && fetchDeclared(node)) return node.text;
       return globals.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : undefined;
     }
     if (ts.isPropertyAccessExpression(node) && isGlobalThis(strip(node.expression)) && globals.has(node.name.text)) {
@@ -385,9 +390,16 @@ export function createHost(ctx) {
       if (!ts.isStringLiteralLike(format) || format.text !== 'raw') fail(args[0], "importKey: only the 'raw' format is supported");
       const keyData = lower(args[1], locals, 'bytes', 'importKey key data');
       const { name, properties } = literalAlgorithm(args[2], 'importKey', ['hash']);
-      if (name === 'AES-CBC') {
-        if (properties.has('hash')) fail(args[2], 'importKey: AES-CBC takes no hash');
-        return host('importAesCbc', [receiver, keyData, lower(args[3], locals, 'bool', 'extractable'), usageBits(args[4])],
+      if (name === 'AES-CBC' || name === 'AES-CTR') {
+        if (properties.has('hash')) fail(args[2], `importKey: ${name} takes no hash`);
+        return host(name === 'AES-CTR' ? 'importAesCtr' : 'importAesCbc',
+          [receiver, keyData, lower(args[3], locals, 'bool', 'extractable'), usageBits(args[4])],
+          promise('host<cryptokey>'));
+      }
+      if (name === 'PBKDF2' || name === 'HKDF') {
+        if (properties.has('hash')) fail(args[2], `importKey: ${name} takes no hash`);
+        return host(name === 'PBKDF2' ? 'importPbkdf2' : 'importHkdf',
+          [receiver, keyData, lower(args[3], locals, 'bool', 'extractable'), usageBits(args[4])],
           promise('host<cryptokey>'));
       }
       if (name === 'HMAC') {
@@ -401,14 +413,118 @@ export function createHost(ctx) {
       }
       fail(args[2], `importKey: the ${name} algorithm is not supported by the host layer`);
     }
+    if (method === 'exportKey') {
+      if (args.length !== 2) fail(node, 'exportKey takes a format and a key');
+      const format = strip(args[0]);
+      if (!ts.isStringLiteralLike(format) || format.text !== 'raw') fail(args[0], "exportKey: only the 'raw' format is supported");
+      return host('exportKeyRaw', [receiver, lower(args[1], locals, 'host<cryptokey>', 'the key')], promise('typed<u8>'));
+    }
+    if (method === 'generateKey') {
+      if (args.length !== 3) fail(node, 'generateKey takes an algorithm, extractable and usages');
+      const { name, properties } = literalAlgorithm(args[0], 'generateKey', ['length', 'hash']);
+      if (name === 'AES-CBC' || name === 'AES-CTR') {
+        const length = properties.get('length');
+        if (!length) fail(args[0], `generateKey: ${name} needs a length`);
+        return host('generateAesKey', [receiver, boolLiteral(name === 'AES-CTR'), lower(length, locals, 'f64', 'key length'),
+          lower(args[1], locals, 'bool', 'extractable'), usageBits(args[2])], promise('host<cryptokey>'));
+      }
+      if (name === 'HMAC') {
+        const hashNode = properties.get('hash');
+        if (!hashNode) fail(args[0], 'generateKey: HMAC needs a hash');
+        const hashProperties = literalProperties(hashNode, 'generateKey hash', ['name']);
+        const hash = hashProperties ? hashProperties.get('name') : hashNode;
+        if (!hash) fail(hashNode, 'generateKey: the hash needs a name');
+        const length = properties.get('length') ? lower(properties.get('length'), locals, 'f64', 'HMAC key length')
+          : { kind: 'literal', type: 'f64', value: '0' };
+        return host('generateHmacKey', [receiver, lower(hash, locals, 'text', 'the HMAC hash'), length,
+          lower(args[1], locals, 'bool', 'extractable'), usageBits(args[2])], promise('host<cryptokey>'));
+      }
+      fail(args[0], `generateKey: the ${name} algorithm is not supported by the host layer`);
+    }
+    if (method === 'deriveBits') {
+      if (args.length !== 3) fail(node, 'deriveBits takes an algorithm, a base key and a length');
+      const { name, properties } = literalAlgorithm(args[0], 'deriveBits', ['salt', 'iterations', 'hash', 'info']);
+      const baseKey = lower(args[1], locals, 'host<cryptokey>', 'the base key');
+      const length = lower(args[2], locals, 'f64', 'deriveBits length');
+      if (name === 'PBKDF2') {
+        const saltNode = properties.get('salt');
+        const iterNode = properties.get('iterations');
+        const hashNode = properties.get('hash');
+        if (!saltNode || !iterNode || !hashNode) fail(args[0], 'deriveBits: PBKDF2 needs salt, iterations and hash');
+        const hashProperties = literalProperties(hashNode, 'PBKDF2 hash', ['name']);
+        const hash = hashProperties ? hashProperties.get('name') : hashNode;
+        return host('deriveBitsPbkdf2', [receiver, lower(saltNode, locals, 'bytes', 'salt'),
+          lower(iterNode, locals, 'f64', 'iterations'), lower(hash, locals, 'text', 'hash'), baseKey, length],
+          promise('typed<u8>'));
+      }
+      if (name === 'HKDF') {
+        const hashNode = properties.get('hash');
+        const saltNode = properties.get('salt');
+        const infoNode = properties.get('info');
+        if (!hashNode || !saltNode || !infoNode) fail(args[0], 'deriveBits: HKDF needs hash, salt and info');
+        const hashProperties = literalProperties(hashNode, 'HKDF hash', ['name']);
+        const hash = hashProperties ? hashProperties.get('name') : hashNode;
+        return host('deriveBitsHkdf', [receiver, lower(hash, locals, 'text', 'hash'),
+          lower(saltNode, locals, 'bytes', 'salt'), lower(infoNode, locals, 'bytes', 'info'), baseKey, length],
+          promise('typed<u8>'));
+      }
+      fail(args[0], `deriveBits: the ${name} algorithm is not supported by the host layer`);
+    }
+    if (method === 'deriveKey') {
+      if (args.length !== 5) fail(node, 'deriveKey takes an algorithm, base key, derived key algorithm, extractable and usages');
+      const { name, properties } = literalAlgorithm(args[0], 'deriveKey', ['salt', 'iterations', 'hash', 'info']);
+      const baseKey = lower(args[1], locals, 'host<cryptokey>', 'the base key');
+      const derived = literalAlgorithm(args[2], 'deriveKey derivedKeyType', ['length']);
+      if (derived.name !== 'AES-CBC' && derived.name !== 'AES-CTR') {
+        fail(args[2], `deriveKey: derived algorithm ${derived.name} is not supported by the host layer`);
+      }
+      const derivedLen = derived.properties.get('length');
+      if (!derivedLen) fail(args[2], `deriveKey: ${derived.name} needs a length`);
+      const isCtr = boolLiteral(derived.name === 'AES-CTR');
+      const lenIr = lower(derivedLen, locals, 'f64', 'derived key length');
+      const extractable = lower(args[3], locals, 'bool', 'extractable');
+      const usages = usageBits(args[4]);
+      if (name === 'PBKDF2') {
+        const saltNode = properties.get('salt');
+        const iterNode = properties.get('iterations');
+        const hashNode = properties.get('hash');
+        if (!saltNode || !iterNode || !hashNode) fail(args[0], 'deriveKey: PBKDF2 needs salt, iterations and hash');
+        const hashProperties = literalProperties(hashNode, 'PBKDF2 hash', ['name']);
+        const hash = hashProperties ? hashProperties.get('name') : hashNode;
+        return host('deriveKeyPbkdf2Aes', [receiver, lower(saltNode, locals, 'bytes', 'salt'),
+          lower(iterNode, locals, 'f64', 'iterations'), lower(hash, locals, 'text', 'hash'),
+          baseKey, isCtr, lenIr, extractable, usages], promise('host<cryptokey>'));
+      }
+      if (name === 'HKDF') {
+        const hashNode = properties.get('hash');
+        const saltNode = properties.get('salt');
+        const infoNode = properties.get('info');
+        if (!hashNode || !saltNode || !infoNode) fail(args[0], 'deriveKey: HKDF needs hash, salt and info');
+        const hashProperties = literalProperties(hashNode, 'HKDF hash', ['name']);
+        const hash = hashProperties ? hashProperties.get('name') : hashNode;
+        return host('deriveKeyHkdfAes', [receiver, lower(hash, locals, 'text', 'hash'),
+          lower(saltNode, locals, 'bytes', 'salt'), lower(infoNode, locals, 'bytes', 'info'),
+          baseKey, isCtr, lenIr, extractable, usages], promise('host<cryptokey>'));
+      }
+      fail(args[0], `deriveKey: the ${name} algorithm is not supported by the host layer`);
+    }
     if (method === 'encrypt' || method === 'decrypt') {
       if (args.length !== 3) fail(node, `${method} takes an algorithm, a key and data`);
-      const { name, properties } = literalAlgorithm(args[0], method, ['iv']);
-      if (name !== 'AES-CBC') fail(args[0], `${method}: the ${name} algorithm is not supported by the host layer`);
-      if (!properties.has('iv')) fail(args[0], `${method}: AES-CBC needs an iv`);
-      const iv = lower(properties.get('iv'), locals, 'bytes', 'the iv');
-      return host(method === 'encrypt' ? 'encryptAesCbc' : 'decryptAesCbc', [receiver, iv,
-        lower(args[1], locals, 'host<cryptokey>', 'the key'), lower(args[2], locals, 'bytes', `${method} data`)], promise('typed<u8>'));
+      const { name, properties } = literalAlgorithm(args[0], method, ['iv', 'counter', 'length']);
+      if (name === 'AES-CBC') {
+        if (!properties.has('iv')) fail(args[0], `${method}: AES-CBC needs an iv`);
+        const iv = lower(properties.get('iv'), locals, 'bytes', 'the iv');
+        return host(method === 'encrypt' ? 'encryptAesCbc' : 'decryptAesCbc', [receiver, iv,
+          lower(args[1], locals, 'host<cryptokey>', 'the key'), lower(args[2], locals, 'bytes', `${method} data`)], promise('typed<u8>'));
+      }
+      if (name === 'AES-CTR') {
+        if (!properties.has('counter') || !properties.has('length')) fail(args[0], `${method}: AES-CTR needs counter and length`);
+        const counter = lower(properties.get('counter'), locals, 'bytes', 'the counter');
+        const length = lower(properties.get('length'), locals, 'f64', 'counter length');
+        return host(method === 'encrypt' ? 'encryptAesCtr' : 'decryptAesCtr', [receiver, counter, length,
+          lower(args[1], locals, 'host<cryptokey>', 'the key'), lower(args[2], locals, 'bytes', `${method} data`)], promise('typed<u8>'));
+      }
+      fail(args[0], `${method}: the ${name} algorithm is not supported by the host layer`);
     }
     if (method === 'sign' || method === 'verify') {
       if (args.length !== (method === 'sign' ? 3 : 4)) fail(node, `${method} takes an algorithm, a key${method === 'verify' ? ', a signature' : ''} and data`);
@@ -796,11 +912,14 @@ export function createHost(ctx) {
     if (module === 'url') return urlModuleCall(node, name, locals);
     const promised = module === 'fs/promises';
     if (module !== 'fs' && !promised) fail(node, `${module}.${name} is not supported by the host layer`);
-    const base = promised ? { readFile: 'readFile', writeFile: 'writeFile', readdir: 'readdir', mkdir: 'mkdir' }[name]
-      : { readFileSync: 'readFile', writeFileSync: 'writeFile', existsSync: 'exists', readdirSync: 'readdir', mkdirSync: 'mkdir' }[name];
+    const base = promised
+      ? { readFile: 'readFile', writeFile: 'writeFile', appendFile: 'appendFile', readdir: 'readdir', mkdir: 'mkdir',
+        unlink: 'unlink', rm: 'rm', rename: 'rename', copyFile: 'copyFile' }[name]
+      : { readFileSync: 'readFile', writeFileSync: 'writeFile', appendFileSync: 'appendFile', existsSync: 'exists',
+        readdirSync: 'readdir', mkdirSync: 'mkdir', unlinkSync: 'unlink', rmSync: 'rm', renameSync: 'rename', copyFileSync: 'copyFile' }[name];
     if (!base) fail(node, `${name} of ${module} is not supported by the host layer`);
     const op = suffix => `fs.${suffix}${promised ? '' : 'Sync'}`;
-    const path = () => fsPath(args[0], locals);
+    const path = (index = 0) => fsPath(args[index], locals);
     const promise = inner => promised ? `promise<${inner}>` : inner;
     const expect = (count, usage) => {
       if (!count.includes(args.length)) fail(node, `${name} takes ${usage}`);
@@ -810,13 +929,14 @@ export function createHost(ctx) {
       if (args.length === 1) return host(op('readFile'), [path()], promise('typed<u8>'));
       return host(op('readFileText'), [path(), textEncoding(args[1])], promise('text'));
     }
-    if (base === 'writeFile') {
+    if (base === 'writeFile' || base === 'appendFile') {
       expect([2], 'a path and a string or Uint8Array');
       const data = copyBuffer(ctx.expression(strip(args[1]), locals));
-      if (data.type === 'text') return host(op('writeFileText'), [path(), data.ir], promise('void'));
+      const prefix = base === 'appendFile' ? 'appendFile' : 'writeFile';
+      if (data.type === 'text') return host(op(prefix + 'Text'), [path(), data.ir], promise('void'));
       if (data.type !== 'typed<u8>' && data.type !== 'bytes') fail(args[1], `${name}: the data must be a string or a Uint8Array`);
       const bytes = data.type === 'bytes' ? data.ir : ctx.coerce(data, 'bytes', args[1]);
-      return host(op('writeFileBytes'), [path(), bytes], promise('void'));
+      return host(op(prefix + 'Bytes'), [path(), bytes], promise('void'));
     }
     if (base === 'exists') {
       expect([1], 'a path');
@@ -827,6 +947,26 @@ export function createHost(ctx) {
     if (base === 'readdir') {
       expect([1], 'a path (options are unsupported)');
       return host(op('readdir'), [path()], promise('array<text>'));
+    }
+    if (base === 'unlink') {
+      expect([1], 'a path');
+      return host(op('unlink'), [path()], promise('void'));
+    }
+    if (base === 'rename' || base === 'copyFile') {
+      expect([2], 'a source path and a destination path');
+      return host(op(base), [path(0), path(1)], promise('void'));
+    }
+    if (base === 'rm') {
+      expect([1, 2], 'a path and optional { recursive, force }');
+      let recursive = { kind: 'literal', type: 'bool', value: 'false' };
+      let force = { kind: 'literal', type: 'bool', value: 'false' };
+      if (args[1]) {
+        const properties = literalProperties(args[1], 'rm options', ['recursive', 'force']);
+        if (!properties) fail(args[1], 'rm options must be an object literal');
+        if (properties.has('recursive')) recursive = lower(properties.get('recursive'), locals, 'bool', 'rm recursive');
+        if (properties.has('force')) force = lower(properties.get('force'), locals, 'bool', 'rm force');
+      }
+      return host(op('rm'), [path(), recursive, force], promise('void'));
     }
     expect([1, 2], 'a path and optional { recursive }');
     return host(op('mkdir'), [path(), recursiveOption(args[1], locals)], promise('void'));
@@ -1130,6 +1270,8 @@ export function createHost(ctx) {
       return host('process.argv', [], 'array<text>');
     }
     if (name === 'platform') return host('process.platform', [], 'text');
+    if (name === 'arch') return host('process.arch', [], 'text');
+    if (name === 'pid') return host('process.pid', [], 'f64');
     if (name === 'exitCode') return host('process.exitCode', [], 'optionalnumber');
     if (name === 'versions') fail(node, 'process.versions is read by name (process.versions.node)');
     if (name === 'version') return { type: 'text', ir: textLiteral(NODE_VERSION) };
@@ -2036,9 +2178,19 @@ export function createHost(ctx) {
         && globalName(node.expression.expression) === 'performance' && !node.arguments.length) {
       return host('performanceNow', [], 'f64');
     }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === 'timeOrigin'
+        && globalName(node.expression) === 'performance') {
+      return host('performanceTimeOrigin', [], 'f64');
+    }
     if (name === 'crypto') return host('crypto', [], 'host<crypto>');
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'subtle' && interfaceAt(node.expression) === 'Crypto') {
       return host('subtle', [lower(node.expression, locals, 'host<crypto>', 'the crypto object')], 'host<subtle>');
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'CryptoKey') {
+      const prop = node.name.text;
+      if (prop === 'type') return host('key.type', [lower(node.expression, locals, 'host<cryptokey>', 'the key')], 'text');
+      if (prop === 'extractable') return host('key.extractable', [lower(node.expression, locals, 'host<cryptokey>', 'the key')], 'bool');
+      if (prop === 'usages') return host('key.usages', [lower(node.expression, locals, 'host<cryptokey>', 'the key')], 'array<text>');
     }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Uint8Array'
         && libraryDeclared(checker.getSymbolAtLocation(node.expression)) && node.arguments?.length > 1
@@ -2180,9 +2332,13 @@ export function createHost(ctx) {
       const blob = hold(value.ir);
       return [host('fetch.blobBytes', [blob], 'typed<u8>').ir, host('fetch.blobType', [blob], 'optionaltext').ir];
     }
+    if (value.type === 'host<formdata>') {
+      const form = hold(value.ir);
+      return [host('formdata.body', [form], 'typed<u8>').ir, host('formdata.contentType', [form], 'optionaltext').ir];
+    }
     const bytes = copyBuffer(ctx.readShared(value, strip(node)));
     if (bytes.type === 'typed<u8>') return [bytes.ir, none('optionaltext')];
-    fail(node, 'a fetch body must be a string, a Uint8Array, URLSearchParams or a Blob');
+    fail(node, 'a fetch body must be a string, a Uint8Array, URLSearchParams, FormData or a Blob');
   }
 
   // String-valued `RequestInit` members a request passes on (native requests use `redirect`).
@@ -2381,10 +2537,14 @@ export function createHost(ctx) {
         && fetchReference(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === 'bind')) {
       return fetchValue(node);
     }
-    if (ts.isNewExpression(node) && ['Headers', 'Request', 'Response'].includes(globalName(node.expression))) {
+    if (ts.isNewExpression(node) && ['Headers', 'FormData', 'Request', 'Response'].includes(globalName(node.expression))) {
       const args = node.arguments ?? [];
       if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
       const kind = globalName(node.expression);
+      if (kind === 'FormData') {
+        if (args.length) fail(node, 'new FormData() takes no arguments');
+        return host('formdata.new', [], 'host<formdata>');
+      }
       if (kind === 'Headers') {
         if (args.length > 1) fail(node, 'Headers takes one init');
         if (!args.length || ctx.isUndefined(strip(args[0]))) return host('headers.new', [], 'host<headers>');
@@ -2421,7 +2581,8 @@ export function createHost(ctx) {
     };
     const OWNERS = { Response: 'response', Request: 'request', ReadableStream: 'stream', ReadableStreamReadResult: 'result' };
     const TYPES = { Response: 'host<response>', Request: 'host<request>', ReadableStream: 'host<bodystream>',
-      ReadableStreamDefaultReader: 'host<bodyreader>', ReadableStreamReadResult: 'host<readresult>', Headers: 'host<headers>' };
+      ReadableStreamDefaultReader: 'host<bodyreader>', ReadableStreamReadResult: 'host<readresult>', Headers: 'host<headers>',
+      FormData: 'host<formdata>' };
     if (ts.isPropertyAccessExpression(node) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
       const owner = fetchOwner(node.expression);
       if (!owner) return undefined;
@@ -2479,6 +2640,19 @@ export function createHost(ctx) {
       if (method === 'cancel') return host('reader.cancel', [receiver], 'promise<void>');
       if (method === 'releaseLock') { noArguments(); return host('reader.releaseLock', [receiver], 'void'); }
       fail(node, `ReadableStreamDefaultReader.${method} is not supported by the host layer`);
+    }
+    if (owner === 'FormData') {
+      const text = (index, what) => lower(args[index], locals, 'text', what);
+      const arity = count => { if (args.length !== count) fail(node, `FormData.${method} takes ${count} argument${count === 1 ? '' : 's'}`); };
+      switch (method) {
+        case 'get': arity(1); return host('formdata.get', [receiver, text(0, 'the field name')], 'optionaltext');
+        case 'getAll': arity(1); return host('formdata.getAll', [receiver, text(0, 'the field name')], 'array<text>');
+        case 'has': arity(1); return host('formdata.has', [receiver, text(0, 'the field name')], 'bool');
+        case 'set': arity(2); return host('formdata.set', [receiver, text(0, 'the field name'), text(1, 'the field value')], 'void');
+        case 'append': arity(2); return host('formdata.append', [receiver, text(0, 'the field name'), text(1, 'the field value')], 'void');
+        case 'delete': arity(1); return host('formdata.delete', [receiver, text(0, 'the field name')], 'void');
+        default: fail(node, `FormData.${method} is not supported by the host layer`);
+      }
     }
     if (owner !== 'Headers') fail(node, `${owner}.${method} is not supported by the host layer`);
     const text = (index, what) => lower(args[index], locals, 'text', what);

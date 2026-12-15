@@ -661,7 +661,7 @@ export function f(): number { return structuredClone(new Box()).value; }`, /stru
   a[0] = 1;
   return b[0] ?? 0;
 }`, /cannot change/u],
-    ['a crypto key property', `export async function f(k: CryptoKey): Promise<boolean> { return k.extractable; }`, /./u],
+    ['an unsupported crypto key property', `export async function f(k: CryptoKey): Promise<string> { return k.algorithm.name; }`, /./u],
     ['bytes an async function shares with its caller', `async function first(data: Uint8Array): Promise<number> {
   await null;
   return data[0] ?? -1;

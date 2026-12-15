@@ -374,7 +374,7 @@ test('weak collections outside the exact subset fail at conversion', async t => 
     ['a dynamic value as a key', 'const m = new WeakMap<object, number>();\nfunction g(o: object | undefined): boolean { return o ? m.has(o) : false; }\n'
       + 'export function f(): boolean { return g(undefined); }',
       /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],
-    ['set as a value', 'export function f(n: Node): boolean { const m = new WeakMap<Node, number>(); return m.set(n, 1).has(n); }',
-      /use set as a statement/u],
+    ['register as a value', 'export function f(n: Node): void { const r = new FinalizationRegistry<number>(() => {}); const x = r.register(n, 1); void x; }',
+      /use register as a statement/u],
   ], NODE);
 });

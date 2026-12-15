@@ -73,3 +73,22 @@ interface ImportMeta {
   url: string;
   resolve(specifier: string): string;
 }
+
+interface FormData {
+  append(name: string, value: string): void;
+  delete(name: string): void;
+  get(name: string): string | null;
+  getAll(name: string): string[];
+  has(name: string): boolean;
+  set(name: string, value: string): void;
+  forEach(callback: (value: string, key: string, parent: FormData) => void, thisArg?: unknown): void;
+  entries(): IterableIterator<[string, string]>;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<string>;
+  [Symbol.iterator](): IterableIterator<[string, string]>;
+}
+
+declare var FormData: {
+  prototype: FormData;
+  new (): FormData;
+};

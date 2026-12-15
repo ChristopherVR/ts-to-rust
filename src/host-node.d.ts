@@ -119,6 +119,8 @@ interface NodeProcess {
   readonly env: { readonly [name: string]: string | undefined };
   cwd(): string;
   readonly platform: 'aix' | 'android' | 'darwin' | 'freebsd' | 'linux' | 'openbsd' | 'sunos' | 'win32';
+  readonly arch: string;
+  readonly pid: number;
   readonly version: string;
   /** Node.js's `process.versions`, read by name. */
   readonly versions: { readonly [name in 'node' | 'acorn' | 'ada' | 'amaro' | 'ares' | 'brotli' | 'cldr' | 'icu' | 'llhttp'
@@ -166,10 +168,15 @@ declare module 'node:fs' {
   export function readFileSync(path: string | URL, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): string;
   /** Replaces the file's contents: a string is written as UTF-8. */
   export function writeFileSync(path: string | URL, data: string | Uint8Array): void;
+  export function appendFileSync(path: string | URL, data: string | Uint8Array): void;
   export function existsSync(path: string | URL): boolean;
   /** The names of a directory's entries. */
   export function readdirSync(path: string | URL): string[];
   export function mkdirSync(path: string | URL, options?: { recursive?: boolean }): void;
+  export function unlinkSync(path: string | URL): void;
+  export function rmSync(path: string | URL, options?: { recursive?: boolean; force?: boolean }): void;
+  export function renameSync(oldPath: string | URL, newPath: string | URL): void;
+  export function copyFileSync(src: string | URL, dest: string | URL): void;
 }
 
 declare module 'fs' {
@@ -181,8 +188,13 @@ declare module 'node:fs/promises' {
   export function readFile(path: string | URL, encoding: 'utf8' | 'utf-8' | 'latin1'): Promise<string>;
   export function readFile(path: string | URL, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): Promise<string>;
   export function writeFile(path: string | URL, data: string | Uint8Array): Promise<void>;
+  export function appendFile(path: string | URL, data: string | Uint8Array): Promise<void>;
   export function readdir(path: string | URL): Promise<string[]>;
   export function mkdir(path: string | URL, options?: { recursive?: boolean }): Promise<void>;
+  export function unlink(path: string | URL): Promise<void>;
+  export function rm(path: string | URL, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
+  export function rename(oldPath: string | URL, newPath: string | URL): Promise<void>;
+  export function copyFile(src: string | URL, dest: string | URL): Promise<void>;
 }
 
 declare module 'fs/promises' {
@@ -374,3 +386,11 @@ interface ImportMeta {
 /** CommonJS (`.cts`): the directory and the path of the module's source file. */
 declare var __dirname: string;
 declare var __filename: string;
+
+interface RegExpConstructor {
+  escape(str: string): string;
+}
+
+interface ErrorConstructor {
+  isError(arg: unknown): arg is Error;
+}

@@ -299,6 +299,9 @@ pub(crate) enum TextOp {
     IsWellFormed,
     /// `text.toWellFormed()`: `text` with every lone surrogate replaced by U+FFFD.
     ToWellFormed,
+    /// `RegExp.escape(text)`: ECMAScript 2025 pattern escaping.
+    #[serde(rename = "regexpescape")]
+    RegExpEscape,
     /// `text.replace(search, replacement)` with a runtime string search pattern.
     Replace,
     /// `text.replaceAll(search, replacement)` with a runtime string search pattern.
@@ -382,6 +385,9 @@ pub(crate) enum CallbackOp {
     Reduce,
     ReduceRight,
     FlatMap,
+    GroupByMap,
+    GroupByDict,
+    GroupByDictOpt,
 }
 
 /// An arrow function or function reference passed to an array method. `return` in its body
@@ -1086,6 +1092,12 @@ pub(crate) enum Expr {
         ty: Scalar,
         input: Box<Expr>,
     },
+    /// `Object.fromEntries(pairs)` of an array of `[key, value]` tuples.
+    DictFromPairs {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        input: Box<Expr>,
+    },
     /// `left ** right` and `Math.pow(left, right)`: IEEE `pow` with ECMAScript's NaN cases.
     Pow {
         left: Box<Expr>,
@@ -1267,6 +1279,10 @@ pub(crate) enum Expr {
         start: Box<Expr>,
         end: Option<Box<Expr>>,
     },
+    /// `items.flat()` (one level): flattens `Vec<Vec<T>>` into `Vec<T>`.
+    ArrayFlat {
+        input: Box<Expr>,
+    },
     /// `items.join(separator)` on a string or number array.
     ArrayJoin {
         input: Box<Expr>,
@@ -1393,6 +1409,13 @@ pub(crate) enum Expr {
     MapHas {
         input: Box<Expr>,
         key: Box<Expr>,
+    },
+    /// ES2025 Set operations (`union`, `intersection`, `difference`, `symmetricDifference`,
+    /// `isSubsetOf`, `isSupersetOf`, `isDisjointFrom`).
+    SetOp {
+        op: String,
+        input: Box<Expr>,
+        other: Box<Expr>,
     },
     /// `map.size` / `set.size`.
     MapSize {

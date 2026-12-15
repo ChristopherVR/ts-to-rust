@@ -2994,9 +2994,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // Array methods over data (`NAMES.map((name) => ...)`) only run compiled callbacks.
     if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
-        && ['map', 'filter', 'flatMap', 'slice', 'join', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex', 'reduce', 'reduceRight', 'toReversed', 'toSorted', 'toSpliced', 'with', 'toLowerCase',
-          'toUpperCase', 'trim', 'split', 'concat', 'replace', 'replaceAll', 'trimStart', 'trimEnd', 'padStart', 'padEnd',
-          'repeat', 'substring', 'substr', 'isWellFormed', 'toWellFormed'].includes(node.expression.name.text)) {
+        && ['map', 'filter', 'flatMap', 'flat', 'slice', 'join', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex', 'reduce', 'reduceRight', 'toReversed', 'toSorted', 'toSpliced', 'with', 'toLowerCase',
+          'toUpperCase', 'trim', 'split', 'concat', 'replace', 'replaceAll', 'trimStart', 'trimEnd', 'trimLeft', 'trimRight', 'padStart', 'padEnd',
+          'repeat', 'substring', 'substr', 'isWellFormed', 'toWellFormed',
+          'union', 'intersection', 'difference', 'symmetricDifference', 'isSubsetOf', 'isSupersetOf', 'isDisjointFrom'].includes(node.expression.name.text)) {
       validateData(node.expression.expression);
       return node.arguments.forEach(validateData);
     }
@@ -6802,6 +6803,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             && builtin(receiver) && args.every(arg => arg.type === 'f64')) {
           return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir), points: name === 'fromCodePoint' } };
         }
+        if (name === 'escape' && ts.isIdentifier(receiver) && receiver.text === 'RegExp' && builtin(receiver)) {
+          if (args.length !== 1 || args[0].type !== 'text') fail(node, 'RegExp.escape requires one string argument');
+          return { type: 'text', ir: { kind: 'textop', op: 'regexpescape', input: args[0].ir, args: [] } };
+        }
         if (name === 'subarray' && returnedValue(node) && args.length <= 2 && args.every(arg => arg.type === 'f64')) {
           // `return bytes.subarray(a, b)` (also `return { c: bytes.subarray(a, b) }`) of a typed
           // array this function owns, named once by the return: nothing else can see the buffer
@@ -8300,7 +8305,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // URLSearchParams and Headers share the entry loop, but not the Map operations.
   function collectionType(node, iteration = false) {
     const value = valueType(typeAt(node));
-    if (iteration && (value === 'host<urlsearchparams>' || value === 'host<headers>')) return value;
+    if (iteration && (value === 'host<urlsearchparams>' || value === 'host<headers>' || value === 'host<formdata>')) return value;
     const type = sharedCollectionOf(value)?.sharedCollection ?? value;
     return keyOf(type) ? type : undefined;
   }
@@ -8534,6 +8539,78 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const part = iterableArray(node.arguments[0], locals);
       return { type: part.type, ir: { kind: 'arrayconcat', type: part.type, parts: [part.ir] } };
     }
+    if (ts.isIdentifier(target.expression) && target.expression.text === 'Map' && builtin(target.expression)
+        && target.name.text === 'groupBy') {
+      if (node.arguments.length !== 2 || node.arguments.some(ts.isSpreadElement)) {
+        fail(node, 'Map.groupBy takes an iterable and a key selector');
+      }
+      const part = iterableArray(node.arguments[0], locals);
+      const element = elementOf(part.type);
+      if (!element) fail(node.arguments[0], 'Map.groupBy needs an iterable of supported values');
+      const outType = unshared(valueType(checker.getTypeAtLocation(node)));
+      const pair = mapOf(outType);
+      if (!pair) fail(node, 'unsupported Map.groupBy result type: ' + typeName(checker.getTypeAtLocation(node)));
+      const callback = lowerCallback(node.arguments[1], locals, { element, result: pair[0], owner: 'from' });
+      return { type: outType, ir: { kind: 'arraycallback', op: 'groupbymap', input: part.ir, callback } };
+    }
+    if (ts.isIdentifier(target.expression) && target.expression.text === 'Object' && builtin(target.expression)
+        && target.name.text === 'groupBy') {
+      if (node.arguments.length !== 2 || node.arguments.some(ts.isSpreadElement)) {
+        fail(node, 'Object.groupBy takes an iterable and a key selector');
+      }
+      const part = iterableArray(node.arguments[0], locals);
+      const element = elementOf(part.type);
+      if (!element) fail(node.arguments[0], 'Object.groupBy needs an iterable of supported values');
+      const groupType = arrayOf(element);
+      const outType = unshared(safeValueType(checker.getTypeAtLocation(node)));
+      const isOpt = dictOf(outType) === optionalOf(groupType);
+      const resultType = isOpt ? outType : `dict<${groupType}>`;
+      const callback = lowerCallback(node.arguments[1], locals, { element, result: 'text', owner: 'from' });
+      return {
+        type: resultType,
+        ir: { kind: 'arraycallback', op: isOpt ? 'groupbydictopt' : 'groupbydict', input: part.ir, callback },
+      };
+    }
+    if (ts.isIdentifier(target.expression) && target.expression.text === 'Object' && builtin(target.expression)
+        && target.name.text === 'fromEntries') {
+      if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) {
+        fail(node, 'Object.fromEntries takes an iterable of [key, value] pairs');
+      }
+      const part = iterableArray(node.arguments[0], locals);
+      const pair = elementOf(part.type);
+      const fields = pair && tupleOf(pair);
+      let value;
+      if (fields && fields.length === 2 && fields[0].type === 'text') {
+        value = fields[1].type;
+      } else if (pair && elementOf(pair) === 'text') {
+        value = 'text';
+      } else {
+        fail(node.arguments[0], 'Object.fromEntries requires an iterable of [string, value] pairs');
+      }
+      const type = `dict<${value}>`;
+      return { type, ir: { kind: 'dictfrompairs', type, input: part.ir } };
+    }
+    if (ts.isIdentifier(target.expression) && target.expression.text === 'Error' && builtin(target.expression)
+        && target.name.text === 'isError') {
+      if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) {
+        fail(node, 'Error.isError takes one argument');
+      }
+      const argNode = node.arguments[0];
+      const reason = rejectionReason(argNode, locals);
+      if (reason) return { type: 'bool', ir: { kind: 'errorpart', value: reason, part: 'iserror' } };
+      const value = expression(argNode, locals);
+      const isErrorType = t => t === 'host<domexception>'
+        || Boolean(errorRoot && classOf(t) === errorRoot.name);
+      const def = definedOf(value.type);
+      if (def && isErrorType(def)) {
+        return { type: 'bool', ir: { kind: 'isdefined', value: value.ir } };
+      }
+      const result = isErrorType(value.type) ? TRUE : FALSE;
+      return {
+        type: 'bool',
+        ir: isPure(argNode) ? result : { kind: 'bind', name: '__tsr_err' + chainCount++, value: value.ir, then: result },
+      };
+    }
     const type = collectionType(target.expression);
     if (!type) return undefined;
     const name = target.name.text;
@@ -8572,6 +8649,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       case 'set': case 'add': case 'clear':
         fail(node, `${kind}.${name} must be a statement (JavaScript would share the ${kind} it returns)`);
         break;
+      case 'union': case 'intersection': case 'difference': case 'symmetricDifference':
+      case 'isSubsetOf': case 'isSupersetOf': case 'isDisjointFrom': {
+        if (value) fail(node, `Map.${name} is unsupported`);
+        if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) {
+          fail(node, `Set.${name} takes one Set argument`);
+        }
+        const input = readShared(definedReceiver(expression(target.expression, locals), target.expression), target.expression);
+        const other = readShared(definedReceiver(expression(node.arguments[0], locals), node.arguments[0]), node.arguments[0]);
+        if (setOf(other.type) !== key) {
+          fail(node.arguments[0], `Set.${name} requires a Set with matching element type`);
+        }
+        const predicate = name.startsWith('is');
+        return {
+          type: predicate ? 'bool' : unshared(type),
+          ir: { kind: 'setop', op: name, input: input.ir, other: other.ir },
+        };
+      }
       case 'keys': case 'values': case 'entries':
         fail(node, `${kind} iterators are only supported in for...of, spread, Array.from and new Set`);
         break;
@@ -8714,8 +8808,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!type) return undefined;
     const params = type === 'host<urlsearchparams>';
     const headers = type === 'host<headers>';
-    const hostPairs = params || headers;
-    const label = headers ? 'Headers' : 'URLSearchParams';
+    const formdata = type === 'host<formdata>';
+    const hostPairs = params || headers || formdata;
+    const label = headers ? 'Headers' : formdata ? 'FormData' : 'URLSearchParams';
     // Whole pairs use the iterator path to bind a fresh array per step.
     if (params && part === 'entries' && ts.isVariableDeclarationList(node.initializer)
         && ts.isIdentifier(node.initializer.declarations[0].name)) return undefined;
@@ -8784,9 +8879,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = collectionType(receiver, true);
     if (call.arguments.length !== 1) fail(call, 'forEach takes one callback (no thisArg)');
     const input = expression(receiver, locals);
-    if (type === 'host<urlsearchparams>' || type === 'host<headers>') {
+    if (type === 'host<urlsearchparams>' || type === 'host<headers>' || type === 'host<formdata>') {
       const callback = lowerCallback(call.arguments[0], locals, { element: 'text', index: 'text',
-        result: 'optionalnumber', void: true, owner: type === 'host<headers>' ? 'Headers' : 'URLSearchParams' });
+        result: 'optionalnumber', void: true, owner: type === 'host<headers>' ? 'Headers' : type === 'host<formdata>' ? 'FormData' : 'URLSearchParams' });
       return [{ kind: 'foreach', input: input.ir, callback }];
     }
     const symbol = ts.isIdentifier(stripParens(receiver)) && checker.getSymbolAtLocation(stripParens(receiver));
@@ -9179,6 +9274,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fnNode = stripParens(fnNode);
     if (owner === 'URLSearchParams') ownerType = 'host<urlsearchparams>';
     if (owner === 'Headers') ownerType = 'host<headers>';
+    if (owner === 'FormData') ownerType = 'host<formdata>';
     const roles = reduce ? ['accumulator', 'element', 'index']
       : owner === 'sort' ? ['element', 'other'] : ['element', 'index'];
     const roleType = role => role === 'accumulator' ? result : role === 'index' ? indexType
@@ -9375,7 +9471,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declared = type === DYN && (paramType.flags & ts.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic))
         ? DYN : paramStatic;
       // A Uint8Array parameter spells a borrowed view; the element of an array of owned bytes is one.
-      const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>';
+      const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>'
+        || owner === 'FormData' && role === 'element' && type === 'text';
       if (declared !== type && !borrows) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true, loopBorrow: role === 'other' && isCollection(type) }, scope);
@@ -10939,6 +11036,48 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const outType = readType === 'bytes' ? 'typed<u8>' : input.type;
       return { type: outType, ir: { kind: 'arraywith', input: input.ir, index, value } };
     }
+    if (elementOf(readType) && name === 'flat' && node.arguments.length <= 1) {
+      if (node.arguments.some(ts.isSpreadElement)) fail(node, 'flat does not support spread arguments');
+      let depth = 1;
+      let runtimeDepth;
+      if (node.arguments.length === 1) {
+        const arg = stripParens(node.arguments[0]);
+        if (arg.kind === K.UndefinedKeyword || ts.isIdentifier(arg) && arg.text === 'undefined') {
+          depth = 1;
+        } else if (ts.isIdentifier(arg) && arg.text === 'Infinity' && builtin(arg)) {
+          depth = Infinity;
+        } else if (ts.isPrefixUnaryExpression(arg) && arg.operator === K.MinusToken
+            && ts.isIdentifier(stripParens(arg.operand)) && stripParens(arg.operand).text === 'Infinity' && builtin(stripParens(arg.operand))) {
+          depth = 0;
+        } else if (ts.isNumericLiteral(arg) || ts.isPrefixUnaryExpression(arg) && arg.operator === K.MinusToken && ts.isNumericLiteral(stripParens(arg.operand))) {
+          const raw = ts.isNumericLiteral(arg) ? Number(arg.text) : -Number(stripParens(arg.operand).text);
+          depth = Number.isNaN(raw) || raw <= 0 ? 0 : Math.trunc(raw);
+        } else {
+          runtimeDepth = expression(arg, locals);
+          if (runtimeDepth.type !== 'f64') fail(arg, 'flat depth must be a number');
+          depth = 0;
+        }
+      }
+      const input = readShared(expression(target.expression, locals), target.expression);
+      const outType = unshared(valueType(typeAt(node)));
+      let current = input.type;
+      let levels = 0;
+      while (levels < depth && elementOf(current) && elementOf(elementOf(current))) {
+        current = elementOf(current);
+        levels++;
+      }
+      if (runtimeDepth && elementOf(elementOf(input.type))) {
+        fail(node.arguments[0], 'flat over nested arrays requires a numeric literal depth or Infinity');
+      }
+      let ir = input.ir;
+      if (levels === 0) {
+        ir = { kind: 'arrayslice', input: ir, start: { kind: 'literal', type: 'f64', value: '0' } };
+        if (runtimeDepth) ir = { kind: 'bind', name: tempName('depth'), value: runtimeDepth.ir, then: ir };
+      } else {
+        for (let i = 0; i < levels; i++) ir = { kind: 'arrayflat', input: ir };
+      }
+      return { type: current, ir };
+    }
     if (elementOf(readType) && name === 'slice' && node.arguments.length <= 2) {
       const input = expression(target.expression, locals);
       const [start, end] = expectTypes(args(), ['f64', 'f64']);
@@ -10965,11 +11104,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const search = { includes: 'includes', startsWith: 'startswith', endsWith: 'endswith', indexOf: 'indexof' };
     const ops = { trim: ['trim', []], trimStart: ['trimstart', []], trimEnd: ['trimend', []],
+      trimLeft: ['trimstart', []], trimRight: ['trimend', []],
       toUpperCase: ['upper', []], toLowerCase: ['lower', []], substring: ['substring', ['f64', 'f64']],
       substr: ['substr', ['f64', 'f64']], padStart: ['padstart', ['f64', 'text']], padEnd: ['padend', ['f64', 'text']], repeat: ['repeat', ['f64']],
       lastIndexOf: ['lastindexof', ['text', 'f64']], split: ['split', ['text', 'f64']],
       localeCompare: ['localecompare', ['text']], at: ['at', ['f64']],
       isWellFormed: ['iswellformed', []], toWellFormed: ['towellformed', []] };
+    if (name === 'concat') {
+      const input = expression(target.expression, locals);
+      let acc = input.ir;
+      for (const argNode of node.arguments) {
+        if (ts.isSpreadElement(argNode)) {
+          const spread = readShared(expression(argNode.expression, locals), argNode.expression);
+          if (elementOf(spread.type) !== 'text') fail(argNode, 'string.concat spread requires a string array');
+          const joined = { kind: 'arrayjoin', input: spread.ir, separator: { kind: 'textliteral', units: [] } };
+          acc = { kind: 'textconcat', left: acc, right: joined };
+        } else {
+          const piece = toText(expression(argNode, locals), argNode);
+          acc = { kind: 'textconcat', left: acc, right: piece };
+        }
+      }
+      if (!node.arguments.length) {
+        acc = { kind: 'textconcat', left: acc, right: { kind: 'textliteral', units: [] } };
+      }
+      return { type: 'text', ir: acc };
+    }
     if (search[name]) {
       const input = expression(target.expression, locals);
       const [needle, position] = expectTypes(args(), ['text', 'f64']);
@@ -11176,10 +11335,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const [op, arity, most = arity] = method;
     const args = node.arguments;
     if (args.length < arity || args.length > most) fail(node, `${name} takes ${arity === most ? arity : arity + ' or ' + most} arguments`);
-    const receiver = expression(node.expression.expression, locals).ir;
+    const receiverExpr = expression(node.expression.expression, locals);
+    const receiver = receiverExpr.ir;
     const [key, value] = kind === 'weakmap' ? split(inner) : [inner];
-    // `set`, `add` and `register` return the collection (or undefined): only as statements.
-    if (['set', 'add', 'register'].includes(op) && !ts.isExpressionStatement(node.parent)) {
+    // `register` returns undefined: only as a statement. `set` and `add` return the collection handle.
+    if (op === 'register' && !ts.isExpressionStatement(node.parent)) {
       fail(node, `use ${name} as a statement`);
     }
     let lowered;
@@ -11192,7 +11352,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         : coerce(owned(expression(arg, locals), arg), value, arg));
     }
     const result = { get: definedOf(value) ? value : optionalOf(value ?? 'f64'), has: 'bool', delete: 'bool', unregister: 'bool',
-      deref: optionalOf(inner), set: 'void', add: 'void', register: 'void' }[op];
+      deref: optionalOf(inner), set: receiverExpr.type, add: receiverExpr.type, register: 'void' }[op];
     const symbolcheck = registrySymbol || op === 'register' && (definedOf(inner) ?? inner) === 'weakkey'
       || (key === 'symbol' || key === 'weakkey') && (op === 'set' || op === 'add');
     return { type: result, ir: { kind: 'weakcall', op, args: [receiver, ...lowered], symbolcheck } };
@@ -14254,7 +14414,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             && !q(stripParens(node.expression)) && (
               ['match', 'split'].includes(stripParens(node.expression).name.text)
                 && safeValueType(typeAt(stripParens(node.expression).expression)) === 'text'
-              || ['map', 'filter', 'slice', 'concat', 'flatMap', 'toReversed', 'toSorted', 'toSpliced', 'with'].includes(stripParens(node.expression).name.text)
+              || ['map', 'filter', 'flat', 'slice', 'concat', 'flatMap', 'toReversed', 'toSorted', 'toSpliced', 'with',
+                'union', 'intersection', 'difference', 'symmetricDifference', 'groupBy', 'fromEntries'].includes(stripParens(node.expression).name.text)
               || stripParens(node.expression).name.text === 'reverse' && fresh(stripParens(node.expression).expression, false)
             );
           return ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isNewExpression(node)

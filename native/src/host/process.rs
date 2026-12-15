@@ -61,6 +61,26 @@ pub mod __tsr_host_process {
         name.encode_utf16().collect()
     }
 
+    /// `process.arch`: Node.js's name of the CPU architecture.
+    pub fn arch() -> Vec<u16> {
+        let name = match ::std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "x86" => "ia32",
+            "aarch64" => "arm64",
+            "arm" => "arm",
+            "riscv64" => "riscv64",
+            "powerpc64" => "ppc64",
+            "s390x" => "s390x",
+            other => other,
+        };
+        name.encode_utf16().collect()
+    }
+
+    /// `process.pid`: the current process identifier.
+    pub fn pid() -> f64 {
+        f64::from(::std::process::id())
+    }
+
     /// `process.exitCode`, as Node.js keeps it (a 32-bit integer).
     static EXIT_CODE: ::std::sync::Mutex<Option<i32>> = ::std::sync::Mutex::new(None);
 

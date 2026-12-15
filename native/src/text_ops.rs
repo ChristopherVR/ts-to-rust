@@ -1220,4 +1220,66 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper regexp_escape
+    /// `RegExp.escape(text)`: ECMAScript 2025 escaping over UTF-16 code units.
+    pub(super) fn regexp_escape(text: &[u16]) -> Vec<u16> {
+        let mut out = Vec::with_capacity(text.len());
+        let mut i = 0;
+        let hex = |n: u16| -> u16 { if n < 10 { 48 + n } else { 87 + n } };
+        while i < text.len() {
+            let unit = text[i];
+            let first = i == 0;
+            // Surrogate pair: supplementary code point >= U+10000, emitted unchanged.
+            if (0xD800..0xDC00).contains(&unit)
+                && text.get(i + 1).is_some_and(|next| (0xDC00..0xE000).contains(next))
+            {
+                out.push(unit);
+                out.push(text[i + 1]);
+                i += 2;
+                continue;
+            }
+            if first && matches!(unit, 48..=57 | 65..=90 | 97..=122) {
+                out.extend_from_slice(&[92, 120, hex(unit >> 4), hex(unit & 0xF)]);
+            } else if matches!(
+                unit,
+                94 | 36 | 92 | 46 | 42 | 43 | 63 | 40 | 41 | 91 | 93 | 123 | 125 | 124 | 47
+            ) {
+                out.push(92);
+                out.push(unit);
+            } else if let Some(ctrl) = match unit {
+                9 => Some(116_u16),  // \t
+                10 => Some(110_u16), // \n
+                11 => Some(118_u16), // \v
+                12 => Some(102_u16), // \f
+                13 => Some(114_u16), // \r
+                _ => None,
+            } {
+                out.push(92);
+                out.push(ctrl);
+            } else if matches!(
+                unit,
+                32 | 33 | 34 | 35 | 37 | 38 | 39 | 44 | 45 | 58 | 59 | 60 | 61 | 62 | 64 | 96 | 126 | 0x00A0
+            ) {
+                out.extend_from_slice(&[92, 120, hex(unit >> 4), hex(unit & 0xF)]);
+            } else if matches!(
+                unit,
+                0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF | 0xD800..=0xDFFF
+            ) {
+                out.extend_from_slice(&[
+                    92,
+                    117,
+                    hex((unit >> 12) & 0xF),
+                    hex((unit >> 8) & 0xF),
+                    hex((unit >> 4) & 0xF),
+                    hex(unit & 0xF),
+                ]);
+            } else {
+                out.push(unit);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    // @end-helper
 }

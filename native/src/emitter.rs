@@ -2368,6 +2368,7 @@ impl<'m> Emitter<'m> {
                     ty.map_key().is_some()
                         || ty == Scalar::host(crate::types::Host::UrlSearchParams)
                         || ty == Scalar::host(crate::types::Host::Headers)
+                        || ty == Scalar::host(crate::types::Host::FormData)
                 } =>
             {
                 if callback.accumulator.is_some() {
@@ -3133,7 +3134,8 @@ impl<'m> Emitter<'m> {
         let ty = self.expression_type(input, scope)?;
         let params = ty == Scalar::host(crate::types::Host::UrlSearchParams);
         let headers = ty == Scalar::host(crate::types::Host::Headers);
-        let host_pairs = params || headers;
+        let formdata = ty == Scalar::host(crate::types::Host::FormData);
+        let host_pairs = params || headers || formdata;
         let (key_ty, value_ty) = if host_pairs {
             (Scalar::Text, Some(Scalar::Text))
         } else if let Some(key_ty) = ty.map_key() {
@@ -3203,7 +3205,7 @@ impl<'m> Emitter<'m> {
                     let key = pattern(key, key_ty)?;
                     let value = pattern(value, value_ty)?;
                     let owner = pattern(owner, ty)?;
-                    let iter = if headers {
+                    let iter = if headers || formdata {
                         "entries_with_owner"
                     } else {
                         "entries"
@@ -3370,6 +3372,47 @@ impl<'m> Emitter<'m> {
                     format!("let mut {out}: {result} = ::std::vec::Vec::new();"),
                     result,
                     Box::new(move |value: &str, _: &str| format!("{out}.extend({value});")),
+                )
+            }
+            CallbackOp::GroupByMap => {
+                let Some(map_ty) = Scalar::map(result, ty) else {
+                    return invalid("Map.groupBy key or value type is unsupported");
+                };
+                (
+                    format!("let mut {out}: {map_ty} = self::__tsr_map::Map::new();"),
+                    map_ty,
+                    Box::new(move |value: &str, item: &str| {
+                        format!("{out}.push_group({value}, {item});")
+                    }),
+                )
+            }
+            CallbackOp::GroupByDict => {
+                needs(Scalar::Text)?;
+                let Some(dict_ty) = Scalar::dict(ty) else {
+                    return invalid("Object.groupBy value type is unsupported");
+                };
+                (
+                    format!("let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new());"),
+                    dict_ty,
+                    Box::new(move |value: &str, item: &str| {
+                        format!("{out}.push_group({value}, {item});")
+                    }),
+                )
+            }
+            CallbackOp::GroupByDictOpt => {
+                needs(Scalar::Text)?;
+                let Some(opt_ty) = Scalar::optional(ty) else {
+                    return invalid("Object.groupBy optional value type is unsupported");
+                };
+                let Some(dict_ty) = Scalar::dict(opt_ty) else {
+                    return invalid("Object.groupBy value type is unsupported");
+                };
+                (
+                    format!("let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new());"),
+                    dict_ty,
+                    Box::new(move |value: &str, item: &str| {
+                        format!("{out}.push_group_opt({value}, {item});")
+                    }),
                 )
             }
             CallbackOp::Filter => {
@@ -6709,7 +6752,8 @@ impl<'m> Emitter<'m> {
                     | T::Nfkc
                     | T::Nfkd
                     | T::IsWellFormed
-                    | T::ToWellFormed => 0,
+                    | T::ToWellFormed
+                    | T::RegExpEscape => 0,
                     T::Repeat | T::Index | T::LocaleCompare | T::At | T::Normalize => 1,
                     _ => 2,
                 };
@@ -6810,6 +6854,7 @@ impl<'m> Emitter<'m> {
                     T::CodePoints => &["code_points"],
                     T::IsWellFormed => &["is_well_formed"],
                     T::ToWellFormed => &["to_well_formed", "text_vec"],
+                    T::RegExpEscape => &["regexp_escape", "text_vec"],
                     T::Replace | T::ReplaceAll => {
                         &["replace_text", "find_positions", "find_units", "text_vec"]
                     }
@@ -6943,6 +6988,7 @@ impl<'m> Emitter<'m> {
                     T::CodePoints => (Scalar::TextArray, format!("code_points({view})")),
                     T::IsWellFormed => (Scalar::Bool, format!("is_well_formed({view})")),
                     T::ToWellFormed => (Scalar::Text, format!("to_well_formed({view})")),
+                    T::RegExpEscape => (Scalar::Text, format!("regexp_escape({view})")),
                     T::Replace | T::ReplaceAll => {
                         let [pattern, replacement] = args.as_slice() else {
                             return invalid("replace requires a pattern and a replacement");
@@ -7534,6 +7580,38 @@ impl<'m> Emitter<'m> {
                 };
                 (*ty, rust)
             }
+            Expr::DictFromPairs { ty, input } => {
+                let Some(value) = ty.dict_value() else {
+                    return invalid("Object.fromEntries requires a dictionary type");
+                };
+                let array = self.expression_type(input, scope)?;
+                let Some(pair) = array.element() else {
+                    return invalid("Object.fromEntries requires an array of pairs");
+                };
+                let values = if is_fresh(input) {
+                    self.expression(input, scope)?.rust
+                } else {
+                    format!("{}.to_vec()", self.array_view(input, scope)?)
+                };
+                let entry = if pair.record_name().is_some() {
+                    let (first, k) = self.field(pair, "_0")?;
+                    let (second, v) = self.field(pair, "_1")?;
+                    if first != Scalar::Text || second != value {
+                        return invalid("Object.fromEntries pair types differ from the dictionary");
+                    }
+                    format!("(pair.{k}, pair.{v})")
+                } else if pair.element() == Some(Scalar::Text) && value == Scalar::Text {
+                    "(pair[0].clone(), pair[1].clone())".to_owned()
+                } else {
+                    return invalid("Object.fromEntries requires [string, value] pairs");
+                };
+                (
+                    *ty,
+                    format!(
+                        "self::__tsr_dict::Dict::<{value}>::from_entries({values}.into_iter().map(|pair| {entry}).collect())"
+                    ),
+                )
+            }
             Expr::MapFromPairs { ty, input } => {
                 let (Some(key), Some(value)) = (ty.map_key(), ty.map_value()) else {
                     return invalid("new Map requires a Map type");
@@ -7686,6 +7764,27 @@ impl<'m> Emitter<'m> {
                 };
                 let key = self.map_query(key_ty, key, scope)?;
                 (Scalar::Bool, format!("{map}.has({key})"))
+            }
+            Expr::SetOp { op, input, other } => {
+                let (left, left_ty) = self.receiver(input, scope)?;
+                let (right, right_ty) = self.receiver(other, scope)?;
+                if left_ty.map_key().is_none() || left_ty.map_value().is_some() {
+                    return invalid(format!("Set.{op} requires a Set receiver"));
+                }
+                if right_ty != left_ty {
+                    return invalid(format!("Set.{op} requires a matching Set argument"));
+                }
+                let (method, result_ty) = match op.as_str() {
+                    "union" => ("union", left_ty),
+                    "intersection" => ("intersection", left_ty),
+                    "difference" => ("difference", left_ty),
+                    "symmetricDifference" => ("symmetric_difference", left_ty),
+                    "isSubsetOf" => ("is_subset_of", Scalar::Bool),
+                    "isSupersetOf" => ("is_superset_of", Scalar::Bool),
+                    "isDisjointFrom" => ("is_disjoint_from", Scalar::Bool),
+                    _ => return invalid(format!("unsupported Set operation {op}")),
+                };
+                (result_ty, format!("{left}.{method}(&({right}))"))
             }
             Expr::ArrayLength { input } | Expr::TextLength { input } | Expr::MapSize { input }
                 if matches!(&**input, Expr::Load { .. }) =>
@@ -9210,6 +9309,22 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("slice is unsupported for {ty}"));
                 }
                 (ty, rust)
+            }
+            Expr::ArrayFlat { input } => {
+                let (arr, ty) = self.receiver(input, scope)?;
+                let Some(inner) = ty.element() else {
+                    return invalid("flat requires an array");
+                };
+                let Some(elem) = inner.element() else {
+                    return invalid("flat requires a nested array");
+                };
+                let Some(out_ty) = Scalar::array(elem) else {
+                    return invalid(format!("an array of {elem} is unsupported"));
+                };
+                (
+                    out_ty,
+                    format!("{arr}.iter().flat_map(|__tsr_row| __tsr_row.iter().cloned()).collect::<::std::vec::Vec<_>>()"),
+                )
             }
             Expr::ArraySlice { input, start, end } => {
                 let ty = self.expression_type(input, scope)?;
@@ -11292,8 +11407,10 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::ArrayCallback { .. }
             | Expr::ArraySort { .. }
             | Expr::MapFromPairs { .. }
+            | Expr::DictFromPairs { .. }
             | Expr::ArrayLiteral { .. }
             | Expr::ArraySlice { .. }
+            | Expr::ArrayFlat { .. }
             | Expr::DictLiteral { .. }
             | Expr::DictMerge { .. }
             | Expr::DictKeys { .. }
@@ -11308,6 +11425,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::MapLiteral { .. }
             | Expr::MapMerge { .. }
             | Expr::SetFrom { .. }
+            | Expr::SetOp { .. }
             | Expr::MapCopy { .. }
             // A Map read clones the stored value; the frontend allows it only where it is
             // set back before anything could observe the difference.

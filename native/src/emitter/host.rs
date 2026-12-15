@@ -230,6 +230,10 @@ fn headers() -> Scalar {
     Scalar::host(Host::Headers)
 }
 
+fn formdata() -> Scalar {
+    Scalar::host(Host::FormData)
+}
+
 fn optional_headers() -> Scalar {
     Scalar::optional(headers()).expect("optional headers")
 }
@@ -334,6 +338,7 @@ const LOCALTIME: &str = "__tsr_host_localtime";
 const PROCESS: &str = "__tsr_host_process";
 const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
+const FORMDATA: &str = "__tsr_host_formdata";
 const CANVAS: &str = "__tsr_host_canvas";
 
 /// Runtime modules another module's source uses (embedded along with it).
@@ -362,6 +367,7 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (CONSOLE, include_str!("../host/console.rs"), &[]),
     (PATH, include_str!("../host/path.rs"), &[]),
     (PROCESS, include_str!("../host/process.rs"), &[]),
+    (FORMDATA, include_str!("../host/formdata.rs"), &[]),
     // ureq natively; on `wasm32` the JavaScript host's own `fetch`.
     (
         FETCH,
@@ -437,6 +443,7 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"sha2 = "=0.10.9""#,
                 ],
             ),
+            (Some("host_subtle_gen"), &[r#"getrandom = "=0.3.4""#]),
         ],
     ),
 ];
@@ -1231,6 +1238,24 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "process.arch",
+        PROCESS,
+        "arch()",
+        None,
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "process.pid",
+        PROCESS,
+        "pid()",
+        None,
+        [],
+        Returns::Type(number),
+        false
+    ),
+    op!(
         "process.exitCode",
         PROCESS,
         "exit_code()",
@@ -1598,6 +1623,60 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "fs.appendFileTextSync",
+        FS,
+        "append_file_text",
+        None,
+        [Text, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.appendFileBytesSync",
+        FS,
+        "append_file_bytes",
+        None,
+        [Text, Bytes],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.unlinkSync",
+        FS,
+        "unlink",
+        None,
+        [Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.rmSync",
+        FS,
+        "rm",
+        None,
+        [Text, Bool, Bool],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.renameSync",
+        FS,
+        "rename",
+        None,
+        [Text, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.copyFileSync",
+        FS,
+        "copy_file",
+        None,
+        [Text, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
         "fs.readFile",
         FS,
         "read_file_async",
@@ -1652,12 +1731,156 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "fs.appendFileText",
+        FS,
+        "append_file_text_async",
+        Some("host_fs_promises"),
+        [Text, Text],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.appendFileBytes",
+        FS,
+        "append_file_bytes_async",
+        Some("host_fs_promises"),
+        [Text, Bytes],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.unlink",
+        FS,
+        "unlink_async",
+        Some("host_fs_promises"),
+        [Text],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.rm",
+        FS,
+        "rm_async",
+        Some("host_fs_promises"),
+        [Text, Bool, Bool],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.rename",
+        FS,
+        "rename_async",
+        Some("host_fs_promises"),
+        [Text, Text],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.copyFile",
+        FS,
+        "copy_file_async",
+        Some("host_fs_promises"),
+        [Text, Text],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
         "performanceNow",
         TIME,
         "performance_now()",
         None,
         [],
         Returns::Type(number),
+        false
+    ),
+    op!(
+        "performanceTimeOrigin",
+        TIME,
+        "performance_time_origin()",
+        None,
+        [],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "formdata.new",
+        FORMDATA,
+        "formdata_new()",
+        None,
+        [],
+        Returns::Type(formdata),
+        false
+    ),
+    op!(
+        "formdata.append",
+        FORMDATA,
+        "formdata_append",
+        None,
+        [Value(formdata), Text, Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "formdata.set",
+        FORMDATA,
+        "formdata_set",
+        None,
+        [Value(formdata), Text, Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "formdata.delete",
+        FORMDATA,
+        "formdata_delete",
+        None,
+        [Value(formdata), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "formdata.get",
+        FORMDATA,
+        "formdata_get",
+        None,
+        [Value(formdata), Text],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "formdata.getAll",
+        FORMDATA,
+        "formdata_get_all",
+        None,
+        [Value(formdata), Text],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "formdata.has",
+        FORMDATA,
+        "formdata_has",
+        None,
+        [Value(formdata), Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "formdata.body",
+        FORMDATA,
+        "formdata_body",
+        None,
+        [Value(formdata)],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "formdata.contentType",
+        FORMDATA,
+        "formdata_content_type",
+        None,
+        [Value(formdata)],
+        Returns::Type(optional_text),
         false
     ),
     op!(
@@ -2501,6 +2724,141 @@ const OPS: &[Op] = &[
         Some("host_subtle"),
         [Value(subtle), Value(key), Bytes, Bytes],
         Returns::Type(promised_bool),
+        false
+    ),
+    op!(
+        "key.type",
+        CRYPTO,
+        "key_type",
+        Some("host_subtle"),
+        [Value(key)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "key.extractable",
+        CRYPTO,
+        "key_extractable",
+        Some("host_subtle"),
+        [Value(key)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "key.usages",
+        CRYPTO,
+        "key_usages",
+        Some("host_subtle"),
+        [Value(key)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "importAesCtr",
+        CRYPTO,
+        "import_aes_ctr",
+        Some("host_subtle"),
+        [Value(subtle), Bytes, Bool, Bits],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "importPbkdf2",
+        CRYPTO,
+        "import_pbkdf2",
+        Some("host_subtle"),
+        [Value(subtle), Bytes, Bool, Bits],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "importHkdf",
+        CRYPTO,
+        "import_hkdf",
+        Some("host_subtle"),
+        [Value(subtle), Bytes, Bool, Bits],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "exportKeyRaw",
+        CRYPTO,
+        "export_key_raw",
+        Some("host_subtle"),
+        [Value(subtle), Value(key)],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "encryptAesCtr",
+        CRYPTO,
+        "encrypt_aes_ctr",
+        Some("host_subtle"),
+        [Value(subtle), Bytes, Number, Value(key), Bytes],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "decryptAesCtr",
+        CRYPTO,
+        "decrypt_aes_ctr",
+        Some("host_subtle"),
+        [Value(subtle), Bytes, Number, Value(key), Bytes],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "deriveBitsPbkdf2",
+        CRYPTO,
+        "derive_bits_pbkdf2",
+        Some("host_subtle"),
+        [Value(subtle), Bytes, Number, Text, Value(key), Number],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "deriveBitsHkdf",
+        CRYPTO,
+        "derive_bits_hkdf",
+        Some("host_subtle"),
+        [Value(subtle), Text, Bytes, Bytes, Value(key), Number],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "deriveKeyPbkdf2Aes",
+        CRYPTO,
+        "derive_key_pbkdf2_aes",
+        Some("host_subtle"),
+        [Value(subtle), Bytes, Number, Text, Value(key), Bool, Number, Bool, Bits],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "deriveKeyHkdfAes",
+        CRYPTO,
+        "derive_key_hkdf_aes",
+        Some("host_subtle"),
+        [Value(subtle), Text, Bytes, Bytes, Value(key), Bool, Number, Bool, Bits],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "generateAesKey",
+        CRYPTO,
+        "generate_aes_key",
+        Some("host_subtle_gen"),
+        [Value(subtle), Bool, Number, Bool, Bits],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "generateHmacKey",
+        CRYPTO,
+        "generate_hmac_key",
+        Some("host_subtle_gen"),
+        [Value(subtle), Text, Number, Bool, Bits],
+        Returns::Type(promised_key),
         false
     ),
     op!(
@@ -3668,6 +4026,9 @@ impl Emitter<'_> {
         self.host_module(op.module)?;
         if let Some(fragment) = op.fragment {
             self.require_helpers(&[fragment]);
+            if fragment == "host_subtle_gen" {
+                self.require_helpers(&["host_subtle"]);
+            }
         }
         let result = match op.returns {
             Returns::Type(ty) => ty(),

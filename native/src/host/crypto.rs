@@ -186,13 +186,17 @@ pub mod __tsr_host_crypto {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Algorithm {
         AesCbc,
+        AesCtr,
         Hmac(Hash),
+        Pbkdf2,
+        Hkdf,
     }
 
     #[derive(Debug)]
     struct KeyData {
         algorithm: Algorithm,
         secret: Vec<u8>,
+        extractable: bool,
         usages: u32,
     }
 
@@ -204,6 +208,33 @@ pub mod __tsr_host_crypto {
         fn eq(&self, other: &Self) -> bool {
             Arc::ptr_eq(&self.0, &other.0)
         }
+    }
+
+    pub fn key_type(_key: CryptoKey) -> Vec<u16> {
+        "secret".encode_utf16().collect()
+    }
+
+    pub fn key_extractable(key: CryptoKey) -> bool {
+        key.0.extractable
+    }
+
+    pub fn key_usages(key: CryptoKey) -> Vec<Vec<u16>> {
+        let mut out = Vec::new();
+        for (bit, name) in [
+            (ENCRYPT, "encrypt"),
+            (DECRYPT, "decrypt"),
+            (SIGN, "sign"),
+            (VERIFY, "verify"),
+            (DERIVE_KEY, "deriveKey"),
+            (DERIVE_BITS, "deriveBits"),
+            (WRAP_KEY, "wrapKey"),
+            (UNWRAP_KEY, "unwrapKey"),
+        ] {
+            if key.0.usages & bit != 0 {
+                out.push(name.encode_utf16().collect());
+            }
+        }
+        out
     }
 
     /// A promise rejected one job after it is made, as Node.js's checks after its first
@@ -220,21 +251,16 @@ pub mod __tsr_host_crypto {
         }
     }
 
-    fn secret_key(algorithm: Algorithm, secret: &[u8], usages: u32) -> CryptoKey {
+    fn secret_key(algorithm: Algorithm, secret: &[u8], extractable: bool, usages: u32) -> CryptoKey {
         CryptoKey(Arc::new(KeyData {
             algorithm,
             secret: secret.to_vec(),
+            extractable,
             usages,
         }))
     }
 
-    /// `crypto.subtle.importKey('raw', key, { name: 'AES-CBC' }, extractable, usages)`.
-    pub fn import_aes_cbc(
-        _: Subtle,
-        key: &[u8],
-        _extractable: bool,
-        usages: u32,
-    ) -> Promise<CryptoKey> {
+    fn import_aes(algorithm: Algorithm, key: &[u8], extractable: bool, usages: u32) -> Promise<CryptoKey> {
         if usages & !(ENCRYPT | DECRYPT | WRAP_KEY | UNWRAP_KEY) != 0 {
             return Promise::rejected(dom_exception(
                 "SyntaxError",
@@ -250,7 +276,83 @@ pub mod __tsr_host_crypto {
                 "Usages cannot be empty when importing a secret key.",
             ));
         }
-        Promise::resolved(secret_key(Algorithm::AesCbc, key, usages))
+        Promise::resolved(secret_key(algorithm, key, extractable, usages))
+    }
+
+    /// `crypto.subtle.importKey('raw', key, { name: 'AES-CBC' }, extractable, usages)`.
+    pub fn import_aes_cbc(
+        _: Subtle,
+        key: &[u8],
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        import_aes(Algorithm::AesCbc, key, extractable, usages)
+    }
+
+    /// `crypto.subtle.importKey('raw', key, { name: 'AES-CTR' }, extractable, usages)`.
+    pub fn import_aes_ctr(
+        _: Subtle,
+        key: &[u8],
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        import_aes(Algorithm::AesCtr, key, extractable, usages)
+    }
+
+    /// `crypto.subtle.importKey('raw', key, 'PBKDF2', extractable, usages)`.
+    pub fn import_pbkdf2(
+        _: Subtle,
+        key: &[u8],
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        if extractable {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "PBKDF2 keys are not extractable",
+            ));
+        }
+        if usages & !(DERIVE_KEY | DERIVE_BITS) != 0 {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "Unsupported key usage for a PBKDF2 key",
+            ));
+        }
+        if usages == 0 {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "Usages cannot be empty when importing a secret key.",
+            ));
+        }
+        Promise::resolved(secret_key(Algorithm::Pbkdf2, key, false, usages))
+    }
+
+    /// `crypto.subtle.importKey('raw', key, 'HKDF', extractable, usages)`.
+    pub fn import_hkdf(
+        _: Subtle,
+        key: &[u8],
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        if extractable {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "HKDF keys are not extractable",
+            ));
+        }
+        if usages & !(DERIVE_KEY | DERIVE_BITS) != 0 {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "Unsupported key usage for a HKDF key",
+            ));
+        }
+        if usages == 0 {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "Usages cannot be empty when importing a secret key.",
+            ));
+        }
+        Promise::resolved(secret_key(Algorithm::Hkdf, key, false, usages))
     }
 
     /// `crypto.subtle.importKey('raw', key, { name: 'HMAC', hash }, extractable, usages)`.
@@ -258,7 +360,7 @@ pub mod __tsr_host_crypto {
         _: Subtle,
         key: &[u8],
         hash: &[u16],
-        _extractable: bool,
+        extractable: bool,
         usages: u32,
     ) -> Promise<CryptoKey> {
         let Some(hash) = hash_named(hash) else {
@@ -282,7 +384,24 @@ pub mod __tsr_host_crypto {
                 "Usages cannot be empty when importing a secret key.",
             ));
         }
-        Promise::resolved(secret_key(Algorithm::Hmac(hash), key, usages))
+        Promise::resolved(secret_key(Algorithm::Hmac(hash), key, extractable, usages))
+    }
+
+    /// `crypto.subtle.exportKey('raw', key)`.
+    pub fn export_key_raw(_: Subtle, key: CryptoKey) -> Promise<Vec<u8>> {
+        if !key.0.extractable {
+            return Promise::rejected(dom_exception(
+                "InvalidAccessException",
+                "key is not extractable",
+            ));
+        }
+        if matches!(key.0.algorithm, Algorithm::Pbkdf2 | Algorithm::Hkdf) {
+            return Promise::rejected(dom_exception(
+                "NotSupportedError",
+                "Unable to export a KDF key",
+            ));
+        }
+        host_ready(Ok(key.0.secret.clone()))
     }
 
     fn operation_failed() -> Error {
@@ -421,6 +540,359 @@ pub mod __tsr_host_crypto {
             }
             Err(error) => rejected_later(error),
         }
+    }
+
+    fn increment_counter(counter: &mut [u8; 16], bits: u32) {
+        let full_bytes = (bits / 8) as usize;
+        let rem_bits = bits % 8;
+        let mut carry = 1u16;
+        for i in 0..full_bytes {
+            let idx = 15 - i;
+            let sum = u16::from(counter[idx]) + carry;
+            counter[idx] = (sum & 0xFF) as u8;
+            carry = sum >> 8;
+        }
+        if rem_bits > 0 && full_bytes < 16 {
+            let idx = 15 - full_bytes;
+            let mask = ((1u16 << rem_bits) - 1) as u8;
+            let low = counter[idx] & mask;
+            let high = counter[idx] & !mask;
+            let next = low.wrapping_add(carry as u8) & mask;
+            counter[idx] = high | next;
+        }
+    }
+
+    fn aes_ctr_run(
+        key: CryptoKey,
+        usage: u32,
+        counter: &[u8],
+        length: f64,
+        data: &[u8],
+    ) -> Promise<Vec<u8>> {
+        if counter.len() != 16 {
+            return Promise::rejected(dom_exception(
+                "OperationError",
+                "algorithm.counter must contain exactly 16 bytes",
+            ));
+        }
+        if !length.is_finite() || length.fract() != 0.0 || !(1.0..=128.0).contains(&length) {
+            return Promise::rejected(dom_exception(
+                "OperationError",
+                "AES-CTR algorithm.length must be between 1 and 128",
+            ));
+        }
+        if key.0.algorithm != Algorithm::AesCtr || key.0.usages & usage == 0 {
+            return rejected_later(dom_exception(
+                "InvalidAccessError",
+                "The requested operation is not valid for the provided key",
+            ));
+        }
+        let bits = length as u32;
+        let mut ctr: [u8; 16] = counter.try_into().expect("checked length");
+        let mut out = data.to_vec();
+        use ::aes::cipher::{BlockEncrypt, KeyInit};
+        macro_rules! run_ctr {
+            ($cipher:ty) => {{
+                let cipher = <$cipher>::new_from_slice(&key.0.secret).expect("checked key length");
+                for chunk in out.chunks_mut(16) {
+                    let mut block = ::aes::Block::from(ctr);
+                    cipher.encrypt_block(&mut block);
+                    for (b, k) in chunk.iter_mut().zip(block.iter()) {
+                        *b ^= *k;
+                    }
+                    increment_counter(&mut ctr, bits);
+                }
+            }};
+        }
+        match key.0.secret.len() {
+            16 => run_ctr!(::aes::Aes128),
+            24 => run_ctr!(::aes::Aes192),
+            _ => run_ctr!(::aes::Aes256),
+        }
+        host_ready(Ok(out))
+    }
+
+    /// `crypto.subtle.encrypt({ name: 'AES-CTR', counter, length }, key, data)`.
+    pub fn encrypt_aes_ctr(
+        _: Subtle,
+        counter: &[u8],
+        length: f64,
+        key: CryptoKey,
+        data: &[u8],
+    ) -> Promise<Vec<u8>> {
+        aes_ctr_run(key, ENCRYPT, counter, length, data)
+    }
+
+    /// `crypto.subtle.decrypt({ name: 'AES-CTR', counter, length }, key, data)`.
+    pub fn decrypt_aes_ctr(
+        _: Subtle,
+        counter: &[u8],
+        length: f64,
+        key: CryptoKey,
+        data: &[u8],
+    ) -> Promise<Vec<u8>> {
+        aes_ctr_run(key, DECRYPT, counter, length, data)
+    }
+
+    fn hash_len(hash: Hash) -> usize {
+        match hash {
+            Hash::Sha1 => 20,
+            Hash::Sha256 => 32,
+            Hash::Sha384 => 48,
+            Hash::Sha512 => 64,
+        }
+    }
+
+    fn pbkdf2_bytes(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, out_len: usize) -> Vec<u8> {
+        let hlen = hash_len(hash);
+        let blocks = out_len.div_ceil(hlen);
+        let mut out = Vec::with_capacity(blocks * hlen);
+        for block_idx in 1..=(blocks as u32) {
+            let mut input = Vec::with_capacity(salt.len() + 4);
+            input.extend_from_slice(salt);
+            input.extend_from_slice(&block_idx.to_be_bytes());
+            let mut u = hmac(hash, password, &input);
+            let mut t = u.clone();
+            for _ in 1..iterations {
+                u = hmac(hash, password, &u);
+                for (tb, ub) in t.iter_mut().zip(u.iter()) {
+                    *tb ^= *ub;
+                }
+            }
+            out.extend_from_slice(&t);
+        }
+        out.truncate(out_len);
+        out
+    }
+
+    fn hkdf_bytes(hash: Hash, ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Result<Vec<u8>, Error> {
+        let hlen = hash_len(hash);
+        if out_len > 255 * hlen {
+            return Err(dom_exception(
+                "OperationError",
+                "The length provided for HKDF is too large",
+            ));
+        }
+        let zeros = ::std::vec![0u8; hlen];
+        let prk = hmac(hash, if salt.is_empty() { &zeros } else { salt }, ikm);
+        let blocks = out_len.div_ceil(hlen);
+        let mut out = Vec::with_capacity(blocks * hlen);
+        let mut prev = Vec::new();
+        for i in 1..=(blocks as u8) {
+            let mut input = Vec::with_capacity(prev.len() + info.len() + 1);
+            input.extend_from_slice(&prev);
+            input.extend_from_slice(info);
+            input.push(i);
+            prev = hmac(hash, &prk, &input);
+            out.extend_from_slice(&prev);
+        }
+        out.truncate(out_len);
+        Ok(out)
+    }
+
+    fn check_kdf_length(bits: f64) -> Result<usize, Error> {
+        if !bits.is_finite() || bits < 0.0 || bits.fract() != 0.0 || !(bits as u64).is_multiple_of(8) {
+            return Err(dom_exception(
+                "OperationError",
+                "length must be a non-negative multiple of 8",
+            ));
+        }
+        Ok((bits as usize) / 8)
+    }
+
+    /// `crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash }, baseKey, length)`.
+    pub fn derive_bits_pbkdf2(
+        _: Subtle,
+        salt: &[u8],
+        iterations: f64,
+        hash: &[u16],
+        key: CryptoKey,
+        length: f64,
+    ) -> Promise<Vec<u8>> {
+        let Some(hash) = hash_named(hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        if !iterations.is_finite() || iterations < 1.0 || iterations.fract() != 0.0 {
+            return Promise::rejected(dom_exception(
+                "NotSupportedError",
+                "iterations must be a positive integer",
+            ));
+        }
+        let out_len = match check_kdf_length(length) {
+            Ok(n) => n,
+            Err(e) => return Promise::rejected(e),
+        };
+        if key.0.algorithm != Algorithm::Pbkdf2 || key.0.usages & DERIVE_BITS == 0 {
+            return rejected_later(dom_exception(
+                "InvalidAccessError",
+                "The requested operation is not valid for the provided key",
+            ));
+        }
+        host_ready(Ok(pbkdf2_bytes(hash, &key.0.secret, salt, iterations as u32, out_len)))
+    }
+
+    /// `crypto.subtle.deriveBits({ name: 'HKDF', hash, salt, info }, baseKey, length)`.
+    pub fn derive_bits_hkdf(
+        _: Subtle,
+        hash: &[u16],
+        salt: &[u8],
+        info: &[u8],
+        key: CryptoKey,
+        length: f64,
+    ) -> Promise<Vec<u8>> {
+        let Some(hash) = hash_named(hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        let out_len = match check_kdf_length(length) {
+            Ok(n) => n,
+            Err(e) => return Promise::rejected(e),
+        };
+        if key.0.algorithm != Algorithm::Hkdf || key.0.usages & DERIVE_BITS == 0 {
+            return rejected_later(dom_exception(
+                "InvalidAccessError",
+                "The requested operation is not valid for the provided key",
+            ));
+        }
+        host_ready(hkdf_bytes(hash, &key.0.secret, salt, info, out_len))
+    }
+
+    /// `crypto.subtle.deriveKey({ name: 'PBKDF2', ... }, baseKey, { name: 'AES-CBC'|'AES-CTR', length }, extractable, usages)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_key_pbkdf2_aes(
+        _: Subtle,
+        salt: &[u8],
+        iterations: f64,
+        hash: &[u16],
+        key: CryptoKey,
+        is_ctr: bool,
+        length: f64,
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        let Some(hash) = hash_named(hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        if !iterations.is_finite() || iterations < 1.0 || iterations.fract() != 0.0 {
+            return Promise::rejected(dom_exception("NotSupportedError", "iterations must be a positive integer"));
+        }
+        let out_len = match check_kdf_length(length) {
+            Ok(n) if matches!(n, 16 | 24 | 32) => n,
+            _ => return Promise::rejected(dom_exception("OperationError", "AES key length must be 128, 192, or 256 bits")),
+        };
+        if key.0.algorithm != Algorithm::Pbkdf2 || key.0.usages & DERIVE_KEY == 0 {
+            return rejected_later(dom_exception("InvalidAccessError", "The requested operation is not valid for the provided key"));
+        }
+        let derived = pbkdf2_bytes(hash, &key.0.secret, salt, iterations as u32, out_len);
+        import_aes(if is_ctr { Algorithm::AesCtr } else { Algorithm::AesCbc }, &derived, extractable, usages)
+    }
+
+    /// `crypto.subtle.deriveKey({ name: 'HKDF', ... }, baseKey, { name: 'AES-CBC'|'AES-CTR', length }, extractable, usages)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_key_hkdf_aes(
+        _: Subtle,
+        hash: &[u16],
+        salt: &[u8],
+        info: &[u8],
+        key: CryptoKey,
+        is_ctr: bool,
+        length: f64,
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        let Some(hash) = hash_named(hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        let out_len = match check_kdf_length(length) {
+            Ok(n) if matches!(n, 16 | 24 | 32) => n,
+            _ => return Promise::rejected(dom_exception("OperationError", "AES key length must be 128, 192, or 256 bits")),
+        };
+        if key.0.algorithm != Algorithm::Hkdf || key.0.usages & DERIVE_KEY == 0 {
+            return rejected_later(dom_exception("InvalidAccessError", "The requested operation is not valid for the provided key"));
+        }
+        match hkdf_bytes(hash, &key.0.secret, salt, info, out_len) {
+            Ok(derived) => import_aes(if is_ctr { Algorithm::AesCtr } else { Algorithm::AesCbc }, &derived, extractable, usages),
+            Err(e) => Promise::rejected(e),
+        }
+    }
+    // @end-helper
+
+    // @helper host_subtle_gen
+    /// `crypto.subtle.generateKey({ name: 'AES-CBC' | 'AES-CTR', length }, extractable, usages)`.
+    pub fn generate_aes_key(
+        _: Subtle,
+        is_ctr: bool,
+        length: f64,
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        if usages & !(ENCRYPT | DECRYPT | WRAP_KEY | UNWRAP_KEY) != 0 {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "Unsupported key usage for an AES key",
+            ));
+        }
+        if usages == 0 {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "Usages cannot be empty when creating a key.",
+            ));
+        }
+        let byte_len = match length {
+            128.0 => 16,
+            192.0 => 24,
+            256.0 => 32,
+            _ => {
+                return Promise::rejected(dom_exception(
+                    "OperationError",
+                    "AES key length must be 128, 192, or 256 bits",
+                ));
+            }
+        };
+        let mut secret = ::std::vec![0u8; byte_len];
+        ::getrandom::fill(&mut secret).expect("the operating system provides random bytes");
+        let alg = if is_ctr { Algorithm::AesCtr } else { Algorithm::AesCbc };
+        host_ready(Ok(secret_key(alg, &secret, extractable, usages)))
+    }
+
+    /// `crypto.subtle.generateKey({ name: 'HMAC', hash, length? }, extractable, usages)`.
+    pub fn generate_hmac_key(
+        _: Subtle,
+        hash: &[u16],
+        length: f64,
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        let Some(hash) = hash_named(hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        if usages & !(SIGN | VERIFY) != 0 {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "Unsupported key usage for HMAC key",
+            ));
+        }
+        if usages == 0 {
+            return Promise::rejected(dom_exception(
+                "SyntaxError",
+                "Usages cannot be empty when creating a key.",
+            ));
+        }
+        let byte_len = if length == 0.0 {
+            match hash {
+                Hash::Sha1 | Hash::Sha256 => 64,
+                Hash::Sha384 | Hash::Sha512 => 128,
+            }
+        } else if length.is_finite() && length > 0.0 && length.fract() == 0.0 {
+            (length as usize).div_ceil(8)
+        } else {
+            return Promise::rejected(dom_exception(
+                "OperationError",
+                "HMAC key length must be a positive integer",
+            ));
+        };
+        let mut secret = ::std::vec![0u8; byte_len];
+        ::getrandom::fill(&mut secret).expect("the operating system provides random bytes");
+        host_ready(Ok(secret_key(Algorithm::Hmac(hash), &secret, extractable, usages)))
     }
     // @end-helper
 }

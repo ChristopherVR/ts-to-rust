@@ -305,6 +305,23 @@ pub mod __tsr_map {
         }
     }
 
+    impl<K: Key, V: Clone> Map<K, Vec<V>> {
+        pub fn push_group(&mut self, key: K, item: V) {
+            let key = key.normalized();
+            match K::find(&self.index, key.query()) {
+                Some(position) => {
+                    if let Some((_, list)) = self.entries[position].as_mut() {
+                        list.push(item);
+                    }
+                }
+                None => {
+                    self.index.insert(key.slot(), self.entries.len());
+                    self.entries.push(Some((key, ::std::vec![item])));
+                }
+            }
+        }
+    }
+
     impl<K: Key + ::core::fmt::Debug, V: ::core::fmt::Debug> ::core::fmt::Debug for Map<K, V> {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
             f.debug_map()
@@ -387,6 +404,69 @@ pub mod __tsr_map {
         /// `[...set]`.
         pub fn value_list(&self) -> Vec<K> {
             self.map.key_list()
+        }
+
+        pub fn union(&self, other: &Self) -> Self {
+            let mut out = self.clone();
+            for value in other.iter() {
+                out.add(value.clone());
+            }
+            out
+        }
+
+        pub fn intersection(&self, other: &Self) -> Self {
+            let mut out = Self::new();
+            if self.map.index.len() <= other.map.index.len() {
+                for value in self.iter() {
+                    if other.has(value.query()) {
+                        out.add(value.clone());
+                    }
+                }
+            } else {
+                for value in other.iter() {
+                    if self.has(value.query()) {
+                        out.add(value.clone());
+                    }
+                }
+            }
+            out
+        }
+
+        pub fn difference(&self, other: &Self) -> Self {
+            let mut out = self.clone();
+            for value in other.iter() {
+                out.delete(value.query());
+            }
+            out
+        }
+
+        pub fn symmetric_difference(&self, other: &Self) -> Self {
+            let mut out = self.clone();
+            for value in other.iter() {
+                if self.has(value.query()) {
+                    out.delete(value.query());
+                } else {
+                    out.add(value.clone());
+                }
+            }
+            out
+        }
+
+        pub fn is_subset_of(&self, other: &Self) -> bool {
+            self.map.index.len() <= other.map.index.len()
+                && self.iter().all(|value| other.has(value.query()))
+        }
+
+        pub fn is_superset_of(&self, other: &Self) -> bool {
+            other.is_subset_of(self)
+        }
+
+        pub fn is_disjoint_from(&self, other: &Self) -> bool {
+            if self.map.index.len() <= other.map.index.len() {
+                !self.iter().any(|value| other.has(value.query()))
+            } else {
+                !other.iter().any(|value| self.has(value.query()))
+            }
         }
     }
 

@@ -5067,12 +5067,16 @@ var HOST_TYPES = new Map([
   ["SubtleCrypto", { type: "host<subtle>", members: {
     digest: "function",
     importKey: "function",
+    exportKey: "function",
+    generateKey: "function",
+    deriveBits: "function",
+    deriveKey: "function",
     encrypt: "function",
     decrypt: "function",
     sign: "function",
     verify: "function"
   } }],
-  ["CryptoKey", { type: "host<cryptokey>", members: {} }],
+  ["CryptoKey", { type: "host<cryptokey>", members: { type: "string", extractable: "boolean", usages: "object" } }],
   ["AbortController", { type: "host<abortcontroller>", members: { signal: "object", abort: "function" } }],
   ["AbortSignal", { type: "host<abortsignal>", members: {
     aborted: "boolean",
@@ -5081,13 +5085,15 @@ var HOST_TYPES = new Map([
     removeEventListener: "function"
   } }],
   // Only `performance.now()` (see `expression`); the object is not a value.
-  ["Performance", { members: { now: "function" } }],
+  ["Performance", { members: { now: "function", timeOrigin: "number" } }],
   // Node.js's `process`: its members are read where they are used (see `processExpression`).
   ["Process", { members: {
     argv: "object",
     env: "object",
     cwd: "function",
     platform: "string",
+    arch: "string",
+    pid: "number",
     version: "string",
     versions: "object",
     exit: "function",
@@ -5173,6 +5179,18 @@ var HOST_TYPES = new Map([
     entries: "function",
     forEach: "function"
   } }],
+  ["FormData", { type: "host<formdata>", members: {
+    append: "function",
+    delete: "function",
+    get: "function",
+    getAll: "function",
+    has: "function",
+    set: "function",
+    keys: "function",
+    values: "function",
+    entries: "function",
+    forEach: "function"
+  } }],
   ...CANVAS_TYPES
 ]);
 var BROWSER_NAMES = new Set(BROWSER_GLOBALS.map(([name]) => name));
@@ -5197,13 +5215,15 @@ var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["fetch", { typeof: "function" }],
   ["Response", { typeof: "function" }],
   ["Headers", { typeof: "function" }],
+  ["FormData", { typeof: "function" }],
   ["Request", { typeof: "function" }]
 ]);
-var FETCH_INTERFACES = /* @__PURE__ */ new Set(["Response", "Request", "Headers", "ReadableStream", "ReadableStreamDefaultReader"]);
+var FETCH_INTERFACES = /* @__PURE__ */ new Set(["Response", "Request", "Headers", "FormData", "ReadableStream", "ReadableStreamDefaultReader"]);
 var NODE_DECLARED = /* @__PURE__ */ new Set([
   "Blob",
   "Response",
   "Headers",
+  "FormData",
   "Request",
   "RequestInit",
   "ReadableStream",
@@ -5358,7 +5378,7 @@ function createHost(ctx) {
     if (typescript_default.isIdentifier(node)) {
       const hostName = hostValue(node);
       if (hostName === "Buffer" || hostName === "Blob") return hostName;
-      if (["fetch", "Response", "Headers", "Request"].includes(node.text) && fetchDeclared(node)) return node.text;
+      if (["fetch", "Response", "Headers", "FormData", "Request"].includes(node.text) && fetchDeclared(node)) return node.text;
       return globals.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : void 0;
     }
     if (typescript_default.isPropertyAccessExpression(node) && isGlobalThis(strip3(node.expression)) && globals.has(node.name.text)) {
@@ -5483,10 +5503,18 @@ function createHost(ctx) {
       if (!typescript_default.isStringLiteralLike(format) || format.text !== "raw") fail3(args[0], "importKey: only the 'raw' format is supported");
       const keyData = lower(args[1], locals, "bytes", "importKey key data");
       const { name, properties: properties2 } = literalAlgorithm(args[2], "importKey", ["hash"]);
-      if (name === "AES-CBC") {
-        if (properties2.has("hash")) fail3(args[2], "importKey: AES-CBC takes no hash");
+      if (name === "AES-CBC" || name === "AES-CTR") {
+        if (properties2.has("hash")) fail3(args[2], `importKey: ${name} takes no hash`);
         return host(
-          "importAesCbc",
+          name === "AES-CTR" ? "importAesCtr" : "importAesCbc",
+          [receiver, keyData, lower(args[3], locals, "bool", "extractable"), usageBits(args[4])],
+          promise("host<cryptokey>")
+        );
+      }
+      if (name === "PBKDF2" || name === "HKDF") {
+        if (properties2.has("hash")) fail3(args[2], `importKey: ${name} takes no hash`);
+        return host(
+          name === "PBKDF2" ? "importPbkdf2" : "importHkdf",
           [receiver, keyData, lower(args[3], locals, "bool", "extractable"), usageBits(args[4])],
           promise("host<cryptokey>")
         );
@@ -5507,18 +5535,170 @@ function createHost(ctx) {
       }
       fail3(args[2], `importKey: the ${name} algorithm is not supported by the host layer`);
     }
+    if (method === "exportKey") {
+      if (args.length !== 2) fail3(node, "exportKey takes a format and a key");
+      const format = strip3(args[0]);
+      if (!typescript_default.isStringLiteralLike(format) || format.text !== "raw") fail3(args[0], "exportKey: only the 'raw' format is supported");
+      return host("exportKeyRaw", [receiver, lower(args[1], locals, "host<cryptokey>", "the key")], promise("typed<u8>"));
+    }
+    if (method === "generateKey") {
+      if (args.length !== 3) fail3(node, "generateKey takes an algorithm, extractable and usages");
+      const { name, properties: properties2 } = literalAlgorithm(args[0], "generateKey", ["length", "hash"]);
+      if (name === "AES-CBC" || name === "AES-CTR") {
+        const length = properties2.get("length");
+        if (!length) fail3(args[0], `generateKey: ${name} needs a length`);
+        return host("generateAesKey", [
+          receiver,
+          boolLiteral(name === "AES-CTR"),
+          lower(length, locals, "f64", "key length"),
+          lower(args[1], locals, "bool", "extractable"),
+          usageBits(args[2])
+        ], promise("host<cryptokey>"));
+      }
+      if (name === "HMAC") {
+        const hashNode = properties2.get("hash");
+        if (!hashNode) fail3(args[0], "generateKey: HMAC needs a hash");
+        const hashProperties = literalProperties(hashNode, "generateKey hash", ["name"]);
+        const hash = hashProperties ? hashProperties.get("name") : hashNode;
+        if (!hash) fail3(hashNode, "generateKey: the hash needs a name");
+        const length = properties2.get("length") ? lower(properties2.get("length"), locals, "f64", "HMAC key length") : { kind: "literal", type: "f64", value: "0" };
+        return host("generateHmacKey", [
+          receiver,
+          lower(hash, locals, "text", "the HMAC hash"),
+          length,
+          lower(args[1], locals, "bool", "extractable"),
+          usageBits(args[2])
+        ], promise("host<cryptokey>"));
+      }
+      fail3(args[0], `generateKey: the ${name} algorithm is not supported by the host layer`);
+    }
+    if (method === "deriveBits") {
+      if (args.length !== 3) fail3(node, "deriveBits takes an algorithm, a base key and a length");
+      const { name, properties: properties2 } = literalAlgorithm(args[0], "deriveBits", ["salt", "iterations", "hash", "info"]);
+      const baseKey = lower(args[1], locals, "host<cryptokey>", "the base key");
+      const length = lower(args[2], locals, "f64", "deriveBits length");
+      if (name === "PBKDF2") {
+        const saltNode = properties2.get("salt");
+        const iterNode = properties2.get("iterations");
+        const hashNode = properties2.get("hash");
+        if (!saltNode || !iterNode || !hashNode) fail3(args[0], "deriveBits: PBKDF2 needs salt, iterations and hash");
+        const hashProperties = literalProperties(hashNode, "PBKDF2 hash", ["name"]);
+        const hash = hashProperties ? hashProperties.get("name") : hashNode;
+        return host(
+          "deriveBitsPbkdf2",
+          [
+            receiver,
+            lower(saltNode, locals, "bytes", "salt"),
+            lower(iterNode, locals, "f64", "iterations"),
+            lower(hash, locals, "text", "hash"),
+            baseKey,
+            length
+          ],
+          promise("typed<u8>")
+        );
+      }
+      if (name === "HKDF") {
+        const hashNode = properties2.get("hash");
+        const saltNode = properties2.get("salt");
+        const infoNode = properties2.get("info");
+        if (!hashNode || !saltNode || !infoNode) fail3(args[0], "deriveBits: HKDF needs hash, salt and info");
+        const hashProperties = literalProperties(hashNode, "HKDF hash", ["name"]);
+        const hash = hashProperties ? hashProperties.get("name") : hashNode;
+        return host(
+          "deriveBitsHkdf",
+          [
+            receiver,
+            lower(hash, locals, "text", "hash"),
+            lower(saltNode, locals, "bytes", "salt"),
+            lower(infoNode, locals, "bytes", "info"),
+            baseKey,
+            length
+          ],
+          promise("typed<u8>")
+        );
+      }
+      fail3(args[0], `deriveBits: the ${name} algorithm is not supported by the host layer`);
+    }
+    if (method === "deriveKey") {
+      if (args.length !== 5) fail3(node, "deriveKey takes an algorithm, base key, derived key algorithm, extractable and usages");
+      const { name, properties: properties2 } = literalAlgorithm(args[0], "deriveKey", ["salt", "iterations", "hash", "info"]);
+      const baseKey = lower(args[1], locals, "host<cryptokey>", "the base key");
+      const derived = literalAlgorithm(args[2], "deriveKey derivedKeyType", ["length"]);
+      if (derived.name !== "AES-CBC" && derived.name !== "AES-CTR") {
+        fail3(args[2], `deriveKey: derived algorithm ${derived.name} is not supported by the host layer`);
+      }
+      const derivedLen = derived.properties.get("length");
+      if (!derivedLen) fail3(args[2], `deriveKey: ${derived.name} needs a length`);
+      const isCtr = boolLiteral(derived.name === "AES-CTR");
+      const lenIr = lower(derivedLen, locals, "f64", "derived key length");
+      const extractable = lower(args[3], locals, "bool", "extractable");
+      const usages = usageBits(args[4]);
+      if (name === "PBKDF2") {
+        const saltNode = properties2.get("salt");
+        const iterNode = properties2.get("iterations");
+        const hashNode = properties2.get("hash");
+        if (!saltNode || !iterNode || !hashNode) fail3(args[0], "deriveKey: PBKDF2 needs salt, iterations and hash");
+        const hashProperties = literalProperties(hashNode, "PBKDF2 hash", ["name"]);
+        const hash = hashProperties ? hashProperties.get("name") : hashNode;
+        return host("deriveKeyPbkdf2Aes", [
+          receiver,
+          lower(saltNode, locals, "bytes", "salt"),
+          lower(iterNode, locals, "f64", "iterations"),
+          lower(hash, locals, "text", "hash"),
+          baseKey,
+          isCtr,
+          lenIr,
+          extractable,
+          usages
+        ], promise("host<cryptokey>"));
+      }
+      if (name === "HKDF") {
+        const hashNode = properties2.get("hash");
+        const saltNode = properties2.get("salt");
+        const infoNode = properties2.get("info");
+        if (!hashNode || !saltNode || !infoNode) fail3(args[0], "deriveKey: HKDF needs hash, salt and info");
+        const hashProperties = literalProperties(hashNode, "HKDF hash", ["name"]);
+        const hash = hashProperties ? hashProperties.get("name") : hashNode;
+        return host("deriveKeyHkdfAes", [
+          receiver,
+          lower(hash, locals, "text", "hash"),
+          lower(saltNode, locals, "bytes", "salt"),
+          lower(infoNode, locals, "bytes", "info"),
+          baseKey,
+          isCtr,
+          lenIr,
+          extractable,
+          usages
+        ], promise("host<cryptokey>"));
+      }
+      fail3(args[0], `deriveKey: the ${name} algorithm is not supported by the host layer`);
+    }
     if (method === "encrypt" || method === "decrypt") {
       if (args.length !== 3) fail3(node, `${method} takes an algorithm, a key and data`);
-      const { name, properties: properties2 } = literalAlgorithm(args[0], method, ["iv"]);
-      if (name !== "AES-CBC") fail3(args[0], `${method}: the ${name} algorithm is not supported by the host layer`);
-      if (!properties2.has("iv")) fail3(args[0], `${method}: AES-CBC needs an iv`);
-      const iv = lower(properties2.get("iv"), locals, "bytes", "the iv");
-      return host(method === "encrypt" ? "encryptAesCbc" : "decryptAesCbc", [
-        receiver,
-        iv,
-        lower(args[1], locals, "host<cryptokey>", "the key"),
-        lower(args[2], locals, "bytes", `${method} data`)
-      ], promise("typed<u8>"));
+      const { name, properties: properties2 } = literalAlgorithm(args[0], method, ["iv", "counter", "length"]);
+      if (name === "AES-CBC") {
+        if (!properties2.has("iv")) fail3(args[0], `${method}: AES-CBC needs an iv`);
+        const iv = lower(properties2.get("iv"), locals, "bytes", "the iv");
+        return host(method === "encrypt" ? "encryptAesCbc" : "decryptAesCbc", [
+          receiver,
+          iv,
+          lower(args[1], locals, "host<cryptokey>", "the key"),
+          lower(args[2], locals, "bytes", `${method} data`)
+        ], promise("typed<u8>"));
+      }
+      if (name === "AES-CTR") {
+        if (!properties2.has("counter") || !properties2.has("length")) fail3(args[0], `${method}: AES-CTR needs counter and length`);
+        const counter = lower(properties2.get("counter"), locals, "bytes", "the counter");
+        const length = lower(properties2.get("length"), locals, "f64", "counter length");
+        return host(method === "encrypt" ? "encryptAesCtr" : "decryptAesCtr", [
+          receiver,
+          counter,
+          length,
+          lower(args[1], locals, "host<cryptokey>", "the key"),
+          lower(args[2], locals, "bytes", `${method} data`)
+        ], promise("typed<u8>"));
+      }
+      fail3(args[0], `${method}: the ${name} algorithm is not supported by the host layer`);
     }
     if (method === "sign" || method === "verify") {
       if (args.length !== (method === "sign" ? 3 : 4)) fail3(node, `${method} takes an algorithm, a key${method === "verify" ? ", a signature" : ""} and data`);
@@ -5870,10 +6050,31 @@ function createHost(ctx) {
     if (module === "url") return urlModuleCall(node, name, locals);
     const promised = module === "fs/promises";
     if (module !== "fs" && !promised) fail3(node, `${module}.${name} is not supported by the host layer`);
-    const base = promised ? { readFile: "readFile", writeFile: "writeFile", readdir: "readdir", mkdir: "mkdir" }[name] : { readFileSync: "readFile", writeFileSync: "writeFile", existsSync: "exists", readdirSync: "readdir", mkdirSync: "mkdir" }[name];
+    const base = promised ? {
+      readFile: "readFile",
+      writeFile: "writeFile",
+      appendFile: "appendFile",
+      readdir: "readdir",
+      mkdir: "mkdir",
+      unlink: "unlink",
+      rm: "rm",
+      rename: "rename",
+      copyFile: "copyFile"
+    }[name] : {
+      readFileSync: "readFile",
+      writeFileSync: "writeFile",
+      appendFileSync: "appendFile",
+      existsSync: "exists",
+      readdirSync: "readdir",
+      mkdirSync: "mkdir",
+      unlinkSync: "unlink",
+      rmSync: "rm",
+      renameSync: "rename",
+      copyFileSync: "copyFile"
+    }[name];
     if (!base) fail3(node, `${name} of ${module} is not supported by the host layer`);
     const op = (suffix) => `fs.${suffix}${promised ? "" : "Sync"}`;
-    const path = () => fsPath(args[0], locals);
+    const path = (index = 0) => fsPath(args[index], locals);
     const promise = (inner) => promised ? `promise<${inner}>` : inner;
     const expect = (count, usage2) => {
       if (!count.includes(args.length)) fail3(node, `${name} takes ${usage2}`);
@@ -5883,13 +6084,14 @@ function createHost(ctx) {
       if (args.length === 1) return host(op("readFile"), [path()], promise("typed<u8>"));
       return host(op("readFileText"), [path(), textEncoding(args[1])], promise("text"));
     }
-    if (base === "writeFile") {
+    if (base === "writeFile" || base === "appendFile") {
       expect([2], "a path and a string or Uint8Array");
       const data = copyBuffer(ctx.expression(strip3(args[1]), locals));
-      if (data.type === "text") return host(op("writeFileText"), [path(), data.ir], promise("void"));
+      const prefix = base === "appendFile" ? "appendFile" : "writeFile";
+      if (data.type === "text") return host(op(prefix + "Text"), [path(), data.ir], promise("void"));
       if (data.type !== "typed<u8>" && data.type !== "bytes") fail3(args[1], `${name}: the data must be a string or a Uint8Array`);
       const bytes = data.type === "bytes" ? data.ir : ctx.coerce(data, "bytes", args[1]);
-      return host(op("writeFileBytes"), [path(), bytes], promise("void"));
+      return host(op(prefix + "Bytes"), [path(), bytes], promise("void"));
     }
     if (base === "exists") {
       expect([1], "a path");
@@ -5899,6 +6101,26 @@ function createHost(ctx) {
     if (base === "readdir") {
       expect([1], "a path (options are unsupported)");
       return host(op("readdir"), [path()], promise("array<text>"));
+    }
+    if (base === "unlink") {
+      expect([1], "a path");
+      return host(op("unlink"), [path()], promise("void"));
+    }
+    if (base === "rename" || base === "copyFile") {
+      expect([2], "a source path and a destination path");
+      return host(op(base), [path(0), path(1)], promise("void"));
+    }
+    if (base === "rm") {
+      expect([1, 2], "a path and optional { recursive, force }");
+      let recursive = { kind: "literal", type: "bool", value: "false" };
+      let force = { kind: "literal", type: "bool", value: "false" };
+      if (args[1]) {
+        const properties2 = literalProperties(args[1], "rm options", ["recursive", "force"]);
+        if (!properties2) fail3(args[1], "rm options must be an object literal");
+        if (properties2.has("recursive")) recursive = lower(properties2.get("recursive"), locals, "bool", "rm recursive");
+        if (properties2.has("force")) force = lower(properties2.get("force"), locals, "bool", "rm force");
+      }
+      return host(op("rm"), [path(), recursive, force], promise("void"));
     }
     expect([1, 2], "a path and optional { recursive }");
     return host(op("mkdir"), [path(), recursiveOption(args[1], locals)], promise("void"));
@@ -6155,6 +6377,8 @@ function createHost(ctx) {
       return host("process.argv", [], "array<text>");
     }
     if (name === "platform") return host("process.platform", [], "text");
+    if (name === "arch") return host("process.arch", [], "text");
+    if (name === "pid") return host("process.pid", [], "f64");
     if (name === "exitCode") return host("process.exitCode", [], "optionalnumber");
     if (name === "versions") fail3(node, "process.versions is read by name (process.versions.node)");
     if (name === "version") return { type: "text", ir: textLiteral(NODE_VERSION2) };
@@ -7015,9 +7239,18 @@ function createHost(ctx) {
     if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && node.expression.name.text === "now" && globalName(node.expression.expression) === "performance" && !node.arguments.length) {
       return host("performanceNow", [], "f64");
     }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === "timeOrigin" && globalName(node.expression) === "performance") {
+      return host("performanceTimeOrigin", [], "f64");
+    }
     if (name === "crypto") return host("crypto", [], "host<crypto>");
     if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "subtle" && interfaceAt(node.expression) === "Crypto") {
       return host("subtle", [lower(node.expression, locals, "host<crypto>", "the crypto object")], "host<subtle>");
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "CryptoKey") {
+      const prop = node.name.text;
+      if (prop === "type") return host("key.type", [lower(node.expression, locals, "host<cryptokey>", "the key")], "text");
+      if (prop === "extractable") return host("key.extractable", [lower(node.expression, locals, "host<cryptokey>", "the key")], "bool");
+      if (prop === "usages") return host("key.usages", [lower(node.expression, locals, "host<cryptokey>", "the key")], "array<text>");
     }
     if (typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "Uint8Array" && libraryDeclared(checker.getSymbolAtLocation(node.expression)) && node.arguments?.length > 1 && isArrayBuffer(checker.getTypeAtLocation(node.arguments[0]))) {
       return bufferView(node, locals);
@@ -7142,9 +7375,13 @@ function createHost(ctx) {
       const blob = hold(value.ir);
       return [host("fetch.blobBytes", [blob], "typed<u8>").ir, host("fetch.blobType", [blob], "optionaltext").ir];
     }
+    if (value.type === "host<formdata>") {
+      const form = hold(value.ir);
+      return [host("formdata.body", [form], "typed<u8>").ir, host("formdata.contentType", [form], "optionaltext").ir];
+    }
     const bytes = copyBuffer(ctx.readShared(value, strip3(node)));
     if (bytes.type === "typed<u8>") return [bytes.ir, none("optionaltext")];
-    fail3(node, "a fetch body must be a string, a Uint8Array, URLSearchParams or a Blob");
+    fail3(node, "a fetch body must be a string, a Uint8Array, URLSearchParams, FormData or a Blob");
   }
   const INIT_OPTIONS = /* @__PURE__ */ new Set([
     "redirect",
@@ -7332,10 +7569,14 @@ function createHost(ctx) {
     if (!called && (typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node) || typescript_default.isCallExpression(node)) && fetchReference(node) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name.text === "bind")) {
       return fetchValue(node);
     }
-    if (typescript_default.isNewExpression(node) && ["Headers", "Request", "Response"].includes(globalName(node.expression))) {
+    if (typescript_default.isNewExpression(node) && ["Headers", "FormData", "Request", "Response"].includes(globalName(node.expression))) {
       const args2 = node.arguments ?? [];
       if (args2.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
       const kind = globalName(node.expression);
+      if (kind === "FormData") {
+        if (args2.length) fail3(node, "new FormData() takes no arguments");
+        return host("formdata.new", [], "host<formdata>");
+      }
       if (kind === "Headers") {
         if (args2.length > 1) fail3(node, "Headers takes one init");
         if (!args2.length || ctx.isUndefined(strip3(args2[0]))) return host("headers.new", [], "host<headers>");
@@ -7386,7 +7627,8 @@ function createHost(ctx) {
       ReadableStream: "host<bodystream>",
       ReadableStreamDefaultReader: "host<bodyreader>",
       ReadableStreamReadResult: "host<readresult>",
-      Headers: "host<headers>"
+      Headers: "host<headers>",
+      FormData: "host<formdata>"
     };
     if (typescript_default.isPropertyAccessExpression(node) && !(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) {
       const owner2 = fetchOwner(node.expression);
@@ -7451,6 +7693,34 @@ function createHost(ctx) {
         return host("reader.releaseLock", [receiver], "void");
       }
       fail3(node, `ReadableStreamDefaultReader.${method} is not supported by the host layer`);
+    }
+    if (owner === "FormData") {
+      const text2 = (index, what) => lower(args[index], locals, "text", what);
+      const arity2 = (count) => {
+        if (args.length !== count) fail3(node, `FormData.${method} takes ${count} argument${count === 1 ? "" : "s"}`);
+      };
+      switch (method) {
+        case "get":
+          arity2(1);
+          return host("formdata.get", [receiver, text2(0, "the field name")], "optionaltext");
+        case "getAll":
+          arity2(1);
+          return host("formdata.getAll", [receiver, text2(0, "the field name")], "array<text>");
+        case "has":
+          arity2(1);
+          return host("formdata.has", [receiver, text2(0, "the field name")], "bool");
+        case "set":
+          arity2(2);
+          return host("formdata.set", [receiver, text2(0, "the field name"), text2(1, "the field value")], "void");
+        case "append":
+          arity2(2);
+          return host("formdata.append", [receiver, text2(0, "the field name"), text2(1, "the field value")], "void");
+        case "delete":
+          arity2(1);
+          return host("formdata.delete", [receiver, text2(0, "the field name")], "void");
+        default:
+          fail3(node, `FormData.${method} is not supported by the host layer`);
+      }
     }
     if (owner !== "Headers") fail3(node, `${owner}.${method} is not supported by the host layer`);
     const text = (index, what) => lower(args[index], locals, "text", what);
@@ -31735,6 +32005,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       "map",
       "filter",
       "flatMap",
+      "flat",
       "slice",
       "join",
       "some",
@@ -31758,13 +32029,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       "replaceAll",
       "trimStart",
       "trimEnd",
+      "trimLeft",
+      "trimRight",
       "padStart",
       "padEnd",
       "repeat",
       "substring",
       "substr",
       "isWellFormed",
-      "toWellFormed"
+      "toWellFormed",
+      "union",
+      "intersection",
+      "difference",
+      "symmetricDifference",
+      "isSubsetOf",
+      "isSupersetOf",
+      "isDisjointFrom"
     ].includes(node.expression.name.text)) {
       validateData(node.expression.expression);
       return node.arguments.forEach(validateData);
@@ -35090,6 +35370,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if ((name === "fromCharCode" || name === "fromCodePoint") && typescript_default.isIdentifier(receiver) && receiver.text === "String" && builtin(receiver) && args.every((arg) => arg.type === "f64")) {
           return { type: "text", ir: { kind: "textfromcodes", args: args.map((arg) => arg.ir), points: name === "fromCodePoint" } };
         }
+        if (name === "escape" && typescript_default.isIdentifier(receiver) && receiver.text === "RegExp" && builtin(receiver)) {
+          if (args.length !== 1 || args[0].type !== "text") fail2(node, "RegExp.escape requires one string argument");
+          return { type: "text", ir: { kind: "textop", op: "regexpescape", input: args[0].ir, args: [] } };
+        }
         if (name === "subarray" && returnedValue(node) && args.length <= 2 && args.every((arg) => arg.type === "f64")) {
           const asserted = typescript_default.isNonNullExpression(receiver);
           const base = asserted ? stripParens3(receiver.expression) : receiver;
@@ -36435,7 +36719,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function collectionType(node, iteration = false) {
     const value = valueType(typeAt(node));
-    if (iteration && (value === "host<urlsearchparams>" || value === "host<headers>")) return value;
+    if (iteration && (value === "host<urlsearchparams>" || value === "host<headers>" || value === "host<formdata>")) return value;
     const type = sharedCollectionOf(value)?.sharedCollection ?? value;
     return keyOf(type) ? type : void 0;
   }
@@ -36639,6 +36923,73 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const part = iterableArray(node.arguments[0], locals);
       return { type: part.type, ir: { kind: "arrayconcat", type: part.type, parts: [part.ir] } };
     }
+    if (typescript_default.isIdentifier(target.expression) && target.expression.text === "Map" && builtin(target.expression) && target.name.text === "groupBy") {
+      if (node.arguments.length !== 2 || node.arguments.some(typescript_default.isSpreadElement)) {
+        fail2(node, "Map.groupBy takes an iterable and a key selector");
+      }
+      const part = iterableArray(node.arguments[0], locals);
+      const element = elementOf(part.type);
+      if (!element) fail2(node.arguments[0], "Map.groupBy needs an iterable of supported values");
+      const outType = unshared(valueType(checker.getTypeAtLocation(node)));
+      const pair = mapOf(outType);
+      if (!pair) fail2(node, "unsupported Map.groupBy result type: " + typeName(checker.getTypeAtLocation(node)));
+      const callback = lowerCallback(node.arguments[1], locals, { element, result: pair[0], owner: "from" });
+      return { type: outType, ir: { kind: "arraycallback", op: "groupbymap", input: part.ir, callback } };
+    }
+    if (typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && target.name.text === "groupBy") {
+      if (node.arguments.length !== 2 || node.arguments.some(typescript_default.isSpreadElement)) {
+        fail2(node, "Object.groupBy takes an iterable and a key selector");
+      }
+      const part = iterableArray(node.arguments[0], locals);
+      const element = elementOf(part.type);
+      if (!element) fail2(node.arguments[0], "Object.groupBy needs an iterable of supported values");
+      const groupType = arrayOf(element);
+      const outType = unshared(safeValueType(checker.getTypeAtLocation(node)));
+      const isOpt = dictOf(outType) === optionalOf2(groupType);
+      const resultType = isOpt ? outType : `dict<${groupType}>`;
+      const callback = lowerCallback(node.arguments[1], locals, { element, result: "text", owner: "from" });
+      return {
+        type: resultType,
+        ir: { kind: "arraycallback", op: isOpt ? "groupbydictopt" : "groupbydict", input: part.ir, callback }
+      };
+    }
+    if (typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && target.name.text === "fromEntries") {
+      if (node.arguments.length !== 1 || typescript_default.isSpreadElement(node.arguments[0])) {
+        fail2(node, "Object.fromEntries takes an iterable of [key, value] pairs");
+      }
+      const part = iterableArray(node.arguments[0], locals);
+      const pair = elementOf(part.type);
+      const fields = pair && tupleOf(pair);
+      let value2;
+      if (fields && fields.length === 2 && fields[0].type === "text") {
+        value2 = fields[1].type;
+      } else if (pair && elementOf(pair) === "text") {
+        value2 = "text";
+      } else {
+        fail2(node.arguments[0], "Object.fromEntries requires an iterable of [string, value] pairs");
+      }
+      const type2 = `dict<${value2}>`;
+      return { type: type2, ir: { kind: "dictfrompairs", type: type2, input: part.ir } };
+    }
+    if (typescript_default.isIdentifier(target.expression) && target.expression.text === "Error" && builtin(target.expression) && target.name.text === "isError") {
+      if (node.arguments.length !== 1 || typescript_default.isSpreadElement(node.arguments[0])) {
+        fail2(node, "Error.isError takes one argument");
+      }
+      const argNode = node.arguments[0];
+      const reason = rejectionReason(argNode, locals);
+      if (reason) return { type: "bool", ir: { kind: "errorpart", value: reason, part: "iserror" } };
+      const value2 = expression(argNode, locals);
+      const isErrorType = (t) => t === "host<domexception>" || Boolean(errorRoot && classOf(t) === errorRoot.name);
+      const def = definedOf(value2.type);
+      if (def && isErrorType(def)) {
+        return { type: "bool", ir: { kind: "isdefined", value: value2.ir } };
+      }
+      const result = isErrorType(value2.type) ? TRUE : FALSE;
+      return {
+        type: "bool",
+        ir: isPure(argNode) ? result : { kind: "bind", name: "__tsr_err" + chainCount++, value: value2.ir, then: result }
+      };
+    }
     const type = collectionType(target.expression);
     if (!type) return void 0;
     const name = target.name.text;
@@ -36674,6 +37025,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       case "clear":
         fail2(node, `${kind}.${name} must be a statement (JavaScript would share the ${kind} it returns)`);
         break;
+      case "union":
+      case "intersection":
+      case "difference":
+      case "symmetricDifference":
+      case "isSubsetOf":
+      case "isSupersetOf":
+      case "isDisjointFrom": {
+        if (value) fail2(node, `Map.${name} is unsupported`);
+        if (node.arguments.length !== 1 || typescript_default.isSpreadElement(node.arguments[0])) {
+          fail2(node, `Set.${name} takes one Set argument`);
+        }
+        const input = readShared(definedReceiver(expression(target.expression, locals), target.expression), target.expression);
+        const other = readShared(definedReceiver(expression(node.arguments[0], locals), node.arguments[0]), node.arguments[0]);
+        if (setOf(other.type) !== key) {
+          fail2(node.arguments[0], `Set.${name} requires a Set with matching element type`);
+        }
+        const predicate = name.startsWith("is");
+        return {
+          type: predicate ? "bool" : unshared(type),
+          ir: { kind: "setop", op: name, input: input.ir, other: other.ir }
+        };
+      }
       case "keys":
       case "values":
       case "entries":
@@ -36800,8 +37173,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!type) return void 0;
     const params = type === "host<urlsearchparams>";
     const headers = type === "host<headers>";
-    const hostPairs = params || headers;
-    const label = headers ? "Headers" : "URLSearchParams";
+    const formdata = type === "host<formdata>";
+    const hostPairs = params || headers || formdata;
+    const label = headers ? "Headers" : formdata ? "FormData" : "URLSearchParams";
     if (params && part === "entries" && typescript_default.isVariableDeclarationList(node.initializer) && typescript_default.isIdentifier(node.initializer.declarations[0].name)) return void 0;
     if (setOf(type)) {
       if (part === "entries" && source2 !== stripParens3(node.expression)) return void 0;
@@ -36864,13 +37238,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = collectionType(receiver, true);
     if (call.arguments.length !== 1) fail2(call, "forEach takes one callback (no thisArg)");
     const input = expression(receiver, locals);
-    if (type === "host<urlsearchparams>" || type === "host<headers>") {
+    if (type === "host<urlsearchparams>" || type === "host<headers>" || type === "host<formdata>") {
       const callback = lowerCallback(call.arguments[0], locals, {
         element: "text",
         index: "text",
         result: "optionalnumber",
         void: true,
-        owner: type === "host<headers>" ? "Headers" : "URLSearchParams"
+        owner: type === "host<headers>" ? "Headers" : type === "host<formdata>" ? "FormData" : "URLSearchParams"
       });
       return [{ kind: "foreach", input: input.ir, callback }];
     }
@@ -37228,6 +37602,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fnNode = stripParens3(fnNode);
     if (owner === "URLSearchParams") ownerType = "host<urlsearchparams>";
     if (owner === "Headers") ownerType = "host<headers>";
+    if (owner === "FormData") ownerType = "host<formdata>";
     const roles = reduce ? ["accumulator", "element", "index"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
     const roleType = (role) => role === "accumulator" ? result : role === "index" ? indexType : role === "other" && ownerType ? ownerType : element;
     const scope = new Map(locals);
@@ -37405,7 +37780,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const paramType = checker.getTypeAtLocation(param.name);
       const paramStatic = valueType(paramType);
       const declared = type === DYN && (paramType.flags & typescript_default.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic)) ? DYN : paramStatic;
-      const borrows = declared === "bytes" && type === "typed<u8>" || declared === "dataview" && type === "typed<view>";
+      const borrows = declared === "bytes" && type === "typed<u8>" || declared === "dataview" && type === "typed<view>" || owner === "FormData" && role === "element" && type === "text";
       if (declared !== type && !borrows) fail2(param, `callback parameter has type ${declared ?? "unsupported"}, expected ${type}`);
       const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true, loopBorrow: role === "other" && isCollection(type) }, scope);
       if (owner !== "array" && owner !== "sort" && owner !== "URLSearchParams" && owner !== "Headers" && role !== "accumulator") loopBorrowed.add(checker.getSymbolAtLocation(param.name));
@@ -38744,6 +39119,47 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const outType = readType === "bytes" ? "typed<u8>" : input.type;
       return { type: outType, ir: { kind: "arraywith", input: input.ir, index, value } };
     }
+    if (elementOf(readType) && name === "flat" && node.arguments.length <= 1) {
+      if (node.arguments.some(typescript_default.isSpreadElement)) fail2(node, "flat does not support spread arguments");
+      let depth = 1;
+      let runtimeDepth;
+      if (node.arguments.length === 1) {
+        const arg = stripParens3(node.arguments[0]);
+        if (arg.kind === K16.UndefinedKeyword || typescript_default.isIdentifier(arg) && arg.text === "undefined") {
+          depth = 1;
+        } else if (typescript_default.isIdentifier(arg) && arg.text === "Infinity" && builtin(arg)) {
+          depth = Infinity;
+        } else if (typescript_default.isPrefixUnaryExpression(arg) && arg.operator === K16.MinusToken && typescript_default.isIdentifier(stripParens3(arg.operand)) && stripParens3(arg.operand).text === "Infinity" && builtin(stripParens3(arg.operand))) {
+          depth = 0;
+        } else if (typescript_default.isNumericLiteral(arg) || typescript_default.isPrefixUnaryExpression(arg) && arg.operator === K16.MinusToken && typescript_default.isNumericLiteral(stripParens3(arg.operand))) {
+          const raw = typescript_default.isNumericLiteral(arg) ? Number(arg.text) : -Number(stripParens3(arg.operand).text);
+          depth = Number.isNaN(raw) || raw <= 0 ? 0 : Math.trunc(raw);
+        } else {
+          runtimeDepth = expression(arg, locals);
+          if (runtimeDepth.type !== "f64") fail2(arg, "flat depth must be a number");
+          depth = 0;
+        }
+      }
+      const input = readShared(expression(target.expression, locals), target.expression);
+      const outType = unshared(valueType(typeAt(node)));
+      let current = input.type;
+      let levels = 0;
+      while (levels < depth && elementOf(current) && elementOf(elementOf(current))) {
+        current = elementOf(current);
+        levels++;
+      }
+      if (runtimeDepth && elementOf(elementOf(input.type))) {
+        fail2(node.arguments[0], "flat over nested arrays requires a numeric literal depth or Infinity");
+      }
+      let ir2 = input.ir;
+      if (levels === 0) {
+        ir2 = { kind: "arrayslice", input: ir2, start: { kind: "literal", type: "f64", value: "0" } };
+        if (runtimeDepth) ir2 = { kind: "bind", name: tempName("depth"), value: runtimeDepth.ir, then: ir2 };
+      } else {
+        for (let i = 0; i < levels; i++) ir2 = { kind: "arrayflat", input: ir2 };
+      }
+      return { type: current, ir: ir2 };
+    }
     if (elementOf(readType) && name === "slice" && node.arguments.length <= 2) {
       const input = expression(target.expression, locals);
       const [start, end] = expectTypes(args(), ["f64", "f64"]);
@@ -38769,6 +39185,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       trim: ["trim", []],
       trimStart: ["trimstart", []],
       trimEnd: ["trimend", []],
+      trimLeft: ["trimstart", []],
+      trimRight: ["trimend", []],
       toUpperCase: ["upper", []],
       toLowerCase: ["lower", []],
       substring: ["substring", ["f64", "f64"]],
@@ -38783,6 +39201,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       isWellFormed: ["iswellformed", []],
       toWellFormed: ["towellformed", []]
     };
+    if (name === "concat") {
+      const input = expression(target.expression, locals);
+      let acc = input.ir;
+      for (const argNode of node.arguments) {
+        if (typescript_default.isSpreadElement(argNode)) {
+          const spread = readShared(expression(argNode.expression, locals), argNode.expression);
+          if (elementOf(spread.type) !== "text") fail2(argNode, "string.concat spread requires a string array");
+          const joined = { kind: "arrayjoin", input: spread.ir, separator: { kind: "textliteral", units: [] } };
+          acc = { kind: "textconcat", left: acc, right: joined };
+        } else {
+          const piece = toText(expression(argNode, locals), argNode);
+          acc = { kind: "textconcat", left: acc, right: piece };
+        }
+      }
+      if (!node.arguments.length) {
+        acc = { kind: "textconcat", left: acc, right: { kind: "textliteral", units: [] } };
+      }
+      return { type: "text", ir: acc };
+    }
     if (search[name]) {
       const input = expression(target.expression, locals);
       const [needle, position] = expectTypes(args(), ["text", "f64"]);
@@ -38973,9 +39410,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const [op, arity, most = arity] = method;
     const args = node.arguments;
     if (args.length < arity || args.length > most) fail2(node, `${name} takes ${arity === most ? arity : arity + " or " + most} arguments`);
-    const receiver = expression(node.expression.expression, locals).ir;
+    const receiverExpr = expression(node.expression.expression, locals);
+    const receiver = receiverExpr.ir;
     const [key, value] = kind === "weakmap" ? split(inner) : [inner];
-    if (["set", "add", "register"].includes(op) && !typescript_default.isExpressionStatement(node.parent)) {
+    if (op === "register" && !typescript_default.isExpressionStatement(node.parent)) {
       fail2(node, `use ${name} as a statement`);
     }
     let lowered;
@@ -38990,8 +39428,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       delete: "bool",
       unregister: "bool",
       deref: optionalOf2(inner),
-      set: "void",
-      add: "void",
+      set: receiverExpr.type,
+      add: receiverExpr.type,
       register: "void"
     }[op];
     const symbolcheck = registrySymbol || op === "register" && (definedOf(inner) ?? inner) === "weakkey" || (key === "symbol" || key === "weakkey") && (op === "set" || op === "add");
@@ -41792,7 +42230,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (typescript_default.isBinaryExpression(node) && [K16.QuestionQuestionToken, K16.BarBarToken].includes(node.operatorToken.kind)) {
             return fresh(node.left) && fresh(node.right);
           }
-          const freshMethod = typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(stripParens3(node.expression)) && !q(stripParens3(node.expression)) && (["match", "split"].includes(stripParens3(node.expression).name.text) && safeValueType(typeAt(stripParens3(node.expression).expression)) === "text" || ["map", "filter", "slice", "concat", "flatMap", "toReversed", "toSorted", "toSpliced", "with"].includes(stripParens3(node.expression).name.text) || stripParens3(node.expression).name.text === "reverse" && fresh(stripParens3(node.expression).expression, false));
+          const freshMethod = typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(stripParens3(node.expression)) && !q(stripParens3(node.expression)) && (["match", "split"].includes(stripParens3(node.expression).name.text) && safeValueType(typeAt(stripParens3(node.expression).expression)) === "text" || [
+            "map",
+            "filter",
+            "flat",
+            "slice",
+            "concat",
+            "flatMap",
+            "toReversed",
+            "toSorted",
+            "toSpliced",
+            "with",
+            "union",
+            "intersection",
+            "difference",
+            "symmetricDifference",
+            "groupBy",
+            "fromEntries"
+          ].includes(stripParens3(node.expression).name.text) || stripParens3(node.expression).name.text === "reverse" && fresh(stripParens3(node.expression).expression, false));
           return typescript_default.isArrayLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node) || typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) && (top || typescript_default.isIdentifier(stripParens3(node.expression)) || freshMethod) || freshGroups(typescript_default.isNonNullExpression(node) ? node.expression : node);
         };
         const copyableBytes = (n) => {

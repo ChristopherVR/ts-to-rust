@@ -799,7 +799,9 @@ impl<'a> Effects<'a> {
                 }
                 self.callback(callback);
             }
-            Expr::MapFromPairs { input, .. } => self.expression(input),
+            Expr::MapFromPairs { input, .. } | Expr::DictFromPairs { input, .. } => {
+                self.expression(input);
+            }
             Expr::ArrayPush { name, items } => {
                 self.names.insert(name);
                 self.assigned.insert(name);
@@ -941,6 +943,10 @@ impl<'a> Effects<'a> {
                 if !self.skip_text_views || !matches!(&**key, Expr::Variable { .. }) {
                     self.expression(key);
                 }
+            }
+            Expr::SetOp { input, other, .. } => {
+                self.expression(input);
+                self.expression(other);
             }
             Expr::ByteWindow {
                 input,
@@ -1173,6 +1179,7 @@ impl<'a> Effects<'a> {
             | Expr::MapCopy { input: value }
             | Expr::MapSize { input: value }
             | Expr::MapKeys { input: value }
+            | Expr::ArrayFlat { input: value }
             | Expr::MapValues { input: value }
             | Expr::TypedToArray { input: value }
             | Expr::Diverge { value, .. }
