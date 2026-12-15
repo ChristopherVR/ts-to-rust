@@ -157,12 +157,46 @@ export function named(): string {
 `, ['named']);
 });
 
+test('array callbacks read the original array and evaluate a computed receiver once before the seed', async t => {
+  await compareStrings(t, `
+let trace = '';
+function numbers(): number[] { trace += 'n'; return [2, 4, 6]; }
+function seed(): number { trace += 's'; return 10; }
+function add(sum: number, n: number, i: number, all: readonly number[]): number {
+  return sum + n + all[all.length - 1 - i]!;
+}
+function annotate(value: number, i: number, all: number[]): string {
+  return value + '/' + (i+1) + '/' + all.length;
+}
+function borrow(data: string[]): string {
+  const found = data.filter((value, i, all) => i === 0 || value !== all[i-1]);
+  data.push('extra');
+  return found.join() + data.length;
+}
+export function owners(): string {
+  trace = '';
+  const total = numbers().reduce(add, seed());
+  const simple = numbers().reduce((a, b) => a + b, seed());
+  const mapped = numbers().map(annotate);
+  const literals = [3, 1].map((x, i, all) => x + all[i]!);
+  numbers().forEach((n, i, all) => { trace += ':' + n + (n === all[i]); });
+  const xs = [1, 2, 3];
+  const nested = xs.map((x, i, all) => all.some((y, j, same) => j > i && y === same[j]));
+  const last = xs.find((_, i, all) => i === all.length - 1);
+  const pairs = xs.flatMap((x, i, all) => [x, all.length - i]);
+  const words = ['a', 'a', 'b'];
+  return trace + '|' + total + '|' + simple + '|' + mapped.join() + '|' + literals.join() + '|' + nested.join() + '|' + last + '|' + pairs.join() + '|' + borrow(words);
+}
+`, ['owners']);
+});
+
 test('callbacks fail closed where JavaScript semantics would differ', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['function rest(...args: unknown[]): number { return args.length; }\nexport function f(xs: number[]): number { return xs.map(rest).length; }', /rest parameter|unsupported/u],
     ['function change(v: number, k: string, all: Map<string, number>): void { all.delete(k); }\nexport function f(): number { const m = new Map<string, number>(); m.forEach(change); return m.size; }', /cannot change a borrowed collection argument/u],
-    ['export function f(xs: number[]): number { return xs.map((x, i, all) => x + all.length).length; }', /array argument/u],
+    ['export function f(xs: number[]): number { xs.forEach((x, i, all) => { all.push(x); }); return xs.length; }', /cannot change|borrowed|cannot be changed/u],
+    ['export function f(xs: number[]): number { xs.forEach((x, i, all) => { all[i] = x + 1; }); return xs.length; }', /cannot change|borrowed|cannot be changed/u],
     ['export function f(): number { const xs = [1]; xs.forEach(x => { xs.push(x); }); return xs.length; }', /cannot change the array/u],
     ['export function f(xs: number[]): number { return xs.map(x => x, null).length; }', /thisArg/u],
   ]) {

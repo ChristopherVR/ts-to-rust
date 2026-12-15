@@ -37026,11 +37026,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const bindings = [];
     const variadic = (extrema.has(math) || math === "hypot") && element === "f64";
     if (variadic && input.ir.kind !== "variable") input = bindMathValue(input, bindings);
+    const snapshot = input.ir.kind === "dyn" && input.ir.op === "snapshot";
     const callback = lowerCallback(node.arguments[0], locals, {
       element,
       result,
       reduce,
       source: input.ir,
+      ownerType: isArrayish(receiverType) && !snapshot ? input.type : void 0,
       truthy: result === "bool" && op !== "map" && op !== "reduce" && op !== "flatmap",
       void: op === "foreach",
       spread: op === "flatmap"
@@ -37081,7 +37083,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }) {
     fnNode = stripParens3(fnNode);
     if (owner === "URLSearchParams") ownerType = "host<urlsearchparams>";
-    const roles = reduce ? ["accumulator", "element", "index"] : ownerType ? ["element", "index", "other"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
+    const roles = reduce ? ["accumulator", "element", "index"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
     const roleType = (role) => role === "accumulator" ? result : role === "index" ? indexType : role === "other" && ownerType ? ownerType : element;
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
@@ -37116,6 +37118,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return callback;
       }
     }
+    if (ownerType) roles.push("other");
     if (typescript_default.isFunctionExpression(fnNode)) callbackCounts.set(fnNode, supplied);
     if (typescript_default.isIdentifier(fnNode) && skipElement) fail2(fnNode, "Array.from({ length }) needs an arrow function callback");
     const numberPred = typescript_default.isPropertyAccessExpression(fnNode) && !q(fnNode) && typescript_default.isIdentifier(fnNode.expression) && fnNode.expression.text === "Number" && builtin(fnNode.expression) && ["isFinite", "isNaN", "isInteger", "isSafeInteger"].includes(fnNode.name.text) ? fnNode.name.text.slice(2).toLowerCase() : typescript_default.isIdentifier(fnNode) && builtin(fnNode) && ["isFinite", "isNaN"].includes(fnNode.text) ? fnNode.text.slice(2).toLowerCase() : void 0;
@@ -37259,7 +37262,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declared = type === DYN && (paramType.flags & typescript_default.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic)) ? DYN : paramStatic;
       const borrows = declared === "bytes" && type === "typed<u8>" || declared === "dataview" && type === "typed<view>";
       if (declared !== type && !borrows) fail2(param, `callback parameter has type ${declared ?? "unsupported"}, expected ${type}`);
-      const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true, loopBorrow: role === "other" && !!keyOf(type) }, scope);
+      const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true, loopBorrow: role === "other" && isCollection(type) }, scope);
       if (owner !== "array" && owner !== "sort" && owner !== "URLSearchParams" && role !== "accumulator") loopBorrowed.add(checker.getSymbolAtLocation(param.name));
       callback[role] = binding.name;
     });

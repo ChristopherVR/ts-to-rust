@@ -2386,7 +2386,7 @@ impl<'m> Emitter<'m> {
             Stmt::ForEach { input, callback } => {
                 let label = self.loop_labels.get();
                 self.loop_labels.set(label + 1);
-                let each = self.callback_loop(
+                let (receiver, each) = self.callback_loop(
                     input,
                     None,
                     callback,
@@ -2396,6 +2396,9 @@ impl<'m> Emitter<'m> {
                     true,
                     |_, _| String::new(),
                 )?;
+                if !receiver.is_empty() {
+                    self.line(depth, &receiver);
+                }
                 self.line(depth, &each);
             }
             Stmt::If { test, yes, no } => {
@@ -3444,8 +3447,13 @@ impl<'m> Emitter<'m> {
         } else {
             format!("__tsr_out_{label}")
         };
-        let body = self.callback_loop(input, Some(*op), callback, scope, 1, label, false, each)?;
+        let (receiver, body) =
+            self.callback_loop(input, Some(*op), callback, scope, 1, label, false, each)?;
         let mut text = String::from("{\n");
+        // Resolve the callback's array before evaluating a reducer's seed.
+        if !receiver.is_empty() {
+            text.push_str(&format!("    {receiver}\n"));
+        }
         for line in start.lines() {
             text.push_str(&format!("    {line}\n"));
         }
@@ -4703,7 +4711,7 @@ impl<'m> Emitter<'m> {
             .expect(result, "callback result")
     }
 
-    /// `for` over the input with the callback's parameters bound and its body in a labeled
+    /// An optional receiver binding followed by a `for` loop with the callback's body in a labeled
     /// block. `each(value, element)` gives the statements run with the callback's value (bound
     /// as `value`) and the element (an owned copy expression), inside the loop.
     #[allow(clippy::too_many_arguments)]
@@ -4717,7 +4725,7 @@ impl<'m> Emitter<'m> {
         label: usize,
         void: bool,
         each: impl FnOnce(&str, &str) -> String,
-    ) -> Result<String> {
+    ) -> Result<(String, String)> {
         let ty = self.expression_type(input, scope)?;
         let mapping = op == Some(CallbackOp::FromIterator);
         let Some(element) = (if mapping { ty.yielded() } else { ty.element() }) else {
@@ -4731,6 +4739,48 @@ impl<'m> Emitter<'m> {
         let used = crate::effects::used_names(&callback.body);
         let mut inner = scope.clone();
         inner.enter();
+        let live = matches!(
+            input,
+            Expr::Dyn {
+                op: DynOp::Snapshot,
+                ..
+            }
+        );
+        let owner = if let Some(name) = &callback.other
+            && used.contains(name.as_str())
+        {
+            if mapping || live {
+                return invalid("this callback has no array argument");
+            }
+            self.bind_local(
+                &mut inner,
+                name,
+                Local {
+                    ty,
+                    mutable: false,
+                    borrowed: true,
+                },
+            )?;
+            Some(self.emitted_name(name, &inner).to_owned())
+        } else if op == Some(CallbackOp::Reduce) && !live && !matches!(input, Expr::Variable { .. })
+        {
+            // Evaluation order also matters when the reducer ignores its fourth argument.
+            Some(format!("__tsr_source_{label}"))
+        } else {
+            None
+        };
+        let receiver = if let Some(name) = &owner
+            && is_fresh(input)
+        {
+            let source = self.expression(input, scope)?.rust;
+            let values = format!("__tsr_values_{label}");
+            format!("let {values}: {ty} = {source}; let {name} = {values}.as_slice();")
+        } else if let Some(name) = &owner {
+            let source = self.record_borrow(input, scope)?;
+            format!("let {name}: &[_] = {source};")
+        } else {
+            String::new()
+        };
         let item = format!("__tsr_item_{label}");
         let position = format!("__tsr_index_{label}");
         let mut prologue = Vec::new();
@@ -4829,7 +4879,10 @@ impl<'m> Emitter<'m> {
             } else {
                 format!("&{item}")
             };
-            let view = self.array_view(input, scope)?;
+            let view = match owner {
+                Some(name) => name,
+                None => self.array_view(input, scope)?,
+            };
             (pattern, format!("{view}.iter()"))
         };
         let (enumerate, iterator) = if callback.index.is_some() {
@@ -4901,7 +4954,7 @@ impl<'m> Emitter<'m> {
             text.push_str(&format!("{pad2}{line}\n"));
         }
         text.push_str(&format!("{pad}}}"));
-        Ok(text)
+        Ok((receiver, text))
     }
 
     /// A `Date` operation of `native/src/date.rs`.
