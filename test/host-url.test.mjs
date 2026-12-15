@@ -347,6 +347,28 @@ export async function delegated(): Promise<string> {
 `);
 });
 
+test('Array.from interleaves each URLSearchParams step with the mapper', async t => {
+  await matchesNode(t, `
+/// <reference lib="dom.iterable" />
+export function live(): string {
+  const p = new URLSearchParams('a=1&b=2');
+  const alias = p;
+  const pairs = Array.from(p, ([key, value], i) => {
+    if (!i) alias.append('c', '3');
+    return key + i + value;
+  });
+  const values = p.values();
+  try {
+    Array.from(values, value => {
+      if (value === '2') throw new Error('stop');
+      return value;
+    });
+  } catch (e) { pairs.push(String(e)); }
+  return pairs.join(',') + '|' + [...values].join(',');
+}
+`);
+});
+
 test('URLSearchParams iteration works with the compiler declarations without DOM', t => {
   const space = workspace(t);
   const config = JSON.parse(space.read('tsconfig.json'));

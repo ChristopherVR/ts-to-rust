@@ -187,6 +187,28 @@ pub mod __tsr_gen {
     /// A generator object: a shared handle, so copies alias one generator.
     pub struct Gen<T, R = (), N = ()>(Arc<Mutex<Inner<T, R, N>>>);
 
+    // Array.from closes the iterator if the mapper throws, preserving the
+    // mapper error even when the iterator's return method also fails.
+    struct MapGuard<F: Fn()> {
+        open: bool,
+        close: F,
+    }
+
+    impl<F: Fn()> MapGuard<F> {
+        fn step<T>(&mut self, step: Result<Option<T>, Error>) -> Option<Result<T, Error>> {
+            self.open = matches!(step, Ok(Some(_)));
+            step.transpose()
+        }
+    }
+
+    impl<F: Fn()> Drop for MapGuard<F> {
+        fn drop(&mut self) {
+            if self.open {
+                (self.close)();
+            }
+        }
+    }
+
     impl<T, R, N> Clone for Gen<T, R, N> {
         fn clone(&self) -> Self {
             Self(self.0.clone())
@@ -302,6 +324,16 @@ pub mod __tsr_gen {
                 items.push(item);
             }
             Ok(items)
+        }
+
+        /// The iterator is open only between a successful yield and the
+        /// next step. Neither exhaustion nor a throwing next() calls return().
+        pub fn map_steps(&self) -> impl Iterator<Item = Result<T, Error>> + '_ {
+            let mut guard = MapGuard {
+                open: false,
+                close: || { let _ = self.finish(); },
+            };
+            ::std::iter::from_fn(move || guard.step(self.next()))
         }
 
         /// This generator as an iterator returning and sent nothing (where an `Iterable<T>`

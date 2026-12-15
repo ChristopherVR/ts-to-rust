@@ -351,6 +351,7 @@ pub(crate) enum UnionOp {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CallbackOp {
     Map,
+    FromIterator,
     DynMap,
     Filter,
     Some,

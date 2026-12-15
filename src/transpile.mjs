@@ -8428,14 +8428,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // `Array.from(iterable, (value, index) => ...)`: as `map` over the iterated values. An
         // array is iterated in place (a callback that changes it fails, as for `map`); a string's
         // code points cannot change; a Set, Map keys or values, or a typed array are read from a
-        // copy, exact only while the callback cannot reach the source, so it may not name it. A
-        // generator would interleave its steps with the callback's, so it is unsupported.
+        // copy, exact only while the callback cannot reach the source, so it may not name it.
+        // Keep generators and live iterators lazy so each step precedes its mapper call.
         const sourceNode = stripParens(node.arguments[0]);
         const collectionCall = ts.isCallExpression(sourceNode) && ts.isPropertyAccessExpression(sourceNode.expression)
           && ['keys', 'values'].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (!elementOf(type)) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
         if (classOf(sourceType) || yieldedOf(sourceType) || sourceType === 'host<urlsearchparams>') {
-          fail(node.arguments[0], 'Array.from of an iterator with a mapping function is unsupported');
+          const input = expression(sourceNode, locals);
+          const iterator = input.type === 'host<urlsearchparams>' ? generators.paramsIterator(input)
+            : classIterator(input, sourceNode) ?? input;
+          const element = yieldedOf(iterator.type);
+          if (!element) fail(sourceNode, 'Array.from needs a synchronous iterator');
+          const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type), owner: 'from' });
+          return { type, ir: { kind: 'arraycallback', op: 'fromiterator', input: iterator.ir, callback } };
         }
         const part = iterableArray(node.arguments[0], locals);
         if (!elementOf(sourceType) && sourceType !== 'text') {
@@ -8451,8 +8459,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             ts.forEachChild(child, scan);
           })(node.arguments[1]);
         }
-        const type = valueType(checker.getTypeAtLocation(node));
-        if (!elementOf(type)) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
         const element = elementOf(part.type);
         if (!element) fail(node.arguments[0], 'Array.from needs an iterable of supported values');
         const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type), owner: 'from' });
@@ -14461,6 +14467,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (call.ir.kind === 'foreach') return [call.ir];
       if (!call.selectedCall && !call.patternCall && call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host'
+          && !(call.ir.kind === 'arraycallback' && call.ir.op === 'fromiterator')
           && !(call.ir.kind === 'datecall' && (call.ir.op.startsWith('set') || call.ir.op === 'toisostring'))
           && !(call.ir.kind === 'dyn' && ['push', 'pushmany', 'pop', 'parse'].includes(call.ir.op))
           && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall' && call.ir.kind !== 'optionalchain') {

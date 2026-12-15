@@ -57,6 +57,7 @@ For `IterableIterator<T, TReturn, TNext>`, `next()` can take one optional or def
 ## Other uses of iterators
 
 - `[...iterator]`, `Array.from(iterator)` and `new Set(iterator)` run the iterator to its end (they ignore what it returns).
+- `Array.from(iterator, mapper)` calls the mapper with each yielded value and its zero-based index before requesting the next value. A throwing mapper closes the iterator, including a generator's `finally` blocks. An error thrown by `next()` propagates without calling `return()`.
 - An `Iterable<T>` parameter accepts generators, arrays (an iterator over a copy of the elements, see below), and objects with a `[Symbol.iterator]()` method.
 - `map.keys().next()`, `map.values().next()` and `set.values().next()` read the first entry (the eviction idiom `cache.delete(cache.keys().next().value!)`).
 - [`URLSearchParams`](host-apis.md#urls-url-urlsearchparams-and-nodeurl) iterators read the current list by position. An alias advances the same iterator. Even after `next()` reports `done`, appending another pair can make a later `next()` return a value, as in Node.js 24.

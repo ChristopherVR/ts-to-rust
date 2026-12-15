@@ -35929,8 +35929,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const sourceNode = stripParens3(node.arguments[0]);
         const collectionCall = typescript_default.isCallExpression(sourceNode) && typescript_default.isPropertyAccessExpression(sourceNode.expression) && ["keys", "values"].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
+        const type2 = valueType(checker.getTypeAtLocation(node));
+        if (!elementOf(type2)) fail2(node, "unsupported result type: " + typeName(checker.getTypeAtLocation(node)));
         if (classOf(sourceType) || yieldedOf(sourceType) || sourceType === "host<urlsearchparams>") {
-          fail2(node.arguments[0], "Array.from of an iterator with a mapping function is unsupported");
+          const input = expression(sourceNode, locals);
+          const iterator = input.type === "host<urlsearchparams>" ? generators.paramsIterator(input) : classIterator(input, sourceNode) ?? input;
+          const element2 = yieldedOf(iterator.type);
+          if (!element2) fail2(sourceNode, "Array.from needs a synchronous iterator");
+          const callback2 = lowerCallback(node.arguments[1], locals, { element: element2, result: elementOf(type2), owner: "from" });
+          return { type: type2, ir: { kind: "arraycallback", op: "fromiterator", input: iterator.ir, callback: callback2 } };
         }
         const part2 = iterableArray(node.arguments[0], locals);
         if (!elementOf(sourceType) && sourceType !== "text") {
@@ -35946,8 +35953,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             typescript_default.forEachChild(child, scan);
           })(node.arguments[1]);
         }
-        const type2 = valueType(checker.getTypeAtLocation(node));
-        if (!elementOf(type2)) fail2(node, "unsupported result type: " + typeName(checker.getTypeAtLocation(node)));
         const element = elementOf(part2.type);
         if (!element) fail2(node.arguments[0], "Array.from needs an iterable of supported values");
         const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type2), owner: "from" });
@@ -41340,7 +41345,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isCallExpression(update)) {
       const call = expression(update, locals);
       if (call.ir.kind === "foreach") return [call.ir];
-      if (!call.selectedCall && !call.patternCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pushmany", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain") {
+      if (!call.selectedCall && !call.patternCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "arraycallback" && call.ir.op === "fromiterator") && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pushmany", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain") {
         fail2(update, "only calls to module functions can be statements");
       }
       if (call.type === "never") return [{ kind: "expr", value: { kind: "diverge", value: call.ir, type: "void" } }];

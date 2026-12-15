@@ -2279,6 +2279,10 @@ impl<'m> Emitter<'m> {
                     && !matches!(
                         value,
                         Expr::GenReturn { .. }
+                            | Expr::ArrayCallback {
+                                op: CallbackOp::FromIterator,
+                                ..
+                            }
                             | Expr::YieldFrom { .. }
                             | Expr::GenNext { .. }
                             | Expr::GenResume { .. }
@@ -3188,7 +3192,11 @@ impl<'m> Emitter<'m> {
         let label = self.loop_labels.get();
         self.loop_labels.set(label + 1);
         let ty = self.expression_type(input, scope)?;
-        if ty.element().is_none() {
+        if *op == CallbackOp::FromIterator {
+            if ty.yielded().is_none() {
+                return invalid("Array.from needs a synchronous iterator");
+            }
+        } else if ty.element().is_none() {
             return invalid("array callback methods require an array");
         }
         let result = callback.result;
@@ -3216,7 +3224,7 @@ impl<'m> Emitter<'m> {
                     }),
                 )
             }
-            CallbackOp::Map => {
+            CallbackOp::Map | CallbackOp::FromIterator => {
                 let Some(array) = Scalar::array(result) else {
                     return invalid("map callback result cannot be stored in an array");
                 };
@@ -4596,7 +4604,8 @@ impl<'m> Emitter<'m> {
         each: impl FnOnce(&str, &str) -> String,
     ) -> Result<String> {
         let ty = self.expression_type(input, scope)?;
-        let Some(element) = ty.element() else {
+        let mapping = op == Some(CallbackOp::FromIterator);
+        let Some(element) = (if mapping { ty.yielded() } else { ty.element() }) else {
             return invalid("array callback methods require an array");
         };
         if let Expr::Variable { name } = input
@@ -4692,19 +4701,29 @@ impl<'m> Emitter<'m> {
         outcome?;
         let pad = "    ".repeat(depth + 1);
         let pad2 = "    ".repeat(depth + 2);
-        let pattern = if element.is_owned() {
-            item.clone()
+        let (pattern, iterator) = if mapping {
+            let source = self.expression(input, scope)?.rust;
+            let step = format!("__tsr_step_{label}");
+            let value = self.must_propagate(&step)?;
+            let borrow = if element.is_owned() { "&" } else { "" };
+            prologue.insert(0, format!("let {item} = {borrow}{value};"));
+            (step, format!("({source}).map_steps()"))
         } else {
-            format!("&{item}")
+            let pattern = if element.is_owned() {
+                item.clone()
+            } else {
+                format!("&{item}")
+            };
+            let view = self.array_view(input, scope)?;
+            (pattern, format!("{view}.iter()"))
         };
-        let view = self.array_view(input, scope)?;
         let (enumerate, iterator) = if callback.index.is_some() {
             (
                 format!("({position}, {pattern})"),
-                format!("{view}.iter().enumerate()"),
+                format!("{iterator}.enumerate()"),
             )
         } else {
-            (pattern, format!("{view}.iter()"))
+            (pattern, iterator)
         };
         let value = format!("__tsr_value_{label}");
         // The label is only written when an early `return` leaves the block through it.
