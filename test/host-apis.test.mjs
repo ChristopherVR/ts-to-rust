@@ -482,16 +482,19 @@ let log = '';
 export async function order(): Promise<string> {
   const key = await crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-CBC' }, false, ['encrypt']);
   queueMicrotask(() => { log += 'micro 1, '; });
-  crypto.subtle.digest('SHA-256', new Uint8Array(4)).then(() => { log += 'digest, '; });
+  // Each host operation observes the preceding microtasks. The worker pool
+  // can finish these operations in either order and may take longer than 5 ms.
+  const digest = crypto.subtle.digest('SHA-256', new Uint8Array(4)).then(() => log + 'digest');
   crypto.subtle.digest('SHA-0', new Uint8Array(4)).then(() => { log += 'digest?, '; }, () => { log += 'unknown digest, '; });
   crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-CBC' }, false, ['decrypt']).then(() => { log += 'import, '; });
-  crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(4)).then(() => { log += 'encrypt, '; });
+  const encrypt = crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(4)).then(() => log + 'encrypt');
   crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(16)).then(() => { log += 'decrypted?, '; }, () => { log += 'usage, '; });
   crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(1) }, key, new Uint8Array(4)).then(() => { log += 'encrypted?, '; }, () => { log += 'iv, '; });
   queueMicrotask(() => { log += 'micro 2, '; });
   Promise.resolve().then(() => { log += 'then 1, '; }).then(() => { log += 'then 2, '; }).then(() => { log += 'then 3, '; });
-  await new Promise<void>(resolve => setTimeout(() => resolve(), 5));
-  return log;
+  const digestTrace = await digest;
+  const encryptTrace = await encrypt;
+  return digestTrace + ' | ' + encryptTrace;
 }
 `);
 });
