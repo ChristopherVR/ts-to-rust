@@ -197,6 +197,11 @@ test('private scratch arrays, integer sums and literal lookups avoid shared cell
   const { write, read, compile } = workspace(t);
   write('entry.ts', loops + `
 import { alphabet } from './chars';
+// Same local name as histogram. Only this function needs a dynamic array.
+export function dynamic(): Uint32Array {
+  const counts = new Uint32Array(256);
+  return counts;
+}
 const scratch = new Uint32Array(8);
 const table = new Uint32Array([1, 3, 5, 7]);
 function turn(x: number, n: number): number { return (x >>> n) | (x << (32 - n)); }
@@ -212,6 +217,7 @@ export function encode(seed: number): string {
   success(compile());
   const rust = read('generated.rs');
   assert.match(rust, /let mut scratch: \[u32; 8\]/u);
+  assert.match(rust, /let mut counts: \[u32; 256\]/u);
   assert.match(rust, /static TABLE: \[u32; 4\]/u);
   assert.match(rust, /text\.push\(/u);
   assert.match(rust, /\.sum::<u32>\(\)/u);

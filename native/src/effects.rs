@@ -73,6 +73,8 @@ struct Effects<'a> {
     /// When collecting storage requirements, omit direct indexed reads and
     /// writes. Nested bodies still report every name they capture.
     skip_subscripts: bool,
+    /// Candidate fixed arrays in the current function, by initializer address.
+    arrays: Vec<(&'a str, usize)>,
     /// Ignore uses that take a string as a slice, to check a split iterator.
     skip_text_views: bool,
     /// Locals the body changes: assignments, pushes, keyed sets and increments.
@@ -174,9 +176,10 @@ pub(crate) fn assigned_names(body: &[Stmt]) -> HashSet<&str> {
 pub(crate) struct Storage<'a> {
     /// An assignment used as a value may leave the initializer unread.
     pub value_assigned: HashSet<&'a str>,
-    /// Any use other than direct indexing may require a Vec. A collision with a
-    /// name in another scope conservatively rules out fixed storage for both.
+    /// Global arrays with uses beyond indexing and length may need a Vec.
     pub needs_vec: HashSet<&'a str>,
+    /// Locals qualify independently of names used in other functions.
+    pub fixed_locals: HashSet<usize>,
 }
 
 pub(crate) fn storage(module: &Module) -> Storage<'_> {
@@ -198,6 +201,11 @@ pub(crate) fn storage(module: &Module) -> Storage<'_> {
             Item::Constant { value, .. } | Item::Static { value, .. } => effects.expression(value),
         }
         storage.value_assigned.extend(effects.value_assigned);
+        for (name, address) in effects.arrays {
+            if !effects.names.contains(name) {
+                storage.fixed_locals.insert(address);
+            }
+        }
         storage.needs_vec.extend(effects.names);
     }
     storage
@@ -436,6 +444,14 @@ impl<'a> Effects<'a> {
                     value: value @ Expr::Closure { .. },
                     ..
                 } => self.closure(Some(name), value),
+                Stmt::Let {
+                    name,
+                    value: value @ Expr::TypedNew { .. },
+                    ..
+                } if self.skip_subscripts => {
+                    self.arrays.push((name, std::ptr::from_ref(value) as usize));
+                    self.expression(value);
+                }
                 Stmt::Let { value, .. } | Stmt::Return { value } | Stmt::Expr { value } => {
                     self.expression(value)
                 }
@@ -1098,6 +1114,8 @@ impl<'a> Effects<'a> {
                 }
                 self.expression(value);
             }
+            Expr::ArrayLength { input }
+                if self.skip_subscripts && matches!(&**input, Expr::Variable { .. }) => {}
             Expr::Group { value }
             | Expr::Unary { value, .. }
             | Expr::Math { value, .. }

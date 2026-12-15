@@ -1181,7 +1181,14 @@ impl Emitter<'_> {
         else {
             return None;
         };
-        if ty != *actual || self.storage.needs_vec.contains(name) {
+        let eligible = if local {
+            self.storage
+                .fixed_locals
+                .contains(&(std::ptr::from_ref(expr) as usize))
+        } else {
+            !self.storage.needs_vec.contains(name)
+        };
+        if ty != *actual || !eligible {
             return None;
         }
         let kind = ty.typed()?;
