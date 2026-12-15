@@ -85,6 +85,54 @@ export function strides(): string {
 `, ['strides']);
 });
 
+test('prefix sums preserve tails, partial ranges, fractional seeds and double rounding', async t => {
+  const source = `
+function totals(bytes: Uint8Array, a: number, b: number): string {
+  for (let i = 0; i < bytes.length; i++) {
+    a += bytes[i]!;
+    b += a;
+  }
+  return [a, b].join(',');
+}
+function blocks(bytes: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (let start = 0; start < bytes.length; start += 27) {
+    const end = Math.min(bytes.length, start + 27);
+    for (let i = start; i < end; i++) {
+      a += bytes[i]!;
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+function changing(bytes: Uint8Array): number {
+  let a = 5;
+  let b = 4;
+  for (let i = 0; i < a; i++) {
+    a += bytes[i]!;
+    b += a;
+  }
+  return b;
+}
+export function sums(): string {
+  const small = new Uint8Array([3,0,0,1,0,0,0,0,0,43,255,0,2,1,9,4,7,2,1,3]);
+  let text = '';
+  for (let size = 0; size <= small.length; size++) text += totals(small.slice(0, size), -7, 40) + '/';
+  const big = new Uint8Array(131079).fill(255);
+  return text + [totals(big, 4294967295, 1), totals(small, .1, .2), totals(small, 9007199254740992, 0),
+    totals(small, 0, 9007199254740992), totals(big, -4294967295, -200), String(blocks(big)), String(changing(small))].join('|');
+}
+`;
+  await compareStrings(t, source, ['sums']);
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', source);
+  success(compile());
+  assert.equal(read('generated.rs').match(/::prefix_sums\(/gu)?.length, 2);
+});
+
 test('integer reductions, hashes and split iterators match Node on short and long inputs', async t => {
   await compareStrings(t, loops + `
 function bytes(data: Uint8Array): string {

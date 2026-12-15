@@ -1665,17 +1665,16 @@ impl<'m> Emitter<'m> {
     ) -> Result<()> {
         let mut index = 0;
         while index < items.len() {
-            if index > 0
-                && match &items[index] {
-                    stmt @ Stmt::For { .. } => {
-                        self.integer_sum(&items[index - 1], stmt, scope, depth)?
-                    }
-                    stmt @ Stmt::ForOf { .. } => {
-                        self.byte_iteration(&items[index - 1], stmt, scope, depth)?
-                    }
-                    _ => false,
+            if match &items[index] {
+                stmt @ Stmt::For { .. } => {
+                    self.prefix_sums(stmt, scope, depth)?
+                        || index > 0 && self.integer_sum(&items[index - 1], stmt, scope, depth)?
                 }
-            {
+                stmt @ Stmt::ForOf { .. } if index > 0 => {
+                    self.byte_iteration(&items[index - 1], stmt, scope, depth)?
+                }
+                _ => false,
+            } {
                 index += 1;
                 continue;
             }

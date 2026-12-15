@@ -32,9 +32,18 @@ fn offset(expr: &Expr, counter: &str) -> Option<i64> {
     }
 }
 
-/// A fresh non-negative counter with a fixed positive stride. This includes
-/// fixed-size records such as `i + 3 < bytes.length; i += 4`.
-fn counted(stmt: &Stmt) -> Option<Counted<'_>> {
+struct Induction<'a> {
+    counter: &'a str,
+    start: &'a Expr,
+    step: i64,
+    trailing: i64,
+    end: &'a Expr,
+    body: &'a [Stmt],
+}
+
+/// A fresh counter with a fixed positive stride. This includes fixed-size
+/// records such as `i + 3 < bytes.length; i += 4`.
+fn induction(stmt: &Stmt) -> Option<Induction<'_>> {
     let Stmt::For {
         init,
         test:
@@ -72,18 +81,38 @@ fn counted(stmt: &Stmt) -> Option<Counted<'_>> {
     else {
         return None;
     };
-    let start = literal(value)?;
     let step = literal(step)?;
     let trailing = offset(left, counter)? - i64::from(*op == Binary::Le);
     if name != counter
         || !labels.is_empty()
-        || !(0..=LENGTH_MAX).contains(&start)
         || !(0..=LENGTH_MAX).contains(&trailing)
         || !(1..=i64::from(u32::MAX)).contains(&step)
     {
         return None;
     }
-    let length = strip(right);
+    Some(Induction {
+        counter,
+        start: value,
+        step,
+        trailing,
+        end: strip(right),
+        body,
+    })
+}
+
+fn counted(stmt: &Stmt) -> Option<Counted<'_>> {
+    let Induction {
+        counter,
+        start,
+        step,
+        trailing,
+        end: length,
+        body,
+    } = induction(stmt)?;
+    let start = literal(start)?;
+    if !(0..=LENGTH_MAX).contains(&start) {
+        return None;
+    }
     let (Expr::ByteLength { input } | Expr::ArrayLength { input } | Expr::TextLength { input }) =
         length
     else {
@@ -261,6 +290,98 @@ impl Counted<'_> {
 }
 
 impl Emitter<'_> {
+    /// Two consecutive sums over the same interval, e.g. a running total
+    /// and its integral. Only the two distinct local accumulators may change.
+    pub(in super::super) fn prefix_sums(
+        &self,
+        stmt: &Stmt,
+        scope: &Scopes,
+        depth: usize,
+    ) -> Result<bool> {
+        let Some(Induction {
+            counter,
+            start,
+            step: 1,
+            trailing: 0,
+            end,
+            body:
+                [
+                    Stmt::Assign {
+                        name: a,
+                        op: Assign::Add,
+                        value,
+                    },
+                    Stmt::Assign {
+                        name: b,
+                        op: Assign::Add,
+                        value: second,
+                    },
+                ],
+        }) = induction(stmt)
+        else {
+            return Ok(false);
+        };
+        let Some((input @ Expr::Variable { name: data }, index, true)) = super::element_read(value)
+        else {
+            return Ok(false);
+        };
+        let accumulator = |name: &str| {
+            name != counter
+                && scope.int(name).is_none()
+                && matches!(
+                    scope.get(name),
+                    Some(Local {
+                        ty: Scalar::F64,
+                        mutable: true,
+                        ..
+                    })
+                )
+        };
+        // The loop test is repeated in JS. Do not lift calls, reads that
+        // could fail, or an expression that depends on a modified binding.
+        if a == b
+            || !accumulator(a)
+            || !accumulator(b)
+            || data == counter
+            || scope
+                .get(data)
+                .is_none_or(|local| local.ty != Scalar::Bytes)
+            || !matches!(strip(index), Expr::Variable { name } if name == counter)
+            || !matches!(strip(second), Expr::Variable { name } if name == a)
+            || !(literal(start).is_some()
+                || matches!(strip(start), Expr::Variable { name } if name != counter))
+            || !(literal(end).is_some()
+                || matches!(end, Expr::Variable { name } if name != counter)
+                || matches!(end, Expr::ByteLength { input } if matches!(&**input, Expr::Variable { name } if name == data)))
+        {
+            return Ok(false);
+        }
+        let (Some(start), Some(end)) = (
+            self.int_expression(start, scope)?,
+            self.int_expression(end, scope)?,
+        ) else {
+            return Ok(false);
+        };
+        // Even the final counter increment and trailing offset must be exact.
+        if end.range.hi > LENGTH_MAX {
+            return Ok(false);
+        }
+        let data = self
+            .expression(input, scope)?
+            .expect(Scalar::Bytes, "summed bytes")?;
+        let start = start.as_ty(IntTy::I64);
+        let end = end.as_ty(IntTy::I64);
+        let a = self.emitted_name(a, scope);
+        let b = self.emitted_name(b, scope);
+        self.require_helpers(&["prefix_sums"]);
+        let module = self.int_module();
+        self.line(
+            depth,
+            &format!("({a}, {b}) = self::{module}::prefix_sums({data}, {start}, {end}, {a}, {b});"),
+        );
+        Ok(true)
+    }
+
     /// Group a linear recurrence into independent partial products only
     /// when the input and state are both known to be integral.
     fn polynomial(
