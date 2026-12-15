@@ -597,10 +597,46 @@ test('import.meta.resolve uses the source package, import conditions and nearest
   assert.match(denied.stderr, /ERR_PACKAGE_PATH_NOT_EXPORTED/u);
 });
 
+test('URL component updates evaluate the receiver and old value once before the right side', async t => {
+  await matchesNode(t, `
+let trace = '';
+function pick(u: URL): URL { trace += 'get '; return u; }
+function change(u: URL): string {
+  trace += 'rhs ';
+  u.pathname = '/changed';
+  return ' + done';
+}
+function label(s: string): string { trace += s + ' '; return s; }
+export function update(): string {
+  trace = '';
+  const u = new URL('https://example.org/initial');
+  pick(u).pathname += change(u);
+  const p = u.searchParams;
+  u.search ||= label('?first=1');
+  u.search ||= label('skip');
+  u.search += '&next=';
+  u.search += 42;
+  u.hash &&= label('skip');
+  pick(u).hash ??= label('skip');
+  u['hash'] += 'ready';
+  u.hash &&= label('done');
+  u.href += '/more';
+  return trace + '|' + u.href + '|' + p.toString();
+}
+export async function suspend(): Promise<string> {
+  trace = '';
+  const u = new URL('https://example.org/');
+  u['pathname'] = '/start';
+  pick(u).pathname += await Promise.resolve(change(u));
+  return trace + '|' + u.href;
+}
+`);
+});
+
 test('URL forms the layer cannot make exact fail at conversion', async t => {
   const cases = [
     ['const u = new URL("http://h/"); export const x = u.origin;\nexport function f(): void { u.origin = "x"; }', /origin/u],
-    ['export function f(): string { const u = new URL("http://h/"); u.pathname += "x"; return u.href; }', /only = assigns/u],
+    ['export function f(key: "pathname"): string { const u = new URL("http://h/"); u[key] += "x"; return u.href; }', /URL assignment needs a literal component/u],
     ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }, p); return n; }', /forEach takes one callback/u],
     ['export function f(key: string): string { return new URLSearchParams({ [key]: "v" }).toString(); }', /literal property names/u],
     ['export function f(): string { return __dirname; }', /not defined in an ES module/u],

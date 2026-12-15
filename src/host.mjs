@@ -727,9 +727,12 @@ export function createHost(ctx) {
   }
 
   // `url.href = value` and the other setters, as a statement.
+  let urlAssignment = 0;
   function assignment(node, locals) {
-    if (!ts.isBinaryExpression(node) || !ts.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return undefined;
-    if (isProcess(node.left.expression) && node.left.name.text === 'exitCode') {
+    if (!ts.isBinaryExpression(node) || node.left.questionDotToken) return undefined;
+    const dot = ts.isPropertyAccessExpression(node.left);
+    if (!dot && !ts.isElementAccessExpression(node.left)) return undefined;
+    if (dot && isProcess(node.left.expression) && node.left.name.text === 'exitCode') {
       if (node.operatorToken.kind !== K.EqualsToken) fail(node, 'only = assigns process.exitCode');
       const right = strip(node.right);
       if (ts.isIdentifier(right) && right.text === 'undefined') {
@@ -739,19 +742,38 @@ export function createHost(ctx) {
       if (value.type !== 'f64' && value.type !== 'optionalnumber') fail(node.right, 'process.exitCode is set to a number or undefined');
       return [{ kind: 'expr', value: host('process.setExitCode', [ctx.coerce(value, 'optionalnumber', node.right)], 'void').ir }];
     }
-    if (ctx.browser) {
+    if (dot && ctx.browser) {
       const set = canvas.assignment(node, locals);
       if (set) return set;
     }
     const owner = interfaceAt(node.left.expression);
     if (owner !== 'URL' && owner !== 'URLSearchParams') return undefined;
-    const name = node.left.name.text;
+    const key = dot ? node.left.name : strip(node.left.argumentExpression);
+    if (!dot && !ts.isStringLiteralLike(key)) fail(key, 'URL assignment needs a literal component');
+    const name = key.text;
     const index = URL_COMPONENTS.indexOf(name);
     if (owner !== 'URL' || index < 0 || name === 'origin') fail(node.left, `${owner}.${name} cannot be set in compiled code`);
-    if (node.operatorToken.kind !== K.EqualsToken) fail(node, `only = assigns a URL's ${name}`);
     const receiver = lower(node.left.expression, locals, 'host<url>', 'the URL');
-    const value = lower(node.right, locals, 'text', `the ${name}`);
-    return [{ kind: 'expr', value: host(index === 0 ? 'url.setHref' : 'url.set', [bits(index), receiver, value], 'void').ir }];
+    const read = target => host('url.get', [bits(index), target], 'text').ir;
+    const write = (target, value) => ({ kind: 'expr',
+      value: host(index === 0 ? 'url.setHref' : 'url.set', [bits(index), target, value], 'void').ir });
+    const right = () => lower(node.right, locals, 'text', `the ${name}`);
+    const op = node.operatorToken.kind;
+    if (op === K.EqualsToken) return [write(receiver, right())];
+    // Components always read as strings, including when empty.
+    if (op === K.QuestionQuestionEqualsToken) return [{ kind: 'expr', value: read(receiver) }];
+    const target = { kind: 'variable', name: '__tsr_url' + urlAssignment++ };
+    const hold = { kind: 'let', name: target.name, type: 'host<url>', mutable: false, value: receiver };
+    if (op === K.PlusEqualsToken) {
+      const suffix = ctx.toText(ctx.expression(node.right, locals), node.right);
+      return [hold, write(target, { kind: 'textconcat', left: read(target), right: suffix })];
+    }
+    if (op === K.AmpersandAmpersandEqualsToken || op === K.BarBarEqualsToken) {
+      const present = { kind: 'truthy', value: read(target) };
+      const test = op === K.BarBarEqualsToken ? { kind: 'unary', op: '!', value: present } : present;
+      return [hold, { kind: 'if', test, yes: [write(target, right())] }];
+    }
+    fail(node, `unsupported assignment to URL.${name}`);
   }
 
   // `readFileSync(...)` and the other functions of `node:fs` and `node:fs/promises`.

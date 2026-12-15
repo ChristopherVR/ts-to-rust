@@ -300,7 +300,7 @@ The WHATWG `URL` and `URLSearchParams` globals (also imported from `node:url` or
 |---|---|
 | `new URL(url, base?)` | A `TypeError` `Invalid URL` when it fails, as in Node.js. `base` is a string or a `URL`. |
 | `URL.parse(url, base?)`, `URL.canParse(url, base?)` | `null` and `false` instead of throwing. |
-| `href`, `origin`, `protocol`, `username`, `password`, `host`, `hostname`, `port`, `pathname`, `search`, `hash` | Reads, and plain assignments (`url.port = '8080'`) except to `origin`; assigning an invalid `href` throws a `TypeError`. |
+| `href`, `origin`, `protocol`, `username`, `password`, `host`, `hostname`, `port`, `pathname`, `search`, `hash` | Reads and assignment statements except to read-only `origin`. Assigning an invalid `href` throws a `TypeError`. |
 | `url.searchParams` | The same `URLSearchParams` object on every read, kept in step with the URL in both directions. |
 | `String(url)`, `\`${url}\``, `url.toString()`, `url.toJSON()` | The `href`. |
 | `new URLSearchParams(init?)` | Pass a string (a leading `?` is skipped), another `URLSearchParams`, an object literal of strings or a `string[][]` of name and value pairs. |
@@ -309,13 +309,15 @@ The WHATWG `URL` and `URLSearchParams` globals (also imported from `node:url` or
 
 `URL`s compare by identity. The `node:fs` functions above also take a `file:` `URL` as the path, converted as `fileURLToPath` converts it.
 
+URL component assignments support `=`, `+=`, `||=`, `&&=` and `??=` with dot or string-literal bracket access. An update such as `url.search += '&page=2'` reads the old value before evaluating the right side. An absent component reads as an empty string, so `||=` supplies a default and `??=` skips the right side.
+
 `new URLSearchParams(url.searchParams)` copies the current entries, including duplicates. Later edits to either list stay independent. A row with fewer or more than two strings throws a `TypeError`. Object literals support shorthand properties and literal keys. Their values run in source order, then array-index keys appear first in numeric order.
 
 `for (const [name, value] of params)` and `params.entries()` visit pairs in order, including duplicate names. You can loop over `params.keys()` or `params.values()` with a single name. As a statement, `params.forEach((value, name, owner) => { ... })` passes the original parameters as `owner`. Each step reads the current list, so appending, deleting or assigning to the associated URL's `search` can change what the loop visits next. When specifying TypeScript libraries explicitly with `DOM`, include `DOM.Iterable` for iterator declarations.
 
 You can store these iterators, use `.next()`, or resume after `break`. Each entry is a fresh pair. Spreading `[...params]` or calling `Array.from(params)` collects the current entries. The default iterator also works with `yield*` and `for await...of`.
 
-`URLSearchParams` decodes names and values as Node.js does, which differs from the standard in one corner: where an escape is not UTF-8, Node.js decodes the text byte by byte and keeps only the low byte of each non-ASCII character (`'%e2%82\u{E000}'` decodes to U+FFFD U+0000), and so does the compiled program. Compound assignments to URL components fail at conversion. For `pathToFileURL` of a UNC path whose server name is invalid, Node.js aborts the process and the compiled program panics.
+`URLSearchParams` decodes names and values as Node.js does, which differs from the standard in one corner: where an escape is not UTF-8, Node.js decodes the text byte by byte and keeps only the low byte of each non-ASCII character (`'%e2%82\u{E000}'` decodes to U+FFFD U+0000), and so does the compiled program. For `pathToFileURL` of a UNC path whose server name is invalid, Node.js aborts the process and the compiled program panics.
 
 Domain names go through UTS #46 processing (the `idna` crate 1.1.0 with ICU4X 2.4.0 data). Node.js 24.14.1 uses Unicode 17 data; ICU4X 2.4.0's is newer, so a domain that uses a character assigned after Unicode 17 is accepted where Node.js rejects it.
 

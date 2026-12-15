@@ -5780,31 +5780,54 @@ function createHost(ctx) {
         fail3(node, `URLSearchParams.prototype.${method} is not supported by the host layer`);
     }
   }
+  let urlAssignment = 0;
   function assignment2(node, locals) {
-    if (!typescript_default.isBinaryExpression(node) || !typescript_default.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return void 0;
-    if (isProcess(node.left.expression) && node.left.name.text === "exitCode") {
+    if (!typescript_default.isBinaryExpression(node) || node.left.questionDotToken) return void 0;
+    const dot = typescript_default.isPropertyAccessExpression(node.left);
+    if (!dot && !typescript_default.isElementAccessExpression(node.left)) return void 0;
+    if (dot && isProcess(node.left.expression) && node.left.name.text === "exitCode") {
       if (node.operatorToken.kind !== K3.EqualsToken) fail3(node, "only = assigns process.exitCode");
-      const right = strip3(node.right);
-      if (typescript_default.isIdentifier(right) && right.text === "undefined") {
+      const right2 = strip3(node.right);
+      if (typescript_default.isIdentifier(right2) && right2.text === "undefined") {
         return [{ kind: "expr", value: host("process.setExitCode", [{ kind: "undefined", type: "optionalnumber" }], "void").ir }];
       }
-      const value2 = ctx.expression(right, locals);
-      if (value2.type !== "f64" && value2.type !== "optionalnumber") fail3(node.right, "process.exitCode is set to a number or undefined");
-      return [{ kind: "expr", value: host("process.setExitCode", [ctx.coerce(value2, "optionalnumber", node.right)], "void").ir }];
+      const value = ctx.expression(right2, locals);
+      if (value.type !== "f64" && value.type !== "optionalnumber") fail3(node.right, "process.exitCode is set to a number or undefined");
+      return [{ kind: "expr", value: host("process.setExitCode", [ctx.coerce(value, "optionalnumber", node.right)], "void").ir }];
     }
-    if (ctx.browser) {
+    if (dot && ctx.browser) {
       const set = canvas.assignment(node, locals);
       if (set) return set;
     }
     const owner = interfaceAt(node.left.expression);
     if (owner !== "URL" && owner !== "URLSearchParams") return void 0;
-    const name = node.left.name.text;
+    const key = dot ? node.left.name : strip3(node.left.argumentExpression);
+    if (!dot && !typescript_default.isStringLiteralLike(key)) fail3(key, "URL assignment needs a literal component");
+    const name = key.text;
     const index = URL_COMPONENTS.indexOf(name);
     if (owner !== "URL" || index < 0 || name === "origin") fail3(node.left, `${owner}.${name} cannot be set in compiled code`);
-    if (node.operatorToken.kind !== K3.EqualsToken) fail3(node, `only = assigns a URL's ${name}`);
     const receiver = lower(node.left.expression, locals, "host<url>", "the URL");
-    const value = lower(node.right, locals, "text", `the ${name}`);
-    return [{ kind: "expr", value: host(index === 0 ? "url.setHref" : "url.set", [bits(index), receiver, value], "void").ir }];
+    const read = (target2) => host("url.get", [bits(index), target2], "text").ir;
+    const write = (target2, value) => ({
+      kind: "expr",
+      value: host(index === 0 ? "url.setHref" : "url.set", [bits(index), target2, value], "void").ir
+    });
+    const right = () => lower(node.right, locals, "text", `the ${name}`);
+    const op = node.operatorToken.kind;
+    if (op === K3.EqualsToken) return [write(receiver, right())];
+    if (op === K3.QuestionQuestionEqualsToken) return [{ kind: "expr", value: read(receiver) }];
+    const target = { kind: "variable", name: "__tsr_url" + urlAssignment++ };
+    const hold = { kind: "let", name: target.name, type: "host<url>", mutable: false, value: receiver };
+    if (op === K3.PlusEqualsToken) {
+      const suffix = ctx.toText(ctx.expression(node.right, locals), node.right);
+      return [hold, write(target, { kind: "textconcat", left: read(target), right: suffix })];
+    }
+    if (op === K3.AmpersandAmpersandEqualsToken || op === K3.BarBarEqualsToken) {
+      const present = { kind: "truthy", value: read(target) };
+      const test = op === K3.BarBarEqualsToken ? { kind: "unary", op: "!", value: present } : present;
+      return [hold, { kind: "if", test, yes: [write(target, right())] }];
+    }
+    fail3(node, `unsupported assignment to URL.${name}`);
   }
   function nodeCall(node, { module, name }, locals) {
     const args = node.arguments;
@@ -28880,6 +28903,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     readShared: (value, node) => readShared(value, node),
     consumeShared: (value) => consumeShared(value),
     rawBytes: (value) => isRawBufferMember(value.type) ? { type: "typed<u8>", ir: rawBufferBytes(value.ir) } : value,
+    toText: (value, node) => toText(value, node),
     byteLengthIr,
     numericTyped,
     numericUnionElements,
