@@ -121,6 +121,57 @@ export function writers(): string {
   assert.match(rust, /let (?:mut )?late = \|/u);
 });
 
+test('table recurrences check linearity, retain seeds and process every remainder', async t => {
+  const source = `
+function make(change: boolean): Uint32Array {
+  const items = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    items[i] = ((i << 24) ^ (i << 8) ^ i) >>> 0;
+  }
+  if (change) items[3] = 5;
+  return items;
+}
+const good = make(false);
+const nonlinear = make(true);
+const tiny = new Uint32Array([0, 1]);
+function fold(input: Uint8Array): number {
+  let state = 4294967295;
+  for (let i = 0; i < input.length; i++) state = good[(state ^ input[i]!) & 255]! ^ (state >>> 8);
+  return state;
+}
+function separate(input: Uint8Array): number {
+  let state = 0;
+  for (let i = 0; i < input.length; i++) state = nonlinear[(state ^ input[i]!) & 255]! ^ (state >>> 8);
+  return state;
+}
+function small(input: Uint8Array): number {
+  let state = 0;
+  for (let i = 0; i < input.length; i++) state = tiny[(state ^ input[i]!) & 255]! ^ (state >>> 8);
+  return state;
+}
+function different(input: Uint8Array): number {
+  let state = 1;
+  for (let i = 0; i < input.length; i++) state = good[(state ^ input[i]!) & 255]! ^ (state >>> 7);
+  return state;
+}
+export function tables(): string {
+  const bytes = new Uint8Array(4112);
+  let out = String(fold(new Uint8Array(0))) + ':' + String(small(bytes));
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i * 97 + 3;
+  for (let n = 4095; n <= bytes.length; n++) {
+    const slice = bytes.slice(0, n);
+    out += '|' + [fold(slice), separate(slice), different(slice)].join(',');
+  }
+  return out;
+}
+`;
+  await compareStrings(t, source, ['tables']);
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', source);
+  success(compile());
+  assert.equal(read('generated.rs').match(/::xor_table\(/gu)?.length, 3);
+});
+
 test('prefix sums preserve tails, partial ranges, fractional seeds and double rounding', async t => {
   const source = `
 function totals(bytes: Uint8Array, a: number, b: number): string {

@@ -20,6 +20,35 @@ export function packageParts(): string {
 `, ['packageParts']);
 });
 
+test('exact-size text loops preserve empty, offset, variable-length and dependent appends', async t => {
+  const src = parts + `
+function shifted(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) out += text.charAt(i + 1);
+  return out;
+}
+function expanded(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) out += text.charCodeAt(i) === 65 ? 'ab' : text.charAt(i);
+  return out;
+}
+function dependent(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) out += out.length === 1 ? 'x' : text.charAt(i);
+  return out;
+}
+export function textCases(): string {
+  const text = 'ZAβ明😀zA';
+  return [foldAscii(''), foldAscii(text), shifted(text), expanded(text), dependent(text)].join('|');
+}
+`;
+  await compareStrings(t, src, ['textCases']);
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', src);
+  success(compile());
+  assert.equal(read('generated.rs').match(/\.extend\(\(0\.\.text\.len\(\)\)\.map/gu)?.length, 1);
+});
+
 test('single-unit appends preserve charAt bounds, truncation, surrogates and lazy branches', async t => {
   const src = `
 function lower(text: string): string {

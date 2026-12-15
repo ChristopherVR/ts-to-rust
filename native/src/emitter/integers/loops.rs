@@ -1,7 +1,7 @@
 //! Facts specific to loops over a sequence, such as whether a charCodeAt can
 //! produce NaN, and whether a sum can be reassociated without rounding.
 
-use super::super::Local;
+use super::super::{Global, Local};
 use super::{
     Assign, Binary, Emitter, Expr, HashSet, IntLocal, IntTy, LENGTH_MAX, MathCall, Range, Result,
     SAFE, Scalar, Scopes, Stmt, literal, strip,
@@ -16,6 +16,13 @@ struct Counted<'a> {
     length: &'a Expr,
     input: &'a str,
     body: &'a [Stmt],
+}
+
+fn binary(expr: &Expr, operator: Binary) -> Option<(&Expr, &Expr)> {
+    match strip(expr) {
+        Expr::Binary { op, left, right } if *op == operator => Some((strip(left), strip(right))),
+        _ => None,
+    }
 }
 
 /// A counter alone or with a constant offset.
@@ -160,12 +167,21 @@ impl Counted<'_> {
     fn simple(&self, expr: &Expr, reads: &mut Vec<usize>) -> bool {
         let mut check = |expr| self.simple(expr, reads);
         match expr {
-            Expr::Variable { .. } | Expr::Literal { .. } | Expr::NonFinite { .. } => true,
+            Expr::Variable { .. }
+            | Expr::Literal { .. }
+            | Expr::NonFinite { .. }
+            | Expr::TextLiteral { .. } => true,
             Expr::Group { value }
             | Expr::Unary { value, .. }
             | Expr::Math { value, .. }
             | Expr::Unwrap { value } => check(value),
-            Expr::MathCall { args, .. } | Expr::Extremum { args, .. } => args.iter().all(check),
+            Expr::MathCall { args, .. }
+            | Expr::Extremum { args, .. }
+            | Expr::TextFromCodes {
+                args,
+                points: false,
+            } => args.iter().all(check),
+            Expr::TextCharAt { input, args } => check(input) && args.iter().all(check),
             Expr::Binary { left, right, .. } | Expr::ByteFallback { left, right } => {
                 check(left) && check(right)
             }
@@ -382,9 +398,39 @@ impl Emitter<'_> {
         Ok(true)
     }
 
-    /// Group a linear recurrence into independent partial products only
-    /// when the input and state are both known to be integral.
-    fn polynomial(
+    /// Recognize a byte-at-a-time table update. The table must be one
+    /// immutable binding for the lifetime of the generated lookup cache.
+    fn xor_table<'a>(
+        &self,
+        expr: &'a Expr,
+        state: &str,
+        loop_: &Counted<'_>,
+        scope: &Scopes,
+    ) -> Option<&'a Expr> {
+        let (lookup, shift) = binary(expr, Binary::BitXor)?;
+        let (hi, bits) = binary(shift, Binary::UShr)?;
+        let (table @ Expr::Variable { name }, index, false) = super::element_read(lookup)? else {
+            return None;
+        };
+        let (byte, mask) = binary(index, Binary::BitAnd)?;
+        let (lo, unit) = binary(byte, Binary::BitXor)?;
+        let is_state = |v: &Expr| matches!(v, Expr::Variable { name } if name == state);
+        if !is_state(hi)
+            || !is_state(lo)
+            || literal(bits) != Some(8)
+            || literal(mask) != Some(255)
+            || scope.get(name).is_some()
+            || name == loop_.counter
+            || !matches!(self.globals.get(name.as_str()), Some(Global::Constant(ty)) if ty.typed() == Some(crate::types::Typed::U32))
+        {
+            return None;
+        }
+        loop_.unit(unit)?;
+        Some(table)
+    }
+
+    /// Group a recurrence only when each update is integral and exact.
+    fn recurrence(
         &self,
         loop_: &Counted<'_>,
         state: &str,
@@ -414,6 +460,40 @@ impl Emitter<'_> {
         let Expr::Binary { op, left, right } = strip(value) else {
             return Ok(false);
         };
+        if matches!(ty, IntTy::I32 | IntTy::I64)
+            && let Expr::ByteLength { input } = loop_.length
+            && scope
+                .get(loop_.input)
+                .is_some_and(|v| v.ty == Scalar::Bytes)
+            && let Some(table) = self.xor_table(value, state, loop_, scope)
+        {
+            let data = self
+                .expression(input, scope)?
+                .expect(Scalar::Bytes, "iterated bytes")?;
+            let table = self.array_view(table, scope)?;
+            let target = self.emitted_name(state, scope);
+            let cache = self.fresh_local_name("__TSR_POWERS", scope);
+            self.require_helpers(&["xor_table"]);
+            let module = self.int_module();
+            let call =
+                format!("self::{module}::xor_table({target} as u32, {data}, {table}, &{cache})");
+            let update = if ty == IntTy::I64 {
+                format!("i64::from({call})")
+            } else {
+                call
+            };
+            // An empty input neither evaluates the lazy table nor coerces the seed.
+            self.line(depth, &format!("if !({data}).is_empty() {{"));
+            self.line(
+                depth + 1,
+                &format!(
+                    "static {cache}: self::{module}::BytePowers = ::std::sync::OnceLock::new();"
+                ),
+            );
+            self.line(depth + 1, &format!("{target} = {update};"));
+            self.line(depth, "}");
+            return Ok(true);
+        }
         if literal(right) != Some(0)
             || !matches!(
                 (op, ty),
@@ -533,10 +613,10 @@ impl Emitter<'_> {
         Ok(true)
     }
 
-    /// Sum a pure integer term for each index. Only a zero initializer immediately
-    /// followed by this loop qualifies, with no other use of the running total.
-    /// The fallback adds in the original order if precision could be lost.
-    pub(in super::super) fn integer_sum(
+    /// Reduce a sequence into one immediately preceding local. Numeric
+    /// sums retain addition order if precision could be lost. Text appends
+    /// must produce exactly one unit per iteration.
+    pub(in super::super) fn sequence_reduction(
         &self,
         previous: &Stmt,
         stmt: &Stmt,
@@ -546,7 +626,7 @@ impl Emitter<'_> {
         let Stmt::Let {
             name: sum,
             mutable: true,
-            ty: Scalar::F64,
+            ty,
             value,
             ..
         } = previous
@@ -557,9 +637,12 @@ impl Emitter<'_> {
             return Ok(false);
         };
         if let Some(local) = outer.int(sum) {
-            return self.polynomial(&loop_, sum, local.ty, outer, depth);
+            return self.recurrence(&loop_, sum, local.ty, outer, depth);
         }
-        if literal(value) != Some(0) || outer.get(sum).is_none() {
+        let text =
+            *ty == Scalar::Text && matches!(value, Expr::TextLiteral { units } if units.is_empty());
+        if (!text && (*ty != Scalar::F64 || literal(value) != Some(0))) || outer.get(sum).is_none()
+        {
             return Ok(false);
         }
         let Some((last, prefix)) = loop_.body.split_last() else {
@@ -632,6 +715,38 @@ impl Emitter<'_> {
                 return Ok(false);
             };
             locals.push(line);
+        }
+        if text {
+            // One output unit per input unit. An exact-size iterator lets
+            // Vec reserve once, including when the unit depends on a test.
+            if test.is_some()
+                || loop_.start != 0
+                || loop_.trailing != 0
+                || loop_.step != 1
+                || !matches!(
+                    outer.get(loop_.input).map(|local| local.ty),
+                    Some(Scalar::Text | Scalar::Bytes)
+                )
+                || !used.contains(loop_.counter)
+            {
+                return Ok(false);
+            }
+            let Some(unit) = self.mapped_unit(&loop_, value, &scope)? else {
+                return Ok(false);
+            };
+            let target = self.emitted_name(sum, outer);
+            let input = self.emitted_name(loop_.input, outer);
+            self.line(
+                depth,
+                &format!("{target}.extend((0..{input}.len()).map(|{index}| {{"),
+            );
+            self.line(depth + 1, &format!("let {index} = {index} as i64;"));
+            for line in locals {
+                self.line(depth + 1, &line);
+            }
+            self.line(depth + 1, &unit);
+            self.line(depth, "}));");
+            return Ok(true);
         }
         let Some(term) = self.int_expression(value, &scope)? else {
             return Ok(false);
@@ -719,5 +834,44 @@ impl Emitter<'_> {
         self.line(depth + 1, &format!("{target} += {addition};"));
         self.line(depth, "}");
         Ok(true)
+    }
+
+    fn mapped_unit(
+        &self,
+        loop_: &Counted<'_>,
+        value: &Expr,
+        scope: &Scopes,
+    ) -> Result<Option<String>> {
+        Ok(match strip(value) {
+            Expr::TextLiteral { units } if units.len() == 1 => Some(format!("{}_u16", units[0])),
+            Expr::TextFromCodes {
+                args,
+                points: false,
+            } if args.len() == 1 => self
+                .int_expression(&args[0], scope)?
+                .map(|n| format!("{} as u16", n.operand())),
+            Expr::TextCharAt { input, args }
+                if matches!(loop_.length, Expr::TextLength { .. })
+                    && matches!(&**input, Expr::Variable { name } if name == loop_.input)
+                    && matches!(args.as_slice(), [i] if offset(i, loop_.counter) == Some(0)) =>
+            {
+                let text = self.text_view(input, scope)?;
+                let index = self.emitted_name(loop_.counter, scope);
+                Some(format!("{text}[{index} as usize]"))
+            }
+            Expr::Conditional { test, yes, no } => {
+                let Some(yes) = self.mapped_unit(loop_, yes, scope)? else {
+                    return Ok(None);
+                };
+                let Some(no) = self.mapped_unit(loop_, no, scope)? else {
+                    return Ok(None);
+                };
+                let test = self
+                    .expression(test, scope)?
+                    .expect(Scalar::Bool, "conditional test")?;
+                Some(self.conditional_value(&test, &yes, &no, false))
+            }
+            _ => None,
+        })
     }
 }

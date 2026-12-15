@@ -136,9 +136,8 @@ impl Emitter<'_> {
                     let test = self
                         .expression(test, scope)?
                         .expect(Scalar::Bool, "conditional test")?;
-                    return Ok(Some(vec![format!(
-                        "extend(if {test} {{ {yes} }} else {{ {no} }})"
-                    )]));
+                    let unit = self.conditional_value(&test, &yes, &no, false);
+                    return Ok(Some(vec![format!("extend({unit})")]));
                 }
             }
             Expr::TextCharAt { .. } => {

@@ -1,4 +1,47 @@
 mod __tsr_int_ops {
+    // @helper xor_table
+    pub(super) type BytePowers = ::std::sync::OnceLock<Option<::std::vec::Vec<[u32; 256]>>>;
+
+    /// Slicing by eight for h = T[(h ^ x) & 255] ^ (h >>> 8). For an
+    /// XOR-linear T each input bit contributes independently. Check all
+    /// 256 values against their constituent bits before using this property.
+    pub(super) fn xor_table(mut h: u32, mut data: &[u8], t: &[u32], cache: &BytePowers) -> i32 {
+        if data.len() >= 4096 && let Some(rows) = cache.get_or_init(|| {
+            if t.len() < 256 || t[0] != 0
+                || (1..256usize).any(|i| t[i] != t[i & (i - 1)] ^ t[i.isolate_lowest_one()])
+            {
+                return None;
+            }
+            // Row j is T followed by j + 1 updates with a zero byte.
+            let mut rows = ::std::vec![[0u32; 256]; 7];
+            for i in 0..256 {
+                let mut c = t[i];
+                for row in &mut rows {
+                    c = (c >> 8) ^ t[c as u8 as usize];
+                    row[i] = c;
+                }
+            }
+            Some(rows)
+        }) {
+            let (groups, tail) = data.as_chunks::<8>();
+            for &[a, b, c, d, e, f, g, k] in groups {
+                let [x, y, z, w] = h.to_le_bytes();
+                h = rows[6][(x ^ a) as usize] ^ rows[5][(y ^ b) as usize]
+                    ^ rows[4][(z ^ c) as usize] ^ rows[3][(w ^ d) as usize]
+                    ^ rows[2][e as usize] ^ rows[1][f as usize]
+                    ^ rows[0][g as usize] ^ t[k as usize];
+            }
+            data = tail;
+        }
+        // Small inputs, short or nonlinear tables, and the last partial group.
+        for &byte in data {
+            let key = (h as u8 ^ byte) as usize;
+            h = t.get(key).copied().expect("value is not undefined") ^ (h >> 8);
+        }
+        h as i32
+    }
+
+    // @end-helper
     // @helper prefix_sums
     /// `a += x; b += a` for each byte. Small integral seeds and at most
     /// 2^20 bytes bound |a| below 2^33 and |b| below 2^53 throughout.

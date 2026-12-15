@@ -1668,7 +1668,8 @@ impl<'m> Emitter<'m> {
             if match &items[index] {
                 stmt @ Stmt::For { .. } => {
                     self.prefix_sums(stmt, scope, depth)?
-                        || index > 0 && self.integer_sum(&items[index - 1], stmt, scope, depth)?
+                        || index > 0
+                            && self.sequence_reduction(&items[index - 1], stmt, scope, depth)?
                 }
                 stmt @ Stmt::ForOf { .. } if index > 0 => {
                     self.byte_iteration(&items[index - 1], stmt, scope, depth)?
@@ -1879,6 +1880,20 @@ impl<'m> Emitter<'m> {
             self.line(depth, &format!("if {name} {{"));
         } else {
             self.line(depth, &format!("if {condition} {{"));
+        }
+    }
+
+    fn conditional_value(&self, test: &str, yes: &str, no: &str, parenthesize: bool) -> String {
+        if test.starts_with('{') {
+            let name = self.fresh_pattern_name("__tsr_test");
+            format!("{{ let {name}: bool = {test}; if {name} {{ {yes} }} else {{ {no} }} }}")
+        } else {
+            let value = format!("if {test} {{ {yes} }} else {{ {no} }}");
+            if parenthesize {
+                format!("({value})")
+            } else {
+                value
+            }
         }
     }
 
@@ -9108,16 +9123,10 @@ impl<'m> Emitter<'m> {
                 };
                 let yes = tail(yes, yes_value.rust);
                 let no = tail(no, no_value);
-                // A test that is itself a block is bound first (Clippy's blocks_in_conditions).
-                let rust = if test.starts_with('{') {
-                    let name = self.fresh_pattern_name("__tsr_test");
-                    format!(
-                        "{{ let {name}: bool = {test}; if {name} {{ {yes} }} else {{ {no} }} }}"
-                    )
-                } else {
-                    wrap(format!("if {test} {{ {yes} }} else {{ {no} }}"))
-                };
-                (yes_value.ty, rust)
+                (
+                    yes_value.ty,
+                    self.conditional_value(&test, &yes, &no, parenthesize),
+                )
             }
             Expr::Call { name, args } => {
                 if scope.get(name).is_some() {
