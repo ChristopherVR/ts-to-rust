@@ -13,7 +13,7 @@ struct Input {
 fn input() -> &'static Input {
     static INPUT: OnceLock<Input> = OnceLock::new();
     INPUT.get_or_init(|| {
-        let len = 65536;
+        let len = env!("TSR_BENCH_SIZE").parse::<usize>().unwrap();
         let pattern: Vec<_> = "<w:p>Text &amp; more.</w:p>\n  <w:br/>\n"
             .encode_utf16()
             .collect();
@@ -32,6 +32,11 @@ fn digest(bytes: Vec<u8>) -> f64 {
     }) as f64
 }
 
+fn sample(s: Vec<u16>) -> f64 {
+    let s = black_box(s);
+    (s.len() + usize::from(s[s.len() - 2])) as f64
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn run(index: usize) -> f64 {
     use generated as g;
@@ -39,10 +44,7 @@ pub extern "C" fn run(index: usize) -> f64 {
     match index {
         0 => g::crc32(bytes),
         1 => g::adler32(bytes),
-        2 => {
-            let s = black_box(g::base64(bytes));
-            (s.len() + usize::from(s[s.len() - 2])) as f64
-        }
+        2 => sample(g::base64(bytes)),
         3 => digest(g::sha1(bytes).unwrap()),
         4 => digest(g::sha256(bytes).unwrap()),
         5 => digest(g::sha512(bytes).unwrap()),
@@ -56,6 +58,16 @@ pub extern "C" fn run(index: usize) -> f64 {
         13 => g::lineCount(text.clone()),
         14 => g::textHash(text.clone()),
         15 => g::lineStarts(text.clone()),
+        16 => g::byteIteration(bytes),
+        17 => g::pixels(bytes),
+        18 => g::partialWords(bytes).unwrap(),
+        19 => g::pipeline(bytes),
+        20 => sample(g::latin1(bytes)),
+        21 => g::trimmedLines(text.clone()),
+        22 => g::words(text.clone()),
+        23 => g::tags(text.clone()),
+        24 => sample(g::escaped(text.clone())),
+        25 => g::frequencies(text.clone()),
         _ => unreachable!(),
     }
 }
