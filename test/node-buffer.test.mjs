@@ -116,6 +116,82 @@ test('Buffer swaps validate the entire view before changing any bytes', async t 
   `);
 });
 
+test('Buffer.write counts encoded bytes, honors every overload and writes into the selected view', async t => {
+  await matchesNode(t, `
+    import { Buffer as B } from 'node:buffer';
+    function write(text: string, encoding?: string): string {
+      const data = B.alloc(10, 255);
+      const view = data.slice(1, -1);
+      const n = view.write(text, encoding);
+      return String(n) + ':' + data.toString('hex');
+    }
+    export function run(): string {
+      const b = B.alloc(12, 95);
+      const counts = [b.write('hi'), b.write('123', 2), b.write('abcd', 5, 'hex'),
+        b.write('xyz', 7, 1), b.write('00ff', 8, 3, 'hex'), b.write('!!!', 10, 12, 'ascii')];
+      return [counts.join(','), b.toString('hex'), write('hé🙂'), write('a😀', 'ucs-2'),
+        write('f09F8C8Dffezz', 'hex'), write('abc', 'hex'), write(' /v8= ', 'base64'),
+        write('4pyT', 'base64url'), write('αÀ', 'binary'), write('Àÿ', 'ascii'),
+        write('é', ''), write('', 'utf-8')].join('|');
+    }
+  `);
+});
+
+test('Buffer.write truncates UTF-8 at scalar boundaries and UTF-16LE at code units', async t => {
+  await matchesNode(t, `
+    function clipped(text: string, encoding: string): string {
+      let out = '';
+      for (let n = 0; n <= 9; n++) {
+        const b = Buffer.alloc(10, 95);
+        const count = b.write(text, 1, n, encoding);
+        out += String(count) + ':' + b.toString('hex') + '/';
+      }
+      return out;
+    }
+    export function run(): string {
+      const text = 'a🙂éZ';
+      return [clipped(text, 'utf8'), clipped(text, 'utf-16le'), clipped('a\\ud800x\\udfff', 'UTF-8'),
+        clipped('AAECAwQFBgcICQ==', 'base64'), clipped('0102030405060708090a', 'hex')].join('|');
+    }
+  `);
+});
+
+test('Buffer.write rejects byte arrays and obsolete encoding-before-offset argument order', t => {
+  const space = workspace(t);
+  for (const args of ['new Uint8Array(1)', "'x', 'utf8', 1", "'x', 1, false"]) {
+    space.write('entry.ts', `export function run(): number { return Buffer.alloc(3).write(${args}); }`);
+    const result = space.compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /TS(?:2345|2769)/u);
+  }
+});
+
+test('Buffer.write evaluates arguments in order and validates offsets before encoding and mutation', async t => {
+  await matchesNode(t, `
+    let trace = '';
+    function view(b: Buffer): Buffer { trace += 'v'; return b.slice(1, 4); }
+    function text(): string { trace += 't'; return 'abcd'; }
+    function offset(n: number): number { trace += 'o'; return n; }
+    function length(): number { trace += 'l'; return 3; }
+    function name(b: Buffer): string { trace += 'n'; b[2] = 99; return 'hex'; }
+    function attempt(o?: number, n?: number, e?: string): string {
+      const b = Buffer.alloc(5, 33);
+      try { return String(b.slice(1, 4).write('abcd', o, n, e)) + ':' + b.toString('hex'); }
+      catch (err) { return (err instanceof Error ? err.name + '/' + err.message : 'bad') + ':' + b.toString('hex'); }
+    }
+    export function run(): string {
+      const b = Buffer.alloc(5, 33);
+      const n = view(b).write(text(), offset(1), length(), name(b));
+      const first = b.toString('hex');
+      try { view(b).write(text(), offset(-1), length(), name(b)); } catch { trace += '!'; }
+      return [trace, String(n), first, b.toString('hex'), attempt(), attempt(undefined, 1, 'bad'),
+        attempt(-1), attempt(4), attempt(NaN), attempt(1.5), attempt(0, 4, 'bad'), attempt(1, -1),
+        attempt(2, 1.5), attempt(2, 3), attempt(3, 3), attempt(0, 0, 'bad'), attempt(2, undefined, 'hex'),
+        attempt(Infinity), attempt(0, 2 ** 53), attempt(2, 2, 'bad')].join('|');
+    }
+  `);
+});
+
 test('Buffer constructors copy Uint8ClampedArray bytes and byteLength measures clamped windows', async t => {
   await matchesNode(t, `
     export function run(): string {

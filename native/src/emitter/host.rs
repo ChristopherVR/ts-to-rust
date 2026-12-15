@@ -1932,6 +1932,21 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "buffer.write",
+        NODE_BUFFER,
+        "write",
+        None,
+        [
+            Value(buffer),
+            Text,
+            Value(optional_number),
+            Value(optional_number),
+            Text
+        ],
+        Returns::Type(number),
+        true
+    ),
+    op!(
         "buffer.fillNumber",
         NODE_BUFFER,
         "fill_number",

@@ -392,6 +392,20 @@ pub mod __tsr_host_node_buffer {
         compare_views(a, a.start..a.end, b, b.start..b.end)
     }
 
+    fn view_bound(name: &str, value: f64, len: usize) -> Result<usize, Error> {
+        if value.fract() != 0.0 {
+            return Err(range_error(name, value, "an integer"));
+        }
+        if !(0.0..=len as f64).contains(&value) {
+            return Err(range_error(
+                name,
+                value,
+                &::std::format!(">= 0 && <= {len}"),
+            ));
+        }
+        Ok(value as usize)
+    }
+
     fn view_range(
         view: &View,
         start: f64,
@@ -406,19 +420,9 @@ pub mod __tsr_host_node_buffer {
             return Err(range_error(start_name, start, SIZE_RANGE));
         }
         let len = view.end - view.start;
-        let end = end.unwrap_or(len as f64);
-        if end.fract() != 0.0 {
-            return Err(range_error(end_name, end, "an integer"));
-        }
-        if !(0.0..=len as f64).contains(&end) {
-            return Err(range_error(
-                end_name,
-                end,
-                &::std::format!(">= 0 && <= {len}"),
-            ));
-        }
+        let end = view_bound(end_name, end.unwrap_or(len as f64), len)?;
         // A start past the end denotes an empty slice.
-        Ok(view.start + start.min(end) as usize..view.start + end as usize)
+        Ok(view.start + (start as usize).min(end)..view.start + end)
     }
 
     pub fn compare_range(
@@ -901,6 +905,51 @@ pub mod __tsr_host_node_buffer {
         Ok(from_bytes(encode(text, input_encoding(name)?)))
     }
 
+    pub fn write(
+        buffer: Buffer,
+        text: &[u16],
+        offset: Option<f64>,
+        length: Option<f64>,
+        name: &[u16],
+    ) -> Result<f64, Error> {
+        let view = &buffer.0;
+        let len = view.end - view.start;
+        // With no offset Node takes the one-argument UTF-8 path, even if
+        // later arguments were supplied. Validate before touching the view.
+        let (start, limit, format) = if let Some(offset) = offset {
+            let at = view_bound("offset", offset, len)?;
+            let count = view_bound("length", length.unwrap_or(len as f64), len)?;
+            (view.start + at, count.min(len - at), input_encoding(name)?)
+        } else {
+            (view.start, len, Encoding::Utf8)
+        };
+        if limit == 0 || text.is_empty() {
+            return Ok(0.0);
+        }
+        // UTF-8 never writes a partial scalar. UTF-16LE can split a pair
+        // of surrogates, but always writes complete code units.
+        let bytes = match format {
+            Encoding::Utf8 => {
+                let mut bytes = Vec::new();
+                for unit in char::decode_utf16(text.iter().copied()) {
+                    let c = unit.unwrap_or(char::REPLACEMENT_CHARACTER);
+                    if bytes.len() + c.len_utf8() > limit {
+                        break;
+                    }
+                    bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                bytes
+            }
+            Encoding::Utf16Le => encode(&text[..text.len().min(limit / 2)], format),
+            Encoding::Ascii | Encoding::Latin1 => encode(&text[..text.len().min(limit)], format),
+            Encoding::Hex => encode(&text[..text.len().min(limit.saturating_mul(2))], format),
+            Encoding::Base64(_) => decode_base64(text, limit),
+        };
+        let count = bytes.len();
+        data(view)[start..start + count].copy_from_slice(&bytes);
+        Ok(count as f64)
+    }
+
     fn encode(text: &[u16], format: Encoding) -> Vec<u8> {
         match format {
             Encoding::Utf8 => String::from_utf16_lossy(text).into_bytes(),
@@ -917,14 +966,14 @@ pub mod __tsr_host_node_buffer {
                     Some((high * 16 + low) as u8)
                 })
                 .collect(),
-            Encoding::Base64(_) => decode_base64(text),
+            Encoding::Base64(_) => decode_base64(text, usize::MAX),
         }
     }
 
     /// Unlike atob, both Buffer decoders accept both alphabets, skip invalid
     /// characters and stop at the first padding byte.
-    fn decode_base64(text: &[u16]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+    fn decode_base64(text: &[u16], limit: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((text.len() / 4 * 3).min(limit));
         let mut bits = 0_u16;
         let mut count = 0;
         for &unit in text {
@@ -943,6 +992,9 @@ pub mod __tsr_host_node_buffer {
             if count >= 8 {
                 count -= 8;
                 bytes.push((bits >> count) as u8);
+                if bytes.len() == limit {
+                    break;
+                }
             }
         }
         bytes

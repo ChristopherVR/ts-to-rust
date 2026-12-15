@@ -6550,6 +6550,16 @@ function createHost(ctx) {
       no
     }), length(members.at(-1))));
   }
+  function bufferRange(args, text, bound) {
+    const isName = (arg) => arg && ["text", "optionaltext"].includes(ctx.valueType(checker.getTypeAtLocation(arg)));
+    const short = text && args.length === 2 && isName(args[1]);
+    const middle = text && args.length === 3 && isName(args[2]);
+    const ranges = [
+      short ? { kind: "some", value: bits(0) } : bound(args[1]),
+      middle ? none("optionalnumber") : bound(args[2])
+    ];
+    return { ranges, name: short ? args[1] : middle ? args[2] : args[3] };
+  }
   function bufferFill(receiver, args, locals, encoding, allocate = false) {
     const { bind, capture, bound, result } = bufferArguments(locals);
     const target = bind(receiver);
@@ -6558,18 +6568,7 @@ function createHost(ctx) {
     const value = defined ? { type: defined, ir: { kind: "unwrap", value: pattern.ir } } : pattern;
     const members = ctx.unionOf(value.type);
     const op = allocate ? "buffer.alloc" : "buffer.fill";
-    const ranges = [];
-    let name = args[1];
-    if (!allocate) {
-      const isName = (arg) => arg && ["text", "optionaltext"].includes(ctx.valueType(checker.getTypeAtLocation(arg)));
-      const short = value.type === "text" && args.length === 2 && isName(args[1]);
-      const middle = value.type === "text" && args.length === 3 && isName(args[2]);
-      ranges.push(
-        short ? { kind: "some", value: bits(0) } : bound(args[1]),
-        middle ? none("optionalnumber") : bound(args[2])
-      );
-      name = short ? args[1] : middle ? args[2] : args[3];
-    }
+    const { ranges, name } = allocate ? { ranges: [], name: args[1] } : bufferRange(args, value.type === "text", bound);
     const format = name ? bind(encoding(name)) : textLiteral("utf8");
     const fill = (type) => {
       if (allocate && type === "undefined") return host("buffer.alloc", [target], "host<buffer>").ir;
@@ -6715,6 +6714,13 @@ function createHost(ctx) {
     const start = (arg) => optional(arg, "f64", bits(0));
     const end = (arg) => optional(arg, "f64", { kind: "nonfinite", value: "infinity" });
     if (method === "fill" && args.length >= 1 && args.length <= 4) return bufferFill(buffer, args, locals, encoding);
+    if (method === "write" && args.length >= 1 && args.length <= 4) {
+      const { bind, bound, result } = bufferArguments(locals);
+      const target = bind(buffer);
+      const text = bind(lower(args[0], locals, "text", "the string to write"));
+      const { ranges, name } = bufferRange(args, true, bound);
+      return result("f64", host("buffer.write", [target, text, ...ranges, encoding(name)], "f64").ir);
+    }
     if (method === "at" && args.length === 1) return host("buffer.at", [buffer, start(args[0])], "optionalnumber");
     if (method === "join" && args.length <= 1) {
       return host("buffer.join", [buffer, optional(args[0], "text", textLiteral(","))], "text");

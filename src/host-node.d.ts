@@ -3,6 +3,9 @@
 // what compiled code supports, so anything else is a type error.
 
 interface Buffer extends Uint8Array<ArrayBuffer> {
+  write(text: string, offset?: number, length?: number, encoding?: string): number;
+  write(text: string, encoding?: string): number;
+  write(text: string, offset: number, encoding?: string): number;
   fill(value: number | string | Uint8Array, offset?: number, end?: number, encoding?: string): this;
   fill(value: string, encoding?: string): this;
   fill(value: string, offset: number, encoding?: string): this;
