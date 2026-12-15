@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.88
+
+- Pass Map and Set owners to forEach and honor named callback arities (facb2f8)
+
+Built from main commit facb2f834cab4f0467334216de5c553fc29b1b90.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
