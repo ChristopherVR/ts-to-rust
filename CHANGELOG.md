@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.71
+
+- Dispatch mixed package reader methods and support read-only numeric subarrays (03d6906)
+
+Built from main commit 03d6906977dcb81a487bca16154fc11fd44e03ed.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
