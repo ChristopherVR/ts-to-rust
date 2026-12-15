@@ -46,12 +46,61 @@ pub mod __tsr_decode_text {
             if keep_bom { bytes } else { bytes.strip_prefix(self.bom).unwrap_or(bytes) }
         }
 
-        fn unit(&self, bytes: [u8; 2]) -> u16 {
-            if self.utf16_little_endian == Some(true) {
-                u16::from_le_bytes(bytes)
-            } else {
-                u16::from_be_bytes(bytes)
+        fn decode<const FATAL: bool>(&self, bytes: &[u8], keep_bom: bool) -> Option<Vec<u16>> {
+            let bytes = self.input(bytes, keep_bom);
+            let Some(little) = self.utf16_little_endian else {
+                if bytes.is_ascii() {
+                    return Some(bytes.iter().copied().map(u16::from).collect());
+                }
+                if FATAL {
+                    return ::core::str::from_utf8(bytes).ok().map(|text| text.encode_utf16().collect());
+                }
+                return Some(::std::string::String::from_utf8_lossy(bytes).encode_utf16().collect());
+            };
+
+            let (pairs, remainder) = bytes.as_chunks::<2>();
+            if FATAL && !remainder.is_empty() {
+                return None;
             }
+            // Convert in bulk so the common path can use a copy or byte swap.
+            let mut out: Vec<u16> = if little {
+                pairs.iter().copied().map(u16::from_le_bytes).collect()
+            } else {
+                pairs.iter().copied().map(u16::from_be_bytes).collect()
+            };
+            if ::core::char::decode_utf16(out.iter().copied()).all(|unit| unit.is_ok()) {
+                if !remainder.is_empty() {
+                    out.push(0xfffd);
+                }
+                return Some(out);
+            }
+            if FATAL {
+                return None;
+            }
+            let mut i = 0;
+            while i < out.len() {
+                let unit = out[i];
+                if unit & 0xf800 != 0xd800 {
+                    i += 1;
+                    continue;
+                }
+                let high = unit < 0xdc00;
+                if high && matches!(out.get(i + 1), Some(0xdc00..=0xdfff)) {
+                    i += 2;
+                    continue;
+                }
+                out[i] = 0xfffd;
+                i += 1;
+                // A dangling high surrogate and an odd final byte together
+                // produce only one replacement character.
+                if high && i == out.len() {
+                    return Some(out);
+                }
+            }
+            if !remainder.is_empty() {
+                out.push(0xfffd);
+            }
+            Some(out)
         }
     }
 
@@ -61,59 +110,13 @@ pub mod __tsr_decode_text {
         encoding: Encoding,
         keep_bom: bool,
     ) -> Result<Vec<u16>, TextDecodeError> {
-        let bytes = encoding.input(bytes, keep_bom);
-        if encoding.utf16_little_endian.is_none() {
-            return ::core::str::from_utf8(bytes)
-                .map(|text| text.encode_utf16().collect())
-                .map_err(|_| TextDecodeError);
-        }
-        let (pairs, remainder) = bytes.as_chunks::<2>();
-        if !remainder.is_empty() {
-            return Err(TextDecodeError);
-        }
-        let units: Vec<_> = pairs.iter().map(|pair| encoding.unit(*pair)).collect();
-        if ::core::char::decode_utf16(units.iter().copied()).all(|unit| unit.is_ok()) {
-            Ok(units)
-        } else {
-            Err(TextDecodeError)
-        }
+        encoding.decode::<true>(bytes, keep_bom).ok_or(TextDecodeError)
     }
 
     // @end-helper
     // @helper replacement_decode
     pub(super) fn replacement(bytes: &[u8], encoding: Encoding, keep_bom: bool) -> Vec<u16> {
-        let bytes = encoding.input(bytes, keep_bom);
-        if encoding.utf16_little_endian.is_none() {
-            return ::std::string::String::from_utf8_lossy(bytes)
-                .encode_utf16()
-                .collect();
-        }
-
-        let (pairs, remainder) = bytes.as_chunks::<2>();
-        let mut output = Vec::with_capacity(bytes.len().div_ceil(2));
-        let mut pending_high = None;
-        for pair in pairs {
-            let unit = encoding.unit(*pair);
-            if let Some(high) = pending_high.take() {
-                if (0xdc00..=0xdfff).contains(&unit) {
-                    output.extend_from_slice(&[high, unit]);
-                    continue;
-                }
-                output.push(0xfffd);
-            }
-            if (0xd800..=0xdbff).contains(&unit) {
-                pending_high = Some(unit);
-            } else if (0xdc00..=0xdfff).contains(&unit) {
-                output.push(0xfffd);
-            } else {
-                output.push(unit);
-            }
-        }
-        // WHATWG replacement consumes a pending high surrogate and a final odd byte together.
-        if !remainder.is_empty() || pending_high.is_some() {
-            output.push(0xfffd);
-        }
-        output
+        encoding.decode::<false>(bytes, keep_bom).expect("replacement decoding always succeeds")
     }
     // @end-helper
 }

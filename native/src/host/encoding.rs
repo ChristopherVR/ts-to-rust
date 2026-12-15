@@ -204,7 +204,9 @@ pub mod __tsr_host_encoding {
             state.started = false;
         }
         let mut out = if name == "utf-8" {
-            if decoder.fatal {
+            if chunk.is_ascii() {
+                chunk.iter().copied().map(u16::from).collect()
+            } else if decoder.fatal {
                 units(::core::str::from_utf8(chunk).map_err(|_| invalid(name))?)
             } else {
                 units(&::std::string::String::from_utf8_lossy(chunk))
