@@ -6,7 +6,7 @@ title: Errors and exceptions
 
 ## `throw`
 
-`throw new Error(message)` and the other built-in error constructors make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`.
+- `throw new Error(message, { cause })` and the other built-in error constructors (including `AggregateError`) make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`. `e.cause` returns the attached cause (or `undefined` when absent), and `e.errors` returns an `AggregateError`'s error array.
 
 - Classes extending `Error` can be thrown too (see [Classes](classes.md#error-classes)).
 - You can throw plain data objects and arrays. A local literal and its caught value share identity. Mutating a property through either reference changes what the other sees, even after a rethrow.
@@ -74,4 +74,4 @@ A few JavaScript failures are panics in the compiled code: a failed non-null ass
 
 ## Not supported
 
-Functions, non-error class instances and objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as passing or storing it as an arbitrary value), destructuring it, `{ cause }` options, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.
+Functions, non-error class instances and objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as passing or storing it as an arbitrary value), destructuring it, Error options other than `{ cause }`, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.

@@ -611,7 +611,7 @@ test('uses of try/catch that cannot be compiled exactly fail closed', t => {
     ['export function g(): string { try { f(1); } catch ({ message }: any) { return message; } return ""; }', /destructuring/u],
     ['export function g(xs: number[]): number { try { return f(xs[0]!); } catch { return 0; } }', /non-null assertion/u],
     ['function h(x: unknown): number { return 1; }\nexport function g(): number { try { return f(1); } catch (e) { return h(e); } }', /caught error can only be used/u],
-    ['export function g(): number { try { return f(1); } catch (e) { throw new Error("wrapped", { cause: e }); } }', /cause/u],
+    ['export function g(): number { try { return f(1); } catch (e) { throw new Error("wrapped", { extra: 1 } as any); } }', /Error options/u],
     ['class E2 extends Error { toString(): string { return "custom"; } }\nexport function g(): string { try { f(1); throw new E2(); } catch (e) { return String(e); } }', /toString/u],
     ['export function g(): string { try { f(1); } catch (e) { const copy = e; } return ""; }', /caught error can only be used/u],
   ]) {

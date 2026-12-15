@@ -47,6 +47,22 @@ pub mod __tsr_host_blob {
         create(::std::vec![Arc::from(bytes)], &[])
     }
 
+    pub fn raw_bytes(blob: &Blob) -> Vec<u8> {
+        let mut out = Vec::with_capacity(blob.0.size);
+        for part in &blob.0.parts {
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    pub fn raw_type(blob: &Blob) -> Vec<u16> {
+        blob.0.media_type.clone()
+    }
+
+    pub fn clone_blob(blob: &Blob) -> Blob {
+        create(blob.0.parts.clone(), &blob.0.media_type)
+    }
+
     // @helper host_blob_endings
     pub fn native_endings(value: &[u16]) -> Result<bool, super::__tsr_error::Error> {
         let text = String::from_utf16_lossy(value);

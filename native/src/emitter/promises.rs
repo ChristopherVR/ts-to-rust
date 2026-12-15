@@ -631,8 +631,10 @@ impl Emitter<'_> {
                 name,
                 message,
                 dom_name,
+                cause,
+                errors,
             } => {
-                const ERRORS: [&str; 7] = [
+                const ERRORS: [&str; 8] = [
                     "Error",
                     "TypeError",
                     "RangeError",
@@ -640,6 +642,7 @@ impl Emitter<'_> {
                     "ReferenceError",
                     "EvalError",
                     "URIError",
+                    "AggregateError",
                 ];
                 let message = self
                     .expression(message, scope)?
@@ -652,13 +655,36 @@ impl Emitter<'_> {
                         "{{ let __tsr_msg = {message}; let __tsr_name = {dom_name}; {ERROR}::dom_exception_text(__tsr_name, __tsr_msg) }}"
                     ));
                 }
-                // `new DOMException(message, name)` names any error (see src/host.mjs).
-                let (constructor, name) = match name.strip_prefix("DOMException:") {
-                    Some(name) => ("dom_exception", name),
-                    None if ERRORS.contains(&name.as_str()) => ("new", name.as_str()),
-                    None => return invalid(format!("unsupported error constructor {name}")),
+                let mut built = if name == "AggregateError" {
+                    let errs = match errors {
+                        Some(errs) => {
+                            let Some(array) = Scalar::array(Scalar::error()) else {
+                                return invalid("error array type unavailable");
+                            };
+                            self.expression(errs, scope)?
+                                .expect(array, "AggregateError errors")?
+                        }
+                        None => "::std::vec::Vec::new()".to_string(),
+                    };
+                    format!(
+                        "{{ let __tsr_errs = {errs}; let __tsr_msg = {message}; {ERROR}::aggregate(__tsr_errs, __tsr_msg) }}"
+                    )
+                } else {
+                    // `new DOMException(message, name)` names any error (see src/host.mjs).
+                    let (constructor, name) = match name.strip_prefix("DOMException:") {
+                        Some(name) => ("dom_exception", name),
+                        None if ERRORS.contains(&name.as_str()) => ("new", name.as_str()),
+                        None => return invalid(format!("unsupported error constructor {name}")),
+                    };
+                    format!("{ERROR}::{constructor}({name:?}, {message})")
                 };
-                Ok(format!("{ERROR}::{constructor}({name:?}, {message})"))
+                if let Some(cause) = cause {
+                    let cause = self.error_value(cause, scope)?;
+                    built = format!(
+                        "{{ let __tsr_err = {built}; let __tsr_cause = {cause}; __tsr_err.with_cause(__tsr_cause) }}"
+                    );
+                }
+                Ok(built)
             }
             Expr::CaughtError { name } => match scope.emitted(name) {
                 Some(emitted) if self.caught.borrow().contains(emitted) => {

@@ -123,7 +123,8 @@ export function createDynamic(ctx) {
     node = ctx.stripParens(node);
     while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isAsExpression(node)
         || ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)) node = node.expression;
-    return ts.isIdentifier(node) && Boolean(locals?.get(checker.getSymbolAtLocation(node))?.caught);
+    const local = ts.isIdentifier(node) && locals?.get(checker.getSymbolAtLocation(node));
+    return Boolean(local?.caught || local?.type === 'error');
   }
   const dynamicIn = (node, locals) => ctx.reasonView(node, locals) || isDynamicNode(node) && !caught(node, locals);
 

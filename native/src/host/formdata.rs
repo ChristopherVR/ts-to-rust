@@ -1,4 +1,4 @@
-/// `FormData`: key/value form fields with identity and multipart/form-data encoding. Std only.
+/// `FormData`: key/value form fields (strings and Blobs) with identity and multipart/form-data encoding. Std only.
 pub mod __tsr_host_formdata {
     #![allow(dead_code)]
 
@@ -7,7 +7,26 @@ pub mod __tsr_host_formdata {
 
     const BOUNDARY: &str = "----formdata-tsr-0123456789abcdef";
 
-    type Entry = (Vec<u16>, Vec<u16>);
+    #[derive(Clone, Debug)]
+    enum EntryValue {
+        Text(Vec<u16>),
+        Blob {
+            bytes: Vec<u8>,
+            content_type: Vec<u16>,
+            filename: Vec<u16>,
+        },
+    }
+
+    impl EntryValue {
+        fn as_text(&self) -> Vec<u16> {
+            match self {
+                Self::Text(v) => v.clone(),
+                Self::Blob { filename, .. } => filename.clone(),
+            }
+        }
+    }
+
+    type Entry = (Vec<u16>, EntryValue);
 
     #[derive(Clone, Debug)]
     pub struct FormData(Arc<Mutex<Vec<Entry>>>);
@@ -23,7 +42,7 @@ pub mod __tsr_host_formdata {
             Self(Arc::new(Mutex::new(Vec::new())))
         }
 
-        fn entries_guard(&self) -> ::std::sync::MutexGuard<'_, Vec<(Vec<u16>, Vec<u16>)>> {
+        fn entries_guard(&self) -> ::std::sync::MutexGuard<'_, Vec<Entry>> {
             self.0
                 .lock()
                 .unwrap_or_else(::std::sync::PoisonError::into_inner)
@@ -32,7 +51,7 @@ pub mod __tsr_host_formdata {
         pub fn entries_with_owner(&self) -> Vec<(Vec<u16>, Vec<u16>, Self)> {
             self.entries_guard()
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone(), self.clone()))
+                .map(|(k, v)| (k.clone(), v.as_text(), self.clone()))
                 .collect()
         }
     }
@@ -42,17 +61,22 @@ pub mod __tsr_host_formdata {
     }
 
     pub fn formdata_append(fd: FormData, name: &[u16], value: &[u16]) {
-        fd.entries_guard().push((name.to_vec(), value.to_vec()));
+        fd.entries_guard()
+            .push((name.to_vec(), EntryValue::Text(value.to_vec())));
     }
 
     pub fn formdata_set(fd: FormData, name: &[u16], value: &[u16]) {
+        set_entry(fd, name, EntryValue::Text(value.to_vec()));
+    }
+
+    fn set_entry(fd: FormData, name: &[u16], value: EntryValue) {
         let mut entries = fd.entries_guard();
         let mut replaced = false;
         let mut i = 0;
         while i < entries.len() {
             if entries[i].0 == name {
                 if !replaced {
-                    entries[i].1 = value.to_vec();
+                    entries[i].1 = value.clone();
                     replaced = true;
                     i += 1;
                 } else {
@@ -63,9 +87,54 @@ pub mod __tsr_host_formdata {
             }
         }
         if !replaced {
-            entries.push((name.to_vec(), value.to_vec()));
+            entries.push((name.to_vec(), value));
         }
     }
+
+    // @helper host_formdata_blob
+    pub fn formdata_append_blob(
+        fd: FormData,
+        name: &[u16],
+        blob: super::__tsr_host_blob::Blob,
+        filename: &[u16],
+    ) {
+        let fname = if filename.is_empty() {
+            "blob".encode_utf16().collect()
+        } else {
+            filename.to_vec()
+        };
+        fd.entries_guard().push((
+            name.to_vec(),
+            EntryValue::Blob {
+                bytes: super::__tsr_host_blob::raw_bytes(&blob),
+                content_type: super::__tsr_host_blob::raw_type(&blob),
+                filename: fname,
+            },
+        ));
+    }
+
+    pub fn formdata_set_blob(
+        fd: FormData,
+        name: &[u16],
+        blob: super::__tsr_host_blob::Blob,
+        filename: &[u16],
+    ) {
+        let fname = if filename.is_empty() {
+            "blob".encode_utf16().collect()
+        } else {
+            filename.to_vec()
+        };
+        set_entry(
+            fd,
+            name,
+            EntryValue::Blob {
+                bytes: super::__tsr_host_blob::raw_bytes(&blob),
+                content_type: super::__tsr_host_blob::raw_type(&blob),
+                filename: fname,
+            },
+        );
+    }
+    // @end-helper
 
     pub fn formdata_delete(fd: FormData, name: &[u16]) {
         fd.entries_guard().retain(|(k, _)| k.as_slice() != name);
@@ -75,14 +144,14 @@ pub mod __tsr_host_formdata {
         fd.entries_guard()
             .iter()
             .find(|(k, _)| k.as_slice() == name)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.as_text())
     }
 
     pub fn formdata_get_all(fd: FormData, name: &[u16]) -> Vec<Vec<u16>> {
         fd.entries_guard()
             .iter()
             .filter(|(k, _)| k.as_slice() == name)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.as_text())
             .collect()
     }
 
@@ -111,10 +180,33 @@ pub mod __tsr_host_formdata {
             out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
             let name_utf8 = ::std::string::String::from_utf16_lossy(name);
             escape_name(&name_utf8, &mut out);
-            out.extend_from_slice(b"\"\r\n\r\n");
-            let value_utf8 = ::std::string::String::from_utf16_lossy(value);
-            out.extend_from_slice(value_utf8.as_bytes());
-            out.extend_from_slice(b"\r\n");
+            match value {
+                EntryValue::Text(text) => {
+                    out.extend_from_slice(b"\"\r\n\r\n");
+                    let value_utf8 = ::std::string::String::from_utf16_lossy(text);
+                    out.extend_from_slice(value_utf8.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                }
+                EntryValue::Blob {
+                    bytes,
+                    content_type,
+                    filename,
+                } => {
+                    out.extend_from_slice(b"\"; filename=\"");
+                    let fname_utf8 = ::std::string::String::from_utf16_lossy(filename);
+                    escape_name(&fname_utf8, &mut out);
+                    out.extend_from_slice(b"\"\r\nContent-Type: ");
+                    let ct = if content_type.is_empty() {
+                        ::std::string::String::from("application/octet-stream")
+                    } else {
+                        ::std::string::String::from_utf16_lossy(content_type)
+                    };
+                    out.extend_from_slice(ct.as_bytes());
+                    out.extend_from_slice(b"\r\n\r\n");
+                    out.extend_from_slice(bytes);
+                    out.extend_from_slice(b"\r\n");
+                }
+            }
         }
         out.extend_from_slice(b"--");
         out.extend_from_slice(BOUNDARY.as_bytes());

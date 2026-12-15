@@ -637,9 +637,9 @@ test('unsupported host API forms fail closed', async t => {
       /console spread requires/u],
     ['console mixed collection', 'export function f(value: string | number[]): void { console.log(value); }',
       /console output supports strings/u],
-    ['AES-GCM', `export async function f(k: CryptoKey): Promise<number> {
-  return (await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, new Uint8Array(1))).byteLength;
-}`, /AES-GCM algorithm is not supported by the host layer/u],
+    ['RSA-OAEP', `export async function f(k: CryptoKey): Promise<number> {
+  return (await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, k, new Uint8Array(1))).byteLength;
+}`, /RSA-OAEP algorithm is not supported by the host layer/u],
     ['the jwk format', `export async function f(): Promise<boolean> {
   const key = await crypto.subtle.importKey('jwk', { kty: 'oct' }, { name: 'AES-CBC' }, false, ['encrypt']);
   return key.extractable;
@@ -661,7 +661,7 @@ export function f(): number { return structuredClone(new Box()).value; }`, /stru
   a[0] = 1;
   return b[0] ?? 0;
 }`, /cannot change/u],
-    ['an unsupported crypto key property', `export async function f(k: CryptoKey): Promise<string> { return k.algorithm.name; }`, /./u],
+    ['an unsupported crypto key property', `export async function f(k: CryptoKey): Promise<KeyAlgorithm> { return k.algorithm; }`, /./u],
     ['bytes an async function shares with its caller', `async function first(data: Uint8Array): Promise<number> {
   await null;
   return data[0] ?? -1;

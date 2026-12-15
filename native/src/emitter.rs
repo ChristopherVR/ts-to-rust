@@ -3392,7 +3392,9 @@ impl<'m> Emitter<'m> {
                     return invalid("Object.groupBy value type is unsupported");
                 };
                 (
-                    format!("let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new());"),
+                    format!(
+                        "let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new());"
+                    ),
                     dict_ty,
                     Box::new(move |value: &str, item: &str| {
                         format!("{out}.push_group({value}, {item});")
@@ -3408,7 +3410,9 @@ impl<'m> Emitter<'m> {
                     return invalid("Object.groupBy value type is unsupported");
                 };
                 (
-                    format!("let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new());"),
+                    format!(
+                        "let mut {out}: {dict_ty} = self::__tsr_dict::Dict::from_entries(::std::vec::Vec::new());"
+                    ),
                     dict_ty,
                     Box::new(move |value: &str, item: &str| {
                         format!("{out}.push_group_opt({value}, {item});")
@@ -9323,7 +9327,9 @@ impl<'m> Emitter<'m> {
                 };
                 (
                     out_ty,
-                    format!("{arr}.iter().flat_map(|__tsr_row| __tsr_row.iter().cloned()).collect::<::std::vec::Vec<_>>()"),
+                    format!(
+                        "{arr}.iter().flat_map(|__tsr_row| __tsr_row.iter().cloned()).collect::<::std::vec::Vec<_>>()"
+                    ),
                 )
             }
             Expr::ArraySlice { input, start, end } => {
@@ -11173,6 +11179,8 @@ pub mod __tsr_error {
         pub value: ::core::option::Option<
             ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>,
         >,
+        pub cause: ::core::option::Option<::std::sync::Arc<Error>>,
+        pub errors: ::core::option::Option<::std::sync::Arc<::std::vec::Vec<Error>>>,
     }
 
     impl Error {
@@ -11238,7 +11246,40 @@ pub mod __tsr_error {
 
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
-            Self { identity: ::std::sync::Arc::new(()), name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
+            Self {
+                identity: ::std::sync::Arc::new(()),
+                name: name.encode_utf16().collect(),
+                message,
+                value: ::core::option::Option::None,
+                cause: ::core::option::Option::None,
+                errors: ::core::option::Option::None,
+            }
+        }
+
+        pub fn with_cause(mut self, cause: Self) -> Self {
+            self.cause = ::core::option::Option::Some(::std::sync::Arc::new(cause));
+            self
+        }
+
+        pub fn cause(&self) -> Self {
+            self.cause.as_deref().cloned().unwrap_or_else(|| {
+                Self::primitive(Primitive::Undefined, "undefined".encode_utf16().collect())
+            })
+        }
+
+        pub fn aggregate(errors: ::std::vec::Vec<Self>, message: ::std::vec::Vec<u16>) -> Self {
+            Self {
+                identity: ::std::sync::Arc::new(()),
+                name: "AggregateError".encode_utf16().collect(),
+                message,
+                value: ::core::option::Option::None,
+                cause: ::core::option::Option::None,
+                errors: ::core::option::Option::Some(::std::sync::Arc::new(errors)),
+            }
+        }
+
+        pub fn aggregate_errors(&self) -> ::std::vec::Vec<Self> {
+            self.errors.as_deref().cloned().unwrap_or_default()
         }
 
         pub fn dom_exception(name: &str, message: ::std::vec::Vec<u16>) -> Self {
@@ -11287,7 +11328,14 @@ pub mod __tsr_error {
             message: ::std::vec::Vec<u16>,
             value: T,
         ) -> Self {
-            Self { identity: ::std::sync::Arc::new(()), name, message, value: ::core::option::Option::Some(::std::sync::Arc::new(value)) }
+            Self {
+                identity: ::std::sync::Arc::new(()),
+                name,
+                message,
+                value: ::core::option::Option::Some(::std::sync::Arc::new(value)),
+                cause: ::core::option::Option::None,
+                errors: ::core::option::Option::None,
+            }
         }
     }
 

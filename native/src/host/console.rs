@@ -349,4 +349,92 @@ pub mod __tsr_host_console {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = ::std::io::stderr().lock().write_all(&line(text));
     }
+
+    static COUNTS: ::std::sync::OnceLock<
+        ::std::sync::Mutex<::std::collections::HashMap<Vec<u16>, u64>>,
+    > = ::std::sync::OnceLock::new();
+    static TIMERS: ::std::sync::OnceLock<
+        ::std::sync::Mutex<::std::collections::HashMap<Vec<u16>, ::std::time::Instant>>,
+    > = ::std::sync::OnceLock::new();
+
+    pub fn count(label: &[u16]) {
+        let map = COUNTS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let entry = guard.entry(label.to_vec()).or_insert(0);
+        *entry += 1;
+        let value = *entry;
+        drop(guard);
+        let mut text = label.to_vec();
+        push(&mut text, &format!(": {value}"));
+        write_output(text);
+    }
+
+    pub fn count_reset(label: &[u16]) {
+        let map = COUNTS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let existed = guard.remove(label).is_some();
+        drop(guard);
+        if !existed {
+            let mut text = Vec::new();
+            push(&mut text, "Count for '");
+            text.extend_from_slice(label);
+            push(&mut text, "' does not exist");
+            write_error(text);
+        }
+    }
+
+    pub fn time(label: &[u16]) {
+        let map = TIMERS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        if guard.contains_key(label) {
+            drop(guard);
+            let mut text = Vec::new();
+            push(&mut text, "Warning: Label '");
+            text.extend_from_slice(label);
+            push(&mut text, "' already exists for console.time()");
+            write_error(text);
+        } else {
+            guard.insert(label.to_vec(), ::std::time::Instant::now());
+        }
+    }
+
+    pub fn time_log(label: &[u16], args: &[Arg]) {
+        let map = TIMERS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let elapsed = guard.get(label).map(|start| start.elapsed().as_secs_f64() * 1000.0);
+        drop(guard);
+        let Some(ms) = elapsed else {
+            let mut text = Vec::new();
+            push(&mut text, "Warning: No such label '");
+            text.extend_from_slice(label);
+            push(&mut text, "' for console.timeLog()");
+            write_error(text);
+            return;
+        };
+        let mut text = label.to_vec();
+        push(&mut text, &format!(": {ms:.3}ms"));
+        if !args.is_empty() {
+            text.push(32);
+            text.extend(format(args));
+        }
+        write_output(text);
+    }
+
+    pub fn time_end(label: &[u16]) {
+        let map = TIMERS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let elapsed = guard.remove(label).map(|start| start.elapsed().as_secs_f64() * 1000.0);
+        drop(guard);
+        let Some(ms) = elapsed else {
+            let mut text = Vec::new();
+            push(&mut text, "Warning: No such label '");
+            text.extend_from_slice(label);
+            push(&mut text, "' for console.timeEnd()");
+            write_error(text);
+            return;
+        };
+        let mut text = label.to_vec();
+        push(&mut text, &format!(": {ms:.3}ms"));
+        write_output(text);
+    }
 }

@@ -21,6 +21,7 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_time` | `performance.now()` | none (std) |
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
 | `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std) |
+| `__tsr_host_os` | `node:os` | none (std) |
 | `__tsr_host_console` | Console output, inspection of primitives, groups and assertions | none (std) |
 | `__tsr_host_path` | `node:path` | none (std) |
 | `__tsr_host_process` | `process` | none (std) |
@@ -259,6 +260,12 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 | `rmSync(path, { recursive, force })`, `rm(path, { recursive, force })` | Removes a file or directory. |
 | `renameSync(oldPath, newPath)`, `rename(oldPath, newPath)` | Renames a file or directory. |
 | `copyFileSync(src, dest)`, `copyFile(src, dest)` | Copies a file. |
+| `statSync(path)`, `stat(path)`, `lstatSync(path)`, `lstat(path)` | Returns `Stats` (`isFile()`, `isDirectory()`, `isSymbolicLink()`, `size`, `mtimeMs`, `atimeMs`, `ctimeMs`, `birthtimeMs`). |
+| `realpathSync(path)`, `realpath(path)` | Resolves canonical path. |
+| `mkdtempSync(prefix)`, `mkdtemp(prefix)` | Creates a unique temporary directory with 6 random characters appended. |
+| `rmdirSync(path)`, `rmdir(path)` | Removes an empty directory. |
+| `truncateSync(path, len?)`, `truncate(path, len?)` | Truncates a file to `len` bytes (default 0). |
+| `accessSync(path)`, `access(path)` | Checks whether a path exists. |
 
 A program without `@types/node` sees the compiler's own declarations of exactly these functions (`src/host-node.d.ts`), so anything else is a type error; with `@types/node`, other functions and forms fail at conversion. Paths are strings (a lone surrogate becomes U+FFFD, as Node.js converts it); a path with a null byte panics.
 
@@ -279,6 +286,8 @@ When the first argument is a string, Node.js's `util.format` specifiers `%s`, `%
 `console.dir(value)` inspects a primitive, quoting and escaping strings. Inspection options and inspecting objects or arrays directly fail at conversion.
 
 `console.assert(condition, ...messages)` evaluates all arguments and writes an assertion message to standard error only when the condition is falsy. A leading spread supplies the condition from the first argument after expansion. An empty argument list fails the assertion.
+
+`console.count(label?)`, `console.countReset(label?)`, `console.time(label?)` and `console.timeEnd(label?)` maintain per-label counters and timers (default label `'default'`).
 
 ## Node.js paths: `node:path`
 
@@ -342,6 +351,9 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.platform` | Node.js's name of the operating system the program runs on (`'win32'`, `'linux'`, `'darwin'`, ...). |
 | `process.arch` | Node.js's CPU architecture name (`'x64'`, `'arm64'`, ...). |
 | `process.pid` | The current process identifier. |
+| `process.uptime()` | Seconds since the process started measuring uptime. |
+| `process.hrtime.bigint()` | Monotonic nanoseconds as a `bigint`. |
+| `process.chdir(directory)` | Changes the current working directory. |
 | `process.version` | `'v24.14.1'`, the Node.js release the host layer is verified against. |
 | `process.versions.NAME` | Node.js 24.14.1's versions (`node`, `v8`, `uv`, `unicode`, `tz`, ...), read by name. |
 | `process.exitCode` | Reads, and `process.exitCode = code` (a number or `undefined`). Node.js's validation: a code that is not a safe integer throws its `RangeError` (`The value of "code" is out of range. ...`), and the code is kept as a 32-bit integer (`2 ** 32 + 5` reads as 5). |
@@ -356,7 +368,7 @@ A program that returns normally ends with `process.exitCode` in Node.js. Compile
 
 ## `structuredClone`
 
-`structuredClone(value)` of a value whose type is made of numbers, booleans, strings, `bigint`s, `Date`s, typed arrays, arrays, records, dictionaries, `Map`s, `Set`s, primitive unions and optional values: an owned deep copy. Compiled values never share (see [the value model](../how-it-works.md#values-and-handles)), so a copy is exactly what JavaScript's clone is; `-0`, `NaN` and property order are kept. `Date` clones produce a distinct `Date` with the same timestamp.
+`structuredClone(value)` of a value whose type is made of numbers, booleans, strings, `bigint`s, `Date`s, `RegExp`s, `Blob`s, typed arrays, arrays, records, dictionaries, `Map`s, `Set`s, primitive unions and optional values: an owned deep copy. Compiled values never share (see [the value model](../how-it-works.md#values-and-handles)), so a copy is exactly what JavaScript's clone is; `-0`, `NaN` and property order are kept. `Date`, `RegExp` and `Blob` clones produce distinct instances (`RegExp` resets `lastIndex` to 0).
 
 Fails at conversion: the `options` argument (transfer lists), and values whose clone differs from the original in JavaScript or throws: functions (`DataCloneError`), class instances (the clone is a plain object without the prototype), promises, errors, symbols and host objects.
 
@@ -382,17 +394,19 @@ A random version 4 UUID in lowercase hexadecimal.
 | Call | Notes |
 |---|---|
 | `digest(algorithm, data)` | `SHA-1`, `SHA-256`, `SHA-384`, `SHA-512`. The name is a string (or `{ name }`) computed at run time, matched ignoring ASCII case; another name rejects with `NotSupportedError: Unrecognized algorithm name`. |
-| `importKey('raw', key, { name: 'AES-CBC' \| 'AES-CTR' }, extractable, usages)` | 128-, 192- and 256-bit keys. Usages outside `encrypt`, `decrypt`, `wrapKey`, `unwrapKey`, a key of another length and empty usages reject with Node.js's `SyntaxError`/`DataError` messages, in Node.js's order. |
+| `importKey('raw', key, { name: 'AES-CBC' \| 'AES-CTR' \| 'AES-GCM' \| 'AES-KW' }, extractable, usages)` | 128-, 192- and 256-bit keys. Usages outside `encrypt`, `decrypt`, `wrapKey`, `unwrapKey` (`wrapKey`/`unwrapKey` only for `AES-KW`), a key of another length and empty usages reject with Node.js's `SyntaxError`/`DataError` messages, in Node.js's order. |
 | `importKey('raw', key, 'PBKDF2' \| 'HKDF', false, usages)` | KDF base keys (`deriveBits`, `deriveKey`). |
 | `importKey('raw', key, { name: 'HMAC', hash }, extractable, usages)` | `hash` is a string or `{ name }` computed at run time. Usages `sign`/`verify`; an empty key rejects with `DataError: Zero-length key is not supported`. |
 | `exportKey('raw', key)` | Exports an extractable AES or HMAC key as an `ArrayBuffer`. |
-| `generateKey({ name: 'AES-CBC' \| 'AES-CTR', length } \| { name: 'HMAC', hash, length? }, extractable, usages)` | Generates a random symmetric key using `getrandom`. |
+| `generateKey({ name: 'AES-CBC' \| 'AES-CTR' \| 'AES-GCM' \| 'AES-KW', length } \| { name: 'HMAC', hash, length? }, extractable, usages)` | Generates a random symmetric key using `getrandom`. |
 | `encrypt({ name: 'AES-CBC', iv }, key, data)` / `decrypt(...)` | PKCS #7 padding, as Web Crypto always uses. A 16-byte IV is required; a decryption whose padding or length is invalid rejects with `OperationError: The operation failed for an operation-specific reason`. |
 | `encrypt({ name: 'AES-CTR', counter, length }, key, data)` / `decrypt(...)` | 16-byte counter and counter bit length 1 to 128. |
+| `encrypt({ name: 'AES-GCM', iv, additionalData?, tagLength? }, key, data)` / `decrypt(...)` | Authenticated encryption with arbitrary non-empty IV, optional AAD, and `tagLength` in `{32, 64, 96, 104, 112, 120, 128}` (default 128). |
+| `wrapKey('raw', key, wrappingKey, 'AES-KW')` / `unwrapKey('raw', wrapped, unwrappingKey, 'AES-KW', targetAlg, extractable, usages)` | RFC 3394 AES Key Wrap for AES and HMAC keys. |
 | `deriveBits({ name: 'PBKDF2', salt, iterations, hash } \| { name: 'HKDF', hash, salt, info }, baseKey, length)` | Derives bits with PBKDF2-HMAC or HKDF. |
-| `deriveKey(kdfAlgorithm, baseKey, { name: 'AES-CBC' \| 'AES-CTR', length }, extractable, usages)` | Derives an AES-CBC or AES-CTR `CryptoKey`. |
+| `deriveKey(kdfAlgorithm, baseKey, { name: 'AES-CBC' \| 'AES-CTR' \| 'AES-GCM' \| 'AES-KW', length } \| { name: 'HMAC', hash, length? }, extractable, usages)` | Derives an AES or HMAC `CryptoKey`. |
 | `sign('HMAC', key, data)` / `verify('HMAC', key, signature, data)` | `verify` compares in constant time; a signature of another length is `false`. |
-| `key.type`, `key.extractable`, `key.usages` | Inspects the `CryptoKey`'s metadata. |
+| `key.type`, `key.extractable`, `key.usages`, `key.algorithm.name` | Inspects the `CryptoKey`'s metadata. |
 
 Algorithm names other than `digest`'s must be string literals (or `{ name: '...' }` literals), and usages an array literal, so the operation is known at compile time. The results are `ArrayBuffer`s; see the next section.
 
@@ -434,7 +448,11 @@ Cloning locks the previous `response.body` stream and replaces it with a fresh b
 
 `Response.json` and `new Response` accept a literal init object. Its members run in source order. The same conversion limits as `JSON.stringify` apply to class instances and records with mutable fields.
 
-Streams other than a response's body fail at conversion. `FormData` supports string fields (`append`, `set`, `get`, `getAll`, `has`, `delete`, `keys`, `values`, `entries`, `forEach`, `for...of`) and multipart encoding as a `fetch`/`Request`/`Response` body.
+Streams other than a response's body fail at conversion. `FormData` supports string and `Blob` fields (`append`, `set`, `get`, `getAll`, `has`, `delete`, `keys`, `values`, `entries`, `forEach`, `for...of`) and multipart encoding as a `fetch`/`Request`/`Response` body.
+
+## Node.js OS metadata: `node:os`
+
+Named imports (and `process.getBuiltinModule('node:os')` / `'os'`) provide `platform()`, `arch()`, `EOL`, `endianness()`, `type()`, `tmpdir()`, `homedir()` and `availableParallelism()`.
 
 ## Canvas
 
@@ -471,11 +489,11 @@ Text needs fonts, which a native program does not have, so `fillText`, `strokeTe
 
 Everything not listed above fails at conversion, among them:
 
-- Web Crypto: AES-GCM, AES-KW, RSA, ECDSA, Ed25519, `wrapKey`, formats other than `'raw'`, `CryptoKey.algorithm`, and algorithm parameters computed at run time;
+- Web Crypto: RSA, ECDSA, Ed25519, formats other than `'raw'`, `CryptoKey.algorithm` fields beyond `.name`, and algorithm parameters computed at run time;
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
-- `AbortSignal` events other than `abort` listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members (besides `now()` and `timeOrigin`), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
+- `AbortSignal` events other than `abort` listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members (besides `now()` and `timeOrigin`), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:os`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
 ### Compression
 

@@ -1413,11 +1413,21 @@ impl<'a> Effects<'a> {
             | Expr::PromiseReject { error: value, .. }
             | Expr::PromiseCombine { input: value, .. } => self.expression(value),
             Expr::NewError {
-                message, dom_name, ..
+                message,
+                dom_name,
+                cause,
+                errors,
+                ..
             } => {
                 self.expression(message);
                 if let Some(dom_name) = dom_name {
                     self.expression(dom_name);
+                }
+                if let Some(cause) = cause {
+                    self.expression(cause);
+                }
+                if let Some(errors) = errors {
+                    self.expression(errors);
                 }
             }
             Expr::CaughtError { name } => {

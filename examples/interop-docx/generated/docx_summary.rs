@@ -37929,6 +37929,153 @@ pub mod __tsr_host_fs {
         rename_entry(&path_of(old_path), &path_of(new_path))
     }
 
+    /// `node:fs` `Stats`: metadata snapshot of a file or directory.
+    #[derive(Clone, Debug)]
+    pub struct Stats {
+        pub is_file: bool,
+        pub is_dir: bool,
+        pub is_symlink: bool,
+        pub size: f64,
+        pub mtime_ms: f64,
+        pub atime_ms: f64,
+        pub ctime_ms: f64,
+        pub birthtime_ms: f64,
+    }
+
+    fn system_time_ms(time: ::std::io::Result<::std::time::SystemTime>) -> f64 {
+        match time {
+            Ok(t) => match t.duration_since(::std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_secs_f64() * 1000.0,
+                Err(e) => -(e.duration().as_secs_f64() * 1000.0),
+            },
+            Err(_) => 0.0,
+        }
+    }
+
+    fn stats_from_meta(meta: &::std::fs::Metadata) -> Stats {
+        let mtime_ms = system_time_ms(meta.modified());
+        let atime_ms = system_time_ms(meta.accessed());
+        let birthtime_ms = system_time_ms(meta.created());
+        Stats {
+            is_file: meta.is_file(),
+            is_dir: meta.is_dir(),
+            is_symlink: meta.file_type().is_symlink(),
+            size: meta.len() as f64,
+            mtime_ms,
+            atime_ms,
+            ctime_ms: mtime_ms,
+            birthtime_ms,
+        }
+    }
+
+    fn stat_entry(path: &str, follow: bool) -> Result<Stats, Error> {
+        let meta = if follow {
+            ::std::fs::metadata(path).map_err(|error| io_failure(&error, "stat", path))?
+        } else {
+            ::std::fs::symlink_metadata(path).map_err(|error| io_failure(&error, "lstat", path))?
+        };
+        Ok(stats_from_meta(&meta))
+    }
+
+    fn realpath_entry(path: &str) -> Result<Vec<u16>, Error> {
+        let canon = ::std::fs::canonicalize(path)
+            .map_err(|error| io_failure(&error, "lstat", path))?;
+        let s = canon.to_string_lossy();
+        let trimmed = if cfg!(windows) {
+            s.strip_prefix(r"\\?\").unwrap_or(&s)
+        } else {
+            &s
+        };
+        Ok(trimmed.encode_utf16().collect())
+    }
+
+    fn mkdtemp_entry(prefix: &str) -> Result<Vec<u16>, Error> {
+        use ::std::collections::hash_map::RandomState;
+        use ::std::hash::{BuildHasher, Hasher};
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        for attempt in 0..64u64 {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(attempt);
+            let mut seed = h.finish();
+            let mut candidate = String::from(prefix);
+            for _ in 0..6 {
+                let idx = (seed as usize) % ALPHABET.len();
+                candidate.push(ALPHABET[idx] as char);
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            }
+            match ::std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate.encode_utf16().collect()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_failure(&e, "mkdtemp", &candidate)),
+            }
+        }
+        Err(failure(("EEXIST", "file already exists"), "mkdtemp", Some(prefix)))
+    }
+
+    fn rmdir_entry(path: &str) -> Result<(), Error> {
+        ::std::fs::remove_dir(path).map_err(|error| io_failure(&error, "rmdir", path))
+    }
+
+    fn truncate_entry(path: &str, len: f64) -> Result<(), Error> {
+        let size = if len.is_finite() && len > 0.0 { len as u64 } else { 0 };
+        let file = ::std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| io_failure(&error, "open", path))?;
+        file.set_len(size)
+            .map_err(|error| io_failure(&error, "ftruncate", path))
+    }
+
+    fn access_entry(path: &str) -> Result<(), Error> {
+        ::std::fs::metadata(path)
+            .map(|_| ())
+            .map_err(|error| io_failure(&error, "access", path))
+    }
+
+    /// `statSync(path)`.
+    pub fn stat(path: &[u16]) -> Result<Stats, Error> {
+        stat_entry(&path_of(path), true)
+    }
+
+    /// `lstatSync(path)`.
+    pub fn lstat(path: &[u16]) -> Result<Stats, Error> {
+        stat_entry(&path_of(path), false)
+    }
+
+    /// `realpathSync(path)`.
+    pub fn realpath(path: &[u16]) -> Result<Vec<u16>, Error> {
+        realpath_entry(&path_of(path))
+    }
+
+    /// `mkdtempSync(prefix)`.
+    pub fn mkdtemp(prefix: &[u16]) -> Result<Vec<u16>, Error> {
+        mkdtemp_entry(&path_of(prefix))
+    }
+
+    /// `rmdirSync(path)`.
+    pub fn rmdir(path: &[u16]) -> Result<(), Error> {
+        rmdir_entry(&path_of(path))
+    }
+
+    /// `truncateSync(path, len?)`.
+    pub fn truncate(path: &[u16], len: f64) -> Result<(), Error> {
+        truncate_entry(&path_of(path), len)
+    }
+
+    /// `accessSync(path)`.
+    pub fn access(path: &[u16]) -> Result<(), Error> {
+        access_entry(&path_of(path))
+    }
+
+    pub fn stats_is_file(s: Stats) -> bool { s.is_file }
+    pub fn stats_is_dir(s: Stats) -> bool { s.is_dir }
+    pub fn stats_is_symlink(s: Stats) -> bool { s.is_symlink }
+    pub fn stats_size(s: Stats) -> f64 { s.size }
+    pub fn stats_mtime_ms(s: Stats) -> f64 { s.mtime_ms }
+    pub fn stats_atime_ms(s: Stats) -> f64 { s.atime_ms }
+    pub fn stats_ctime_ms(s: Stats) -> f64 { s.ctime_ms }
+    pub fn stats_birthtime_ms(s: Stats) -> f64 { s.birthtime_ms }
+
     /// `copyFileSync(src, dest)`.
     pub fn copy_file(src: &[u16], dest: &[u16]) -> Result<(), Error> {
         copy_entry(&path_of(src), &path_of(dest))
@@ -40048,6 +40195,8 @@ pub mod __tsr_error {
         pub value: ::core::option::Option<
             ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>,
         >,
+        pub cause: ::core::option::Option<::std::sync::Arc<Error>>,
+        pub errors: ::core::option::Option<::std::sync::Arc<::std::vec::Vec<Error>>>,
     }
 
     impl Error {
@@ -40113,7 +40262,40 @@ pub mod __tsr_error {
 
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
-            Self { identity: ::std::sync::Arc::new(()), name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
+            Self {
+                identity: ::std::sync::Arc::new(()),
+                name: name.encode_utf16().collect(),
+                message,
+                value: ::core::option::Option::None,
+                cause: ::core::option::Option::None,
+                errors: ::core::option::Option::None,
+            }
+        }
+
+        pub fn with_cause(mut self, cause: Self) -> Self {
+            self.cause = ::core::option::Option::Some(::std::sync::Arc::new(cause));
+            self
+        }
+
+        pub fn cause(&self) -> Self {
+            self.cause.as_deref().cloned().unwrap_or_else(|| {
+                Self::primitive(Primitive::Undefined, "undefined".encode_utf16().collect())
+            })
+        }
+
+        pub fn aggregate(errors: ::std::vec::Vec<Self>, message: ::std::vec::Vec<u16>) -> Self {
+            Self {
+                identity: ::std::sync::Arc::new(()),
+                name: "AggregateError".encode_utf16().collect(),
+                message,
+                value: ::core::option::Option::None,
+                cause: ::core::option::Option::None,
+                errors: ::core::option::Option::Some(::std::sync::Arc::new(errors)),
+            }
+        }
+
+        pub fn aggregate_errors(&self) -> ::std::vec::Vec<Self> {
+            self.errors.as_deref().cloned().unwrap_or_default()
         }
 
         pub fn dom_exception(name: &str, message: ::std::vec::Vec<u16>) -> Self {
@@ -40162,7 +40344,14 @@ pub mod __tsr_error {
             message: ::std::vec::Vec<u16>,
             value: T,
         ) -> Self {
-            Self { identity: ::std::sync::Arc::new(()), name, message, value: ::core::option::Option::Some(::std::sync::Arc::new(value)) }
+            Self {
+                identity: ::std::sync::Arc::new(()),
+                name,
+                message,
+                value: ::core::option::Option::Some(::std::sync::Arc::new(value)),
+                cause: ::core::option::Option::None,
+                errors: ::core::option::Option::None,
+            }
         }
     }
 

@@ -1791,6 +1791,10 @@ pub(crate) enum Expr {
         message: Box<Expr>,
         #[serde(default)]
         dom_name: Option<Box<Expr>>,
+        #[serde(default)]
+        cause: Option<Box<Expr>>,
+        #[serde(default)]
+        errors: Option<Box<Expr>>,
     },
     /// A catch binding (or a rejection callback's parameter) as an error value.
     CaughtError {
@@ -2092,6 +2096,8 @@ pub(crate) struct DetachedParam {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CaughtPart {
     DomCode,
+    Cause,
+    Errors,
     Data,
     DataText,
     ImplicitText,

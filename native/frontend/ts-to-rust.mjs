@@ -5191,6 +5191,16 @@ var HOST_TYPES = new Map([
     entries: "function",
     forEach: "function"
   } }],
+  ["Stats", { type: "host<stats>", members: {
+    isFile: "function",
+    isDirectory: "function",
+    isSymbolicLink: "function",
+    size: "number",
+    mtimeMs: "number",
+    atimeMs: "number",
+    ctimeMs: "number",
+    birthtimeMs: "number"
+  } }],
   ...CANVAS_TYPES
 ]);
 var BROWSER_NAMES = new Set(BROWSER_GLOBALS.map(([name]) => name));
@@ -5227,7 +5237,8 @@ var NODE_DECLARED = /* @__PURE__ */ new Set([
   "Request",
   "RequestInit",
   "ReadableStream",
-  "ReadableStreamDefaultReader"
+  "ReadableStreamDefaultReader",
+  "Stats"
 ]);
 var NODE_VERSIONS = Object.freeze({
   node: "24.14.1",
@@ -5292,6 +5303,8 @@ var HOST_MODULES = /* @__PURE__ */ new Set([
   "fs/promises",
   "node:url",
   "url",
+  "node:os",
+  "os",
   "buffer",
   "node:buffer",
   ...PATH_MODULES
@@ -5503,10 +5516,11 @@ function createHost(ctx) {
       if (!typescript_default.isStringLiteralLike(format) || format.text !== "raw") fail3(args[0], "importKey: only the 'raw' format is supported");
       const keyData = lower(args[1], locals, "bytes", "importKey key data");
       const { name, properties: properties2 } = literalAlgorithm(args[2], "importKey", ["hash"]);
-      if (name === "AES-CBC" || name === "AES-CTR") {
+      if (name === "AES-CBC" || name === "AES-CTR" || name === "AES-GCM" || name === "AES-KW") {
         if (properties2.has("hash")) fail3(args[2], `importKey: ${name} takes no hash`);
+        const op = name === "AES-CTR" ? "importAesCtr" : name === "AES-GCM" ? "importAesGcm" : name === "AES-KW" ? "importAesKw" : "importAesCbc";
         return host(
-          name === "AES-CTR" ? "importAesCtr" : "importAesCbc",
+          op,
           [receiver, keyData, lower(args[3], locals, "bool", "extractable"), usageBits(args[4])],
           promise("host<cryptokey>")
         );
@@ -5541,15 +5555,20 @@ function createHost(ctx) {
       if (!typescript_default.isStringLiteralLike(format) || format.text !== "raw") fail3(args[0], "exportKey: only the 'raw' format is supported");
       return host("exportKeyRaw", [receiver, lower(args[1], locals, "host<cryptokey>", "the key")], promise("typed<u8>"));
     }
+    const aesKindIr = (algName) => ({
+      kind: "literal",
+      type: "f64",
+      value: String(algName === "AES-CTR" ? 1 : algName === "AES-GCM" ? 2 : algName === "AES-KW" ? 3 : 0)
+    });
     if (method === "generateKey") {
       if (args.length !== 3) fail3(node, "generateKey takes an algorithm, extractable and usages");
       const { name, properties: properties2 } = literalAlgorithm(args[0], "generateKey", ["length", "hash"]);
-      if (name === "AES-CBC" || name === "AES-CTR") {
+      if (name === "AES-CBC" || name === "AES-CTR" || name === "AES-GCM" || name === "AES-KW") {
         const length = properties2.get("length");
         if (!length) fail3(args[0], `generateKey: ${name} needs a length`);
         return host("generateAesKey", [
           receiver,
-          boolLiteral(name === "AES-CTR"),
+          aesKindIr(name),
           lower(length, locals, "f64", "key length"),
           lower(args[1], locals, "bool", "extractable"),
           usageBits(args[2])
@@ -5623,16 +5642,62 @@ function createHost(ctx) {
       if (args.length !== 5) fail3(node, "deriveKey takes an algorithm, base key, derived key algorithm, extractable and usages");
       const { name, properties: properties2 } = literalAlgorithm(args[0], "deriveKey", ["salt", "iterations", "hash", "info"]);
       const baseKey = lower(args[1], locals, "host<cryptokey>", "the base key");
-      const derived = literalAlgorithm(args[2], "deriveKey derivedKeyType", ["length"]);
-      if (derived.name !== "AES-CBC" && derived.name !== "AES-CTR") {
+      const derived = literalAlgorithm(args[2], "deriveKey derivedKeyType", ["length", "hash"]);
+      const extractable = lower(args[3], locals, "bool", "extractable");
+      const usages = usageBits(args[4]);
+      if (derived.name === "HMAC") {
+        const hmacHashNode = derived.properties.get("hash");
+        if (!hmacHashNode) fail3(args[2], "deriveKey: HMAC needs a hash");
+        const hmacHashProps = literalProperties(hmacHashNode, "deriveKey HMAC hash", ["name"]);
+        const hmacHash = lower(hmacHashProps ? hmacHashProps.get("name") : hmacHashNode, locals, "text", "HMAC hash");
+        const lenIr2 = derived.properties.get("length") ? lower(derived.properties.get("length"), locals, "f64", "HMAC key length") : { kind: "literal", type: "f64", value: "0" };
+        if (name === "PBKDF2") {
+          const saltNode = properties2.get("salt");
+          const iterNode = properties2.get("iterations");
+          const hashNode = properties2.get("hash");
+          if (!saltNode || !iterNode || !hashNode) fail3(args[0], "deriveKey: PBKDF2 needs salt, iterations and hash");
+          const hashProperties = literalProperties(hashNode, "PBKDF2 hash", ["name"]);
+          const hash = hashProperties ? hashProperties.get("name") : hashNode;
+          return host("deriveKeyPbkdf2Hmac", [
+            receiver,
+            lower(saltNode, locals, "bytes", "salt"),
+            lower(iterNode, locals, "f64", "iterations"),
+            lower(hash, locals, "text", "hash"),
+            baseKey,
+            hmacHash,
+            lenIr2,
+            extractable,
+            usages
+          ], promise("host<cryptokey>"));
+        }
+        if (name === "HKDF") {
+          const hashNode = properties2.get("hash");
+          const saltNode = properties2.get("salt");
+          const infoNode = properties2.get("info");
+          if (!hashNode || !saltNode || !infoNode) fail3(args[0], "deriveKey: HKDF needs hash, salt and info");
+          const hashProperties = literalProperties(hashNode, "HKDF hash", ["name"]);
+          const hash = hashProperties ? hashProperties.get("name") : hashNode;
+          return host("deriveKeyHkdfHmac", [
+            receiver,
+            lower(hash, locals, "text", "hash"),
+            lower(saltNode, locals, "bytes", "salt"),
+            lower(infoNode, locals, "bytes", "info"),
+            baseKey,
+            hmacHash,
+            lenIr2,
+            extractable,
+            usages
+          ], promise("host<cryptokey>"));
+        }
+        fail3(args[0], `deriveKey: the ${name} algorithm is not supported by the host layer`);
+      }
+      if (derived.name !== "AES-CBC" && derived.name !== "AES-CTR" && derived.name !== "AES-GCM" && derived.name !== "AES-KW") {
         fail3(args[2], `deriveKey: derived algorithm ${derived.name} is not supported by the host layer`);
       }
       const derivedLen = derived.properties.get("length");
       if (!derivedLen) fail3(args[2], `deriveKey: ${derived.name} needs a length`);
-      const isCtr = boolLiteral(derived.name === "AES-CTR");
+      const kindIr = aesKindIr(derived.name);
       const lenIr = lower(derivedLen, locals, "f64", "derived key length");
-      const extractable = lower(args[3], locals, "bool", "extractable");
-      const usages = usageBits(args[4]);
       if (name === "PBKDF2") {
         const saltNode = properties2.get("salt");
         const iterNode = properties2.get("iterations");
@@ -5646,7 +5711,7 @@ function createHost(ctx) {
           lower(iterNode, locals, "f64", "iterations"),
           lower(hash, locals, "text", "hash"),
           baseKey,
-          isCtr,
+          kindIr,
           lenIr,
           extractable,
           usages
@@ -5665,7 +5730,7 @@ function createHost(ctx) {
           lower(saltNode, locals, "bytes", "salt"),
           lower(infoNode, locals, "bytes", "info"),
           baseKey,
-          isCtr,
+          kindIr,
           lenIr,
           extractable,
           usages
@@ -5673,9 +5738,46 @@ function createHost(ctx) {
       }
       fail3(args[0], `deriveKey: the ${name} algorithm is not supported by the host layer`);
     }
+    if (method === "wrapKey") {
+      if (args.length !== 4) fail3(node, "wrapKey takes a format, a key, a wrapping key and a wrap algorithm");
+      const format = strip3(args[0]);
+      if (!typescript_default.isStringLiteralLike(format) || format.text !== "raw") fail3(args[0], "wrapKey: only the 'raw' format is supported");
+      const key = lower(args[1], locals, "host<cryptokey>", "the key");
+      const wrappingKey = lower(args[2], locals, "host<cryptokey>", "the wrapping key");
+      const { name } = literalAlgorithm(args[3], "wrapKey", []);
+      if (name === "AES-KW") {
+        return host("wrapKeyAesKw", [receiver, key, wrappingKey], promise("typed<u8>"));
+      }
+      fail3(args[3], `wrapKey: the ${name} algorithm is not supported by the host layer`);
+    }
+    if (method === "unwrapKey") {
+      if (args.length !== 7) fail3(node, "unwrapKey takes a format, wrapped key, unwrapping key, unwrap algorithm, unwrapped key algorithm, extractable and usages");
+      const format = strip3(args[0]);
+      if (!typescript_default.isStringLiteralLike(format) || format.text !== "raw") fail3(args[0], "unwrapKey: only the 'raw' format is supported");
+      const wrapped = lower(args[1], locals, "bytes", "the wrapped key");
+      const unwrappingKey = lower(args[2], locals, "host<cryptokey>", "the unwrapping key");
+      const wrapAlg = literalAlgorithm(args[3], "unwrapKey", []);
+      if (wrapAlg.name !== "AES-KW") fail3(args[3], `unwrapKey: the ${wrapAlg.name} algorithm is not supported by the host layer`);
+      const target = literalAlgorithm(args[4], "unwrapKey target", ["hash"]);
+      const extractable = lower(args[5], locals, "bool", "extractable");
+      const usages = usageBits(args[6]);
+      if (target.name === "AES-CBC" || target.name === "AES-CTR" || target.name === "AES-GCM" || target.name === "AES-KW") {
+        if (target.properties.has("hash")) fail3(args[4], `unwrapKey: ${target.name} takes no hash`);
+        return host("unwrapKeyAesKwAes", [receiver, wrapped, unwrappingKey, aesKindIr(target.name), extractable, usages], promise("host<cryptokey>"));
+      }
+      if (target.name === "HMAC") {
+        const hashNode = target.properties.get("hash");
+        if (!hashNode) fail3(args[4], "unwrapKey: HMAC needs a hash");
+        const hashProps = literalProperties(hashNode, "unwrapKey HMAC hash", ["name"]);
+        const hash = hashProps ? hashProps.get("name") : hashNode;
+        if (!hash) fail3(hashNode, "unwrapKey: the hash needs a name");
+        return host("unwrapKeyAesKwHmac", [receiver, wrapped, unwrappingKey, lower(hash, locals, "text", "HMAC hash"), extractable, usages], promise("host<cryptokey>"));
+      }
+      fail3(args[4], `unwrapKey: target algorithm ${target.name} is not supported by the host layer`);
+    }
     if (method === "encrypt" || method === "decrypt") {
       if (args.length !== 3) fail3(node, `${method} takes an algorithm, a key and data`);
-      const { name, properties: properties2 } = literalAlgorithm(args[0], method, ["iv", "counter", "length"]);
+      const { name, properties: properties2 } = literalAlgorithm(args[0], method, ["iv", "counter", "length", "additionalData", "tagLength"]);
       if (name === "AES-CBC") {
         if (!properties2.has("iv")) fail3(args[0], `${method}: AES-CBC needs an iv`);
         const iv = lower(properties2.get("iv"), locals, "bytes", "the iv");
@@ -5694,6 +5796,20 @@ function createHost(ctx) {
           receiver,
           counter,
           length,
+          lower(args[1], locals, "host<cryptokey>", "the key"),
+          lower(args[2], locals, "bytes", `${method} data`)
+        ], promise("typed<u8>"));
+      }
+      if (name === "AES-GCM") {
+        if (!properties2.has("iv")) fail3(args[0], `${method}: AES-GCM needs an iv`);
+        const iv = lower(properties2.get("iv"), locals, "bytes", "the iv");
+        const aad = properties2.has("additionalData") ? lower(properties2.get("additionalData"), locals, "bytes", "additionalData") : ctx.coerce({ type: "typed<u8>", ir: { kind: "typednew", type: "typed<u8>", length: { kind: "literal", type: "f64", value: "0" } } }, "bytes", args[0]);
+        const tagLength = properties2.has("tagLength") ? lower(properties2.get("tagLength"), locals, "f64", "tagLength") : { kind: "literal", type: "f64", value: "128" };
+        return host(method === "encrypt" ? "encryptAesGcm" : "decryptAesGcm", [
+          receiver,
+          iv,
+          aad,
+          tagLength,
           lower(args[1], locals, "host<cryptokey>", "the key"),
           lower(args[2], locals, "bytes", `${method} data`)
         ], promise("typed<u8>"));
@@ -6049,6 +6165,21 @@ function createHost(ctx) {
     if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
     if (module === "url") return urlModuleCall(node, name, locals);
     const promised = module === "fs/promises";
+    if (module === "os") {
+      if (args.length) fail3(node, `os.${name} takes no arguments`);
+      const ops = {
+        platform: ["os.platform", "text"],
+        arch: ["os.arch", "text"],
+        endianness: ["os.endianness", "text"],
+        type: ["os.type", "text"],
+        tmpdir: ["os.tmpdir", "text"],
+        homedir: ["os.homedir", "text"],
+        availableParallelism: ["os.availableParallelism", "f64"]
+      };
+      const entry = Object.hasOwn(ops, name) ? ops[name] : void 0;
+      if (!entry) fail3(node, `${name} of node:os is not supported by the host layer`);
+      return host(entry[0], [], entry[1]);
+    }
     if (module !== "fs" && !promised) fail3(node, `${module}.${name} is not supported by the host layer`);
     const base = promised ? {
       readFile: "readFile",
@@ -6059,7 +6190,14 @@ function createHost(ctx) {
       unlink: "unlink",
       rm: "rm",
       rename: "rename",
-      copyFile: "copyFile"
+      copyFile: "copyFile",
+      stat: "stat",
+      lstat: "lstat",
+      realpath: "realpath",
+      mkdtemp: "mkdtemp",
+      rmdir: "rmdir",
+      truncate: "truncate",
+      access: "access"
     }[name] : {
       readFileSync: "readFile",
       writeFileSync: "writeFile",
@@ -6070,7 +6208,14 @@ function createHost(ctx) {
       unlinkSync: "unlink",
       rmSync: "rm",
       renameSync: "rename",
-      copyFileSync: "copyFile"
+      copyFileSync: "copyFile",
+      statSync: "stat",
+      lstatSync: "lstat",
+      realpathSync: "realpath",
+      mkdtempSync: "mkdtemp",
+      rmdirSync: "rmdir",
+      truncateSync: "truncate",
+      accessSync: "access"
     }[name];
     if (!base) fail3(node, `${name} of ${module} is not supported by the host layer`);
     const op = (suffix) => `fs.${suffix}${promised ? "" : "Sync"}`;
@@ -6109,6 +6254,23 @@ function createHost(ctx) {
     if (base === "rename" || base === "copyFile") {
       expect([2], "a source path and a destination path");
       return host(op(base), [path(0), path(1)], promise("void"));
+    }
+    if (base === "stat" || base === "lstat") {
+      expect([1], "a path");
+      return host(op(base), [path()], promise("host<stats>"));
+    }
+    if (base === "realpath" || base === "mkdtemp") {
+      expect([1], "a path");
+      return host(op(base), [path()], promise("text"));
+    }
+    if (base === "rmdir" || base === "access") {
+      expect([1], "a path");
+      return host(op(base), [path()], promise("void"));
+    }
+    if (base === "truncate") {
+      expect([1, 2], "a path and an optional length");
+      const len = args.length === 2 ? lower(args[1], locals, "f64", "truncate length") : { kind: "literal", type: "f64", value: "0" };
+      return host(op("truncate"), [path(), len], promise("void"));
     }
     if (base === "rm") {
       expect([1, 2], "a path and optional { recursive, force }");
@@ -6349,6 +6511,10 @@ function createHost(ctx) {
       const args = node.arguments;
       if (node.questionDotToken || node.expression.questionDotToken) fail3(node, "optional calls of process methods are unsupported");
       if (method === "cwd" && !args.length) return host("process.cwd", [], "text");
+      if (method === "uptime" && !args.length) return host("process.uptime", [], "f64");
+      if (method === "chdir" && args.length === 1 && !typescript_default.isSpreadElement(args[0])) {
+        return host("process.chdir", [lower(args[0], locals, "text", "the directory")], "void");
+      }
       if (method === "exit" && args.length <= 1 && !args.some(typescript_default.isSpreadElement)) {
         const code = args.length ? ctx.expression(strip3(args[0]), locals) : { type: "optionalnumber", ir: { kind: "undefined", type: "optionalnumber" } };
         if (code.type !== "f64" && code.type !== "optionalnumber") fail3(args[0], "process.exit takes a number");
@@ -7246,6 +7412,26 @@ function createHost(ctx) {
     if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "subtle" && interfaceAt(node.expression) === "Crypto") {
       return host("subtle", [lower(node.expression, locals, "host<crypto>", "the crypto object")], "host<subtle>");
     }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === "name" && typescript_default.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken && node.expression.name.text === "algorithm" && interfaceAt(node.expression.expression) === "CryptoKey") {
+      return host("key.algorithmName", [lower(node.expression.expression, locals, "host<cryptokey>", "the key")], "text");
+    }
+    if (typescript_default.isCallExpression(node) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken && node.expression.name.text === "bigint" && typescript_default.isPropertyAccessExpression(node.expression.expression) && !node.expression.expression.questionDotToken && node.expression.expression.name.text === "hrtime" && isProcess(node.expression.expression.expression)) {
+      if (node.arguments.length) fail3(node, "process.hrtime.bigint takes no arguments");
+      return host("process.hrtimeBigint", [], "bigint");
+    }
+    if (typescript_default.isIdentifier(node)) {
+      const osBinding = nodeFunction(node);
+      if (osBinding?.module === "os" && osBinding.name === "EOL") return host("os.eol", [], "text");
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === "EOL" && builtinModule(node.expression)?.replace(/^node:/u, "") === "os") {
+      return host("os.eol", [], "text");
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "Stats") {
+      const prop = node.name.text;
+      if (["size", "mtimeMs", "atimeMs", "ctimeMs", "birthtimeMs"].includes(prop)) {
+        return host(`stats.${prop}`, [lower(node.expression, locals, "host<stats>", "the Stats object")], "f64");
+      }
+    }
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "CryptoKey") {
       const prop = node.name.text;
       if (prop === "type") return host("key.type", [lower(node.expression, locals, "host<cryptokey>", "the key")], "text");
@@ -7307,6 +7493,13 @@ function createHost(ctx) {
     }
     if (owner === "SubtleCrypto") {
       return subtleCall(node, method, lower(target.expression, locals, "host<subtle>", "crypto.subtle"), locals);
+    }
+    if (owner === "Stats") {
+      if (["isFile", "isDirectory", "isSymbolicLink"].includes(method)) {
+        if (node.arguments.length) fail3(node, `Stats.${method} takes no arguments`);
+        return host(`stats.${method}`, [lower(target.expression, locals, "host<stats>", "the Stats object")], "bool");
+      }
+      fail3(node, `Stats.${method} is not supported by the host layer`);
     }
     fail3(node, `${owner}.${method} is not supported by the host layer`);
   }
@@ -7710,11 +7903,22 @@ function createHost(ctx) {
           arity2(1);
           return host("formdata.has", [receiver, text2(0, "the field name")], "bool");
         case "set":
-          arity2(2);
-          return host("formdata.set", [receiver, text2(0, "the field name"), text2(1, "the field value")], "void");
-        case "append":
-          arity2(2);
-          return host("formdata.append", [receiver, text2(0, "the field name"), text2(1, "the field value")], "void");
+        case "append": {
+          if (args.length < 2 || args.length > 3) fail3(node, `FormData.${method} takes 2 or 3 arguments`);
+          const nameIr = text2(0, "the field name");
+          const val = ctx.expression(strip3(args[1]), locals);
+          if (val.type === "host<blob>") {
+            const filename = args.length === 3 && !ctx.isUndefined(strip3(args[2])) ? text2(2, "the filename") : { kind: "textliteral", units: [] };
+            return host(
+              method === "set" ? "formdata.setBlob" : "formdata.appendBlob",
+              [receiver, nameIr, val.ir, filename],
+              "void"
+            );
+          }
+          if (args.length !== 2) fail3(node, `FormData.${method} with a string value takes 2 arguments`);
+          if (val.type !== "text") fail3(args[1], `the field value must be a string or Blob, got ${val.type}`);
+          return host(method === "set" ? "formdata.set" : "formdata.append", [receiver, nameIr, val.ir], "void");
+        }
         case "delete":
           arity2(1);
           return host("formdata.delete", [receiver, text2(0, "the field name")], "void");
@@ -7800,6 +8004,14 @@ function createHost(ctx) {
     const target = node.expression;
     const owner = strip3(target.expression);
     if (target.questionDotToken || !typescript_default.isIdentifier(owner) || owner.text !== "console" || !libraryDeclared(checker.getSymbolAtLocation(owner))) return void 0;
+    if (["count", "countReset", "time", "timeEnd"].includes(target.name.text)) {
+      if (node.arguments.length > 1 || node.arguments.some(typescript_default.isSpreadElement)) {
+        fail3(node, `console.${target.name.text} takes at most one label`);
+      }
+      const label = node.arguments.length === 1 && !ctx.isUndefined(strip3(node.arguments[0])) ? lower(node.arguments[0], locals, "text", "the label") : { kind: "textliteral", units: Array.from("default", (c) => c.charCodeAt(0)) };
+      const fnName = { count: "count", countReset: "count_reset", time: "time", timeEnd: "time_end" }[target.name.text];
+      return [{ kind: "expr", value: { kind: "host", op: "console." + fnName, args: [label] } }];
+    }
     const function_ = Object.hasOwn(CONSOLE, target.name.text) && CONSOLE[target.name.text];
     if (!function_) fail3(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
     const args = [];
@@ -24552,6 +24764,7 @@ function inName(node, statement) {
 var K12 = typescript_default.SyntaxKind;
 var promisedOf = (type) => /^promise<(.*)>$/u.exec(type ?? "")?.[1];
 var ERRORS = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"];
+var ALL_ERRORS = [...ERRORS, "AggregateError"];
 var HOST_GLOBALS2 = /* @__PURE__ */ new Set([
   "Worker",
   "SharedWorker",
@@ -24878,6 +25091,54 @@ function createPromiseLowering(ctx) {
     if (type === "symbol") symbolReason = true;
     return { kind: "primitivereason", value };
   }
+  function errorOptionsCause(optNode, locals) {
+    if (!optNode || ctx.isUndefined(optNode)) return void 0;
+    const obj = ctx.stripParens(optNode);
+    if (!typescript_default.isObjectLiteralExpression(obj)) fail3(optNode, "Error options must be an object literal");
+    let cause;
+    for (const prop of obj.properties) {
+      if (typescript_default.isPropertyAssignment(prop)) {
+        const key = typescript_default.isIdentifier(prop.name) || typescript_default.isStringLiteral(prop.name) ? prop.name.text : void 0;
+        if (key !== "cause") fail3(prop, "only the `cause` Error option is supported");
+        cause = errorValue(prop.initializer, locals, "cause");
+      } else if (typescript_default.isShorthandPropertyAssignment(prop)) {
+        if (prop.name.text !== "cause") fail3(prop, "only the `cause` Error option is supported");
+        cause = errorValue(prop.name, locals, "cause");
+      } else {
+        fail3(prop, "only the `cause` Error option is supported");
+      }
+    }
+    return cause;
+  }
+  function newError(bare, locals) {
+    if (!typescript_default.isNewExpression(bare) || !typescript_default.isIdentifier(bare.expression) || !ALL_ERRORS.includes(bare.expression.text) || !ctx.builtin(bare.expression)) return void 0;
+    const args = bare.arguments ?? [];
+    if (bare.expression.text === "AggregateError") {
+      if (args.length < 1 || args.length > 3) fail3(bare, "AggregateError takes errors, an optional message and optional options");
+      const errsNode = ctx.stripParens(args[0]);
+      let errorsIr;
+      if (typescript_default.isArrayLiteralExpression(errsNode)) {
+        const items = errsNode.elements.map((el) => {
+          if (typescript_default.isSpreadElement(el)) fail3(el, "spread in AggregateError errors is unsupported");
+          return errorValue(el, locals, "throw");
+        });
+        errorsIr = { kind: "arrayliteral", type: "array<error>", items };
+      } else {
+        const lowered = ctx.expression(errsNode, locals);
+        if (lowered.type !== "array<error>") fail3(args[0], "AggregateError errors must be an array of errors");
+        errorsIr = lowered.ir;
+      }
+      const message2 = args.length >= 2 && !ctx.isUndefined(args[1]) ? ctx.expression(args[1], locals) : { type: "text", ir: { kind: "textliteral", units: [] } };
+      if (message2.type !== "text") fail3(args[1], "error message must be a string");
+      const cause2 = args.length >= 3 ? errorOptionsCause(args[2], locals) : void 0;
+      return { kind: "newerror", name: "AggregateError", message: message2.ir, errors: errorsIr, ...cause2 ? { cause: cause2 } : {} };
+    }
+    if (args.length > 2) fail3(bare, "Error constructor takes at most a message and options");
+    const message = args.length >= 1 && !ctx.isUndefined(args[0]) ? ctx.expression(args[0], locals) : { type: "text", ir: { kind: "textliteral", units: [] } };
+    if (message.type !== "text") fail3(args[0], "error message must be a string");
+    const cause = args.length >= 2 ? errorOptionsCause(args[1], locals) : void 0;
+    return { kind: "newerror", name: bare.expression.text, message: message.ir, ...cause ? { cause } : {} };
+  }
   function errorValue(node, locals, operation = "reject") {
     if (!node || ctx.isUndefined(node)) {
       return { kind: "primitivereason", value: { kind: "void" }, null: Boolean(node && ctx.stripParens(node).kind === K12.NullKeyword) };
@@ -24887,13 +25148,8 @@ function createPromiseLowering(ctx) {
     if (forwarded) return forwarded;
     const dom = ctx.domException?.(bare, locals);
     if (dom) return { kind: "newerror", name: dom.name, message: dom.message };
-    if (typescript_default.isNewExpression(bare) && typescript_default.isIdentifier(bare.expression) && ERRORS.includes(bare.expression.text) && ctx.builtin(bare.expression)) {
-      const args = bare.arguments ?? [];
-      if (args.length > 1) fail3(bare, "error options such as `cause` are unsupported");
-      const message = args.length ? ctx.expression(args[0], locals) : { type: "text", ir: { kind: "textliteral", units: [] } };
-      if (message.type !== "text") fail3(args[0], "error message must be a string");
-      return { kind: "newerror", name: bare.expression.text, message: message.ir };
-    }
+    const built = newError(bare, locals);
+    if (built) return built;
     const type = ctx.valueType(ctx.typeAt(bare));
     if (type === "error") return ctx.expression(bare, locals).ir;
     if (["text", "f64", "bool", "bigint", "symbol"].includes(type)) {
@@ -25734,6 +25990,7 @@ function createPromiseLowering(ctx) {
     statement,
     isPromiseType,
     errorValue,
+    newError,
     getterResult,
     getterReturn,
     checkGetterRead,
@@ -25839,7 +26096,8 @@ function createDynamic(ctx) {
   function caught(node, locals) {
     node = ctx.stripParens(node);
     while (typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node) || typescript_default.isAsExpression(node) || typescript_default.isNonNullExpression(node) || typescript_default.isParenthesizedExpression(node)) node = node.expression;
-    return typescript_default.isIdentifier(node) && Boolean(locals?.get(checker.getSymbolAtLocation(node))?.caught);
+    const local = typescript_default.isIdentifier(node) && locals?.get(checker.getSymbolAtLocation(node));
+    return Boolean(local?.caught || local?.type === "error");
   }
   const dynamicIn = (node, locals) => ctx.reasonView(node, locals) || isDynamicNode(node) && !caught(node, locals);
   function isDynamicNode(node) {
@@ -31021,7 +31279,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type.flags & F2.ESSymbolLike) return "symbol";
     if (bytes === "Date" && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "date";
     if (bytes === "RegExp" && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "regexp";
-    if (bytes === "Error" && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "error";
+    if (["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError"].includes(bytes) && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "error";
     if (type.flags === F2.Undefined) return "unit";
     if (type.flags === F2.Null) return "nullunit";
     if (type.flags & F2.Object && type.getCallSignatures().length && !type.getConstructSignatures().length && !checker.getPropertiesOfType(type).length && !indexes.length) {
@@ -33771,6 +34029,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const reason = rejectionReason(node.expression, locals);
       if (reason) return { type: "f64", ir: { kind: "errorpart", value: reason, part: "domcode" } };
     }
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "cause" && !primitivePart(node.expression)) {
+      const reason = rejectionReason(node.expression, locals);
+      if (reason) return readReason(node, locals, { kind: "errorpart", value: reason, part: "cause" });
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "errors" && !primitivePart(node.expression)) {
+      const reason = rejectionReason(node.expression, locals);
+      if (reason) return { type: "array<error>", ir: { kind: "errorpart", value: reason, part: "errors" } };
+    }
     if (typescript_default.isPropertyAccessExpression(node) && ["name", "message"].includes(node.name.text) && !primitivePart(node.expression)) {
       const reason = rejectionReason(node.expression, locals);
       if (reason) {
@@ -33800,13 +34066,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isNewExpression(node)) {
       const dom = host.domException(node, locals);
       if (dom) return { type: "error", ir: { kind: "newerror", ...dom } };
-      if (typescript_default.isIdentifier(node.expression) && ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError"].includes(node.expression.text) && builtin(node.expression)) {
-        const args = node.arguments ?? [];
-        if (args.length <= 1) {
-          const message = args.length ? expression(args[0], locals) : { type: "text", ir: { kind: "textliteral", units: [] } };
-          if (message.type === "text") return { type: "error", ir: { kind: "newerror", name: node.expression.text, message: message.ir } };
-        }
-      }
+      const built = promises.newError(node, locals);
+      if (built) return { type: "error", ir: built };
     }
     const recordKeys = typescript_default.isObjectLiteralExpression(node) && fixedKeysArgument(node);
     const dynamicValue = !recordKeys && dynamic.expression(node, locals);
@@ -35211,6 +35472,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           } };
         }
         return { type: yes.type, ir: { kind: "conditional", test: test.ir, yes: yes.ir, no: no.ir } };
+      }
+      if (yes.type === "error" && no.type === "undefined" || yes.type === "undefined" && no.type === "error") {
+        const undef = { kind: "primitivereason", value: { kind: "void" }, null: Boolean((yes.type === "undefined" ? yes : no).null) };
+        return { type: "error", ir: {
+          kind: "conditional",
+          test: test.ir,
+          yes: yes.type === "error" ? yes.ir : undef,
+          no: no.type === "error" ? no.ir : undef
+        } };
       }
       let type = valueType(checker.getTypeAtLocation(node));
       if (!type) {
@@ -36970,6 +37240,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const type2 = `dict<${value2}>`;
       return { type: type2, ir: { kind: "dictfrompairs", type: type2, input: part.ir } };
+    }
+    if (typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && target.name.text === "assign") {
+      if (node.arguments.length < 1 || node.arguments.some(typescript_default.isSpreadElement)) {
+        fail2(node, "Object.assign requires a target and source dictionaries");
+      }
+      const first = stripParens3(node.arguments[0]);
+      if (typescript_default.isObjectLiteralExpression(first) && !first.properties.length) {
+        const expected = valueType(checker.getTypeAtLocation(node));
+        const sourceArgs = node.arguments.slice(1);
+        const sources = sourceArgs.map((arg) => readShared(expression(arg, locals), arg));
+        const dictType = expected && dictOf(expected) ? expected : sources.length && dictOf(sources[0].type) ? sources[0].type : void 0;
+        if (dictType && sources.every((s) => s.type === dictType)) {
+          if (!sources.length) return { type: dictType, ir: { kind: "dictliteral", type: dictType, entries: [] } };
+          const parts = sources.map((s, i) => owned(s, sourceArgs[i]).ir);
+          return { type: dictType, ir: { kind: "dictmerge", type: dictType, parts } };
+        }
+      }
     }
     if (typescript_default.isIdentifier(target.expression) && target.expression.text === "Error" && builtin(target.expression) && target.name.text === "isError") {
       if (node.arguments.length !== 1 || typescript_default.isSpreadElement(node.arguments[0])) {
@@ -42246,7 +42533,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             "difference",
             "symmetricDifference",
             "groupBy",
-            "fromEntries"
+            "fromEntries",
+            "assign"
           ].includes(stripParens3(node.expression).name.text) || stripParens3(node.expression).name.text === "reverse" && fresh(stripParens3(node.expression).expression, false));
           return typescript_default.isArrayLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node) || typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) && (top || typescript_default.isIdentifier(stripParens3(node.expression)) || freshMethod) || freshGroups(typescript_default.isNonNullExpression(node) ? node.expression : node);
         };
@@ -42981,9 +43269,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const local = reasonLocal(node, locals);
     if (local) return { kind: "variable", name: local.name };
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "cause") {
+      const base = rejectionReason(node.expression, locals);
+      if (base) return { kind: "errorpart", value: base, part: "cause" };
+    }
     if (typescript_default.isNewExpression(node)) {
       const dom = host.domException(node, locals);
       if (dom) return { kind: "newerror", ...dom };
+      const built = promises.newError(node, locals);
+      if (built) return built;
     }
     if (!typescript_default.isPropertyAccessExpression(node) || node.name.text !== "reason" || q(node) || !libraryResult(typeAt(node.expression), "PromiseRejectedResult")) return void 0;
     const input = expression(node.expression, locals);
@@ -43023,6 +43317,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (op === K16.EqualsEqualsToken || op === K16.ExclamationEqualsToken) return true;
       if (stored && [K16.QuestionQuestionToken, K16.BarBarToken, K16.AmpersandAmpersandToken].includes(op)) return true;
     }
+    if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === child && ["cause", "errors"].includes(parent.name.text)) return false;
     if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === child) return true;
     if (typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K16.InKeyword && parent.right === child) return true;
     return typescript_default.isCallExpression(parent) && typescript_default.isPropertyAccessExpression(parent.expression) && typescript_default.isIdentifier(parent.expression.expression) && ["Array", "Object", "JSON"].includes(parent.expression.expression.text) && builtin(parent.expression.expression);
@@ -45767,7 +46062,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: "bool", ir: { kind: "errorpart", value: reason, part: "iserror" } };
     }
     if (reason) {
-      const errors = ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "DOMException"];
+      const errors = ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError", "DOMException"];
       if (typescript_default.isIdentifier(right) && errors.includes(right.text) && builtin(right)) {
         return { type: "bool", ir: withReason(reason, (name) => ({ kind: "caughtis", name, builtin: right.text })) };
       }

@@ -187,6 +187,8 @@ pub mod __tsr_host_crypto {
     enum Algorithm {
         AesCbc,
         AesCtr,
+        AesGcm,
+        AesKw,
         Hmac(Hash),
         Pbkdf2,
         Hkdf,
@@ -212,6 +214,19 @@ pub mod __tsr_host_crypto {
 
     pub fn key_type(_key: CryptoKey) -> Vec<u16> {
         "secret".encode_utf16().collect()
+    }
+
+    pub fn key_algorithm_name(key: CryptoKey) -> Vec<u16> {
+        let name = match key.0.algorithm {
+            Algorithm::AesCbc => "AES-CBC",
+            Algorithm::AesCtr => "AES-CTR",
+            Algorithm::AesGcm => "AES-GCM",
+            Algorithm::AesKw => "AES-KW",
+            Algorithm::Hmac(_) => "HMAC",
+            Algorithm::Pbkdf2 => "PBKDF2",
+            Algorithm::Hkdf => "HKDF",
+        };
+        name.encode_utf16().collect()
     }
 
     pub fn key_extractable(key: CryptoKey) -> bool {
@@ -261,7 +276,12 @@ pub mod __tsr_host_crypto {
     }
 
     fn import_aes(algorithm: Algorithm, key: &[u8], extractable: bool, usages: u32) -> Promise<CryptoKey> {
-        if usages & !(ENCRYPT | DECRYPT | WRAP_KEY | UNWRAP_KEY) != 0 {
+        let allowed = if algorithm == Algorithm::AesKw {
+            WRAP_KEY | UNWRAP_KEY
+        } else {
+            ENCRYPT | DECRYPT | WRAP_KEY | UNWRAP_KEY
+        };
+        if usages & !allowed != 0 {
             return Promise::rejected(dom_exception(
                 "SyntaxError",
                 "Unsupported key usage for an AES key",
@@ -297,6 +317,26 @@ pub mod __tsr_host_crypto {
         usages: u32,
     ) -> Promise<CryptoKey> {
         import_aes(Algorithm::AesCtr, key, extractable, usages)
+    }
+
+    /// `crypto.subtle.importKey('raw', key, { name: 'AES-GCM' }, extractable, usages)`.
+    pub fn import_aes_gcm(
+        _: Subtle,
+        key: &[u8],
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        import_aes(Algorithm::AesGcm, key, extractable, usages)
+    }
+
+    /// `crypto.subtle.importKey('raw', key, { name: 'AES-KW' }, extractable, usages)`.
+    pub fn import_aes_kw(
+        _: Subtle,
+        key: &[u8],
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        import_aes(Algorithm::AesKw, key, extractable, usages)
     }
 
     /// `crypto.subtle.importKey('raw', key, 'PBKDF2', extractable, usages)`.
@@ -634,6 +674,319 @@ pub mod __tsr_host_crypto {
         aes_ctr_run(key, DECRYPT, counter, length, data)
     }
 
+    fn aes_encrypt_block(secret: &[u8], input: [u8; 16]) -> [u8; 16] {
+        use ::aes::cipher::{BlockEncrypt, KeyInit};
+        let mut block = ::aes::Block::from(input);
+        match secret.len() {
+            16 => ::aes::Aes128::new_from_slice(secret).expect("checked").encrypt_block(&mut block),
+            24 => ::aes::Aes192::new_from_slice(secret).expect("checked").encrypt_block(&mut block),
+            _ => ::aes::Aes256::new_from_slice(secret).expect("checked").encrypt_block(&mut block),
+        }
+        block.into()
+    }
+
+    fn aes_decrypt_block(secret: &[u8], input: [u8; 16]) -> [u8; 16] {
+        use ::aes::cipher::{BlockDecrypt, KeyInit};
+        let mut block = ::aes::Block::from(input);
+        match secret.len() {
+            16 => ::aes::Aes128::new_from_slice(secret).expect("checked").decrypt_block(&mut block),
+            24 => ::aes::Aes192::new_from_slice(secret).expect("checked").decrypt_block(&mut block),
+            _ => ::aes::Aes256::new_from_slice(secret).expect("checked").decrypt_block(&mut block),
+        }
+        block.into()
+    }
+
+    fn gf128_mul(x: u128, y: u128) -> u128 {
+        let mut z: u128 = 0;
+        let mut v: u128 = y;
+        for i in 0..128 {
+            if (x >> (127 - i)) & 1 != 0 {
+                z ^= v;
+            }
+            let lsb = v & 1;
+            v >>= 1;
+            if lsb != 0 {
+                v ^= 0xe100_0000_0000_0000_0000_0000_0000_0000_u128;
+            }
+        }
+        z
+    }
+
+    fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        let mut y: u128 = 0;
+        let feed = |y: &mut u128, data: &[u8]| {
+            for chunk in data.chunks(16) {
+                let mut block = [0u8; 16];
+                block[..chunk.len()].copy_from_slice(chunk);
+                *y = gf128_mul(*y ^ u128::from_be_bytes(block), h);
+            }
+        };
+        feed(&mut y, aad);
+        feed(&mut y, ct);
+        let mut len_block = [0u8; 16];
+        len_block[..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
+        len_block[8..].copy_from_slice(&((ct.len() as u64).wrapping_mul(8)).to_be_bytes());
+        y = gf128_mul(y ^ u128::from_be_bytes(len_block), h);
+        y.to_be_bytes()
+    }
+
+    fn inc32(block: &mut [u8; 16]) {
+        let ctr = u32::from_be_bytes([block[12], block[13], block[14], block[15]]).wrapping_add(1);
+        block[12..16].copy_from_slice(&ctr.to_be_bytes());
+    }
+
+    fn gctr(secret: &[u8], mut cb: [u8; 16], data: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        for chunk in out.chunks_mut(16) {
+            let ks = aes_encrypt_block(secret, cb);
+            for (b, k) in chunk.iter_mut().zip(ks.iter()) {
+                *b ^= *k;
+            }
+            inc32(&mut cb);
+        }
+        out
+    }
+
+    fn check_gcm_tag_len(tag_length: f64) -> Result<usize, Error> {
+        if !tag_length.is_finite() || tag_length.fract() != 0.0 {
+            return Err(dom_exception(
+                "OperationError",
+                &::std::format!("{tag_length} is not a valid AES-GCM tag length"),
+            ));
+        }
+        let bits = tag_length as u32;
+        if matches!(bits, 32 | 64 | 96 | 104 | 112 | 120 | 128) {
+            Ok((bits / 8) as usize)
+        } else {
+            Err(dom_exception(
+                "OperationError",
+                &::std::format!("{bits} is not a valid AES-GCM tag length"),
+            ))
+        }
+    }
+
+    fn gcm_j0(h: u128, iv: &[u8]) -> [u8; 16] {
+        if iv.len() == 12 {
+            let mut j0 = [0u8; 16];
+            j0[..12].copy_from_slice(iv);
+            j0[15] = 1;
+            j0
+        } else {
+            ghash(h, &[], iv)
+        }
+    }
+
+    /// `crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData?, tagLength? }, key, data)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encrypt_aes_gcm(
+        _: Subtle,
+        iv: &[u8],
+        aad: &[u8],
+        tag_length: f64,
+        key: CryptoKey,
+        data: &[u8],
+    ) -> Promise<Vec<u8>> {
+        let tag_bytes = match check_gcm_tag_len(tag_length) {
+            Ok(n) => n,
+            Err(e) => return Promise::rejected(e),
+        };
+        if iv.is_empty() {
+            return Promise::rejected(operation_failed());
+        }
+        if key.0.algorithm != Algorithm::AesGcm || key.0.usages & ENCRYPT == 0 {
+            return rejected_later(dom_exception(
+                "InvalidAccessError",
+                "The requested operation is not valid for the provided key",
+            ));
+        }
+        let h = u128::from_be_bytes(aes_encrypt_block(&key.0.secret, [0u8; 16]));
+        let j0 = gcm_j0(h, iv);
+        let mut cb = j0;
+        inc32(&mut cb);
+        let mut ct = gctr(&key.0.secret, cb, data);
+        let s = ghash(h, aad, &ct);
+        let full_tag = gctr(&key.0.secret, j0, &s);
+        ct.extend_from_slice(&full_tag[..tag_bytes]);
+        host_ready(Ok(ct))
+    }
+
+    /// `crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData?, tagLength? }, key, data)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt_aes_gcm(
+        _: Subtle,
+        iv: &[u8],
+        aad: &[u8],
+        tag_length: f64,
+        key: CryptoKey,
+        data: &[u8],
+    ) -> Promise<Vec<u8>> {
+        let tag_bytes = match check_gcm_tag_len(tag_length) {
+            Ok(n) => n,
+            Err(e) => return Promise::rejected(e),
+        };
+        if iv.is_empty() {
+            return Promise::rejected(operation_failed());
+        }
+        if key.0.algorithm != Algorithm::AesGcm || key.0.usages & DECRYPT == 0 {
+            return rejected_later(dom_exception(
+                "InvalidAccessError",
+                "The requested operation is not valid for the provided key",
+            ));
+        }
+        if data.len() < tag_bytes {
+            return host_ready(Err(operation_failed()));
+        }
+        let (ct, tag) = data.split_at(data.len() - tag_bytes);
+        let h = u128::from_be_bytes(aes_encrypt_block(&key.0.secret, [0u8; 16]));
+        let j0 = gcm_j0(h, iv);
+        let s = ghash(h, aad, ct);
+        let full_tag = gctr(&key.0.secret, j0, &s);
+        let diff = full_tag[..tag_bytes]
+            .iter()
+            .zip(tag.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if diff != 0 {
+            return host_ready(Err(operation_failed()));
+        }
+        let mut cb = j0;
+        inc32(&mut cb);
+        host_ready(Ok(gctr(&key.0.secret, cb, ct)))
+    }
+
+    fn aes_kw_wrap_bytes(kek: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        if plaintext.len() < 16 || !plaintext.len().is_multiple_of(8) {
+            return Err(operation_failed());
+        }
+        let n = plaintext.len() / 8;
+        let mut a = 0xA6A6_A6A6_A6A6_A6A6_u64.to_be_bytes();
+        let mut r: Vec<[u8; 8]> = plaintext.as_chunks::<8>().0.to_vec();
+        for j in 0..6u64 {
+            for (idx, ri) in r.iter_mut().enumerate() {
+                let mut block = [0u8; 16];
+                block[..8].copy_from_slice(&a);
+                block[8..].copy_from_slice(ri);
+                let b = aes_encrypt_block(kek, block);
+                let t = (n as u64) * j + (idx as u64) + 1;
+                let msb = u64::from_be_bytes(b[..8].try_into().expect("8 bytes")) ^ t;
+                a = msb.to_be_bytes();
+                ri.copy_from_slice(&b[8..]);
+            }
+        }
+        let mut out = Vec::with_capacity(8 + plaintext.len());
+        out.extend_from_slice(&a);
+        for ri in r {
+            out.extend_from_slice(&ri);
+        }
+        Ok(out)
+    }
+
+    fn aes_kw_unwrap_bytes(kek: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
+        if ciphertext.len() < 24 || !ciphertext.len().is_multiple_of(8) {
+            return Err(operation_failed());
+        }
+        let n = ciphertext.len() / 8 - 1;
+        let mut a: [u8; 8] = ciphertext[..8].try_into().expect("8 bytes");
+        let mut r: Vec<[u8; 8]> = ciphertext[8..].as_chunks::<8>().0.to_vec();
+        for j in (0..6u64).rev() {
+            for idx in (0..n).rev() {
+                let t = (n as u64) * j + (idx as u64) + 1;
+                let mut block = [0u8; 16];
+                let a_xor = u64::from_be_bytes(a) ^ t;
+                block[..8].copy_from_slice(&a_xor.to_be_bytes());
+                block[8..].copy_from_slice(&r[idx]);
+                let b = aes_decrypt_block(kek, block);
+                a.copy_from_slice(&b[..8]);
+                r[idx].copy_from_slice(&b[8..]);
+            }
+        }
+        let expected = 0xA6A6_A6A6_A6A6_A6A6_u64.to_be_bytes();
+        let diff = a.iter().zip(expected.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+        if diff != 0 {
+            return Err(operation_failed());
+        }
+        let mut out = Vec::with_capacity(n * 8);
+        for ri in r {
+            out.extend_from_slice(&ri);
+        }
+        Ok(out)
+    }
+
+    /// `crypto.subtle.wrapKey('raw', key, wrappingKey, 'AES-KW')`.
+    pub fn wrap_key_aes_kw(_: Subtle, key: CryptoKey, wrapping_key: CryptoKey) -> Promise<Vec<u8>> {
+        if !key.0.extractable {
+            return Promise::rejected(dom_exception(
+                "InvalidAccessException",
+                "key is not extractable",
+            ));
+        }
+        if matches!(key.0.algorithm, Algorithm::Pbkdf2 | Algorithm::Hkdf) {
+            return Promise::rejected(dom_exception(
+                "NotSupportedError",
+                "Unable to export a KDF key",
+            ));
+        }
+        if wrapping_key.0.algorithm != Algorithm::AesKw || wrapping_key.0.usages & WRAP_KEY == 0 {
+            return rejected_later(dom_exception(
+                "InvalidAccessError",
+                "The requested operation is not valid for the provided key",
+            ));
+        }
+        host_ready(aes_kw_wrap_bytes(&wrapping_key.0.secret, &key.0.secret))
+    }
+
+    fn aes_alg_from_kind(kind: f64) -> Algorithm {
+        match kind as u32 {
+            1 => Algorithm::AesCtr,
+            2 => Algorithm::AesGcm,
+            3 => Algorithm::AesKw,
+            _ => Algorithm::AesCbc,
+        }
+    }
+
+    /// `crypto.subtle.unwrapKey('raw', wrapped, unwrappingKey, 'AES-KW', targetAlg, extractable, usages)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unwrap_key_aes_kw_aes(
+        _: Subtle,
+        wrapped: &[u8],
+        unwrapping_key: CryptoKey,
+        alg_kind: f64,
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        if unwrapping_key.0.algorithm != Algorithm::AesKw || unwrapping_key.0.usages & UNWRAP_KEY == 0 {
+            return rejected_later(dom_exception(
+                "InvalidAccessError",
+                "The requested operation is not valid for the provided key",
+            ));
+        }
+        match aes_kw_unwrap_bytes(&unwrapping_key.0.secret, wrapped) {
+            Ok(raw) => import_aes(aes_alg_from_kind(alg_kind), &raw, extractable, usages),
+            Err(e) => host_ready(Err(e)),
+        }
+    }
+
+    /// `crypto.subtle.unwrapKey('raw', wrapped, unwrappingKey, 'AES-KW', { name: 'HMAC', hash }, extractable, usages)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unwrap_key_aes_kw_hmac(
+        subtle: Subtle,
+        wrapped: &[u8],
+        unwrapping_key: CryptoKey,
+        hash: &[u16],
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        if unwrapping_key.0.algorithm != Algorithm::AesKw || unwrapping_key.0.usages & UNWRAP_KEY == 0 {
+            return rejected_later(dom_exception(
+                "InvalidAccessError",
+                "The requested operation is not valid for the provided key",
+            ));
+        }
+        match aes_kw_unwrap_bytes(&unwrapping_key.0.secret, wrapped) {
+            Ok(raw) => import_hmac(subtle, &raw, hash, extractable, usages),
+            Err(e) => host_ready(Err(e)),
+        }
+    }
+
     fn hash_len(hash: Hash) -> usize {
         match hash {
             Hash::Sha1 => 20,
@@ -756,7 +1109,7 @@ pub mod __tsr_host_crypto {
         host_ready(hkdf_bytes(hash, &key.0.secret, salt, info, out_len))
     }
 
-    /// `crypto.subtle.deriveKey({ name: 'PBKDF2', ... }, baseKey, { name: 'AES-CBC'|'AES-CTR', length }, extractable, usages)`.
+    /// `crypto.subtle.deriveKey({ name: 'PBKDF2', ... }, baseKey, { name: 'AES-*', length }, extractable, usages)`.
     #[allow(clippy::too_many_arguments)]
     pub fn derive_key_pbkdf2_aes(
         _: Subtle,
@@ -764,7 +1117,7 @@ pub mod __tsr_host_crypto {
         iterations: f64,
         hash: &[u16],
         key: CryptoKey,
-        is_ctr: bool,
+        alg_kind: f64,
         length: f64,
         extractable: bool,
         usages: u32,
@@ -783,10 +1136,10 @@ pub mod __tsr_host_crypto {
             return rejected_later(dom_exception("InvalidAccessError", "The requested operation is not valid for the provided key"));
         }
         let derived = pbkdf2_bytes(hash, &key.0.secret, salt, iterations as u32, out_len);
-        import_aes(if is_ctr { Algorithm::AesCtr } else { Algorithm::AesCbc }, &derived, extractable, usages)
+        import_aes(aes_alg_from_kind(alg_kind), &derived, extractable, usages)
     }
 
-    /// `crypto.subtle.deriveKey({ name: 'HKDF', ... }, baseKey, { name: 'AES-CBC'|'AES-CTR', length }, extractable, usages)`.
+    /// `crypto.subtle.deriveKey({ name: 'HKDF', ... }, baseKey, { name: 'AES-*', length }, extractable, usages)`.
     #[allow(clippy::too_many_arguments)]
     pub fn derive_key_hkdf_aes(
         _: Subtle,
@@ -794,7 +1147,7 @@ pub mod __tsr_host_crypto {
         salt: &[u8],
         info: &[u8],
         key: CryptoKey,
-        is_ctr: bool,
+        alg_kind: f64,
         length: f64,
         extractable: bool,
         usages: u32,
@@ -810,22 +1163,106 @@ pub mod __tsr_host_crypto {
             return rejected_later(dom_exception("InvalidAccessError", "The requested operation is not valid for the provided key"));
         }
         match hkdf_bytes(hash, &key.0.secret, salt, info, out_len) {
-            Ok(derived) => import_aes(if is_ctr { Algorithm::AesCtr } else { Algorithm::AesCbc }, &derived, extractable, usages),
+            Ok(derived) => import_aes(aes_alg_from_kind(alg_kind), &derived, extractable, usages),
+            Err(e) => Promise::rejected(e),
+        }
+    }
+
+    fn hmac_derived_byte_len(hash: Hash, length: f64) -> Result<usize, Error> {
+        if length == 0.0 {
+            Ok(match hash {
+                Hash::Sha1 | Hash::Sha256 => 64,
+                Hash::Sha384 | Hash::Sha512 => 128,
+            })
+        } else {
+            check_kdf_length(length)
+        }
+    }
+
+    /// `crypto.subtle.deriveKey({ name: 'PBKDF2', ... }, baseKey, { name: 'HMAC', hash, length? }, extractable, usages)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_key_pbkdf2_hmac(
+        subtle: Subtle,
+        salt: &[u8],
+        iterations: f64,
+        kdf_hash: &[u16],
+        key: CryptoKey,
+        hmac_hash: &[u16],
+        length: f64,
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        let Some(kdf_h) = hash_named(kdf_hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        let Some(hmac_h) = hash_named(hmac_hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        if !iterations.is_finite() || iterations < 1.0 || iterations.fract() != 0.0 {
+            return Promise::rejected(dom_exception("NotSupportedError", "iterations must be a positive integer"));
+        }
+        let out_len = match hmac_derived_byte_len(hmac_h, length) {
+            Ok(n) if n > 0 => n,
+            Ok(_) => return Promise::rejected(dom_exception("OperationError", "HMAC key length must be a positive integer")),
+            Err(e) => return Promise::rejected(e),
+        };
+        if key.0.algorithm != Algorithm::Pbkdf2 || key.0.usages & DERIVE_KEY == 0 {
+            return rejected_later(dom_exception("InvalidAccessError", "The requested operation is not valid for the provided key"));
+        }
+        let derived = pbkdf2_bytes(kdf_h, &key.0.secret, salt, iterations as u32, out_len);
+        import_hmac(subtle, &derived, hmac_hash, extractable, usages)
+    }
+
+    /// `crypto.subtle.deriveKey({ name: 'HKDF', ... }, baseKey, { name: 'HMAC', hash, length? }, extractable, usages)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_key_hkdf_hmac(
+        subtle: Subtle,
+        kdf_hash: &[u16],
+        salt: &[u8],
+        info: &[u8],
+        key: CryptoKey,
+        hmac_hash: &[u16],
+        length: f64,
+        extractable: bool,
+        usages: u32,
+    ) -> Promise<CryptoKey> {
+        let Some(kdf_h) = hash_named(kdf_hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        let Some(hmac_h) = hash_named(hmac_hash) else {
+            return Promise::rejected(unrecognized());
+        };
+        let out_len = match hmac_derived_byte_len(hmac_h, length) {
+            Ok(n) if n > 0 => n,
+            Ok(_) => return Promise::rejected(dom_exception("OperationError", "HMAC key length must be a positive integer")),
+            Err(e) => return Promise::rejected(e),
+        };
+        if key.0.algorithm != Algorithm::Hkdf || key.0.usages & DERIVE_KEY == 0 {
+            return rejected_later(dom_exception("InvalidAccessError", "The requested operation is not valid for the provided key"));
+        }
+        match hkdf_bytes(kdf_h, &key.0.secret, salt, info, out_len) {
+            Ok(derived) => import_hmac(subtle, &derived, hmac_hash, extractable, usages),
             Err(e) => Promise::rejected(e),
         }
     }
     // @end-helper
 
     // @helper host_subtle_gen
-    /// `crypto.subtle.generateKey({ name: 'AES-CBC' | 'AES-CTR', length }, extractable, usages)`.
+    /// `crypto.subtle.generateKey({ name: 'AES-CBC' | 'AES-CTR' | 'AES-GCM' | 'AES-KW', length }, extractable, usages)`.
     pub fn generate_aes_key(
         _: Subtle,
-        is_ctr: bool,
+        alg_kind: f64,
         length: f64,
         extractable: bool,
         usages: u32,
     ) -> Promise<CryptoKey> {
-        if usages & !(ENCRYPT | DECRYPT | WRAP_KEY | UNWRAP_KEY) != 0 {
+        let alg = aes_alg_from_kind(alg_kind);
+        let allowed = if alg == Algorithm::AesKw {
+            WRAP_KEY | UNWRAP_KEY
+        } else {
+            ENCRYPT | DECRYPT | WRAP_KEY | UNWRAP_KEY
+        };
+        if usages & !allowed != 0 {
             return Promise::rejected(dom_exception(
                 "SyntaxError",
                 "Unsupported key usage for an AES key",
@@ -850,7 +1287,6 @@ pub mod __tsr_host_crypto {
         };
         let mut secret = ::std::vec![0u8; byte_len];
         ::getrandom::fill(&mut secret).expect("the operating system provides random bytes");
-        let alg = if is_ctr { Algorithm::AesCtr } else { Algorithm::AesCbc };
         host_ready(Ok(secret_key(alg, &secret, extractable, usages)))
     }
 

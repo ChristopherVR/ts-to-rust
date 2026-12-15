@@ -121,6 +121,9 @@ interface NodeProcess {
   readonly platform: 'aix' | 'android' | 'darwin' | 'freebsd' | 'linux' | 'openbsd' | 'sunos' | 'win32';
   readonly arch: string;
   readonly pid: number;
+  uptime(): number;
+  chdir(directory: string): void;
+  readonly hrtime: { bigint(): bigint };
   readonly version: string;
   /** Node.js's `process.versions`, read by name. */
   readonly versions: { readonly [name in 'node' | 'acorn' | 'ada' | 'amaro' | 'ares' | 'brotli' | 'cldr' | 'icu' | 'llhttp'
@@ -135,6 +138,7 @@ interface NodeProcess {
   getBuiltinModule(id: 'node:path/posix' | 'path/posix'): typeof import('node:path').posix;
   getBuiltinModule(id: 'node:path/win32' | 'path/win32'): typeof import('node:path').win32;
   getBuiltinModule(id: 'node:url' | 'url'): typeof import('node:url');
+  getBuiltinModule(id: 'node:os' | 'os'): typeof import('node:os');
   getBuiltinModule(id: string): unknown;
   /** Runs the callback when the current job ends, before promise jobs (see docs/language/async.md). */
   nextTick<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, ...args: Args): void;
@@ -161,6 +165,16 @@ declare function setTimeout<Args extends unknown[]>(callback: (...args: NoInfer<
 declare function setInterval<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): NodeTimeoutHandle;
 
 declare module 'node:fs' {
+  export interface Stats {
+    isFile(): boolean;
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+    readonly size: number;
+    readonly mtimeMs: number;
+    readonly atimeMs: number;
+    readonly ctimeMs: number;
+    readonly birthtimeMs: number;
+  }
   /** The file's bytes. */
   export function readFileSync(path: string | URL): Uint8Array<ArrayBuffer>;
   /** The file's text, decoded as UTF-8 (with U+FFFD for malformed bytes) or Latin-1. */
@@ -177,6 +191,13 @@ declare module 'node:fs' {
   export function rmSync(path: string | URL, options?: { recursive?: boolean; force?: boolean }): void;
   export function renameSync(oldPath: string | URL, newPath: string | URL): void;
   export function copyFileSync(src: string | URL, dest: string | URL): void;
+  export function statSync(path: string | URL): Stats;
+  export function lstatSync(path: string | URL): Stats;
+  export function realpathSync(path: string | URL): string;
+  export function mkdtempSync(prefix: string): string;
+  export function rmdirSync(path: string | URL): void;
+  export function truncateSync(path: string | URL, len?: number): void;
+  export function accessSync(path: string | URL): void;
 }
 
 declare module 'fs' {
@@ -195,6 +216,13 @@ declare module 'node:fs/promises' {
   export function rm(path: string | URL, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
   export function rename(oldPath: string | URL, newPath: string | URL): Promise<void>;
   export function copyFile(src: string | URL, dest: string | URL): Promise<void>;
+  export function stat(path: string | URL): Promise<import('node:fs').Stats>;
+  export function lstat(path: string | URL): Promise<import('node:fs').Stats>;
+  export function realpath(path: string | URL): Promise<string>;
+  export function mkdtemp(prefix: string): Promise<string>;
+  export function rmdir(path: string | URL): Promise<void>;
+  export function truncate(path: string | URL, len?: number): Promise<void>;
+  export function access(path: string | URL): Promise<void>;
 }
 
 declare module 'fs/promises' {
@@ -374,6 +402,21 @@ declare module 'node:url' {
 
 declare module 'url' {
   export * from 'node:url';
+}
+
+declare module 'node:os' {
+  export function platform(): 'aix' | 'android' | 'darwin' | 'freebsd' | 'linux' | 'openbsd' | 'sunos' | 'win32';
+  export function arch(): string;
+  export const EOL: '\r\n' | '\n';
+  export function endianness(): 'BE' | 'LE';
+  export function type(): string;
+  export function tmpdir(): string;
+  export function homedir(): string;
+  export function availableParallelism(): number;
+}
+
+declare module 'os' {
+  export * from 'node:os';
 }
 
 interface ImportMeta {

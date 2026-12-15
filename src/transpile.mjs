@@ -1811,7 +1811,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (bytes === 'Date' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'date';
     // A RegExp is an object with identity and a mutable lastIndex: a shared handle.
     if (bytes === 'RegExp' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'regexp';
-    if (bytes === 'Error' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'error';
+    if (['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError'].includes(bytes)
+        && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'error';
     // Always `undefined` (a parameter only ever given `undefined`): Rust's `()`.
     if (type.flags === F.Undefined) return 'unit';
     // Always `null` (a field only ever holding `null`): also `()`, read as `null`.
@@ -5019,6 +5020,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const reason = rejectionReason(node.expression, locals);
       if (reason) return { type: 'f64', ir: { kind: 'errorpart', value: reason, part: 'domcode' } };
     }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && !primitivePart(node.expression)) {
+      const reason = rejectionReason(node.expression, locals);
+      if (reason) return readReason(node, locals, { kind: 'errorpart', value: reason, part: 'cause' });
+    }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'errors' && !primitivePart(node.expression)) {
+      const reason = rejectionReason(node.expression, locals);
+      if (reason) return { type: 'array<error>', ir: { kind: 'errorpart', value: reason, part: 'errors' } };
+    }
     if (ts.isPropertyAccessExpression(node) && ['name', 'message'].includes(node.name.text)
         && !primitivePart(node.expression)) {
       const reason = rejectionReason(node.expression, locals);
@@ -5050,15 +5059,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isNewExpression(node)) {
       const dom = host.domException(node, locals);
       if (dom) return { type: 'error', ir: { kind: 'newerror', ...dom } };
-      if (ts.isIdentifier(node.expression)
-          && ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError'].includes(node.expression.text)
-          && builtin(node.expression)) {
-        const args = node.arguments ?? [];
-        if (args.length <= 1) {
-          const message = args.length ? expression(args[0], locals) : { type: 'text', ir: { kind: 'textliteral', units: [] } };
-          if (message.type === 'text') return { type: 'error', ir: { kind: 'newerror', name: node.expression.text, message: message.ir } };
-        }
-      }
+      const built = promises.newError(node, locals);
+      if (built) return { type: 'error', ir: built };
     }
     // Object key enumeration accepts `object`, which normally asks for a dynamic literal.
     // A literal with fixed symbol keys needs its concrete record representation.
@@ -6619,6 +6621,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             yes: coerce(yes, owned, node.whenTrue), no: coerce(no, owned, node.whenFalse) } };
         }
         return { type: yes.type, ir: { kind: 'conditional', test: test.ir, yes: yes.ir, no: no.ir } };
+      }
+      if ((yes.type === 'error' && no.type === 'undefined') || (yes.type === 'undefined' && no.type === 'error')) {
+        const undef = { kind: 'primitivereason', value: { kind: 'void' }, null: Boolean((yes.type === 'undefined' ? yes : no).null) };
+        return { type: 'error', ir: { kind: 'conditional', test: test.ir,
+          yes: yes.type === 'error' ? yes.ir : undef, no: no.type === 'error' ? no.ir : undef } };
       }
       let type = valueType(checker.getTypeAtLocation(node));
       if (!type) {
@@ -8589,6 +8596,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const type = `dict<${value}>`;
       return { type, ir: { kind: 'dictfrompairs', type, input: part.ir } };
+    }
+    if (ts.isIdentifier(target.expression) && target.expression.text === 'Object' && builtin(target.expression)
+        && target.name.text === 'assign') {
+      if (node.arguments.length < 1 || node.arguments.some(ts.isSpreadElement)) {
+        fail(node, 'Object.assign requires a target and source dictionaries');
+      }
+      const first = stripParens(node.arguments[0]);
+      if (ts.isObjectLiteralExpression(first) && !first.properties.length) {
+        const expected = valueType(checker.getTypeAtLocation(node));
+        const sourceArgs = node.arguments.slice(1);
+        const sources = sourceArgs.map(arg => readShared(expression(arg, locals), arg));
+        const dictType = expected && dictOf(expected) ? expected
+          : sources.length && dictOf(sources[0].type) ? sources[0].type : undefined;
+        if (dictType && sources.every(s => s.type === dictType)) {
+          if (!sources.length) return { type: dictType, ir: { kind: 'dictliteral', type: dictType, entries: [] } };
+          const parts = sources.map((s, i) => owned(s, sourceArgs[i]).ir);
+          return { type: dictType, ir: { kind: 'dictmerge', type: dictType, parts } };
+        }
+      }
     }
     if (ts.isIdentifier(target.expression) && target.expression.text === 'Error' && builtin(target.expression)
         && target.name.text === 'isError') {
@@ -14415,7 +14441,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               ['match', 'split'].includes(stripParens(node.expression).name.text)
                 && safeValueType(typeAt(stripParens(node.expression).expression)) === 'text'
               || ['map', 'filter', 'flat', 'slice', 'concat', 'flatMap', 'toReversed', 'toSorted', 'toSpliced', 'with',
-                'union', 'intersection', 'difference', 'symmetricDifference', 'groupBy', 'fromEntries'].includes(stripParens(node.expression).name.text)
+                'union', 'intersection', 'difference', 'symmetricDifference', 'groupBy', 'fromEntries', 'assign'].includes(stripParens(node.expression).name.text)
               || stripParens(node.expression).name.text === 'reverse' && fresh(stripParens(node.expression).expression, false)
             );
           return ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isNewExpression(node)
@@ -15262,9 +15288,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const local = reasonLocal(node, locals);
     if (local) return { kind: 'variable', name: local.name };
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause') {
+      const base = rejectionReason(node.expression, locals);
+      if (base) return { kind: 'errorpart', value: base, part: 'cause' };
+    }
     if (ts.isNewExpression(node)) {
       const dom = host.domException(node, locals);
       if (dom) return { kind: 'newerror', ...dom };
+      const built = promises.newError(node, locals);
+      if (built) return built;
     }
     if (!ts.isPropertyAccessExpression(node) || node.name.text !== 'reason' || q(node)
         || !libraryResult(typeAt(node.expression), 'PromiseRejectedResult')) return undefined;
@@ -15315,6 +15347,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (op === K.EqualsEqualsToken || op === K.ExclamationEqualsToken) return true;
       if (stored && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken].includes(op)) return true;
     }
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === child
+        && ['cause', 'errors'].includes(parent.name.text)) return false;
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === child) return true;
     if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InKeyword && parent.right === child) return true;
     return ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)
@@ -18183,7 +18217,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'bool', ir: { kind: 'errorpart', value: reason, part: 'iserror' } };
     }
     if (reason) {
-      const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'DOMException'];
+      const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError', 'DOMException'];
       if (ts.isIdentifier(right) && errors.includes(right.text) && builtin(right)) {
         return { type: 'bool', ir: withReason(reason, name => ({ kind: 'caughtis', name, builtin: right.text })) };
       }

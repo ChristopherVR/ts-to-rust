@@ -81,6 +81,44 @@ pub mod __tsr_host_process {
         f64::from(::std::process::id())
     }
 
+    static START: ::std::sync::OnceLock<::std::time::Instant> = ::std::sync::OnceLock::new();
+
+    fn start_instant() -> ::std::time::Instant {
+        *START.get_or_init(::std::time::Instant::now)
+    }
+
+    /// `process.uptime()`: seconds since the process started measuring uptime.
+    pub fn uptime() -> f64 {
+        start_instant().elapsed().as_secs_f64()
+    }
+
+    /// `process.chdir(directory)`.
+    pub fn chdir(directory: &[u16]) -> Result<(), super::__tsr_error::Error> {
+        let path = ::std::string::String::from_utf16_lossy(directory);
+        ::std::env::set_current_dir(&path).map_err(|error| {
+            let (code, desc) = match error.kind() {
+                ::std::io::ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
+                ::std::io::ErrorKind::NotADirectory => ("ENOTDIR", "not a directory"),
+                ::std::io::ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
+                _ => ("ENOENT", "no such file or directory"),
+            };
+            super::__tsr_error::Error::new(
+                "Error",
+                ::std::format!("{code}: {desc}, chdir '{path}'")
+                    .encode_utf16()
+                    .collect(),
+            )
+        })
+    }
+
+    // @helper host_process_hrtime
+    /// `process.hrtime.bigint()`: monotonic nanoseconds as a `BigInt`.
+    pub fn hrtime_bigint() -> super::__tsr_bigint::BigInt {
+        let nanos = start_instant().elapsed().as_nanos();
+        super::__tsr_bigint::BigInt::from_u64(nanos as u64)
+    }
+    // @end-helper
+
     /// `process.exitCode`, as Node.js keeps it (a 32-bit integer).
     static EXIT_CODE: ::std::sync::Mutex<Option<i32>> = ::std::sync::Mutex::new(None);
 

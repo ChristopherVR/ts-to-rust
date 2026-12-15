@@ -11,6 +11,7 @@ import ts from 'typescript';
 const K = ts.SyntaxKind;
 const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
 const ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
+const ALL_ERRORS = [...ERRORS, 'AggregateError'];
 // Globals the host platform layer (src/host.mjs) does not provide yet.
 const HOST_GLOBALS = new Set(['Worker', 'SharedWorker', 'DecompressionStream', 'CompressionStream',
   'XMLHttpRequest', 'WebSocket', 'createImageBitmap', 'requestAnimationFrame', 'FileReader',
@@ -409,6 +410,61 @@ export function createPromiseLowering(ctx) {
     return { kind: 'primitivereason', value };
   }
 
+  function errorOptionsCause(optNode, locals) {
+    if (!optNode || ctx.isUndefined(optNode)) return undefined;
+    const obj = ctx.stripParens(optNode);
+    if (!ts.isObjectLiteralExpression(obj)) fail(optNode, 'Error options must be an object literal');
+    let cause;
+    for (const prop of obj.properties) {
+      if (ts.isPropertyAssignment(prop)) {
+        const key = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : undefined;
+        if (key !== 'cause') fail(prop, 'only the `cause` Error option is supported');
+        cause = errorValue(prop.initializer, locals, 'cause');
+      } else if (ts.isShorthandPropertyAssignment(prop)) {
+        if (prop.name.text !== 'cause') fail(prop, 'only the `cause` Error option is supported');
+        cause = errorValue(prop.name, locals, 'cause');
+      } else {
+        fail(prop, 'only the `cause` Error option is supported');
+      }
+    }
+    return cause;
+  }
+
+  function newError(bare, locals) {
+    if (!ts.isNewExpression(bare) || !ts.isIdentifier(bare.expression)
+        || !ALL_ERRORS.includes(bare.expression.text) || !ctx.builtin(bare.expression)) return undefined;
+    const args = bare.arguments ?? [];
+    if (bare.expression.text === 'AggregateError') {
+      if (args.length < 1 || args.length > 3) fail(bare, 'AggregateError takes errors, an optional message and optional options');
+      const errsNode = ctx.stripParens(args[0]);
+      let errorsIr;
+      if (ts.isArrayLiteralExpression(errsNode)) {
+        const items = errsNode.elements.map(el => {
+          if (ts.isSpreadElement(el)) fail(el, 'spread in AggregateError errors is unsupported');
+          return errorValue(el, locals, 'throw');
+        });
+        errorsIr = { kind: 'arrayliteral', type: 'array<error>', items };
+      } else {
+        const lowered = ctx.expression(errsNode, locals);
+        if (lowered.type !== 'array<error>') fail(args[0], 'AggregateError errors must be an array of errors');
+        errorsIr = lowered.ir;
+      }
+      const message = args.length >= 2 && !ctx.isUndefined(args[1])
+        ? ctx.expression(args[1], locals)
+        : { type: 'text', ir: { kind: 'textliteral', units: [] } };
+      if (message.type !== 'text') fail(args[1], 'error message must be a string');
+      const cause = args.length >= 3 ? errorOptionsCause(args[2], locals) : undefined;
+      return { kind: 'newerror', name: 'AggregateError', message: message.ir, errors: errorsIr, ...(cause ? { cause } : {}) };
+    }
+    if (args.length > 2) fail(bare, 'Error constructor takes at most a message and options');
+    const message = args.length >= 1 && !ctx.isUndefined(args[0])
+      ? ctx.expression(args[0], locals)
+      : { type: 'text', ir: { kind: 'textliteral', units: [] } };
+    if (message.type !== 'text') fail(args[0], 'error message must be a string');
+    const cause = args.length >= 2 ? errorOptionsCause(args[1], locals) : undefined;
+    return { kind: 'newerror', name: bare.expression.text, message: message.ir, ...(cause ? { cause } : {}) };
+  }
+
   function errorValue(node, locals, operation = 'reject') {
     if (!node || ctx.isUndefined(node)) {
       return { kind: 'primitivereason', value: { kind: 'void' }, null: Boolean(node && ctx.stripParens(node).kind === K.NullKeyword) };
@@ -418,14 +474,8 @@ export function createPromiseLowering(ctx) {
     if (forwarded) return forwarded;
     const dom = ctx.domException?.(bare, locals);
     if (dom) return { kind: 'newerror', name: dom.name, message: dom.message };
-    if (ts.isNewExpression(bare) && ts.isIdentifier(bare.expression) && ERRORS.includes(bare.expression.text)
-        && ctx.builtin(bare.expression)) {
-      const args = bare.arguments ?? [];
-      if (args.length > 1) fail(bare, 'error options such as `cause` are unsupported');
-      const message = args.length ? ctx.expression(args[0], locals) : { type: 'text', ir: { kind: 'textliteral', units: [] } };
-      if (message.type !== 'text') fail(args[0], 'error message must be a string');
-      return { kind: 'newerror', name: bare.expression.text, message: message.ir };
-    }
+    const built = newError(bare, locals);
+    if (built) return built;
     const type = ctx.valueType(ctx.typeAt(bare));
     if (type === 'error') return ctx.expression(bare, locals).ir;
     if (['text', 'f64', 'bool', 'bigint', 'symbol'].includes(type)) {
@@ -1353,7 +1403,7 @@ export function createPromiseLowering(ctx) {
     return [{ kind: 'return', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, result, [], false)) }];
   }
 
-  return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue,
+  return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue, newError,
     getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, widenHandler, tupleItem,
     defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
 }

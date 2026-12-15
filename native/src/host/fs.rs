@@ -239,6 +239,153 @@ pub mod __tsr_host_fs {
         rename_entry(&path_of(old_path), &path_of(new_path))
     }
 
+    /// `node:fs` `Stats`: metadata snapshot of a file or directory.
+    #[derive(Clone, Debug)]
+    pub struct Stats {
+        pub is_file: bool,
+        pub is_dir: bool,
+        pub is_symlink: bool,
+        pub size: f64,
+        pub mtime_ms: f64,
+        pub atime_ms: f64,
+        pub ctime_ms: f64,
+        pub birthtime_ms: f64,
+    }
+
+    fn system_time_ms(time: ::std::io::Result<::std::time::SystemTime>) -> f64 {
+        match time {
+            Ok(t) => match t.duration_since(::std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_secs_f64() * 1000.0,
+                Err(e) => -(e.duration().as_secs_f64() * 1000.0),
+            },
+            Err(_) => 0.0,
+        }
+    }
+
+    fn stats_from_meta(meta: &::std::fs::Metadata) -> Stats {
+        let mtime_ms = system_time_ms(meta.modified());
+        let atime_ms = system_time_ms(meta.accessed());
+        let birthtime_ms = system_time_ms(meta.created());
+        Stats {
+            is_file: meta.is_file(),
+            is_dir: meta.is_dir(),
+            is_symlink: meta.file_type().is_symlink(),
+            size: meta.len() as f64,
+            mtime_ms,
+            atime_ms,
+            ctime_ms: mtime_ms,
+            birthtime_ms,
+        }
+    }
+
+    fn stat_entry(path: &str, follow: bool) -> Result<Stats, Error> {
+        let meta = if follow {
+            ::std::fs::metadata(path).map_err(|error| io_failure(&error, "stat", path))?
+        } else {
+            ::std::fs::symlink_metadata(path).map_err(|error| io_failure(&error, "lstat", path))?
+        };
+        Ok(stats_from_meta(&meta))
+    }
+
+    fn realpath_entry(path: &str) -> Result<Vec<u16>, Error> {
+        let canon = ::std::fs::canonicalize(path)
+            .map_err(|error| io_failure(&error, "lstat", path))?;
+        let s = canon.to_string_lossy();
+        let trimmed = if cfg!(windows) {
+            s.strip_prefix(r"\\?\").unwrap_or(&s)
+        } else {
+            &s
+        };
+        Ok(trimmed.encode_utf16().collect())
+    }
+
+    fn mkdtemp_entry(prefix: &str) -> Result<Vec<u16>, Error> {
+        use ::std::collections::hash_map::RandomState;
+        use ::std::hash::{BuildHasher, Hasher};
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        for attempt in 0..64u64 {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(attempt);
+            let mut seed = h.finish();
+            let mut candidate = String::from(prefix);
+            for _ in 0..6 {
+                let idx = (seed as usize) % ALPHABET.len();
+                candidate.push(ALPHABET[idx] as char);
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            }
+            match ::std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate.encode_utf16().collect()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_failure(&e, "mkdtemp", &candidate)),
+            }
+        }
+        Err(failure(("EEXIST", "file already exists"), "mkdtemp", Some(prefix)))
+    }
+
+    fn rmdir_entry(path: &str) -> Result<(), Error> {
+        ::std::fs::remove_dir(path).map_err(|error| io_failure(&error, "rmdir", path))
+    }
+
+    fn truncate_entry(path: &str, len: f64) -> Result<(), Error> {
+        let size = if len.is_finite() && len > 0.0 { len as u64 } else { 0 };
+        let file = ::std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| io_failure(&error, "open", path))?;
+        file.set_len(size)
+            .map_err(|error| io_failure(&error, "ftruncate", path))
+    }
+
+    fn access_entry(path: &str) -> Result<(), Error> {
+        ::std::fs::metadata(path)
+            .map(|_| ())
+            .map_err(|error| io_failure(&error, "access", path))
+    }
+
+    /// `statSync(path)`.
+    pub fn stat(path: &[u16]) -> Result<Stats, Error> {
+        stat_entry(&path_of(path), true)
+    }
+
+    /// `lstatSync(path)`.
+    pub fn lstat(path: &[u16]) -> Result<Stats, Error> {
+        stat_entry(&path_of(path), false)
+    }
+
+    /// `realpathSync(path)`.
+    pub fn realpath(path: &[u16]) -> Result<Vec<u16>, Error> {
+        realpath_entry(&path_of(path))
+    }
+
+    /// `mkdtempSync(prefix)`.
+    pub fn mkdtemp(prefix: &[u16]) -> Result<Vec<u16>, Error> {
+        mkdtemp_entry(&path_of(prefix))
+    }
+
+    /// `rmdirSync(path)`.
+    pub fn rmdir(path: &[u16]) -> Result<(), Error> {
+        rmdir_entry(&path_of(path))
+    }
+
+    /// `truncateSync(path, len?)`.
+    pub fn truncate(path: &[u16], len: f64) -> Result<(), Error> {
+        truncate_entry(&path_of(path), len)
+    }
+
+    /// `accessSync(path)`.
+    pub fn access(path: &[u16]) -> Result<(), Error> {
+        access_entry(&path_of(path))
+    }
+
+    pub fn stats_is_file(s: Stats) -> bool { s.is_file }
+    pub fn stats_is_dir(s: Stats) -> bool { s.is_dir }
+    pub fn stats_is_symlink(s: Stats) -> bool { s.is_symlink }
+    pub fn stats_size(s: Stats) -> f64 { s.size }
+    pub fn stats_mtime_ms(s: Stats) -> f64 { s.mtime_ms }
+    pub fn stats_atime_ms(s: Stats) -> f64 { s.atime_ms }
+    pub fn stats_ctime_ms(s: Stats) -> f64 { s.ctime_ms }
+    pub fn stats_birthtime_ms(s: Stats) -> f64 { s.birthtime_ms }
+
     /// `copyFileSync(src, dest)`.
     pub fn copy_file(src: &[u16], dest: &[u16]) -> Result<(), Error> {
         copy_entry(&path_of(src), &path_of(dest))
@@ -323,6 +470,48 @@ pub mod __tsr_host_fs {
         let src = path_of(src);
         let dest = path_of(dest);
         host_thread(move || copy_entry(&src, &dest))
+    }
+
+    /// `stat(path)` of `node:fs/promises`.
+    pub fn stat_async(path: &[u16]) -> Promise<Stats> {
+        let path = path_of(path);
+        host_thread(move || stat_entry(&path, true))
+    }
+
+    /// `lstat(path)` of `node:fs/promises`.
+    pub fn lstat_async(path: &[u16]) -> Promise<Stats> {
+        let path = path_of(path);
+        host_thread(move || stat_entry(&path, false))
+    }
+
+    /// `realpath(path)` of `node:fs/promises`.
+    pub fn realpath_async(path: &[u16]) -> Promise<Vec<u16>> {
+        let path = path_of(path);
+        host_thread(move || realpath_entry(&path))
+    }
+
+    /// `mkdtemp(prefix)` of `node:fs/promises`.
+    pub fn mkdtemp_async(prefix: &[u16]) -> Promise<Vec<u16>> {
+        let prefix = path_of(prefix);
+        host_thread(move || mkdtemp_entry(&prefix))
+    }
+
+    /// `rmdir(path)` of `node:fs/promises`.
+    pub fn rmdir_async(path: &[u16]) -> Promise<()> {
+        let path = path_of(path);
+        host_thread(move || rmdir_entry(&path))
+    }
+
+    /// `truncate(path, len?)` of `node:fs/promises`.
+    pub fn truncate_async(path: &[u16], len: f64) -> Promise<()> {
+        let path = path_of(path);
+        host_thread(move || truncate_entry(&path, len))
+    }
+
+    /// `access(path)` of `node:fs/promises`.
+    pub fn access_async(path: &[u16]) -> Promise<()> {
+        let path = path_of(path);
+        host_thread(move || access_entry(&path))
     }
     // @end-helper
 }
