@@ -174,9 +174,9 @@ pub mod __tsr_dict {
 
         // @end-helper
         // @helper dict_each
-        /// The values by reference, in storage order (a cycle collection's trace).
+        /// Trace each stored reference once, including numeric property names.
         pub fn each(&self) -> impl Iterator<Item = &T> {
-            self.entries.iter().map(|(_, value)| value)
+            self.ints.values().chain(self.entries.iter().map(|(_, value)| value))
         }
 
         // @end-helper

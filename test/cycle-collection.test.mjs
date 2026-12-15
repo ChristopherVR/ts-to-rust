@@ -99,6 +99,11 @@ export function peers(n: number): number {
     a.edges.push({ to: b, weight: 1 });
     b.byName.set('a', a);
     b.named['self'] = b;
+    // Array-index properties use a different store. Each copy of the handle
+    // must count as an internal reference, even at the largest array index.
+    b.named['0'] = b;
+    b.named['4294967294'] = a;
+    b.named['01'] = b;
     total += a.edges.length;
   }
   return total;
@@ -145,7 +150,36 @@ use generated::__tsr_object::{collect, live_objects};
 
 fn show(text: Vec<u16>) -> String { String::from_utf16(&text).unwrap() }
 
+// Only the head becomes a candidate. Finding the rest requires a deep traversal,
+// including the path where a lock held during collection stops discovery.
+fn deep_cycle() {
+    use generated::__tsr_object::{Handle, Object, Tracer};
+    struct Link(Option<Handle<Link>>);
+    impl Object for Link {
+        const CYCLIC: bool = true;
+        fn trace(&self, tracer: &mut Tracer) {
+            if let Some(next) = self.0.as_ref() { next.trace(tracer); }
+        }
+    }
+    let base = live_objects();
+    let first = Handle::new(Link(None));
+    let mut head = first.clone();
+    for _ in 0..20000 {
+        head = Handle::new(Link(Some(head)));
+    }
+    first.with_mut(|link| link.0 = Some(head));
+    drop(first.clone());
+    first.with(|_| collect());
+    assert_eq!(live_objects(), base + 20001);
+    drop(first);
+    collect();
+    assert_eq!(live_objects(), base);
+}
+
 fn main() {
+    deep_cycle();
+    // Return to a small threshold for the independent allocation checks below.
+    collect();
     let base = live_objects();
     println!("{}", generated::trees(5000.0));
     println!("{}", generated::peers(5000.0));
