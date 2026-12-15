@@ -3,6 +3,13 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.75
+
+- Format symbols and primitive unions in console calls and spreads (a6d23db)
+- Flatten mixed package rows while preserving typed view identities and narrowed union tags (5e7de50)
+
+Built from main commit a6d23db9fc80d9a71806b28a7571bd6c496cabeb.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
