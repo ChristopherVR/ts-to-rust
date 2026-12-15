@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.76
+
+- Preserve mixed package element types and handle nullable Buffer tests (54d146a)
+
+Built from main commit 54d146a3fc3e6f110278291f6d487aa361fe0c24.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
