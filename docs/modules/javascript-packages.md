@@ -154,6 +154,8 @@ A `Buffer.from` input can be a string, a Buffer, a typed array or an ordinary or
 
 A numeric index or `length` read can select among an ordinary or shared array, multiple numeric typed array kinds, a Buffer and a string. Fields and return values keep the exact typed array kind for `instanceof`, `Object.prototype.toString` and `byteLength`. For example, an `Int8Array` and a `Float32Array` with the same length have different byte counts. Passing an out-of-bounds read directly to `String` produces `"undefined"`. The shared array keeps its identity when another reference changes its contents. The index runs once, even if the receiver is null or undefined. Missing elements read as `undefined` and numeric operators such as `^` convert numeric strings as in JavaScript.
 
+If a reader accepts both a typed array and an ordinary array, the ordinary array can itself contain numeric typed arrays, Buffers, primitive values, `null` or `undefined`. For example, reading index zero of `[new Uint16Array([258])]` returns the view. Reading the same index of `new Uint16Array([258])` returns the number 258.
+
 An indexed assignment such as `reader.data[i] = 258` evaluates the receiver, key and value in order. It returns 258 even when a Uint8Array or Buffer stores 2. A nullish receiver throws after evaluating the value. Assigning to a string throws in strict mode and leaves the string unchanged in sloppy mode.
 
 A lookup such as `table[reader.data[i]]` accepts a mix of numbers, strings and missing keys. A string must spell an array index exactly. For example, `"1"` selects the second element while `"01"` and `" "` select neither element.

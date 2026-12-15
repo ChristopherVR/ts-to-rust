@@ -2129,7 +2129,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       while (module.source.identifiers.has(name)) name += '_';
       const input = [array, ...views, ...(text ? ['string'] : []), ...empty].join(' | ');
       const read = indexed ? '[index]' : spec.byteLength ? '.byteLength' : '.length';
-      const result = spec.byteLength ? 'number | undefined' : !indexed ? 'number' : spec.strings ? 'number | string | undefined' : 'number | undefined';
+      const result = spec.byteLength ? 'number | undefined' : indexed ? spec.result : 'number';
       let code = `function ${name}(value: ${input}${indexed ? ', index: number' : ''}): ${result} {\n`;
       const globals = [...views, ...(empty.length ? ['TypeError', ...(indexed ? ['String'] : [])] : [])];
       for (const global of globals) {

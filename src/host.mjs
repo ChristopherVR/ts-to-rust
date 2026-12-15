@@ -1707,6 +1707,18 @@ export function createHost(ctx) {
       if (method === 'isBuffer' && args.length === 1) {
         const arg = strip(args[0]);
         const input = ctx.readShared(ctx.expression(arg, locals), arg);
+        const nullable = ctx.nullishOf(input.type);
+        const present = nullable ?? ctx.definedOf(input.type);
+        if (present === type || ctx.unionOf(present)?.includes(type)) {
+          const name = '__tsr_buffer_test' + byteCount++;
+          const value = { kind: 'variable', name };
+          const test = present === type ? host('buffer.isBuffer', [value], 'bool').ir
+            : { kind: 'union', op: 'is', value, type };
+          const source = nullable ? { kind: 'nullish', op: 'flatten', value: input.ir } : input.ir;
+          return { type: 'bool', ir: { kind: 'bytefallback',
+            left: { kind: 'optionalchain', input: source, name, then: test },
+            right: { kind: 'literal', type: 'bool', value: 'false' } } };
+        }
         if (input.type === type) return host('buffer.isBuffer', [input.ir], 'bool');
         if (ctx.unionOf(input.type)?.includes(type)) {
           return { type: 'bool', ir: { kind: 'union', op: 'is', value: input.ir, type } };

@@ -4436,6 +4436,31 @@ test('Buffer.concat validates shared lists after totalLength runs', async t => {
   } }], "import { run } from 'pieces'; export function main(): string { return run(); }", ['--compile-package', 'pieces']);
 });
 
+test('mixed readers keep typed views and nullable values stored in ordinary arrays', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.next = function() { return this.calls++; };
+      Reader.prototype.read = function() {
+        var item = this.data[this.next()];
+        if (item instanceof Uint16Array) return "words/" + item.length;
+        if (Buffer.isBuffer(item)) return "bytes/" + item.toString("hex");
+        if (typeof item === "number") return "number/" + item;
+        return Object.prototype.toString.call(item);
+      };
+      exports.run = function() {
+        var list = [new Uint16Array([258]), null, false, "str", Buffer.from("ab")];
+        var r = new Reader(list);
+        list.push(true);
+        var b = new Reader(new Uint8Array([41]));
+        return [r.read(), r.read(), r.read(), r.read(), r.read(), r.read(), r.read(),
+          b.read(), b.read(), String(r.calls)].join("|");
+      };`,
+  } }], "import { run } from 'data'; export function main(): string { return run(); }", ['--compile-package', 'data']);
+});
+
 test('concat.apply flattens ordinary rows once into independent storage', async t => {
   await matchesNode(t, [{ data: {
     'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),

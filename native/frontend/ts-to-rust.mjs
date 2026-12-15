@@ -6689,6 +6689,19 @@ function createHost(ctx) {
       if (method === "isBuffer" && args.length === 1) {
         const arg = strip3(args[0]);
         const input = ctx.readShared(ctx.expression(arg, locals), arg);
+        const nullable = ctx.nullishOf(input.type);
+        const present = nullable ?? ctx.definedOf(input.type);
+        if (present === type || ctx.unionOf(present)?.includes(type)) {
+          const name = "__tsr_buffer_test" + byteCount++;
+          const value = { kind: "variable", name };
+          const test = present === type ? host("buffer.isBuffer", [value], "bool").ir : { kind: "union", op: "is", value, type };
+          const source = nullable ? { kind: "nullish", op: "flatten", value: input.ir } : input.ir;
+          return { type: "bool", ir: {
+            kind: "bytefallback",
+            left: { kind: "optionalchain", input: source, name, then: test },
+            right: { kind: "literal", type: "bool", value: "false" }
+          } };
+        }
         if (input.type === type) return host("buffer.isBuffer", [input.ir], "bool");
         if (ctx.unionOf(input.type)?.includes(type)) {
           return { type: "bool", ir: { kind: "union", op: "is", value: input.ir, type } };
@@ -10653,8 +10666,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         if (element !== void 0) breakTuple(element);
         if (element !== void 0 && index.every((fact) => fact === "number")) {
           if (!model.inBounds(node) && constantIndexInBounds(node)) evidenceIndexes.add(nodeId(node) + sfx(node, context));
-          const facts2 = read(element);
-          if (object.some(textFact) && !facts2.includes("string")) return [...facts2, "string", "undefined"];
+          const facts2 = [...read(element)];
+          if (object.some(textFact) && !facts2.includes("string")) facts2.push("string");
+          if (librariesOf(object).some((name) => INDEXED_LIBRARIES.has(name)) && !facts2.includes("number")) facts2.push("number");
           if (facts2.some((fact) => fact === "undefined" || fact === "null")) emptyElements.add(nodeId(node) + sfx(node, context));
           return model.inBounds(node) || constantIndexInBounds(node) ? facts2 : [...facts2, "undefined"];
         }
@@ -14001,7 +14015,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       if (!facts2.every((fact) => canonicalFact(fact) === kind || textFact(fact) || isEmpty(fact) || fact.startsWith("lib:") && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
       const element = Number(kind.slice(6));
       const elements = indexed2 ? read(element) : [];
-      if (!elements.every((fact) => fact === "number" || textFact(fact) || fact === "undefined")) return;
+      if (!elements.every((fact) => PRIMITIVES.includes(fact) || isEmpty(fact) || fact.startsWith("lib:") && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
+      const alternatives = ["undefined", ...views.length ? ["number"] : [], ...text ? ["string"] : []];
+      const result = indexed2 && !assignment2 && typeOfSlot(element, classRef, /* @__PURE__ */ new Set(), alternatives);
+      if (result?.error) return;
       const item = wrapper ? void 0 : resultFor(element, classRef);
       if (item?.error) return;
       return {
@@ -14012,7 +14029,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         indexed: indexed2,
         empty,
         byteLength: !indexed2 && node.name.text === "byteLength",
-        strings: text || elements.some(textFact)
+        result: result?.text
       };
     },
     // Whether an `Object.create(proto)` call's argument may be `undefined` (a TypeError).
@@ -16016,7 +16033,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
       while (module.source.identifiers.has(name)) name += "_";
       const input = [array, ...views, ...text ? ["string"] : [], ...empty].join(" | ");
       const read = indexed ? "[index]" : spec.byteLength ? ".byteLength" : ".length";
-      const result = spec.byteLength ? "number | undefined" : !indexed ? "number" : spec.strings ? "number | string | undefined" : "number | undefined";
+      const result = spec.byteLength ? "number | undefined" : indexed ? spec.result : "number";
       let code = `function ${name}(value: ${input}${indexed ? ", index: number" : ""}): ${result} {
 `;
       const globals = [...views, ...empty.length ? ["TypeError", ...indexed ? ["String"] : []] : []];

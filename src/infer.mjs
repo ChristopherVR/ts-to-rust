@@ -3785,8 +3785,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         // Outside the array a read gives `undefined`, unless the loop proves it in bounds.
         if (element !== undefined && index.every(fact => fact === 'number')) {
           if (!model.inBounds(node) && constantIndexInBounds(node)) evidenceIndexes.add(nodeId(node) + sfx(node, context));
-          const facts = read(element);
-          if (object.some(textFact) && !facts.includes('string')) return [...facts, 'string', 'undefined'];
+          const facts = [...read(element)];
+          if (object.some(textFact) && !facts.includes('string')) facts.push('string');
+          if (librariesOf(object).some(name => INDEXED_LIBRARIES.has(name)) && !facts.includes('number')) facts.push('number');
           if (facts.some(fact => fact === 'undefined' || fact === 'null')) emptyElements.add(nodeId(node) + sfx(node, context));
           return model.inBounds(node) || constantIndexInBounds(node) ? facts : [...facts, 'undefined'];
         }
@@ -7552,11 +7553,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
       const element = Number(kind.slice(6));
       const elements = indexed ? read(element) : [];
-      if (!elements.every(fact => fact === 'number' || textFact(fact) || fact === 'undefined')) return;
+      if (!elements.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact)
+          || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
+      // A typed view contributes numbers even when the ordinary array only
+      // contains other views. The string receiver contributes code units.
+      const alternatives = ['undefined', ...(views.length ? ['number'] : []), ...(text ? ['string'] : [])];
+      const result = indexed && !assignment && typeOfSlot(element, classRef, new Set(), alternatives);
+      if (result?.error) return;
       const item = wrapper ? undefined : resultFor(element, classRef);
       if (item?.error) return;
       return { array: wrapper ? classRef(wrapper) : 'Array<' + item.text + '>', shared: !!wrapper,
-        views, text, indexed, empty, byteLength: !indexed && node.name.text === 'byteLength', strings: text || elements.some(textFact) };
+        views, text, indexed, empty, byteLength: !indexed && node.name.text === 'byteLength', result: result?.text };
     },
     // Whether an `Object.create(proto)` call's argument may be `undefined` (a TypeError).
     createsFromUndefined: (node, s = '') => createsFromUndefined.has(nodeId(node) + s),
