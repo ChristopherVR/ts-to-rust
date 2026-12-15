@@ -28,8 +28,20 @@ ${RAW}
 const SAMPLE = 'ÅÅ ȩ́ ẛ̣ ﬁ ① 각 가 ﷺ ො x̴ͅ Ḉ̀';
 
 export function normalize(): string {
+  const forms = ['NFC', 'NFD', 'NFKC', 'NFKD'];
+  const dyn = forms.map(form => codes(SAMPLE.normalize(form)));
+  const opt = (f?: string): string => codes(SAMPLE.normalize(f));
+  let caught = '';
+  for (const bad of ['NFX', '', 'nfc']) {
+    try {
+      caught += SAMPLE.normalize(bad) + ';';
+    } catch (e) {
+      caught += (e instanceof RangeError ? 'R:' : 'E:') + (e instanceof Error ? e.message : String(e)) + ';';
+    }
+  }
   return [SAMPLE.normalize(), SAMPLE.normalize('NFD'), SAMPLE.normalize('NFKC'), SAMPLE.normalize('NFKD'),
-    SAMPLE.normalize(undefined), 'a\ud800́'.normalize('NFC'), ''.normalize('NFKD')].map(codes).join('\n');
+    SAMPLE.normalize(undefined), 'a\ud800́'.normalize('NFC'), ''.normalize('NFKD')].map(codes).join('\n')
+    + '\n' + dyn.join('\n') + '\n' + opt() + '\n' + opt('NFD') + '\n' + caught;
 }
 
 export function localeCase(): string {
@@ -38,16 +50,33 @@ export function localeCase(): string {
 }
 `;
 
+const WELL_FORMED_SOURCE = String.raw`
+function codes(s: string): string {
+  const out: string[] = [];
+  for (let i = 0; i < s.length; i++) out.push(s.charCodeAt(i).toString(16));
+  return out.join(' ');
+}
+
+export function wellFormed(): string {
+  const samples = ['', 'abc', 'a😀b', '\ud800', '\udfff', 'a\ud800b', 'a\udc00b', '\udc00\ud800', '\ud83d\ude00\ud83d'];
+  return samples.map(s => String(s.isWellFormed()) + ':' + codes(s.toWellFormed())).join('|');
+}
+`;
+
 test('at, String.raw, normalize and locale case mapping match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['at', 'raw', 'normalize', 'localeCase']);
 });
 
-test('locale-dependent case mapping and computed normalization forms fail at conversion', t => {
+test('isWellFormed and toWellFormed match JavaScript', async t => {
+  const tsconfig = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+    exactOptionalPropertyTypes: true, target: 'ES2024', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
+  await compareStrings(t, WELL_FORMED_SOURCE, ['wellFormed'], { 'tsconfig.json': tsconfig });
+});
+
+test('locale-dependent case mapping fails at conversion', t => {
   rejects(t, [
     ['Turkish', 'export function f(s: string): string { return s.toLocaleUpperCase("tr"); }', /language-sensitive/u],
     ['Greek uppercase', 'export function f(s: string): string { return s.toLocaleUpperCase("el"); }', /language-sensitive/u],
     ['a computed locale', 'export function f(s: string, l: string): string { return s.toLocaleLowerCase(l); }', /string literal locale/u],
-    ['a computed form', 'export function f(s: string, form: string): string { return s.normalize(form); }', /literal form/u],
-    ['an invalid form', 'export function f(s: string): string { return s.normalize("NFX"); }', /RangeError/u],
   ]);
 });

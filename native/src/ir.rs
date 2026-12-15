@@ -293,6 +293,20 @@ pub(crate) enum TextOp {
     Nfd,
     Nfkc,
     Nfkd,
+    /// `text.normalize(form)` with a runtime form string.
+    Normalize,
+    /// `text.isWellFormed()`: whether `text` contains no lone surrogates.
+    IsWellFormed,
+    /// `text.toWellFormed()`: `text` with every lone surrogate replaced by U+FFFD.
+    ToWellFormed,
+    /// `text.replace(search, replacement)` with a runtime string search pattern.
+    Replace,
+    /// `text.replaceAll(search, replacement)` with a runtime string search pattern.
+    ReplaceAll,
+    /// `text.replace(search, fn)` with a runtime string search pattern.
+    ReplaceWith,
+    /// `text.replaceAll(search, fn)` with a runtime string search pattern.
+    ReplaceAllWith,
     /// `Number(text)`: StringToNumber.
     ToNumber,
     /// The string's iteration (`for...of`, spread, `Array.from`): its code points, each a
@@ -305,7 +319,10 @@ pub(crate) enum TextOp {
 impl TextOp {
     /// One of the normalization forms of `normalize`.
     pub(crate) fn is_normalize(self) -> bool {
-        matches!(self, Self::Nfc | Self::Nfd | Self::Nfkc | Self::Nfkd)
+        matches!(
+            self,
+            Self::Nfc | Self::Nfd | Self::Nfkc | Self::Nfkd | Self::Normalize
+        )
     }
 }
 
@@ -359,7 +376,11 @@ pub(crate) enum CallbackOp {
     Find,
     FindNullable,
     FindIndex,
+    FindLast,
+    FindLastNullable,
+    FindLastIndex,
     Reduce,
+    ReduceRight,
     FlatMap,
 }
 
@@ -1520,6 +1541,30 @@ pub(crate) enum Expr {
         #[serde(default)]
         spread: Option<Box<Expr>>,
     },
+    /// `items.toSpliced(start?, deleteCount?, ...items)`: returns a modified copy.
+    ArrayToSpliced {
+        input: Box<Expr>,
+        #[serde(default)]
+        start: Option<Box<Expr>>,
+        #[serde(default)]
+        count: Option<Box<Expr>>,
+        #[serde(default)]
+        items: Vec<Expr>,
+        #[serde(default)]
+        spread: Option<Box<Expr>>,
+    },
+    /// `items.with(index, value)`: returns a copy with the element at relative `index` replaced.
+    ArrayWith {
+        input: Box<Expr>,
+        index: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// `typed.toReversed()` / `typed.toSorted()`: returns a reversed or sorted copy of a typed array.
+    TypedReorderCopy {
+        input: Box<Expr>,
+        #[serde(default)]
+        sort: bool,
+    },
     /// `Object.hasOwn(dict, key)`, or `key in dict` (`inherited`: Object.prototype names too).
     DictHas {
         input: Box<Expr>,
@@ -1721,6 +1766,8 @@ pub(crate) enum Expr {
     NewError {
         name: String,
         message: Box<Expr>,
+        #[serde(default)]
+        dom_name: Option<Box<Expr>>,
     },
     /// A catch binding (or a rejection callback's parameter) as an error value.
     CaughtError {

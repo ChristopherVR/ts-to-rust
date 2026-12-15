@@ -42,6 +42,27 @@ pub mod __tsr_host_crypto {
         }
     }
 
+    impl RandomElement for i8 {
+        const SIZE: usize = 1;
+        fn from_bytes(bytes: &[u8]) -> Self {
+            Self::from_ne_bytes([bytes[0]])
+        }
+    }
+
+    impl RandomElement for u16 {
+        const SIZE: usize = 2;
+        fn from_bytes(bytes: &[u8]) -> Self {
+            Self::from_ne_bytes([bytes[0], bytes[1]])
+        }
+    }
+
+    impl RandomElement for i16 {
+        const SIZE: usize = 2;
+        fn from_bytes(bytes: &[u8]) -> Self {
+            Self::from_ne_bytes([bytes[0], bytes[1]])
+        }
+    }
+
     impl RandomElement for u32 {
         const SIZE: usize = 4;
         fn from_bytes(bytes: &[u8]) -> Self {

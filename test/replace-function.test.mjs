@@ -31,9 +31,32 @@ export function counted(text: string): string {
   return out + ' ' + calls;
 }
 
+export function dynamicString(text: string, pat: string, rep: string): string {
+  return [
+    text.replace(pat, rep),
+    text.replaceAll(pat, rep),
+    text.replace(pat, (m: string, at: number, whole: string) => '[' + m + '@' + at + '/' + whole.length + ']'),
+    text.replaceAll(pat, (m: string, at: number) => '(' + m.toUpperCase() + '@' + at + ')'),
+  ].join('|');
+}
+
+export function dynamicThrowing(text: string, pat: string): string {
+  try {
+    return text.replaceAll(pat, (m: string, at: number) => {
+      if (at > 2) throw new Error('stop:' + m + ':' + at);
+      return m.toUpperCase();
+    });
+  } catch (e) {
+    return 'caught:' + (e instanceof Error ? e.message : String(e));
+  }
+}
+
 export function run(): string {
   return escape('a<b>&c') + '\\n' + swap('x=1 y= zz=42! q') + '\\n' + first('foo boo') + '\\n' + first('nothing')
-    + '\\n' + literal('a.b axb a.b') + '\\n' + literal('') + '\\n' + counted('a1b22c') + '\\n' + counted('none');
+    + '\\n' + literal('a.b axb a.b') + '\\n' + literal('') + '\\n' + counted('a1b22c') + '\\n' + counted('none')
+    + '\\n' + dynamicString('a.b axb a.b', 'a.b', '<$&|$\\x60|$\\x27|$$|$1>')
+    + '\\n' + dynamicString('xyz', '', '-')
+    + '\\n' + dynamicThrowing('ab ab ab', 'ab');
 }
 `;
 
@@ -46,9 +69,6 @@ test('replace with a function fails closed', async t => {
     ['a capture that may not take part typed string',
       'export function f(s: string): string { return s.replace(/(a)|b/g, (m: string, g: string) => g); }',
       /may not take part/u],
-    ['a non-literal string pattern',
-      'export function f(s: string, p: string): string { return s.replace(p, m => m + m); }',
-      /regular expression or string literal pattern/u],
     ['named groups argument',
       'export function f(s: string): string { return s.replace(/a/g, (m: string, at: number, all: string, groups: unknown) => m); }',
       /replacement function|unsupported/u],

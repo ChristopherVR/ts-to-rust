@@ -129,7 +129,7 @@ export function cancellation(): string {
 
 ## `DOMException`
 
-`new DOMException(message?, name?)` accepts a string message and a literal name. The defaults are an empty message and `"Error"`. You can store the exception in a local, throw it, reject a promise with it or use it as an abort reason. A reference to the same exception keeps its identity.
+`new DOMException(message?, name?)` accepts a string message and an optional string name (literal or runtime). The defaults are an empty message and `"Error"`. You can store the exception in a local, throw it, reject a promise with it or use it as an abort reason. A reference to the same exception keeps its identity.
 
 Use `instanceof DOMException` to narrow a caught value, rejection reason or abort reason before reading `name`, `message` or the legacy numeric `code`. This also works for DOM exceptions created by base64 conversion, Web Crypto and cancellation. A DOM exception is an `Error` in Node.js. A name such as `"SyntaxError"` gives it code 12 and leaves `instanceof SyntaxError` false. Unrecognized names give code 0.
 
@@ -349,15 +349,15 @@ A program that returns normally ends with `process.exitCode` in Node.js. Compile
 
 ## `structuredClone`
 
-`structuredClone(value)` of a value whose type is made of numbers, booleans, strings, `bigint`s, typed arrays, arrays, records, dictionaries, `Map`s, `Set`s, primitive unions and optional values: an owned deep copy. Compiled values never share (see [the value model](../how-it-works.md#values-and-handles)), so a copy is exactly what JavaScript's clone is; `-0`, `NaN` and property order are kept.
+`structuredClone(value)` of a value whose type is made of numbers, booleans, strings, `bigint`s, `Date`s, typed arrays, arrays, records, dictionaries, `Map`s, `Set`s, primitive unions and optional values: an owned deep copy. Compiled values never share (see [the value model](../how-it-works.md#values-and-handles)), so a copy is exactly what JavaScript's clone is; `-0`, `NaN` and property order are kept. `Date` clones produce a distinct `Date` with the same timestamp.
 
-Fails at conversion: the `options` argument (transfer lists), and values whose clone differs from the original in JavaScript or throws: functions (`DataCloneError`), class instances (the clone is a plain object without the prototype), `Date`s, promises, errors, symbols and host objects.
+Fails at conversion: the `options` argument (transfer lists), and values whose clone differs from the original in JavaScript or throws: functions (`DataCloneError`), class instances (the clone is a plain object without the prototype), promises, errors, symbols and host objects.
 
 ## Web Crypto
 
 ### `crypto.getRandomValues`
 
-`crypto.getRandomValues(array)` fills a `Uint8Array`, `Uint32Array` or `Int32Array` with random values from the operating system (`getrandom`):
+`crypto.getRandomValues(array)` fills an `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array` or `Uint32Array` with random values from the operating system (`getrandom`):
 
 - as a statement on a local (or a parameter the function changes, which callers lend mutably, as for `bytes.fill`);
 - as a value of a fresh array: `crypto.getRandomValues(new Uint32Array(1))[0]`.
@@ -401,7 +401,7 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 | `init.credentials`, `referrerPolicy`, `referrer`, `mode`, `cache`, `integrity`, `priority`, `keepalive` | Passed to a JavaScript host's `fetch` on `wasm32`; native requests send no cookies or referrer, as Node.js does. |
 | `RequestInit` object literals | Anywhere TypeScript types one as `RequestInit` (an argument of a `typeof fetch` value, a variable), with spread conditionals such as `...(signal ? { signal } : {})`. |
 | `fetch` as a value | `fetch`, `globalThis.fetch` and their `.bind(globalThis)`, as a value of type `typeof fetch` (a parameter, an option such as `options.fetch ?? globalThis.fetch`). A `string`, `URL` or `Request` is passed where it takes `RequestInfo \| URL`. |
-| `new Request(input, init?)`, `url`, `method`, `headers` | `fetch(request, init?)` sends it, the init's members replacing the request's. An invalid request throws what `fetch` would reject with. |
+| `new Request(input, init?)`, `url`, `method`, `headers`, `bodyUsed`, `clone()`, `text()`, `arrayBuffer()`, `bytes()`, `json()`, `blob()` | `fetch(request, init?)` sends it, the init's members replacing the request's. An invalid request throws what `fetch` would reject with. `clone()` copies an unread request and throws a `TypeError` once the body has been read. |
 | `new Response(body?, init?)` | A body as `init.body` takes, `init.status` (200 to 599 after integer conversion, else a `RangeError`), `statusText` and `headers`. Invalid status text throws a `TypeError`. |
 | `Response.redirect(url, status?)` | Accepts an absolute URL string or a `URL`. The response has a null body and an immutable `Location` header. Status defaults to 302 and must be 301, 302, 303, 307 or 308. |
 | `Response.error()` | An error response with status 0, immutable headers and a null body. |
@@ -410,7 +410,7 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 | `response.clone()` | Copies status, URL and headers. The two responses have independent streams. Cloning a locked or previously read body throws a `TypeError`. |
 | `response.text()`, `arrayBuffer()`, `bytes()`, `json()`, `blob()` | A non-null body reads once. A second read rejects with `TypeError: Body is unusable: Body has already been read`. Reading a null body leaves `bodyUsed` false. `text()` and `json()` drop a UTF-8 byte order mark. `json()` gives a [dynamic value](dynamic-values.md), parsed as `JSON.parse` does. `blob()`'s type is the response's MIME type. gzip bodies are decoded. |
 | `response.body`, `getReader()`, `reader.read()`, `cancel()`, `releaseLock()`, `locked` | `null` for a body-less status (101, 103, 204, 205, 304) or a `Response` made without one. `read()` gives `{ done, value }`, destructured or read as members; `value` is the chunk once TypeScript has narrowed `done` to false. |
-| `new Headers(init?)`, `get`, `has`, `set`, `append`, `delete`, `getSetCookie`, `keys`, `values` | Names are case-insensitive; `get` joins repeated values with `, `, except `set-cookie` (see `getSetCookie`). An invalid name or value throws undici's `TypeError`. |
+| `new Headers(init?)`, `get`, `has`, `set`, `append`, `delete`, `getSetCookie`, `keys`, `values`, `entries`, `forEach`, `for...of` | Names are case-insensitive; `get` joins repeated values with `, `, except `set-cookie` (see `getSetCookie`). An invalid name or value throws undici's `TypeError`. |
 
 Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`, `accept-encoding: gzip` and `user-agent: node` unless the program sets them. A connection or protocol failure rejects with `TypeError: fetch failed` (its `cause` is not provided).
 

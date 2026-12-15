@@ -627,7 +627,11 @@ impl Emitter<'_> {
                     _ => invalid(format!("unsupported rejection reason {ty}")),
                 }
             }
-            Expr::NewError { name, message } => {
+            Expr::NewError {
+                name,
+                message,
+                dom_name,
+            } => {
                 const ERRORS: [&str; 7] = [
                     "Error",
                     "TypeError",
@@ -637,15 +641,23 @@ impl Emitter<'_> {
                     "EvalError",
                     "URIError",
                 ];
+                let message = self
+                    .expression(message, scope)?
+                    .expect(Scalar::Text, "error message")?;
+                if let Some(dom_name) = dom_name {
+                    let dom_name = self
+                        .expression(dom_name, scope)?
+                        .expect(Scalar::Text, "DOMException name")?;
+                    return Ok(format!(
+                        "{{ let __tsr_msg = {message}; let __tsr_name = {dom_name}; {ERROR}::dom_exception_text(__tsr_name, __tsr_msg) }}"
+                    ));
+                }
                 // `new DOMException(message, name)` names any error (see src/host.mjs).
                 let (constructor, name) = match name.strip_prefix("DOMException:") {
                     Some(name) => ("dom_exception", name),
                     None if ERRORS.contains(&name.as_str()) => ("new", name.as_str()),
                     None => return invalid(format!("unsupported error constructor {name}")),
                 };
-                let message = self
-                    .expression(message, scope)?
-                    .expect(Scalar::Text, "error message")?;
                 Ok(format!("{ERROR}::{constructor}({name:?}, {message})"))
             }
             Expr::CaughtError { name } => match scope.emitted(name) {

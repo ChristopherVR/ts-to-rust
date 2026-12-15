@@ -19,9 +19,10 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 - `slice`, `substring` and `substr` treat an optional end or length of `undefined` as omitted. An explicit `NaN` still converts to zero.
 - `trim`, `trimStart`, `trimEnd`, `toUpperCase`, `toLowerCase`, `substring`, `padStart`, `padEnd`, `repeat`, `lastIndexOf` and `split`.
 - `toLocaleLowerCase` and `toLocaleUpperCase`: every locale maps case as `toLowerCase`/`toUpperCase` do except Turkish, Azerbaijani, Lithuanian and (in upper case) Greek. With literal locales (a string or an array of strings) whose first locale the compiler checks, with Node, to map every code point as the plain methods do, they are the plain mapping; others (Turkish, Azerbaijani, Lithuanian, Greek upper case, or locales that are not literals) fail at conversion. Without a locale the host's default decides, which compiled code does not know: text holding a character those three languages map differently (`I`, `J`, `Ì`, `Í`, `Ĩ`, `Į`, `İ` and U+0307 for lower case; `i` and U+0307 for upper case) panics, and inside a `try` block with a `catch` clause the call fails at conversion.
-- `text.replace('literal', replacement)` and `replaceAll` with a string literal pattern and a string replacement: the first (every) occurrence, with the replacement's `$$`, `$&`, `` $` `` and `$'` patterns as in JavaScript.
+- `text.replace(pattern, replacement)` and `replaceAll` with a string pattern (literal or runtime) and a string replacement: the first (every) occurrence, with the replacement's `$$`, `$&`, `` $` `` and `$'` patterns as in JavaScript.
 - `text.at(i)`: the code unit at a relative index (counted from the end when negative), `undefined` outside the string.
-- `text.normalize(form?)` with a literal form (NFC by default, NFD, NFKC, NFKD). The decompositions, compositions and combining class order are generated from Node's own `normalize` by `scripts/normalize-unicode.mjs` (`native/src/normalize_unicode.rs`), so results match the Node version the compiler targets (Unicode 17). A non-literal or invalid form fails at conversion.
+- `text.isWellFormed()` and `text.toWellFormed()`: test whether `text` contains lone UTF-16 surrogates, or replace each lone surrogate with U+FFFD.
+- `text.normalize(form?)` with NFC by default, NFD, NFKC or NFKD (literal or runtime form). The decompositions, compositions and combining class order are generated from Node's own `normalize` by `scripts/normalize-unicode.mjs` (`native/src/normalize_unicode.rs`), so results match the Node version the compiler targets (Unicode 17). An invalid form throws a catchable `RangeError`.
 - `` String.raw`...` ``: the template's raw text (line terminators read as `\n`) with the substitutions converted to strings.
 - A `string` (or optional string) parameter of a function that is not exported, not used as a value, not `async` and not a generator is lent to it by reference when the function never reassigns it and no closure or callback reads it: a call copies nothing, and the function copies the string only where it keeps it (stores, returns or pushes it). `text ?? 'fallback'` is read in place.
 - A trimmed string that is only compared, measured or searched (`line.trim() === ''`, `s.trim().length`) is read in place, without a copy. Strings passed to a function or array as the last use of a `for...of` element of a fresh array (`for (const line of text.split('\n')) stats.addLine(line)`) are moved instead of copied.
@@ -80,13 +81,12 @@ A record's keys follow [JavaScript enumeration order](records.md#records). Array
 
 `text.replace(pattern, fn)` and `replaceAll` with an arrow or function expression as the replacement call it as JavaScript does: every match is found first, then the function runs once per match, in order, with the match, each capture, the match's offset and the whole string (as many leading arguments as it declares) and, with named groups, an object of them.
 
-- The pattern is a regular expression literal or constant, a `RegExp` value, or a string literal (matched literally; `replaceAll('', fn)` visits every code unit boundary).
+- The pattern is a regular expression literal or constant, a `RegExp` value, or a string (literal or runtime, matched literally; `replaceAll('', fn)` visits every code unit boundary).
 - With a `RegExp` value the number of captures is only known at run time: each parameter takes its argument by position, typed `string` (the match, a capture that must take part, or the whole string), `string | undefined` (a capture) or `number` (the offset). An argument that does not have the declared type panics.
 - A capture whose group may not take part must be typed `string | undefined`.
 - A module function, a local closure or a function parameter, by name, can be the replacement callback (called with the arguments it declares).
 - With named groups, a last argument typed `Record<string, string | undefined>` receives them, `undefined` for a group that did not take part, as in JavaScript. `Record<string, string>` is accepted when every named group takes part in every match of a literal, and with a `RegExp` value, where a group that did not take part panics.
 - A replacement function can throw: the error leaves the `replace` call (after the matches were found and the functions before it ran), and the enclosing function returns it like any other [error](errors.md).
-- Non-literal string patterns fail at conversion.
 
 ## Regular expressions
 

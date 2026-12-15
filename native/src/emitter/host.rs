@@ -549,6 +549,60 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "request.bodyUsed",
+        FETCH,
+        "request_body_used",
+        None,
+        [Value(request)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "request.clone",
+        FETCH,
+        "request_clone",
+        None,
+        [Value(request)],
+        Returns::Type(request),
+        true
+    ),
+    op!(
+        "request.text",
+        FETCH,
+        "request_text",
+        None,
+        [Value(request)],
+        Returns::Type(promised_text),
+        false
+    ),
+    op!(
+        "request.bytes",
+        FETCH,
+        "request_bytes",
+        None,
+        [Value(request)],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "request.json",
+        FETCH,
+        "request_json",
+        Some("host_fetch_json"),
+        [Value(request)],
+        Returns::Type(promised_dynamic),
+        false
+    ),
+    op!(
+        "request.blob",
+        FETCH,
+        "request_blob",
+        None,
+        [Value(request)],
+        Returns::Type(promised_blob),
+        false
+    ),
+    op!(
         "response.error",
         FETCH,
         "response_error()",
@@ -3622,7 +3676,15 @@ impl Emitter<'_> {
                 if name == "getRandomValues"
                     && !matches!(
                         ty.typed(),
-                        Some(Typed::U8 | Typed::U8Clamped | Typed::U32 | Typed::I32)
+                        Some(
+                            Typed::I8
+                                | Typed::U8
+                                | Typed::U8Clamped
+                                | Typed::I16
+                                | Typed::U16
+                                | Typed::I32
+                                | Typed::U32
+                        )
                     )
                 {
                     return invalid("getRandomValues fills an integer typed array");
@@ -3765,6 +3827,17 @@ impl Emitter<'_> {
                 .map(|fields| fields.iter().map(|(field, _)| field.ty).collect())
         };
         let ty = self.expression_type(value, scope)?;
+        if ty == Scalar::date() {
+            let rendered = self.expression(value, scope)?.rust;
+            return Ok((ty, format!("({rendered}).copy()")));
+        }
+        if ty.defined() == Some(Scalar::date()) {
+            let rendered = self.expression(value, scope)?.rust;
+            return Ok((
+                ty,
+                format!("({rendered}).as_ref().map(|__tsr_d| __tsr_d.copy())"),
+            ));
+        }
         if !clonable(ty, &records, 0) {
             return invalid(format!("structuredClone cannot copy {ty}"));
         }
@@ -3801,7 +3874,15 @@ impl Emitter<'_> {
         let (emitted, ty) = self.mutable_sequence(name, scope, op)?;
         if !matches!(
             ty.typed(),
-            Some(Typed::U8 | Typed::U8Clamped | Typed::U32 | Typed::I32)
+            Some(
+                Typed::I8
+                    | Typed::U8
+                    | Typed::U8Clamped
+                    | Typed::I16
+                    | Typed::U16
+                    | Typed::I32
+                    | Typed::U32
+            )
         ) {
             return invalid("getRandomValues fills an integer typed array");
         }

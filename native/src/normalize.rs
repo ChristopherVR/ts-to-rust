@@ -115,6 +115,19 @@ pub mod __tsr_normalize {
         }
     }
 
+    /// `text.normalize(form)` with a runtime form name. Returns `Err(true)` when the form is
+    /// not one of NFC/NFD/NFKC/NFKD, and `Err(false)` when the result exceeds V8's string limit.
+    pub fn checked_form(text: &[u16], form: &[u16]) -> Result<Vec<u16>, bool> {
+        let (compose_parts, compatibility) = match form {
+            [78, 70, 67] => (true, false),
+            [78, 70, 68] => (false, false),
+            [78, 70, 75, 67] => (true, true),
+            [78, 70, 75, 68] => (false, true),
+            _ => return Err(true),
+        };
+        checked(text, compose_parts, compatibility).map_err(|()| false)
+    }
+
     /// `normalize` with its RangeError as an error.
     pub fn checked(text: &[u16], compose_parts: bool, compatibility: bool) -> Result<Vec<u16>, ()> {
         let tables = &*TABLES;

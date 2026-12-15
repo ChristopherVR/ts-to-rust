@@ -175,6 +175,13 @@ pub mod __tsr_host_fetch {
                 .collect()
         }
 
+        pub fn entries_with_owner(&self) -> Vec<(Vec<u16>, Vec<u16>, Headers)> {
+            self.entries()
+                .into_iter()
+                .map(|(name, value)| (name, value, self.clone()))
+                .collect()
+        }
+
         pub fn names(&self) -> Vec<Vec<u16>> {
             self.entries().into_iter().map(|(name, _)| name).collect()
         }
@@ -753,6 +760,14 @@ pub mod __tsr_host_fetch {
             super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
         }))
     }
+
+    /// `request.json()`: the request body's text parsed as `JSON.parse` parses it.
+    pub fn request_json(request: Request) -> Promise<super::__tsr_dyn::Value> {
+        Promise::attempt(request.0.take().and_then(|bytes| {
+            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
+        }))
+    }
     // @end-helper
 
     /// The body of a request without one (`has_body` false).
@@ -856,6 +871,7 @@ pub mod __tsr_host_fetch {
         url: String,
         headers: Headers,
         body: Option<Vec<u8>>,
+        body_used: Mutex<bool>,
         signal: Option<super::__tsr_host_abort::AbortSignal>,
         options: Vec<(String, String)>,
     }
@@ -867,6 +883,18 @@ pub mod __tsr_host_fetch {
                 .rev()
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.as_str())
+        }
+
+        fn take(&self) -> Result<Vec<u8>, Error> {
+            let Some(bytes) = &self.body else {
+                return Ok(Vec::new());
+            };
+            let mut used = lock(&self.body_used);
+            if *used {
+                return Err(type_error("Body is unusable: Body has already been read"));
+            }
+            *used = true;
+            Ok(bytes.clone())
         }
     }
 
@@ -930,7 +958,16 @@ pub mod __tsr_host_fetch {
                 }
                 Some(body)
             }
-            (None, Some(base)) => base.body.clone(),
+            (None, Some(base)) => {
+                if base.body.is_some() {
+                    let mut used = lock(&base.body_used);
+                    if *used {
+                        return Err(type_error("Body is unusable: Body has already been read"));
+                    }
+                    *used = true;
+                }
+                base.body.clone()
+            }
             (None, None) => None,
         };
         if body.is_some() && (method == "GET" || method == "HEAD") {
@@ -946,6 +983,7 @@ pub mod __tsr_host_fetch {
             url,
             headers,
             body,
+            body_used: Mutex::new(false),
             signal: init
                 .signal
                 .or_else(|| base.and_then(|base| base.signal.clone())),
@@ -968,6 +1006,51 @@ pub mod __tsr_host_fetch {
 
     pub fn request_headers(request: Request) -> Headers {
         request.0.headers.clone()
+    }
+
+    pub fn request_body_used(request: Request) -> bool {
+        *lock(&request.0.body_used)
+    }
+
+    pub fn request_clone(request: Request) -> Result<Request, Error> {
+        if *lock(&request.0.body_used) {
+            return Err(type_error("unusable"));
+        }
+        Ok(Request(Arc::new(Outgoing {
+            method: request.0.method.clone(),
+            url: request.0.url.clone(),
+            headers: headers_copy(request.0.headers.clone()),
+            body: request.0.body.clone(),
+            body_used: Mutex::new(false),
+            signal: request.0.signal.clone(),
+            options: request.0.options.clone(),
+        })))
+    }
+
+    pub fn request_text(request: Request) -> Promise<Vec<u16>> {
+        Promise::attempt(request.0.take().map(|bytes| {
+            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            units(&String::from_utf8_lossy(bytes))
+        }))
+    }
+
+    pub fn request_bytes(request: Request) -> Promise<Vec<u8>> {
+        Promise::attempt(request.0.take())
+    }
+
+    pub fn request_blob(request: Request) -> Promise<super::__tsr_host_blob::Blob> {
+        let media_type = request
+            .0
+            .headers
+            .get(&units("content-type"))
+            .map(|value| mime_type(&text(&value)))
+            .unwrap_or_default();
+        Promise::attempt(request.0.take().map(|bytes| {
+            super::__tsr_host_blob::build(
+                ::std::vec![super::__tsr_host_blob::from_bytes(bytes)],
+                &units(&media_type),
+            )
+        }))
     }
 
     /// `fetch(input, init?)`: a promise of the response. Undici rejects (it does not throw) when

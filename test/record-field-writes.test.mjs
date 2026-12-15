@@ -70,7 +70,21 @@ export function logical(): string {
   const g: Globals = {};
   const a = take(g);
   const b = take(g);
-  return a + ':' + b + ':' + g.issue;
+  let calls = 0;
+  const next = (s: string): string => { calls++; return s; };
+  const nextNum = (n: number): number => { calls++; return n; };
+  const rec: { text: string; count: number; flag: boolean; opt?: string } = { text: '', count: 0, flag: false };
+  rec.text ||= next('alpha');
+  rec.text ||= next('beta');
+  rec.text &&= next('gamma');
+  rec.count &&= nextNum(99);
+  rec.count ||= nextNum(7);
+  rec.count &&= nextNum(11);
+  rec.flag ||= true;
+  rec.flag &&= false;
+  rec.opt ||= next('set');
+  rec.opt &&= next('updated');
+  return a + ':' + b + ':' + g.issue + '|' + rec.text + ':' + rec.count + ':' + rec.flag + ':' + rec.opt + ':' + calls;
 }
 export function nested(): string {
   const p: Props = { n: 0 };

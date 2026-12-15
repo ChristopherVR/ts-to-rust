@@ -2299,6 +2299,9 @@ impl<'m> Emitter<'m> {
                         | Expr::ArrayPush { .. }
                         | Expr::ArrayPop { .. }
                         | Expr::ArraySplice { .. }
+                        | Expr::ArrayToSpliced { .. }
+                        | Expr::ArrayWith { .. }
+                        | Expr::TypedReorderCopy { .. }
                         | Expr::Diverge { .. }
                         | Expr::Js { .. }
                         | Expr::Host { .. }
@@ -2364,6 +2367,7 @@ impl<'m> Emitter<'m> {
                     let ty = self.expression_type(input, scope)?;
                     ty.map_key().is_some()
                         || ty == Scalar::host(crate::types::Host::UrlSearchParams)
+                        || ty == Scalar::host(crate::types::Host::Headers)
                 } =>
             {
                 if callback.accumulator.is_some() {
@@ -3128,7 +3132,9 @@ impl<'m> Emitter<'m> {
     ) -> Result<()> {
         let ty = self.expression_type(input, scope)?;
         let params = ty == Scalar::host(crate::types::Host::UrlSearchParams);
-        let (key_ty, value_ty) = if params {
+        let headers = ty == Scalar::host(crate::types::Host::Headers);
+        let host_pairs = params || headers;
+        let (key_ty, value_ty) = if host_pairs {
             (Scalar::Text, Some(Scalar::Text))
         } else if let Some(key_ty) = ty.map_key() {
             if ty.is_set() && callback.is_some() {
@@ -3137,12 +3143,12 @@ impl<'m> Emitter<'m> {
                 (key_ty, ty.map_value())
             }
         } else {
-            return invalid("expected a Map, Set or URLSearchParams to iterate");
+            return invalid("expected a Map, Set, Headers or URLSearchParams to iterate");
         };
         if value.is_some() && value_ty.is_none() {
             return invalid("a Set has no separate values");
         }
-        if !params
+        if !host_pairs
             && let Expr::Variable { name } = input
             && crate::effects::assigned_names(body).contains(name.as_str())
         {
@@ -3152,7 +3158,7 @@ impl<'m> Emitter<'m> {
         let owner = callback
             .and_then(|(_, name)| name)
             .filter(|name| used.contains(name.as_str()));
-        let source = if params {
+        let source = if host_pairs {
             self.expression(input, scope)?.rust
         } else if owner.is_some() {
             self.record_borrow(input, scope)?
@@ -3174,18 +3180,18 @@ impl<'m> Emitter<'m> {
                     Local {
                         ty,
                         mutable: false,
-                        borrowed: !params && ty.is_owned(),
+                        borrowed: !host_pairs && ty.is_owned(),
                     },
                 )?;
                 let emitted = self.emitted_name(name, scope);
-                Ok(if params || ty.is_owned() {
+                Ok(if host_pairs || ty.is_owned() {
                     emitted.to_owned()
                 } else {
                     format!("&{emitted}")
                 })
             };
             // Evaluate a computed receiver once, even when the callback reads it.
-            let source = if let Some(name) = owner.filter(|_| !params) {
+            let source = if let Some(name) = owner.filter(|_| !host_pairs) {
                 let emitted = pattern(Some(name), ty)?;
                 self.line(depth, &format!("let {emitted}: &{ty} = {source};"));
                 emitted
@@ -3193,11 +3199,16 @@ impl<'m> Emitter<'m> {
                 source
             };
             let header = match value_ty {
-                Some(value_ty) if params => {
+                Some(value_ty) if host_pairs => {
                     let key = pattern(key, key_ty)?;
                     let value = pattern(value, value_ty)?;
                     let owner = pattern(owner, ty)?;
-                    format!("for ({key}, {value}, {owner}) in ({source}).entries() {{")
+                    let iter = if headers {
+                        "entries_with_owner"
+                    } else {
+                        "entries"
+                    };
+                    format!("for ({key}, {value}, {owner}) in ({source}).{iter}() {{")
                 }
                 Some(_) if ty.is_set() => {
                     // Set.forEach supplies the same value as both value and key.
@@ -3326,9 +3337,8 @@ impl<'m> Emitter<'m> {
                 invalid(format!("{op:?} callback must produce {expected}"))
             }
         };
-        if (*op == CallbackOp::Reduce) != callback.accumulator.is_some()
-            || (*op == CallbackOp::Reduce) != initial.is_some()
-        {
+        let is_reduce = matches!(op, CallbackOp::Reduce | CallbackOp::ReduceRight);
+        if is_reduce != callback.accumulator.is_some() || is_reduce != initial.is_some() {
             return invalid("reduce takes an accumulator and an initial value");
         }
         let (start, ty, each): (String, Scalar, AfterCallback) = match op {
@@ -3387,9 +3397,13 @@ impl<'m> Emitter<'m> {
                     }),
                 )
             }
-            CallbackOp::Find | CallbackOp::FindNullable => {
+            CallbackOp::Find
+            | CallbackOp::FindNullable
+            | CallbackOp::FindLast
+            | CallbackOp::FindLastNullable => {
                 needs(Scalar::Bool)?;
-                let nullable = matches!(op, CallbackOp::FindNullable);
+                let nullable =
+                    matches!(op, CallbackOp::FindNullable | CallbackOp::FindLastNullable);
                 let result = if nullable {
                     ty.element().and_then(Scalar::optional)
                 } else {
@@ -3426,7 +3440,18 @@ impl<'m> Emitter<'m> {
                     }),
                 )
             }
-            CallbackOp::Reduce => {
+            CallbackOp::FindLastIndex => {
+                needs(Scalar::Bool)?;
+                let position = format!("__tsr_index_{label}");
+                (
+                    format!("let mut {out}: f64 = -1.0;"),
+                    Scalar::F64,
+                    Box::new(move |value: &str, _: &str| {
+                        format!("if {value} {{\n    {out} = {position} as f64;\n    break;\n}}")
+                    }),
+                )
+            }
+            CallbackOp::Reduce | CallbackOp::ReduceRight => {
                 let Some(initial) = initial else {
                     return invalid("reduce requires an initial value");
                 };
@@ -3440,7 +3465,7 @@ impl<'m> Emitter<'m> {
                 )
             }
         };
-        let result_name = if *op == CallbackOp::Reduce {
+        let result_name = if is_reduce {
             format!("__tsr_acc_{label}")
         } else if *op == CallbackOp::DynMap {
             format!("{}::Value::slots(__tsr_out_{label})", dynamic::MODULE)
@@ -4168,6 +4193,47 @@ impl<'m> Emitter<'m> {
         ))
     }
 
+    fn replace_text_with(
+        &self,
+        all: bool,
+        input: String,
+        pattern: String,
+        closure: &Expr,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let (function, ty, fallible) = self.replacement(closure, scope)?;
+        let Some((types, Scalar::Text)) = ty.signature() else {
+            return invalid("a replacement function returns a string");
+        };
+        let text = self.fresh_local_name("__tsr_text", scope);
+        let needle = self.fresh_local_name("__tsr_needle", scope);
+        let range = self.fresh_local_name("__tsr_range", scope);
+        let replace = self.fresh_local_name("__tsr_replace", scope);
+        let output = self.fresh_local_name("__tsr_output", scope);
+        let copied = self.fresh_local_name("__tsr_copied", scope);
+        let piece = self.fresh_local_name("__tsr_piece", scope);
+        let mut args = Vec::with_capacity(types.len());
+        for (index, ty) in types.iter().enumerate() {
+            args.push(match (index, *ty) {
+                (0, Scalar::Text) => format!("{text}[{range}.0..{range}.1].to_vec()"),
+                (1, Scalar::F64) => format!("{range}.0 as f64"),
+                (2, Scalar::Text) => format!("{text}.to_vec()"),
+                _ => return invalid("unsupported replacement function parameter"),
+            });
+        }
+        let piece_value = format!("{replace}({})", args.join(", "));
+        let piece_value = if fallible {
+            self.must_propagate(&piece_value)?
+        } else {
+            piece_value
+        };
+        self.require_helpers(&["find_positions", "find_units", "text_vec"]);
+        let module = self.text_module();
+        Ok(format!(
+            "{{ let {text}: ::std::vec::Vec<u16> = {input}.to_vec(); let {needle}: ::std::vec::Vec<u16> = {pattern}.to_vec(); let mut {replace} = {function}; let mut {output}: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity({text}.len()); let mut {copied} = 0usize; for {range} in self::{module}::find_positions(&{text}, &{needle}, {all}) {{ let {piece} = {piece_value}; {output}.extend_from_slice(&{text}[{copied}..{range}.0]); {output}.extend({piece}); {copied} = {range}.1; }} {output}.extend_from_slice(&{text}[{copied}.min({text}.len())..]); {output} }}"
+        ))
+    }
+
     /// A replacement function of `replace`: a closure, or a function value by name (a local
     /// closure borrowed mutably, a function parameter reborrowed, a function pointer), with
     /// its type and whether it can throw (it returns a `Result`).
@@ -4762,7 +4828,9 @@ impl<'m> Emitter<'m> {
                 },
             )?;
             Some(self.emitted_name(name, &inner).to_owned())
-        } else if op == Some(CallbackOp::Reduce) && !live && !matches!(input, Expr::Variable { .. })
+        } else if matches!(op, Some(CallbackOp::Reduce | CallbackOp::ReduceRight))
+            && !live
+            && !matches!(input, Expr::Variable { .. })
         {
             // Evaluation order also matters when the reducer ignores its fourth argument.
             Some(format!("__tsr_source_{label}"))
@@ -4776,7 +4844,7 @@ impl<'m> Emitter<'m> {
             let values = format!("__tsr_values_{label}");
             format!("let {values}: {ty} = {source}; let {name} = {values}.as_slice();")
         } else if let Some(name) = &owner {
-            let source = self.record_borrow(input, scope)?;
+            let source = self.array_view(input, scope)?;
             format!("let {name}: &[_] = {source};")
         } else {
             String::new()
@@ -4885,11 +4953,27 @@ impl<'m> Emitter<'m> {
             };
             (pattern, format!("{view}.iter()"))
         };
-        let (enumerate, iterator) = if callback.index.is_some() {
+        let reverse = matches!(
+            op,
+            Some(
+                CallbackOp::FindLast
+                    | CallbackOp::FindLastNullable
+                    | CallbackOp::FindLastIndex
+                    | CallbackOp::ReduceRight
+            )
+        );
+        let need_index = callback.index.is_some() || matches!(op, Some(CallbackOp::FindLastIndex));
+        let (enumerate, iterator) = if need_index {
             (
                 format!("({position}, {pattern})"),
-                format!("{iterator}.enumerate()"),
+                if reverse {
+                    format!("{iterator}.enumerate().rev()")
+                } else {
+                    format!("{iterator}.enumerate()")
+                },
             )
+        } else if reverse {
+            (pattern, format!("{iterator}.rev()"))
         } else {
             (pattern, iterator)
         };
@@ -4928,7 +5012,12 @@ impl<'m> Emitter<'m> {
                 .expression(array, scope)?
                 .expect(Scalar::dynamic(), "dynamic array")?;
             let read = match op {
-                Some(CallbackOp::Find | CallbackOp::FindIndex) => {
+                Some(
+                    CallbackOp::Find
+                    | CallbackOp::FindIndex
+                    | CallbackOp::FindLast
+                    | CallbackOp::FindLastIndex,
+                ) => {
                     format!("let {slot} = {live}.element({position});")
                 }
                 Some(CallbackOp::Map) => format!("let {slot} = {live}.mapped({position});"),
@@ -4939,8 +5028,13 @@ impl<'m> Emitter<'m> {
                     "let ::core::option::Option::Some({slot}) = {live}.visit({position}) else {{ continue; }};"
                 ),
             };
+            let range = if reverse {
+                format!("(0..{live}.walk_length()).rev()")
+            } else {
+                format!("0..{live}.walk_length()")
+            };
             text = format!(
-                "let {live} = {array};\n{pad}for {position} in 0..{live}.walk_length() {{\n{pad2}{read}\n{pad2}let {item} = &{slot};\n"
+                "let {live} = {array};\n{pad}for {position} in {range} {{\n{pad2}{read}\n{pad2}let {item} = &{slot};\n"
             );
         }
         for line in &prologue {
@@ -6613,8 +6707,10 @@ impl<'m> Emitter<'m> {
                     | T::Nfc
                     | T::Nfd
                     | T::Nfkc
-                    | T::Nfkd => 0,
-                    T::Repeat | T::Index | T::LocaleCompare | T::At => 1,
+                    | T::Nfkd
+                    | T::IsWellFormed
+                    | T::ToWellFormed => 0,
+                    T::Repeat | T::Index | T::LocaleCompare | T::At | T::Normalize => 1,
                     _ => 2,
                 };
                 if args.len() > arity {
@@ -6630,6 +6726,40 @@ impl<'m> Emitter<'m> {
                     return Ok(Rendered {
                         ty: Scalar::OptionalText,
                         rust: format!("{read}.map(|unit| ::std::vec![unit])"),
+                    });
+                }
+                if *op == T::Normalize {
+                    let form = text(0, "&[78, 70, 67]")?;
+                    let call = format!(
+                        "self::__tsr_normalize::checked_form({view}, {form}).map_err(|invalid| if invalid {{ self::__tsr_error::Error::new(\"RangeError\", \"The normalization form should be one of NFC, NFD, NFKC, NFKD.\".encode_utf16().collect()) }} else {{ self::__tsr_error::Error::range(::core::option::Option::None) }})"
+                    );
+                    let rust = if propagate {
+                        self.must_propagate(&call)?
+                    } else {
+                        call
+                    };
+                    return Ok(Rendered {
+                        ty: Scalar::Text,
+                        rust,
+                    });
+                }
+                if matches!(op, T::ReplaceWith | T::ReplaceAllWith) {
+                    let [pattern, closure] = args.as_slice() else {
+                        return invalid(
+                            "replace with a function requires a pattern and a callback",
+                        );
+                    };
+                    let pattern = self.text_view(pattern, scope)?;
+                    let rust = self.replace_text_with(
+                        *op == T::ReplaceAllWith,
+                        view,
+                        pattern,
+                        closure,
+                        scope,
+                    )?;
+                    return Ok(Rendered {
+                        ty: Scalar::Text,
+                        rust,
                     });
                 }
                 if let Some((compose, compatibility)) = match op {
@@ -6678,7 +6808,18 @@ impl<'m> Emitter<'m> {
                     T::Index => &["text_index", "text_vec"],
                     T::At => &["relative_at", "text_integer", "text_vec"],
                     T::CodePoints => &["code_points"],
-                    T::Nfc | T::Nfd | T::Nfkc | T::Nfkd => &[],
+                    T::IsWellFormed => &["is_well_formed"],
+                    T::ToWellFormed => &["to_well_formed", "text_vec"],
+                    T::Replace | T::ReplaceAll => {
+                        &["replace_text", "find_positions", "find_units", "text_vec"]
+                    }
+                    T::Nfc
+                    | T::Nfd
+                    | T::Nfkc
+                    | T::Nfkd
+                    | T::Normalize
+                    | T::ReplaceWith
+                    | T::ReplaceAllWith => &[],
                     T::ToNumber => &["to_number", "text_space"],
                     T::LocaleCompare => &["locale_compare", "text_vec"],
                 };
@@ -6800,8 +6941,30 @@ impl<'m> Emitter<'m> {
                     ),
                     T::ToNumber => (Scalar::F64, format!("to_number({view})")),
                     T::CodePoints => (Scalar::TextArray, format!("code_points({view})")),
-                    T::Nfc | T::Nfd | T::Nfkc | T::Nfkd => {
-                        unreachable!("normalization is rendered above")
+                    T::IsWellFormed => (Scalar::Bool, format!("is_well_formed({view})")),
+                    T::ToWellFormed => (Scalar::Text, format!("to_well_formed({view})")),
+                    T::Replace | T::ReplaceAll => {
+                        let [pattern, replacement] = args.as_slice() else {
+                            return invalid("replace requires a pattern and a replacement");
+                        };
+                        let pattern = self.text_view(pattern, scope)?;
+                        let replacement = self.text_view(replacement, scope)?;
+                        (
+                            Scalar::Text,
+                            format!(
+                                "replace_text({view}, {pattern}, {replacement}, {})",
+                                *op == T::ReplaceAll
+                            ),
+                        )
+                    }
+                    T::Nfc
+                    | T::Nfd
+                    | T::Nfkc
+                    | T::Nfkd
+                    | T::Normalize
+                    | T::ReplaceWith
+                    | T::ReplaceAllWith => {
+                        unreachable!("normalization and replace-with are rendered above")
                     }
                 };
                 (ty, format!("self::{module}::{call}"))
@@ -7932,6 +8095,142 @@ impl<'m> Emitter<'m> {
                         if local.borrowed { "" } else { "&mut " },
                         self.emitted_name(name, scope),
                     ),
+                )
+            }
+            Expr::ArrayToSpliced {
+                input,
+                start,
+                count,
+                items,
+                spread,
+            } => {
+                let ty = self.expression_type(input, scope)?;
+                let Some(element) = ty.element() else {
+                    return invalid("toSpliced requires an array");
+                };
+                let view = self.array_view(input, scope)?;
+                let position = |value: &Option<Box<Expr>>| -> Result<String> {
+                    Ok(match value {
+                        Some(value) => format!(
+                            "::core::option::Option::Some({})",
+                            self.expression(value, scope)?
+                                .expect(Scalar::F64, "toSpliced position")?
+                        ),
+                        None => "::core::option::Option::None".to_owned(),
+                    })
+                };
+                let inserted = if let Some(spread) = spread {
+                    if !items.is_empty() {
+                        return invalid("toSpliced expects either items or a spread array");
+                    }
+                    self.owned_value(spread, scope)?
+                        .expect(ty, "toSpliced arguments")?
+                } else {
+                    let items = items
+                        .iter()
+                        .map(|item| {
+                            self.owned_value(item, scope)?
+                                .expect(element, "spliced element")
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    format!("::std::vec![{}]", items.join(", "))
+                };
+                self.require_helpers(&["array_splice"]);
+                let module = self.array_module();
+                (
+                    ty,
+                    format!(
+                        "{{ let mut __tsr_copy = ({view}).to_vec(); let __tsr_start = {}; let __tsr_count = {}; let __tsr_items = {inserted}; let _ = self::{module}::splice(&mut __tsr_copy, __tsr_start, __tsr_count, __tsr_items); __tsr_copy }}",
+                        position(start)?,
+                        position(count)?,
+                    ),
+                )
+            }
+            Expr::ArrayWith {
+                input,
+                index,
+                value,
+            } => {
+                let ty = self.expression_type(input, scope)?;
+                let (out_ty, copy_expr, val_expr, is_typed) = if let Some(element) = ty.element() {
+                    let view = self.array_view(input, scope)?;
+                    let val = self
+                        .owned_value(value, scope)?
+                        .expect(element, "with value")?;
+                    (ty, format!("({view}).to_vec()"), val, false)
+                } else if ty == Scalar::Bytes || ty.typed().is_some() {
+                    let kind = ty.typed().unwrap_or(crate::types::Typed::U8);
+                    let out_ty = if ty == Scalar::Bytes || kind == crate::types::Typed::View {
+                        Scalar::typed_of(crate::types::Typed::U8)
+                    } else {
+                        ty
+                    };
+                    let copy = if ty == Scalar::Bytes || kind == crate::types::Typed::View {
+                        format!("({}).to_vec()", self.expression(input, scope)?.rust)
+                    } else {
+                        format!("({}).to_vec()", self.array_view(input, scope)?)
+                    };
+                    let num = self
+                        .expression(value, scope)?
+                        .expect(Scalar::F64, "with value")?;
+                    let val = self.typed_conversion(kind, &num);
+                    (out_ty, copy, val, true)
+                } else {
+                    return invalid("with requires an array or typed array");
+                };
+                let idx = self
+                    .expression(index, scope)?
+                    .expect(Scalar::F64, "with index")?;
+                let err_expr = if is_typed {
+                    "::core::result::Result::<(), self::__tsr_error::Error>::Err(self::__tsr_error::Error::new(\"RangeError\", \"Invalid typed array index\".encode_utf16().collect()))".to_owned()
+                } else {
+                    self.require_helpers(&["number_text"]);
+                    let int_mod = self.int_module();
+                    format!(
+                        "::core::result::Result::<(), self::__tsr_error::Error>::Err({{ let mut __tsr_msg = \"Invalid index : \".encode_utf16().collect::<::std::vec::Vec<u16>>(); __tsr_msg.extend(self::{int_mod}::number_text(__tsr_rel)); self::__tsr_error::Error::new(\"RangeError\", __tsr_msg) }})"
+                    )
+                };
+                let fail_stmt = self.must_propagate(&err_expr)?;
+                (
+                    out_ty,
+                    format!(
+                        "{{ let mut __tsr_out = {copy_expr}; let __tsr_idx: f64 = {idx}; let __tsr_val = {val_expr}; let __tsr_rel = if __tsr_idx.is_nan() {{ 0.0_f64 }} else {{ __tsr_idx.trunc() }}; let __tsr_actual = if __tsr_rel < 0.0 {{ __tsr_rel + __tsr_out.len() as f64 }} else {{ __tsr_rel }}; if !__tsr_actual.is_finite() || __tsr_actual < 0.0 || __tsr_actual >= __tsr_out.len() as f64 {{ {fail_stmt}; }} __tsr_out[__tsr_actual as usize] = __tsr_val; __tsr_out }}"
+                    ),
+                )
+            }
+            Expr::TypedReorderCopy { input, sort } => {
+                let ty = self.expression_type(input, scope)?;
+                let kind = if ty == Scalar::Bytes {
+                    crate::types::Typed::U8
+                } else if let Some(kind) = ty.typed() {
+                    kind
+                } else {
+                    return invalid("toReversed and toSorted require a typed array");
+                };
+                let (out_ty, copy) = if ty == Scalar::Bytes || kind == crate::types::Typed::View {
+                    (
+                        Scalar::typed_of(crate::types::Typed::U8),
+                        format!("({}).to_vec()", self.expression(input, scope)?.rust),
+                    )
+                } else {
+                    (ty, format!("({}).to_vec()", self.array_view(input, scope)?))
+                };
+                let op = if *sort
+                    && matches!(
+                        kind,
+                        crate::types::Typed::F16
+                            | crate::types::Typed::F32
+                            | crate::types::Typed::F64
+                    ) {
+                    "__tsr_copy[..].sort_by(|left, right| left.is_nan().cmp(&right.is_nan()).then_with(|| left.total_cmp(right)));"
+                } else if *sort {
+                    "__tsr_copy[..].sort_unstable();"
+                } else {
+                    "__tsr_copy[..].reverse();"
+                };
+                (
+                    out_ty,
+                    format!("{{ let mut __tsr_copy = {copy}; {op} __tsr_copy }}"),
                 )
             }
             Expr::DictHas {
@@ -10831,6 +11130,10 @@ pub mod __tsr_error {
             Self::object(name.encode_utf16().collect(), message, DomException)
         }
 
+        pub fn dom_exception_text(name: ::std::vec::Vec<u16>, message: ::std::vec::Vec<u16>) -> Self {
+            Self::object(name, message, DomException)
+        }
+
         pub fn is_dom_exception(&self) -> bool {
             self.value.as_deref().is_some_and(|value| value.is::<DomException>())
         }
@@ -10998,6 +11301,9 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::DictValues { .. }
             | Expr::DictEntries { .. }
             | Expr::ArraySplice { .. }
+            | Expr::ArrayToSpliced { .. }
+            | Expr::ArrayWith { .. }
+            | Expr::TypedReorderCopy { .. }
             | Expr::Mutate { op: crate::ir::Mutation::Splice | crate::ir::Mutation::SpliceSpread, .. }
             | Expr::MapLiteral { .. }
             | Expr::MapMerge { .. }

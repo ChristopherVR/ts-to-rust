@@ -375,9 +375,14 @@ test('DOMException locals retain their type and identity without async runtime s
 export function direct(): string {
   const original = new DOMException('description', 'TypeError');
   const alias = original;
+  const make = (msg: string, name?: string): string => {
+    const err = new DOMException(msg, name);
+    return err.name + ':' + err.message + ':' + err.code;
+  };
+  const dyn = [make('m1', 'AbortError'), make('m2', 'TimeoutError'), make('m3', 'CustomName'), make('m4', undefined)].join(';');
   return [typeof DOMException, String(original instanceof DOMException), String(original instanceof TypeError),
     String(alias === original), String(alias === new DOMException('description', 'TypeError')),
-    original.name, original.message, String(new DOMException(undefined, undefined))].join('|');
+    original.name, original.message, String(new DOMException(undefined, undefined)), dyn].join('|');
 }
 `);
 });

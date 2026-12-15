@@ -40041,6 +40041,10 @@ pub mod __tsr_error {
             Self::object(name.encode_utf16().collect(), message, DomException)
         }
 
+        pub fn dom_exception_text(name: ::std::vec::Vec<u16>, message: ::std::vec::Vec<u16>) -> Self {
+            Self::object(name, message, DomException)
+        }
+
         pub fn is_dom_exception(&self) -> bool {
             self.value.as_deref().is_some_and(|value| value.is::<DomException>())
         }

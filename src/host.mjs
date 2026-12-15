@@ -45,13 +45,16 @@ const HOST_TYPES = new Map([
   ['Response', { type: 'host<response>', members: { status: 'number', ok: 'boolean', statusText: 'string', url: 'string',
     redirected: 'boolean', headers: 'object', bodyUsed: 'boolean', body: 'object', text: 'function', arrayBuffer: 'function',
     bytes: 'function', json: 'function', blob: 'function', clone: 'function', type: 'string' } }],
-  ['Request', { type: 'host<request>', members: { url: 'string', method: 'string', headers: 'object' } }],
+  ['Request', { type: 'host<request>', members: { url: 'string', method: 'string', headers: 'object',
+    bodyUsed: 'boolean', clone: 'function', text: 'function', arrayBuffer: 'function', bytes: 'function',
+    json: 'function', blob: 'function' } }],
   ['RequestInit', { type: 'host<requestinit>', members: {} }],
   ['ReadableStream', { type: 'host<bodystream>', members: { locked: 'boolean', getReader: 'function', cancel: 'function' } }],
   ['ReadableStreamDefaultReader', { type: 'host<bodyreader>', members: { read: 'function', cancel: 'function',
     releaseLock: 'function' } }],
   ['Headers', { type: 'host<headers>', members: { append: 'function', delete: 'function', get: 'function',
-    getSetCookie: 'function', has: 'function', set: 'function', keys: 'function', values: 'function' } }],
+    getSetCookie: 'function', has: 'function', set: 'function', keys: 'function', values: 'function',
+    entries: 'function', forEach: 'function' } }],
   ...CANVAS_TYPES,
 ]);
 // The globals only the browser target has (`--target browser`, see src/canvas.mjs).
@@ -102,7 +105,15 @@ const ARRAY_MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'so
 // Global functions from one string to a string (that can throw).
 const TEXT_FUNCTIONS = new Set(['atob', 'btoa', 'encodeURIComponent', 'encodeURI', 'decodeURIComponent', 'decodeURI']);
 const USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
-const TYPED = new Map([['Uint8Array', 'typed<u8>'], ['Uint32Array', 'typed<u32>'], ['Int32Array', 'typed<i32>']]);
+const TYPED = new Map([
+  ['Int8Array', 'typed<i8>'],
+  ['Uint8Array', 'typed<u8>'],
+  ['Uint8ClampedArray', 'typed<u8c>'],
+  ['Int16Array', 'typed<i16>'],
+  ['Uint16Array', 'typed<u16>'],
+  ['Int32Array', 'typed<i32>'],
+  ['Uint32Array', 'typed<u32>'],
+]);
 
 // The Node.js built-in modules the layer provides, and the declarations of them it adds to a
 // program without `@types/node` (they declare only the supported functions).
@@ -2404,7 +2415,7 @@ export function createHost(ctx) {
     const FIELDS = {
       Response: { type: 'text', status: 'f64', ok: 'bool', statusText: 'text', url: 'text', redirected: 'bool', headers: 'host<headers>',
         bodyUsed: 'bool', body: 'optional<host<bodystream>>' },
-      Request: { url: 'text', method: 'text', headers: 'host<headers>' },
+      Request: { url: 'text', method: 'text', headers: 'host<headers>', bodyUsed: 'bool' },
       ReadableStream: { locked: 'bool' },
       ReadableStreamReadResult: { done: 'bool' },
     };
@@ -2445,6 +2456,15 @@ export function createHost(ctx) {
       if (method === 'json') return host('response.json', [receiver], 'promise<dyn>');
       if (method === 'blob') return host('response.blob', [receiver], 'promise<host<blob>>');
       fail(node, `Response.${method} is not supported by the host layer`);
+    }
+    if (owner === 'Request') {
+      noArguments();
+      if (method === 'clone') return host('request.clone', [receiver], 'host<request>');
+      if (method === 'text') return host('request.text', [receiver], 'promise<text>');
+      if (method === 'arrayBuffer' || method === 'bytes') return host('request.bytes', [receiver], 'promise<typed<u8>>');
+      if (method === 'json') return host('request.json', [receiver], 'promise<dyn>');
+      if (method === 'blob') return host('request.blob', [receiver], 'promise<host<blob>>');
+      fail(node, `Request.${method} is not supported by the host layer`);
     }
     if (owner === 'ReadableStream') {
       if (method === 'getReader') {
@@ -2501,8 +2521,8 @@ export function createHost(ctx) {
     const array = randomFillTarget(node);
     if (!array) return undefined;
     const target = changeableLocal(array, 'getRandomValues', locals);
-    if (!target || !['typed<u8>', 'typed<u8c>', 'typed<u32>', 'typed<i32>'].includes(target.local.type)) {
-      fail(array, 'getRandomValues fills a local Uint8Array, Uint8ClampedArray, Uint32Array or Int32Array (or a parameter the function changes)');
+    if (!target || !['typed<i8>', 'typed<u8>', 'typed<u8c>', 'typed<i16>', 'typed<u16>', 'typed<u32>', 'typed<i32>'].includes(target.local.type)) {
+      fail(array, 'getRandomValues fills a local integer typed array (or a parameter the function changes)');
     }
     const crypto = lower(node.expression.expression, locals, 'host<crypto>', 'the crypto object');
     return [{ kind: 'hostupdate', op: 'getRandomValues', name: target.local.name, args: [crypto] }];
@@ -2559,20 +2579,27 @@ export function createHost(ctx) {
     return [{ kind: 'expr', value: { kind: 'host', op: leadingSpread ? 'console.assert_spread' : 'console.' + function_, args } }];
   }
 
-  // `new DOMException(message?, name?)` with a literal name: the error's name and message, or
-  // undefined for another expression.
+  // `new DOMException(message?, name?)`: the error's name and message, or undefined for another
+  // expression.
   function domException(node, locals) {
     node = strip(node);
     if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression) || node.expression.text !== 'DOMException'
         || !libraryDeclared(checker.getSymbolAtLocation(node.expression))) return undefined;
     const args = node.arguments ?? [];
     if (args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'DOMException takes a message and a name');
-    const name = args[1] && !ctx.isUndefined(strip(args[1])) && strip(args[1]);
-    if (name && !ts.isStringLiteralLike(name)) fail(name, 'the DOMException name must be a string literal');
+    const nameNode = args[1] && !ctx.isUndefined(strip(args[1])) && strip(args[1]);
     const message = args[0] && !ctx.isUndefined(strip(args[0]))
       ? lower(args[0], locals, 'text', 'the DOMException message') : { kind: 'textliteral', units: [] };
-    // The emitter takes any name with this prefix (it checks the built-in errors' names).
-    return { name: 'DOMException:' + (name ? name.text : 'Error'), message };
+    if (!nameNode) return { name: 'DOMException:Error', message };
+    if (ts.isStringLiteralLike(nameNode)) return { name: 'DOMException:' + nameNode.text, message };
+    const nameVal = ctx.expression(nameNode, locals);
+    if (nameVal.type !== 'text' && nameVal.type !== 'optionaltext') {
+      fail(nameNode, 'the DOMException name must be a string');
+    }
+    const domName = nameVal.type === 'optionaltext'
+      ? { kind: 'bytefallback', left: nameVal.ir, right: { kind: 'textliteral', units: [69, 114, 114, 111, 114] } }
+      : nameVal.ir;
+    return { name: 'DOMException:Error', dom_name: domName, message };
   }
 
   // Whether an identifier names a host global (`process`, `crypto`) by its declarations.

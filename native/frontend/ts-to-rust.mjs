@@ -5142,7 +5142,18 @@ var HOST_TYPES = new Map([
     clone: "function",
     type: "string"
   } }],
-  ["Request", { type: "host<request>", members: { url: "string", method: "string", headers: "object" } }],
+  ["Request", { type: "host<request>", members: {
+    url: "string",
+    method: "string",
+    headers: "object",
+    bodyUsed: "boolean",
+    clone: "function",
+    text: "function",
+    arrayBuffer: "function",
+    bytes: "function",
+    json: "function",
+    blob: "function"
+  } }],
   ["RequestInit", { type: "host<requestinit>", members: {} }],
   ["ReadableStream", { type: "host<bodystream>", members: { locked: "boolean", getReader: "function", cancel: "function" } }],
   ["ReadableStreamDefaultReader", { type: "host<bodyreader>", members: {
@@ -5158,7 +5169,9 @@ var HOST_TYPES = new Map([
     has: "function",
     set: "function",
     keys: "function",
-    values: "function"
+    values: "function",
+    entries: "function",
+    forEach: "function"
   } }],
   ...CANVAS_TYPES
 ]);
@@ -5242,7 +5255,15 @@ var NODE_VERSION2 = "v24.14.1";
 var ARRAY_MUTATORS = /* @__PURE__ */ new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
 var TEXT_FUNCTIONS = /* @__PURE__ */ new Set(["atob", "btoa", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"]);
 var USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
-var TYPED = /* @__PURE__ */ new Map([["Uint8Array", "typed<u8>"], ["Uint32Array", "typed<u32>"], ["Int32Array", "typed<i32>"]]);
+var TYPED = /* @__PURE__ */ new Map([
+  ["Int8Array", "typed<i8>"],
+  ["Uint8Array", "typed<u8>"],
+  ["Uint8ClampedArray", "typed<u8c>"],
+  ["Int16Array", "typed<i16>"],
+  ["Uint16Array", "typed<u16>"],
+  ["Int32Array", "typed<i32>"],
+  ["Uint32Array", "typed<u32>"]
+]);
 var PATH_MODULES = /* @__PURE__ */ new Set(["node:path", "path", "node:path/posix", "path/posix", "node:path/win32", "path/win32"]);
 var HOST_MODULES = /* @__PURE__ */ new Set([
   "node:fs",
@@ -7354,7 +7375,7 @@ function createHost(ctx) {
         bodyUsed: "bool",
         body: "optional<host<bodystream>>"
       },
-      Request: { url: "text", method: "text", headers: "host<headers>" },
+      Request: { url: "text", method: "text", headers: "host<headers>", bodyUsed: "bool" },
       ReadableStream: { locked: "bool" },
       ReadableStreamReadResult: { done: "bool" }
     };
@@ -7401,6 +7422,15 @@ function createHost(ctx) {
       if (method === "json") return host("response.json", [receiver], "promise<dyn>");
       if (method === "blob") return host("response.blob", [receiver], "promise<host<blob>>");
       fail3(node, `Response.${method} is not supported by the host layer`);
+    }
+    if (owner === "Request") {
+      noArguments();
+      if (method === "clone") return host("request.clone", [receiver], "host<request>");
+      if (method === "text") return host("request.text", [receiver], "promise<text>");
+      if (method === "arrayBuffer" || method === "bytes") return host("request.bytes", [receiver], "promise<typed<u8>>");
+      if (method === "json") return host("request.json", [receiver], "promise<dyn>");
+      if (method === "blob") return host("request.blob", [receiver], "promise<host<blob>>");
+      fail3(node, `Request.${method} is not supported by the host layer`);
     }
     if (owner === "ReadableStream") {
       if (method === "getReader") {
@@ -7474,8 +7504,8 @@ function createHost(ctx) {
     const array = randomFillTarget(node);
     if (!array) return void 0;
     const target = changeableLocal(array, "getRandomValues", locals);
-    if (!target || !["typed<u8>", "typed<u8c>", "typed<u32>", "typed<i32>"].includes(target.local.type)) {
-      fail3(array, "getRandomValues fills a local Uint8Array, Uint8ClampedArray, Uint32Array or Int32Array (or a parameter the function changes)");
+    if (!target || !["typed<i8>", "typed<u8>", "typed<u8c>", "typed<i16>", "typed<u16>", "typed<u32>", "typed<i32>"].includes(target.local.type)) {
+      fail3(array, "getRandomValues fills a local integer typed array (or a parameter the function changes)");
     }
     const crypto = lower(node.expression.expression, locals, "host<crypto>", "the crypto object");
     return [{ kind: "hostupdate", op: "getRandomValues", name: target.local.name, args: [crypto] }];
@@ -7540,10 +7570,16 @@ function createHost(ctx) {
     if (!typescript_default.isNewExpression(node) || !typescript_default.isIdentifier(node.expression) || node.expression.text !== "DOMException" || !libraryDeclared(checker.getSymbolAtLocation(node.expression))) return void 0;
     const args = node.arguments ?? [];
     if (args.length > 2 || args.some(typescript_default.isSpreadElement)) fail3(node, "DOMException takes a message and a name");
-    const name = args[1] && !ctx.isUndefined(strip3(args[1])) && strip3(args[1]);
-    if (name && !typescript_default.isStringLiteralLike(name)) fail3(name, "the DOMException name must be a string literal");
+    const nameNode = args[1] && !ctx.isUndefined(strip3(args[1])) && strip3(args[1]);
     const message = args[0] && !ctx.isUndefined(strip3(args[0])) ? lower(args[0], locals, "text", "the DOMException message") : { kind: "textliteral", units: [] };
-    return { name: "DOMException:" + (name ? name.text : "Error"), message };
+    if (!nameNode) return { name: "DOMException:Error", message };
+    if (typescript_default.isStringLiteralLike(nameNode)) return { name: "DOMException:" + nameNode.text, message };
+    const nameVal = ctx.expression(nameNode, locals);
+    if (nameVal.type !== "text" && nameVal.type !== "optionaltext") {
+      fail3(nameNode, "the DOMException name must be a string");
+    }
+    const domName = nameVal.type === "optionaltext" ? { kind: "bytefallback", left: nameVal.ir, right: { kind: "textliteral", units: [69, 114, 114, 111, 114] } } : nameVal.ir;
+    return { name: "DOMException:Error", dom_name: domName, message };
   }
   const isGlobal = (node) => typescript_default.isIdentifier(node) && globals.has(node.text) && Boolean(hostValue(node));
   const isAbsentGlobal = (node) => !ctx.browser && typescript_default.isIdentifier(node) && BROWSER_NAMES.has(node.text) && Boolean(hostValue(node));
@@ -31705,7 +31741,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       "every",
       "find",
       "findIndex",
+      "findLast",
+      "findLastIndex",
       "reduce",
+      "reduceRight",
+      "toReversed",
+      "toSorted",
+      "toSpliced",
+      "with",
       "toLowerCase",
       "toUpperCase",
       "trim",
@@ -31719,7 +31762,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       "padEnd",
       "repeat",
       "substring",
-      "substr"
+      "substr",
+      "isWellFormed",
+      "toWellFormed"
     ].includes(node.expression.name.text)) {
       validateData(node.expression.expression);
       return node.arguments.forEach(validateData);
@@ -33504,8 +33549,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const left = stripParens3(node.left);
       const member = memberAt(left);
       const read = { kind: "load", target: fieldTarget(left, member, locals) };
-      if (nullishOf(member.type)) return { type: nullishOf(member.type), ir: { kind: "unwrap", value: { kind: "unwrap", value: read } } };
-      return definedOf(member.type) ? { type: definedOf(member.type), ir: { kind: "unwrap", value: read } } : { type: member.type, ir: read };
+      if (node.operatorToken.kind === K16.QuestionQuestionEqualsToken) {
+        if (nullishOf(member.type)) return { type: nullishOf(member.type), ir: { kind: "unwrap", value: { kind: "unwrap", value: read } } };
+        return definedOf(member.type) ? { type: definedOf(member.type), ir: { kind: "unwrap", value: read } } : { type: member.type, ir: read };
+      }
+      const targetType = valueType(typeAt(node)) ?? member.type;
+      if (targetType === member.type) return { type: member.type, ir: read };
+      if (definedOf(member.type) === targetType) return { type: targetType, ir: { kind: "unwrap", value: read } };
+      if (nullishOf(member.type) === targetType) return { type: targetType, ir: { kind: "unwrap", value: { kind: "unwrap", value: read } } };
+      return { type: member.type, ir: read };
     }
     const js = interop.expression(node, locals) ?? host.expression(node, locals);
     if (js) return js;
@@ -36383,7 +36435,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function collectionType(node, iteration = false) {
     const value = valueType(typeAt(node));
-    if (iteration && value === "host<urlsearchparams>") return value;
+    if (iteration && (value === "host<urlsearchparams>" || value === "host<headers>")) return value;
     const type = sharedCollectionOf(value)?.sharedCollection ?? value;
     return keyOf(type) ? type : void 0;
   }
@@ -36747,6 +36799,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = collectionType(source2, true);
     if (!type) return void 0;
     const params = type === "host<urlsearchparams>";
+    const headers = type === "host<headers>";
+    const hostPairs = params || headers;
+    const label = headers ? "Headers" : "URLSearchParams";
     if (params && part === "entries" && typescript_default.isVariableDeclarationList(node.initializer) && typescript_default.isIdentifier(node.initializer.declarations[0].name)) return void 0;
     if (setOf(type)) {
       if (part === "entries" && source2 !== stripParens3(node.expression)) return void 0;
@@ -36754,35 +36809,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const list = node.initializer;
     if (!typescript_default.isVariableDeclarationList(list) || list.declarations.length !== 1 || list.declarations[0].type || (list.flags & typescript_default.NodeFlags.BlockScoped) !== typescript_default.NodeFlags.Const) {
-      fail2(list, params ? "for...of over URLSearchParams requires one const binding" : "for...of over a Map or Set requires one const binding");
+      fail2(list, hostPairs ? `for...of over ${label} requires one const binding` : "for...of over a Map or Set requires one const binding");
     }
     const binding = list.declarations[0].name;
     const names = [];
     const wholePair = part === "entries" && typescript_default.isIdentifier(binding);
     if (part === "entries" && !wholePair) {
       if (!typescript_default.isArrayBindingPattern(binding) || binding.elements.length > 2) {
-        fail2(binding, params ? "URLSearchParams entries need [key, value] destructuring" : "for...of over a Map needs [key, value] destructuring");
+        fail2(binding, hostPairs ? `${label} entries need [key, value] destructuring` : "for...of over a Map needs [key, value] destructuring");
       }
       binding.elements.forEach((element) => {
         if (typescript_default.isOmittedExpression(element)) return names.push(void 0);
         if (element.dotDotDotToken || element.initializer || element.propertyName || !typescript_default.isIdentifier(element.name)) {
-          fail2(element, params ? "URLSearchParams entry bindings must be plain names" : "Map entry bindings must be plain names");
+          fail2(element, hostPairs ? `${label} entry bindings must be plain names` : "Map entry bindings must be plain names");
         }
         names.push(element.name);
       });
     } else if (!wholePair) {
-      if (!typescript_default.isIdentifier(binding)) fail2(binding, params ? "URLSearchParams keys and values need one name" : "for...of over Map keys or values, or a Set, needs one name");
+      if (!typescript_default.isIdentifier(binding)) fail2(binding, hostPairs ? `${label} keys and values need one name` : "for...of over Map keys or values, or a Set, needs one name");
       names.push(part === "keys" ? binding : void 0, part === "values" ? binding : void 0);
     }
     const input = expression(source2, locals);
     const bodyScope = new Map(locals);
-    const types = params ? ["text", "text"] : [keyOf(type), mapOf(type)?.[1]];
+    const types = hostPairs ? ["text", "text"] : [keyOf(type), mapOf(type)?.[1]];
     const [key, value] = [0, 1].map((index) => {
       if (!names[index]) return void 0;
-      if (!params) loopBorrowed.add(checker.getSymbolAtLocation(names[index]));
-      return bindLocal(names[index], { type: types[index], mutable: false, loopBorrow: !params }, bodyScope).name;
+      if (!hostPairs) loopBorrowed.add(checker.getSymbolAtLocation(names[index]));
+      return bindLocal(names[index], { type: types[index], mutable: false, loopBorrow: !hostPairs }, bodyScope).name;
     });
-    const symbol = !params && typescript_default.isIdentifier(source2) && checker.getSymbolAtLocation(source2);
+    const symbol = !hostPairs && typescript_default.isIdentifier(source2) && checker.getSymbolAtLocation(source2);
     const iterated = iterating.has(symbol) ? void 0 : symbol;
     if (iterated) iterating.add(iterated);
     try {
@@ -36809,13 +36864,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = collectionType(receiver, true);
     if (call.arguments.length !== 1) fail2(call, "forEach takes one callback (no thisArg)");
     const input = expression(receiver, locals);
-    if (type === "host<urlsearchparams>") {
+    if (type === "host<urlsearchparams>" || type === "host<headers>") {
       const callback = lowerCallback(call.arguments[0], locals, {
         element: "text",
         index: "text",
         result: "optionalnumber",
         void: true,
-        owner: "URLSearchParams"
+        owner: type === "host<headers>" ? "Headers" : "URLSearchParams"
       });
       return [{ kind: "foreach", input: input.ir, callback }];
     }
@@ -37001,7 +37056,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     every: "every",
     find: "find",
     findIndex: "findindex",
+    findLast: "findlast",
+    findLastIndex: "findlastindex",
     reduce: "reduce",
+    reduceRight: "reduceright",
     flatMap: "flatmap",
     forEach: "foreach"
   };
@@ -37062,7 +37120,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let typedMap;
     const isArrayish = (t) => checker.isArrayType(t) || checker.isTupleType(t) || t.symbol?.name === "RegExpMatchArray" || t.isUnion() && t.types.every((part) => checker.isArrayType(part) || checker.isTupleType(part) || part.symbol?.name === "RegExpMatchArray");
     if (!isArrayish(receiverType)) {
-      const typed = (["some", "every", "find", "findindex", "foreach", "reduce"].includes(op) || op === "map" && math) && safeValueType(receiverType);
+      const typed = (["some", "every", "find", "findindex", "findlast", "findlastindex", "foreach", "reduce", "reduceright"].includes(op) || op === "map" && math) && safeValueType(receiverType);
       if (typed !== "bytes" && !numericTyped(typed)) return void 0;
       if (op === "map") typedMap = typed === "bytes" ? "typed<u8>" : typed;
       let root2 = stripParens3(target.expression);
@@ -37081,7 +37139,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     } else input = readShared(expression(target.expression, locals), target.expression);
     const element = elementOf(input.type);
     if (!element) fail2(target.expression, "array callback methods require an array of supported values");
-    const reduce = op === "reduce";
+    const reduce = op === "reduce" || op === "reduceright";
     if (node.arguments.length !== (reduce ? 2 : 1)) {
       fail2(node, reduce ? "reduce requires a callback and an initial value" : "callback methods take one callback (no thisArg)");
     }
@@ -37091,11 +37149,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (mapParts) callType = arrayOf(tupleFromFields([{ name: "_0", type: mapParts[0] }, { name: "_1", type: mapParts[1] }]));
     }
     let guarded;
-    if (element === DYN && (op === "filter" || op === "find")) {
-      const dynamicResult = op === "find" ? optionalOf2(DYN) : arrayOf(DYN);
+    if (element === DYN && (op === "filter" || op === "find" || op === "findlast")) {
+      const isFind = op === "find" || op === "findlast";
+      const dynamicResult = isFind ? optionalOf2(DYN) : arrayOf(DYN);
       if (callType && callType !== DYN && callType !== dynamicResult) {
         guarded = callType;
-        const narrowed = op === "find" ? definedOf(guarded) ?? guarded : elementOf(guarded);
+        const narrowed = isFind ? definedOf(guarded) ?? guarded : elementOf(guarded);
         if (!narrowed || !dynamic.unboxable(narrowed)) {
           fail2(node, `${target.name.text} with a type guard to ${typeName(checker.getTypeAtLocation(node))} over a dynamically typed array is unsupported (only primitive types are read out of dynamic values)`);
         }
@@ -37104,9 +37163,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const dynamicMap = op === "map" && input.ir.kind === "dyn" && input.ir.op === "snapshot" && dynamic.isDynamicNode(node);
     if (dynamicMap) callType = arrayOf(DYN);
-    if (element === DYN && (op === "map" ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN }[op];
+    if (element === DYN && (op === "map" ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN, reduceright: DYN }[op];
     if (op !== "foreach" && !callType) fail2(node, "unsupported result type: " + typeName(checker.getTypeAtLocation(node)));
-    const result = typedMap ? "f64" : op === "map" ? elementOf(callType) : op === "flatmap" ? callType : op === "reduce" ? callType : op === "foreach" ? "optionalnumber" : "bool";
+    const result = typedMap ? "f64" : op === "map" ? elementOf(callType) : op === "flatmap" ? callType : reduce ? callType : op === "foreach" ? "optionalnumber" : "bool";
     if (!result) fail2(node, "unsupported callback result");
     const bindings = [];
     const variadic = (extrema.has(math) || math === "hypot") && element === "f64";
@@ -37118,7 +37177,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       reduce,
       source: input.ir,
       ownerType: isArrayish(receiverType) && !snapshot ? input.type : void 0,
-      truthy: result === "bool" && op !== "map" && op !== "reduce" && op !== "flatmap",
+      truthy: result === "bool" && op !== "map" && !reduce && op !== "flatmap",
       void: op === "foreach",
       spread: op === "flatmap"
     });
@@ -37127,9 +37186,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (dynamicMap) {
       return { type: DYN, ir: { ...ir2, op: "dynmap" } };
     }
-    if (op === "find" && nullishOf(callType) && definedOf(element)) ir2.op = "findnullable";
+    if ((op === "find" || op === "findlast") && nullishOf(callType) && definedOf(element)) ir2.op = op === "find" ? "findnullable" : "findlastnullable";
     if (reduce) ir2.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
-    if (guarded && op === "find") {
+    if (guarded && (op === "find" || op === "findlast")) {
       return dynamic.unbox({ type: DYN, ir: dynamic.fromOptional(ir2) }, guarded, node);
     }
     if (guarded) {
@@ -37168,6 +37227,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }) {
     fnNode = stripParens3(fnNode);
     if (owner === "URLSearchParams") ownerType = "host<urlsearchparams>";
+    if (owner === "Headers") ownerType = "host<headers>";
     const roles = reduce ? ["accumulator", "element", "index"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
     const roleType = (role) => role === "accumulator" ? result : role === "index" ? indexType : role === "other" && ownerType ? ownerType : element;
     const scope = new Map(locals);
@@ -37348,7 +37408,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const borrows = declared === "bytes" && type === "typed<u8>" || declared === "dataview" && type === "typed<view>";
       if (declared !== type && !borrows) fail2(param, `callback parameter has type ${declared ?? "unsupported"}, expected ${type}`);
       const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true, loopBorrow: role === "other" && isCollection(type) }, scope);
-      if (owner !== "array" && owner !== "sort" && owner !== "URLSearchParams" && role !== "accumulator") loopBorrowed.add(checker.getSymbolAtLocation(param.name));
+      if (owner !== "array" && owner !== "sort" && owner !== "URLSearchParams" && owner !== "Headers" && role !== "accumulator") loopBorrowed.add(checker.getSymbolAtLocation(param.name));
       callback[role] = binding.name;
     });
     const savedTruthy = truthyReturn, savedSpread = spreadReturn;
@@ -38621,6 +38681,69 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const [index] = expectTypes(args(), ["f64"]);
       return { type: elementRead(input.type), ir: { kind: "arrayat", input: input.ir, index, relative: true } };
     }
+    if ((readType === "bytes" || numericTyped(readType)) && name === "at" && node.arguments.length === 1) {
+      const input = expression(target.expression, locals);
+      const [index] = expectTypes(args(), ["f64"]);
+      return { type: "optionalnumber", ir: { kind: "arrayat", input: { kind: "typedtoarray", input: input.ir }, index, relative: true } };
+    }
+    if (elementOf(readType) && (name === "toReversed" || name === "toSorted")) {
+      const reverse = name === "toReversed";
+      if (reverse && node.arguments.length) fail2(node, "toReversed takes no arguments");
+      if (!reverse && node.arguments.length > 1) fail2(node, "toSorted takes at most a comparator");
+      const input = readShared(expression(target.expression, locals), target.expression);
+      const element = elementOf(input.type);
+      if (!element) fail2(target.expression, `${name} requires an array of supported values`);
+      const copy = { kind: "arrayslice", input: input.ir, start: { kind: "literal", type: "f64", value: "0" } };
+      const ir2 = { kind: "arraysort", input: copy };
+      if (reverse) ir2.reverse = true;
+      else if (node.arguments.length) {
+        ir2.callback = lowerCallback(node.arguments[0], locals, { element, result: "f64", owner: "sort" });
+      } else if (!["text", "f64", "bool"].includes(element)) {
+        fail2(node, "toSorted without a comparator compares strings; supported for string, number and boolean arrays");
+      }
+      return { type: input.type, ir: ir2 };
+    }
+    if ((readType === "bytes" || numericTyped(readType)) && (name === "toReversed" || name === "toSorted")) {
+      const reverse = name === "toReversed";
+      if (reverse && node.arguments.length) fail2(node, "toReversed takes no arguments");
+      if (!reverse && node.arguments.length > 1) fail2(node, "toSorted takes at most a comparator");
+      const input = expression(target.expression, locals);
+      const outType = readType === "bytes" ? "typed<u8>" : readType;
+      if (!reverse && node.arguments.length) {
+        const callback = lowerCallback(node.arguments[0], locals, { element: "f64", result: "f64", owner: "sort" });
+        const sorted = { kind: "arraysort", input: { kind: "typedtoarray", input: input.ir }, callback };
+        return { type: outType, ir: { kind: "typednew", type: outType, source: sorted } };
+      }
+      return { type: outType, ir: { kind: "typedreordercopy", input: input.ir, sort: !reverse } };
+    }
+    if (elementOf(readType) && name === "toSpliced") {
+      if (node.arguments.slice(0, 2).some(typescript_default.isSpreadElement)) fail2(node, "toSpliced requires explicit positions before spread insertions");
+      const input = readShared(expression(target.expression, locals), target.expression);
+      const element = elementOf(input.type);
+      if (!element) fail2(target.expression, "toSpliced requires an array of supported values");
+      const position = (arg, what) => {
+        const value = expression(arg, locals);
+        if (value.type === "undefined") return { kind: "nonfinite", value: "nan" };
+        if (value.type !== "f64") fail2(arg, `the ${what} of toSpliced must be a number`);
+        return value.ir;
+      };
+      const [start, count, ...inserted] = node.arguments;
+      const ir2 = { kind: "arraytospliced", input: input.ir };
+      if (start) ir2.start = position(start, "start");
+      if (count) ir2.count = position(count, "delete count");
+      if (inserted.some(typescript_default.isSpreadElement)) ir2.spread = arrayElements(inserted, input.type, locals);
+      else ir2.items = inserted.map((item) => coerce(owned(expression(item, locals), item), element, item));
+      return { type: input.type, ir: ir2 };
+    }
+    if ((elementOf(readType) || readType === "bytes" || numericTyped(readType)) && name === "with" && node.arguments.length === 2) {
+      const isTyped = readType === "bytes" || numericTyped(readType);
+      const input = isTyped ? expression(target.expression, locals) : readShared(expression(target.expression, locals), target.expression);
+      const index = coerce(expression(node.arguments[0], locals), "f64", node.arguments[0]);
+      const element = isTyped ? "f64" : elementOf(input.type);
+      const value = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), element, node.arguments[1]);
+      const outType = readType === "bytes" ? "typed<u8>" : input.type;
+      return { type: outType, ir: { kind: "arraywith", input: input.ir, index, value } };
+    }
     if (elementOf(readType) && name === "slice" && node.arguments.length <= 2) {
       const input = expression(target.expression, locals);
       const [start, end] = expectTypes(args(), ["f64", "f64"]);
@@ -38656,7 +38779,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       lastIndexOf: ["lastindexof", ["text", "f64"]],
       split: ["split", ["text", "f64"]],
       localeCompare: ["localecompare", ["text"]],
-      at: ["at", ["f64"]]
+      at: ["at", ["f64"]],
+      isWellFormed: ["iswellformed", []],
+      toWellFormed: ["towellformed", []]
     };
     if (search[name]) {
       const input = expression(target.expression, locals);
@@ -38669,11 +38794,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (name === "normalize" && node.arguments.length <= 1) {
       const arg = node.arguments[0] && stripParens3(node.arguments[0]);
       const form = !arg || arg.kind === K16.UndefinedKeyword || typescript_default.isIdentifier(arg) && arg.text === "undefined" ? "NFC" : typescript_default.isStringLiteral(arg) || typescript_default.isNoSubstitutionTemplateLiteral(arg) ? arg.text : void 0;
-      if (!["NFC", "NFD", "NFKC", "NFKD"].includes(form)) {
-        fail2(arg, form === void 0 ? "normalize needs a literal form" : "normalize of an invalid form throws a RangeError; unsupported");
-      }
       const input = expression(target.expression, locals);
-      return { type: "text", ir: { kind: "textop", op: form.toLowerCase(), input: input.ir, args: [] } };
+      if (["NFC", "NFD", "NFKC", "NFKD"].includes(form)) {
+        return { type: "text", ir: { kind: "textop", op: form.toLowerCase(), input: input.ir, args: [] } };
+      }
+      const value = expression(arg, locals);
+      if (value.type !== "text" && value.type !== "optionaltext") {
+        fail2(arg, "normalize form must be a string");
+      }
+      const formIr = value.type === "optionaltext" ? { kind: "bytefallback", left: value.ir, right: { kind: "textliteral", units: [78, 70, 67] } } : value.ir;
+      return { type: "text", ir: { kind: "textop", op: "normalize", input: input.ir, args: [formIr] } };
     }
     if (ops[name]) {
       if (name === "split" && (!node.arguments.length || regexOf(node.arguments[0]))) return void 0;
@@ -38684,7 +38814,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const input = expression(target.expression, locals);
       const values = expectTypes(name === "substring" || name === "substr" ? stringRange(args()) : args(), types);
       if ((name === "lastIndexOf" || name === "repeat") && !values.length) fail2(node, name + " requires an argument");
-      const type = name === "lastIndexOf" || name === "localeCompare" ? "f64" : name === "split" ? arrayOf("text") : name === "at" ? "optionaltext" : "text";
+      const type = name === "lastIndexOf" || name === "localeCompare" ? "f64" : name === "split" ? arrayOf("text") : name === "at" ? "optionaltext" : name === "isWellFormed" ? "bool" : "text";
       return { type, ir: { kind: "textop", op, input: input.ir, args: values } };
     }
     return void 0;
@@ -39856,8 +39986,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const literalPattern = node.arguments.length === 2 && ["replace", "replaceAll"].includes(name) && valueType(typeAt(target.expression)) === "text" && (typescript_default.isStringLiteral(stripParens3(node.arguments[0])) || typescript_default.isNoSubstitutionTemplateLiteral(stripParens3(node.arguments[0])));
     const regex = literalPattern ? patternOfText(stripParens3(node.arguments[0]).text, name === "replaceAll") : node.arguments.length ? regexOf(node.arguments[0]) : void 0;
     if (!regex) {
-      if (replacer && ["replace", "replaceAll"].includes(name) && valueType(typeAt(target.expression)) === "text") {
-        fail2(node.arguments[0], "a replacement function needs a regular expression or string literal pattern");
+      if (node.arguments.length === 2 && ["replace", "replaceAll"].includes(name) && valueType(typeAt(target.expression)) === "text" && valueType(typeAt(node.arguments[0])) === "text") {
+        const input2 = text(target.expression);
+        const pattern = text(node.arguments[0]);
+        const replacerNode = stripParens3(node.arguments[1]);
+        if (isFunctionNode3(replacerNode) || typescript_default.isIdentifier(replacerNode) && (funcs.get(targetSymbol(replacerNode)) || fnOf(valueType(typeAt(replacerNode)) ?? "") || funcOf(valueType(typeAt(replacerNode)) ?? ""))) {
+          const fn = replacementFunction(node.arguments[1], { groups: 0, names: [], node: { t: "empty" } }, locals);
+          return { type: "text", ir: { kind: "textop", op: name === "replaceAll" ? "replaceallwith" : "replacewith", input: input2, args: [pattern, fn] } };
+        }
+        const replacement = expression(node.arguments[1], locals);
+        if (replacement.type !== "text") fail2(node.arguments[1], "only string replacements are supported, not functions");
+        return { type: "text", ir: { kind: "textop", op: name === "replaceAll" ? "replaceall" : "replace", input: input2, args: [pattern, replacement.ir] } };
       }
       return void 0;
     }
@@ -41653,7 +41792,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (typescript_default.isBinaryExpression(node) && [K16.QuestionQuestionToken, K16.BarBarToken].includes(node.operatorToken.kind)) {
             return fresh(node.left) && fresh(node.right);
           }
-          const freshMethod = typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(stripParens3(node.expression)) && !q(stripParens3(node.expression)) && (["match", "split"].includes(stripParens3(node.expression).name.text) && safeValueType(typeAt(stripParens3(node.expression).expression)) === "text" || ["map", "filter", "slice", "concat", "flatMap"].includes(stripParens3(node.expression).name.text) || stripParens3(node.expression).name.text === "reverse" && fresh(stripParens3(node.expression).expression, false));
+          const freshMethod = typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(stripParens3(node.expression)) && !q(stripParens3(node.expression)) && (["match", "split"].includes(stripParens3(node.expression).name.text) && safeValueType(typeAt(stripParens3(node.expression).expression)) === "text" || ["map", "filter", "slice", "concat", "flatMap", "toReversed", "toSorted", "toSpliced", "with"].includes(stripParens3(node.expression).name.text) || stripParens3(node.expression).name.text === "reverse" && fresh(stripParens3(node.expression).expression, false));
           return typescript_default.isArrayLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node) || typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) && (top || typescript_default.isIdentifier(stripParens3(node.expression)) || freshMethod) || freshGroups(typescript_default.isNonNullExpression(node) ? node.expression : node);
         };
         const copyableBytes = (n) => {
@@ -43923,23 +44062,62 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return names.every(Boolean) ? names : void 0;
   }
   const settledLogical = /* @__PURE__ */ new Set();
+  function logicalCondition(op, read, node) {
+    if (op === K16.QuestionQuestionEqualsToken) {
+      if (nullishOf(read.type)) return { kind: "nullish", op: "isempty", value: read.ir };
+      if (definedOf(read.type)) return { kind: "isundefined", value: read.ir, negate: false };
+      return FALSE;
+    }
+    let truthy;
+    if (read.type === "unit" || read.type === "nullunit") truthy = FALSE;
+    else if (read.type === "bool") truthy = read.ir;
+    else if (read.type === DYN) truthy = dynamic.truthy(read).ir;
+    else if (unionOf(read.type)) truthy = { kind: "union", op: "truthy", value: read.ir, type: "bool" };
+    else if (unionOf(definedOf(read.type))) {
+      const name = "__tsr_chain" + chainCount++;
+      truthy = { kind: "bytefallback", left: {
+        kind: "optionalchain",
+        input: read.ir,
+        name,
+        then: { kind: "union", op: "truthy", value: { kind: "variable", name }, type: "bool" }
+      }, right: FALSE };
+    } else if (nullishOf(read.type)) truthy = nullishTest(read, (inner) => ({ kind: "truthy", value: inner.ir }));
+    else if (definedOf(read.type) === "bigint") {
+      const name = "__tsr_chain" + chainCount++;
+      truthy = { kind: "bytefallback", left: {
+        kind: "optionalchain",
+        input: read.ir,
+        name,
+        then: { kind: "truthy", value: { kind: "variable", name } }
+      }, right: FALSE };
+    } else if (read.type === "f64" || read.type === "text" || read.type === "bigint" || read.type === "date" || definedOf(read.type)) {
+      truthy = { kind: "truthy", value: read.ir };
+    } else if (classOf(read.type) || recordOf(read.type) || elementOf(read.type) || dictOf(read.type) || mapOf(read.type) || setOf(read.type)) {
+      truthy = TRUE;
+    } else {
+      fail2(node, "logical assignment requires a boolean, number, bigint, string, object or optional value");
+    }
+    if (op === K16.AmpersandAmpersandEqualsToken) return truthy;
+    if (constantOf(truthy) !== void 0) return constantOf(truthy) ? FALSE : TRUE;
+    return { kind: "unary", op: "!", value: truthy };
+  }
   function logicalAssignment(node, locals) {
     node = stripParens3(node);
-    if (!typescript_default.isBinaryExpression(node) || node.operatorToken.kind !== K16.QuestionQuestionEqualsToken || settledLogical.has(node)) return void 0;
+    const op = typescript_default.isBinaryExpression(node) && node.operatorToken.kind;
+    if (![K16.QuestionQuestionEqualsToken, K16.BarBarEqualsToken, K16.AmpersandAmpersandEqualsToken].includes(op) || settledLogical.has(node)) return void 0;
     const left = stripParens3(node.left);
     const state = typescript_default.isIdentifier(left) && !locals.has(checker.getSymbolAtLocation(left)) && symbols.get(targetSymbol(left));
     if (state?.state) {
       usedData.add(state);
       const target = { kind: "static", name: state.irName };
-      const read2 = { kind: "load", target };
-      let test2;
-      if (nullishOf(state.type)) test2 = { kind: "nullish", op: "isempty", value: read2 };
-      else if (definedOf(state.type)) test2 = { kind: "isundefined", value: read2, negate: false };
-      else return { statements: [], node };
+      const read2 = { type: state.type, ir: { kind: "load", target } };
+      const test2 = logicalCondition(op, read2, left);
+      if (constantOf(test2) === false) return { statements: [], node };
       const value2 = owned(expression(node.right, locals), node.right);
-      return { statements: [{ kind: "if", test: test2, yes: [{ kind: "store", target, value: coerce(value2, state.type, node.right) }] }], node };
+      const assign2 = [{ kind: "store", target, value: coerce(value2, state.type, node.right) }];
+      return { statements: constantOf(test2) === true ? assign2 : [{ kind: "if", test: test2, yes: assign2 }], node };
     }
-    if (typescript_default.isElementAccessExpression(left) && !q(left) && isPure(left.expression) && isPure(left.argumentExpression)) {
+    if (op === K16.QuestionQuestionEqualsToken && typescript_default.isElementAccessExpression(left) && !q(left) && isPure(left.expression) && isPure(left.argumentExpression)) {
       const targetExpr = stripParens3(left.expression);
       const local = typescript_default.isIdentifier(targetExpr) && locals.get(checker.getSymbolAtLocation(targetExpr));
       const element = local && elementOf(local.type);
@@ -43957,12 +44135,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const member = memberAt(left);
     if (!member || member.kind !== "field") return void 0;
     const read = { type: member.type, ir: { kind: "load", target: fieldTarget(left, member, locals) } };
-    let test;
-    if (nullishOf(read.type)) test = { kind: "nullish", op: "isempty", value: read.ir };
-    else if (definedOf(read.type)) test = { kind: "isundefined", value: read.ir, negate: false };
-    else return { statements: [], node };
+    const test = logicalCondition(op, read, left);
+    if (constantOf(test) === false) return { statements: [], node };
     const value = owned(expression(node.right, locals), node.right);
-    return { statements: [{ kind: "if", test, yes: assignMember(left, member, "=", value, node.right, locals) }], node };
+    const assign = assignMember(left, member, "=", value, node.right, locals);
+    return { statements: constantOf(test) === true ? assign : [{ kind: "if", test, yes: assign }], node };
   }
   function settleLogical(node, locals) {
     const found = logicalAssignment(node, locals);

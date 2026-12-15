@@ -1086,4 +1086,138 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper is_well_formed
+    /// `text.isWellFormed()`: true iff `text` contains no lone UTF-16 surrogates.
+    pub(super) fn is_well_formed(text: &[u16]) -> bool {
+        let mut index = 0;
+        while index < text.len() {
+            let unit = text[index];
+            if (0xD800..0xDC00).contains(&unit) {
+                if !text
+                    .get(index + 1)
+                    .is_some_and(|next| (0xDC00..0xE000).contains(next))
+                {
+                    return false;
+                }
+                index += 2;
+            } else if (0xDC00..0xE000).contains(&unit) {
+                return false;
+            } else {
+                index += 1;
+            }
+        }
+        true
+    }
+
+    // @end-helper
+    // @helper to_well_formed
+    /// `text.toWellFormed()`: replaces every lone UTF-16 surrogate with U+FFFD.
+    pub(super) fn to_well_formed(text: &[u16]) -> Vec<u16> {
+        let mut out = Vec::with_capacity(text.len());
+        let mut index = 0;
+        while index < text.len() {
+            let unit = text[index];
+            if (0xD800..0xDC00).contains(&unit) {
+                if let Some(&next) = text.get(index + 1)
+                    && (0xDC00..0xE000).contains(&next)
+                {
+                    out.push(unit);
+                    out.push(next);
+                    index += 2;
+                    continue;
+                }
+                out.push(0xFFFD);
+                index += 1;
+            } else if (0xDC00..0xE000).contains(&unit) {
+                out.push(0xFFFD);
+                index += 1;
+            } else {
+                out.push(unit);
+                index += 1;
+            }
+        }
+        out
+    }
+
+    // @end-helper
+    // @helper find_positions
+    /// Match ranges `(start, end)` for string `replace` / `replaceAll`.
+    pub(super) fn find_positions(text: &[u16], needle: &[u16], all: bool) -> Vec<(usize, usize)> {
+        let mut positions = Vec::new();
+        if needle.is_empty() {
+            if all {
+                for index in 0..=text.len() {
+                    positions.push((index, index));
+                }
+            } else {
+                positions.push((0, 0));
+            }
+            return positions;
+        }
+        let mut pos = 0;
+        while pos <= text.len() {
+            let Some(offset) = find_units(&text[pos..], needle) else {
+                break;
+            };
+            let start = pos + offset;
+            let end = start + needle.len();
+            positions.push((start, end));
+            if !all {
+                break;
+            }
+            pos = end;
+        }
+        positions
+    }
+
+    // @end-helper
+    // @helper replace_text
+    /// `text.replace(needle, replacement)` and `text.replaceAll(needle, replacement)` with a
+    /// runtime string pattern and ECMAScript `$` substitution syntax (`$$`, `$&`, `` $` ``, `$'`).
+    pub(super) fn replace_text(text: &[u16], needle: &[u16], replacement: &[u16], all: bool) -> Vec<u16> {
+        let positions = find_positions(text, needle, all);
+        if positions.is_empty() {
+            return text.to_vec();
+        }
+        let mut out = Vec::with_capacity(text.len());
+        let mut copied = 0usize;
+        for (start, end) in positions {
+            out.extend_from_slice(&text[copied..start]);
+            let mut i = 0;
+            while i < replacement.len() {
+                if replacement[i] == 36 && i + 1 < replacement.len() {
+                    match replacement[i + 1] {
+                        36 => {
+                            out.push(36);
+                            i += 2;
+                            continue;
+                        }
+                        38 => {
+                            out.extend_from_slice(&text[start..end]);
+                            i += 2;
+                            continue;
+                        }
+                        96 => {
+                            out.extend_from_slice(&text[..start]);
+                            i += 2;
+                            continue;
+                        }
+                        39 => {
+                            out.extend_from_slice(&text[end..]);
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(replacement[i]);
+                i += 1;
+            }
+            copied = end;
+        }
+        out.extend_from_slice(&text[copied..]);
+        out
+    }
+
+    // @end-helper
 }

@@ -298,6 +298,14 @@ export function clonedArray(): string {
 export function clonedText(): string {
   return structuredClone('text') + structuredClone(4) + String(structuredClone(true));
 }
+
+export function clonedDate(): string {
+  const original = new Date(1_700_000_000_000);
+  const copy = structuredClone(original);
+  copy.setTime(0);
+  const invalid = structuredClone(new Date(NaN));
+  return [String(original !== copy), String(original.getTime()), String(copy.getTime()), String(Number.isNaN(invalid.getTime()))].join(',');
+}
 `);
 });
 
@@ -323,7 +331,14 @@ export function lengths(): string {
 
 export function fresh(): string {
   const value = crypto.getRandomValues(new Uint32Array(1))[0] ?? -1;
-  return String(Math.floor(value / 4294967296) === 0 && Number.isInteger(value));
+  const i8 = crypto.getRandomValues(new Int8Array(4));
+  const u8c = crypto.getRandomValues(new Uint8ClampedArray(4));
+  const i16 = crypto.getRandomValues(new Int16Array(4));
+  const u16 = crypto.getRandomValues(new Uint16Array(4));
+  const local16 = new Uint16Array(3);
+  crypto.getRandomValues(local16);
+  return String(Math.floor(value / 4294967296) === 0 && Number.isInteger(value)) + ':'
+    + [i8.length, u8c.length, i16.length, u16.length, local16.length].join(',');
 }
 
 export function quota(): string {

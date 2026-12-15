@@ -381,6 +381,46 @@ export async function requests(): Promise<string> {
   }
   return facts + ' | ' + sent + ' | ' + overridden + ' | ' + invalid;
 }
+export async function requestBodiesAndHeaders(): Promise<string> {
+  const req = new Request(BASE + '/echo', {
+    method: 'POST',
+    body: '{"ok":true}',
+    headers: [['x-b', '2'], ['x-a', '1'], ['x-b', '3'], ['content-type', 'application/json']],
+  });
+  const clone1 = req.clone();
+  const clone2 = req.clone();
+  const clone3 = req.clone();
+  const clone4 = req.clone();
+  const before = String(req.bodyUsed);
+  const asText = await req.text();
+  const after = String(req.bodyUsed);
+  let cloneErr = '';
+  try {
+    req.clone();
+  } catch (error) {
+    cloneErr = String(error);
+  }
+  let readErr = '';
+  try {
+    await req.text();
+  } catch (error) {
+    readErr = String(error);
+  }
+  const asBytes = (await clone1.bytes()).join(',');
+  const asBuf = new Uint8Array(await clone2.arrayBuffer()).byteLength;
+  const asJson = JSON.stringify(await clone3.json());
+  const asBlob = await clone4.blob();
+  const empty = new Request(BASE + '/echo');
+  const emptyRes = (await empty.text()) + ':' + String(empty.bodyUsed) + ':' + (await empty.text());
+  const entriesOut: string[] = [];
+  for (const [k, v] of req.headers) entriesOut.push(k + '=' + v);
+  const entries2: string[] = [];
+  for (const [k, v] of req.headers.entries()) entries2.push(k + ':' + v);
+  const eachOut: string[] = [];
+  req.headers.forEach((v, k, parent) => { eachOut.push(k + '>' + v + '(' + String(parent.has(k)) + ')'); });
+  return [before, asText, after, cloneErr, readErr, asBytes, String(asBuf), asJson, asBlob.type + '/' + asBlob.size,
+    emptyRes, entriesOut.join(';'), entries2.join(';'), eachOut.join(';')].join('|');
+}
 export async function responses(): Promise<string> {
   const made = new Response('h\\u00e9', { status: 201, statusText: 'Made', headers: { 'x-a': 'b' } });
   const facts = [String(made.status), made.statusText, String(made.ok), String(made.headers.get('x-a')),

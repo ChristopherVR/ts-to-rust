@@ -346,6 +346,7 @@ pub(crate) fn text_op_throws(op: TextOp, input: &Expr, args: &[Expr]) -> bool {
         TextOp::Nfc | TextOp::Nfd | TextOp::Nfkc | TextOp::Nfkd => {
             !matches!(input, Expr::TextLiteral { units } if units.len() as f64 * 18.0 <= LIMIT)
         }
+        TextOp::Normalize => true,
         TextOp::PadStart | TextOp::PadEnd => {
             !literal(args.first()).is_some_and(|length| length.is_nan() || length <= LIMIT)
         }
@@ -839,6 +840,37 @@ impl<'a> Effects<'a> {
                     self.callback(callback);
                 }
             }
+            Expr::ArrayToSpliced {
+                input,
+                start,
+                count,
+                items,
+                spread,
+            } => {
+                self.expression(input);
+                if let Some(start) = start {
+                    self.expression(start);
+                }
+                if let Some(count) = count {
+                    self.expression(count);
+                }
+                self.expressions(items);
+                if let Some(spread) = spread {
+                    self.expression(spread);
+                }
+            }
+            Expr::ArrayWith {
+                input,
+                index,
+                value,
+            } => {
+                self.fatal = true;
+                self.throws = true;
+                self.expression(input);
+                self.expression(index);
+                self.expression(value);
+            }
+            Expr::TypedReorderCopy { input, .. } => self.expression(input),
             Expr::DecodeText { fatal, input, .. } => {
                 self.fatal |= *fatal;
                 self.expression(input);
@@ -992,6 +1024,11 @@ impl<'a> Effects<'a> {
                     self.expression(input);
                 }
                 self.expressions(args);
+                if matches!(op, TextOp::ReplaceWith | TextOp::ReplaceAllWith)
+                    && let Some(function) = args.get(1)
+                {
+                    self.replacement(function);
+                }
             }
             Expr::Caught { name, .. }
             | Expr::CaughtIs { name, .. }
@@ -1367,8 +1404,15 @@ impl<'a> Effects<'a> {
             | Expr::ErrorObject { value }
             | Expr::PrimitiveReason { value, .. }
             | Expr::PromiseReject { error: value, .. }
-            | Expr::NewError { message: value, .. }
             | Expr::PromiseCombine { input: value, .. } => self.expression(value),
+            Expr::NewError {
+                message, dom_name, ..
+            } => {
+                self.expression(message);
+                if let Some(dom_name) = dom_name {
+                    self.expression(dom_name);
+                }
+            }
             Expr::CaughtError { name } => {
                 self.names.insert(name);
             }
