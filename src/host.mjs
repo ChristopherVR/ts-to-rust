@@ -2156,7 +2156,7 @@ export function createHost(ctx) {
 
   // A body and the content type undici gives it: a string (UTF-8, text/plain), bytes,
   // URLSearchParams (form encoded) or a Blob (its own type, when it has one).
-  function requestBody(node, locals) {
+  function requestBody(node, locals, hold = ir => ir) {
     const value = ts.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip(node), locals);
     if (value.type === 'text') {
       return [host('fetch.utf8', [value.ir], 'typed<u8>').ir, someText(textLiteral('text/plain;charset=UTF-8'), node)];
@@ -2166,7 +2166,8 @@ export function createHost(ctx) {
         someText(textLiteral('application/x-www-form-urlencoded;charset=UTF-8'), node)];
     }
     if (value.type === 'host<blob>') {
-      return [host('fetch.blobBytes', [value.ir], 'typed<u8>').ir, host('fetch.blobType', [value.ir], 'optionaltext').ir];
+      const blob = hold(value.ir);
+      return [host('fetch.blobBytes', [blob], 'typed<u8>').ir, host('fetch.blobType', [blob], 'optionaltext').ir];
     }
     const bytes = copyBuffer(ctx.readShared(value, strip(node)));
     if (bytes.type === 'typed<u8>') return [bytes.ir, none('optionaltext')];
@@ -2303,6 +2304,51 @@ export function createHost(ctx) {
     return globalName(node) === 'fetch' && fetchDeclared(ts.isIdentifier(node) ? node : node.name);
   }
 
+  // The constructor and Response.json share ResponseInit. Capture its members
+  // in source order before passing them to the runtime in signature order.
+  let responseCount = 0;
+  function makeResponse(node, locals, json) {
+    const args = node.arguments ?? [];
+    if (args.length > 2 || json && !args.length) fail(node, 'Response takes a body and an optional init');
+    const bindings = [];
+    const hold = value => {
+      const name = '__tsr_response' + responseCount++;
+      bindings.push({ kind: 'bind', name, value });
+      return { kind: 'variable', name };
+    };
+    const initNode = args[1] && !ctx.isUndefined(strip(args[1])) && args[1];
+    const hasBody = json || Boolean(args[0] && !ctx.isUndefined(strip(args[0])) && strip(args[0]).kind !== ts.SyntaxKind.NullKeyword);
+    let body = emptyBody();
+    let bodyType = none('optionaltext');
+    if (json) {
+      const payload = ctx.jsonPayload(args[0], locals, initNode ? hold : value => value);
+      body = host('response.jsonBody', [payload.text, boolLiteral(!!payload.bigint)], 'typed<u8>').ir;
+      bodyType = someText(textLiteral('application/json'), node);
+    } else if (hasBody) {
+      [body, bodyType] = requestBody(args[0], locals, hold);
+      if (initNode) body = hold(body);
+    }
+    let status = none('optionalnumber');
+    let statusText = none('optionaltext');
+    let headers = none('optional<host<headers>>');
+    if (initNode) {
+      const init = literalProperties(initNode, 'ResponseInit', ['status', 'statusText', 'headers']);
+      if (!init) fail(initNode, 'a ResponseInit must be an object literal');
+      for (const [name, part] of init) {
+        if (ctx.isUndefined(strip(part))) continue;
+        if (name === 'headers') {
+          headers = { kind: 'some', value: hold(headerList(part, locals, 'ResponseInit.headers')) };
+        } else {
+          const value = ts.isShorthandPropertyAssignment(part) ? ctx.shorthandValue(part, locals) : ctx.expression(strip(part), locals);
+          if (name === 'status') status = hold(ctx.coerce(value, 'optionalnumber', part));
+          else statusText = hold(ctx.coerce(value, 'optionaltext', part));
+        }
+      }
+    }
+    const result = host('response.new', [boolLiteral(hasBody), body, bodyType, status, statusText, headers], 'host<response>');
+    return { type: result.type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result.ir) };
+  }
+
   // `fetch(input, init?)`, `new Request(...)`, `new Response(...)`, `new Headers(init?)`,
   // RequestInit literals, the fetch value, and the members of the fetch types.
   function fetchExpression(node, locals) {
@@ -2339,30 +2385,13 @@ export function createHost(ctx) {
         const input = fetchInput(ctx.expression(strip(args[0]), locals), args[0]);
         return host('request.new', [input, initArgument(args[1], locals)], 'host<request>');
       }
-      if (args.length > 2) fail(node, 'Response takes a body and an init');
-      let hasBody = boolLiteral(false);
-      let body = emptyBody();
-      let bodyType = none('optionaltext');
-      if (args[0] && !ctx.isUndefined(strip(args[0])) && strip(args[0]).kind !== ts.SyntaxKind.NullKeyword) {
-        [body, bodyType] = requestBody(args[0], locals);
-        hasBody = boolLiteral(true);
-      }
-      let status = none('optionalnumber');
-      let statusText = none('optionaltext');
-      let headers = none('optional<host<headers>>');
-      if (args[1] && !ctx.isUndefined(strip(args[1]))) {
-        const init = literalProperties(args[1], 'ResponseInit', ['status', 'statusText', 'headers']);
-        if (!init) fail(args[1], 'a ResponseInit must be an object literal');
-        if (init.has('status')) status = ctx.coerce(ctx.expression(strip(init.get('status')), locals), 'optionalnumber', init.get('status'));
-        if (init.has('statusText')) statusText = someText(lower(init.get('statusText'), locals, 'text', 'the status text'), init.get('statusText'));
-        if (init.has('headers')) headers = { kind: 'some', value: headerList(init.get('headers'), locals, 'ResponseInit.headers') };
-      }
-      return host('response.new', [hasBody, body, bodyType, status, statusText, headers], 'host<response>');
+      return makeResponse(node, locals, false);
     }
     if (callee && ts.isPropertyAccessExpression(callee) && globalName(callee.expression) === 'Response') {
       const args = node.arguments;
       if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
       if (callee.name.text === 'error' && !args.length) return host('response.error', [], 'host<response>');
+      if (callee.name.text === 'json') return makeResponse(node, locals, true);
       if (callee.name.text === 'redirect') {
         if (!args.length || args.length > 2) fail(node, 'Response.redirect takes a URL and an optional status');
         const input = ctx.expression(strip(args[0]), locals);

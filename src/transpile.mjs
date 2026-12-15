@@ -457,6 +457,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
   const host = createHost({ checker, fail, isDefaultLibrary, unionOf, definedOf, expression: (node, locals) => expression(node, locals),
+    jsonPayload,
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
     closure: (node, locals, type) => closureExpression(node, locals, type),
@@ -7449,6 +7450,52 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // Empty containers, literal-only nullish fields and heterogeneous arrays
+  // can lack a static JSON shape. Keep the whole fresh literal in one graph.
+  function jsonLiteralNeedsBox(node) {
+    node = stripParens(node);
+    if (ts.isArrayLiteralExpression(node)) {
+      return !node.elements.length || !safeValueType(typeAt(node)) || node.elements.some(jsonLiteralNeedsBox);
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+      return !node.properties.length || node.properties.some(property => ts.isPropertyAssignment(property)
+        && (isUndefined(property.initializer) || jsonLiteralNeedsBox(property.initializer)));
+    }
+    return false;
+  }
+
+  function jsonInput(node, locals) {
+    return jsonLiteralNeedsBox(node) ? dynamic.dataReason(node, locals) : expression(node, locals);
+  }
+
+  function jsonWriter(value, shape) {
+    const ir = { kind: 'jsonstringify', value, shape };
+    if (jsonDynamic(shape)) ir.dynamic = true;
+    return ir;
+  }
+
+  // Response.json evaluates the data before the init expression and serializes
+  // it afterwards. A missing JSON result raises a TypeError in the host.
+  function jsonPayload(node, locals, hold) {
+    const value = jsonInput(node, locals);
+    if (['unit', 'nullunit', 'undefined', 'symbol', 'bigint', 'void'].includes(value.type)) {
+      const text = value.null || value.type === 'nullunit'
+        ? { kind: 'some', value: { kind: 'textliteral', units: [110, 117, 108, 108] } }
+        : { kind: 'undefined', type: 'optionaltext' };
+      return { text: value.ir ? hold(constantAfter(text, value.ir)) : text, bigint: value.type === 'bigint' };
+    }
+    const shape = jsonShape(checker.getTypeAtLocation(node), value.type, node);
+    const input = hold(value.ir);
+    if (shape.t === 'opt' && !shape.null) {
+      const name = '__tsr_json_input' + chainCount++;
+      const then = jsonWriter({ kind: 'variable', name }, shape.v);
+      return { text: { kind: 'optionalchain', input, name, then } };
+    }
+    const ir = jsonWriter(input, shape);
+    if (shape.t === 'dyn') return { text: { ...ir, optional: true } };
+    return { text: { kind: 'some', value: ir } };
+  }
+
   // `JSON.stringify(value, replacer?, space?)`: the emitter writes the value as V8 does, from a
   // shape the checked type gives (see `jsonShape`). Objects list their keys in JavaScript's
   // property order, which for a record is the order its object literals create them in: that
@@ -7467,10 +7514,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (name !== 'stringify') fail(node, `JSON.${name} is unsupported`);
     const [valueNode, replacer, space, ...rest] = node.arguments;
     if (!valueNode || rest.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'JSON.stringify takes a value, a replacer and a space');
-    // An empty literal has no fields from which to infer a record shape.
-    const literal = stripParens(valueNode);
-    let value = ts.isObjectLiteralExpression(literal) && !literal.properties.length
-      ? dynamic.dataReason(literal, locals) : expression(valueNode, locals);
+    let value = jsonInput(valueNode, locals);
     // A replacer works on dynamic values: a static value is boxed first (it must not be used
     // again, as boxing an array moves it).
     const replacing = replacer && !isUndefined(replacer);
@@ -7479,8 +7523,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (shape.t === 'opt' && !shape.null) {
       fail(valueNode, 'JSON.stringify of a value that may be undefined returns undefined, not a string; test it first');
     }
-    const ir = { kind: 'jsonstringify', value: value.ir, shape };
-    if (jsonDynamic(shape)) ir.dynamic = true;
+    const ir = jsonWriter(value.ir, shape);
     // A dynamic value TypeScript does not prove defined may be `undefined`: an optional string.
     const declared = checker.getTypeAtLocation(valueNode);
     // A function (an inherited method read as a value) is written as nothing too.

@@ -405,6 +405,7 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 | `new Response(body?, init?)` | A body as `init.body` takes, `init.status` (200 to 599 after integer conversion, else a `RangeError`), `statusText` and `headers`. Invalid status text throws a `TypeError`. |
 | `Response.redirect(url, status?)` | Accepts an absolute URL string or a `URL`. The response has a null body and an immutable `Location` header. Status defaults to 302 and must be 301, 302, 303, 307 or 308. |
 | `Response.error()` | An error response with status 0, immutable headers and a null body. |
+| `Response.json(data, init?)` | Serializes supported [JSON values](dynamic-values.md) to UTF-8. The content type defaults to `application/json`. An explicit header takes precedence. Top-level `undefined`, symbols and bigints throw a catchable `TypeError`. |
 | `response.type`, `status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the server's reason phrase. Headers on a fetched response are immutable. `new Headers(response.headers)` makes a mutable copy. |
 | `response.clone()` | Copies status, URL and headers. The two responses have independent streams. Cloning a locked or previously read body throws a `TypeError`. |
 | `response.text()`, `arrayBuffer()`, `bytes()`, `json()`, `blob()` | A non-null body reads once. A second read rejects with `TypeError: Body is unusable: Body has already been read`. Reading a null body leaves `bodyUsed` false. `text()` and `json()` drop a UTF-8 byte order mark. `json()` gives a [dynamic value](dynamic-values.md), parsed as `JSON.parse` does. `blob()`'s type is the response's MIME type. gzip bodies are decoded. |
@@ -417,7 +418,9 @@ The response arrives whole before `fetch` resolves (natively and on `wasm32`); `
 
 Cloning locks the previous `response.body` stream and replaces it with a fresh branch. A cancellation on one branch can wait for the other branch to finish reading or cancel. Releasing a reader's lock allows another reader to continue at the same offset and preserves `bodyUsed`.
 
-`FormData` bodies, `Response.json(...)` and streams other than a response's body fail at conversion.
+`Response.json` and `new Response` accept a literal init object. Its members run in source order. The same conversion limits as `JSON.stringify` apply to class instances and records with mutable fields.
+
+`FormData` bodies and streams other than a response's body fail at conversion.
 
 ## Canvas
 

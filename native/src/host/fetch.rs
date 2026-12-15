@@ -549,6 +549,18 @@ pub mod __tsr_host_fetch {
         ))
     }
 
+    /// `Response.json` requires a JSON result, including for a top-level primitive.
+    pub fn response_json_body(json: Option<Vec<u16>>, bigint: bool) -> Result<Vec<u8>, Error> {
+        let Some(json) = json else {
+            return Err(type_error(if bigint {
+                "Do not know how to serialize a BigInt"
+            } else {
+                "Value is not JSON serializable"
+            }));
+        };
+        Ok(utf8(&json))
+    }
+
     /// `new Response(body?, init?)`: the body and its implied content type given apart.
     pub fn response_new(
         has_body: bool,

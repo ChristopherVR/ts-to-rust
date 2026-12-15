@@ -127,6 +127,8 @@ export async function main(): Promise<string> {
   const text = await fetch(BASE + '/text');
   const copy = text.clone();
   console.log(String(copy.type === text.type), String(copy.bodyUsed), await copy.text(), String(text.bodyUsed), Response.error().type);
+  const made = Response.json({ok: true, id: 7}, {status: 201});
+  console.log(String(made.status), String(made.headers.get('content-type')), await made.text());
   console.log(String(text.status), String(text.ok), String(text.redirected), String(text.headers.get('x-a')),
     String(text.headers.has('x-missing')), String(text.bodyUsed));
   console.log('[' + await text.text() + ']', String(text.bodyUsed));

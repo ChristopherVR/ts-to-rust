@@ -585,6 +585,15 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "response.jsonBody",
+        FETCH,
+        "response_json_body",
+        None,
+        [Value(optional_text), Bool],
+        Returns::Type(bytes),
+        true
+    ),
+    op!(
         "response.new",
         FETCH,
         "response_new",

@@ -7106,7 +7106,7 @@ function createHost(ctx) {
   const someText = (ir, node) => ctx.coerce({ type: "text", ir }, "optionaltext", node);
   const boolLiteral = (value) => ({ kind: "literal", type: "bool", value: String(value) });
   const emptyBody = () => host("fetch.empty", [], "typed<u8>").ir;
-  function requestBody(node, locals) {
+  function requestBody(node, locals, hold = (ir) => ir) {
     const value = typescript_default.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip3(node), locals);
     if (value.type === "text") {
       return [host("fetch.utf8", [value.ir], "typed<u8>").ir, someText(textLiteral("text/plain;charset=UTF-8"), node)];
@@ -7118,7 +7118,8 @@ function createHost(ctx) {
       ];
     }
     if (value.type === "host<blob>") {
-      return [host("fetch.blobBytes", [value.ir], "typed<u8>").ir, host("fetch.blobType", [value.ir], "optionaltext").ir];
+      const blob = hold(value.ir);
+      return [host("fetch.blobBytes", [blob], "typed<u8>").ir, host("fetch.blobType", [blob], "optionaltext").ir];
     }
     const bytes = copyBuffer(ctx.readShared(value, strip3(node)));
     if (bytes.type === "typed<u8>") return [bytes.ir, none("optionaltext")];
@@ -7251,6 +7252,48 @@ function createHost(ctx) {
     }
     return globalName(node) === "fetch" && fetchDeclared(typescript_default.isIdentifier(node) ? node : node.name);
   }
+  let responseCount = 0;
+  function makeResponse(node, locals, json) {
+    const args = node.arguments ?? [];
+    if (args.length > 2 || json && !args.length) fail3(node, "Response takes a body and an optional init");
+    const bindings = [];
+    const hold = (value) => {
+      const name = "__tsr_response" + responseCount++;
+      bindings.push({ kind: "bind", name, value });
+      return { kind: "variable", name };
+    };
+    const initNode = args[1] && !ctx.isUndefined(strip3(args[1])) && args[1];
+    const hasBody = json || Boolean(args[0] && !ctx.isUndefined(strip3(args[0])) && strip3(args[0]).kind !== typescript_default.SyntaxKind.NullKeyword);
+    let body = emptyBody();
+    let bodyType = none("optionaltext");
+    if (json) {
+      const payload = ctx.jsonPayload(args[0], locals, initNode ? hold : (value) => value);
+      body = host("response.jsonBody", [payload.text, boolLiteral(!!payload.bigint)], "typed<u8>").ir;
+      bodyType = someText(textLiteral("application/json"), node);
+    } else if (hasBody) {
+      [body, bodyType] = requestBody(args[0], locals, hold);
+      if (initNode) body = hold(body);
+    }
+    let status2 = none("optionalnumber");
+    let statusText = none("optionaltext");
+    let headers = none("optional<host<headers>>");
+    if (initNode) {
+      const init = literalProperties(initNode, "ResponseInit", ["status", "statusText", "headers"]);
+      if (!init) fail3(initNode, "a ResponseInit must be an object literal");
+      for (const [name, part] of init) {
+        if (ctx.isUndefined(strip3(part))) continue;
+        if (name === "headers") {
+          headers = { kind: "some", value: hold(headerList(part, locals, "ResponseInit.headers")) };
+        } else {
+          const value = typescript_default.isShorthandPropertyAssignment(part) ? ctx.shorthandValue(part, locals) : ctx.expression(strip3(part), locals);
+          if (name === "status") status2 = hold(ctx.coerce(value, "optionalnumber", part));
+          else statusText = hold(ctx.coerce(value, "optionaltext", part));
+        }
+      }
+    }
+    const result = host("response.new", [boolLiteral(hasBody), body, bodyType, status2, statusText, headers], "host<response>");
+    return { type: result.type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result.ir) };
+  }
   function fetchExpression(node, locals) {
     if (typescript_default.isObjectLiteralExpression(node)) {
       const contextual = checker.getContextualType(node);
@@ -7283,30 +7326,13 @@ function createHost(ctx) {
         const input = fetchInput(ctx.expression(strip3(args2[0]), locals), args2[0]);
         return host("request.new", [input, initArgument(args2[1], locals)], "host<request>");
       }
-      if (args2.length > 2) fail3(node, "Response takes a body and an init");
-      let hasBody = boolLiteral(false);
-      let body = emptyBody();
-      let bodyType = none("optionaltext");
-      if (args2[0] && !ctx.isUndefined(strip3(args2[0])) && strip3(args2[0]).kind !== typescript_default.SyntaxKind.NullKeyword) {
-        [body, bodyType] = requestBody(args2[0], locals);
-        hasBody = boolLiteral(true);
-      }
-      let status2 = none("optionalnumber");
-      let statusText = none("optionaltext");
-      let headers = none("optional<host<headers>>");
-      if (args2[1] && !ctx.isUndefined(strip3(args2[1]))) {
-        const init = literalProperties(args2[1], "ResponseInit", ["status", "statusText", "headers"]);
-        if (!init) fail3(args2[1], "a ResponseInit must be an object literal");
-        if (init.has("status")) status2 = ctx.coerce(ctx.expression(strip3(init.get("status")), locals), "optionalnumber", init.get("status"));
-        if (init.has("statusText")) statusText = someText(lower(init.get("statusText"), locals, "text", "the status text"), init.get("statusText"));
-        if (init.has("headers")) headers = { kind: "some", value: headerList(init.get("headers"), locals, "ResponseInit.headers") };
-      }
-      return host("response.new", [hasBody, body, bodyType, status2, statusText, headers], "host<response>");
+      return makeResponse(node, locals, false);
     }
     if (callee && typescript_default.isPropertyAccessExpression(callee) && globalName(callee.expression) === "Response") {
       const args2 = node.arguments;
       if (args2.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
       if (callee.name.text === "error" && !args2.length) return host("response.error", [], "host<response>");
+      if (callee.name.text === "json") return makeResponse(node, locals, true);
       if (callee.name.text === "redirect") {
         if (!args2.length || args2.length > 2) fail3(node, "Response.redirect takes a URL and an optional status");
         const input = ctx.expression(strip3(args2[0]), locals);
@@ -29420,6 +29446,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     unionOf,
     definedOf,
     expression: (node, locals) => expression(node, locals),
+    jsonPayload,
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
     closure: (node, locals, type) => closureExpression(node, locals, type),
@@ -35614,6 +35641,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       array.order = shape.fields.map(({ field, rank }, i) => i < indices ? { kind: "literal", type: "f64", value: "-2" } : tracked ? readRank(shape.name, field, { kind: "variable", name }) : rank);
     }
   }
+  function jsonLiteralNeedsBox(node) {
+    node = stripParens3(node);
+    if (typescript_default.isArrayLiteralExpression(node)) {
+      return !node.elements.length || !safeValueType(typeAt(node)) || node.elements.some(jsonLiteralNeedsBox);
+    }
+    if (typescript_default.isObjectLiteralExpression(node)) {
+      return !node.properties.length || node.properties.some((property2) => typescript_default.isPropertyAssignment(property2) && (isUndefined(property2.initializer) || jsonLiteralNeedsBox(property2.initializer)));
+    }
+    return false;
+  }
+  function jsonInput(node, locals) {
+    return jsonLiteralNeedsBox(node) ? dynamic.dataReason(node, locals) : expression(node, locals);
+  }
+  function jsonWriter(value, shape) {
+    const ir2 = { kind: "jsonstringify", value, shape };
+    if (jsonDynamic(shape)) ir2.dynamic = true;
+    return ir2;
+  }
+  function jsonPayload(node, locals, hold) {
+    const value = jsonInput(node, locals);
+    if (["unit", "nullunit", "undefined", "symbol", "bigint", "void"].includes(value.type)) {
+      const text = value.null || value.type === "nullunit" ? { kind: "some", value: { kind: "textliteral", units: [110, 117, 108, 108] } } : { kind: "undefined", type: "optionaltext" };
+      return { text: value.ir ? hold(constantAfter(text, value.ir)) : text, bigint: value.type === "bigint" };
+    }
+    const shape = jsonShape(checker.getTypeAtLocation(node), value.type, node);
+    const input = hold(value.ir);
+    if (shape.t === "opt" && !shape.null) {
+      const name = "__tsr_json_input" + chainCount++;
+      const then = jsonWriter({ kind: "variable", name }, shape.v);
+      return { text: { kind: "optionalchain", input, name, then } };
+    }
+    const ir2 = jsonWriter(input, shape);
+    if (shape.t === "dyn") return { text: { ...ir2, optional: true } };
+    return { text: { kind: "some", value: ir2 } };
+  }
   function jsonCall(node, name, locals) {
     if (name === "parse") {
       const [textNode, reviver, ...more] = node.arguments;
@@ -35626,16 +35688,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (name !== "stringify") fail2(node, `JSON.${name} is unsupported`);
     const [valueNode, replacer, space, ...rest] = node.arguments;
     if (!valueNode || rest.length || node.arguments.some(typescript_default.isSpreadElement)) fail2(node, "JSON.stringify takes a value, a replacer and a space");
-    const literal = stripParens3(valueNode);
-    let value = typescript_default.isObjectLiteralExpression(literal) && !literal.properties.length ? dynamic.dataReason(literal, locals) : expression(valueNode, locals);
+    let value = jsonInput(valueNode, locals);
     const replacing = replacer && !isUndefined(replacer);
     if (replacing) value = dynamic.box(value, valueNode);
     const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
     if (shape.t === "opt" && !shape.null) {
       fail2(valueNode, "JSON.stringify of a value that may be undefined returns undefined, not a string; test it first");
     }
-    const ir2 = { kind: "jsonstringify", value: value.ir, shape };
-    if (jsonDynamic(shape)) ir2.dynamic = true;
+    const ir2 = jsonWriter(value.ir, shape);
     const declared = checker.getTypeAtLocation(valueNode);
     if (shape.t === "dyn" && (declared.flags & (typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.Any) || mayBeEmpty(declared) || checker.getNonNullableType(declared).getCallSignatures().length)) ir2.optional = true;
     if (replacing) {

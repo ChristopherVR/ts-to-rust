@@ -48,7 +48,8 @@ export function compact(): string {
     JSON.stringify(map), JSON.stringify(set),
     JSON.stringify(bytes), JSON.stringify(floats),
     JSON.stringify(new Date(Date.UTC(2020, 1, 29, 1, 2, 3, 4))), JSON.stringify(nest),
-    JSON.stringify([undefined, 1] as (number | undefined)[]), JSON.stringify(false)].join('\\n');
+    JSON.stringify([undefined, 1] as (number | undefined)[]), JSON.stringify(false),
+    JSON.stringify([]), JSON.stringify({empty: [], nested: {a: null, b: undefined}})].join('\\n');
 }
 
 export function spaced(): string {

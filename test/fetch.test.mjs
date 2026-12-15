@@ -1,8 +1,9 @@
 // fetch, Response and Headers compiled natively (ureq on a host thread) match Node.js's undici
 // against a local server (test/support/http-fixture.mjs). Their wasm32 build, which calls the
 // host's own fetch, is tested in test/wasm.test.mjs.
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { httpFixture as fixture, matchesNode } from './support/host.mjs';
+import { httpFixture as fixture, matchesNode, workspace } from './support/host.mjs';
 
 const program = (base, body) => `const BASE = ${JSON.stringify(base)};\n${body}`;
 
@@ -109,6 +110,69 @@ export function statusLine(): string {
   return out.join('|');
 }
 `);
+});
+
+test('Response.json serializes once with the specified headers, status and evaluation order', async t => {
+  await matchesNode(t, `
+let trace = '';
+function mark(value: string): string { trace += value; return value; }
+function statusCode(): number { trace += 's'; return 201; }
+function makeBlob(): Blob { trace += 'b'; return new Blob(['x'], {type: 'text/html'}); }
+export async function data(): Promise<string> {
+  const r = Response.json({z: mark('d'), a: [1, NaN, Infinity, -0], nested: {ok: true}}, {
+    headers: {'x-trace': mark('h')}, statusText: mark('t'), status: statusCode()
+  });
+  const copy = r.clone();
+  const body = await r.text();
+  const parsed = await copy.json() as {z: string};
+  return [trace, r.type, String(r.status), r.statusText, String(r.headers.get('content-type')),
+    String(r.headers.get('x-trace')), body, parsed.z, String(r.bodyUsed)].join('|');
+}
+export async function custom(): Promise<string> {
+  const headers = new Headers({'Content-Type': 'application/problem+json'});
+  const statusText = 'Conflict';
+  const status = 409;
+  const r = globalThis.Response.json(JSON.parse('{"msg":"café","n":3}'), {headers, statusText, status});
+  headers.set('content-type', 'text/plain');
+  return String(r.status) + r.statusText + r.headers.get('Content-Type') + '|' + await r.text();
+}
+export async function primitives(): Promise<string> {
+  return [await Response.json(null).text(), await Response.json(false).text(),
+    await Response.json('café\\ud800').text(), await Response.json(NaN).text(),
+    await Response.json({}).text(), await Response.json([1, 2]).text(),
+    await Response.json([]).text(), await Response.json({value: null, absent: undefined}).text(),
+    await Response.json([null, true, 'x', undefined]).text()].join('|');
+}
+async function optional(n: number | undefined): Promise<string> {
+  try { return await Response.json(n).text(); } catch (e) { return String(e); }
+}
+export async function errors(): Promise<string> {
+  const result: string[] = [];
+  try { result.push(await Response.json(undefined).text()); } catch (e) { result.push(String(e)); }
+  try { result.push(await Response.json(Symbol('test')).text()); } catch (e) { result.push(String(e)); }
+  try { result.push(await Response.json(3n).text()); } catch (e) { result.push(String(e)); }
+  try { result.push(await Response.json('body', {status: 204}).text()); } catch (e) { result.push(String(e)); }
+  return result.join('|') + '|' + await optional(1) + '|' + await optional(undefined);
+}
+export async function constructed(): Promise<string> {
+  trace = '';
+  const r = new Response(makeBlob(), {statusText: mark('t'), headers: {x: mark('h')}, status: statusCode()});
+  return trace + '|' + r.headers.get('content-type') + '|' + await r.text();
+}
+`);
+});
+
+test('Response.json rejects unsupported serialization and init shapes at conversion', t => {
+  const { write, compile } = workspace(t);
+  for (const [body, expected] of [
+    ['return Response.json(new Item()).status;', /JSON.stringify of.*class instance/u],
+    ['const options = {status: 202}; return Response.json(1, options).status;', /ResponseInit must be an object literal/u],
+  ]) {
+    write('entry.ts', 'class Item { id = 1; }\nexport function run(): number { ' + body + ' }');
+    const result = compile();
+    assert.notEqual(result.status, 0, body);
+    assert.match(result.stderr, expected);
+  }
 });
 
 test('fetch reads responses like Node', async t => {
