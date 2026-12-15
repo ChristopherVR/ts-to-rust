@@ -1885,11 +1885,11 @@ fn node_list_item(this: &NodeList, index: f64) -> ::core::option::Option<::core:
 
 #[allow(clippy::type_complexity)]
 fn node_list_filter(this: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::std::vec::Vec<Node> {
-    __tsr_m2_filter_node_list_builtin2(this, predicate)
+    __tsr_m2_filter_node_list_builtin1(this, predicate)
 }
 
 fn node_list_index_of(this: &NodeList, item: ::core::option::Option<Node>) -> f64 {
-    __tsr_m2_index_of_node_list_builtin3(this, item)
+    __tsr_m2_index_of_node_list_builtin2(this, item)
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
@@ -3595,7 +3595,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 110, 97, 109, 101, 32, 34], prefixed_node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 81, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
         }
         { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60])); let __tsr_arg1 = prefixed_node_name.clone().map(::core::option::Option::Some); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1])) };
-        let child_namespaces: SharedArray3 = __tsr_m2_tsr_reader0(&__tsr_m2_tsr_reader0_receiver(namespaces.clone())?);
+        let child_namespaces: SharedArray3 = __tsr_m2_tsr_reader3(&__tsr_m2_tsr_reader3_receiver(namespaces.clone())?);
         {
             let mut i: f64 = 0_f64;
             while i < len {
@@ -3806,24 +3806,9 @@ fn shared_dict1_new(items: &self::__tsr_dict::Dict<::core::option::Option<Node>>
     this
 }
 
-#[allow(clippy::unnecessary_unwrap)]
-fn __tsr_m2_tsr_reader0_receiver(value: ::core::option::Option<::core::option::Option<SharedArray3>>) -> ::core::result::Result<SharedArray3, self::__tsr_error::Error> {
-    if ::core::matches!(value, ::core::option::Option::Some(::core::option::Option::None)) {
-        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 110, 117, 108, 108, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
-    }
-    if value.clone().flatten().is_none() {
-        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 117, 110, 100, 101, 102, 105, 110, 101, 100, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
-    }
-    ::core::result::Result::Ok(value.expect("value is not undefined").expect("value is not undefined"))
-}
-
-fn __tsr_m2_tsr_reader0(value: &SharedArray3) -> SharedArray3 {
-    shared_array3_new(self::__tsr_object::operand((0_f64, ::core::primitive::f64::INFINITY,), |(__tsr_start, __tsr_end,)| value.with(|o| self::__tsr_array_ops::slice(o.ref_items().as_slice(), __tsr_start, __tsr_end))).as_slice())
-}
-
 #[allow(clippy::type_complexity)]
 #[allow(clippy::unnecessary_unwrap)]
-fn __tsr_m2_filter_node_list_builtin2(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::std::vec::Vec<Node> {
+fn __tsr_m2_filter_node_list_builtin1(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::std::vec::Vec<Node> {
     let mut found: ::std::vec::Vec<Node> = ::std::vec::Vec::<Node>::new();
     let length: f64 = node_list_get_length(list);
     {
@@ -3841,7 +3826,7 @@ fn __tsr_m2_filter_node_list_builtin2(list: &NodeList, predicate: &mut dyn FnMut
     found
 }
 
-fn __tsr_m2_index_of_node_list_builtin3(list: &NodeList, item: ::core::option::Option<Node>) -> f64 {
+fn __tsr_m2_index_of_node_list_builtin2(list: &NodeList, item: ::core::option::Option<Node>) -> f64 {
     let length: f64 = node_list_get_length(list);
     {
         let mut index: f64 = 0_f64;
@@ -3855,9 +3840,24 @@ fn __tsr_m2_index_of_node_list_builtin3(list: &NodeList, item: ::core::option::O
     -1_f64
 }
 
+#[allow(clippy::unnecessary_unwrap)]
+fn __tsr_m2_tsr_reader3_receiver(value: ::core::option::Option<::core::option::Option<SharedArray3>>) -> ::core::result::Result<SharedArray3, self::__tsr_error::Error> {
+    if ::core::matches!(value, ::core::option::Option::Some(::core::option::Option::None)) {
+        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 110, 117, 108, 108, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
+    }
+    if value.clone().flatten().is_none() {
+        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 117, 110, 100, 101, 102, 105, 110, 101, 100, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
+    }
+    ::core::result::Result::Ok(value.expect("value is not undefined").expect("value is not undefined"))
+}
+
+fn __tsr_m2_tsr_reader3(value: &SharedArray3) -> SharedArray3 {
+    shared_array3_new(self::__tsr_object::operand((0_f64, ::core::primitive::f64::INFINITY,), |(__tsr_start, __tsr_end,)| value.with(|o| self::__tsr_array_ops::slice(o.ref_items().as_slice(), __tsr_start, __tsr_end))).as_slice())
+}
+
 #[allow(clippy::type_complexity)]
 fn __tsr_m3_find(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool, _ac: ()) -> ::core::option::Option<Node> {
-    __tsr_m3_find_node_list_builtin1(list, predicate)
+    __tsr_m3_find_node_list_builtin0(list, predicate)
 }
 
 #[allow(clippy::ptr_arg)]
@@ -3892,7 +3892,7 @@ fn __tsr_m3_is_html_mime_type(mime_type: &::std::vec::Vec<::core::primitive::u16
 
 #[allow(clippy::type_complexity)]
 #[allow(clippy::unnecessary_unwrap)]
-fn __tsr_m3_find_node_list_builtin1(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::core::option::Option<Node> {
+fn __tsr_m3_find_node_list_builtin0(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::core::option::Option<Node> {
     let length: f64 = node_list_get_length(list);
     {
         let mut index: f64 = 0_f64;
@@ -6281,8 +6281,8 @@ pub mod __tsr_union {
 /// - Dropping a handle that is not the object's last makes the object a candidate root of a
 ///   garbage cycle; it is buffered once (a weak reference in a buffer of the current thread).
 /// - Creating an object of a cyclic class runs a collection once the buffer holds `threshold`
-///   candidates (at least `MIN_THRESHOLD`, and at least as many as the objects the previous
-///   collection visited, so the work stays proportional to the program's). One collection runs
+///   candidates (at least `MIN_THRESHOLD`, otherwise the previous visit count plus its
+///   survivors, to avoid repeatedly scanning a growing live graph). One collection runs
 ///   at a time across threads.
 /// - A collection numbers and write-locks objects as it reaches them through traced fields,
 ///   counting the references among them. An object already locked by anyone is treated as
@@ -6631,8 +6631,8 @@ pub mod __tsr_object {
         /// Marks it as buffered unless it is (whether it was not), for a cyclic type.
         fn buffer_once(&self) -> bool;
         fn unbuffer(&self);
-        /// Marks it as buffered for good: it is being reclaimed.
-        fn retire(&self);
+        /// Clear the traversal mark. Garbage stays buffered while it is reclaimed.
+        fn finish(&self, garbage: bool);
         fn mark(&self) -> u32;
         /// Numbers it (discovery) or clears its number.
         fn number(&self, mark: u32);
@@ -6655,8 +6655,11 @@ pub mod __tsr_object {
             self.buffered.store(false, Ordering::Relaxed);
         }
 
-        fn retire(&self) {
-            self.buffered.store(true, Ordering::Relaxed);
+        fn finish(&self, garbage: bool) {
+            self.mark.store(0, Ordering::Relaxed);
+            if garbage {
+                self.buffered.store(true, Ordering::Relaxed);
+            }
         }
 
         fn mark(&self) -> u32 {
@@ -6766,9 +6769,9 @@ pub mod __tsr_object {
         let roots = ::core::mem::take(&mut *collector.roots.borrow_mut());
         // Clearing garbage drops handles, which may buffer new candidates (objects outside
         // it) for the next collection.
-        let visited = scan(roots);
+        let (visited, survivors) = scan(roots);
         drop(running);
-        collector.threshold.set(visited.max(MIN_THRESHOLD));
+        collector.threshold.set(visited.saturating_add(survivors).max(MIN_THRESHOLD));
     }
 
     /// Each frontier holds its references at stable addresses until the write
@@ -6790,8 +6793,8 @@ pub mod __tsr_object {
     }
 
     /// Trial deletion over the objects reachable from `roots`, freeing the unreachable ones.
-    /// Returns how many objects it visited.
-    fn scan(roots: Vec<Weak<dyn Erased>>) -> usize {
+    /// Returns the numbers visited and still alive.
+    fn scan(roots: Vec<Weak<dyn Erased>>) -> (usize, usize) {
         // Discover the subgraph: every object reachable from a candidate through traced
         // fields, numbered in `nodes` order (its mark is its index plus one), each held once by
         // `nodes`.
@@ -6857,10 +6860,10 @@ pub mod __tsr_object {
         // The garbage: marked as buffered (dropping handles to it buffers nothing), then its
         // values dropped, which drops the handles among them and those to objects outside.
         // `nodes` still holds every object, so none is freed while its lock is held.
-        for (position, node) in nodes.iter().enumerate() {
-            if !alive[position] {
-                node.retire();
-            }
+        let mut survivors = 0;
+        for (node, &live) in nodes.iter().zip(&alive) {
+            survivors += usize::from(live);
+            node.finish(!live);
         }
         for (position, guard) in locked.iter_mut().enumerate() {
             if let (false, Some(guard)) = (alive[position], guard) {
@@ -6868,10 +6871,7 @@ pub mod __tsr_object {
             }
         }
         drop(locked);
-        for node in &nodes {
-            node.number(0);
-        }
-        nodes.len()
+        (nodes.len(), survivors)
     }
 
     /// Numbers the object just pushed to `nodes`.
@@ -7058,7 +7058,7 @@ mod __tsr_text_ops {
         if index.is_nan() { 0.0 } else { index.trunc() }
     }
 
-    fn at(text: &[u16], index: f64) -> Option<u16> {
+    pub(super) fn at(text: &[u16], index: f64) -> Option<u16> {
         let index = integer(index);
         if index < 0.0 || index >= text.len() as f64 {
             return None;

@@ -21,7 +21,7 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_time` | `performance.now()` | none (std) |
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
 | `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std) |
-| `__tsr_host_console` | `console.log`, `console.error` (and `info`, `debug`, `warn`) | none (std) |
+| `__tsr_host_console` | Console output, inspection of primitives, groups and assertions | none (std) |
 | `__tsr_host_path` | `node:path` | none (std) |
 | `__tsr_host_process` | `process` | none (std) |
 | `__tsr_host_localtime` | local time of `Date` (see [Dates](dates.md#local-time)) | `jiff = "=0.2.22"` (features `std`, `tz-system`, `tzdb-bundle-always`), `jiff-tzdb = "=0.1.5"`, plus `current_locale = "=0.1.1"` for [strings with time zone names](dates.md#strings-with-time-zone-names) |
@@ -193,7 +193,7 @@ export function edit(): string {
 - `toString(encoding?, start?, end?)`, `Buffer.byteLength` and `Buffer.isEncoding` support UTF-8, UTF-16LE, Latin-1, ASCII, hex, base64, base64url and Node's encoding aliases.
 - `buf.write(text, offset?, length?, encoding?)` writes into the visible view and returns the number of bytes written. You can pass the encoding in place of either numeric argument. Writes stop at the end of the view, before an incomplete UTF-8 character or UTF-16LE code unit. For example, `Buffer.alloc(3).write('A🙂')` writes only the byte for `A` and returns 1. Invalid offsets, lengths and encodings throw before the write.
 - `Buffer.byteLength(value, encoding?)` counts encoded bytes for strings and visible bytes for Buffers, ArrayBuffers, supported numeric typed arrays and DataViews. For example, `Buffer.byteLength(new Uint16Array(3))` returns 6. Binary inputs ignore the encoding after evaluating the argument.
-- Read `length`, `byteLength` and indexed bytes. An out-of-range read yields `undefined`. An out-of-range assignment has no effect. `Buffer.isBuffer` distinguishes Buffers from ordinary Uint8Arrays, including in unions.
+- Read `length`, `byteLength` and indexed bytes. An out-of-range read yields `undefined`. An out-of-range assignment has no effect. `Buffer.isBuffer` distinguishes Buffers from ordinary Uint8Arrays, including in unions. It evaluates an optional or nullable Buffer input once and returns `false` for `null` and `undefined`.
 - Indexed assignments, arithmetic and bitwise compound assignments, and prefix and postfix updates work in statements and expressions. The view and index are evaluated once. The old byte is read before the right side runs, even if that code changes an overlapping view. The assignment result is the number before byte conversion. For example, incrementing 255 with `++buf[0]!` returns 256 and stores 0. Logical assignments (`??=`, `||=`, `&&=`) skip the right side when no write is needed.
 - `at(index)` counts negative indexes from the end of the view. `join(separator?)` formats visible bytes as decimal numbers with a comma by default.
 - `Buffer.compare(left, right)` and `buf.compare(target, targetStart?, targetEnd?, sourceStart?, sourceEnd?)` compare unsigned bytes in order and return -1, 0 or 1. End offsets are exclusive. A start past the end selects an empty range. Invalid offsets throw a catchable `RangeError`. `buf.equals(other)` checks byte equality. All three accept Buffers and Uint8Arrays, including unions of the two.
@@ -263,11 +263,17 @@ The `node:fs/promises` functions run their work on a thread of their own and set
 
 ## `console`
 
-`console.log(...)`, `console.info(...)` and `console.debug(...)` write a line to standard output. `console.error(...)` and `console.warn(...)` write to standard error. They accept strings, numbers, booleans, `null` and `undefined`, including optional and nullable values. An empty call writes a blank line. You can spread strings and arrays of strings, numbers or booleans.
+`console.log(...)`, `console.info(...)`, `console.debug(...)` and `console.dirxml(...)` write a line to standard output. `console.error(...)` and `console.warn(...)` write to standard error. They accept strings, numbers, booleans, symbols, `null` and `undefined`, including unions and optional values. An empty call writes a blank line. You can spread strings, numeric typed arrays, Buffers and arrays of strings, numbers, booleans or symbols. Each spread captures its elements before the next argument runs.
+
+Only an initial string supplies format specifiers. A symbol prints as `Symbol(description)`, including for `%s` and `%o`. Numeric specifiers produce `NaN` for a symbol and `%j` produces `undefined`.
 
 When the first argument is a string, Node.js's `util.format` specifiers `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%c` and `%%` apply. Remaining arguments follow, separated by spaces. For example, `console.log('%s %j', -0, -0)` prints `-0 0`.
 
-`console.assert(condition, ...messages)` evaluates all arguments and writes an assertion message to standard error only when the condition is falsy. Pass the condition separately from any spreads. Other console methods and inspecting objects or arrays directly fail at conversion.
+`console.group(...)` and `console.groupCollapsed(...)` print a label when given arguments, then indent each line on both streams by two more spaces. `console.groupEnd()` removes one level of indentation. Calling it outside a group has no effect.
+
+`console.dir(value)` inspects a primitive, quoting and escaping strings. Inspection options and inspecting objects or arrays directly fail at conversion.
+
+`console.assert(condition, ...messages)` evaluates all arguments and writes an assertion message to standard error only when the condition is falsy. A leading spread supplies the condition from the first argument after expansion. An empty argument list fails the assertion.
 
 ## Node.js paths: `node:path`
 

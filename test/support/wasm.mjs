@@ -46,9 +46,12 @@ export function requireWasm(t) {
   return false;
 }
 
-// Console lines go to stdout as they would to a terminal; `console.error` lines are marked.
-const CONSOLE = `const util = require('node:util');
-console.error = (...args) => console.log('[stderr] ' + util.format(...args));
+// Mark the stderr stream after Node formats the message and applies group indentation.
+const CONSOLE = `const { Writable } = require('node:stream');
+const stderr = new Writable({
+  write(chunk, encoding, done) { process.stdout.write('[stderr] ' + chunk); done(); }
+});
+globalThis.console = new (require('node:console').Console)(process.stdout, stderr);
 const report = promise => promise.then(value => console.log('result ' + JSON.stringify(value)),
   error => console.log('error ' + (error instanceof Error ? error.name + ': ' + error.message : String(error))));`;
 

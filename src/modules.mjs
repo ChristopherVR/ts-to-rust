@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { importMetaField, namedImportsOnly } from './host.mjs';
+import { importMetaField, moduleLocationValue, namedImportsOnly } from './host.mjs';
 import { isCompiledPackageFile, setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits } from './source-edits.mjs';
 import { allowlistedPackages, insideDirectory, splitPackage } from './package-resolution.mjs';
@@ -57,21 +57,36 @@ function resolveSpecifiers(requests, fail) {
   }
 }
 
-// Only erase a local binding if all uses are calls we can resolve here.
-// Track symbols so another scope can freely reuse the same name.
-function resolverBinding(statement) {
+// Keep location fields as ordinary string constants. Only erase a resolver
+// binding when all uses are calls, typeof checks or further local aliases.
+function metaBinding(statement, checker, isResolver) {
   const list = statement.declarationList;
   if (!(list.flags & ts.NodeFlags.Const) || list.flags & ts.NodeFlags.Using || list.declarations.length !== 1 || statement.modifiers?.length) return;
   const { name, initializer } = list.declarations[0];
   if (!initializer) return;
   const value = ts.skipParentheses(initializer);
-  if (ts.isIdentifier(name) && importMetaField(value) === 'resolve') return name;
-  if (ts.isMetaProperty(value) && value.keywordToken === K.ImportKeyword
-      && ts.isObjectBindingPattern(name) && name.elements.length === 1) {
-    const [field] = name.elements;
-    if (!field.initializer && !field.dotDotDotToken && ts.isIdentifier(field.name)
-        && (field.propertyName ?? field.name).text === 'resolve') return field.name;
+  if (ts.isIdentifier(name) && isResolver(value)) return { aliases: [name], text: ';' };
+  function location(id, key, type = 'string') {
+    const path = moduleLocationValue(statement.getSourceFile().fileName, key);
+    return `const ${id.getText()}: ${type} = ${JSON.stringify(path)};`;
   }
+  if (ts.isIdentifier(name)) {
+    const direct = importMetaField(value);
+    if (direct) return { aliases: [], text: location(name, direct, list.declarations[0].type?.getText()) };
+    return;
+  }
+  if (!ts.isMetaProperty(value) || value.keywordToken !== K.ImportKeyword || !ts.isObjectBindingPattern(name)) return;
+  const aliases = [];
+  const fields = [];
+  for (const field of name.elements) {
+    if (field.initializer || field.dotDotDotToken || !ts.isIdentifier(field.name)) return;
+    const property = field.propertyName ?? field.name;
+    const key = ts.isComputedPropertyName(property) ? modulePropertyKey(checker, property.expression) : property.text;
+    if (key === 'resolve') aliases.push(field.name);
+    else if (['url', 'dirname', 'filename'].includes(key)) fields.push(location(field.name, key));
+    else return;
+  }
+  return { aliases, text: fields.join(' ') || ';' };
 }
 
 function importChoices(checker, argument) {
@@ -138,13 +153,14 @@ export function linkConstantImports(program, host, fail) {
       // Find aliases before rewriting calls. In particular, erasing a binding
       // must not let an earlier reference silently select an outer binding.
       const resolvers = new Map();
+      const metaStatements = new Set();
       (function collect(node) {
         if (ts.isVariableStatement(node)) {
-          const name = resolverBinding(node);
-          const symbol = name && checker.getSymbolAtLocation(name);
-          if (symbol) {
-            resolvers.set(symbol, node);
-            edits.push({ start: node.getStart(file), end: node.end, text: ';' });
+          const binding = metaBinding(node, checker, isResolver);
+          if (binding) {
+            for (const alias of binding.aliases) resolvers.set(checker.getSymbolAtLocation(alias), node);
+            metaStatements.add(node);
+            edits.push({ start: node.getStart(file), end: node.end, text: binding.text });
             return;
           }
         }
@@ -159,7 +175,7 @@ export function linkConstantImports(program, host, fail) {
         return Boolean(statement);
       }
       (function scan(node) {
-        if (resolvers.size && ts.isVariableStatement(node) && resolverBinding(node)) return;
+        if (metaStatements.has(node)) return;
         if (resolvers.size && ts.isIdentifier(node)) {
           const symbol = ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
             : ts.isExportSpecifier(node.parent) ? checker.getExportSpecifierLocalTargetSymbol(node.parent)
@@ -210,6 +226,33 @@ export function linkConstantImports(program, host, fail) {
   }
 }
 
+// A literal type alone is insufficient here. Linking a namespace or tuple
+// position removes the key expression, so never fold a call or a mutable read.
+function modulePropertyKey(checker, expr) {
+  let node = ts.skipOuterExpressions(expr);
+  while (ts.isIdentifier(node)) {
+    const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer
+        || !(decl.parent.flags & ts.NodeFlags.Const) || decl.getSourceFile() !== node.getSourceFile()
+        || decl.end >= node.pos) return;
+    node = ts.skipOuterExpressions(decl.initializer);
+  }
+  if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return node.text;
+}
+
+export function namespaceBindingKey(checker, element, fail) {
+  const key = element.propertyName ?? element.name;
+  if (ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) return key.text;
+  const name = ts.isComputedPropertyName(key) ? modulePropertyKey(checker, key.expression) : undefined;
+  if (name === undefined) fail(key, 'a namespace binding needs a constant export key');
+  return name;
+}
+
+export function namespaceAccessKey(checker, member) {
+  if (ts.isPropertyAccessExpression(member)) return member.name.text;
+  if (ts.isElementAccessExpression(member)) return modulePropertyKey(checker, member.argumentExpression);
+}
+
 function matchesAlias(path, pattern) {
   const star = pattern.indexOf('*');
   return star < 0 ? path === pattern : path.startsWith(pattern.slice(0, star))
@@ -236,6 +279,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   const dynamicAliases = new Map();
   const storedImports = new Map();
   const importGroups = new Map();
+  const importGroupReads = new Map();
   // The modules the program's static graph loads before it runs (when it has import() calls).
   let staticModules;
   const rootPath = project && realpathSync(dirname(project));
@@ -464,20 +508,56 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   visit(source);
   // A module that only import() loads is visited after the static graph: it loads after every
   // module of that graph has run, so an import of it is no load-time cycle edge.
+  // The checker sees a key variable or an `any` receiver for computed imports.
+  // Use the same resolved functions to discover their own lazy imports here
+  // and to retain their bodies when lowering reachable expressions.
   const calledDynamicExports = new Set();
-  function recordCalledDynamicExports(caller, { symbol, commonJs }) {
-    if (!symbol || commonJs) return;
-    const exports = checker.getExportsOfModule(symbol);
+  const dynamicExportUses = new Map();
+  function recordCalledDynamicExports(caller, imported) {
+    if (imported.commonJs) return;
+    function matches(receiver) {
+      receiver = ts.skipParentheses(receiver);
+      const seen = new Set();
+      while (ts.isIdentifier(receiver)) {
+        const symbol = checker.getSymbolAtLocation(receiver);
+        if (namespaceImports.has(symbol)) {
+          const target = namespaceImports.get(symbol);
+          return target === imported || Boolean(target && target === imported.symbol);
+        }
+        const decl = symbol?.valueDeclaration;
+        if (!decl || seen.has(symbol) || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)
+            || !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer) return false;
+        seen.add(symbol);
+        receiver = ts.skipParentheses(decl.initializer);
+      }
+      if (ts.isAwaitExpression(receiver)) {
+        const operand = ts.skipParentheses(receiver.expression);
+        return dynamicImports.get(storedImports.get(operand) ?? operand) === imported;
+      }
+      const target = namespaceImports.get(receiver);
+      return target === imported || Boolean(target && target === imported.symbol);
+    }
+    function record(node, key) {
+      if (key === undefined) return;
+      const targets = [];
+      for (const { symbol } of imported.choices ?? [imported]) {
+        if (!symbol) continue;
+        const entry = checker.getExportsOfModule(symbol).find(item => item.name === key);
+        const called = entry?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(entry) : entry;
+        if (called?.valueDeclaration && ts.isFunctionDeclaration(called.valueDeclaration)) {
+          calledDynamicExports.add(called);
+          targets.push(called);
+        }
+      }
+      if (targets.length) dynamicExportUses.set(node, targets);
+    }
     (function scan(node) {
-      if (ts.isCallExpression(node) && !node.questionDotToken) {
-        const member = ts.skipParentheses(node.expression);
-        if (ts.isPropertyAccessExpression(member) && !member.questionDotToken) {
-          const receiver = ts.skipParentheses(member.expression);
-          const binding = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
-          if (binding && namespaceImports.get(binding) === symbol) {
-            const called = exports.find(item => item.name === member.name.text);
-            if (called?.valueDeclaration && ts.isFunctionDeclaration(called.valueDeclaration)) calledDynamicExports.add(called);
-          }
+      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken && matches(node.expression)) {
+        record(node, namespaceAccessKey(checker, node));
+      }
+      if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && matches(node.initializer)) {
+        for (const field of node.name.elements) {
+          if (!field.dotDotDotToken && ts.isIdentifier(field.name)) record(field, namespaceBindingKey(checker, field, fail));
         }
       }
       ts.forEachChild(node, scan);
@@ -561,13 +641,16 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         checkThen(call, checker.getExportsOfModule(choice.symbol));
         return choice;
       });
-      dynamicImports.set(call, { choices });
+      const imported = { choices };
+      dynamicImports.set(call, imported);
       dynamicUse(call);
+      recordCalledDynamicExports(call.getSourceFile(), imported);
     }
   }
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
-  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups, staticModules, asyncStatements };
+  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups, importGroupReads,
+    staticModules, asyncStatements };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
@@ -579,8 +662,39 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       fail(call, 'import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts');
     }
   }
+  // Follow only literal spreads up to Promise.all. Link and emit from the same
+  // list so nested spreads and holes count exactly once in every slot number.
+  function importGroupFor(array) {
+    let outer = array;
+    for (;;) {
+      while (ts.isOuterExpression(outer.parent)) outer = outer.parent;
+      if (!ts.isSpreadElement(outer.parent) || !ts.isArrayLiteralExpression(outer.parent.parent)) break;
+      outer = outer.parent.parent;
+    }
+    const all = outer.parent;
+    if (!ts.isCallExpression(all) || all.arguments.length !== 1 || all.arguments[0] !== outer) return;
+    if (importGroups.has(all)) return all;
+    const head = all.expression;
+    if (!ts.isPropertyAccessExpression(head) || head.name.text !== 'all' || !ts.isIdentifier(head.expression)
+        || head.expression.text !== 'Promise'
+        || !checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) return;
+    const items = [];
+    function append(literal) {
+      for (const element of literal.elements) {
+        if (!ts.isSpreadElement(element)) items.push(element);
+        else {
+          const nested = ts.skipOuterExpressions(element.expression);
+          if (!ts.isArrayLiteralExpression(nested)) fail(element, 'an import group needs a fixed list of values');
+          append(nested);
+        }
+      }
+    }
+    append(ts.skipOuterExpressions(outer));
+    importGroups.set(all, { all, items, slots: new Set() });
+    return all;
+  }
   function dynamicUse(call, reference = call, group) {
-    if (group) importGroups.set(reference, group.slots);
+    if (group) importGroups.set(reference, group.layout);
     else if (reference !== call) storedImports.set(reference, call);
     const usage = 'import() is supported as `const m = await import(...)` (then m.name), '
       + '`const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`';
@@ -637,19 +751,16 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (ts.isBinaryExpression(access) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(access.operatorToken.kind)) {
       return commonJs;
     }
-    if (!group && !commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
-      const all = access.parent;
-      const head = all.expression;
-      if (ts.isPropertyAccessExpression(head) && head.name.text === 'all' && ts.isIdentifier(head.expression)
-          && head.expression.text === 'Promise' && all.arguments.length === 1 && all.arguments[0] === access
-          && checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+    if (!group && !commonJs && ts.isArrayLiteralExpression(access)) {
+      const all = importGroupFor(access);
+      if (all) {
         // Each import visits the group independently. All aliases and consumers
         // skip the same statically linked slots when destructuring. Runtime
         // choices have a module ID in the tuple and need a real binding.
-        const slots = importGroups.get(all) ?? new Set();
-        const index = access.elements.indexOf(operand);
-        if (!selection) slots.add(index);
-        return dynamicUse(call, all, { slots, index });
+        const layout = importGroups.get(all);
+        const index = layout.items.indexOf(operand);
+        if (!selection) layout.slots.add(index);
+        return dynamicUse(call, all, { layout, index });
       }
     }
     if (ts.isVariableDeclaration(access) && access.initializer === operand
@@ -671,9 +782,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (decl.dotDotDotToken || decl.initializer && ts.isParameter(decl)) {
         fail(decl, 'an import group callback needs one parameter without a default');
       }
-      importGroups.set(decl, group.slots);
+      importGroups.set(decl, group.layout);
       if (ts.isIdentifier(decl.name)) {
-        // Link a literal index to its actual module, even when a structural
+        // Link a constant index to its actual module, even when a structural
         // parameter annotation points at a different, compatible namespace.
         const symbol = checker.getSymbolAtLocation(decl.name);
         (function uses(node) {
@@ -682,13 +793,18 @@ export function discoverModules(source, program, project, allowPackages, fail, c
             let value = node;
             while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
             const read = value.parent;
-            if (ts.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & ts.NodeFlags.Const
-                && ts.isArrayBindingPattern(read.name)) return groupBinding(read);
-            if (!ts.isElementAccessExpression(read) || read.expression !== value || read.questionDotToken
-                || !ts.isNumericLiteral(read.argumentExpression) || ts.isWriteAccess(read)) {
-              fail(read, 'an import group result supports destructuring and literal index reads only');
+            if (ts.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & ts.NodeFlags.Const) {
+              return groupBinding(read);
             }
-            if (Number(read.argumentExpression.text) === group.index) namespaceImports.set(read, moduleSymbol);
+            const key = namespaceAccessKey(checker, read);
+            const length = group.layout.items.length;
+            const index = Number(key);
+            if (read.expression !== value || read.questionDotToken || ts.isWriteAccess(read) || ts.isDeleteExpression(read.parent)
+                || key !== 'length' && !(Number.isInteger(index) && String(index) === key && index >= 0 && index < length)) {
+              fail(read, 'an import group result supports destructuring, length and constant index reads only');
+            }
+            importGroupReads.set(read, key === 'length' ? { length } : { index });
+            if (index === group.index) namespaceImports.set(read, moduleSymbol);
           }
           ts.forEachChild(node, uses);
         })(ts.isParameter(decl) ? decl.parent.body : decl.parent.parent.parent);
@@ -727,9 +843,11 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       }
       fail(parent, 'an awaited import group needs a const binding');
     }
-    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) && ts.isStringLiteralLike(parent.argumentExpression))
+    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent))
         && parent.expression === awaited && !parent.questionDotToken) {
-      if (commonJs && (parent.name ?? parent.argumentExpression).text !== 'default') defaultOnly(parent);
+      const key = namespaceAccessKey(checker, parent);
+      if (key === undefined) fail(parent, 'a namespace read needs a constant export key');
+      if (commonJs && key !== 'default') defaultOnly(parent);
       return commonJs;
     }
     const list = ts.isVariableDeclaration(parent) && parent.initializer === awaited ? parent.parent : undefined;
@@ -744,11 +862,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     // available. A default can even supply an export absent from one choice.
     if (selection) return false;
     for (const element of parent.name.elements) {
-      if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)
-          || element.propertyName && !(ts.isIdentifier(element.propertyName) || ts.isStringLiteral(element.propertyName))) {
+      if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)) {
         fail(element, 'destructuring an import() result supports plain names only ({ a, b: c })');
       }
-      const name = (element.propertyName ?? element.name).text;
+      const name = namespaceBindingKey(checker, element, fail);
       if (commonJs) {
         if (name !== 'default') defaultOnly(element);
         dynamicAliases.set(checker.getSymbolAtLocation(element.name), { commonJsOf: call });

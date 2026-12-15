@@ -2,6 +2,23 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { dependencies, matchesNode, runRust, success, workspace } from './support/host.mjs';
 
+test('Buffer.isBuffer reads optional and nullable unions once and rejects missing alternatives', async t => {
+  await matchesNode(t, `
+    import { Buffer } from 'node:buffer';
+    type Input = string | Buffer | Uint16Array | null | undefined;
+    let calls = 0;
+    function value(x: Input): Input { calls++; return x; }
+    function check(x: Input): boolean { return Buffer.isBuffer(value(x)); }
+    function optional(b?: Buffer): boolean { return Buffer.isBuffer(b); }
+    function nullable(b: Buffer | null): boolean { return Buffer.isBuffer(b); }
+    export function run(): string {
+      const b = Buffer.alloc(0);
+      return [check(undefined), check(null), check(''), check(b), check(new Uint16Array(0)),
+        optional(), optional(b), nullable(null), nullable(b)].join('/') + ':' + calls;
+    }
+  `);
+});
+
 test('Buffer byte assignments and updates evaluate the receiver and index once before the RHS', async t => {
   await matchesNode(t, `
     import { Buffer as B } from 'node:buffer';

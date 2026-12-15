@@ -639,8 +639,8 @@ pub mod __tsr_error {
 /// - Dropping a handle that is not the object's last makes the object a candidate root of a
 ///   garbage cycle; it is buffered once (a weak reference in a buffer of the current thread).
 /// - Creating an object of a cyclic class runs a collection once the buffer holds `threshold`
-///   candidates (at least `MIN_THRESHOLD`, and at least as many as the objects the previous
-///   collection visited, so the work stays proportional to the program's). One collection runs
+///   candidates (at least `MIN_THRESHOLD`, otherwise the previous visit count plus its
+///   survivors, to avoid repeatedly scanning a growing live graph). One collection runs
 ///   at a time across threads.
 /// - A collection numbers and write-locks objects as it reaches them through traced fields,
 ///   counting the references among them. An object already locked by anyone is treated as
@@ -989,8 +989,8 @@ pub mod __tsr_object {
         /// Marks it as buffered unless it is (whether it was not), for a cyclic type.
         fn buffer_once(&self) -> bool;
         fn unbuffer(&self);
-        /// Marks it as buffered for good: it is being reclaimed.
-        fn retire(&self);
+        /// Clear the traversal mark. Garbage stays buffered while it is reclaimed.
+        fn finish(&self, garbage: bool);
         fn mark(&self) -> u32;
         /// Numbers it (discovery) or clears its number.
         fn number(&self, mark: u32);
@@ -1013,8 +1013,11 @@ pub mod __tsr_object {
             self.buffered.store(false, Ordering::Relaxed);
         }
 
-        fn retire(&self) {
-            self.buffered.store(true, Ordering::Relaxed);
+        fn finish(&self, garbage: bool) {
+            self.mark.store(0, Ordering::Relaxed);
+            if garbage {
+                self.buffered.store(true, Ordering::Relaxed);
+            }
         }
 
         fn mark(&self) -> u32 {
@@ -1124,9 +1127,9 @@ pub mod __tsr_object {
         let roots = ::core::mem::take(&mut *collector.roots.borrow_mut());
         // Clearing garbage drops handles, which may buffer new candidates (objects outside
         // it) for the next collection.
-        let visited = scan(roots);
+        let (visited, survivors) = scan(roots);
         drop(running);
-        collector.threshold.set(visited.max(MIN_THRESHOLD));
+        collector.threshold.set(visited.saturating_add(survivors).max(MIN_THRESHOLD));
     }
 
     /// Each frontier holds its references at stable addresses until the write
@@ -1148,8 +1151,8 @@ pub mod __tsr_object {
     }
 
     /// Trial deletion over the objects reachable from `roots`, freeing the unreachable ones.
-    /// Returns how many objects it visited.
-    fn scan(roots: Vec<Weak<dyn Erased>>) -> usize {
+    /// Returns the numbers visited and still alive.
+    fn scan(roots: Vec<Weak<dyn Erased>>) -> (usize, usize) {
         // Discover the subgraph: every object reachable from a candidate through traced
         // fields, numbered in `nodes` order (its mark is its index plus one), each held once by
         // `nodes`.
@@ -1215,10 +1218,10 @@ pub mod __tsr_object {
         // The garbage: marked as buffered (dropping handles to it buffers nothing), then its
         // values dropped, which drops the handles among them and those to objects outside.
         // `nodes` still holds every object, so none is freed while its lock is held.
-        for (position, node) in nodes.iter().enumerate() {
-            if !alive[position] {
-                node.retire();
-            }
+        let mut survivors = 0;
+        for (node, &live) in nodes.iter().zip(&alive) {
+            survivors += usize::from(live);
+            node.finish(!live);
         }
         for (position, guard) in locked.iter_mut().enumerate() {
             if let (false, Some(guard)) = (alive[position], guard) {
@@ -1226,10 +1229,7 @@ pub mod __tsr_object {
             }
         }
         drop(locked);
-        for node in &nodes {
-            node.number(0);
-        }
-        nodes.len()
+        (nodes.len(), survivors)
     }
 
     /// Numbers the object just pushed to `nodes`.

@@ -33,7 +33,6 @@ pub fn crc32(data: &[::core::primitive::u8]) -> f64 {
     f64::from(((crc as i32) ^ (-1_i32)) as u32)
 }
 
-#[allow(clippy::unnecessary_unwrap)]
 pub fn adler32(data: &[::core::primitive::u8]) -> f64 {
     let mod_: i32 = 65521_i32;
     let mut a: f64 = 1_f64;
@@ -42,14 +41,7 @@ pub fn adler32(data: &[::core::primitive::u8]) -> f64 {
         let mut start: i64 = 0_i64;
         while start < ((data).len() as i64) {
             let end: i64 = i64::min(start + 5552_i64, (data).len() as i64);
-            {
-                let mut i: i64 = start;
-                while i < end {
-                    a += f64::from(i32::from((data).get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined")));
-                    b += a;
-                    i += 1_i64;
-                }
-            }
+            (a, b) = self::__tsr_int_ops::prefix_sums(data, start, end, a, b);
             a %= f64::from(mod_);
             b %= f64::from(mod_);
             start += 5552_i64;
@@ -200,6 +192,57 @@ mod __tsr_text_ops {
 
 }
 mod __tsr_int_ops {
+    /// `a += x; b += a` for each byte. Small integral seeds and at most
+    /// 2^20 bytes bound |a| below 2^33 and |b| below 2^53 throughout.
+    pub(super) fn prefix_sums(input: &[u8], start: i64, end: i64, mut a: f64, mut b: f64) -> (f64, f64) {
+        if start >= end {
+            return (a, b);
+        }
+        let index = |i| usize::try_from(i).expect("value is not undefined");
+        let input = input.get(index(start)..index(end)).expect("value is not undefined");
+        let exact = |v: f64| v.abs() <= f64::from(u32::MAX) && v.trunc() == v;
+        if input.len() > 1 << 20 || !exact(a) || !exact(b) {
+            for &x in input {
+                a += f64::from(x);
+                b += a;
+            }
+        } else if cfg!(all(target_arch = "wasm32", not(target_feature = "simd128"))) {
+            let (mut sum, mut total) = (a as i64, b as i64);
+            for &x in input {
+                sum += i64::from(x);
+                total += sum;
+            }
+            return (sum as f64, total as f64);
+        } else {
+            // Sum independent columns. Each byte in column j contributes
+            // W-j times in its row and W times in each following row.
+            // At most 4096 rows keep even the prefix sums within u32.
+            const W: usize = if cfg!(target_arch = "wasm32") { 32 } else { 8 };
+            for block in input.chunks(W * 4096) {
+                let (rows, tail) = block.as_chunks::<W>();
+                let mut sums = [0u32; W];
+                let mut prior = [0u32; W];
+                for row in rows {
+                    for j in 0..W {
+                        prior[j] += sums[j];
+                        sums[j] += u32::from(row[j]);
+                    }
+                }
+                let mut delta = 0u64;
+                for j in 0..W {
+                    delta += u64::from(prior[j]) * W as u64 + u64::from(sums[j]) * (W - j) as u64;
+                }
+                b += a * (W * rows.len()) as f64 + delta as f64;
+                a += f64::from(sums.iter().sum::<u32>());
+                for &x in tail {
+                    a += f64::from(x);
+                    b += a;
+                }
+            }
+        }
+        (a, b)
+    }
+
     /// ECMAScript ToUint32: NaN and infinities become zero, other values truncate toward zero
     /// and wrap modulo 2^32. `rem_euclid` on binary64 is exact, so no precision is lost.
     fn to_uint32(value: f64) -> u32 {

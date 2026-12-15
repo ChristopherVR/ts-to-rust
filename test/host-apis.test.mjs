@@ -155,6 +155,109 @@ export function main(): string {
   assert.equal(stderr, nodeStderr);
 });
 
+test('console snapshots numeric spreads and finds assertion conditions after empty spreads', async t => {
+  const { stderr, nodeStderr } = await matchesNode(t, `
+import { Buffer } from 'node:buffer';
+function change(bytes: Buffer): string { bytes[0] = bytes[0]! + 1; return 'changed'; }
+function show(input: Int16Array | Float32Array): void { console.log('%d %s', ...input); }
+export function main(): string {
+  const bytes = Buffer.from([1, 2, 3]);
+  console.log(...bytes, change(bytes), ...bytes);
+  show(new Int16Array([65535, 1025]));
+  show(new Float32Array([1.25, -0]));
+  const empty: boolean[] = [];
+  const flags = [false, true];
+  console.assert(...empty);
+  console.assert(...empty, false, '%s', 'failed');
+  console.assert(...flags, 'extra');
+  console.assert(...[true], 'hidden', change(bytes));
+  console.assert(...empty, false, ...new Float64Array([NaN, -1]));
+  return String(bytes[0]);
+}
+`);
+  assert.equal(stderr, nodeStderr);
+});
+
+test('console formatting keeps symbol and primitive union tags through nulls and spreads', async t => {
+  const { stderr, nodeStderr } = await matchesNode(t, `
+type Value = string | number | boolean | symbol;
+function show(item: Value, maybe?: Value): void {
+  console.log(item, '%s', maybe);
+  console.log('%s/%d/%i/%f/%o/%O/%j/%c', item, item, item, item, item, item, item, item);
+  console.dir(maybe);
+}
+function nullable(value: symbol | null | undefined): void {
+  console.warn('%o %j', value, value);
+}
+export function main(): string {
+  const key = Symbol('key');
+  show(key, false);
+  show('%d', 3);
+  show(-0, Symbol.for('named'));
+  show(true);
+  nullable(key);
+  nullable(null);
+  nullable(undefined);
+  console.log(Symbol('%d'), 10);
+  console.assert(false, key);
+  const symbols: symbol[] = [key, Symbol(), Symbol.iterator];
+  const values: Value[] = ['%s %d %j', key, true, key, false, -0];
+  console.log(...symbols);
+  console.log(...values);
+  return 'ok';
+}
+`);
+  assert.equal(stderr, nodeStderr);
+});
+
+test('console groups indent both streams across calls and preserve empty and multiline labels', async t => {
+  const { stderr, nodeStderr } = await matchesNode(t, `
+function nested(): void {
+  console.log();
+  console.groupCollapsed('child %d\\nline', 2);
+  console.log('one\\n\\ntwo\\n');
+  console.error('error\\n%d', 3);
+  console.assert(false, 'failure\\ndetail');
+  console.groupEnd();
+  console.warn('back');
+}
+export function main(): string {
+  console.groupEnd();
+  console.group('outer %s', 'label');
+  nested();
+  const empty: string[] = [];
+  console.group(...empty);
+  console.info('unlabelled');
+  console.groupEnd();
+  console.group('');
+  console.debug('empty label');
+  console.groupEnd();
+  console.groupEnd();
+  console.groupEnd();
+  console.log('done');
+  return 'ok';
+}
+`);
+  assert.equal(stderr, nodeStderr);
+});
+
+test('console.dir quotes primitive strings while dirxml formats the argument list', async t => {
+  await matchesNode(t, `
+export function main(): string {
+  console.dir();
+  console.dir('a\\nb');
+  console.dir(-0);
+  console.group();
+  console.dir(false);
+  console.dir(null);
+  console.dir(undefined);
+  console.dirxml('value %d %o', 42, 'ok');
+  console.groupEnd();
+  return 'ok';
+}
+`);
+});
+
 test('structuredClone copies clonable values exactly', async t => {
   await matchesNode(t, `
 interface Point { readonly x: number; readonly y: number; readonly tags: readonly string[] }
@@ -411,16 +514,19 @@ let log = '';
 export async function order(): Promise<string> {
   const key = await crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-CBC' }, false, ['encrypt']);
   queueMicrotask(() => { log += 'micro 1, '; });
-  crypto.subtle.digest('SHA-256', new Uint8Array(4)).then(() => { log += 'digest, '; });
+  // Each host operation observes the preceding microtasks. The worker pool
+  // can finish these operations in either order and may take longer than 5 ms.
+  const digest = crypto.subtle.digest('SHA-256', new Uint8Array(4)).then(() => log + 'digest');
   crypto.subtle.digest('SHA-0', new Uint8Array(4)).then(() => { log += 'digest?, '; }, () => { log += 'unknown digest, '; });
   crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-CBC' }, false, ['decrypt']).then(() => { log += 'import, '; });
-  crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(4)).then(() => { log += 'encrypt, '; });
+  const encrypt = crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(4)).then(() => log + 'encrypt');
   crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(16)).then(() => { log += 'decrypted?, '; }, () => { log += 'usage, '; });
   crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(1) }, key, new Uint8Array(4)).then(() => { log += 'encrypted?, '; }, () => { log += 'iv, '; });
   queueMicrotask(() => { log += 'micro 2, '; });
   Promise.resolve().then(() => { log += 'then 1, '; }).then(() => { log += 'then 2, '; }).then(() => { log += 'then 3, '; });
-  await new Promise<void>(resolve => setTimeout(() => resolve(), 5));
-  return log;
+  const digestTrace = await digest;
+  const encryptTrace = await encrypt;
+  return digestTrace + ' | ' + encryptTrace;
 }
 `);
 });
@@ -510,8 +616,12 @@ test('unsupported host API forms fail closed', async t => {
   await rejects(t, [
     ['console object inspection', 'export function f(): void { console.log({ name: "x" }); }',
       /console output supports strings/u],
+    ['console dir options', 'export function f(): void { console.dir("test", { colors: true }); }',
+      /console.dir.*options/u],
     ['console object spread', 'export function f(): void { console.log(...[{ name: "x" }]); }',
       /console spread requires/u],
+    ['console mixed collection', 'export function f(value: string | number[]): void { console.log(value); }',
+      /console output supports strings/u],
     ['AES-GCM', `export async function f(k: CryptoKey): Promise<number> {
   return (await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, new Uint8Array(1))).byteLength;
 }`, /AES-GCM algorithm is not supported by the host layer/u],

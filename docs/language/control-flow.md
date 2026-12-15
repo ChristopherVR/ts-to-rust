@@ -66,6 +66,8 @@ The object member may also be a numeric typed array (`'' | Uint8Array`, `string 
 
 Where TypeScript types `a && b` or `a || b` of a pure `a` as such a union (`com && strToU8(com)` is `'' | Uint8Array | undefined`; `s != n || (m && c)`), the falsy `a` (or the truthy one) is kept as it is: `''`, `0`, `false` and `undefined` stay distinct. A union value also flows into a union with more members.
 
+After a guard narrows a local to several alternatives, those alternatives can flow into a different union. For example, after excluding `number[]` from `number[] | string | Uint16Array`, a function can return the remaining value as `number | string | Uint16Array`. When only numeric array kinds remain, the local supports numeric indexing.
+
 A union can hold one plain record alongside primitive values. For example, a dictionary of `number | { size: number }` can store a counter and file metadata. Checking `typeof value === 'number'` distinguishes the counter. A record stored in the union retains its identity, so changing its fields after narrowing also changes what the original reference sees.
 
 A union may instead have a `Date` member with primitives (`Date | string | number`, also optional), an enum whose `Date` variant is the shared Date handle:

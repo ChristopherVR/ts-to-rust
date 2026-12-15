@@ -697,6 +697,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     }
     copies.set(decl, [...distinct.values()]);
   }
+  // keyOf lowers provisional copies before a module's value imports are
+  // known. Rebuild helpers for the surviving copies with real import bindings.
+  arrayLikeHelpers.clear();
   const nameOf = (decl, s) => copyName.get(nodeKey(decl) + s) ?? model.functionNames.get(decl);
   // `name_2`, `name_3`, ...: a further copy, named apart from the module's own top-level names.
   function copyNameFor(decl, index) {
@@ -2126,7 +2129,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       while (module.source.identifiers.has(name)) name += '_';
       const input = [array, ...views, ...(text ? ['string'] : []), ...empty].join(' | ');
       const read = indexed ? '[index]' : spec.byteLength ? '.byteLength' : '.length';
-      const result = spec.byteLength ? 'number | undefined' : !indexed ? 'number' : spec.strings ? 'number | string | undefined' : 'number | undefined';
+      const result = spec.byteLength ? 'number | undefined' : indexed ? spec.result : 'number';
       let code = `function ${name}(value: ${input}${indexed ? ', index: number' : ''}): ${result} {\n`;
       const globals = [...views, ...(empty.length ? ['TypeError', ...(indexed ? ['String'] : [])] : [])];
       for (const global of globals) {

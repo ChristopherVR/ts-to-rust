@@ -45,6 +45,8 @@ async function label(path: './first.js' | './second.js'): Promise<string> {
 
 For a runtime choice, use a named namespace as above, read a member directly with `(await import(path)).label` or use a named `.then` parameter. A direct member read needs a matching export on every alternative. Local `const` aliases keep the same namespace identity and read live bindings. Destructuring takes a snapshot of each export in source order.
 
+Bracket reads and calls accept literal keys and earlier `const` aliases of literals in the same file. For example, after `const key = 'read'`, you can call `selected[key]()` or `(await import(path))[key]()`. The called function can load another module with its own `import()`. A key expression that calls a function remains unsupported even if TypeScript gives it a single literal type.
+
 ```ts
 const ns = await import(path);
 const alias = ns;
@@ -53,7 +55,7 @@ alias.bump();
 // alias === ns, and ns.count reflects the call. before keeps the old count.
 ```
 
-You can also destructure directly from `await import(path)`. A default runs only when the export is missing or `undefined`. It can suspend or throw before the next binding is read. Each binding must have the same compiled type across all alternatives after defaults. Use a namespace read for collections. Rest bindings, computed keys and nested patterns are unsupported here.
+You can also destructure directly from `await import(path)`. A default runs only when the export is missing or `undefined`. It can suspend or throw before the next binding is read. Each binding must have the same compiled type across all alternatives after defaults. Computed names such as `const { [key]: before } = ns` accept string or number literals and earlier `const` aliases of those literals in the same file. Use a namespace read for collections. Rest bindings, runtime keys and nested patterns are unsupported here.
 
 `Promise.all` can mix runtime choices with constant imports and ordinary values. For example, `const [a, n, b] = await Promise.all([import(path), 4, import('./first.js')])` preserves the selection in each position. If `path` selects the first module, `a === b` is true and both names see the same mutations. You can also use literal indices such as `values[0].label` in a named group result. If TypeScript infers `any` for a handler that computes a result from a selected export, give it a return type such as `group.then(([a, n]): number => a.count + n)`.
 
@@ -66,11 +68,12 @@ A namespace reads live bindings. These forms preserve the difference between rea
 - A compatible type annotation leaves the namespace tied to its original module. For example, if `other` has matching exports, `const q: Promise<typeof other> = pending` still reads the exports of `./module.js` when awaited. This also applies to typed callback parameters, namespace aliases and `Promise.all` bindings.
 - `pending.then()`, `pending.then(m => m)` and `pending.finally(callback)` create new promises that retain the namespace on fulfillment. An async cleanup delays the next reaction. Throwing or returning a rejected promise from cleanup rejects the new promise and leaves the original one unchanged. A synchronous `.catch` handler can log and rethrow.
 - `const group = Promise.all([import('./a.js'), compute(), pending])` accepts a fixed list of ES module imports, stored import promises, ordinary promises and values. The inputs start in source order. A rejection can end the wait before an import finishes. You can still await a stored import afterward.
-- A local `const` can hold the group promise through aliases, `Promise.resolve`, identity reactions, `.finally` and rethrowing `.catch` handlers. Repeated awaits observe the same result. Use `const [a, n, b] = await group` or read a literal position such as `values[0].name` after `const values = await group`. Namespaces remain live and ordinary values stay in input order.
+- You can spread array literals inside the group, including nested literals and tuples marked `as const`. In `Promise.all([...[pending, , import(path)] as const, 4])`, the hole yields `undefined` and the selected namespace is at index 2.
+- A local `const` can hold the group promise through aliases, `Promise.resolve`, identity reactions, `.finally` and rethrowing `.catch` handlers. Repeated awaits observe the same result. Use `const [a, n, b] = await group` or read a constant position such as `values[0].name` after `const values = await group`. A result alias such as `const copy = values` also supports `copy.length`, `copy['0']` and `copy[i]` for an earlier `const i = 0`. Namespaces remain live and ordinary values stay in input order.
 - A fulfillment handler can destructure the group or use literal indices. Both `group.then(([a, n]) => a.total + n)` and `group.then(async values => values[0].total + values[1])` produce ordinary promises. A rejection handler passed as the second argument can recover with a matching ordinary value.
 - `await import('./module.js');` as a statement.
 
-Conversion fails for unbounded paths such as `path: string`, unresolved choices, escaping import promises, spread elements in import groups, recovery callbacks that replace a namespace, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. Import groups require a fixed array literal passed to `Promise.all`. Their result arrays support destructuring and literal index reads. Mutation, computed indices and passing the whole result to another function are unsupported. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
+Conversion fails for unbounded paths such as `path: string`, unresolved choices, escaping import promises, recovery callbacks that replace a namespace, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. Import groups require a fixed array literal passed to `Promise.all`. Each spread must also use an array literal. Mutation, runtime indices and passing the whole result to another function are unsupported. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
 
 ### Top-level await
 
@@ -82,7 +85,15 @@ Bare imports such as `import './setup.js'` visit and validate the dependency and
 
 `import.meta.url`, `import.meta.dirname` and `import.meta.filename` describe the source file at conversion time. String-literal indexing and `typeof import.meta` also compile.
 
-`import.meta.resolve(specifier)` accepts constant strings and finite unions of string literals, including package names, subpaths, self-references, private `#` imports, relative paths, URLs and Node builtins. A local `const find = import.meta.resolve` or `const { resolve: find } = import.meta` can also make these calls. Declare the alias separately before its calls and keep it local. Both `typeof find` and `typeof import.meta.resolve` yield `"function"`.
+`import.meta.resolve(specifier)` accepts constant strings and finite unions of string literals, including package names, subpaths, self-references, private `#` imports, relative paths, URLs and Node builtins. You can bind location fields and the resolver together at module scope or inside a function.
+
+```ts
+const { url, dirname: folder, filename, resolve: locate } = import.meta;
+const find = locate;
+const asset = find('./data.json');
+```
+
+Use a separate `const` declaration for each alias and keep resolver aliases local. Both `typeof find` and `typeof import.meta.resolve` yield `"function"`. Destructuring accepts constant property names. Rest bindings, defaults and runtime keys remain unsupported.
 
 At conversion time the compiler asks Node’s ESM resolver to resolve each specifier against its source file URL. This respects the nearest installation, the package’s `imports` and `exports` maps, and the `import` condition. Resolution does not load the target or grant permission to import it. A URL can name a file that does not exist. If Node throws for any candidate, conversion fails with its error code. At runtime, `import.meta.resolve(choose())` evaluates `choose()` once and selects the corresponding URL, even when its return type has only one possible value. Unbounded strings, escaping resolver functions, the full metadata object and `main` remain unsupported.
 

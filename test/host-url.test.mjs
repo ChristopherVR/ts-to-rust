@@ -255,11 +255,17 @@ test('import.meta and node:fs take file URLs as Node does', async t => {
   const source = `import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
+const { url: sourceUrl, filename, resolve: locate } = import.meta;
+const sourceFolder = import.meta.dirname;
 export function located(): string {
+  const field = 'dirname';
+  const { [field]: folder, url } = import.meta;
+  const resolveAsset = locate;
   const here = new URL('.', import.meta.url);
   const asset = './data';
   writeFileSync(new URL('data.txt', here), 'from a URL');
-  return [(import.meta)['url'], import.meta.dirname, (import.meta).filename, String(fileURLToPath(import.meta.url) === import.meta.filename),
+  return [sourceUrl, folder, sourceFolder, url, filename, resolveAsset('./a b.txt'), typeof resolveAsset,
+    (import.meta)['url'], import.meta.dirname, (import.meta).filename, String(fileURLToPath(import.meta.url) === import.meta.filename),
     import.meta.resolve(asset + '.txt?version=1#part'), import.meta.resolve('fs'),
     import.meta.resolve('node:path'), import.meta.resolve('https://example.org/a/../b'),
     import.meta.resolve('./entry.ts'), readFileSync(new URL('./data.txt', import.meta.url), 'utf8')].join('|');
@@ -296,14 +302,17 @@ test('import.meta.resolve selects finite specifiers at runtime and evaluates eac
     function fixed(): 'node:path' { count++; return 'node:path'; }
     function check(path: Choice): string { return import.meta.resolve(select(path)); }
     function alias(path: Choice): string { return lookup(path); }
+    function shadow(lookup: string): string { const copy = lookup; return copy; }
     function maybe(flag: boolean): string {
       const find = import.meta['resolve'];
-      return find(flag ? select('fs') : '#asset');
+      const copy = (find);
+      const again = copy;
+      return again(flag ? select('fs') : '#asset');
     }
     function fail(): 'fs' | '#asset' { count++; throw new Error('stop'); }
     export function run(): string {
       const values = [check('fs'), check('#asset'), check('./a b.txt?x=1#part'), check('https://example.org/x/../y'),
-        alias('fs'), alias('#asset'), maybe(false), maybe(true), lookup(fixed())];
+        alias('fs'), alias('#asset'), maybe(false), maybe(true), shadow('local'), lookup(fixed())];
       try { values.push(import.meta.resolve(fail())); } catch (e) { values.push(e instanceof Error ? e.message : 'bad'); }
       return values.join('|') + '|' + count;
     }

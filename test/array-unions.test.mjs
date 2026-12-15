@@ -2,6 +2,26 @@ import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 import { matchesNodeIn } from './support/host.mjs';
 
+test('an array guard lets the remaining tags flow into a different union', async t => {
+  await compareStrings(t, `
+    type Source = number[] | Uint16Array | string | Int8Array;
+    type Target = number | Uint16Array | string | Int8Array;
+    function pick(value: Source): Target {
+      if (Array.isArray(value)) return value[0] ?? -1;
+      return value;
+    }
+    function show(x: Target): string {
+      if (typeof x === 'number') return String(x);
+      if (typeof x === 'string') return x;
+      return Object.prototype.toString.call(x) + '/' + String(x[0]);
+    }
+    export function run(): string {
+      return [show(pick([4])), show(pick([])), show(pick('ok')),
+        show(pick(new Uint16Array([512]))), show(pick(new Int8Array([255])))].join(',');
+    }
+  `, ['run']);
+});
+
 test('narrowed union writes share byte storage across aliases and preserve other object tags', async t => {
   await compareStrings(t, `
     class Header { count = 1; }
