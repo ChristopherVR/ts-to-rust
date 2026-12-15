@@ -9343,6 +9343,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     let outer = node;
     while (typescript_default.isParenthesizedExpression(outer.parent)) outer = outer.parent;
     const parent2 = outer.parent;
+    if (typescript_default.isCallExpression(parent2) && parent2.arguments[0] === outer) {
+      const callee = strip2(parent2.expression);
+      return typescript_default.isIdentifier(callee) && callee.text === "String" && builtinPath(callee);
+    }
     return typescript_default.isReturnStatement(parent2) || typescript_default.isArrowFunction(parent2) && parent2.body === outer || typescript_default.isBinaryExpression(parent2) && parent2.operatorToken.kind === K4.EqualsToken && parent2.right === outer && typescript_default.isIdentifier(strip2(parent2.left));
   }
   function testPosition(node) {
@@ -13276,10 +13280,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     if (kinds.has("ctor")) return { error: "constructor function value" };
     const typedFacts = [...new Set(rest.filter((fact) => fact === "lib:Blob" || fact === "lib:ArrayBuffer" || INDEXED_LIBRARIES.has(fact.slice(4)) && fact.startsWith("lib:")))];
     const arrays = [...new Set(rest.filter((fact) => fact.startsWith("array:")).map(canonicalFact))];
-    const compatibleViews = typedFacts.filter((fact) => TYPED_ARRAY_NAMES.includes(fact.slice(4))).length <= 1;
     const handle = kinds.has("class") && !arrays.length && lowestCommonClass(classesOf(rest));
     const objects = typedFacts.length + arrays.length + (handle ? 1 : 0);
-    if (rest.length > 1 && arrays.length <= 1 && compatibleViews && (objects > 1 || rest.some(isUnionPrimitive)) && rest.every((fact) => isUnionPrimitive(fact) || fact === "lib:Date" || typedFacts.includes(fact) || fact.startsWith("array:") || handle && fact.startsWith("class:")) && !(objects && has2("lib:Date"))) {
+    if (rest.length > 1 && arrays.length <= 1 && (objects > 1 || rest.some(isUnionPrimitive)) && rest.every((fact) => isUnionPrimitive(fact) || fact === "lib:Date" || typedFacts.includes(fact) || fact.startsWith("array:") || handle && fact.startsWith("class:")) && !(objects && has2("lib:Date"))) {
       const parts = [
         ...has2("lib:Date") ? ["Date"] : [],
         ...typedFacts.map((fact) => fact.slice(4)),
@@ -13632,7 +13635,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     emptyAnd: (node, s = "") => emptyAnds.get(nodeId(node) + s),
     copyLoop,
     isUncheckedElement: (node, s = "") => uncheckedElements.has(nodeId(node) + s),
-    // The one typed array kind an element access reads (`Uint16Array`), or undefined.
+    // All possible receiver kinds for a reader method and the bounds it receives.
     readerCall(node, s, classRef) {
       const call2 = readerCalls.get(nodeId(node) + s);
       if (!call2) return;
@@ -13657,6 +13660,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       };
     },
     typedStore: (node, s = "") => typedStores.get(nodeId(node) + s),
+    // The one typed array kind an element access reads (`Uint16Array`), or undefined.
     typedElementKind: (node, s = "") => {
       const kinds = typedElements.get(nodeId(node) + s);
       return kinds?.length === 1 ? kinds[0] : void 0;

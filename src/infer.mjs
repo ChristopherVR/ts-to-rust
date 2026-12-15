@@ -2259,12 +2259,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (!keyed(left) || !keyed(right, source.text)) return undefined;
     return { target: strip(left.expression), source, key };
   }
-  // Unchecked typed array reads stored into a local as they are (see the typed element read).
+  // Keep a missing typed element as undefined when the consumer observes that value.
   const storedElements = new Set();
   function storedRead(node) {
     let outer = node;
     while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
     const parent = outer.parent;
+    if (ts.isCallExpression(parent) && parent.arguments[0] === outer) {
+      const callee = strip(parent.expression);
+      return ts.isIdentifier(callee) && callee.text === 'String' && builtinPath(callee);
+    }
     return ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === outer
       || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === outer
         && ts.isIdentifier(strip(parent.left));
@@ -6842,19 +6846,18 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (kinds.has('method')) return { error: 'method value' };
     if (kinds.has('ctor')) return { error: 'constructor function value' };
     // Numbers, strings, booleans and symbols together are a primitive union (`number | string`).
-    // Also with a Date (`Date | string | number`, a declared option), or with one typed array
-    // (`com && strToU8(com)`: `string | Uint8Array`).
+    // Also with a Date (`Date | string | number`, a declared option), or with
+    // distinct typed array kinds, each of which keeps its own runtime tag.
     const typedFacts = [...new Set(rest.filter(fact => fact === 'lib:Blob' || fact === 'lib:ArrayBuffer'
       || INDEXED_LIBRARIES.has(fact.slice(4)) && fact.startsWith('lib:')))];
     // An ordinary array, Buffer and Uint8Array are three different runtime
     // alternatives (Array.isArray and Buffer.isBuffer can distinguish them).
     const arrays = [...new Set(rest.filter(fact => fact.startsWith('array:')).map(canonicalFact))];
-    const compatibleViews = typedFacts.filter(fact => TYPED_ARRAY_NAMES.includes(fact.slice(4))).length <= 1;
     // A class hierarchy has one identity-bearing handle in a value union.
     // A plain array would need the same slot, while byte views have their own.
     const handle = kinds.has('class') && !arrays.length && lowestCommonClass(classesOf(rest));
     const objects = typedFacts.length + arrays.length + (handle ? 1 : 0);
-    if (rest.length > 1 && arrays.length <= 1 && compatibleViews
+    if (rest.length > 1 && arrays.length <= 1
         && (objects > 1 || rest.some(isUnionPrimitive))
         && rest.every(fact => isUnionPrimitive(fact) || fact === 'lib:Date' || typedFacts.includes(fact)
           || fact.startsWith('array:') || handle && fact.startsWith('class:'))
@@ -7222,7 +7225,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     emptyAnd: (node, s = '') => emptyAnds.get(nodeId(node) + s),
     copyLoop,
     isUncheckedElement: (node, s = '') => uncheckedElements.has(nodeId(node) + s),
-    // The one typed array kind an element access reads (`Uint16Array`), or undefined.
+    // All possible receiver kinds for a reader method and the bounds it receives.
     readerCall(node, s, classRef) {
       const call = readerCalls.get(nodeId(node) + s);
       if (!call) return;
@@ -7238,6 +7241,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         array: receiver.some(f => f.startsWith('array:')), wrapper: wrappers.get(sharedKindOf(receiver)) };
     },
     typedStore: (node, s = '') => typedStores.get(nodeId(node) + s),
+    // The one typed array kind an element access reads (`Uint16Array`), or undefined.
     typedElementKind: (node, s = '') => {
       const kinds = typedElements.get(nodeId(node) + s);
       return kinds?.length === 1 ? kinds[0] : undefined;

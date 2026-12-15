@@ -91,6 +91,45 @@ test('package input unions specialize independently from checked callers', async
   `, ['--compile-package', 'codec']);
 });
 
+test('package inference preserves multiple typed array kinds in fields and returned values', async t => {
+  await matchesNode(t, [{ samples: {
+    'package.json': JSON.stringify({ name: 'samples', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(mode: number): string;',
+    'index.js': `
+      function select(mode) {
+        if (mode === 0) return new Uint16Array([65537, 65535]);
+        if (mode === 1) return new Int8Array([128, 255]);
+        return new Float32Array([0.1, -0]);
+      }
+      function Reader(data) { this.data = data; }
+      Reader.prototype.describe = function () {
+        return [Object.prototype.toString.call(this.data), String(this.data.length),
+          String(this.data.byteLength), String(this.data[0]), String(this.data[8])].join('/');
+      };
+      exports.run = function (mode) { return new Reader(select(mode)).describe(); };`,
+  } }], "import { run } from 'samples'; export function main(): string { return [run(0), run(1), run(2)].join('|'); }",
+  ['--compile-package', 'samples']);
+});
+
+test('package inference distinguishes typed arrays from ordinary arrays and Buffers in a single reader', async t => {
+  await matchesNode(t, [{ reader: {
+    'package.json': JSON.stringify({ name: 'reader', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.inspect = function () {
+        return [String(Array.isArray(this.data)), String(Buffer.isBuffer(this.data)),
+          String(this.data instanceof Uint8Array), String(this.data instanceof Uint16Array),
+          String(this.data.byteLength), String(this.data[1])].join(',');
+      };
+      exports.run = function () {
+        return [new Reader([3, 7]).inspect(), new Reader(Buffer.from([3, 8])).inspect(),
+          new Reader(new Uint8Array([3, 260])).inspect(), new Reader(new Uint16Array([3, 260])).inspect()].join('|');
+      };`,
+  } }], "import { run } from 'reader'; export function main(): string { return run(); }",
+  ['--compile-package', 'reader']);
+});
+
 test('package methods use later overload parameters and allow shorter calls', async t => {
   await matchesNode(t, [{ counter: {
     'package.json': JSON.stringify({ name: 'counter', main: 'index.js', types: 'index.d.ts' }),
