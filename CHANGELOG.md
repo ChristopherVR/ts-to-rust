@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.66
+
+- Write encoded strings into Node Buffer views with bounded UTF-8 and UTF-16 writes (6fdc9e2)
+
+Built from main commit 6fdc9e23684376d4990917e26dbb953b2e281ad8.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
