@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.72
+
+- Move overlapping typed array ranges in place for owned and shared copyWithin (b123472)
+
+Built from main commit b1234722c6d73529fa216a8ac010594e7e91fcdb.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
