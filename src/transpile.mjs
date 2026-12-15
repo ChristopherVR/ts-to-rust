@@ -2109,8 +2109,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         then: { kind: 'union', op: 'wrap', value: { kind: collection ? 'move' : 'variable', name }, type: union.type } } };
       if (value.type === target) return value.ir;
     }
-    // Rewrap each possible member, keeping undefined. A narrower target is
-    // valid only for a package assertion proved by flow analysis.
+    // Rewrap each possible member, keeping undefined. A guard may have
+    // removed some tags before the remaining values flow to a different union.
     const from = unionAt(value.type);
     if (union && from && nullishOf(target) && from.type !== union.type
         && from.members.every(member => union.members.includes(member))) {
@@ -2131,10 +2131,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (union && from && !nullishOf(value.type) && !nullishOf(target) && from.type !== union.type
         && (definedOf(target) || !definedOf(value.type))) {
       const wider = from.members.every(member => union.members.includes(member));
-      const narrower = !wider && node && ts.isAsExpression(node) && originOf(node.getSourceFile(), node.getStart())
+      const asserted = !wider && node && ts.isAsExpression(node) && originOf(node.getSourceFile(), node.getStart())
         && union.members.every(member => from.members.includes(member));
-      if (!wider && !narrower) fail(node, `expected ${target}, got ${value.type}`);
-      const possible = wider ? from.members : union.members;
+      const possible = wider ? from.members : asserted ? union.members
+        : node && ts.isIdentifier(node) && unionOf(valueType(checker.getTypeAtLocation(node)));
+      if (!possible || !possible.every(member => from.members.includes(member) && union.members.includes(member))) {
+        fail(node, `expected ${target}, got ${value.type}`);
+      }
       const name = '__tsr_chain' + chainCount++;
       const held = { kind: 'variable', name };
       const wrap = member => ({ kind: 'union', op: 'wrap', type: union.type,
@@ -2405,6 +2408,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // A Uint8Array read narrowed from a union is its bytes member.
     if (narrowed === 'bytes' && unionAt(value.type).members.includes('typed<u8>')) narrowed = 'typed<u8>';
+    // Once a guard has eliminated all non-numeric alternatives, indexed
+    // reads and iteration can dispatch directly on the remaining kinds.
+    if (ts.isIdentifier(node) && narrowed !== value.type && unionOf(value.type)
+        && unionOf(narrowed)?.every(member => (numericSequence(member) || member === 'host<buffer>')
+          && unionOf(value.type).includes(member))) {
+      return { type: narrowed, ir: coerce(value, narrowed, node) };
+    }
     if (!narrowed || narrowed === value.type || unionAt(narrowed)) return value;
     return { type: narrowed, ir: unionNarrowed(value, narrowed, node) };
   }

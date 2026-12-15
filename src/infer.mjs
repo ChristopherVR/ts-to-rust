@@ -5042,8 +5042,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return ['string'];
     }
     // concat.apply([], rows) spreads the ordinary arrays exactly one level.
-    // Scalar elements pass through. Object elements would also have to preserve
-    // identity and observable Symbol.isConcatSpreadable lookups.
+    // Built-in numeric views, including Buffer, pass through as individual
+    // elements. Custom objects can have observable Symbol.isConcatSpreadable.
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'apply' && node.arguments.length === 2
         && strip(callee.expression).getText().replace(/\s+/gu, '') === 'Array.prototype.concat'
         && builtinPath(callee.expression) && ts.isArrayLiteralExpression(strip(node.arguments[0]))
@@ -5051,7 +5051,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const list = typeOf(node.arguments[1], context);
       const element = arrayElement(list);
       if (element !== undefined && list.every(f => f.startsWith('array:'))
-          && read(element).every(f => f.startsWith('array:') || PRIMITIVES.includes(f) || isEmpty(f))) {
+          && read(element).every(f => f.startsWith('array:') || PRIMITIVES.includes(f) || isEmpty(f)
+            || f.startsWith('lib:') && INDEXED_LIBRARIES.has(f.slice(4)))) {
         const s = sfx(node, context);
         const out = elementSlot(node, s);
         for (const fact of read(element)) {

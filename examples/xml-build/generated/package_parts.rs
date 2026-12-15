@@ -1885,11 +1885,11 @@ fn node_list_item(this: &NodeList, index: f64) -> ::core::option::Option<::core:
 
 #[allow(clippy::type_complexity)]
 fn node_list_filter(this: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::std::vec::Vec<Node> {
-    __tsr_m2_filter_node_list_builtin2(this, predicate)
+    __tsr_m2_filter_node_list_builtin1(this, predicate)
 }
 
 fn node_list_index_of(this: &NodeList, item: ::core::option::Option<Node>) -> f64 {
-    __tsr_m2_index_of_node_list_builtin3(this, item)
+    __tsr_m2_index_of_node_list_builtin2(this, item)
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
@@ -3595,7 +3595,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 110, 97, 109, 101, 32, 34], prefixed_node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 81, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
         }
         { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60])); let __tsr_arg1 = prefixed_node_name.clone().map(::core::option::Option::Some); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1])) };
-        let child_namespaces: SharedArray3 = __tsr_m2_tsr_reader0(&__tsr_m2_tsr_reader0_receiver(namespaces.clone())?);
+        let child_namespaces: SharedArray3 = __tsr_m2_tsr_reader3(&__tsr_m2_tsr_reader3_receiver(namespaces.clone())?);
         {
             let mut i: f64 = 0_f64;
             while i < len {
@@ -3806,24 +3806,9 @@ fn shared_dict1_new(items: &self::__tsr_dict::Dict<::core::option::Option<Node>>
     this
 }
 
-#[allow(clippy::unnecessary_unwrap)]
-fn __tsr_m2_tsr_reader0_receiver(value: ::core::option::Option<::core::option::Option<SharedArray3>>) -> ::core::result::Result<SharedArray3, self::__tsr_error::Error> {
-    if ::core::matches!(value, ::core::option::Option::Some(::core::option::Option::None)) {
-        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 110, 117, 108, 108, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
-    }
-    if value.clone().flatten().is_none() {
-        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 117, 110, 100, 101, 102, 105, 110, 101, 100, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
-    }
-    ::core::result::Result::Ok(value.expect("value is not undefined").expect("value is not undefined"))
-}
-
-fn __tsr_m2_tsr_reader0(value: &SharedArray3) -> SharedArray3 {
-    shared_array3_new(self::__tsr_object::operand((0_f64, ::core::primitive::f64::INFINITY,), |(__tsr_start, __tsr_end,)| value.with(|o| self::__tsr_array_ops::slice(o.ref_items().as_slice(), __tsr_start, __tsr_end))).as_slice())
-}
-
 #[allow(clippy::type_complexity)]
 #[allow(clippy::unnecessary_unwrap)]
-fn __tsr_m2_filter_node_list_builtin2(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::std::vec::Vec<Node> {
+fn __tsr_m2_filter_node_list_builtin1(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::std::vec::Vec<Node> {
     let mut found: ::std::vec::Vec<Node> = ::std::vec::Vec::<Node>::new();
     let length: f64 = node_list_get_length(list);
     {
@@ -3841,7 +3826,7 @@ fn __tsr_m2_filter_node_list_builtin2(list: &NodeList, predicate: &mut dyn FnMut
     found
 }
 
-fn __tsr_m2_index_of_node_list_builtin3(list: &NodeList, item: ::core::option::Option<Node>) -> f64 {
+fn __tsr_m2_index_of_node_list_builtin2(list: &NodeList, item: ::core::option::Option<Node>) -> f64 {
     let length: f64 = node_list_get_length(list);
     {
         let mut index: f64 = 0_f64;
@@ -3855,9 +3840,24 @@ fn __tsr_m2_index_of_node_list_builtin3(list: &NodeList, item: ::core::option::O
     -1_f64
 }
 
+#[allow(clippy::unnecessary_unwrap)]
+fn __tsr_m2_tsr_reader3_receiver(value: ::core::option::Option<::core::option::Option<SharedArray3>>) -> ::core::result::Result<SharedArray3, self::__tsr_error::Error> {
+    if ::core::matches!(value, ::core::option::Option::Some(::core::option::Option::None)) {
+        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 110, 117, 108, 108, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
+    }
+    if value.clone().flatten().is_none() {
+        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 117, 110, 100, 101, 102, 105, 110, 101, 100, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
+    }
+    ::core::result::Result::Ok(value.expect("value is not undefined").expect("value is not undefined"))
+}
+
+fn __tsr_m2_tsr_reader3(value: &SharedArray3) -> SharedArray3 {
+    shared_array3_new(self::__tsr_object::operand((0_f64, ::core::primitive::f64::INFINITY,), |(__tsr_start, __tsr_end,)| value.with(|o| self::__tsr_array_ops::slice(o.ref_items().as_slice(), __tsr_start, __tsr_end))).as_slice())
+}
+
 #[allow(clippy::type_complexity)]
 fn __tsr_m3_find(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool, _ac: ()) -> ::core::option::Option<Node> {
-    __tsr_m3_find_node_list_builtin1(list, predicate)
+    __tsr_m3_find_node_list_builtin0(list, predicate)
 }
 
 #[allow(clippy::ptr_arg)]
@@ -3892,7 +3892,7 @@ fn __tsr_m3_is_html_mime_type(mime_type: &::std::vec::Vec<::core::primitive::u16
 
 #[allow(clippy::type_complexity)]
 #[allow(clippy::unnecessary_unwrap)]
-fn __tsr_m3_find_node_list_builtin1(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::core::option::Option<Node> {
+fn __tsr_m3_find_node_list_builtin0(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::core::option::Option<Node> {
     let length: f64 = node_list_get_length(list);
     {
         let mut index: f64 = 0_f64;

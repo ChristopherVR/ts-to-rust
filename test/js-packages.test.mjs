@@ -4455,6 +4455,67 @@ test('concat.apply flattens ordinary rows once into independent storage', async 
   ['--compile-package', 'data']);
 });
 
+test('concat.apply keeps typed arrays and Buffers as single entries alongside ordinary rows', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'flatten.js': 'exports.flatten = function(rows) { return Array.prototype.concat.apply([], rows); };',
+    'index.js': `
+      var flatten = require("./flatten").flatten;
+      exports.run = function() {
+        var row = [3, 4];
+        var rows = [row, new Uint16Array([512, 7]), [], Buffer.from([65, 66]), "text", new Int8Array(0)];
+        var result = flatten(rows);
+        row.push(5);
+        var text = "";
+        for (var i = 0; i < result.length; i++) {
+          var part = result[i];
+          text += Object.prototype.toString.call(part);
+          if (Buffer.isBuffer(part)) text += part.toString("hex");
+          else if (part instanceof Uint16Array) text += String(part[0]);
+          else if (part instanceof Int8Array) text += String(part.length);
+          else if (typeof part === "string") text += part;
+          else if (typeof part === "number") text += String(part);
+        }
+        return text;
+      };`,
+  } }], "import { run } from 'data'; export function main(): string { return run(); }", ['--compile-package', 'data']);
+});
+
+test('concat.apply preserves aliased view storage and allocates a fresh outer list', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function flatten(rows) { return Array.prototype.concat.apply([], rows); }
+      exports.run = function() {
+        var view = new Uint16Array([10, 20]);
+        var rows = [view, view];
+        var result = flatten(rows);
+        result.push(new Uint16Array(1));
+        view[0] = 513;
+        return [String(result[0][0]), String(result[1][0]), String(rows.length), String(result.length)].join("/");
+      };`,
+  } }], "import { run } from 'data'; export function main(): string { return run(); }", ['--compile-package', 'data']);
+});
+
+test('concat.apply rejects typed arrays with custom spreadability', t => {
+  const { write, compile } = workspace(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): number;',
+    'index.js': `
+      exports.run = function() {
+        var view = new Uint8Array([1, 2]);
+        view[Symbol.isConcatSpreadable] = true;
+        return Array.prototype.concat.apply([], [view]).length;
+      };`,
+  } }]);
+  write('entry.ts', "import { run } from 'data'; export function main(): number { return run(); }");
+  const result = compile('--compile-package', 'data');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /unsupported|isConcatSpreadable/u);
+});
+
 test('package Blob snapshots views and exposes independent binary results', async t => {
   await matchesNode(t, [{ chunks: {
     'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),

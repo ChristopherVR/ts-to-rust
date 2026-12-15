@@ -11707,7 +11707,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     if (typescript_default.isPropertyAccessExpression(callee) && callee.name.text === "apply" && node.arguments.length === 2 && strip2(callee.expression).getText().replace(/\s+/gu, "") === "Array.prototype.concat" && builtinPath(callee.expression) && typescript_default.isArrayLiteralExpression(strip2(node.arguments[0])) && !strip2(node.arguments[0]).elements.length && !typescript_default.isSpreadElement(node.arguments[1])) {
       const list = typeOf(node.arguments[1], context);
       const element = arrayElement(list);
-      if (element !== void 0 && list.every((f) => f.startsWith("array:")) && read(element).every((f) => f.startsWith("array:") || PRIMITIVES.includes(f) || isEmpty(f))) {
+      if (element !== void 0 && list.every((f) => f.startsWith("array:")) && read(element).every((f) => f.startsWith("array:") || PRIMITIVES.includes(f) || isEmpty(f) || f.startsWith("lib:") && INDEXED_LIBRARIES.has(f.slice(4)))) {
         const s = sfx(node, context);
         const out = elementSlot(node, s);
         for (const fact of read(element)) {
@@ -14667,6 +14667,7 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
     }
     copies.set(decl, [...distinct.values()]);
   }
+  arrayLikeHelpers.clear();
   const nameOf2 = (decl, s) => copyName.get(nodeKey(decl) + s) ?? model.functionNames.get(decl);
   function copyNameFor(decl, index) {
     const taken = new Set(decl.getSourceFile().statements.flatMap((statement) => typescript_default.isFunctionDeclaration(statement) && statement.name ? [statement.name.text] : typescript_default.isVariableStatement(statement) ? statement.declarationList.declarations.map((item) => item.name.getText()) : []));
@@ -30202,9 +30203,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (union2 && from && !nullishOf(value.type) && !nullishOf(target) && from.type !== union2.type && (definedOf(target) || !definedOf(value.type))) {
       const wider = from.members.every((member) => union2.members.includes(member));
-      const narrower = !wider && node && typescript_default.isAsExpression(node) && originOf(node.getSourceFile(), node.getStart()) && union2.members.every((member) => from.members.includes(member));
-      if (!wider && !narrower) fail2(node, `expected ${target}, got ${value.type}`);
-      const possible = wider ? from.members : union2.members;
+      const asserted = !wider && node && typescript_default.isAsExpression(node) && originOf(node.getSourceFile(), node.getStart()) && union2.members.every((member) => from.members.includes(member));
+      const possible = wider ? from.members : asserted ? union2.members : node && typescript_default.isIdentifier(node) && unionOf(valueType(checker.getTypeAtLocation(node)));
+      if (!possible || !possible.every((member) => from.members.includes(member) && union2.members.includes(member))) {
+        fail2(node, `expected ${target}, got ${value.type}`);
+      }
       const name = "__tsr_chain" + chainCount++;
       const held = { kind: "variable", name };
       const wrap = (member) => ({
@@ -30449,6 +30452,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: "typed<u8>", ir: rawBufferBytes(unionNarrowed(value, rawBufferMember(), node)) };
     }
     if (narrowed === "bytes" && unionAt(value.type).members.includes("typed<u8>")) narrowed = "typed<u8>";
+    if (typescript_default.isIdentifier(node) && narrowed !== value.type && unionOf(value.type) && unionOf(narrowed)?.every((member) => (numericSequence(member) || member === "host<buffer>") && unionOf(value.type).includes(member))) {
+      return { type: narrowed, ir: coerce(value, narrowed, node) };
+    }
     if (!narrowed || narrowed === value.type || unionAt(narrowed)) return value;
     return { type: narrowed, ir: unionNarrowed(value, narrowed, node) };
   }

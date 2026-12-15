@@ -697,6 +697,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     }
     copies.set(decl, [...distinct.values()]);
   }
+  // keyOf lowers provisional copies before a module's value imports are
+  // known. Rebuild helpers for the surviving copies with real import bindings.
+  arrayLikeHelpers.clear();
   const nameOf = (decl, s) => copyName.get(nodeKey(decl) + s) ?? model.functionNames.get(decl);
   // `name_2`, `name_3`, ...: a further copy, named apart from the module's own top-level names.
   function copyNameFor(decl, index) {
