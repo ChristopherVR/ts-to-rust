@@ -18,7 +18,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import { isCompiledPackageFile } from './js-lane.mjs';
-import { createCompilerHost } from './lib-cache.mjs';
+import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { selectExport, splitPackage } from './package-resolution.mjs';
 
 // Source file of a package unit -> the unit's description, appended to lowering errors.
@@ -140,7 +140,7 @@ function checkPackage(config, hostFor, dependencies) {
   const compiled = program.getSourceFiles().filter(isCompiledPackageFile).map(file => resolve(file.fileName));
   const outsideRoot = diagnostic => diagnostic.code === 6059
     && compiled.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
-  const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
+  const diagnostics = preEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
   if (diagnostics.length) {
     throw new Error(`${header} does not type-check under its own options:\n${diagnostics.map(formatDiagnostic).join('\n')}`);
   }

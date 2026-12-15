@@ -15,7 +15,7 @@ import { builtinPackageMap, loadPackage } from './js-packages.mjs';
 import { buildModel, jsFail } from './js-model.mjs';
 import { callerArguments, coverage, inferTypes } from './infer.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
-import { createCompilerHost } from './lib-cache.mjs';
+import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { applyEdits } from './source-edits.mjs';
 
 // Typed module source file -> its JavaScript origin, for diagnostics.
@@ -221,7 +221,7 @@ export function packageCoverage(name, fromDirectory, { builtinPackages = [] } = 
   const checked = ts.createProgram({ rootNames: [pkg.virtualEntry, ...bufferRoots(pkg)], options,
     host: packageHost(options, { virtual, packages: [pkg] }) });
   const diagnostics = new Map();
-  for (const diagnostic of ts.getPreEmitDiagnostics(checked)) {
+  for (const diagnostic of preEmitDiagnostics(checked)) {
     if (diagnostic.category !== ts.DiagnosticCategory.Error) continue;
     const key = 'TS' + diagnostic.code;
     diagnostics.set(key, (diagnostics.get(key) ?? 0) + 1);

@@ -13,6 +13,29 @@ import { cli } from './support/front-end.mjs';
 
 const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
 
+test('checking isolated modules retains global, dependency and standard-library diagnostics', t => {
+  const { root, write } = workspace(t);
+  const convert = files => conversion(root, write, files, ['--input', 'entry.ts'], true);
+  const augmented = convert({
+    'entry.ts': 'export {}; declare global { interface HTMLElementTagNameMap { broken: number; } }',
+  });
+  assert.equal(augmented.status, 1);
+  assert.match(augmented.stderr, /lib\.dom\.d\.ts[\s\S]*TS2344/u);
+  const errors = convert({
+    'entry.ts': "import { a } from './a'; export const n: number = 'wrong'; export const ok = a;",
+    'a.ts': "export const a: number = 'wrong';",
+  });
+  assert.equal(errors.status, 1);
+  assert.match(errors.stderr, /entry\.ts.*TS2322/u);
+  assert.match(errors.stderr, /a\.ts.*TS2322/u);
+  const global = convert({
+    'entry.ts': '/// <reference path="./external.d.ts" />\nexport const a = 3;',
+    'external.d.ts': 'interface External extends UnknownBase {}',
+  });
+  assert.equal(global.status, 1);
+  assert.match(global.stderr, /external\.d\.ts.*TS2304/u);
+});
+
 function workspace(t) {
   const root = mkdtempSync(join(tmpdir(), 'ts-rust-front-end-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

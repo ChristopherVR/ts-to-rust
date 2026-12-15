@@ -5,7 +5,7 @@ import { argumentReader } from './arguments.mjs';
 import vm from 'node:vm';
 import { originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
-import { createCompilerHost } from './lib-cache.mjs';
+import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { discoverModules, linkConstantImports, typeOnlyStatement } from './modules.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
@@ -333,7 +333,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const generated = [...(lowered?.virtual?.keys() ?? [])];
   const outsideRoot = diagnostic => diagnostic.code === 6059
     && generated.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
-  const errorsOf = checked => ts.getPreEmitDiagnostics(checked)
+  const errorsOf = checked => preEmitDiagnostics(checked)
     .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
   const diagnostics = errorsOf(program);
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));

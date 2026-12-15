@@ -153,6 +153,8 @@ export function hostRoots(input, options) {
 }
 
 const normalized = path => path.replace(/\\/gu, '/');
+const bundledDeclarations = new Set([DATE_DECLARATIONS, NODE_DECLARATIONS, URL_DECLARATIONS].map(normalized));
+export const isBundledDeclaration = file => bundledDeclarations.has(normalized(file.fileName));
 // A declaration of a Node.js built-in module: the layer's own, or `@types/node`'s.
 export const isNodeDeclarationFile = file => normalized(file.fileName) === normalized(NODE_DECLARATIONS)
   || normalized(file.fileName) === normalized(URL_DECLARATIONS)

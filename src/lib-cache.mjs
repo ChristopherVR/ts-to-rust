@@ -10,6 +10,7 @@
 // keeps its own node and symbol links.
 import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
+import { isBundledDeclaration } from './host.mjs';
 
 const libDirectory = resolve(dirname(ts.getDefaultLibFilePath({})));
 const libFiles = new Map();
@@ -18,6 +19,33 @@ const isLibFile = fileName => {
   const path = resolve(fileName);
   return dirname(path) === libDirectory && /^lib\..*\.d\.ts$|^lib\.d\.ts$/u.test(path.slice(libDirectory.length + 1));
 };
+
+// External modules cannot affect the installed standard library unless they
+// augment it. In the ordinary ES2022 configuration, check every application
+// file against those declarations without rechecking the declarations against
+// one another. Keep TypeScript's whole-program check for custom libraries,
+// user declaration files, scripts and augmentations (errors can land in lib.d.ts).
+export function preEmitDiagnostics(program) {
+  const options = program.getCompilerOptions();
+  if (options.target !== ts.ScriptTarget.ES2022 || options.lib || options.noLib
+      || options.skipLibCheck || options.skipDefaultLibCheck !== undefined) {
+    return ts.getPreEmitDiagnostics(program);
+  }
+  const files = [];
+  for (const file of program.getSourceFiles()) {
+    if (program.isSourceFileDefaultLibrary(file) && isLibFile(file.fileName)) continue;
+    // Our own host declarations are part of the compiler. Check them too.
+    // Actual @types/node (and any other installed package) uses the full path.
+    if (!isBundledDeclaration(file) && (file.isDeclarationFile || !ts.isExternalModule(file)
+        || file.hasNoDefaultLib || file.libReferenceDirectives.length || file.moduleAugmentations?.length)) {
+      return ts.getPreEmitDiagnostics(program);
+    }
+    files.push(file);
+  }
+  if (!files.length) return ts.getPreEmitDiagnostics(program);
+  // This also includes configuration, option, global and declaration errors.
+  return ts.sortAndDeduplicateDiagnostics(files.flatMap(file => ts.getPreEmitDiagnostics(program, file)));
+}
 
 // `ts.createCompilerHost`, with lib files served from the process-wide cache.
 export function createCompilerHost(options, setParentNodes) {
