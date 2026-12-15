@@ -116,6 +116,102 @@ test('Buffer swaps validate the entire view before changing any bytes', async t 
   `);
 });
 
+test('Buffer.fill and Buffer.alloc preserve union patterns and evaluate ignored encodings', async t => {
+  await matchesNode(t, `
+    function show(size: number, pattern?: string | number | Buffer | Uint8Array): string {
+      try { return Buffer.alloc(size, pattern, 'hex').toString('hex'); }
+      catch (e) { return e instanceof Error ? e.message : 'bad'; }
+    }
+    let trace = '';
+    function mutate(data: Uint8Array): string { trace += 'm'; data[0] = data[0]! + 1; return 'bad'; }
+    export function run(): string {
+      const data = Uint8Array.of(3, 4);
+      const b = Buffer.alloc(3, data, mutate(data));
+      const a = Buffer.alloc(3, undefined, mutate(data));
+      a.fill(12, 0, 2, mutate(data));
+      return [trace, a.toString('hex'), b.toString('hex'), show(2), show(4, 'abcd'), show(3, -1), show(3, data),
+        show(3, Buffer.from('hi')), show(0, 'xx'), show(0, new Uint8Array(0)), show(2, new Uint8Array(0)),
+        show(2, Buffer.alloc(0)), Buffer.alloc(3, Uint8Array.of(1, 4).subarray(1)).toString('hex')].join('/');
+    }
+  `);
+});
+
+test('Buffer.fill rejects unsupported patterns', t => {
+  const space = workspace(t);
+  for (const pattern of ['new Uint16Array(1)', 'false', '[1, 2]']) {
+    space.write('entry.ts', `export function run(): number { return Buffer.alloc(1).fill(${pattern}).length; }`);
+    const result = space.compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /TS(?:2345|2769)/u);
+  }
+});
+
+test('Buffer.fill repeats patterns in a view, returns that view and handles overlapping sources', async t => {
+  await matchesNode(t, `
+    import { Buffer as B } from 'node:buffer';
+    export function run(): string {
+      const b = B.from('0123456789');
+      const v = b.subarray(1, 9);
+      const result = [String(v.fill(b.subarray(0, 3)) === v), b.toString()];
+      v.fill(v.subarray(2, 5), 1, 8);
+      result.push(b.toString());
+      v.fill(-1.2, 0, 2).fill(260, 5, 8);
+      result.push(b.toString('hex'));
+      v.fill('abcd', 'hex').fill('XY', 5, 'latin1');
+      result.push(b.toString('hex'));
+      v.fill('α🙂', 1, 4, 'utf8');
+      result.push(b.toString('hex'));
+      v.fill('ab', 0, 5, 'ucs2').fill('', 2, 4);
+      result.push(b.toString('hex'));
+      v.fill(new Uint8Array([0, 8, 9, 0]).subarray(1, 3), 2);
+      result.push(b.toString('hex'));
+      v.fill(NaN, 2, 5).fill(Infinity, 6).fill(125, 10);
+      return result.join('/') + '/' + b.toString('hex');
+    }
+  `);
+});
+
+test('Buffer.fill evaluates arguments in order and reads patterns after range arguments', async t => {
+  await matchesNode(t, `
+    let trace = '';
+    function target(b: Buffer): Buffer { trace += 't'; return b; }
+    function byte(b: Buffer): Buffer { trace += 'b'; return b.slice(1, 3); }
+    function start(b: Buffer): number { trace += 's'; b[1] = 8; return 0; }
+    function end(d: Uint8Array): number { trace += 'e'; d[0] = 7; return 4; }
+    function pattern(b: Buffer, p: number | string | Uint8Array | Buffer): string {
+      return b.fill(p, 1, 4).toString('hex');
+    }
+    export function run(): string {
+      const b = Buffer.from([1,2,3,4,5]);
+      const data = new Uint8Array([9, 4]);
+      target(b).fill(byte(b), start(b), end(data));
+      const one = b.toString('hex');
+      data[0] = 1;
+      target(b).fill(data, start(b), end(data));
+      return [trace, one, b.toString('hex'), pattern(b, data), pattern(b, 258), pattern(b, 'a'),
+        pattern(b, b.slice(0, 2))].join('/');
+    }
+  `);
+});
+
+test('Buffer.fill validates encodings, offsets and empty patterns before changing bytes', async t => {
+  await matchesNode(t, `
+    function check(p: string | number | Buffer | Uint8Array, offset?: number, end?: number, encoding?: string): string {
+      const b = Buffer.alloc(4, 55);
+      try { return b.fill(p, offset, end, encoding).toString('hex'); }
+      catch (e) { return (e instanceof Error ? e.name + '/' + e.message : 'error') + b.toString('hex'); }
+    }
+    export function run(): string {
+      return [check('ab', undefined, 2, 'hex'), check(1, undefined, 2), check('x', 0, 2, 'hex'),
+        check('x', 2, 1, 'hex'), check('a', -1, 2, 'bad'), check('', 3, 0, 'bad'), check(1, 2, 3, 'bad'),
+        check(1, -1), check(1, NaN), check(1, Infinity), check(1, 2 ** 53), check('ab', 2 ** 32),
+        check(1, 2, 1.5), check(1, 6, 5), check(1, 1, -1), check('a', 3, 1),
+        check(Buffer.alloc(0)), check(new Uint8Array(0)), check(Buffer.alloc(0), 4),
+        check('aGk=', 1, 4, 'base64'), check('f', 0, 0, 'hex')].join('|');
+    }
+  `);
+});
+
 test('Buffer.compare and equals compare unsigned bytes across views and plain Uint8Arrays', async t => {
   await matchesNode(t, `
     import { Buffer as B } from 'node:buffer';

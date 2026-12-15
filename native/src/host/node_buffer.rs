@@ -105,12 +105,12 @@ pub mod __tsr_host_node_buffer {
         }
     }
 
-    pub fn alloc_buffer(size: f64, fill: Buffer) -> Result<Buffer, Error> {
+    pub fn alloc_buffer(size: f64, fill: Buffer, typed: bool) -> Result<Buffer, Error> {
         let buffer = alloc(size)?;
         if buffer.0.end != 0 {
             let view = &fill.0;
             if view.start == view.end {
-                return Err(invalid_fill("<Buffer >".encode_utf16().collect()));
+                return Err(empty_pattern(typed));
             }
             fill_pattern(&mut data(&buffer.0), &data(view)[view.start..view.end]);
         }
@@ -120,17 +120,94 @@ pub mod __tsr_host_node_buffer {
     pub fn alloc_text(size: f64, fill: &[u16], name: &[u16]) -> Result<Buffer, Error> {
         let buffer = alloc(size)?;
         // Node skips encoding validation for an exact size of zero.
-        if size != 0.0 {
-            let format = input_encoding(name)?;
-            if buffer.0.end != 0 && !fill.is_empty() {
-                let pattern = encode(fill, format);
-                if pattern.is_empty() {
-                    return Err(invalid_fill(inspect_fill(fill)));
-                }
-                fill_pattern(&mut data(&buffer.0), &pattern);
+        if size == 0.0 {
+            return Ok(buffer);
+        }
+        fill_text(buffer, fill, Some(0.0), None, name)
+    }
+
+    fn fill_range(
+        view: &View,
+        offset: Option<f64>,
+        end: Option<f64>,
+    ) -> Result<::core::ops::Range<usize>, Error> {
+        // An omitted offset resets both bounds even when end is present.
+        match offset {
+            None => Ok(view.start..view.end),
+            Some(start) => view_range(view, start, end, "offset", "end"),
+        }
+    }
+
+    pub fn fill_number(
+        buffer: Buffer,
+        value: f64,
+        offset: Option<f64>,
+        end: Option<f64>,
+    ) -> Result<Buffer, Error> {
+        let range = fill_range(&buffer.0, offset, end)?;
+        data(&buffer.0)[range].fill(byte(value));
+        Ok(buffer)
+    }
+
+    pub fn fill_text(
+        buffer: Buffer,
+        value: &[u16],
+        offset: Option<f64>,
+        end: Option<f64>,
+        name: &[u16],
+    ) -> Result<Buffer, Error> {
+        // Node selects the encoding overload before checking offsets.
+        let format = if offset.is_none() {
+            Encoding::Utf8
+        } else {
+            input_encoding(name)?
+        };
+        let range = fill_range(&buffer.0, offset, end)?;
+        if range.is_empty() {
+            return Ok(buffer);
+        }
+        if value.is_empty() {
+            data(&buffer.0)[range].fill(0);
+        } else {
+            let pattern = encode(value, format);
+            if pattern.is_empty() {
+                return Err(invalid_fill(inspect_fill(value)));
             }
+            fill_pattern(&mut data(&buffer.0)[range], &pattern);
         }
         Ok(buffer)
+    }
+
+    pub fn fill_buffer(
+        buffer: Buffer,
+        value: Buffer,
+        offset: Option<f64>,
+        end: Option<f64>,
+        typed: bool,
+    ) -> Result<Buffer, Error> {
+        let range = fill_range(&buffer.0, offset, end)?;
+        if range.is_empty() {
+            return Ok(buffer);
+        }
+        let source = &value.0;
+        if source.start == source.end {
+            return Err(empty_pattern(typed));
+        }
+        // The source may overlap the destination. Capture just the bytes
+        // needed for one repetition before taking the destination lock.
+        let count = range.len().min(source.end - source.start);
+        let pattern = data(source)[source.start..source.start + count].to_vec();
+        fill_pattern(&mut data(&buffer.0)[range], &pattern);
+        Ok(buffer)
+    }
+
+    fn empty_pattern(typed: bool) -> Error {
+        let text = if typed {
+            "Uint8Array(0) []"
+        } else {
+            "<Buffer >"
+        };
+        invalid_fill(text.encode_utf16().collect())
     }
 
     fn invalid_fill(value: Vec<u16>) -> Error {
@@ -319,7 +396,7 @@ pub mod __tsr_host_node_buffer {
         compare_views(a, a.start..a.end, b, b.start..b.end)
     }
 
-    fn comparison_range(
+    fn view_range(
         view: &View,
         start: f64,
         end: Option<f64>,
@@ -356,14 +433,14 @@ pub mod __tsr_host_node_buffer {
         source_start: f64,
         source_end: Option<f64>,
     ) -> Result<f64, Error> {
-        let b = comparison_range(
+        let b = view_range(
             &target.0,
             target_start,
             target_end,
             "targetStart",
             "targetEnd",
         )?;
-        let a = comparison_range(
+        let a = view_range(
             &source.0,
             source_start,
             source_end,

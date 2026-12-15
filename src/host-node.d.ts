@@ -3,6 +3,9 @@
 // what compiled code supports, so anything else is a type error.
 
 interface Buffer extends Uint8Array<ArrayBuffer> {
+  fill(value: number | string | Uint8Array, offset?: number, end?: number, encoding?: string): this;
+  fill(value: string, encoding?: string): this;
+  fill(value: string, offset: number, encoding?: string): this;
   equals(otherBuffer: Uint8Array): boolean;
   compare(target: Uint8Array, targetStart?: number, targetEnd?: number, sourceStart?: number, sourceEnd?: number): number;
   swap16(): this;
@@ -87,7 +90,7 @@ interface BufferConstructor {
   (input: string | ArrayLike<number>, encoding?: string): Buffer;
   (input: ArrayBuffer, byteOffset?: number, length?: number): Buffer;
   from(input: ArrayBuffer, byteOffset?: number, length?: number): Buffer;
-  alloc(size: number, fill?: number | string | Buffer, encoding?: string): Buffer;
+  alloc(size: number, fill?: number | string | Uint8Array, encoding?: string): Buffer;
   concat(list: readonly (Buffer | Uint8Array)[], totalLength?: number): Buffer;
   byteLength(input: string | Buffer, encoding?: string): number;
   from(input: string | ArrayLike<number>, encoding?: string): Buffer;

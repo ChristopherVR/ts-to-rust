@@ -1511,6 +1511,65 @@ export function createHost(ctx) {
     return result(old);
   }
 
+  // Read Uint8Array contents after argument evaluation, including range
+  // expressions that may mutate a previously supplied view.
+  function bufferArguments(locals) {
+    const bindings = [];
+    const bind = value => {
+      const name = '__tsr_buffer_arg' + concatCount++;
+      bindings.push({ kind: 'bind', name, value });
+      return { kind: 'variable', name };
+    };
+    const capture = arg => {
+      const value = ctx.expression(strip(arg), locals);
+      if (value.type === 'undefined' && ctx.isPure(arg)) return value;
+      const ir = value.type === 'typed<u8>' || value.type === 'bytes'
+        ? captureView(value.ir, bind) : bind(value.ir);
+      return ctx.consumeShared({ type: value.type, ir });
+    };
+    const bound = arg => arg ? bind(ctx.coerce(ctx.expression(strip(arg), locals), 'optionalnumber', arg))
+      : none('optionalnumber');
+    const result = (type, ir) => ({ type, selectedCall: true,
+      ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) });
+    return { bind, capture, bound, result };
+  }
+
+  function bufferFill(receiver, args, locals, encoding, allocate = false) {
+    const { bind, capture, bound, result } = bufferArguments(locals);
+    const target = bind(receiver);
+    const pattern = capture(args[0]);
+    const defined = allocate && ctx.definedOf(pattern.type);
+    const value = defined ? { type: defined, ir: { kind: 'unwrap', value: pattern.ir } } : pattern;
+    const members = ctx.unionOf(value.type);
+    const op = allocate ? 'buffer.alloc' : 'buffer.fill';
+    const ranges = [];
+    let name = args[1];
+    if (!allocate) {
+      const isName = arg => arg && ['text', 'optionaltext'].includes(ctx.valueType(checker.getTypeAtLocation(arg)));
+      const short = value.type === 'text' && args.length === 2 && isName(args[1]);
+      const middle = value.type === 'text' && args.length === 3 && isName(args[2]);
+      ranges.push(short ? { kind: 'some', value: bits(0) } : bound(args[1]),
+        middle ? none('optionalnumber') : bound(args[2]));
+      name = short ? args[1] : middle ? args[2] : args[3];
+    }
+    const format = name ? bind(encoding(name)) : textLiteral('utf8');
+    const fill = type => {
+      if (allocate && type === 'undefined') return host('buffer.alloc', [target], 'host<buffer>').ir;
+      const ir = members ? { kind: 'union', op: 'get', type, value: value.ir } : value.ir;
+      const data = ctx.consumeShared({ type, ir });
+      if (data.type === 'f64') return host(op + 'Number', [target, ir, ...ranges], 'host<buffer>').ir;
+      if (data.type === 'text') return host(op + 'Text', [target, ir, ...ranges, format], 'host<buffer>').ir;
+      const typed = { kind: 'literal', type: 'bool', value: String(data.type !== 'host<buffer>') };
+      const bytes = asBuffer(data, args[0], allocate ? 'Buffer.alloc' : 'Buffer.fill');
+      return host(op + 'Buffer', [target, bytes, ...ranges, typed], 'host<buffer>').ir;
+    };
+    const filled = members ? members.slice(0, -1).reduceRight((no, type) => ({
+      kind: 'conditional', test: { kind: 'union', op: 'is', type, value: value.ir }, yes: fill(type), no,
+    }), fill(members.at(-1))) : fill(value.type);
+    return result('host<buffer>', defined ? { kind: 'conditional',
+      test: { kind: 'isundefined', value: pattern.ir, negate: false }, yes: fill('undefined'), no: filled } : filled);
+  }
+
   function bufferExpression(node, locals) {
     const type = 'host<buffer>';
     if (ts.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Buffer') {
@@ -1548,42 +1607,23 @@ export function createHost(ctx) {
     const encoding = arg => optional(arg, 'text', textLiteral('utf8'));
     if (method === 'compare' && (constructor ? args.length === 2 : args.length >= 1 && args.length <= 5)
         || !constructor && method === 'equals' && args.length === 1) {
-      // Read Uint8Array contents after argument evaluation, including range
-      // expressions that may mutate a previously supplied view.
-      const bindings = [];
-      const bind = value => {
-        const name = '__tsr_compare' + concatCount++;
-        bindings.push({ kind: 'bind', name, value });
-        return { kind: 'variable', name };
-      };
-      const operand = arg => {
-        const value = ctx.expression(strip(arg), locals);
-        const ir = value.type === type ? bind(value.ir) : captureView(value.ir, bind);
-        return asBuffer(ctx.consumeShared({ type: value.type, ir }), arg, 'Buffer.' + method);
-      };
+      const { bind, capture, bound, result } = bufferArguments(locals);
+      const operand = arg => asBuffer(capture(arg), arg, 'Buffer.' + method);
       const inputs = constructor ? [operand(args[0]), operand(args[1])] : [operand(receiver), operand(args[0])];
       const ranged = !constructor && args.length > 1;
       if (ranged) {
-        const end = arg => arg ? ctx.coerce(ctx.expression(strip(arg), locals), 'optionalnumber', arg) : none('optionalnumber');
-        inputs.push(bind(optional(args[1], 'f64', bits(0))), bind(end(args[2])),
-          bind(optional(args[3], 'f64', bits(0))), bind(end(args[4])));
+        inputs.push(bind(optional(args[1], 'f64', bits(0))), bound(args[2]),
+          bind(optional(args[3], 'f64', bits(0))), bound(args[4]));
       }
       const compared = host(ranged ? 'buffer.compareRange' : 'buffer.compare', inputs, 'f64').ir;
-      const result = method === 'equals' ? { kind: 'binary', op: '===', left: compared, right: bits(0) } : compared;
-      return { type: method === 'equals' ? 'bool' : 'f64', selectedCall: true,
-        ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result) };
+      return method === 'equals' ? result('bool', { kind: 'binary', op: '===', left: compared, right: bits(0) })
+        : result('f64', compared);
     }
     if (constructor) {
       if (method === 'alloc' && args.length >= 1 && args.length <= 3) {
         const size = lower(args[0], locals, 'f64', 'size');
         if (args.length === 1) return host('buffer.alloc', [size], type);
-        const fill = ctx.expression(strip(args[1]), locals);
-        if (fill.type === 'text') return host('buffer.allocText', [size, fill.ir, encoding(args[2])], type);
-        if (args.length === 2) {
-          if (fill.type === 'f64') return host('buffer.allocNumber', [size, fill.ir], type);
-          if (fill.type === type) return host('buffer.allocBuffer', [size, fill.ir], type);
-          if (fill.type === 'undefined' && ctx.isPure(args[1])) return host('buffer.alloc', [size], type);
-        }
+        return bufferFill(size, args.slice(1), locals, encoding, true);
       }
       if (method === 'byteLength' && args.length >= 1 && args.length <= 2) {
         const input = ctx.expression(strip(args[0]), locals);
@@ -1657,6 +1697,7 @@ export function createHost(ctx) {
     const buffer = lower(receiver, locals, type, 'the Buffer');
     const start = arg => optional(arg, 'f64', bits(0));
     const end = arg => optional(arg, 'f64', { kind: 'nonfinite', value: 'infinity' });
+    if (method === 'fill' && args.length >= 1 && args.length <= 4) return bufferFill(buffer, args, locals, encoding);
     if (method === 'at' && args.length === 1) return host('buffer.at', [buffer, start(args[0])], 'optionalnumber');
     if (method === 'join' && args.length <= 1) {
       return host('buffer.join', [buffer, optional(args[0], 'text', textLiteral(','))], 'text');

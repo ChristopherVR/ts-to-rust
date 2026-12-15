@@ -454,7 +454,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     closure: (node, locals, type) => closureExpression(node, locals, type),
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
-  const host = createHost({ checker, fail, isDefaultLibrary, unionOf, expression: (node, locals) => expression(node, locals),
+  const host = createHost({ checker, fail, isDefaultLibrary, unionOf, definedOf, expression: (node, locals) => expression(node, locals),
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
     closure: (node, locals, type) => closureExpression(node, locals, type),

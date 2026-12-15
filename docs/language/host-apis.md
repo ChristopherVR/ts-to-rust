@@ -183,7 +183,8 @@ export function edit(): string {
 }
 ```
 
-- `Buffer.alloc(size, fill?, encoding?)` zeroes the bytes or repeats a number, string or Buffer.
+- `Buffer.alloc(size, fill?, encoding?)` zeroes the bytes or repeats a number, string, Buffer or Uint8Array. The fill argument can be an optional union of these types.
+- `buf.fill(value, offset?, end?, encoding?)` repeats the same patterns in the visible range and returns the original view. A string can also use `fill(text, encoding)` or `fill(text, offset, encoding)`. An empty string fills with zeroes. An empty byte pattern throws a `TypeError` for a nonempty range. Overlapping Buffer patterns use the bytes captured after all arguments run and before the first write.
 - `Buffer.concat(list, totalLength?)` accepts Buffers and Uint8Arrays in the same list, including array spreads. Each view contributes only its visible bytes. For example, `Buffer.concat([Buffer.from('ab').slice(1), Uint8Array.of(99)]).toString()` returns `'bc'`. The copy happens after all arguments run, so changes to the inputs during argument evaluation are visible. Later writes leave the result unchanged.
 - Omitting `totalLength` or passing `undefined` uses the sum of the input lengths. A shorter length truncates the result and a longer one adds zeroes. An empty list always gives an empty Buffer.
 - `Buffer.from` accepts a string with optional encoding, a number array, a numeric typed array or another Buffer. `toString(encoding?, start?, end?)`, `Buffer.byteLength` and `Buffer.isEncoding` support UTF-8, UTF-16LE, Latin-1, ASCII, hex, base64, base64url and Node's encoding aliases. `byteLength` accepts strings and Buffers.

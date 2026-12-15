@@ -1846,7 +1846,7 @@ const OPS: &[Op] = &[
         NODE_BUFFER,
         "alloc_buffer",
         None,
-        [Number, Value(buffer)],
+        [Number, Value(buffer), Bool],
         Returns::Type(buffer),
         true
     ),
@@ -1939,6 +1939,50 @@ const OPS: &[Op] = &[
         [Value(buffer), Number],
         Returns::Type(optional_number),
         false
+    ),
+    op!(
+        "buffer.fillNumber",
+        NODE_BUFFER,
+        "fill_number",
+        None,
+        [
+            Value(buffer),
+            Number,
+            Value(optional_number),
+            Value(optional_number)
+        ],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "buffer.fillText",
+        NODE_BUFFER,
+        "fill_text",
+        None,
+        [
+            Value(buffer),
+            Text,
+            Value(optional_number),
+            Value(optional_number),
+            Text
+        ],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "buffer.fillBuffer",
+        NODE_BUFFER,
+        "fill_buffer",
+        None,
+        [
+            Value(buffer),
+            Value(buffer),
+            Value(optional_number),
+            Value(optional_number),
+            Bool
+        ],
+        Returns::Type(buffer),
+        true
     ),
     op!(
         "buffer.compare",
