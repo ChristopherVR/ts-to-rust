@@ -86,6 +86,7 @@ interface Buffer extends Uint8Array<ArrayBuffer> {
   subarray(start?: number, end?: number): Buffer;
 }
 interface BufferConstructor {
+  copyBytesFrom(view: ArrayBufferView & ArrayLike<number>, offset?: number, length?: number): Buffer;
   compare(buf1: Uint8Array, buf2: Uint8Array): number;
   new (size: number): Buffer;
   new (input: string | ArrayLike<number>, encoding?: string): Buffer;

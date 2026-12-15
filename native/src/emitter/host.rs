@@ -26,6 +26,8 @@ enum Param {
     DataView,
     /// The native-endian bytes of the visible numeric typed array elements.
     TypedBytes,
+    /// An iterator of native-endian byte arrays, one per typed element.
+    TypedElements,
     Number,
     Bool,
     /// A compile-time integer (a literal the front end computed), such as key usage bits.
@@ -2036,6 +2038,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "buffer.copyBytesFrom",
+        NODE_BUFFER,
+        "copy_bytes_from",
+        None,
+        [Param::TypedElements, Number, Value(optional_number)],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
         "buffer.copy",
         NODE_BUFFER,
         "copy",
@@ -3429,9 +3440,16 @@ impl Emitter<'_> {
             Param::DataView => self
                 .expression(arg, scope)?
                 .expect(Scalar::DataView, "host DataView argument"),
-            Param::TypedBytes => {
-                let kind = self.expression_type(arg, scope)?.typed();
-                let view = self.array_view(arg, scope)?;
+            Param::TypedBytes | Param::TypedElements => {
+                let ty = self.expression_type(arg, scope)?;
+                let (kind, view) = if ty == Scalar::Bytes {
+                    (
+                        Some(Typed::U8),
+                        format!("({})", self.expression(arg, scope)?.rust),
+                    )
+                } else {
+                    (ty.typed(), self.array_view(arg, scope)?)
+                };
                 let convert = match kind {
                     Some(Typed::F16) => {
                         // Float16 elements are stored as already-rounded f32 values.
@@ -3444,9 +3462,13 @@ impl Emitter<'_> {
                     Some(Typed::View) | None => return invalid("expected a numeric typed array"),
                     Some(kind) => format!("::core::primitive::{}::to_ne_bytes", kind.rust()),
                 };
-                Ok(format!(
-                    "{view}.iter().copied().flat_map({convert}).collect()"
-                ))
+                if matches!(param, Param::TypedElements) {
+                    Ok(format!("{view}.iter().copied().map({convert})"))
+                } else {
+                    Ok(format!(
+                        "{view}.iter().copied().flat_map({convert}).collect()"
+                    ))
+                }
             }
             Param::Number => self
                 .expression(arg, scope)?

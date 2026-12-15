@@ -1680,6 +1680,24 @@ export function createHost(ctx) {
       if (method === 'byteLength' && args.length >= 1 && args.length <= 2) {
         return bufferByteLength(args, locals, encoding);
       }
+      if (method === 'copyBytesFrom' && args.length >= 1 && args.length <= 3) {
+        const { bind, capture, bound, result } = bufferArguments(locals);
+        const view = numericWindow(args[0], locals, value => bind(value.ir)) ?? capture(args[0]);
+        const offset = bind(optional(args[1], 'f64', bits(0)));
+        const length = bound(args[2]);
+        const members = ctx.unionOf(view.type);
+        const copy = member => {
+          const ir = members ? { kind: 'union', op: 'get', type: member, value: view.ir } : view.ir;
+          const input = copyBuffer(ctx.consumeShared({ type: member, ir }));
+          if (input.type !== 'bytes' && !ctx.numericTyped(input.type)) {
+            fail(args[0], 'Buffer.copyBytesFrom needs a numeric typed array or Buffer');
+          }
+          return host('buffer.copyBytesFrom', [input.ir, offset, length], type).ir;
+        };
+        return result(type, members ? members.slice(0, -1).reduceRight((no, member) => ({
+          kind: 'conditional', test: { kind: 'union', type: member, op: 'is', value: view.ir }, yes: copy(member), no,
+        }), copy(members.at(-1))) : copy(view.type));
+      }
       if (method === 'concat' && args.length >= 1 && args.length <= 2) {
         return binaryParts(args, locals);
       }

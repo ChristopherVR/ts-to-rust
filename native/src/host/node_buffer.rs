@@ -406,6 +406,39 @@ pub mod __tsr_host_node_buffer {
         Ok(value as usize)
     }
 
+    fn safe_index(name: &str, value: f64) -> Result<usize, Error> {
+        if value.fract() != 0.0 {
+            return Err(range_error(name, value, "an integer"));
+        }
+        if !valid_size(value) {
+            return Err(range_error(name, value, SIZE_RANGE));
+        }
+        Ok(value as usize)
+    }
+
+    // Offsets and lengths count elements. Keep the iterator grouped by
+    // element until after clipping, including for binary16 values.
+    pub fn copy_bytes_from<const WIDTH: usize>(
+        elements: impl ::core::iter::ExactSizeIterator<Item = [u8; WIDTH]>,
+        offset: f64,
+        length: Option<f64>,
+    ) -> Result<Buffer, Error> {
+        let len = elements.len();
+        if len == 0 {
+            return Ok(from_bytes(Vec::new()));
+        }
+        let start = safe_index("offset", offset)?;
+        if start >= len {
+            return Ok(from_bytes(Vec::new()));
+        }
+        let count = safe_index("length", length.unwrap_or(len as f64))?.min(len - start);
+        let mut bytes = Vec::with_capacity(count * WIDTH);
+        for element in elements.skip(start).take(count) {
+            bytes.extend_from_slice(&element);
+        }
+        Ok(from_bytes(bytes))
+    }
+
     fn view_range(
         view: &View,
         start: f64,
@@ -413,16 +446,11 @@ pub mod __tsr_host_node_buffer {
         start_name: &str,
         end_name: &str,
     ) -> Result<::core::ops::Range<usize>, Error> {
-        if start.fract() != 0.0 {
-            return Err(range_error(start_name, start, "an integer"));
-        }
-        if !valid_size(start) {
-            return Err(range_error(start_name, start, SIZE_RANGE));
-        }
+        let start = safe_index(start_name, start)?;
         let len = view.end - view.start;
         let end = view_bound(end_name, end.unwrap_or(len as f64), len)?;
         // A start past the end denotes an empty slice.
-        Ok(view.start + (start as usize).min(end)..view.start + end)
+        Ok(view.start + start.min(end)..view.start + end)
     }
 
     pub fn compare_range(

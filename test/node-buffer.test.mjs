@@ -116,6 +116,76 @@ test('Buffer swaps validate the entire view before changing any bytes', async t 
   `);
 });
 
+test('Buffer.copyBytesFrom snapshots native bytes at typed element boundaries', async t => {
+  await matchesNode(t, `/// <reference lib="esnext.float16" />
+    import { Buffer as B } from 'node:buffer';
+    function bytes(data: Uint8Array): string {
+      return B.copyBytesFrom(data.subarray(1, 4), 1).toString('hex');
+    }
+    export function run(): string {
+      const words = new Uint16Array([0x1234, 0xffee, 0x3300, 0x789a]);
+      const all = B.copyBytesFrom(words);
+      const window = B.copyBytesFrom(words.subarray(1, 4), 1, 8);
+      const single = B.copyBytesFrom(words, 1, 1);
+      words[1] = 0;
+      const b = B.from('abcdef');
+      const part = Buffer.copyBytesFrom(b.slice(1, -1), 1, 2);
+      b.fill(0);
+      return [all.toString('hex'), window.toString('hex'), single.toString('hex'), part.toString(),
+        bytes(Uint8Array.of(0, 1, 2, 3, 4)), B.copyBytesFrom(new Uint8ClampedArray([1.5, 256])).toString('hex'),
+        B.copyBytesFrom(new Int32Array([0, -3, 1]), 1).toString('hex'),
+        B.copyBytesFrom(new Float16Array([-0, 1.125, 2 ** -24])).toString('hex'),
+        B.copyBytesFrom(new Float32Array([-0, 1, Infinity]), 0, 2).toString('hex'),
+        B.copyBytesFrom(new Float64Array([0, Math.PI]), 1).toString('hex')].join('/');
+    }
+  `);
+});
+
+test('Buffer.copyBytesFrom evaluates bounds before reading elements and matches empty-range validation', async t => {
+  await matchesNode(t, `
+    let trace = '';
+    function bound(words: Int16Array, n: number): number { trace += n; words[1] = n; return n; }
+    function check(size: number, offset?: number, length?: number): string {
+      try { return String(Buffer.copyBytesFrom(new Uint32Array(size), offset, length).length); }
+      catch (e) { return e instanceof Error ? e.name + ':' + e.message : 'bad'; }
+    }
+    export function run(): string {
+      const words = new Int16Array([0, 5, 6, 7]);
+      const result = Buffer.copyBytesFrom(words.subarray(bound(words, 1)), bound(words, 0), bound(words, 2));
+      return [trace, result.toString('hex'), check(0, -1, -2), check(2, 2, -1), check(3, 0, 0),
+        check(3, undefined, 2), check(3, 1, 9), check(3, 1, -1), check(2, -1), check(2, 0.5),
+        check(2, NaN), check(2, 0, Infinity), check(2, 2 ** 53), check(2, 1, 2 ** 53)].join('|');
+    }
+  `);
+});
+
+test('Buffer.copyBytesFrom dispatches on a union and captures each argument once', async t => {
+  await matchesNode(t, `
+    let trace = '';
+    type View = Buffer | Uint8Array;
+    function input(value: View): View { trace += 'v'; return value; }
+    function bound(n: number): number { trace += n; return n; }
+    function copy(value: View): string {
+      return Buffer.copyBytesFrom(input(value), bound(1), bound(2)).toString('hex');
+    }
+    export function run(): string {
+      const views = [copy(new Uint8Array([1, 255, 256])), copy(Buffer.from('xyz')),
+        copy(new Uint8Array([0, 1, 2]))];
+      return trace + '/' + views.join(',');
+    }
+  `);
+});
+
+test('Buffer.copyBytesFrom rejects raw buffers, DataViews and ordinary arrays', t => {
+  const space = workspace(t);
+  for (const value of ['new ArrayBuffer(5)', 'new DataView(new ArrayBuffer(2))', '[3, 4]']) {
+    space.write('entry.ts', `export function run(): number { return Buffer.copyBytesFrom(${value}).length; }`);
+    const result = space.compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /TS2345/u);
+  }
+});
+
 test('Buffer.copy handles overlap, clips to both views and returns the actual byte count', async t => {
   await matchesNode(t, `
     import { Buffer as B } from 'node:buffer';
