@@ -59,7 +59,7 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // `union<f64;text>`: a union of `f64`, `bool`, `text` and `date`, or of the primitives and at
-// most one ordinary array, optionally alongside a numeric typed array and Buffer.
+// most one ordinary array, optionally alongside numeric typed arrays and Buffer.
 // A class handle or a Date can accompany primitives on its own.
 const UNION_PRIMITIVES = ['f64', 'bool', 'text', 'bigint', 'symbol'];
 const UNION_ORDER = [...UNION_PRIMITIVES, 'date', 'host<buffer>',
@@ -98,7 +98,7 @@ const unionOf = type => {
   const extra = members.filter(member => !UNION_ORDER.includes(member));
   const typed = members.filter(numericTyped);
   if (extra.length > 1 && extra.every(member => member.startsWith('class<')) && !members.includes('date') && !typed.length) return members;
-  if (members.length < 2 || extra.length > 1 || typed.length > 1
+  if (members.length < 2 || extra.length > 1
       || (members.includes('host<buffer>') || typed.length || extra.length) && members.includes('date')) return undefined;
   if (extra.length && (members.at(-1) !== extra[0] || !heldObject(extra[0]))) return undefined;
   return members;
@@ -146,6 +146,7 @@ const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Uint8ClampedArray', 'u8c']
 const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
 // An owned typed array with numeric elements (not a DataView's bytes).
 const numericTyped = type => ['u8', 'u8c', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].includes(typedOf(type));
+const numericSequence = member => numericTyped(member) || elementOf(member) === 'f64';
 // A floating-point typed array: its elements are numbers, not integers of a range.
 const floatTyped = type => ['f16', 'f32', 'f64'].includes(typedOf(type));
 // A dictionary read: a missing key and a stored `undefined` are both `undefined`.
@@ -1674,16 +1675,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const inner = !(defined.flags & F.Never) && valueType(defined);
         return inner && !definedOf(inner) && !['bytes', 'dataview'].includes(inner) && !hasFn(inner) ? `nullish<${inner}>` : undefined;
       }
-      let defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
+      const defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
       const empty = defined.length !== type.types.length;
       const libraryType = (part, name) => part.symbol?.name === name
         && part.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
       const mixedBytes = defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(isArrayBuffer);
-      // `Uint8Array | Uint8ClampedArray`: the bytes of either, read as a Uint8Array (a
-      // Uint8ClampedArray argument is passed as its bytes).
-      if (defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(part => libraryType(part, 'Uint8ClampedArray'))) {
-        defined = defined.filter(part => !libraryType(part, 'Uint8ClampedArray'));
-      }
       const instances = defined.map(part => classInstance(part) ?? unionRecordMembers.get(part.symbol));
       if (defined.length > 1 && defined.some(part => part.getCallSignatures().length)) {
         const functions = defined.filter(part => part.getCallSignatures().length);
@@ -1733,7 +1729,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return !empty ? union : optionalOf(union);
       }
       if (defined.length > 1 && defined.every(part => part.flags & F.Object && !checker.isArrayType(part)
-          && !checker.isTupleType(part) && !libraryType(part, 'Uint8Array') && host.valueType(part) !== 'host<buffer>')) {
+          && !checker.isTupleType(part) && !(TYPED_ARRAYS.has(part.symbol?.name) && libraryType(part, part.symbol.name))
+          && host.valueType(part) !== 'host<buffer>')) {
         const record = unionRecordType(type, defined);
         if (!record) return undefined;
         return !empty ? record : optionalOf(record);
@@ -1744,8 +1741,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         : part.flags & F.BooleanLiteral ? 'bool' : valueType(part))
         .map(member => heldMember(member)));
       // A union of numbers, strings and booleans (`number | string`) is an enum.
-      // Also with one array member (`string | readonly string[]`) or typed array member
-      // (`'' | Uint8Array`): `Array.isArray` and `typeof` tell it apart from the primitives.
+      // Also with one array member and numeric typed arrays. Each typed kind keeps
+      // its own tag even when two of them use the same Rust element type.
       // Or with one class (`LiteElement | string`): `typeof` and `instanceof` tell it apart.
       if (types.size > 1 && [...types].every(member => UNION_ORDER.includes(member) || heldObject(member))) {
         const union = unionType([...types]);
@@ -1915,6 +1912,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function constantAfter(constant, ...effects) {
     const name = '__tsr_constant' + chainCount++;
     return { kind: 'bind', name, value: constant, effects, then: { kind: 'variable', name } };
+  }
+
+  // Dispatch without evaluating the receiver more than once. The selected
+  // arm retains the element kind for indexing, iteration and byte counts.
+  function numericUnionRead(input, members, read) {
+    const name = '__tsr_indexed' + chainCount++;
+    const held = input.ir.kind === 'variable' ? input.ir : { kind: 'variable', name };
+    const arm = type => read({ type, ir: { kind: 'union', op: 'get', value: held, type } });
+    const result = members.slice(0, -1).reduceRight((no, type) => ({ kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: held, type }, yes: arm(type), no }), arm(members.at(-1)));
+    return held === input.ir ? result : { kind: 'bind', name, value: input.ir, then: result };
+  }
+
+  function numericUnionElements(input) {
+    const members = unionOf(input.type);
+    if (!members?.every(numericSequence)) return undefined;
+    return { type: arrayOf('f64'), ir: numericUnionRead(input, members, member =>
+      numericTyped(member.type) ? { kind: 'typedtoarray', input: member.ir } : member.ir) };
   }
 
   function byteLengthIr({ type, ir }) {
@@ -5250,18 +5265,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'optionalnumber', ir: { kind: 'typedat', input: input.ir, index: index.ir, float: floatTyped(input.type) } };
       }
       const members = unionOf(input.type);
-      if (index.type === 'f64' && members?.every(member => member === 'host<buffer>' || elementOf(member) === 'f64' || numericTyped(member))) {
-        const name = '__tsr_indexed' + chainCount++;
-        const held = input.ir.kind === 'variable' ? input.ir : { kind: 'variable', name };
-        const read = member => {
-          const array = { kind: 'union', op: 'get', value: held, type: member };
+      if (index.type === 'f64' && members?.every(member => member === 'host<buffer>' || numericSequence(member))) {
+        const read = ({ type: member, ir: array }) => {
           if (member === 'host<buffer>') return { kind: 'host', op: 'buffer.optionalGet', args: [array, index.ir] };
           return numericTyped(member) ? { kind: 'typedat', input: array, index: index.ir, float: floatTyped(member) }
             : { kind: 'arrayat', input: array, index: index.ir };
         };
-        const result = members.slice(0, -1).reduceRight((no, member) => ({ kind: 'conditional',
-          test: { kind: 'union', op: 'is', value: held, type: member }, yes: read(member), no }), read(members.at(-1)));
-        return { type: 'optionalnumber', ir: held === input.ir ? result : { kind: 'bind', name, value: input.ir, then: result } };
+        return { type: 'optionalnumber', ir: numericUnionRead(input, members, read) };
       }
       const keyed = recordOf(input.type) && ['text', 'symbol', 'f64'].includes(index.type) && recordKeyRead(node, input, index, locals);
       if (keyed) return keyed;
@@ -5829,6 +5839,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           test: { kind: 'union', op: 'is', value, type: rawBufferMember() },
           yes: { kind: 'arraylength', input: rawBufferBytes(get(rawBufferMember())) },
           no: { kind: 'arraylength', input: get('typed<u8>') } } } };
+      }
+      if (target === node.expression && members?.every(member => numericTyped(member) || member === 'host<buffer>')) {
+        return { type: 'f64', ir: numericUnionRead(input, members, member => member.type === 'host<buffer>'
+          ? { kind: 'host', op: 'buffer.length', args: [member.ir] } : byteLengthIr(member)) };
       }
       if (target !== node.expression && input.type === 'dataview' && input.ir.kind !== 'dataview') {
         fail(node, 'the backing buffer length of a DataView parameter is unsupported');
@@ -8328,6 +8342,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: 'mapkeys', input: expression(node, locals).ir } };
     if (mapOf(type)) fail(node, 'spreading a Map makes [key, value] entries, which are unsupported; use keys() or values()');
     if (elementOf(type)) return expression(node, locals);
+    if (unionOf(type)?.every(numericSequence)) {
+      const elements = numericUnionElements(expression(node, locals));
+      if (elements) return elements;
+    }
     if (type === 'bytes' || numericTyped(type)) {
       // A typed array iterates its elements as numbers.
       return { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: expression(node, locals).ir } };
@@ -8367,6 +8385,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && collectionType(input.expression.expression);
       let source = iterator || inputType === 'text' || setOf(inputType) || yieldedOf(inputType)
         ? iterableArray(input, locals) : host.copyBuffer(expression(input, locals));
+      source = numericUnionElements(source) ?? source;
       if (node.arguments.length === 2) {
         if (numericTyped(source.type) || source.type === 'bytes') {
           source = { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: source.ir } };
@@ -12990,7 +13009,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (length.type !== 'f64') fail(args[0], 'a typed array length must be a number');
       return { type, ir: { kind: 'typednew', type, length: length.ir } };
     }
-    const source = host.copyBuffer(expression(args[0], locals));
+    const input = host.copyBuffer(expression(args[0], locals));
+    const source = numericUnionElements(input) ?? input;
     if (source.type !== arrayOf('f64') && !numericTyped(source.type) && source.type !== 'bytes') {
       fail(args[0], 'a typed array is built from a length, a number array or another typed array (a buffer would share memory)');
     }
@@ -15383,6 +15403,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // A string iterates its code points, each a string (computed once: strings are values).
       if (input.type === 'text') input = { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: input.ir, args: [] } };
+      input = numericUnionElements(input) ?? input;
       const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : elementOf(input.type);
       if (!element) fail(node.expression, 'for...of requires an array, a typed array or a string');
       const iterated = ts.isIdentifier(iteratedNode) && checker.getSymbolAtLocation(iteratedNode);

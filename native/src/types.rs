@@ -243,7 +243,8 @@ impl Host {
 }
 
 /// The element kind of an owned typed array.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Keep the numeric kinds in the same order as UNION_ORDER in transpile.mjs.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Typed {
     U8,
     /// `Uint8ClampedArray`: bytes, stored clamped and rounded (ties to even).
@@ -264,6 +265,8 @@ pub(crate) enum Typed {
 }
 
 impl Typed {
+    pub(crate) const NUMERIC_COUNT: usize = Self::View as usize;
+
     /// The Rust element type.
     pub(crate) fn rust(self) -> &'static str {
         match self {
@@ -528,7 +531,7 @@ impl Scalar {
     }
 
     /// Primitives can be combined with a Date, a typed array, or any combination of
-    /// Buffer, one numeric typed array and one ordinary array or class. Keep the traceable member last.
+    /// Buffer, numeric typed arrays and one ordinary array or class. Keep the traceable member last.
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
         if let [promise, object] = members
             && promise.promised().is_some()
@@ -578,29 +581,28 @@ impl Scalar {
         }
         let date = Self::date();
         let buffer = Self::host(Host::Buffer);
-        let typed = members
-            .iter()
-            .find(|member| member.typed().is_some())
-            .copied();
-        if members.contains(&date) && (members.contains(&buffer) || typed.is_some()) {
+        let mut typed: Vec<_> = members.iter().filter_map(|member| member.typed()).collect();
+        if members.contains(&date) && (members.contains(&buffer) || !typed.is_empty()) {
             return None;
         }
-        if typed == Some(Self::typed_of(Typed::View)) {
+        if typed.contains(&Typed::View) {
             return None;
         }
+        typed.sort_unstable();
+        typed.dedup();
         ordered.extend(
             [date, buffer]
                 .into_iter()
-                .chain(typed)
                 .filter(|member| members.contains(member)),
         );
+        ordered.extend(typed.iter().copied().map(Self::typed_of));
         let rest: Vec<_> = members
             .iter()
             .copied()
             .filter(|member| !ordered.contains(member))
             .collect();
         if rest.len() > 1
-            && typed.is_none()
+            && typed.is_empty()
             && !members.contains(&date)
             && rest.iter().all(|ty| ty.is_class())
         {
@@ -657,7 +659,7 @@ impl Scalar {
         }
     }
 
-    /// In a mixed union, Array holds the typed array and List the ordinary array.
+    /// In a mixed union, Array, Array2, ... hold typed arrays and List the ordinary array.
     /// A lone array keeps its original Array variant.
     pub(crate) fn union_variant(self, member: Self) -> Option<String> {
         let members = self.union_members()?;
@@ -682,7 +684,22 @@ impl Scalar {
         }
     }
 
+    pub(crate) fn array_variant(index: usize) -> String {
+        if index == 0 {
+            "Array".to_owned()
+        } else {
+            format!("Array{}", index + 1)
+        }
+    }
+
     fn variant_in(members: &[Self], member: Self) -> Option<String> {
+        if member.typed().is_some() {
+            let index = members
+                .iter()
+                .filter(|ty| ty.typed().is_some())
+                .position(|ty| *ty == member)?;
+            return Some(Self::array_variant(index));
+        }
         if member.union_handle() && members.iter().any(|ty| ty.func_signature().is_some()) {
             let index = members
                 .iter()
@@ -1333,9 +1350,12 @@ impl fmt::Display for Scalar {
                 if callable.is_none() && members.contains(&buffer) {
                     params.push(buffer.to_string());
                 }
-                if let Some(kind) = members.iter().find_map(|member| member.typed()) {
-                    params.push(kind.rust().to_owned());
-                }
+                params.extend(
+                    members
+                        .iter()
+                        .filter_map(|member| member.typed())
+                        .map(|kind| kind.rust().to_owned()),
+                );
                 for extra in [Self::bigint(), Self::symbol()] {
                     if members.contains(&extra) {
                         params.push(extra.to_string());

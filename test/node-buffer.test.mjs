@@ -162,15 +162,15 @@ test('Buffer.copyBytesFrom evaluates bounds before reading elements and matches 
 test('Buffer.copyBytesFrom dispatches on a union and captures each argument once', async t => {
   await matchesNode(t, `
     let trace = '';
-    type View = Buffer | Uint8Array;
+    type View = Buffer | Uint8Array | Uint16Array | Float32Array;
     function input(value: View): View { trace += 'v'; return value; }
     function bound(n: number): number { trace += n; return n; }
     function copy(value: View): string {
       return Buffer.copyBytesFrom(input(value), bound(1), bound(2)).toString('hex');
     }
     export function run(): string {
-      const views = [copy(new Uint8Array([1, 255, 256])), copy(Buffer.from('xyz')),
-        copy(new Uint8Array([0, 1, 2]))];
+      const views = [copy(new Uint16Array([1, 255, 256])), copy(Buffer.from('xyz')),
+        copy(new Float32Array([0, 1.5, -0])), copy(new Uint8Array([0, 1, 2]))];
       return trace + '/' + views.join(',');
     }
   `);

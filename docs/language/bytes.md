@@ -8,13 +8,17 @@ title: Bytes and binary data
 
 After a null or undefined guard, a local holding an optional `Uint8Array` can pass its bytes to a function that changes them in place. The caller observes those writes through the same local.
 
-Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8ClampedArray`) accept Rust byte slices (`&[u8]`).
+Required parameters typed as the built-in `Uint8Array` accept Rust byte slices (`&[u8]`). A parameter typed as `Uint8Array | Uint8ClampedArray` now takes a Rust enum with a separate variant for each kind. This preserves the runtime tag for `instanceof` and `Object.prototype.toString`.
 
 - Supported: read-only length, numeric indexing, relative read-only subarray windows, and fixed-position `const` destructuring of a byte binding.
 - Missing bytes compare as JavaScript `undefined` against numeric values or other byte reads, and work with numeric `??` defaults.
 - Inputs are plain byte sequences, without JavaScript subclassing, custom iteration, resizing or detachment.
 - Identity and returning borrowed byte arrays are unsupported.
 - A parameter the body assigns (`dat = withDictionary`) owns a copy of the bytes it was given, so it can hold the new array.
+
+## Unions of typed arrays
+
+All ten numeric typed array kinds can appear together. For example, a parameter typed as `Int8Array | Uint16Array | Float32Array` supports numeric indexing, `.length`, `.byteLength`, `for...of`, spread, `Array.from`, numeric typed array constructors and their `from` methods. Each read uses the selected array’s element type. A `Float16Array` still counts two bytes per element when the same union also admits a `Float32Array`. Comparing two such unions by identity remains unsupported.
 
 ## Owned typed arrays
 

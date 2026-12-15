@@ -10071,6 +10071,35 @@ fn union_path(union: Scalar) -> String {
 /// names one, and the enums with a Date member only when it has one.
 fn union_module(output: &str) -> String {
     let dates = output.contains("OrDate");
+    let used: HashSet<_> = output
+        .split("__tsr_union::")
+        .skip(1)
+        .filter_map(|tail| tail.split_once(['<', ':']).map(|(name, _)| name))
+        .collect();
+    let mut suffixes = [
+        "Buffer",
+        "BufferOrArray",
+        "BufferOrList",
+        "BufferOrArrayOrList",
+        "ArrayOrList",
+        "BufferOrObject",
+        "BufferOrArrayOrObject",
+        "ArrayOrObject",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if output.contains("OrArray2") {
+        let mut arrays = Scalar::array_variant(0);
+        for index in 1..crate::types::Typed::NUMERIC_COUNT {
+            arrays.push_str("Or");
+            arrays.push_str(&Scalar::array_variant(index));
+            for first in ["", "BufferOr"] {
+                for last in ["", "OrList", "OrObject"] {
+                    suffixes.push(format!("{first}{arrays}{last}"));
+                }
+            }
+        }
+    }
     let mut module = UNION_MODULE.trim_end().trim_end_matches('}').to_owned();
     if dates {
         // Unions of primitives and a Date (`Date | string | number`), when the program has one;
@@ -10211,43 +10240,36 @@ fn union_module(output: &str) -> String {
         }
         // Buffers and class handles have identity. Owned vectors never compare by
         // contents. In mixed unions Array holds typed elements and List ordinary ones.
-        for (suffix, params, bounds) in [
-            ("Buffer", "B", "B: PartialEq"),
-            ("BufferOrArray", "B, A", "B: PartialEq, A"),
-            ("BufferOrList", "B, T", "B: PartialEq, T"),
-            ("BufferOrArrayOrList", "B, A, T", "B: PartialEq, A, T"),
-            ("ArrayOrList", "A, T", "A, T"),
-            ("BufferOrObject", "B, O", "B: PartialEq, O: PartialEq"),
-            (
-                "BufferOrArrayOrObject",
-                "B, A, O",
-                "B: PartialEq, A, O: PartialEq",
-            ),
-            ("ArrayOrObject", "A, O", "A, O: PartialEq"),
-        ] {
+        for suffix in &suffixes {
             let mixed = name.replace("Array", suffix);
-            if !output.contains(&format!("__tsr_union::{mixed}<"))
-                && !output.contains(&format!("__tsr_union::{mixed}::"))
-            {
+            if !used.contains(mixed.as_str()) {
                 continue;
             }
+            let mut params = Vec::new();
+            let mut bounds = Vec::new();
             let mut variants = variants.clone();
             let mut equal = equal.clone();
             for variant in suffix.split("Or") {
-                let ty = match variant {
-                    "Buffer" => "B",
-                    "Array" => "::std::vec::Vec<A>",
-                    "List" => "::std::vec::Vec<T>",
-                    "Object" => "O",
-                    _ => unreachable!(),
+                let param = match variant {
+                    "Buffer" => "B".to_owned(),
+                    "List" => "T".to_owned(),
+                    "Object" => "O".to_owned(),
+                    _ => variant.replace("Array", "A"),
                 };
-                variants.push_str(&format!("        {variant}({ty}),\n"));
                 if matches!(variant, "Buffer" | "Object") {
+                    bounds.push(format!("{param}: PartialEq"));
+                    variants.push_str(&format!("        {variant}({param}),\n"));
                     equal.push_str(&format!(
                         "                (Self::{variant}(a), Self::{variant}(b)) => a == b,\n"
                     ));
+                } else {
+                    bounds.push(param.clone());
+                    variants.push_str(&format!("        {variant}(::std::vec::Vec<{param}>),\n"));
                 }
+                params.push(param);
             }
+            let params = params.join(", ");
+            let bounds = bounds.join(", ");
             let comparison = if equal.is_empty() {
                 "let _ = other;\n            false".to_owned()
             } else {
