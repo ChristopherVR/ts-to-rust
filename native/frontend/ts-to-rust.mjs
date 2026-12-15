@@ -7304,7 +7304,16 @@ function createHost(ctx) {
       return host("response.new", [hasBody, body, bodyType, status2, statusText, headers], "host<response>");
     }
     if (callee && typescript_default.isPropertyAccessExpression(callee) && globalName(callee.expression) === "Response") {
-      if (callee.name.text === "error" && !node.arguments.length) return host("response.error", [], "host<response>");
+      const args2 = node.arguments;
+      if (args2.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+      if (callee.name.text === "error" && !args2.length) return host("response.error", [], "host<response>");
+      if (callee.name.text === "redirect") {
+        if (!args2.length || args2.length > 2) fail3(node, "Response.redirect takes a URL and an optional status");
+        const input = ctx.expression(strip3(args2[0]), locals);
+        if (!["host<url>", "text"].includes(input.type)) fail3(args2[0], "Response.redirect needs a URL or string");
+        const status2 = args2[1] ? ctx.coerce(ctx.expression(strip3(args2[1]), locals), "optionalnumber", args2[1]) : none("optionalnumber");
+        return host("response.redirect", [ctx.toText(input, args2[0]), status2], "host<response>");
+      }
       fail3(node, `Response.${callee.name.text} is not supported by the host layer`);
     }
     const FIELDS = {

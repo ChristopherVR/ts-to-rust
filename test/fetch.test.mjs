@@ -80,6 +80,37 @@ export async function network(): Promise<string> {
 `));
 });
 
+test('Response.redirect and response status conversions match Node', async t => {
+  await matchesNode(t, `
+export function redirects(): string {
+  const url = new URL('https://EXAMPLE.org:443/a b?q=1#part');
+  const first = Response.redirect(url);
+  const facts = [first.type, String(first.status), String(first.headers.get('location')),
+    first.url, String(first.redirected), String(first.body === null)];
+  try { first.headers.delete('location'); } catch (e) { facts.push(String(e)); }
+  for (const code of [301, 302, 303, 307, 308, 301.9, 65536 + 307, 300, 304, -1, NaN]) {
+    try { facts.push(String(Response.redirect('https://example.org', code).status)); }
+    catch (e) { facts.push(String(e)); }
+  }
+  try { facts.push(String(Response.redirect('relative', 400).status)); }
+  catch (e) { facts.push(String(e)); }
+  return facts.join('|');
+}
+export function statusLine(): string {
+  const out: string[] = [];
+  for (const code of [199, 200.9, 65536 + 201, 599, 600, Infinity]) {
+    try { out.push(String(new Response(null, {status: code}).status)); }
+    catch (e) { out.push(String(e)); }
+  }
+  for (const text of ['OK', 'a\\tb', 'café', 'bad\\r', 'a\\u007f', 'a\\u0100']) {
+    try { out.push(new Response(null, {statusText: text}).statusText); }
+    catch (e) { out.push(String(e)); }
+  }
+  return out.join('|');
+}
+`);
+});
+
 test('fetch reads responses like Node', async t => {
   const base = await fixture(t);
   await matchesNode(t, program(base, `

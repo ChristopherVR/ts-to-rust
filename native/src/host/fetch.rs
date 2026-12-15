@@ -517,6 +517,38 @@ pub mod __tsr_host_fetch {
         result.value
     }
 
+    // Undici converts the status to an integer and takes its remainder
+    // modulo 2^16 before testing the allowed status codes.
+    fn status_code(value: f64) -> i32 {
+        (value.trunc() % 65536.0) as i32
+    }
+
+    pub fn response_redirect(input: &[u16], status: Option<f64>) -> Result<Response, Error> {
+        let Some(url) = super::__tsr_host_url::parse(input, None) else {
+            return Err(type_error(&::std::format!(
+                "Failed to parse URL from {}",
+                text(input)
+            )));
+        };
+        let status = status_code(status.unwrap_or(302.0));
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Err(Error::new(
+                "RangeError",
+                units(&::std::format!("Invalid status code {status}")),
+            ));
+        }
+        let location = text(&super::__tsr_host_url::get(0, url));
+        Ok(Response::received(
+            String::from("default"),
+            status as u16,
+            String::new(),
+            String::new(),
+            false,
+            ::std::vec![(String::from("location"), location)],
+            None,
+        ))
+    }
+
     /// `new Response(body?, init?)`: the body and its implied content type given apart.
     pub fn response_new(
         has_body: bool,
@@ -526,12 +558,28 @@ pub mod __tsr_host_fetch {
         status_text: Option<Vec<u16>>,
         headers: Option<Headers>,
     ) -> Result<Response, Error> {
-        let status = status.unwrap_or(200.0);
-        if !(200.0..=599.0).contains(&status) || status.fract() != 0.0 {
+        let status = status_code(status.unwrap_or(200.0));
+        let status_text = status_text.unwrap_or_default();
+        if let Some((index, value)) = status_text
+            .iter()
+            .enumerate()
+            .find(|(_, unit)| **unit > 255)
+        {
+            return Err(type_error(&::std::format!(
+                "Cannot convert argument to a ByteString because the character at index {index} has a value of {value} which is greater than 255."
+            )));
+        }
+        if !(200..=599).contains(&status) {
             return Err(Error::new(
                 "RangeError",
                 units("init[\"status\"] must be in the range of 200 to 599, inclusive."),
             ));
+        }
+        if status_text
+            .iter()
+            .any(|unit| !matches!(unit, 9 | 32..=126 | 128..=255))
+        {
+            return Err(type_error("Invalid statusText"));
         }
         let status = status as u16;
         if has_body && [204, 205, 304].contains(&status) {
@@ -548,9 +596,7 @@ pub mod __tsr_host_fetch {
         }
         Ok(Response(Arc::new(Inner {
             status,
-            status_text: status_text
-                .map(|status_text| text(&status_text))
-                .unwrap_or_default(),
+            status_text: text(&status_text),
             url: String::new(),
             redirected: false,
             kind: String::from("default"),

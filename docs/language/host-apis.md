@@ -402,7 +402,8 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 | `RequestInit` object literals | Anywhere TypeScript types one as `RequestInit` (an argument of a `typeof fetch` value, a variable), with spread conditionals such as `...(signal ? { signal } : {})`. |
 | `fetch` as a value | `fetch`, `globalThis.fetch` and their `.bind(globalThis)`, as a value of type `typeof fetch` (a parameter, an option such as `options.fetch ?? globalThis.fetch`). A `string`, `URL` or `Request` is passed where it takes `RequestInfo \| URL`. |
 | `new Request(input, init?)`, `url`, `method`, `headers` | `fetch(request, init?)` sends it, the init's members replacing the request's. An invalid request throws what `fetch` would reject with. |
-| `new Response(body?, init?)` | A body as `init.body` takes, `init.status` (200 to 599, else a `RangeError`), `statusText` and `headers`. |
+| `new Response(body?, init?)` | A body as `init.body` takes, `init.status` (200 to 599 after integer conversion, else a `RangeError`), `statusText` and `headers`. Invalid status text throws a `TypeError`. |
+| `Response.redirect(url, status?)` | Accepts an absolute URL string or a `URL`. The response has a null body and an immutable `Location` header. Status defaults to 302 and must be 301, 302, 303, 307 or 308. |
 | `Response.error()` | An error response with status 0, immutable headers and a null body. |
 | `response.type`, `status`, `ok`, `statusText`, `url`, `redirected`, `headers`, `bodyUsed` | `statusText` is the server's reason phrase. Headers on a fetched response are immutable. `new Headers(response.headers)` makes a mutable copy. |
 | `response.clone()` | Copies status, URL and headers. The two responses have independent streams. Cloning a locked or previously read body throws a `TypeError`. |
@@ -416,7 +417,7 @@ The response arrives whole before `fetch` resolves (natively and on `wasm32`); `
 
 Cloning locks the previous `response.body` stream and replaces it with a fresh branch. A cancellation on one branch can wait for the other branch to finish reading or cancel. Releasing a reader's lock allows another reader to continue at the same offset and preserves `bodyUsed`.
 
-`FormData` bodies, `Response.json(...)`, `Response.redirect(...)` and streams other than a response's body fail at conversion.
+`FormData` bodies, `Response.json(...)` and streams other than a response's body fail at conversion.
 
 ## Canvas
 

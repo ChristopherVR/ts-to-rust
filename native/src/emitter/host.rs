@@ -576,6 +576,15 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "response.redirect",
+        FETCH,
+        "response_redirect",
+        None,
+        [Text, Value(optional_number)],
+        Returns::Type(response),
+        true
+    ),
+    op!(
         "response.new",
         FETCH,
         "response_new",
