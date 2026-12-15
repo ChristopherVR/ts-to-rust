@@ -18601,6 +18601,10 @@ function namespaceBindingKey(checker, element, fail3) {
   if (name === void 0) fail3(key, "a namespace binding needs a constant export key");
   return name;
 }
+function namespaceAccessKey(checker, member) {
+  if (typescript_default.isPropertyAccessExpression(member)) return member.name.text;
+  if (typescript_default.isElementAccessExpression(member)) return modulePropertyKey(checker, member.argumentExpression);
+}
 function matchesAlias(path, pattern) {
   const star = pattern.indexOf("*");
   return star < 0 ? path === pattern : path.startsWith(pattern.slice(0, star)) && path.endsWith(pattern.slice(star + 1)) && path.length >= pattern.length - 1;
@@ -18814,19 +18818,51 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
   }
   visit(source);
   const calledDynamicExports = /* @__PURE__ */ new Set();
-  function recordCalledDynamicExports(caller, { symbol, commonJs }) {
-    if (!symbol || commonJs) return;
-    const exports = checker.getExportsOfModule(symbol);
+  const dynamicExportUses = /* @__PURE__ */ new Map();
+  function recordCalledDynamicExports(caller, imported) {
+    if (imported.commonJs) return;
+    function matches(receiver) {
+      receiver = typescript_default.skipParentheses(receiver);
+      const seen = /* @__PURE__ */ new Set();
+      while (typescript_default.isIdentifier(receiver)) {
+        const symbol = checker.getSymbolAtLocation(receiver);
+        if (namespaceImports.has(symbol)) {
+          const target2 = namespaceImports.get(symbol);
+          return target2 === imported || Boolean(target2 && target2 === imported.symbol);
+        }
+        const decl = symbol?.valueDeclaration;
+        if (!decl || seen.has(symbol) || !typescript_default.isVariableDeclaration(decl) || !typescript_default.isIdentifier(decl.name) || !(decl.parent.flags & typescript_default.NodeFlags.Const) || !decl.initializer) return false;
+        seen.add(symbol);
+        receiver = typescript_default.skipParentheses(decl.initializer);
+      }
+      if (typescript_default.isAwaitExpression(receiver)) {
+        const operand = typescript_default.skipParentheses(receiver.expression);
+        return dynamicImports.get(storedImports.get(operand) ?? operand) === imported;
+      }
+      const target = namespaceImports.get(receiver);
+      return target === imported || Boolean(target && target === imported.symbol);
+    }
+    function record(node, key) {
+      if (key === void 0) return;
+      const targets = [];
+      for (const { symbol } of imported.choices ?? [imported]) {
+        if (!symbol) continue;
+        const entry = checker.getExportsOfModule(symbol).find((item) => item.name === key);
+        const called = entry?.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(entry) : entry;
+        if (called?.valueDeclaration && typescript_default.isFunctionDeclaration(called.valueDeclaration)) {
+          calledDynamicExports.add(called);
+          targets.push(called);
+        }
+      }
+      if (targets.length) dynamicExportUses.set(node, targets);
+    }
     (function scan(node) {
-      if (typescript_default.isCallExpression(node) && !node.questionDotToken) {
-        const member = typescript_default.skipParentheses(node.expression);
-        if (typescript_default.isPropertyAccessExpression(member) && !member.questionDotToken) {
-          const receiver = typescript_default.skipParentheses(member.expression);
-          const binding = typescript_default.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
-          if (binding && namespaceImports.get(binding) === symbol) {
-            const called = exports.find((item) => item.name === member.name.text);
-            if (called?.valueDeclaration && typescript_default.isFunctionDeclaration(called.valueDeclaration)) calledDynamicExports.add(called);
-          }
+      if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && !node.questionDotToken && matches(node.expression)) {
+        record(node, namespaceAccessKey(checker, node));
+      }
+      if (typescript_default.isVariableDeclaration(node) && typescript_default.isObjectBindingPattern(node.name) && node.initializer && matches(node.initializer)) {
+        for (const field of node.name.elements) {
+          if (!field.dotDotDotToken && typescript_default.isIdentifier(field.name)) record(field, namespaceBindingKey(checker, field, fail3));
         }
       }
       typescript_default.forEachChild(node, scan);
@@ -18904,8 +18940,10 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
         checkThen(call, checker.getExportsOfModule(choice.symbol));
         return choice;
       });
-      dynamicImports.set(call, { choices });
+      const imported = { choices };
+      dynamicImports.set(call, imported);
       dynamicUse(call);
+      recordCalledDynamicExports(call.getSourceFile(), imported);
     }
   }
   for (const [module, members] of component) checkCycle(module, members);
@@ -18916,6 +18954,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
     dependencies: dependencies2,
     dynamicImports,
     dynamicAliases,
+    dynamicExportUses,
     storedImports,
     importGroups,
     importGroupReads,
@@ -19036,7 +19075,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
             if (typescript_default.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & typescript_default.NodeFlags.Const) {
               return groupBinding(read);
             }
-            const key = typescript_default.isElementAccessExpression(read) ? modulePropertyKey(checker, read.argumentExpression) : typescript_default.isPropertyAccessExpression(read) ? read.name.text : void 0;
+            const key = namespaceAccessKey(checker, read);
             const length = group.layout.items.length;
             const index = Number(key);
             if (read.expression !== value || read.questionDotToken || typescript_default.isWriteAccess(read) || typescript_default.isDeleteExpression(read.parent) || key !== "length" && !(Number.isInteger(index) && String(index) === key && index >= 0 && index < length)) {
@@ -19081,8 +19120,10 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       }
       fail3(parent, "an awaited import group needs a const binding");
     }
-    if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent) && typescript_default.isStringLiteralLike(parent.argumentExpression)) && parent.expression === awaited && !parent.questionDotToken) {
-      if (commonJs && (parent.name ?? parent.argumentExpression).text !== "default") defaultOnly(parent);
+    if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === awaited && !parent.questionDotToken) {
+      const key = namespaceAccessKey(checker, parent);
+      if (key === void 0) fail3(parent, "a namespace read needs a constant export key");
+      if (commonJs && key !== "default") defaultOnly(parent);
       return commonJs;
     }
     const list = typescript_default.isVariableDeclaration(parent) && parent.initializer === awaited ? parent.parent : void 0;
@@ -28843,6 +28884,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     dependencies: dependencies2,
     dynamicImports,
     dynamicAliases,
+    dynamicExportUses,
     storedImports,
     importGroups,
     importGroupReads,
@@ -31626,35 +31668,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         live.add(stmt);
         queue.push(stmt);
       };
-      const liveImportChoices = (receiver) => {
-        const seen = /* @__PURE__ */ new Set();
-        for (; ; ) {
-          const choices = selectedImportChoices(receiver);
-          if (choices || !typescript_default.isIdentifier(receiver)) return choices;
-          const symbol = checker.getSymbolAtLocation(receiver);
-          const alias = symbol?.valueDeclaration;
-          if (!alias || seen.has(symbol) || !typescript_default.isVariableDeclaration(alias) || !typescript_default.isIdentifier(alias.name) || !(alias.parent.flags & typescript_default.NodeFlags.Const) || !typescript_default.isVariableStatement(alias.parent.parent) || !alias.initializer) return void 0;
-          const initializer = stripParens3(alias.initializer);
-          if (!typescript_default.isIdentifier(initializer)) return void 0;
-          seen.add(symbol);
-          receiver = initializer;
-        }
-      };
       const scanNode = (node) => {
         if (typescript_default.isIdentifier(node)) {
           const sym = canonical(checker.getSymbolAtLocation(node));
           const target = sym && nonEntryFns.get(sym);
           if (target) mark(target);
         }
-        if (hasImportChoices && typescript_default.isCallExpression(node) && !q(node)) {
-          const member = stripParens3(node.expression);
-          if ((typescript_default.isPropertyAccessExpression(member) || typescript_default.isElementAccessExpression(member) && typescript_default.isStringLiteralLike(member.argumentExpression)) && !q(member)) {
-            for (const item of liveImportChoices(stripParens3(member.expression)) ?? []) {
-              const target = namespaceMember(member, item.symbol);
-              if (target) mark(nonEntryFns.get(target));
-            }
-          }
-        }
+        for (const target of dynamicExportUses.get(node) ?? []) mark(nonEntryFns.get(target));
         typescript_default.forEachChild(node, scanNode);
       };
       for (const module of modules.keys()) {
@@ -32129,18 +32149,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (namespaceAliases.has(symbol)) return namespaceAliases.get(symbol);
       if (namespaceImports.has(symbol)) return namespaceImports.get(symbol) ?? checker.getTypeAtLocation(node).symbol;
       if (!(symbol?.flags & typescript_default.SymbolFlags.Alias)) return void 0;
-    } else if (!(typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node) && typescript_default.isStringLiteralLike(node.argumentExpression)) || q(node)) return void 0;
+    } else if (!(typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) || q(node)) return void 0;
     const target = typescript_default.isIdentifier(node) ? canonical(checker.getSymbolAtLocation(node)) : namespaceMember(node, namespaceOf(node.expression));
     return target?.declarations?.some((decl) => typescript_default.isSourceFile(decl) && modules.has(decl)) ? target : void 0;
   }
   function namespaceMember(node, module) {
     if (!module) return void 0;
     if (module.choices) return void 0;
-    const key = node.name ?? node.argumentExpression;
-    if (checker.getTypeAtLocation(node.expression).symbol !== module) {
-      return canonical(checker.getExportsOfModule(module).find((item) => item.name === key.text));
+    const key = namespaceAccessKey(checker, node);
+    if (key === void 0) return void 0;
+    if (typescript_default.isElementAccessExpression(node) || checker.getTypeAtLocation(node.expression).symbol !== module) {
+      return canonical(checker.getExportsOfModule(module).find((item) => item.name === key));
     }
-    return canonical(checker.getSymbolAtLocation(key));
+    return canonical(checker.getSymbolAtLocation(node.name));
   }
   function namespaceAlias(decl) {
     if (!decl.initializer || !typescript_default.isIdentifier(decl.name)) return false;
@@ -32165,7 +32186,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return canonical(symbol);
     }
-    if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node) && typescript_default.isStringLiteralLike(node.argumentExpression)) && !q(node)) {
+    if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && !q(node)) {
       const call = awaitedImport(node.expression);
       if (!call) return namespaceMember(node, namespaceOf(node.expression));
       if (dynamicImports.get(call).choices) return void 0;
@@ -32321,7 +32342,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function expression(node, locals) {
     if (typescript_default.isCallExpression(node)) awaitedResult(node);
     const member = typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node) ? stripParens3(node.expression) : node;
-    if (hasImportChoices && (typescript_default.isPropertyAccessExpression(member) || typescript_default.isElementAccessExpression(member) && typescript_default.isStringLiteralLike(member.argumentExpression)) && !q(member) && !selectedMembers.has(member)) {
+    if (hasImportChoices && namespaceAccessKey(checker, member) !== void 0 && !q(member) && !selectedMembers.has(member)) {
       const selected = selectedImport(node, member, locals);
       if (selected) return selected;
     }
@@ -32971,7 +32992,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const units2 = Array.from({ length: node.text.length }, (_, index) => node.text.charCodeAt(index));
       return { type: "text", ir: { kind: "textliteral", units: units2 } };
     }
-    const namespaceIndex = typescript_default.isElementAccessExpression(node) && !q(node) && typescript_default.isStringLiteralLike(node.argumentExpression) && (namespaceOf(node.expression) || awaitedImport(node.expression));
+    const namespaceIndex = typescript_default.isElementAccessExpression(node) && !q(node) && namespaceAccessKey(checker, node) !== void 0 && (namespaceOf(node.expression) || awaitedImport(node.expression));
     if (typescript_default.isElementAccessExpression(node) && !q(node) && !namespaceIndex) {
       if (namespaceImports.has(node)) fail2(node, "a module namespace object used as a value is unsupported; read its members");
       const input = expression(node.expression, locals);
@@ -42225,7 +42246,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const awaited = generators.asyncReturn(node, locals, result);
       if (awaited) return [{ kind: "return", value: awaited }];
       const returnNode = stripParens3(node.expression);
-      const member = typescript_default.isCallExpression(returnNode) ? stripParens3(returnNode.expression) : returnNode;
+      const operand = typescript_default.isAwaitExpression(returnNode) ? stripParens3(returnNode.expression) : returnNode;
+      const member = typescript_default.isCallExpression(operand) ? stripParens3(operand.expression) : operand;
       const receiver = typescript_default.isPropertyAccessExpression(member) || typescript_default.isElementAccessExpression(member) ? member.expression : member;
       const selected = hasImportChoices && (namespaceOf(receiver)?.choices || typescript_default.isIdentifier(receiver) && locals.get(targetSymbol(receiver))?.selectedExport || dynamicImports.get(awaitedImport(receiver))?.choices);
       const adopted = selected ? void 0 : promises.returnedThenable(node.expression, locals, result);

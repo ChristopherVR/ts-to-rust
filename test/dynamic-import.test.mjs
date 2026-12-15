@@ -271,6 +271,35 @@ export async function errors(): Promise<string> {
   'errors: 1 2 3 4 5 6 7 8 fallback 9 Error: missing 10 11 12 13 14 15 16 17 fallback absent17 18 extra0 19 20 21 22',
 ]));
 
+test('constant namespace access preserves calls, nested imports and live exports', t => traces(t, `
+import * as local from './a.js';
+const COUNT = 'count';
+const BUMP = 'bump';
+async function read(path: './a.js' | './b.js'): Promise<string> {
+  const key = COUNT;
+  const method = BUMP;
+  const chosen = await import(path);
+  const before = chosen[key];
+  const n = chosen[method](2);
+  const now = (await import(path))[key];
+  return before + '/' + n + '/' + now;
+}
+export async function run(): Promise<string> {
+  const name = 'load';
+  const bridge = await import('./bridge.js');
+  const label = await bridge[name]();
+  const n = (await import('./a.js'))[BUMP](1);
+  const first = await read('./a.js');
+  const second = await read('./b.js');
+  return label + '/' + n + ' ' + first + ' ' + second + ' ' + local[COUNT];
+}
+`, {
+  'a.ts': 'export let count = 10; export function bump(n: number): number { count += n; return count; }',
+  'b.ts': 'export let count = 20; export function bump(n: number): number { count += n * 2; return count; }',
+  'bridge.ts': "export async function load(): Promise<string> { const m = await import('./value.js'); return m.label; }",
+  'value.ts': "export const label = 'linked';",
+}, ['run'], ['run: linked/11 11/13/13 20/24/24 13']));
+
 test('computed namespace bindings use constant export keys and preserve snapshot order', t => traces(t, `
 import * as first from './one.js';
 const COUNT = 'count';
@@ -292,6 +321,24 @@ export async function run(): Promise<string> {
   'one.ts': "export default 'A'; export let count = 10; export const extra = 0; export function bump(): number { count++; return 7; }",
   'two.ts': "export default 'B'; export let count = 20; export function bump(): number { count++; return 7; }",
 }, ['run'], ['run: 10/10/11 A11/0/11/11/12 B20/7/21/21/22']));
+
+test('computed namespace aliases retain functions that load a second module', t => traces(t, `
+const KEY = 'read';
+async function select(path: './a.js' | './b.js'): Promise<string> {
+  const ns = await import(path);
+  const copied = ns;
+  return await copied[KEY]();
+}
+export async function run(): Promise<string> {
+  const { [KEY]: read } = await import('./bridge.js');
+  return await read() + await select('./b.js') + await select('./a.js');
+}
+`, {
+  'bridge.ts': "export async function read(): Promise<string> { return (await import('./value.js')).label; }",
+  'a.ts': "export async function read(): Promise<string> { return 'a' + (await import('./value.js')).label; }",
+  'b.ts': "export async function read(): Promise<string> { return 'b' + (await import('./value.js')).label; }",
+  'value.ts': "export const label = 'X';",
+}, ['run'], ['run: XbXaX']));
 
 test('selected namespace defaults await only undefined exports', t => traces(t, LOG + `
 async function fallback(log: Log): Promise<number> {
@@ -812,6 +859,8 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /selected namespace destructuring needs plain export names/u],
   ['a runtime namespace binding key', "export async function f(path: './entry.js', key: 'N'): Promise<number> { const { [key]: n } = await import(path); return n; }\nexport const N = 1;",
     /namespace binding needs a constant export key/u],
+  ['an effectful namespace member key', `${USE}return (await import('./entry.js'))[key()]; }\nfunction key(): 'N' { throw 'key'; } export const N = 1;`,
+    /namespace read needs a constant export key/u],
   ['an effectful namespace binding key', `${USE}const { [key()]: n } = await import('./entry.js'); return n; }\nfunction key(): 'N' { throw 'key'; } export const N = 1;`,
     /namespace binding needs a constant export key/u],
   ['a mutable selected alias', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); let alias = m; return alias.N; }\nexport const N = 1;",

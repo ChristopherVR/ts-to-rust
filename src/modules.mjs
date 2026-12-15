@@ -232,6 +232,11 @@ export function namespaceBindingKey(checker, element, fail) {
   return name;
 }
 
+export function namespaceAccessKey(checker, member) {
+  if (ts.isPropertyAccessExpression(member)) return member.name.text;
+  if (ts.isElementAccessExpression(member)) return modulePropertyKey(checker, member.argumentExpression);
+}
+
 function matchesAlias(path, pattern) {
   const star = pattern.indexOf('*');
   return star < 0 ? path === pattern : path.startsWith(pattern.slice(0, star))
@@ -487,20 +492,56 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   visit(source);
   // A module that only import() loads is visited after the static graph: it loads after every
   // module of that graph has run, so an import of it is no load-time cycle edge.
+  // The checker sees a key variable or an `any` receiver for computed imports.
+  // Use the same resolved functions to discover their own lazy imports here
+  // and to retain their bodies when lowering reachable expressions.
   const calledDynamicExports = new Set();
-  function recordCalledDynamicExports(caller, { symbol, commonJs }) {
-    if (!symbol || commonJs) return;
-    const exports = checker.getExportsOfModule(symbol);
+  const dynamicExportUses = new Map();
+  function recordCalledDynamicExports(caller, imported) {
+    if (imported.commonJs) return;
+    function matches(receiver) {
+      receiver = ts.skipParentheses(receiver);
+      const seen = new Set();
+      while (ts.isIdentifier(receiver)) {
+        const symbol = checker.getSymbolAtLocation(receiver);
+        if (namespaceImports.has(symbol)) {
+          const target = namespaceImports.get(symbol);
+          return target === imported || Boolean(target && target === imported.symbol);
+        }
+        const decl = symbol?.valueDeclaration;
+        if (!decl || seen.has(symbol) || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)
+            || !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer) return false;
+        seen.add(symbol);
+        receiver = ts.skipParentheses(decl.initializer);
+      }
+      if (ts.isAwaitExpression(receiver)) {
+        const operand = ts.skipParentheses(receiver.expression);
+        return dynamicImports.get(storedImports.get(operand) ?? operand) === imported;
+      }
+      const target = namespaceImports.get(receiver);
+      return target === imported || Boolean(target && target === imported.symbol);
+    }
+    function record(node, key) {
+      if (key === undefined) return;
+      const targets = [];
+      for (const { symbol } of imported.choices ?? [imported]) {
+        if (!symbol) continue;
+        const entry = checker.getExportsOfModule(symbol).find(item => item.name === key);
+        const called = entry?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(entry) : entry;
+        if (called?.valueDeclaration && ts.isFunctionDeclaration(called.valueDeclaration)) {
+          calledDynamicExports.add(called);
+          targets.push(called);
+        }
+      }
+      if (targets.length) dynamicExportUses.set(node, targets);
+    }
     (function scan(node) {
-      if (ts.isCallExpression(node) && !node.questionDotToken) {
-        const member = ts.skipParentheses(node.expression);
-        if (ts.isPropertyAccessExpression(member) && !member.questionDotToken) {
-          const receiver = ts.skipParentheses(member.expression);
-          const binding = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
-          if (binding && namespaceImports.get(binding) === symbol) {
-            const called = exports.find(item => item.name === member.name.text);
-            if (called?.valueDeclaration && ts.isFunctionDeclaration(called.valueDeclaration)) calledDynamicExports.add(called);
-          }
+      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken && matches(node.expression)) {
+        record(node, namespaceAccessKey(checker, node));
+      }
+      if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && matches(node.initializer)) {
+        for (const field of node.name.elements) {
+          if (!field.dotDotDotToken && ts.isIdentifier(field.name)) record(field, namespaceBindingKey(checker, field, fail));
         }
       }
       ts.forEachChild(node, scan);
@@ -584,13 +625,15 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         checkThen(call, checker.getExportsOfModule(choice.symbol));
         return choice;
       });
-      dynamicImports.set(call, { choices });
+      const imported = { choices };
+      dynamicImports.set(call, imported);
       dynamicUse(call);
+      recordCalledDynamicExports(call.getSourceFile(), imported);
     }
   }
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
-  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups, importGroupReads,
+  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups, importGroupReads,
     staticModules, asyncStatements };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
@@ -737,8 +780,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
             if (ts.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & ts.NodeFlags.Const) {
               return groupBinding(read);
             }
-            const key = ts.isElementAccessExpression(read) ? modulePropertyKey(checker, read.argumentExpression)
-              : ts.isPropertyAccessExpression(read) ? read.name.text : undefined;
+            const key = namespaceAccessKey(checker, read);
             const length = group.layout.items.length;
             const index = Number(key);
             if (read.expression !== value || read.questionDotToken || ts.isWriteAccess(read) || ts.isDeleteExpression(read.parent)
@@ -785,9 +827,11 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       }
       fail(parent, 'an awaited import group needs a const binding');
     }
-    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) && ts.isStringLiteralLike(parent.argumentExpression))
+    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent))
         && parent.expression === awaited && !parent.questionDotToken) {
-      if (commonJs && (parent.name ?? parent.argumentExpression).text !== 'default') defaultOnly(parent);
+      const key = namespaceAccessKey(checker, parent);
+      if (key === undefined) fail(parent, 'a namespace read needs a constant export key');
+      if (commonJs && key !== 'default') defaultOnly(parent);
       return commonJs;
     }
     const list = ts.isVariableDeclaration(parent) && parent.initializer === awaited ? parent.parent : undefined;

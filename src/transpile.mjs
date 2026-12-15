@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import { originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost } from './lib-cache.mjs';
-import { discoverModules, linkConstantImports, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
+import { discoverModules, linkConstantImports, namespaceAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
@@ -496,7 +496,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
   const selectedMembers = new Map();
-  const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups,
+  const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
     importGroupReads, staticModules, asyncStatements } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   const namespaceAliases = new Map();
@@ -3704,41 +3704,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         live.add(stmt);
         queue.push(stmt);
       };
-      const liveImportChoices = receiver => {
-        const seen = new Set();
-        for (;;) {
-          const choices = selectedImportChoices(receiver);
-          if (choices || !ts.isIdentifier(receiver)) return choices;
-          const symbol = checker.getSymbolAtLocation(receiver);
-          const alias = symbol?.valueDeclaration;
-          if (!alias || seen.has(symbol) || !ts.isVariableDeclaration(alias) || !ts.isIdentifier(alias.name)
-              || !(alias.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(alias.parent.parent)
-              || !alias.initializer) return undefined;
-          const initializer = stripParens(alias.initializer);
-          if (!ts.isIdentifier(initializer)) return undefined;
-          // Lowering registers these copies later; do not change namespace bindings here.
-          seen.add(symbol);
-          receiver = initializer;
-        }
-      };
       const scanNode = node => {
         if (ts.isIdentifier(node)) {
           const sym = canonical(checker.getSymbolAtLocation(node));
           const target = sym && nonEntryFns.get(sym);
           if (target) mark(target);
         }
-        if (hasImportChoices && ts.isCallExpression(node) && !q(node)) {
-          const member = stripParens(node.expression);
-          if ((ts.isPropertyAccessExpression(member)
-              || ts.isElementAccessExpression(member) && ts.isStringLiteralLike(member.argumentExpression)) && !q(member)) {
-            // The checker may not name a function behind a finite-choice namespace.
-            // Keep only the called export from each module the import already linked.
-            for (const item of liveImportChoices(stripParens(member.expression)) ?? []) {
-              const target = namespaceMember(member, item.symbol);
-              if (target) mark(nonEntryFns.get(target));
-            }
-          }
-        }
+        for (const target of dynamicExportUses.get(node) ?? []) mark(nonEntryFns.get(target));
         ts.forEachChild(node, scanNode);
       };
       for (const module of modules.keys()) {
@@ -4257,8 +4229,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (namespaceAliases.has(symbol)) return namespaceAliases.get(symbol);
       if (namespaceImports.has(symbol)) return namespaceImports.get(symbol) ?? checker.getTypeAtLocation(node).symbol;
       if (!(symbol?.flags & ts.SymbolFlags.Alias)) return undefined;
-    } else if (!(ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
-        && ts.isStringLiteralLike(node.argumentExpression)) || q(node)) return undefined;
+    } else if (!(ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) || q(node)) return undefined;
     const target = ts.isIdentifier(node) ? canonical(checker.getSymbolAtLocation(node))
       : namespaceMember(node, namespaceOf(node.expression));
     return target?.declarations?.some(decl => ts.isSourceFile(decl) && modules.has(decl)) ? target : undefined;
@@ -4267,13 +4238,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function namespaceMember(node, module) {
     if (!module) return undefined;
     if (module.choices) return undefined;
-    const key = node.name ?? node.argumentExpression;
+    const key = namespaceAccessKey(checker, node);
+    if (key === undefined) return undefined;
     // With a structural annotation the checker's property may belong to a
     // different module. Look up the runtime namespace's own export instead.
-    if (checker.getTypeAtLocation(node.expression).symbol !== module) {
-      return canonical(checker.getExportsOfModule(module).find(item => item.name === key.text));
+    if (ts.isElementAccessExpression(node) || checker.getTypeAtLocation(node.expression).symbol !== module) {
+      return canonical(checker.getExportsOfModule(module).find(item => item.name === key));
     }
-    return canonical(checker.getSymbolAtLocation(key));
+    return canonical(checker.getSymbolAtLocation(node.name));
   }
 
   function namespaceAlias(decl) {
@@ -4300,7 +4272,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return canonical(symbol);
     }
-    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression))
+    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
         && !q(node)) {
       const call = awaitedImport(node.expression);
       if (!call) return namespaceMember(node, namespaceOf(node.expression));
@@ -4487,8 +4459,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function expression(node, locals) {
     if (ts.isCallExpression(node)) awaitedResult(node);
     const member = ts.isCallExpression(node) || ts.isNewExpression(node) ? stripParens(node.expression) : node;
-    if (hasImportChoices && (ts.isPropertyAccessExpression(member)
-        || ts.isElementAccessExpression(member) && ts.isStringLiteralLike(member.argumentExpression))
+    if (hasImportChoices && namespaceAccessKey(checker, member) !== undefined
         && !q(member) && !selectedMembers.has(member)) {
       const selected = selectedImport(node, member, locals);
       if (selected) return selected;
@@ -5244,7 +5215,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const units = Array.from({ length: node.text.length }, (_, index) => node.text.charCodeAt(index));
       return { type: 'text', ir: { kind: 'textliteral', units } };
     }
-    const namespaceIndex = ts.isElementAccessExpression(node) && !q(node) && ts.isStringLiteralLike(node.argumentExpression)
+    const namespaceIndex = ts.isElementAccessExpression(node) && !q(node) && namespaceAccessKey(checker, node) !== undefined
       && (namespaceOf(node.expression) || awaitedImport(node.expression));
     if (ts.isElementAccessExpression(node) && !q(node) && !namespaceIndex) {
       if (namespaceImports.has(node)) fail(node, 'a module namespace object used as a value is unsupported; read its members');
@@ -15570,7 +15541,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // selected export is a scalar. Lower the linked member to check its
       // actual type before applying the normal async return conversion.
       const returnNode = stripParens(node.expression);
-      const member = ts.isCallExpression(returnNode) ? stripParens(returnNode.expression) : returnNode;
+      const operand = ts.isAwaitExpression(returnNode) ? stripParens(returnNode.expression) : returnNode;
+      const member = ts.isCallExpression(operand) ? stripParens(operand.expression) : operand;
       const receiver = ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)
         ? member.expression : member;
       const selected = hasImportChoices && (namespaceOf(receiver)?.choices

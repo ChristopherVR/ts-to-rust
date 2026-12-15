@@ -45,6 +45,8 @@ async function label(path: './first.js' | './second.js'): Promise<string> {
 
 For a runtime choice, use a named namespace as above, read a member directly with `(await import(path)).label` or use a named `.then` parameter. A direct member read needs a matching export on every alternative. Local `const` aliases keep the same namespace identity and read live bindings. Destructuring takes a snapshot of each export in source order.
 
+Bracket reads and calls accept literal keys and earlier `const` aliases of literals in the same file. For example, after `const key = 'read'`, you can call `selected[key]()` or `(await import(path))[key]()`. The called function can load another module with its own `import()`. A key expression that calls a function remains unsupported even if TypeScript gives it a single literal type.
+
 ```ts
 const ns = await import(path);
 const alias = ns;
