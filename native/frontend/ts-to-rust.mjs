@@ -5682,38 +5682,56 @@ function createHost(ctx) {
     if (args.length < 1 || args.length > 2 || args.some(typescript_default.isSpreadElement)) fail3(node, "URL takes an input and an optional base");
     return host(op, [urlText(args[0], locals, "the URL"), urlBase(args[1], locals)], type);
   }
+  let paramCount = 0;
   function newSearchParams(node, locals) {
     const args = node.arguments ?? [];
     if (args.length > 1 || args.some(typescript_default.isSpreadElement)) fail3(node, "URLSearchParams takes one initializer");
-    if (!args.length) return host("params.new", [{ kind: "undefined", type: "optionaltext" }], "host<urlsearchparams>");
+    if (!args.length || ctx.isUndefined(strip3(args[0]))) {
+      return host("params.new", [{ kind: "undefined", type: "optionaltext" }], "host<urlsearchparams>");
+    }
     const init = strip3(args[0]);
-    const names = [];
-    const values = [];
-    const text = (part, what) => lower(part, locals, "text", what);
+    const bindings = [];
+    const hold = (part, what) => {
+      const value = lower(part, locals, "text", what);
+      if (value.kind === "textliteral") return value;
+      const name = "__tsr_param" + paramCount++;
+      bindings.push({ kind: "bind", name, value });
+      return { kind: "variable", name };
+    };
+    const pairs = [];
     if (typescript_default.isObjectLiteralExpression(init)) {
+      const properties2 = /* @__PURE__ */ Object.create(null);
       for (const property2 of init.properties) {
-        if (!typescript_default.isPropertyAssignment(property2) || !(typescript_default.isIdentifier(property2.name) || typescript_default.isStringLiteral(property2.name))) {
-          fail3(property2, "URLSearchParams: only plain named properties are supported");
+        const shorthand = typescript_default.isShorthandPropertyAssignment(property2);
+        if (!typescript_default.isPropertyAssignment(property2) && !shorthand) fail3(property2, "URLSearchParams needs plain string properties");
+        const computed = typescript_default.isComputedPropertyName(property2.name);
+        const key = computed ? strip3(property2.name.expression) : property2.name;
+        if (!(typescript_default.isStringLiteralLike(key) || typescript_default.isNumericLiteral(key) || !computed && typescript_default.isIdentifier(key))) {
+          fail3(key, "URLSearchParams needs literal property names");
         }
-        names.push({ kind: "textliteral", units: Array.from(property2.name.text, (char) => char.charCodeAt(0)) });
-        values.push(text(property2.initializer, "a parameter value"));
+        const value = hold(shorthand ? property2 : property2.initializer, "a parameter value");
+        if (computed || shorthand || key.text !== "__proto__") properties2[key.text] = value;
       }
-    } else if (typescript_default.isArrayLiteralExpression(init)) {
+      const entries = new Map(Object.entries(properties2).map(([key, value]) => [key.toWellFormed(), value]));
+      for (const [key, value] of entries) pairs.push([textLiteral(key), value]);
+    } else if (typescript_default.isArrayLiteralExpression(init) && init.elements.every((pair) => {
+      const literal = strip3(pair);
+      return typescript_default.isArrayLiteralExpression(literal) && literal.elements.length === 2 && !literal.elements.some(typescript_default.isSpreadElement);
+    })) {
       for (const pair of init.elements) {
-        const literal = strip3(pair);
-        if (!typescript_default.isArrayLiteralExpression(literal) || literal.elements.length !== 2 || literal.elements.some(typescript_default.isSpreadElement)) {
-          fail3(pair, "URLSearchParams pairs must be array literals of a name and a value");
-        }
-        names.push(text(literal.elements[0], "a parameter name"));
-        values.push(text(literal.elements[1], "a parameter value"));
+        const [name, value] = strip3(pair).elements;
+        pairs.push([hold(name, "a parameter name"), hold(value, "a parameter value")]);
       }
     } else {
-      const value = ctx.expression(init, locals);
-      if (value.type !== "text" && value.type !== "optionaltext") fail3(init, `URLSearchParams takes a string, got ${value.type}`);
+      const value = ctx.readShared(ctx.expression(init, locals), init);
+      if (value.type === "host<urlsearchparams>") return host("params.copy", [value.ir], value.type);
+      if (value.type === "array<array<text>>") return host("params.rows", [value.ir], "host<urlsearchparams>");
+      if (value.type !== "text" && value.type !== "optionaltext") fail3(init, `unsupported URLSearchParams initializer: ${value.type}`);
       return host("params.new", [ctx.coerce(value, "optionaltext", init)], "host<urlsearchparams>");
     }
-    const list = (items) => ({ kind: "arrayliteral", type: "array<text>", items });
-    return host("params.of", [list(names), list(values)], "host<urlsearchparams>");
+    const list = (index) => ({ kind: "arrayliteral", type: "array<text>", items: pairs.map((pair) => pair[index]) });
+    const result = host("params.of", [list(0), list(1)], "host<urlsearchparams>");
+    return { type: result.type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result.ir) };
   }
   function urlCall(node, owner, method, receiver, locals) {
     const args = node.arguments;

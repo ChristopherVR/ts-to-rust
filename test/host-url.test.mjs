@@ -194,6 +194,43 @@ export function initializers(): string {
   await matchesNode(t, source);
 });
 
+test('URLSearchParams copies, query pairs and records preserve order and validate rows', async t => {
+  await matchesNode(t, `
+let trace = '';
+function mark(value: string): string { trace += value; return value; }
+export function copy(): string {
+  const u = new URL('https://host/?a=x+y&a=%2B&=empty&b=');
+  const original = u.searchParams;
+  const copy = new URLSearchParams(original);
+  u.search = 'z=1';
+  copy.append('a', 'third');
+  return [String(original === copy), copy.toString(), u.href, new URLSearchParams(undefined).toString()].join('|');
+}
+export function pairs(): string {
+  trace = '';
+  const p = new URLSearchParams([[mark('a'), mark('1')], [mark('a'), mark('2')], [mark('b'), mark('3')]]);
+  const rows: string[][] = [['p', '1'], ['p', '2'], ['', ' ']];
+  const q = new URLSearchParams(rows);
+  rows.push(['x', '3']);
+  return trace + '|' + p.toString() + '|' + q.toString() + '|' + new URLSearchParams([...rows, ['end', '!']]).toString();
+}
+export function record(): string {
+  trace = '';
+  const plain = 'hello world';
+  const p = new URLSearchParams({ z: mark('z'), 10: mark('a'), plain, '2': mark('b'), '01': mark('c'),
+    '😀': mark('d'), ['x y']: mark('e'), '\\ud800': mark('f'), '\\ud801': mark('g') });
+  return trace + '|' + p.toString();
+}
+function parse(rows: string[][]): string {
+  try { return new URLSearchParams(rows).toString(); }
+  catch (e) { return e instanceof TypeError ? 'TypeError ' + e.message : 'other'; }
+}
+export function invalid(): string {
+  return [parse([]), parse([[]]), parse([['k', 'v'], ['short']]), parse([['a', 'b', 'c']])].join('|');
+}
+`);
+});
+
 test('fileURLToPath and pathToFileURL match Node for both variants and the platform', async t => {
   const next = random(23);
   const PIECES = ['/', '\\', 'a', 'C:', 'c:', '%', '#', '?', ' ', '\n', '\t', '..', '.', '😀', 'é', '\\\\', '//', 'srv',
@@ -409,6 +446,7 @@ test('URL forms the layer cannot make exact fail at conversion', async t => {
     ['const u = new URL("http://h/"); export const x = u.origin;\nexport function f(): void { u.origin = "x"; }', /origin/u],
     ['export function f(): string { const u = new URL("http://h/"); u.pathname += "x"; return u.href; }', /only = assigns/u],
     ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }); return n; }', /forEach/u],
+    ['export function f(key: string): string { return new URLSearchParams({ [key]: "v" }).toString(); }', /literal property names/u],
     ['export function f(): string { return __dirname; }', /not defined in an ES module/u],
   ];
   for (const [source, message] of cases) {

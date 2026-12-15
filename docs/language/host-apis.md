@@ -303,11 +303,13 @@ The WHATWG `URL` and `URLSearchParams` globals (also imported from `node:url` or
 | `href`, `origin`, `protocol`, `username`, `password`, `host`, `hostname`, `port`, `pathname`, `search`, `hash` | Reads, and plain assignments (`url.port = '8080'`) except to `origin`; assigning an invalid `href` throws a `TypeError`. |
 | `url.searchParams` | The same `URLSearchParams` object on every read, kept in step with the URL in both directions. |
 | `String(url)`, `\`${url}\``, `url.toString()`, `url.toJSON()` | The `href`. |
-| `new URLSearchParams(init?)` | `init` is a string (a leading `?` is skipped), an object literal of strings, or an array literal of `[name, value]` pairs. |
+| `new URLSearchParams(init?)` | Pass a string (a leading `?` is skipped), another `URLSearchParams`, an object literal of strings or a `string[][]` of name and value pairs. |
 | `get`, `getAll`, `has(name, value?)`, `append`, `set`, `delete(name, value?)`, `sort()`, `size`, `toString()` | |
 | `fileURLToPath(url, { windows }?)`, `pathToFileURL(path, { windows }?)` | `url` is a string or a `URL`; the `windows` option is a literal, and without it the variant is the platform's, chosen when the program runs. Node.js's errors (`The URL must be of scheme file`, `File URL path must be absolute`, ...) are reproduced. |
 
 `URL`s compare by identity. The `node:fs` functions above also take a `file:` `URL` as the path, converted as `fileURLToPath` converts it.
+
+`new URLSearchParams(url.searchParams)` copies the current entries, including duplicates. Later edits to either list stay independent. A row with fewer or more than two strings throws a `TypeError`. Object literals support shorthand properties and literal keys. Their values run in source order, then array-index keys appear first in numeric order.
 
 `URLSearchParams` decodes names and values as Node.js does, which differs from the standard in one corner: where an escape is not UTF-8, Node.js decodes the text byte by byte and keeps only the low byte of each non-ASCII character (`'%e2%82\u{E000}'` decodes to U+FFFD U+0000), and so does the compiled program. Iterating a `URLSearchParams` (`for...of`, `keys()`, `entries()`, `forEach`) fails at conversion, and so do compound assignments to URL components and `pathToFileURL` of a UNC path whose server name is not a valid host (Node.js aborts the process there; the compiled program panics).
 
