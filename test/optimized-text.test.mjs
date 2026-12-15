@@ -4,6 +4,21 @@ import { test } from 'node:test';
 import { compareStrings, success, workspace } from './support/compare.mjs';
 
 const workloads = readFileSync(new URL('../scripts/bench/workloads.ts', import.meta.url), 'utf8');
+const parts = readFileSync(new URL('../scripts/bench/parts.ts', import.meta.url), 'utf8');
+
+test('XML and package loops return the full string and the last complete marker', async t => {
+  await compareStrings(t, parts + `
+export function packageParts(): string {
+  const ascii = new Uint8Array([65, 90, 49, 35]);
+  const mixed = new Uint8Array([239,187,191,65,240,159,152,128,226,130,172,255]);
+  const wide = new Uint8Array([255,254,65,0,61,216,0,222,0,216,66,0,0,220,1,216,2]);
+  const records = new Uint8Array([80,75,5,6,15,80,75,5,6,80,75,5]);
+  const decoded = mixedXml(mixed);
+  return [asciiXml(ascii), String(decoded.charCodeAt(0)), decoded.slice(1), wideXml(wide), entryName(ascii),
+    String(findRecord(records)), String(findRecord(ascii)), foldAscii('ΑZ19文Hello😀')].join('|');
+}
+`, ['packageParts']);
+});
 
 test('single-unit appends preserve charAt bounds, truncation, surrogates and lazy branches', async t => {
   const src = `

@@ -47,7 +47,7 @@ function run(cmd, args, cwd = here) {
 const sources = createHash('sha256').update(readFileSync(fileURLToPath(import.meta.url)));
 for (const file of ['test/fixtures/sha/sha1.ts', 'test/fixtures/sha/sha256.ts',
   'test/fixtures/sha/sha512.ts', 'examples/checksums/ts/checksums.ts',
-  'scripts/bench/loops.ts', 'scripts/bench/workloads.ts', 'scripts/bench/driver.rs']) {
+  'scripts/bench/loops.ts', 'scripts/bench/workloads.ts', 'scripts/bench/parts.ts', 'scripts/bench/driver.rs']) {
   copyFileSync(join(root, file), join(here, file.split('/').at(-1)));
   sources.update(readFileSync(join(root, file)));
 }
@@ -62,6 +62,7 @@ writeFileSync(input, [
   "export {sha512} from './sha512';", "export {crc32,adler32,base64} from './checksums';",
   "export * from './loops';",
   "export * from './workloads';",
+  "export * from './parts';",
 ].join('\n'));
 run('cargo', ['build', '--quiet', '--locked', '--bin', 'ts-to-rust-emit'], compiler);
 convert({ input, output: join(here, 'generated.rs'),
@@ -77,20 +78,29 @@ const ts = createRequire(import.meta.url)(outfile);
 const bytes = Uint8Array.from({ length: size }, (_, i) => Math.imul(i, 0x9e3779b1) >>> 24);
 const pattern = '<w:p>Text &amp; more.</w:p>\n  <w:br/>\n';
 const text = pattern.repeat(Math.ceil(size / pattern.length)).slice(0, size);
+const ascii = new TextEncoder().encode(text);
+const mixed = Buffer.alloc(size, 'A Ω中😀 ');
+const wide = Buffer.from(text, 'utf16le');
 const names = ['crc32', 'adler32', 'base64', 'sha1', 'sha256', 'sha512', 'byteSum',
   'squareSum', 'highBytes', 'differences', 'histogram', 'hash', 'rolling', 'lineCount', 'textHash', 'lineStarts',
-  'byteIteration', 'pixels', 'partialWords', 'pipeline', 'latin1', 'trimmedLines', 'words', 'tags', 'escaped', 'frequencies'];
+  'byteIteration', 'pixels', 'partialWords', 'pipeline', 'latin1', 'trimmedLines', 'words', 'tags', 'escaped', 'frequencies',
+  'asciiXml', 'mixedXml', 'wideXml', 'entryName', 'findRecord', 'foldAscii'];
 const indices = (positionals.length ? positionals : names).map(name => {
   assert.ok(names.includes(name), 'Unknown workload ' + name);
   return names.indexOf(name);
 });
-function jsFunction(name) {
+function jsFunction(name, verify = false) {
   const fn = ts[name];
   if (name.startsWith('sha')) return () => fn(bytes).reduce((h, b) => (h * 31 + b) >>> 0, 0);
-  const arg = ['lineCount', 'textHash', 'lineStarts', 'trimmedLines', 'words', 'tags', 'escaped', 'frequencies'].includes(name)
-    ? text : bytes;
-  if (['base64', 'latin1', 'escaped'].includes(name)) return () => {
+  const arg = ['lineCount', 'textHash', 'lineStarts', 'trimmedLines', 'words', 'tags', 'escaped', 'frequencies', 'foldAscii'].includes(name)
+    ? text : ({ asciiXml: ascii, mixedXml: mixed, wideXml: wide, entryName: ascii })[name] ?? bytes;
+  if (['base64', 'latin1', 'escaped', 'asciiXml', 'mixedXml', 'wideXml', 'entryName', 'foldAscii'].includes(name)) return () => {
     const s = fn(arg);
+    if (verify) {
+      let h = 0;
+      for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+      return h;
+    }
     return s.length + s.charCodeAt(s.length - 2);
   };
   return () => fn(arg);
@@ -108,9 +118,11 @@ function measure(fn) {
   }
 }
 
-const js = names.map(jsFunction);
-const expected = js.map(fn => fn());
-const runners = new Map([['Node', order => order.map(i => [i, ...measure(js[i])])]]);
+// Fold all UTF-16 units before timing. Inside the timed loop, consume only a
+// sample so that hashing a large result cannot dominate the operation itself.
+const js = names.map(name => jsFunction(name));
+const expected = names.map(name => jsFunction(name, true)());
+const runners = new Map([['Node', order => order.map(i => [i, expected[i], measure(js[i])[1]])]]);
 for (const [dir, tag] of [[previous, 'Before '], [here, '']]) {
   if (!dir) continue;
   const binary = readFileSync(join(dir, 'bench.wasm'));
@@ -118,7 +130,8 @@ for (const [dir, tag] of [[previous, 'Before '], [here, '']]) {
   console.log(tag + 'Wasm bytes', binary.length);
   runners.set(tag + 'Rust', order => run(join(dir, 'native' + suffix), order.map(String))
     .split(/\r?\n/).map(row => row.split(' ').map(Number)));
-  runners.set(tag + 'Wasm', order => order.map(i => [i, ...measure(() => instance.exports.run(i))]));
+  runners.set(tag + 'Wasm', order => order.map(i =>
+    [i, instance.exports.run(i + 100), measure(() => instance.exports.run(i))[1]]));
 }
 const labels = [...runners.keys()];
 const samples = Object.fromEntries(indices.map(i =>
