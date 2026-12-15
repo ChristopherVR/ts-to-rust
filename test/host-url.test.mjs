@@ -285,6 +285,54 @@ for (const name of ['located', 'notFile']) console.log(name + ': ' + app[name]()
   assert.equal(rust.stdout, node.stdout);
 });
 
+test('import.meta.resolve selects finite specifiers at runtime and evaluates each operand once', async t => {
+  const space = workspace(t);
+  space.write('package.json', JSON.stringify({ type: 'module', imports: { '#asset': './assets/a b.txt' } }));
+  space.write('entry.ts', `
+    type Choice = 'fs' | '#asset' | './a b.txt?x=1#part' | 'https://example.org/x/../y';
+    const { resolve: lookup } = import.meta;
+    let count = 0;
+    function select(value: Choice): Choice { count++; return value; }
+    function fixed(): 'node:path' { count++; return 'node:path'; }
+    function check(path: Choice): string { return import.meta.resolve(select(path)); }
+    function alias(path: Choice): string { return lookup(path); }
+    function maybe(flag: boolean): string {
+      const find = import.meta['resolve'];
+      return find(flag ? select('fs') : '#asset');
+    }
+    function fail(): 'fs' | '#asset' { count++; throw new Error('stop'); }
+    export function run(): string {
+      const values = [check('fs'), check('#asset'), check('./a b.txt?x=1#part'), check('https://example.org/x/../y'),
+        alias('fs'), alias('#asset'), maybe(false), maybe(true), lookup(fixed())];
+      try { values.push(import.meta.resolve(fail())); } catch (e) { values.push(e instanceof Error ? e.message : 'bad'); }
+      return values.join('|') + '|' + count;
+    }
+  `);
+  space.write('run.mjs', "import { run } from './entry.ts'; console.log('run: ' + run());");
+  const node = spawnSync(process.execPath, ['run.mjs'], { cwd: space.root, encoding: 'utf8' });
+  assert.equal(node.status, 0, node.stderr);
+  assert.match(node.stdout, /node:fs.*a%20b\.txt.*https:\/\/example\.org\/y.*node:path\|stop\|7/u);
+  const compiled = space.compile();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  const rust = runRust(space.read('generated.rs'), dependencies(space), ['run'], space.root);
+  assert.equal(rust.status, 0, rust.stderr);
+  assert.equal(rust.stdout, node.stdout);
+});
+
+test('import.meta.resolve checks every finite alternative and rejects unbounded inputs', t => {
+  const space = workspace(t);
+  for (const [type, reason] of [
+    ["'fs' | 'no-such-resolver-package'", /ERR_MODULE_NOT_FOUND/u],
+    ["'node:path' | './bad%2Fname'", /ERR_INVALID_MODULE_SPECIFIER/u],
+    ['string', /needs one constant string/u],
+  ]) {
+    space.write('entry.ts', `export function find(name: ${type}): string { return import.meta.resolve(name); }`);
+    const compiled = space.compile();
+    assert.notEqual(compiled.status, 0);
+    assert.match(compiled.stderr, reason);
+  }
+});
+
 test('import.meta.resolve uses the source package, import conditions and nearest installation without loading targets', async t => {
   const space = workspace(t);
   space.write('package.json', JSON.stringify({
@@ -301,9 +349,9 @@ test('import.meta.resolve uses the source package, import conditions and nearest
     }));
     space.write(pkg + version + '.mjs', 'throw new Error("resolution must not load this file");');
   }
-  space.write('sub/nested.ts', `export function nested(): string {
+  space.write('sub/nested.ts', `export function nested(name: '@demo/lib' | '@demo/lib/asset'): string {
     const { resolve: find } = import.meta;
-    return find('@demo/lib');
+    return find(name);
   }`);
   space.write('entry.ts', `import { nested } from './sub/nested.ts';
     const find = import.meta.resolve;
@@ -311,7 +359,8 @@ test('import.meta.resolve uses the source package, import conditions and nearest
     export function located(): string {
       const name = '@demo/lib';
       return [(find)(name), import.meta['resolve'](name + '/asset'),
-        import.meta.resolve('#asset'), import.meta.resolve('#dep'), import.meta.resolve('demo/self'), nested(), typeof find, typeof (import.meta.resolve), shadow(name)].join('|');
+        import.meta.resolve('#asset'), import.meta.resolve('#dep'), import.meta.resolve('demo/self'),
+        nested('@demo/lib'), nested('@demo/lib/asset'), typeof find, typeof (import.meta.resolve), shadow(name)].join('|');
     }`);
   const config = JSON.parse(space.read('tsconfig.json'));
   Object.assign(config.compilerOptions, { allowImportingTsExtensions: true, noEmit: true });

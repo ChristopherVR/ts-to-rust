@@ -18304,16 +18304,16 @@ var relativePath = /^\.\.?\//u;
 var resolveScript = `
   import { readFileSync } from 'node:fs';
   const requests = JSON.parse(readFileSync(0, 'utf8'));
-  const results = requests.map(([specifier, parent]) => {
+  const results = requests.map(([specifiers, parent]) => specifiers.map(specifier => {
     try { return { url: import.meta.resolve(specifier, parent) }; }
     catch (error) { return { error: error.code || error.name }; }
-  });
+  }));
   process.stdout.write(JSON.stringify(results));
 `;
 function resolveSpecifiers(requests, fail3) {
   if (!requests.length) return;
   const result = spawnSync(process.execPath, ["--experimental-import-meta-resolve", "--input-type=module", "--eval", resolveScript], {
-    input: JSON.stringify(requests.map(({ specifier, node }) => [specifier, pathToFileURL3(node.getSourceFile().fileName).href])),
+    input: JSON.stringify(requests.map(({ specifiers, node }) => [specifiers, pathToFileURL3(node.getSourceFile().fileName).href])),
     encoding: "utf8",
     windowsHide: true,
     maxBuffer: 64 * 1024 * 1024
@@ -18322,10 +18322,25 @@ function resolveSpecifiers(requests, fail3) {
     fail3(requests[0].node, "cannot run the Node ESM resolver: " + (result.error?.message ?? result.stderr.trim()));
   }
   const results = JSON.parse(result.stdout);
-  for (const [i, { node, edits }] of requests.entries()) {
-    const { url, error } = results[i];
-    if (error) fail3(node, "import.meta.resolve would throw for this specifier (" + error + ")");
-    edits.push({ start: node.getStart(), end: node.end, text: "(" + JSON.stringify(url) + ")" });
+  for (const [index, { node, specifiers, constant, edits }] of requests.entries()) {
+    const urls = results[index].map(({ url, error }, i) => {
+      if (error) fail3(node, "import.meta.resolve would throw for this specifier (" + error + "): " + JSON.stringify(specifiers[i]));
+      return JSON.stringify(url);
+    });
+    if (constant) {
+      edits.push({ start: node.getStart(), end: node.end, text: "(" + urls[0] + ")" });
+      continue;
+    }
+    const branches = specifiers.slice(0, -1).map((specifier, i) => "if (_path === " + JSON.stringify(specifier) + ") return " + urls[i] + "; ");
+    const file = node.getSourceFile();
+    let name = "__tsr_resolve" + index;
+    while (file.text.includes(name)) name += "_";
+    edits.push({ start: node.expression.getStart(), end: node.expression.end, text: name });
+    edits.push({
+      start: file.end,
+      end: file.end,
+      text: "\nfunction " + name + "(_path: string): string { " + branches.join("") + "return " + urls.at(-1) + "; }\n"
+    });
   }
 }
 function resolverBinding(statement) {
@@ -18426,9 +18441,13 @@ function linkConstantImports(program, host, fail3) {
           return;
         }
         if (typescript_default.isCallExpression(node) && isResolver(node.expression)) {
-          const specifier = node.arguments.length === 1 && literal(node.arguments[0]);
-          if (typeof specifier !== "string") fail3(node, "import.meta.resolve needs one constant string");
-          requests.push({ node, specifier, edits });
+          const arg = node.arguments.length === 1 && node.arguments[0];
+          const specifier = arg && literal(arg);
+          const constant = typeof specifier === "string";
+          const specifiers = constant ? [specifier] : arg && !typescript_default.isSpreadElement(arg) && importChoices(checker, arg);
+          if (!specifiers?.length) fail3(node, "import.meta.resolve needs one constant string or a finite union of string literals");
+          requests.push({ node, specifiers, constant, edits });
+          if (!constant) scan(arg);
           return;
         }
         if (typescript_default.isCallExpression(node) && node.expression.kind === K6.ImportKeyword && node.arguments.length === 1) {
@@ -19075,7 +19094,7 @@ function checkModuleSyntax(module, fail3, dynamicImport, asyncModule) {
       let parent = node.parent;
       while (typescript_default.isParenthesizedExpression(parent)) parent = parent.parent;
       const field = importMetaField(parent);
-      if (field === "resolve") fail3(node, "import.meta.resolve must be called directly with a constant string");
+      if (field === "resolve") fail3(node, "import.meta.resolve needs a direct call with a constant string or finite string union");
       if (!typescript_default.isTypeOfExpression(parent) && !field) {
         fail3(node, "import.meta is unsupported here: use url, dirname, filename or a direct resolve call");
       }
