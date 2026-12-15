@@ -455,6 +455,23 @@ export function createHost(ctx) {
     return interfaceAt(node.expression.expression) === 'Crypto' ? strip(node.arguments[0]) : undefined;
   }
 
+  // Buffer views carry shared storage. A plain Uint8Array destination
+  // instead needs a mutable local or parameter in the caller.
+  function bufferCopyTarget(node, windows) {
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)
+        || node.expression.name.text !== 'copy' || !node.arguments.length
+        || interfaceAt(node.expression.expression) !== 'Buffer') return undefined;
+    let target = strip(node.arguments[0]);
+    if (interfaceAt(target) === 'Buffer') return undefined;
+    while (ts.isCallExpression(target) && !target.questionDotToken && ts.isPropertyAccessExpression(target.expression)
+        && !target.expression.questionDotToken && target.expression.name.text === 'subarray'
+        && libraryDeclared(checker.getSymbolAtLocation(target.expression.name))) {
+      windows?.unshift(target);
+      target = strip(target.expression.expression);
+    }
+    return target;
+  }
+
   // A literal label's encoding for a decoder the front end configures at compile time: one of
   // the UTF encodings, or { single } (its index among ENCODINGS). Fails for a label Node.js
   // rejects or decodes with ICU.
@@ -1746,6 +1763,29 @@ export function createHost(ctx) {
     if (method === 'join' && args.length <= 1) {
       return host('buffer.join', [buffer, optional(args[0], 'text', textLiteral(','))], 'text');
     }
+    if (method === 'copy' && args.length >= 1 && args.length <= 4) {
+      const { bind, bound, result } = bufferArguments(locals);
+      const source = bind(buffer);
+      const windows = [];
+      const bytes = bufferCopyTarget(node, windows);
+      let target;
+      if (bytes) {
+        const local = ctx.changeableLocal(bytes, 'Buffer.copy', locals)?.local;
+        if (local?.type !== 'typed<u8>' || local.reassignable || local.cell) {
+          fail(bytes, 'Buffer.copy needs a Buffer or a stable writable Uint8Array local or parameter');
+        }
+        target = { kind: 'variable', name: local.name };
+        for (const window of windows) {
+          const bounds = window.arguments;
+          if (bounds.length > 2 || bounds.some(ts.isSpreadElement)) fail(window, 'subarray takes up to two bounds');
+          target = { kind: 'bytesubarray', input: target, args: [bind(start(bounds[0])), bind(end(bounds[1]))] };
+        }
+      } else target = bind(lower(args[0], locals, type, 'the destination Buffer'));
+      // Offsets may read or mutate the destination. Take the mutable
+      // borrow only once every argument has run.
+      const inputs = [source, target, bind(start(args[1])), bind(start(args[2])), bound(args[3])];
+      return result('f64', host(bytes ? 'buffer.copyToBytes' : 'buffer.copy', inputs, 'f64').ir);
+    }
     if (method === 'copyWithin' && args.length >= 2 && args.length <= 3) {
       return host('buffer.copyWithin', [buffer, start(args[0]), start(args[1]), end(args[2])], type);
     }
@@ -2420,5 +2460,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

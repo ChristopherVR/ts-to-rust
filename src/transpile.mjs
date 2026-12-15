@@ -465,7 +465,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     readShared: (value, node) => readShared(value, node),
     consumeShared: value => consumeShared(value),
     rawBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
-    byteLengthIr, numericTyped,
+    byteLengthIr, numericTyped, changeableLocal,
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
     staticDecoder: node => staticDecoder(node),
@@ -13085,7 +13085,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         found.push(stripParens(operand.expression));
       }
     }
-    const typed = typedMutation(node);
+    const typed = typedMutation(node) ?? host.bufferCopyTarget(node);
     if (typed && ts.isIdentifier(typed)) found.push(typed);
     const view = viewWrite(node);
     if (view) found.push(viewBacking(view) ?? view);
@@ -15208,6 +15208,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // reads it (except those that fill their argument).
     if (ts.isCallExpression(parent) && parent.arguments.includes(child)) {
       const position = parent.arguments.indexOf(child);
+      if (position === 0 && host.bufferCopyTarget(parent)) return 'write';
       const declaration = checker.getResolvedSignature(parent)?.declaration;
       if (declaration && isDefaultLibrary(declaration.getSourceFile())) {
         const name = ts.isPropertyAccessExpression(parent.expression) ? parent.expression.name.text : '';
@@ -15634,7 +15635,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             mark(paramIndex(implementation, node.expression.expression));
           }
           if (changesMap(node)) mark(paramIndex(implementation, changedMap(node)));
-          const typed = typedMutation(node);
+          const typed = typedMutation(node) ?? host.bufferCopyTarget(node);
           if (typed) mark(paramIndex(implementation, typed));
           const view = viewWrite(node);
           if (view) mark(paramIndex(implementation, viewBacking(view) ?? view));

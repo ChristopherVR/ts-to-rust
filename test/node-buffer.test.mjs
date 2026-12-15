@@ -116,6 +116,100 @@ test('Buffer swaps validate the entire view before changing any bytes', async t 
   `);
 });
 
+test('Buffer.copy handles overlap, clips to both views and returns the actual byte count', async t => {
+  await matchesNode(t, `
+    import { Buffer as B } from 'node:buffer';
+    export function run(): string {
+      const value = B.from('ABCDEFGHIJ');
+      const left = value.slice(1, 7);
+      const right = value.subarray(3, 9);
+      const a = left.copy(right, 0, 0, 10);
+      const one = value.toString();
+      const b = right.copy(left, 1, 2);
+      const two = value.toString();
+      const c = value.copy(value, 2, 0, 8);
+      const out = B.alloc(10, 95);
+      const d = left.copy(out.slice(2, 6));
+      right.copy(out, 7, 3, 22);
+      return [one, two, value.toString(), out.toString(), [a,b,c,d,left.copy(out, 20),
+        left.copy(out, 0, 4, 3), value.copy(B.alloc(0)), B.alloc(0).copy(value)].join(',')].join('/');
+    }
+  `);
+});
+
+test('Buffer.copy to owned and borrowed Uint8Arrays mutates the caller and respects argument order', async t => {
+  await matchesNode(t, `
+    let trace = '';
+    function view(b: Buffer): Buffer { trace += 'b'; return b.slice(1); }
+    function write(target: Uint8Array, source: Buffer): number { return source.copy(target, 1, 2, 7); }
+    function mark(b: Buffer, n: number): number { trace += n; b[1] = 49 + n; return n; }
+    export function run(): string {
+      const b = Buffer.from('ABCDE');
+      const bytes = Uint8Array.of(0, 1, 2, 3, 4);
+      const n = view(b).copy(bytes, mark(b, 1), mark(b, 0), mark(b, 3));
+      const first = bytes.join(',');
+      const m = write(bytes, b);
+      const plain = new Uint8Array(2);
+      b.copy(plain);
+      const target = Buffer.from('xyz');
+      try { view(b).copy(view(target), mark(b, -1), mark(b, 0), mark(b, 4)); } catch { trace += '!'; }
+      return [trace, String(n), first, String(m), bytes.join(','), plain.join(','), target.toString()].join('/');
+    }
+  `);
+});
+
+test('Buffer.copy borrows named and inline Uint8Array windows after evaluating all bounds', async t => {
+  await matchesNode(t, `
+    let trace = '';
+    function index(n: number): number { trace += String(n); return n; }
+    function mark(data: Uint8Array): number { data[0] = 97; trace += 'm'; return 1; }
+    function nested(bytes: Uint8Array): number {
+      return Buffer.from('ABCD').copy(bytes.subarray(index(1), index(-1)).subarray(index(1)), mark(bytes));
+    }
+    export function run(): string {
+      const plain = new Uint8Array(7);
+      const n = nested(plain);
+      const other = new Uint8Array(5);
+      const part = other.subarray(1, 4);
+      const m = Buffer.from('1234').copy(part, 0, 1);
+      return [trace, String(n), plain.join(','), String(m), other.join(',')].join('/');
+    }
+  `);
+});
+
+test('Buffer.copy rejects unsupported targets instead of silently writing to a temporary copy', t => {
+  const space = workspace(t);
+  for (const [target, reason] of [
+    ['new Uint16Array(2)', /TS2345/u],
+    ['holder.items', /Buffer.copy needs a Buffer or a stable writable Uint8Array/u],
+  ]) {
+    space.write('entry.ts', `export function run(): number {
+      const holder = { items: new Uint8Array(2) };
+      return Buffer.alloc(3).copy(${target});
+    }`);
+    const result = space.compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, reason);
+  }
+});
+
+test('Buffer.copy normalizes fractional and non-finite offsets and checks all bounds before writing', async t => {
+  await matchesNode(t, `
+    function check(t?: number, s?: number, e?: number): string {
+      const source = Buffer.from('abcdefg').slice(1, -1);
+      const target = Buffer.alloc(4, 95);
+      try { return String(source.copy(target, t, s, e)) + ':' + target.toString(); }
+      catch (err) { return (err instanceof Error ? err.name + '/' + err.message : 'bad') + ':' + target.toString(); }
+    }
+    export function run(): string {
+      return [check(), check(2.1, 1.8, 3.4), check(-0.1), check(0, -1.1), check(0, 0, -1),
+        check(9,6,-1), check(2,5), check(1,0,10), check(NaN, Infinity), check(Infinity),
+        check(0,0,Infinity), check(-Infinity,0,NaN), check(2 ** 53), check(0,2 ** 53),
+        check(0,0,2 ** 53), check(-1,9,-1), check(0,0,-0.01)].join('|');
+    }
+  `);
+});
+
 test('Buffer.write counts encoded bytes, honors every overload and writes into the selected view', async t => {
   await matchesNode(t, `
     import { Buffer as B } from 'node:buffer';

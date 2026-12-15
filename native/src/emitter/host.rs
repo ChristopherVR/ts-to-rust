@@ -20,6 +20,8 @@ enum Param {
     Text,
     /// Bytes, borrowed as `&[u8]`.
     Bytes,
+    /// A Uint8Array local or changed parameter, borrowed as `&mut [u8]`.
+    MutableBytes,
     /// A DataView's visible window, borrowed as `&[u8]`.
     DataView,
     /// The native-endian bytes of the visible numeric typed array elements.
@@ -2034,6 +2036,36 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "buffer.copy",
+        NODE_BUFFER,
+        "copy",
+        None,
+        [
+            Value(buffer),
+            Value(buffer),
+            Number,
+            Number,
+            Value(optional_number)
+        ],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "buffer.copyToBytes",
+        NODE_BUFFER,
+        "copy_to_bytes",
+        None,
+        [
+            Value(buffer),
+            Param::MutableBytes,
+            Number,
+            Number,
+            Value(optional_number)
+        ],
+        Returns::Type(number),
+        true
+    ),
+    op!(
         "buffer.copyWithin",
         NODE_BUFFER,
         "copy_within",
@@ -3370,6 +3402,30 @@ impl Emitter<'_> {
             Param::Bytes => self
                 .expression(arg, scope)?
                 .expect(Scalar::Bytes, "host byte argument"),
+            Param::MutableBytes => {
+                if let Expr::ByteSubarray { input, args } = arg {
+                    // The frontend holds both bounds before the call, so
+                    // neither can conflict with this mutable borrow.
+                    let target = self.host_argument(param, input, scope)?;
+                    let args = self.numeric_arguments(args, scope)?;
+                    let [start, end] = args.as_slice() else {
+                        return invalid("expected two bounds for a mutable byte window");
+                    };
+                    self.require_helpers(&["subarray_mut", "text_window", "text_integer"]);
+                    let helper = self.text_module();
+                    return Ok(format!(
+                        "self::{helper}::subarray_mut({target}, {start}, {end})"
+                    ));
+                }
+                let Expr::Variable { name } = arg else {
+                    return invalid("a mutable byte argument requires a local");
+                };
+                let (emitted, ty) = self.mutable_sequence(name, scope, "host byte argument")?;
+                if ty.typed() != Some(Typed::U8) {
+                    return invalid("a mutable byte argument requires a Uint8Array");
+                }
+                Ok(format!("&mut {emitted}[..]"))
+            }
             Param::DataView => self
                 .expression(arg, scope)?
                 .expect(Scalar::DataView, "host DataView argument"),

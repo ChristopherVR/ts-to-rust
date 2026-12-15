@@ -3,6 +3,7 @@
 // what compiled code supports, so anything else is a type error.
 
 interface Buffer extends Uint8Array<ArrayBuffer> {
+  copy(target: Uint8Array, targetStart?: number, sourceStart?: number, sourceEnd?: number): number;
   write(text: string, offset?: number, length?: number, encoding?: string): number;
   write(text: string, encoding?: string): number;
   write(text: string, offset: number, encoding?: string): number;

@@ -517,6 +517,92 @@ pub mod __tsr_host_node_buffer {
         }))
     }
 
+    fn copy_index(value: f64) -> f64 {
+        if value.is_finite() {
+            value.floor()
+        } else {
+            0.0
+        }
+    }
+
+    fn copy_range(
+        source: &View,
+        capacity: usize,
+        target_start: f64,
+        source_start: f64,
+        source_end: Option<f64>,
+    ) -> Result<(usize, ::core::ops::Range<usize>), Error> {
+        // Buffer.copy floors fractions and maps non-finite arguments to zero.
+        // Even an empty copy validates all three positions in order.
+        let len = source.end - source.start;
+        let to = copy_index(target_start);
+        if to < 0.0 {
+            return Err(range_error("targetStart", to, ">= 0"));
+        }
+        let from = view_bound("sourceStart", copy_index(source_start), len)?;
+        let end = source_end.map_or(len as f64, copy_index);
+        if end < 0.0 {
+            return Err(range_error("sourceEnd", end, ">= 0"));
+        }
+        let to = (to as usize).min(capacity);
+        let count = (end as usize)
+            .min(len)
+            .saturating_sub(from)
+            .min(capacity - to);
+        let start = source.start + from;
+        Ok((to, start..start + count))
+    }
+
+    pub fn copy_to_bytes(
+        source: Buffer,
+        target: &mut [u8],
+        target_start: f64,
+        source_start: f64,
+        source_end: Option<f64>,
+    ) -> Result<f64, Error> {
+        let (to, range) = copy_range(
+            &source.0,
+            target.len(),
+            target_start,
+            source_start,
+            source_end,
+        )?;
+        let count = range.len();
+        target[to..to + count].copy_from_slice(&data(&source.0)[range]);
+        Ok(count as f64)
+    }
+
+    pub fn copy(
+        source: Buffer,
+        target: Buffer,
+        target_start: f64,
+        source_start: f64,
+        source_end: Option<f64>,
+    ) -> Result<f64, Error> {
+        let (src, dst) = (&source.0, &target.0);
+        let (to, range) = copy_range(
+            src,
+            dst.end - dst.start,
+            target_start,
+            source_start,
+            source_end,
+        )?;
+        let count = range.len();
+        let start = dst.start + to;
+        // Overlapping views need a single memmove. Otherwise lock in the same
+        // address order as compare_views so opposite copies cannot deadlock.
+        if Arc::ptr_eq(&src.data, &dst.data) {
+            data(src).copy_within(range, start);
+        } else if Arc::as_ptr(&src.data) < Arc::as_ptr(&dst.data) {
+            let bytes = data(src);
+            data(dst)[start..start + count].copy_from_slice(&bytes[range]);
+        } else {
+            let mut bytes = data(dst);
+            bytes[start..start + count].copy_from_slice(&data(src)[range]);
+        }
+        Ok(count as f64)
+    }
+
     pub fn copy_within(buffer: Buffer, to: f64, start: f64, end: f64) -> Buffer {
         let view = &buffer.0;
         let to = relative(view, to);

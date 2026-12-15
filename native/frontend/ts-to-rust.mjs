@@ -5537,6 +5537,16 @@ function createHost(ctx) {
     if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression) || node.expression.name.text !== "getRandomValues" || node.arguments.length !== 1) return void 0;
     return interfaceAt(node.expression.expression) === "Crypto" ? strip3(node.arguments[0]) : void 0;
   }
+  function bufferCopyTarget(node, windows) {
+    if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression) || node.expression.name.text !== "copy" || !node.arguments.length || interfaceAt(node.expression.expression) !== "Buffer") return void 0;
+    let target = strip3(node.arguments[0]);
+    if (interfaceAt(target) === "Buffer") return void 0;
+    while (typescript_default.isCallExpression(target) && !target.questionDotToken && typescript_default.isPropertyAccessExpression(target.expression) && !target.expression.questionDotToken && target.expression.name.text === "subarray" && libraryDeclared(checker.getSymbolAtLocation(target.expression.name))) {
+      windows?.unshift(target);
+      target = strip3(target.expression.expression);
+    }
+    return target;
+  }
   function literalEncoding(node, label) {
     const encoding = encodingOfLabel(label);
     if (!encoding || encoding === "replacement") fail3(node, `TextDecoder: the "${label}" encoding is not supported (a RangeError)`);
@@ -6725,6 +6735,27 @@ function createHost(ctx) {
     if (method === "join" && args.length <= 1) {
       return host("buffer.join", [buffer, optional(args[0], "text", textLiteral(","))], "text");
     }
+    if (method === "copy" && args.length >= 1 && args.length <= 4) {
+      const { bind, bound, result } = bufferArguments(locals);
+      const source = bind(buffer);
+      const windows = [];
+      const bytes = bufferCopyTarget(node, windows);
+      let target;
+      if (bytes) {
+        const local = ctx.changeableLocal(bytes, "Buffer.copy", locals)?.local;
+        if (local?.type !== "typed<u8>" || local.reassignable || local.cell) {
+          fail3(bytes, "Buffer.copy needs a Buffer or a stable writable Uint8Array local or parameter");
+        }
+        target = { kind: "variable", name: local.name };
+        for (const window of windows) {
+          const bounds = window.arguments;
+          if (bounds.length > 2 || bounds.some(typescript_default.isSpreadElement)) fail3(window, "subarray takes up to two bounds");
+          target = { kind: "bytesubarray", input: target, args: [bind(start(bounds[0])), bind(end(bounds[1]))] };
+        }
+      } else target = bind(lower(args[0], locals, type, "the destination Buffer"));
+      const inputs = [source, target, bind(start(args[1])), bind(start(args[2])), bound(args[3])];
+      return result("f64", host(bytes ? "buffer.copyToBytes" : "buffer.copy", inputs, "f64").ir);
+    }
     if (method === "copyWithin" && args.length >= 2 && args.length <= 3) {
       return host("buffer.copyWithin", [buffer, start(args[0]), start(args[1]), end(args[2])], type);
     }
@@ -7371,7 +7402,7 @@ function createHost(ctx) {
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()) || isDefaultLibrary(decl.getSourceFile()));
   };
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, bufferUpdate, numericWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
 
 // src/infer.mjs
@@ -28627,6 +28658,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     rawBytes: (value) => isRawBufferMember(value.type) ? { type: "typed<u8>", ir: rawBufferBytes(value.ir) } : value,
     byteLengthIr,
     numericTyped,
+    changeableLocal,
     coerce: (value, target, node) => coerce(value, target, node),
     stripAssertions: (node) => stripAssertions(node),
     isPure: (node) => isPure(node),
@@ -39880,7 +39912,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         found.push(stripParens3(operand.expression));
       }
     }
-    const typed = typedMutation(node);
+    const typed = typedMutation(node) ?? host.bufferCopyTarget(node);
     if (typed && typescript_default.isIdentifier(typed)) found.push(typed);
     const view = viewWrite(node);
     if (view) found.push(viewBacking(view) ?? view);
@@ -41733,6 +41765,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (typescript_default.isCallExpression(parent) && parent.arguments.includes(child)) {
       const position = parent.arguments.indexOf(child);
+      if (position === 0 && host.bufferCopyTarget(parent)) return "write";
       const declaration = checker.getResolvedSignature(parent)?.declaration;
       if (declaration && isDefaultLibrary(declaration.getSourceFile())) {
         const name = typescript_default.isPropertyAccessExpression(parent.expression) ? parent.expression.name.text : "";
@@ -42112,7 +42145,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             mark(paramIndex(implementation, node.expression.expression));
           }
           if (changesMap(node)) mark(paramIndex(implementation, changedMap(node)));
-          const typed = typedMutation(node);
+          const typed = typedMutation(node) ?? host.bufferCopyTarget(node);
           if (typed) mark(paramIndex(implementation, typed));
           const view = viewWrite(node);
           if (view) mark(paramIndex(implementation, viewBacking(view) ?? view));
