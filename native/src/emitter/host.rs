@@ -174,6 +174,10 @@ fn texts() -> Scalar {
     Scalar::array(Scalar::Text).expect("an array of strings")
 }
 
+fn text_rows() -> Scalar {
+    Scalar::array(texts()).expect("an array of string arrays")
+}
+
 fn promised_dynamic() -> Scalar {
     Scalar::promise(Scalar::dynamic()).expect("a promise of a dynamic value")
 }
@@ -973,6 +977,24 @@ const OPS: &[Op] = &[
         [Value(optional_text)],
         Returns::Type(search_params),
         false
+    ),
+    op!(
+        "params.copy",
+        URL,
+        "params_copy",
+        None,
+        [Value(search_params)],
+        Returns::Type(search_params),
+        false
+    ),
+    op!(
+        "params.rows",
+        URL,
+        "params_rows",
+        None,
+        [Value(text_rows)],
+        Returns::Type(search_params),
+        true
     ),
     op!(
         "params.of",

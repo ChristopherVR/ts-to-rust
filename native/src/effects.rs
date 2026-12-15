@@ -786,8 +786,12 @@ impl<'a> Effects<'a> {
                 input,
                 callback,
                 initial,
-                ..
+                op,
             } => {
+                if *op == crate::ir::CallbackOp::FromIterator {
+                    self.fatal = true;
+                    self.throws = true;
+                }
                 self.expression(input);
                 if let Some(initial) = initial {
                     self.expression(initial);

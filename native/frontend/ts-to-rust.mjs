@@ -5694,38 +5694,56 @@ function createHost(ctx) {
     if (args.length < 1 || args.length > 2 || args.some(typescript_default.isSpreadElement)) fail3(node, "URL takes an input and an optional base");
     return host(op, [urlText(args[0], locals, "the URL"), urlBase(args[1], locals)], type);
   }
+  let paramCount = 0;
   function newSearchParams(node, locals) {
     const args = node.arguments ?? [];
     if (args.length > 1 || args.some(typescript_default.isSpreadElement)) fail3(node, "URLSearchParams takes one initializer");
-    if (!args.length) return host("params.new", [{ kind: "undefined", type: "optionaltext" }], "host<urlsearchparams>");
+    if (!args.length || ctx.isUndefined(strip3(args[0]))) {
+      return host("params.new", [{ kind: "undefined", type: "optionaltext" }], "host<urlsearchparams>");
+    }
     const init = strip3(args[0]);
-    const names = [];
-    const values = [];
-    const text = (part, what) => lower(part, locals, "text", what);
+    const bindings = [];
+    const hold = (part, what) => {
+      const value = lower(part, locals, "text", what);
+      if (value.kind === "textliteral") return value;
+      const name = "__tsr_param" + paramCount++;
+      bindings.push({ kind: "bind", name, value });
+      return { kind: "variable", name };
+    };
+    const pairs = [];
     if (typescript_default.isObjectLiteralExpression(init)) {
+      const properties2 = /* @__PURE__ */ Object.create(null);
       for (const property2 of init.properties) {
-        if (!typescript_default.isPropertyAssignment(property2) || !(typescript_default.isIdentifier(property2.name) || typescript_default.isStringLiteral(property2.name))) {
-          fail3(property2, "URLSearchParams: only plain named properties are supported");
+        const shorthand = typescript_default.isShorthandPropertyAssignment(property2);
+        if (!typescript_default.isPropertyAssignment(property2) && !shorthand) fail3(property2, "URLSearchParams needs plain string properties");
+        const computed = typescript_default.isComputedPropertyName(property2.name);
+        const key = computed ? strip3(property2.name.expression) : property2.name;
+        if (!(typescript_default.isStringLiteralLike(key) || typescript_default.isNumericLiteral(key) || !computed && typescript_default.isIdentifier(key))) {
+          fail3(key, "URLSearchParams needs literal property names");
         }
-        names.push({ kind: "textliteral", units: Array.from(property2.name.text, (char) => char.charCodeAt(0)) });
-        values.push(text(property2.initializer, "a parameter value"));
+        const value = hold(shorthand ? property2 : property2.initializer, "a parameter value");
+        if (computed || shorthand || key.text !== "__proto__") properties2[key.text] = value;
       }
-    } else if (typescript_default.isArrayLiteralExpression(init)) {
+      const entries = new Map(Object.entries(properties2).map(([key, value]) => [key.toWellFormed(), value]));
+      for (const [key, value] of entries) pairs.push([textLiteral(key), value]);
+    } else if (typescript_default.isArrayLiteralExpression(init) && init.elements.every((pair) => {
+      const literal = strip3(pair);
+      return typescript_default.isArrayLiteralExpression(literal) && literal.elements.length === 2 && !literal.elements.some(typescript_default.isSpreadElement);
+    })) {
       for (const pair of init.elements) {
-        const literal = strip3(pair);
-        if (!typescript_default.isArrayLiteralExpression(literal) || literal.elements.length !== 2 || literal.elements.some(typescript_default.isSpreadElement)) {
-          fail3(pair, "URLSearchParams pairs must be array literals of a name and a value");
-        }
-        names.push(text(literal.elements[0], "a parameter name"));
-        values.push(text(literal.elements[1], "a parameter value"));
+        const [name, value] = strip3(pair).elements;
+        pairs.push([hold(name, "a parameter name"), hold(value, "a parameter value")]);
       }
     } else {
-      const value = ctx.expression(init, locals);
-      if (value.type !== "text" && value.type !== "optionaltext") fail3(init, `URLSearchParams takes a string, got ${value.type}`);
+      const value = ctx.readShared(ctx.expression(init, locals), init);
+      if (value.type === "host<urlsearchparams>") return host("params.copy", [value.ir], value.type);
+      if (value.type === "array<array<text>>") return host("params.rows", [value.ir], "host<urlsearchparams>");
+      if (value.type !== "text" && value.type !== "optionaltext") fail3(init, `unsupported URLSearchParams initializer: ${value.type}`);
       return host("params.new", [ctx.coerce(value, "optionaltext", init)], "host<urlsearchparams>");
     }
-    const list = (items) => ({ kind: "arrayliteral", type: "array<text>", items });
-    return host("params.of", [list(names), list(values)], "host<urlsearchparams>");
+    const list = (index) => ({ kind: "arrayliteral", type: "array<text>", items: pairs.map((pair) => pair[index]) });
+    const result = host("params.of", [list(0), list(1)], "host<urlsearchparams>");
+    return { type: result.type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result.ir) };
   }
   function urlCall(node, owner, method, receiver, locals) {
     const args = node.arguments;
@@ -5774,31 +5792,54 @@ function createHost(ctx) {
         fail3(node, `URLSearchParams.prototype.${method} is not supported by the host layer`);
     }
   }
+  let urlAssignment = 0;
   function assignment2(node, locals) {
-    if (!typescript_default.isBinaryExpression(node) || !typescript_default.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return void 0;
-    if (isProcess(node.left.expression) && node.left.name.text === "exitCode") {
+    if (!typescript_default.isBinaryExpression(node) || node.left.questionDotToken) return void 0;
+    const dot = typescript_default.isPropertyAccessExpression(node.left);
+    if (!dot && !typescript_default.isElementAccessExpression(node.left)) return void 0;
+    if (dot && isProcess(node.left.expression) && node.left.name.text === "exitCode") {
       if (node.operatorToken.kind !== K3.EqualsToken) fail3(node, "only = assigns process.exitCode");
-      const right = strip3(node.right);
-      if (typescript_default.isIdentifier(right) && right.text === "undefined") {
+      const right2 = strip3(node.right);
+      if (typescript_default.isIdentifier(right2) && right2.text === "undefined") {
         return [{ kind: "expr", value: host("process.setExitCode", [{ kind: "undefined", type: "optionalnumber" }], "void").ir }];
       }
-      const value2 = ctx.expression(right, locals);
-      if (value2.type !== "f64" && value2.type !== "optionalnumber") fail3(node.right, "process.exitCode is set to a number or undefined");
-      return [{ kind: "expr", value: host("process.setExitCode", [ctx.coerce(value2, "optionalnumber", node.right)], "void").ir }];
+      const value = ctx.expression(right2, locals);
+      if (value.type !== "f64" && value.type !== "optionalnumber") fail3(node.right, "process.exitCode is set to a number or undefined");
+      return [{ kind: "expr", value: host("process.setExitCode", [ctx.coerce(value, "optionalnumber", node.right)], "void").ir }];
     }
-    if (ctx.browser) {
+    if (dot && ctx.browser) {
       const set = canvas.assignment(node, locals);
       if (set) return set;
     }
     const owner = interfaceAt(node.left.expression);
     if (owner !== "URL" && owner !== "URLSearchParams") return void 0;
-    const name = node.left.name.text;
+    const key = dot ? node.left.name : strip3(node.left.argumentExpression);
+    if (!dot && !typescript_default.isStringLiteralLike(key)) fail3(key, "URL assignment needs a literal component");
+    const name = key.text;
     const index = URL_COMPONENTS.indexOf(name);
     if (owner !== "URL" || index < 0 || name === "origin") fail3(node.left, `${owner}.${name} cannot be set in compiled code`);
-    if (node.operatorToken.kind !== K3.EqualsToken) fail3(node, `only = assigns a URL's ${name}`);
     const receiver = lower(node.left.expression, locals, "host<url>", "the URL");
-    const value = lower(node.right, locals, "text", `the ${name}`);
-    return [{ kind: "expr", value: host(index === 0 ? "url.setHref" : "url.set", [bits(index), receiver, value], "void").ir }];
+    const read = (target2) => host("url.get", [bits(index), target2], "text").ir;
+    const write = (target2, value) => ({
+      kind: "expr",
+      value: host(index === 0 ? "url.setHref" : "url.set", [bits(index), target2, value], "void").ir
+    });
+    const right = () => lower(node.right, locals, "text", `the ${name}`);
+    const op = node.operatorToken.kind;
+    if (op === K3.EqualsToken) return [write(receiver, right())];
+    if (op === K3.QuestionQuestionEqualsToken) return [{ kind: "expr", value: read(receiver) }];
+    const target = { kind: "variable", name: "__tsr_url" + urlAssignment++ };
+    const hold = { kind: "let", name: target.name, type: "host<url>", mutable: false, value: receiver };
+    if (op === K3.PlusEqualsToken) {
+      const suffix = ctx.toText(ctx.expression(node.right, locals), node.right);
+      return [hold, write(target, { kind: "textconcat", left: read(target), right: suffix })];
+    }
+    if (op === K3.AmpersandAmpersandEqualsToken || op === K3.BarBarEqualsToken) {
+      const present = { kind: "truthy", value: read(target) };
+      const test = op === K3.BarBarEqualsToken ? { kind: "unary", op: "!", value: present } : present;
+      return [hold, { kind: "if", test, yes: [write(target, right())] }];
+    }
+    fail3(node, `unsupported assignment to URL.${name}`);
   }
   function nodeCall(node, { module, name }, locals) {
     const args = node.arguments;
@@ -26353,7 +26394,8 @@ var ITERATORS = /* @__PURE__ */ new Set([
   "ArrayIterator",
   "MapIterator",
   "SetIterator",
-  "StringIterator"
+  "StringIterator",
+  "URLSearchParamsIterator"
 ]);
 var ASYNC_ITERATORS = /* @__PURE__ */ new Set([
   "AsyncGenerator",
@@ -26475,7 +26517,8 @@ function createGeneratorLowering(ctx) {
     const awaited = inner ? { type: inner, ir: { kind: "await", value: value.ir, fresh: true } } : { type: value.type, ir: { kind: "await", value: ctx.owned(value, node.expression).ir, fresh: true } };
     return ctx.coerce(awaited, result, node.expression);
   }
-  function stringIteratorInput(value) {
+  function iterableInput(value) {
+    if (value.type === "host<urlsearchparams>") return paramsIterator(value);
     return value.type === "text" ? { type: "array<text>", ir: { kind: "textop", op: "codepoints", input: value.ir, args: [] } } : value;
   }
   function asyncCompletion(parts) {
@@ -26484,7 +26527,7 @@ function createGeneratorLowering(ctx) {
     if (value) return value === "void" || ctx.definedOf(value) ? value : ctx.optionalOf(value);
   }
   function asyncIterable(value, node) {
-    value = stringIteratorInput(value);
+    value = iterableInput(value);
     const parts = generatorParts(value.type);
     if (parts?.async) return value;
     const element = ctx.elementOf(value.type) ?? parts?.yields;
@@ -26552,7 +26595,7 @@ function createGeneratorLowering(ctx) {
   }
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    let input = stringIteratorInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
+    let input = iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
     const source = async && ctx.asyncClassIterator(input, node.expression, true);
     if (source) input = source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator;
     const awaited = (type) => async && promisedOf(type ?? "") || type;
@@ -27134,11 +27177,24 @@ function createGeneratorLowering(ctx) {
     const input = ctx.expression(receiverNode, locals);
     return { type, ir: { kind: "genentries", input: input.ir, entry } };
   }
+  function paramsIterator(input, method = "entries") {
+    const entry = method === "entries" ? "array<text>" : "text";
+    const ir = { kind: "genentries", input: input.ir, entry };
+    if (method !== "entries") ir.part = method;
+    return { type: generatorType({ yields: entry }), ir };
+  }
   function collectionIterator(node, locals) {
     const callee = node.expression;
+    if (typescript_default.isElementAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken && !node.arguments.length) {
+      const key = ctx.stripParens(callee.argumentExpression);
+      if (typescript_default.isPropertyAccessExpression(key) && key.name.text === "iterator" && typescript_default.isIdentifier(key.expression) && key.expression.text === "Symbol" && libraryDeclared(checker.getSymbolAtLocation(key.expression)) && ctx.valueType(ctx.typeAt(callee.expression)) === "host<urlsearchparams>") {
+        return paramsIterator(ctx.expression(callee.expression, locals));
+      }
+    }
     if (!typescript_default.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length || !["keys", "values", "entries"].includes(callee.name.text)) return void 0;
     const method = callee.name.text;
     const receiver = ctx.valueType(ctx.typeAt(callee.expression));
+    if (receiver === "host<urlsearchparams>") return paramsIterator(ctx.expression(callee.expression, locals), method);
     if (method === "entries") return entries(node, locals);
     let array;
     if (ctx.collectionType(callee.expression)) {
@@ -27259,6 +27315,7 @@ function createGeneratorLowering(ctx) {
     resultOf,
     resolvedResult,
     containsIterator,
+    paramsIterator,
     checkSuspendedLoop
   };
 }
@@ -29331,6 +29388,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     readShared: (value, node) => readShared(value, node),
     consumeShared: (value) => consumeShared(value),
     rawBytes: (value) => isRawBufferMember(value.type) ? { type: "typed<u8>", ir: rawBufferBytes(value.ir) } : value,
+    toText: (value, node) => toText(value, node),
     byteLengthIr,
     numericTyped,
     numericUnionElements,
@@ -36211,8 +36269,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     return { kind: "arrayliteral", type, items };
   }
-  function collectionType(node) {
+  function collectionType(node, iteration = false) {
     const value = valueType(typeAt(node));
+    if (iteration && value === "host<urlsearchparams>") return value;
     const type = sharedCollectionOf(value)?.sharedCollection ?? value;
     return keyOf(type) ? type : void 0;
   }
@@ -36302,6 +36361,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const iterator = classIterator(expression(node, locals), node);
       return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: "gendrain", input: iterator.ir } };
     }
+    if (type === "host<urlsearchparams>") {
+      const input = generators.paramsIterator(expression(node, locals));
+      return { type: arrayOf(yieldedOf(input.type)), ir: { kind: "gendrain", input: input.ir } };
+    }
     if (yieldedOf(type)) {
       const input = expression(node, locals);
       if (!yieldedOf(input.type)) fail2(node, "expected an iterator");
@@ -36375,7 +36438,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const sourceNode = stripParens3(node.arguments[0]);
         const collectionCall = typescript_default.isCallExpression(sourceNode) && typescript_default.isPropertyAccessExpression(sourceNode.expression) && ["keys", "values"].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
-        if (classOf(sourceType) || yieldedOf(sourceType)) fail2(node.arguments[0], "Array.from of an iterator with a mapping function is unsupported");
+        const type2 = valueType(checker.getTypeAtLocation(node));
+        if (!elementOf(type2)) fail2(node, "unsupported result type: " + typeName(checker.getTypeAtLocation(node)));
+        if (classOf(sourceType) || yieldedOf(sourceType) || sourceType === "host<urlsearchparams>") {
+          const input = expression(sourceNode, locals);
+          const iterator = input.type === "host<urlsearchparams>" ? generators.paramsIterator(input) : classIterator(input, sourceNode) ?? input;
+          const element2 = yieldedOf(iterator.type);
+          if (!element2) fail2(sourceNode, "Array.from needs a synchronous iterator");
+          const callback2 = lowerCallback(node.arguments[1], locals, { element: element2, result: elementOf(type2), owner: "from" });
+          return { type: type2, ir: { kind: "arraycallback", op: "fromiterator", input: iterator.ir, callback: callback2 } };
+        }
         const part2 = iterableArray(node.arguments[0], locals);
         if (!elementOf(sourceType) && sourceType !== "text") {
           let root2 = stripParens3(node.arguments[0]);
@@ -36390,8 +36462,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             typescript_default.forEachChild(child, scan);
           })(node.arguments[1]);
         }
-        const type2 = valueType(checker.getTypeAtLocation(node));
-        if (!elementOf(type2)) fail2(node, "unsupported result type: " + typeName(checker.getTypeAtLocation(node)));
         const element = elementOf(part2.type);
         if (!element) fail2(node.arguments[0], "Array.from needs an iterable of supported values");
         const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type2), owner: "from" });
@@ -36554,46 +36624,48 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function mapLoop(node, locals, result) {
     let source2 = stripParens3(node.expression);
     let part = "entries";
-    if (typescript_default.isCallExpression(source2) && typescript_default.isPropertyAccessExpression(source2.expression) && !q(source2.expression) && !q(source2) && !source2.arguments.length && ["keys", "values", "entries"].includes(source2.expression.name.text) && collectionType(source2.expression.expression)) {
+    if (typescript_default.isCallExpression(source2) && typescript_default.isPropertyAccessExpression(source2.expression) && !q(source2.expression) && !q(source2) && !source2.arguments.length && ["keys", "values", "entries"].includes(source2.expression.name.text) && collectionType(source2.expression.expression, true)) {
       part = source2.expression.name.text;
       source2 = stripParens3(source2.expression.expression);
     }
-    const type = collectionType(source2);
+    const type = collectionType(source2, true);
     if (!type) return void 0;
+    const params = type === "host<urlsearchparams>";
+    if (params && part === "entries" && typescript_default.isVariableDeclarationList(node.initializer) && typescript_default.isIdentifier(node.initializer.declarations[0].name)) return void 0;
     if (setOf(type)) {
       if (part === "entries" && source2 !== stripParens3(node.expression)) return void 0;
       part = "keys";
     }
     const list = node.initializer;
     if (!typescript_default.isVariableDeclarationList(list) || list.declarations.length !== 1 || list.declarations[0].type || (list.flags & typescript_default.NodeFlags.BlockScoped) !== typescript_default.NodeFlags.Const) {
-      fail2(list, "for...of over a Map or Set requires one const binding");
+      fail2(list, params ? "for...of over URLSearchParams requires one const binding" : "for...of over a Map or Set requires one const binding");
     }
     const binding = list.declarations[0].name;
     const names = [];
     if (part === "entries") {
       if (!typescript_default.isArrayBindingPattern(binding) || binding.elements.length > 2) {
-        fail2(binding, "for...of over a Map needs [key, value] destructuring");
+        fail2(binding, params ? "URLSearchParams entries need [key, value] destructuring" : "for...of over a Map needs [key, value] destructuring");
       }
       binding.elements.forEach((element) => {
         if (typescript_default.isOmittedExpression(element)) return names.push(void 0);
         if (element.dotDotDotToken || element.initializer || element.propertyName || !typescript_default.isIdentifier(element.name)) {
-          fail2(element, "Map entry bindings must be plain names");
+          fail2(element, params ? "URLSearchParams entry bindings must be plain names" : "Map entry bindings must be plain names");
         }
         names.push(element.name);
       });
     } else {
-      if (!typescript_default.isIdentifier(binding)) fail2(binding, "for...of over Map keys or values, or a Set, needs one name");
+      if (!typescript_default.isIdentifier(binding)) fail2(binding, params ? "URLSearchParams keys and values need one name" : "for...of over Map keys or values, or a Set, needs one name");
       names.push(part === "keys" ? binding : void 0, part === "values" ? binding : void 0);
     }
     const input = expression(source2, locals);
     const bodyScope = new Map(locals);
-    const types = [keyOf(type), mapOf(type)?.[1]];
+    const types = params ? ["text", "text"] : [keyOf(type), mapOf(type)?.[1]];
     const [key, value] = [0, 1].map((index) => {
       if (!names[index]) return void 0;
-      loopBorrowed.add(checker.getSymbolAtLocation(names[index]));
-      return bindLocal(names[index], { type: types[index], mutable: false, loopBorrow: true }, bodyScope).name;
+      if (!params) loopBorrowed.add(checker.getSymbolAtLocation(names[index]));
+      return bindLocal(names[index], { type: types[index], mutable: false, loopBorrow: !params }, bodyScope).name;
     });
-    const iterated = typescript_default.isIdentifier(source2) && checker.getSymbolAtLocation(source2);
+    const iterated = !params && typescript_default.isIdentifier(source2) && checker.getSymbolAtLocation(source2);
     if (iterated) iterating.add(iterated);
     try {
       const statements = typescript_default.isBlock(node.statement) ? node.statement.statements : [node.statement];
@@ -36609,13 +36681,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function mapForEach(call, locals) {
     const receiver = call.expression.expression;
-    const type = collectionType(receiver);
+    const type = collectionType(receiver, true);
     if (call.arguments.length !== 1) fail2(call, "forEach takes one callback (no thisArg)");
     const fnNode = stripParens3(call.arguments[0]);
     if (setOf(type) && isFunctionValue2(fnNode) && fnNode.parameters.length > 1) {
       fail2(fnNode.parameters[1], "Set.forEach passes each value twice; use one parameter");
     }
     const input = expression(receiver, locals);
+    if (type === "host<urlsearchparams>") {
+      const callback = lowerCallback(call.arguments[0], locals, {
+        element: "text",
+        index: "text",
+        result: "optionalnumber",
+        void: true,
+        owner: "URLSearchParams"
+      });
+      return [{ kind: "foreach", input: input.ir, callback }];
+    }
     const iterated = typescript_default.isIdentifier(stripParens3(receiver)) && checker.getSymbolAtLocation(stripParens3(receiver));
     if (iterated) iterating.add(iterated);
     try {
@@ -36959,7 +37041,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     source: source2
   }) {
     fnNode = stripParens3(fnNode);
-    const roles = reduce ? ["accumulator", "element", "index"] : owner === "Set" ? ["element"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
+    const roles = reduce ? ["accumulator", "element", "index"] : owner === "Set" ? ["element"] : owner === "URLSearchParams" ? ["element", "index", "other"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
     const supplied = reduce ? 4 : owner === "sort" || owner === "from" || skipElement ? 2 : 3;
@@ -37138,14 +37220,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         })(fnNode.body);
         return;
       }
-      const type = role === "accumulator" ? result : role === "index" ? indexType : element;
+      const type = role === "accumulator" ? result : role === "index" ? indexType : owner === "URLSearchParams" && role === "other" ? "host<urlsearchparams>" : element;
       const paramType = checker.getTypeAtLocation(param.name);
       const paramStatic = valueType(paramType);
       const declared = type === DYN && (paramType.flags & typescript_default.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic)) ? DYN : paramStatic;
       const borrows = declared === "bytes" && type === "typed<u8>" || declared === "dataview" && type === "typed<view>";
       if (declared !== type && !borrows) fail2(param, `callback parameter has type ${declared ?? "unsupported"}, expected ${type}`);
       const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true }, scope);
-      if (owner !== "array" && owner !== "sort" && role !== "accumulator") loopBorrowed.add(checker.getSymbolAtLocation(param.name));
+      if (owner !== "array" && owner !== "sort" && owner !== "URLSearchParams" && role !== "accumulator") loopBorrowed.add(checker.getSymbolAtLocation(param.name));
       callback[role] = binding.name;
     });
     const savedTruthy = truthyReturn, savedSpread = spreadReturn;
@@ -41772,7 +41854,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isCallExpression(update)) {
       const call = expression(update, locals);
       if (call.ir.kind === "foreach") return [call.ir];
-      if (!call.selectedCall && !call.patternCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pushmany", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain") {
+      if (!call.selectedCall && !call.patternCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "arraycallback" && call.ir.op === "fromiterator") && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pushmany", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain") {
         fail2(update, "only calls to module functions can be statements");
       }
       if (call.type === "never") return [{ kind: "expr", value: { kind: "diverge", value: call.ir, type: "void" } }];
@@ -42529,7 +42611,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const fallback = fallbackCall(call, locals, true);
       if (fallback) return [fallback.statement];
-      if (typescript_default.isCallExpression(call) && typescript_default.isPropertyAccessExpression(call.expression) && call.expression.name.text === "forEach" && !q(call.expression) && !q(call) && collectionType(call.expression.expression)) {
+      if (typescript_default.isCallExpression(call) && typescript_default.isPropertyAccessExpression(call.expression) && call.expression.name.text === "forEach" && !q(call.expression) && !q(call) && collectionType(call.expression.expression, true)) {
         return mapForEach(call, locals);
       }
       if (typescript_default.isCallExpression(call) && typescript_default.isPropertyAccessExpression(call.expression) && call.expression.name.text === "forEach") {
@@ -42595,6 +42677,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       let input = expression(iteratedNode, locals);
+      if (input.type === "host<urlsearchparams>") input = generators.paramsIterator(input);
       const source2 = node.awaitModifier && asyncClassIterator(input, node.expression);
       const methods = source2?.methods;
       input = source2?.iterator ?? classIterator(input, node.expression) ?? input;

@@ -638,40 +638,60 @@ export function createHost(ctx) {
     return host(op, [urlText(args[0], locals, 'the URL'), urlBase(args[1], locals)], type);
   }
 
-  // `new URLSearchParams(init?)` of a string, or of an object literal or an array literal of
-  // name and value pairs.
+  let paramCount = 0;
   function newSearchParams(node, locals) {
     const args = node.arguments ?? [];
     if (args.length > 1 || args.some(ts.isSpreadElement)) fail(node, 'URLSearchParams takes one initializer');
-    if (!args.length) return host('params.new', [{ kind: 'undefined', type: 'optionaltext' }], 'host<urlsearchparams>');
+    if (!args.length || ctx.isUndefined(strip(args[0]))) {
+      return host('params.new', [{ kind: 'undefined', type: 'optionaltext' }], 'host<urlsearchparams>');
+    }
     const init = strip(args[0]);
-    const names = [];
-    const values = [];
-    const text = (part, what) => lower(part, locals, 'text', what);
+    // Evaluate key/value pairs in source order before separating names from
+    // values or enumerating a record's integer keys ahead of its other keys.
+    const bindings = [];
+    const hold = (part, what) => {
+      const value = lower(part, locals, 'text', what);
+      if (value.kind === 'textliteral') return value;
+      const name = '__tsr_param' + paramCount++;
+      bindings.push({ kind: 'bind', name, value });
+      return { kind: 'variable', name };
+    };
+    const pairs = [];
     if (ts.isObjectLiteralExpression(init)) {
+      const properties = Object.create(null);
       for (const property of init.properties) {
-        if (!ts.isPropertyAssignment(property) || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
-          fail(property, 'URLSearchParams: only plain named properties are supported');
+        const shorthand = ts.isShorthandPropertyAssignment(property);
+        if (!ts.isPropertyAssignment(property) && !shorthand) fail(property, 'URLSearchParams needs plain string properties');
+        const computed = ts.isComputedPropertyName(property.name);
+        const key = computed ? strip(property.name.expression) : property.name;
+        if (!(ts.isStringLiteralLike(key) || ts.isNumericLiteral(key) || !computed && ts.isIdentifier(key))) {
+          fail(key, 'URLSearchParams needs literal property names');
         }
-        names.push({ kind: 'textliteral', units: Array.from(property.name.text, char => char.charCodeAt(0)) });
-        values.push(text(property.initializer, 'a parameter value'));
+        const value = hold(shorthand ? property : property.initializer, 'a parameter value');
+        if (computed || shorthand || key.text !== '__proto__') properties[key.text] = value;
       }
-    } else if (ts.isArrayLiteralExpression(init)) {
+      // Node replaces a previous value if two keys become equal on conversion
+      // to Unicode scalar strings. The first key keeps its position.
+      const entries = new Map(Object.entries(properties).map(([key, value]) => [key.toWellFormed(), value]));
+      for (const [key, value] of entries) pairs.push([textLiteral(key), value]);
+    } else if (ts.isArrayLiteralExpression(init) && init.elements.every(pair => {
+      const literal = strip(pair);
+      return ts.isArrayLiteralExpression(literal) && literal.elements.length === 2 && !literal.elements.some(ts.isSpreadElement);
+    })) {
       for (const pair of init.elements) {
-        const literal = strip(pair);
-        if (!ts.isArrayLiteralExpression(literal) || literal.elements.length !== 2 || literal.elements.some(ts.isSpreadElement)) {
-          fail(pair, 'URLSearchParams pairs must be array literals of a name and a value');
-        }
-        names.push(text(literal.elements[0], 'a parameter name'));
-        values.push(text(literal.elements[1], 'a parameter value'));
+        const [name, value] = strip(pair).elements;
+        pairs.push([hold(name, 'a parameter name'), hold(value, 'a parameter value')]);
       }
     } else {
-      const value = ctx.expression(init, locals);
-      if (value.type !== 'text' && value.type !== 'optionaltext') fail(init, `URLSearchParams takes a string, got ${value.type}`);
+      const value = ctx.readShared(ctx.expression(init, locals), init);
+      if (value.type === 'host<urlsearchparams>') return host('params.copy', [value.ir], value.type);
+      if (value.type === 'array<array<text>>') return host('params.rows', [value.ir], 'host<urlsearchparams>');
+      if (value.type !== 'text' && value.type !== 'optionaltext') fail(init, `unsupported URLSearchParams initializer: ${value.type}`);
       return host('params.new', [ctx.coerce(value, 'optionaltext', init)], 'host<urlsearchparams>');
     }
-    const list = items => ({ kind: 'arrayliteral', type: 'array<text>', items });
-    return host('params.of', [list(names), list(values)], 'host<urlsearchparams>');
+    const list = index => ({ kind: 'arrayliteral', type: 'array<text>', items: pairs.map(pair => pair[index]) });
+    const result = host('params.of', [list(0), list(1)], 'host<urlsearchparams>');
+    return { type: result.type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result.ir) };
   }
 
   // A method call on a URL or its search parameters.
@@ -709,9 +729,12 @@ export function createHost(ctx) {
   }
 
   // `url.href = value` and the other setters, as a statement.
+  let urlAssignment = 0;
   function assignment(node, locals) {
-    if (!ts.isBinaryExpression(node) || !ts.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return undefined;
-    if (isProcess(node.left.expression) && node.left.name.text === 'exitCode') {
+    if (!ts.isBinaryExpression(node) || node.left.questionDotToken) return undefined;
+    const dot = ts.isPropertyAccessExpression(node.left);
+    if (!dot && !ts.isElementAccessExpression(node.left)) return undefined;
+    if (dot && isProcess(node.left.expression) && node.left.name.text === 'exitCode') {
       if (node.operatorToken.kind !== K.EqualsToken) fail(node, 'only = assigns process.exitCode');
       const right = strip(node.right);
       if (ts.isIdentifier(right) && right.text === 'undefined') {
@@ -721,19 +744,38 @@ export function createHost(ctx) {
       if (value.type !== 'f64' && value.type !== 'optionalnumber') fail(node.right, 'process.exitCode is set to a number or undefined');
       return [{ kind: 'expr', value: host('process.setExitCode', [ctx.coerce(value, 'optionalnumber', node.right)], 'void').ir }];
     }
-    if (ctx.browser) {
+    if (dot && ctx.browser) {
       const set = canvas.assignment(node, locals);
       if (set) return set;
     }
     const owner = interfaceAt(node.left.expression);
     if (owner !== 'URL' && owner !== 'URLSearchParams') return undefined;
-    const name = node.left.name.text;
+    const key = dot ? node.left.name : strip(node.left.argumentExpression);
+    if (!dot && !ts.isStringLiteralLike(key)) fail(key, 'URL assignment needs a literal component');
+    const name = key.text;
     const index = URL_COMPONENTS.indexOf(name);
     if (owner !== 'URL' || index < 0 || name === 'origin') fail(node.left, `${owner}.${name} cannot be set in compiled code`);
-    if (node.operatorToken.kind !== K.EqualsToken) fail(node, `only = assigns a URL's ${name}`);
     const receiver = lower(node.left.expression, locals, 'host<url>', 'the URL');
-    const value = lower(node.right, locals, 'text', `the ${name}`);
-    return [{ kind: 'expr', value: host(index === 0 ? 'url.setHref' : 'url.set', [bits(index), receiver, value], 'void').ir }];
+    const read = target => host('url.get', [bits(index), target], 'text').ir;
+    const write = (target, value) => ({ kind: 'expr',
+      value: host(index === 0 ? 'url.setHref' : 'url.set', [bits(index), target, value], 'void').ir });
+    const right = () => lower(node.right, locals, 'text', `the ${name}`);
+    const op = node.operatorToken.kind;
+    if (op === K.EqualsToken) return [write(receiver, right())];
+    // Components always read as strings, including when empty.
+    if (op === K.QuestionQuestionEqualsToken) return [{ kind: 'expr', value: read(receiver) }];
+    const target = { kind: 'variable', name: '__tsr_url' + urlAssignment++ };
+    const hold = { kind: 'let', name: target.name, type: 'host<url>', mutable: false, value: receiver };
+    if (op === K.PlusEqualsToken) {
+      const suffix = ctx.toText(ctx.expression(node.right, locals), node.right);
+      return [hold, write(target, { kind: 'textconcat', left: read(target), right: suffix })];
+    }
+    if (op === K.AmpersandAmpersandEqualsToken || op === K.BarBarEqualsToken) {
+      const present = { kind: 'truthy', value: read(target) };
+      const test = op === K.BarBarEqualsToken ? { kind: 'unary', op: '!', value: present } : present;
+      return [hold, { kind: 'if', test, yes: [write(target, right())] }];
+    }
+    fail(node, `unsupported assignment to URL.${name}`);
   }
 
   // `readFileSync(...)` and the other functions of `node:fs` and `node:fs/promises`.

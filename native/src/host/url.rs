@@ -73,6 +73,20 @@ pub mod __tsr_host_url {
 
     impl Eq for SearchParams {}
 
+    impl SearchParams {
+        // Each step reads the current list. Release the lock before running
+        // user code, which may change the parameters or replace the URL query.
+        pub fn entries(self) -> impl Iterator<Item = (Vec<u16>, Vec<u16>, Self)> {
+            let mut index = 0;
+            ::std::iter::from_fn(move || {
+                let state = lock(&self.0);
+                let (name, value) = state.list.get(index)?;
+                index += 1;
+                Some((units(name), units(value), self.clone()))
+            })
+        }
+    }
+
     fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
         state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1403,26 +1417,43 @@ pub mod __tsr_host_url {
         SearchParams(url.0)
     }
 
+    fn standalone(list: Vec<(String, String)>) -> SearchParams {
+        SearchParams(Arc::new(Mutex::new(State {
+            url: None,
+            list,
+        })))
+    }
+
     /// `new URLSearchParams(init?)` of a string (a leading `?` is skipped).
     pub fn params(init: Option<Vec<u16>>) -> SearchParams {
         let init = init.map(|init| scalar(&init)).unwrap_or_default();
-        let input = init.strip_prefix('?').unwrap_or(&init);
-        SearchParams(Arc::new(Mutex::new(State {
-            url: None,
-            list: parse_form(input),
-        })))
+        standalone(parse_form(init.strip_prefix('?').unwrap_or(&init)))
+    }
+
+    /// Copy the list without keeping a link to the original URL.
+    pub fn params_copy(source: SearchParams) -> SearchParams {
+        standalone(lock(&source.0).list.clone())
+    }
+
+    /// A stored sequence may have rows of any length.
+    pub fn params_rows(rows: Vec<Vec<Vec<u16>>>) -> Result<SearchParams, Error> {
+        let mut list = Vec::with_capacity(rows.len());
+        for row in rows {
+            let [name, value] = row.as_slice() else {
+                return Err(type_error("Each query pair must be an iterable [name, value] tuple"));
+            };
+            list.push((scalar(name), scalar(value)));
+        }
+        Ok(standalone(list))
     }
 
     /// `new URLSearchParams(pairs)` of names and values (in order).
     pub fn params_of(names: Vec<Vec<u16>>, values: Vec<Vec<u16>>) -> SearchParams {
-        SearchParams(Arc::new(Mutex::new(State {
-            url: None,
-            list: names
+        standalone(names
                 .iter()
                 .zip(&values)
                 .map(|(name, value)| (scalar(name), scalar(value)))
-                .collect(),
-        })))
+                .collect())
     }
 
     /// `params.size`.

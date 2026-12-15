@@ -351,6 +351,7 @@ pub(crate) enum UnionOp {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CallbackOp {
     Map,
+    FromIterator,
     DynMap,
     Filter,
     Some,
@@ -376,7 +377,7 @@ pub(crate) struct Callback {
     /// The element's index, as a number.
     #[serde(default)]
     pub index: Option<String>,
-    /// The second element a `sort` comparator compares the first with.
+    /// The second element in a sort comparator or the URLSearchParams owner in forEach.
     #[serde(default)]
     pub other: Option<String>,
     #[serde(rename = "type")]
@@ -1913,11 +1914,12 @@ pub(crate) enum Expr {
         ret: Option<Box<Expr>>,
         throw: Option<Box<Expr>>,
     },
-    /// `entries()` of an array, Map or Set as an iterator over (copied) `[key, value]` tuple
-    /// records of type `entry` (`[index, element]`, `[key, value]`, `[value, value]`).
+    /// Copied entries of an array, Map or Set, or a live URLSearchParams
+    /// iterator (optionally projecting just the keys or values).
     GenEntries {
         input: Box<Expr>,
         entry: Scalar,
+        part: Option<String>,
     },
     /// An owned function value (`func<..>`) made from a closure (which owns copies of what it
     /// captures; locals it shares with its function are cells) or a module function.
@@ -2125,8 +2127,8 @@ pub(crate) enum Stmt {
         value: Expr,
     },
     /// `for (const [key, value] of map)`, `for (const key of map.keys())`,
-    /// `for (const value of map.values())` and `for (const value of set)`. Unnamed parts are
-    /// not bound. The body cannot change `input`.
+    /// `for (const value of map.values())` and `for (const value of set)`.
+    /// URLSearchParams uses the same key/value bindings with a live cursor.
     ForOfMap {
         #[serde(default)]
         key: Option<String>,

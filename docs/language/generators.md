@@ -57,8 +57,10 @@ For `IterableIterator<T, TReturn, TNext>`, `next()` can take one optional or def
 ## Other uses of iterators
 
 - `[...iterator]`, `Array.from(iterator)` and `new Set(iterator)` run the iterator to its end (they ignore what it returns).
+- `Array.from(iterator, mapper)` calls the mapper with each yielded value and its zero-based index before requesting the next value. A throwing mapper closes the iterator, including a generator's `finally` blocks. An error thrown by `next()` propagates without calling `return()`.
 - An `Iterable<T>` parameter accepts generators, arrays (an iterator over a copy of the elements, see below), and objects with a `[Symbol.iterator]()` method.
 - `map.keys().next()`, `map.values().next()` and `set.values().next()` read the first entry (the eviction idiom `cache.delete(cache.keys().next().value!)`).
+- [`URLSearchParams`](host-apis.md#urls-url-urlsearchparams-and-nodeurl) iterators read the current list by position. An alias advances the same iterator. Even after `next()` reports `done`, appending another pair can make a later `next()` return a value, as in Node.js 24.
 - `array.values()`, `array.keys()`, `map.keys()`, `map.values()` and `set.values()` as iterator objects (`const it = map.keys()`), and `entries()` of arrays, Maps and Sets (`[index, element]`, `[key, value]` and `[value, value]` tuples), iterate a copy of the values taken when they are made, exact only while nothing can change the collection (JavaScript's iterators see changes made while they are alive): the collection must be a local the function never changes, or module data.
 - `for (const [index, item] of array.entries())`, `for (const index of array.keys())` and `for (const item of array.values())` iterate arrays with their indices.
 - A collection iterator has no `return()` method. If a `for...of` or `for await` loop breaks, using that same iterator again starts at the next element. A `for await` loop that encounters a rejected promise also leaves later elements available.

@@ -49,6 +49,11 @@ declare var URL: {
 
 interface URLSearchParams {
   readonly size: number;
+  [Symbol.iterator](): IterableIterator<[string, string]>;
+  entries(): IterableIterator<[string, string]>;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<string>;
+  forEach(callback: (value: string, key: string, parent: URLSearchParams) => void, thisArg?: unknown): void;
   append(name: string, value: string): void;
   delete(name: string, value?: string): void;
   get(name: string): string | null;

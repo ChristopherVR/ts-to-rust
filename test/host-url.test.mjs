@@ -194,6 +194,199 @@ export function initializers(): string {
   await matchesNode(t, source);
 });
 
+test('URLSearchParams copies, query pairs and records preserve order and validate rows', async t => {
+  await matchesNode(t, `
+let trace = '';
+function mark(value: string): string { trace += value; return value; }
+export function copy(): string {
+  const u = new URL('https://host/?a=x+y&a=%2B&=empty&b=');
+  const original = u.searchParams;
+  const copy = new URLSearchParams(original);
+  u.search = 'z=1';
+  copy.append('a', 'third');
+  return [String(original === copy), copy.toString(), u.href, new URLSearchParams(undefined).toString()].join('|');
+}
+export function pairs(): string {
+  trace = '';
+  const p = new URLSearchParams([[mark('a'), mark('1')], [mark('a'), mark('2')], [mark('b'), mark('3')]]);
+  const rows: string[][] = [['p', '1'], ['p', '2'], ['', ' ']];
+  const q = new URLSearchParams(rows);
+  rows.push(['x', '3']);
+  return trace + '|' + p.toString() + '|' + q.toString() + '|' + new URLSearchParams([...rows, ['end', '!']]).toString();
+}
+export function record(): string {
+  trace = '';
+  const plain = 'hello world';
+  const p = new URLSearchParams({ z: mark('z'), 10: mark('a'), plain, '2': mark('b'), '01': mark('c'),
+    '😀': mark('d'), ['x y']: mark('e'), '\\ud800': mark('f'), '\\ud801': mark('g') });
+  return trace + '|' + p.toString();
+}
+function parse(rows: string[][]): string {
+  try { return new URLSearchParams(rows).toString(); }
+  catch (e) { return e instanceof TypeError ? 'TypeError ' + e.message : 'other'; }
+}
+export function invalid(): string {
+  return [parse([]), parse([[]]), parse([['k', 'v'], ['short']]), parse([['a', 'b', 'c']])].join('|');
+}
+`);
+});
+
+test('URLSearchParams iteration follows live edits and keeps each current pair stable', async t => {
+  await matchesNode(t, `
+/// <reference lib="dom.iterable" />
+let calls = 0;
+function once(p: URLSearchParams): URLSearchParams { calls++; return p; }
+export function loops(): string {
+  const u = new URL('https://example.org/?a=1&b=2&a=3&c=4');
+  const p = u.searchParams;
+  const seen: string[] = [];
+  for (const [name, value] of once(p)) {
+    if (name === 'a') {
+      p.delete('b');
+      if (value === '1') p.append('z', '💡');
+    }
+    seen.push(name + value);
+  }
+  for (const key of p.keys()) {
+    if (key === 'c') continue;
+    seen.push(key);
+  }
+  for (const value of p.values()) {
+    seen.push(value);
+    if (value === '1') u.search = '?new=X&next=Y&last=Z';
+  }
+  for (const [, value] of p.entries()) {
+    if (value === 'Z') break;
+    seen.push(value);
+  }
+  for (const [key] of new URLSearchParams('')) seen.push(key);
+  return calls + '|' + seen.join(',') + '|' + u.href;
+}
+export function callbacks(): string {
+  const url = new URL('https://example.org/?k=0&k=1&a=2');
+  const p = url.searchParams;
+  let trace = '';
+  once(p).forEach((value, key, self) => {
+    trace += key + value + (self === p);
+    if (value === '0') { self.append('end', 'x'); return; }
+    if (value === '1') url.search = '?a=5&b=6&c=7&d=8';
+    trace += ':' + value;
+  });
+  let count = 0;
+  p.forEach(() => { count++; });
+  p.forEach(function(value) { trace += arguments.length + value; });
+  try {
+    p.forEach((value, key) => {
+      if (key === 'c') throw new Error(value);
+      trace += key;
+    });
+  } catch (e) { trace += String(e); }
+  return calls + '|' + trace + '|' + count;
+}
+`);
+});
+
+test('stored URLSearchParams iterators resume after break, exhaustion and query replacement', async t => {
+  await matchesNode(t, `
+/// <reference lib="dom.iterable" />
+export function cursors(): string {
+  const url = new URL('https://host/?a=1&a=2&b=3');
+  const params = url.searchParams;
+  const keys = params.keys();
+  const alias = keys;
+  const pairs = params.entries();
+  const first = keys.next();
+  const seen: string[] = [];
+  if (!first.done) seen.push(first.value);
+  for (const pair of pairs) {
+    seen.push(pair[0] + pair[1]);
+    break;
+  }
+  url.search = 'x=4&y=5&z=6';
+  seen.push([...alias].join(','), String(keys.next().done));
+  params.append('late', '7');
+  const after = keys.next();
+  if (!after.done) seen.push(after.value);
+  for (const [key, value] of pairs) seen.push(key + value);
+  const values = params.values();
+  params.set('x', 'new');
+  seen.push(Array.from(values).join(','));
+  return seen.join('|');
+}
+export function snapshots(): string {
+  const p = new URLSearchParams('x=1&x=2&y=3');
+  const pairs = [...p];
+  const values = [...p.values()];
+  const keys = Array.from(p.keys());
+  const entries = Array.from(p.entries());
+  p.set('x', 'changed');
+  let out = '';
+  for (const pair of p) out += pair[0] + pair[1];
+  for (const pair of p.entries()) out += pair[1];
+  return [new URLSearchParams(pairs).toString(), new URLSearchParams(entries).toString(),
+    values.join(','), keys.join(','), out].join('|');
+}
+function* forward(params: URLSearchParams): Generator<[string, string]> {
+  yield* params;
+}
+export async function delegated(): Promise<string> {
+  const p = new URLSearchParams('a=1&b=2');
+  const iter = p[Symbol.iterator]();
+  const first = iter.next();
+  let out = first.done ? '' : first.value[1];
+  for (const pair of forward(p)) {
+    out += pair[0];
+    if (pair[0] === 'a') p.append('c', '3');
+  }
+  for await (const [name, value] of p) {
+    out += name + value;
+    if (value === '2') p.set('c', 'new');
+  }
+  return out + '|' + new URLSearchParams([...iter]).toString();
+}
+`);
+});
+
+test('Array.from interleaves each URLSearchParams step with the mapper', async t => {
+  await matchesNode(t, `
+/// <reference lib="dom.iterable" />
+export function live(): string {
+  const p = new URLSearchParams('a=1&b=2');
+  const alias = p;
+  const pairs = Array.from(p, ([key, value], i) => {
+    if (!i) alias.append('c', '3');
+    return key + i + value;
+  });
+  const values = p.values();
+  try {
+    Array.from(values, value => {
+      if (value === '2') throw new Error('stop');
+      return value;
+    });
+  } catch (e) { pairs.push(String(e)); }
+  return pairs.join(',') + '|' + [...values].join(',');
+}
+`);
+});
+
+test('URLSearchParams iteration works with the compiler declarations without DOM', t => {
+  const space = workspace(t);
+  const config = JSON.parse(space.read('tsconfig.json'));
+  config.compilerOptions.lib = ['ES2022'];
+  space.write('tsconfig.json', JSON.stringify(config));
+  space.write('entry.ts', `
+    export function read(): string {
+      const p = new URLSearchParams('a=1&b=2');
+      let s = '';
+      for (const [key, value] of p.entries()) s += key + value;
+      p.forEach((value, key) => { s += value + key; });
+      return s;
+    }
+  `);
+  const result = space.compile();
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('fileURLToPath and pathToFileURL match Node for both variants and the platform', async t => {
   const next = random(23);
   const PIECES = ['/', '\\', 'a', 'C:', 'c:', '%', '#', '?', ' ', '\n', '\t', '..', '.', '😀', 'é', '\\\\', '//', 'srv',
@@ -404,11 +597,48 @@ test('import.meta.resolve uses the source package, import conditions and nearest
   assert.match(denied.stderr, /ERR_PACKAGE_PATH_NOT_EXPORTED/u);
 });
 
+test('URL component updates evaluate the receiver and old value once before the right side', async t => {
+  await matchesNode(t, `
+let trace = '';
+function pick(u: URL): URL { trace += 'get '; return u; }
+function change(u: URL): string {
+  trace += 'rhs ';
+  u.pathname = '/changed';
+  return ' + done';
+}
+function label(s: string): string { trace += s + ' '; return s; }
+export function update(): string {
+  trace = '';
+  const u = new URL('https://example.org/initial');
+  pick(u).pathname += change(u);
+  const p = u.searchParams;
+  u.search ||= label('?first=1');
+  u.search ||= label('skip');
+  u.search += '&next=';
+  u.search += 42;
+  u.hash &&= label('skip');
+  pick(u).hash ??= label('skip');
+  u['hash'] += 'ready';
+  u.hash &&= label('done');
+  u.href += '/more';
+  return trace + '|' + u.href + '|' + p.toString();
+}
+export async function suspend(): Promise<string> {
+  trace = '';
+  const u = new URL('https://example.org/');
+  u['pathname'] = '/start';
+  pick(u).pathname += await Promise.resolve(change(u));
+  return trace + '|' + u.href;
+}
+`);
+});
+
 test('URL forms the layer cannot make exact fail at conversion', async t => {
   const cases = [
     ['const u = new URL("http://h/"); export const x = u.origin;\nexport function f(): void { u.origin = "x"; }', /origin/u],
-    ['export function f(): string { const u = new URL("http://h/"); u.pathname += "x"; return u.href; }', /only = assigns/u],
-    ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }); return n; }', /forEach/u],
+    ['export function f(key: "pathname"): string { const u = new URL("http://h/"); u[key] += "x"; return u.href; }', /URL assignment needs a literal component/u],
+    ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }, p); return n; }', /forEach takes one callback/u],
+    ['export function f(key: string): string { return new URLSearchParams({ [key]: "v" }).toString(); }', /literal property names/u],
     ['export function f(): string { return __dirname; }', /not defined in an ES module/u],
   ];
   for (const [source, message] of cases) {

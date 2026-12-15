@@ -187,6 +187,28 @@ pub mod __tsr_gen {
     /// A generator object: a shared handle, so copies alias one generator.
     pub struct Gen<T, R = (), N = ()>(Arc<Mutex<Inner<T, R, N>>>);
 
+    // Array.from closes the iterator if the mapper throws, preserving the
+    // mapper error even when the iterator's return method also fails.
+    struct MapGuard<F: Fn()> {
+        open: bool,
+        close: F,
+    }
+
+    impl<F: Fn()> MapGuard<F> {
+        fn step<T>(&mut self, step: Result<Option<T>, Error>) -> Option<Result<T, Error>> {
+            self.open = matches!(step, Ok(Some(_)));
+            step.transpose()
+        }
+    }
+
+    impl<F: Fn()> Drop for MapGuard<F> {
+        fn drop(&mut self) {
+            if self.open {
+                (self.close)();
+            }
+        }
+    }
+
     impl<T, R, N> Clone for Gen<T, R, N> {
         fn clone(&self) -> Self {
             Self(self.0.clone())
@@ -304,6 +326,16 @@ pub mod __tsr_gen {
             Ok(items)
         }
 
+        /// The iterator is open only between a successful yield and the
+        /// next step. Neither exhaustion nor a throwing next() calls return().
+        pub fn map_steps(&self) -> impl Iterator<Item = Result<T, Error>> + '_ {
+            let mut guard = MapGuard {
+                open: false,
+                close: || { let _ = self.finish(); },
+            };
+            ::std::iter::from_fn(move || guard.step(self.next()))
+        }
+
         /// This generator as an iterator returning and sent nothing (where an `Iterable<T>`
         /// is expected): an adapter forwarding `next()`, `return()` and `throw()` to it.
         pub fn erased(&self) -> Gen<T> {
@@ -404,9 +436,9 @@ pub mod __tsr_gen {
     }
 
     impl<T: Send + 'static, R: Default + Send + 'static, N: Default + Send + 'static> Gen<T, R, N> {
-        /// An array iterator's values as an iterator typed to return `R` and be sent `N`
-        /// (which it ignores; an async-from-sync iterator over an array in `yield*`).
-        pub fn from_items(items: Vec<T>) -> Self {
+        /// A collection iterator. Poll the source even after a done result:
+        /// a live URLSearchParams iterator can acquire more entries.
+        pub fn from_items(items: impl IntoIterator<Item = T, IntoIter: Send + 'static>) -> Self {
             // Collection iterators have neither return nor throw. Leaving a
             // loop early must leave their remaining elements available.
             let iter = Mutex::new(items.into_iter());

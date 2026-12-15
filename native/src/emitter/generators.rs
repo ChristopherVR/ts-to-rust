@@ -245,7 +245,34 @@ impl Emitter<'_> {
                 };
                 (*ty, made)
             }
-            Expr::GenEntries { input, entry } => {
+            Expr::GenEntries { input, entry, part }
+                if self.expression_type(input, scope)?
+                    == Scalar::host(crate::types::Host::UrlSearchParams) =>
+            {
+                let project = match part.as_deref() {
+                    Some("keys") if *entry == Scalar::Text => "|(key, _, _)| key",
+                    Some("values") if *entry == Scalar::Text => "|(_, value, _)| value",
+                    None if entry.element() == Some(Scalar::Text) => {
+                        "|(key, value, _)| ::std::vec![key, value]"
+                    }
+                    _ => return invalid("invalid URLSearchParams iterator projection"),
+                };
+                let source = self.expression(input, scope)?.rust;
+                (
+                    generator_of(*entry)?,
+                    format!(
+                        "{GEN}::Gen::<{entry}>::from_items(({source}).entries().map({project}))"
+                    ),
+                )
+            }
+            Expr::GenEntries { part: Some(_), .. } => {
+                return invalid("only URLSearchParams supports an iterator projection");
+            }
+            Expr::GenEntries {
+                input,
+                entry,
+                part: None,
+            } => {
                 let ty = self.expression_type(input, scope)?;
                 // A tuple record, or an array of two values of one type.
                 let (types, make): ((Scalar, Scalar), Box<MakeEntry>) =
