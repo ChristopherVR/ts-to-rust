@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.79
+
+- Keep computed namespace calls and their nested dynamic imports reachable (cc058e6)
+
+Built from main commit cc058e6e3e57d19786e38518b59f3cbbc9db6de4.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
