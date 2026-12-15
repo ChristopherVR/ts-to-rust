@@ -2366,25 +2366,15 @@ impl<'m> Emitter<'m> {
                         || ty == Scalar::host(crate::types::Host::UrlSearchParams)
                 } =>
             {
-                let ty = self.expression_type(input, scope)?;
                 if callback.accumulator.is_some() {
                     return invalid("forEach takes no accumulator");
                 }
-                // `map.forEach((value, key) => ...)`; `set.forEach(value => ...)`.
-                let (key, value) = if ty.is_set() {
-                    if callback.index.is_some() {
-                        return invalid("Set.forEach callbacks take the value only");
-                    }
-                    (callback.element.as_ref(), None)
-                } else {
-                    (callback.index.as_ref(), callback.element.as_ref())
-                };
                 let label = self.loop_labels.get();
                 self.loop_labels.set(label + 1);
                 self.map_loop(
                     input,
-                    key,
-                    value,
+                    callback.index.as_ref(),
+                    callback.element.as_ref(),
                     &callback.body,
                     scope,
                     callback.result,
@@ -3138,7 +3128,11 @@ impl<'m> Emitter<'m> {
         let (key_ty, value_ty) = if params {
             (Scalar::Text, Some(Scalar::Text))
         } else if let Some(key_ty) = ty.map_key() {
-            (key_ty, ty.map_value())
+            if ty.is_set() && callback.is_some() {
+                (key_ty, Some(key_ty))
+            } else {
+                (key_ty, ty.map_value())
+            }
         } else {
             return invalid("expected a Map, Set or URLSearchParams to iterate");
         };
@@ -3151,12 +3145,17 @@ impl<'m> Emitter<'m> {
         {
             return invalid("a Map or Set cannot change while it is iterated");
         }
+        let used = crate::effects::used_names(body);
+        let owner = callback
+            .and_then(|(_, name)| name)
+            .filter(|name| used.contains(name.as_str()));
         let source = if params {
             self.expression(input, scope)?.rust
+        } else if owner.is_some() {
+            self.record_borrow(input, scope)?
         } else {
             self.receiver(input, scope)?.0
         };
-        let used = crate::effects::used_names(body);
         let key = key.filter(|name| used.contains(name.as_str()));
         let value = value.filter(|name| used.contains(name.as_str()));
         scope.enter();
@@ -3182,15 +3181,33 @@ impl<'m> Emitter<'m> {
                     format!("&{emitted}")
                 })
             };
+            // Evaluate a computed receiver once, even when the callback reads it.
+            let source = if let Some(name) = owner.filter(|_| !params) {
+                let emitted = pattern(Some(name), ty)?;
+                self.line(depth, &format!("let {emitted}: &{ty} = {source};"));
+                emitted
+            } else {
+                source
+            };
             let header = match value_ty {
                 Some(value_ty) if params => {
-                    let owner = callback
-                        .and_then(|(_, name)| name)
-                        .filter(|name| used.contains(name.as_str()));
                     let key = pattern(key, key_ty)?;
                     let value = pattern(value, value_ty)?;
                     let owner = pattern(owner, ty)?;
                     format!("for ({key}, {value}, {owner}) in ({source}).entries() {{")
+                }
+                Some(_) if ty.is_set() => {
+                    // Set.forEach supplies the same value as both value and key.
+                    if key.is_some() && value.is_some() {
+                        let key = pattern(key, key_ty)?;
+                        let value = pattern(value, key_ty)?;
+                        format!("for ({key}, {value}) in {source}.iter().map(|v| (v, v)) {{")
+                    } else {
+                        format!(
+                            "for {} in {source}.iter() {{",
+                            pattern(key.or(value), key_ty)?
+                        )
+                    }
                 }
                 None => format!("for {} in {source}.iter() {{", pattern(key, key_ty)?),
                 Some(value_ty) => match (key, value) {

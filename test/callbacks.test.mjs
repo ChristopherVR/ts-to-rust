@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -116,10 +117,51 @@ test('array callback methods match JavaScript', async t => {
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
 });
 
+test('named callbacks use their declared prefix and the full JavaScript argument count', async t => {
+  await compareStrings(t, `
+let trace = '';
+function visit(value: number, i: number): number {
+  trace += 'v' + value + i + arguments.length;
+  return value + i;
+}
+function empty(): void { trace += 'e' + arguments.length; }
+function count(): number { return arguments.length; }
+function twice(value: string, key: string, owner: Set<string>): void {
+  trace += value + key + owner.size;
+}
+function row(value: number, key: string, owner: Map<string, number>): void {
+  trace += key + value + owner.has(key);
+}
+function total(sum: number, value: number, index: number): number {
+  return sum + value * index + arguments.length;
+}
+function stop(value: number): void {
+  if (value === 3) throw new Error('stop');
+  trace += 's' + value;
+}
+export function named(): string {
+  trace = '';
+  const xs = [2, 3, 5];
+  xs.forEach(visit);
+  xs.forEach(empty);
+  xs.map(visit).forEach(empty);
+  const mapped = Array.from(xs, visit);
+  new Set(['a', 'b']).forEach(twice);
+  new Map<string, number>([['a', 1], ['b', 2]]).forEach(row);
+  const prefix = 'p';
+  const local = (n: number, i: number): void => { trace += prefix + n + i; };
+  xs.forEach(local);
+  try { xs.forEach(stop); } catch (e) { trace += String(e); }
+  return trace + '|' + mapped.join() + '|' + xs.reduce(total, 0) + '|' + xs.reduce(count, 0);
+}
+`, ['named']);
+});
+
 test('callbacks fail closed where JavaScript semantics would differ', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['function two(a: number, b: number): number { return a + b; }\nexport function f(xs: number[]): number { return xs.map(two).length; }', /exactly 1 parameter/u],
+    ['function rest(...args: unknown[]): number { return args.length; }\nexport function f(xs: number[]): number { return xs.map(rest).length; }', /rest parameter|unsupported/u],
+    ['function change(v: number, k: string, all: Map<string, number>): void { all.delete(k); }\nexport function f(): number { const m = new Map<string, number>(); m.forEach(change); return m.size; }', /cannot change a borrowed collection argument/u],
     ['export function f(xs: number[]): number { return xs.map((x, i, all) => x + all.length).length; }', /array argument/u],
     ['export function f(): number { const xs = [1]; xs.forEach(x => { xs.push(x); }); return xs.length; }', /cannot change the array/u],
     ['export function f(xs: number[]): number { return xs.map(x => x, null).length; }', /thisArg/u],

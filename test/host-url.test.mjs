@@ -262,6 +262,9 @@ export function loops(): string {
   for (const [key] of new URLSearchParams('')) seen.push(key);
   return calls + '|' + seen.join(',') + '|' + u.href;
 }
+function extend(value: string, key: string, owner: URLSearchParams): void {
+  if (key === 'd') owner.append('extra', value + arguments.length);
+}
 export function callbacks(): string {
   const url = new URL('https://example.org/?k=0&k=1&a=2');
   const p = url.searchParams;
@@ -272,6 +275,7 @@ export function callbacks(): string {
     if (value === '1') url.search = '?a=5&b=6&c=7&d=8';
     trace += ':' + value;
   });
+  p.forEach(extend);
   let count = 0;
   p.forEach(() => { count++; });
   p.forEach(function(value) { trace += arguments.length + value; });

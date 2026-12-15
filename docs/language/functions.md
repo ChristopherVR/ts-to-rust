@@ -24,7 +24,7 @@ A direct call to a module function, method or constructor preserves `arguments.l
 
 A function or method can read a fixed position such as `arguments[1]` when it corresponds to a visible, unchanged parameter. An omitted optional parameter reads as `undefined`. This requires simple named parameters without defaults or a rest parameter. Writes to the arguments object, dynamic indexes and forwarding the whole object remain unsupported.
 
-Array callbacks and replacements with a known pattern can read the number of arguments JavaScript supplies even when they declare fewer parameters. For example, a function passed to `map` receives three arguments and one passed to `Array.from` receives two.
+Array callbacks and replacements with a known pattern can read the number of arguments JavaScript supplies even when they declare fewer parameters. For example, a function passed to `map` receives three arguments and one passed to `Array.from` receives two. A named function passed to `forEach` on an array, Map, Set or `URLSearchParams` can omit trailing parameters. Its return value is ignored and a thrown error stops iteration.
 
 Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A rest parameter may be destructured (`(...[first, second = 0]: number[])`).
 

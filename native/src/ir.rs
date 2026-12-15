@@ -377,7 +377,7 @@ pub(crate) struct Callback {
     /// The element's index, as a number.
     #[serde(default)]
     pub index: Option<String>,
-    /// The second element in a sort comparator or the URLSearchParams owner in forEach.
+    /// The second element in a sort comparator or the collection owner in forEach.
     #[serde(default)]
     pub other: Option<String>,
     #[serde(rename = "type")]

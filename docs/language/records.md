@@ -88,6 +88,7 @@ Supported:
 - `new Map(pairs)` also takes an array of `[key, value]` tuples (for example `new Map(NAMES.map((name) => [name.toLowerCase(), name]))`), including in module data, where `map`, `filter`, `flatMap` and similar array and string methods over other data are allowed. Pairs whose types differ from the Map fail at conversion.
 - `get`, `has`, `size`, `set`/`add` (statements, chainable), `delete`, `clear`.
 - `for (const [k, v] of map)`, `for (const pair of map)`, `keys()`/`values()`/`entries()` loops, `for (const v of set)`, `forEach`.
+- `map.forEach((value, key, map) => ...)` and `set.forEach((value, key, set) => ...)` pass the collection as the third argument. In a Set, the key and value are the same. The callback can read the collection, including its size and membership.
 - `[...map]` and `Array.from(map)` produce fresh `[key, value]` pairs in insertion order. `Array.from(map, ([k, v], i) => ...)` maps those pairs. Spread and `Array.from` also accept Sets and the collections' keys, values and entries.
 
 Like arrays, a local owns its collection, parameters borrow it (`&mut` when the function changes it) and module-level collections are read-only data; a kind of collection the program aliases and changes is a [shared handle](sharing.md).

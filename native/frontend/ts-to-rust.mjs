@@ -36723,10 +36723,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const receiver = call.expression.expression;
     const type = collectionType(receiver, true);
     if (call.arguments.length !== 1) fail2(call, "forEach takes one callback (no thisArg)");
-    const fnNode = stripParens3(call.arguments[0]);
-    if (setOf(type) && isFunctionValue2(fnNode) && fnNode.parameters.length > 1) {
-      fail2(fnNode.parameters[1], "Set.forEach passes each value twice; use one parameter");
-    }
     const input = expression(receiver, locals);
     if (type === "host<urlsearchparams>") {
       const callback = lowerCallback(call.arguments[0], locals, {
@@ -36746,8 +36742,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         element: mapOf(type)?.[1] ?? keyOf(type),
         result: "optionalnumber",
         void: true,
-        index: setOf(type) ? void 0 : keyOf(type),
-        owner: setOf(type) ? "Set" : "Map"
+        index: keyOf(type),
+        owner: setOf(type) ? "Set" : "Map",
+        ownerType: type
       });
       return [{ kind: "foreach", input: input.ir, callback }];
     } finally {
@@ -37077,14 +37074,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     void: isVoid,
     index: indexType = "f64",
     owner = "array",
+    ownerType,
     skipElement = false,
     spread = false,
     source: source2
   }) {
     fnNode = stripParens3(fnNode);
-    const roles = reduce ? ["accumulator", "element", "index"] : owner === "Set" ? ["element"] : owner === "URLSearchParams" ? ["element", "index", "other"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
+    if (owner === "URLSearchParams") ownerType = "host<urlsearchparams>";
+    const roles = reduce ? ["accumulator", "element", "index"] : ownerType ? ["element", "index", "other"] : owner === "sort" ? ["element", "other"] : ["element", "index"];
+    const roleType = (role) => role === "accumulator" ? result : role === "index" ? indexType : role === "other" && ownerType ? ownerType : element;
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
+    if (reduce) callback.accumulator = "__tsr_accumulator";
     const supplied = reduce ? 4 : owner === "sort" || owner === "from" || skipElement ? 2 : 3;
     if ((owner === "array" || owner === "from") && element === "f64" && (result === "f64" || truthy)) {
       const method = mathReference(stripAssertions(fnNode));
@@ -37153,28 +37154,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return callback;
     }
     if (typescript_default.isIdentifier(fnNode)) {
-      const arity = reduce || owner === "sort" ? 2 : 1;
-      const names = reduce ? ["__tsr_acc", "__tsr_element"] : owner === "sort" ? ["__tsr_element", "__tsr_other"] : ["__tsr_element"];
-      const types = reduce ? [result, element] : owner === "sort" ? [element, element] : [element];
       const local = locals.get(checker.getSymbolAtLocation(fnNode));
       const localOwned = local && funcOf(local.type);
       const localSig = local && (localOwned ?? fnOf(local.type));
-      if (localSig && localSig.params.length === arity && (!local.closure || !liftedParams.get(local.closure)?.length)) {
-        names.forEach((name, index) => {
-          if (localSig.params[index] !== types[index]) fail2(fnNode, "callback parameter type does not match the array");
-          callback[roles[index]] = name;
-        });
-        if (isVoid) fail2(fnNode, "forEach with a function reference is unsupported; use an arrow function");
-        const call2 = {
-          kind: localOwned ? "callfunc" : "invoke",
-          callee: { kind: "variable", name: local.name },
-          args: names.map((name) => ({ kind: "variable", name }))
-        };
-        callback.body = [{ kind: "return", value: referenceResult(localSig.result, call2) }];
-        return callback;
-      }
       let fn = funcs.get(targetSymbol(fnNode));
-      if (fn?.generic && fn.declaration.parameters.length === arity) {
+      const arity = localSig?.params.length ?? (fn?.generic ? fn.declaration.parameters.length : fn?.params?.length);
+      if (arity === void 0 || arity > roles.length || fn?.rest || fn?.declaration?.parameters.at(-1)?.dotDotDotToken || local?.closure?.parameters.at(-1)?.dotDotDotToken || local?.closure && liftedParams.get(local.closure)?.length) {
+        fail2(fnNode, `a function passed as a callback must be a known function with at most ${roles.length} parameter(s) and no rest parameter`);
+      }
+      const types = roles.slice(0, arity).map(roleType);
+      if (fn?.generic) {
         const subst = inheritedSubst(typeSubst, fn.subst);
         const unknownTypes = [];
         fn.declaration.parameters.forEach((parameter, index) => {
@@ -37187,16 +37176,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         fn = instanceOf(fn, subst, unknownTypes, fnNode);
       }
-      if (!fn?.params || fn.params.length !== arity) {
-        fail2(fnNode, `a function passed as a callback must be a known function with exactly ${arity} parameter(s)`);
-      }
-      names.forEach((name, index) => {
-        if (fn.params[index] !== types[index]) fail2(fnNode, "callback parameter type does not match the array");
-        callback[roles[index]] = name;
+      const signature2 = localSig ?? fn;
+      const args = types.map((type, index) => {
+        if (signature2.params[index] !== type) fail2(fnNode, "callback parameter type does not match the collection");
+        if (!localSig && mutatedParams.get(fn.declaration)?.has(index) && isCollection(type)) {
+          fail2(fnNode, "a callback cannot change a borrowed collection argument");
+        }
+        const role = roles[index];
+        const name = "__tsr_" + role;
+        callback[role] = name;
+        return { kind: "variable", name };
       });
-      if (isVoid) fail2(fnNode, "forEach with a function reference is unsupported; use an arrow function");
-      const call = { kind: "call", name: callName(fn, supplied), args: names.map((name) => ({ kind: "variable", name })) };
-      callback.body = [{ kind: "return", value: referenceResult(fn.result, call) }];
+      const call = localSig ? { kind: localOwned ? "callfunc" : "invoke", callee: { kind: "variable", name: local.name }, args } : { kind: "call", name: callName(fn, supplied), args };
+      callback.body = [isVoid ? { kind: "expr", value: call } : { kind: "return", value: referenceResult(signature2.result, call) }];
       return callback;
     }
     if (!typescript_default.isArrowFunction(fnNode) && !(typescript_default.isFunctionExpression(fnNode) && !fnNode.name)) {
@@ -37218,7 +37210,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (pattern) {
         if (skipElement && role === "element" || role === "accumulator") fail2(param, "this callback parameter cannot be destructured");
         if (promises.isAsync(fnNode)) fail2(param, "destructured parameters of async callbacks are unsupported");
-        const type2 = role === "index" ? indexType : element;
+        const type2 = roleType(role);
         const name = "__tsr_param" + forOfEntries++;
         scope.set(Symbol(name), { name, type: type2, mutable: false, parameter: true });
         const entry = { type: type2, ir: { kind: "variable", name } };
@@ -37261,13 +37253,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         })(fnNode.body);
         return;
       }
-      const type = role === "accumulator" ? result : role === "index" ? indexType : owner === "URLSearchParams" && role === "other" ? "host<urlsearchparams>" : element;
+      const type = roleType(role);
       const paramType = checker.getTypeAtLocation(param.name);
       const paramStatic = valueType(paramType);
       const declared = type === DYN && (paramType.flags & typescript_default.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic)) ? DYN : paramStatic;
       const borrows = declared === "bytes" && type === "typed<u8>" || declared === "dataview" && type === "typed<view>";
       if (declared !== type && !borrows) fail2(param, `callback parameter has type ${declared ?? "unsupported"}, expected ${type}`);
-      const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true }, scope);
+      const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true, loopBorrow: role === "other" && !!keyOf(type) }, scope);
       if (owner !== "array" && owner !== "sort" && owner !== "URLSearchParams" && role !== "accumulator") loopBorrowed.add(checker.getSymbolAtLocation(param.name));
       callback[role] = binding.name;
     });

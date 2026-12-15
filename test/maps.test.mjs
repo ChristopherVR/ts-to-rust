@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -248,6 +249,38 @@ test('Map and Set follow JavaScript semantics', async t => {
   for (let i = 0; i < lines.length; i++) assert.equal(actual[i], lines[i], `line ${i}: ${rust[i]}`);
 });
 
+test('Map and Set forEach supply the value, key and original collection exactly once per call', async t => {
+  await compareStrings(t, `
+let calls = 0;
+function words(): Map<string, number> {
+  calls++;
+  return new Map<string, number>([['a', 1], ['b', 2]]);
+}
+function summarize(data: ReadonlySet<string>): string {
+  let out = '';
+  data.forEach(function(value, key, all) {
+    out += value + key + all.has(key) + all.size + arguments.length;
+  });
+  return out;
+}
+function beforeClear(data: Map<string, number>): number {
+  let total = 0;
+  data.forEach((_, key, owner) => { total += owner.get(key) ?? 0; });
+  data.clear();
+  return total;
+}
+export function owners(): string {
+  let out = '';
+  words().forEach((v, k, map) => { out += k + v + map.size + map.get(k); });
+  const keys = new Set<number>([-0, 2, NaN, NaN]);
+  keys.forEach((v, k, all) => { out += String(1 / v) + ':' + k + all.has(v); });
+  keys.forEach((_, k) => { out += String(k); });
+  const other = words();
+  return out + calls + summarize(new Set(['x', 'y', 'x'])) + beforeClear(other) + other.size;
+}
+`, ['owners']);
+});
+
 test('Map and Set fail closed where JavaScript semantics would differ', t => {
   const { write, compile } = workspace(t);
   const map = 'const m = new Map<string, number>([["a", 1]]);';
@@ -272,9 +305,9 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
       /a keys\(\) iterator keeps a copy of m, which changes later/u],
     [`function g(x: ReadonlyMap<string, number>, ok: boolean): number { return ok ? x.size : 0; }\nexport function f(): number { ${map} return g(m, m.delete("a")); }`,
       /use Map\.delete as a statement/u],
-    [`export function f(): number { ${map} let n = 0; m.forEach((v, k, all) => { n += all.size; }); return n; }`, /Map argument of a callback/u],
-    ['export function f(): number { const s = new Set<string>(["a"]); let n = 0; s.forEach((v, again) => { n += v.length + again.length; }); return n; }',
-      /passes each value twice/u],
+    [`export function f(): number { ${map} m.forEach((v, k, all) => { all.delete(k); }); return m.size; }`, /cannot change|borrowed/u],
+    ['export function f(): number { const s = new Set<string>(["a"]); s.forEach((v, again, all) => { all.add(again); }); return s.size; }',
+      /cannot change|borrowed/u],
     ['export class M extends Map<string, number> {}\nexport function f(): number { return 1; }', /subclassing the built-in Map is unsupported/u],
   ]) {
     write('entry.ts', source);
