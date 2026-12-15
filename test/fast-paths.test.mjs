@@ -258,6 +258,9 @@ function fits(shape: Shape): boolean {
 function compare(shape: Shape, o: number): boolean {
   return shape.width === o && shape.height === o;
 }
+function base(shape: Shape): boolean {
+  return shape instanceof Shape && shape.width > 0;
+}
 function both(shape: Shape, other: Shape): boolean {
   return shape.width < 3 && other.changed && shape.width === 3
     && shape.grow() && shape.height === 4;
@@ -265,7 +268,7 @@ function both(shape: Shape, other: Shape): boolean {
 export function predicates(): string {
   const a = new Shape();
   const b = new Square();
-  const initial = String(fits(a)) + String(fits(b));
+  const initial = String(fits(a)) + String(fits(b)) + String(base(b));
   Shape.square++;
   const changed = String(fits(b)) + String(both(a, a));
   a.width = 4;
