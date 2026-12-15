@@ -872,15 +872,6 @@ impl<'a> Effects<'a> {
                 key: right,
                 ..
             }
-            | Expr::MapGet {
-                input: left,
-                key: right,
-                ..
-            }
-            | Expr::MapHas {
-                input: left,
-                key: right,
-            }
             | Expr::ArrayJoin {
                 input: left,
                 separator: right,
@@ -892,6 +883,12 @@ impl<'a> Effects<'a> {
             } => {
                 self.expression(left);
                 self.expression(right);
+            }
+            Expr::MapGet { input, key, .. } | Expr::MapHas { input, key } => {
+                self.expression(input);
+                if !self.skip_text_views || !matches!(&**key, Expr::Variable { .. }) {
+                    self.expression(key);
+                }
             }
             Expr::ByteWindow {
                 input,
@@ -971,7 +968,9 @@ impl<'a> Effects<'a> {
                     self.throws = true;
                 }
                 self.fatal |= self.range_errors && text_op_throws(*op, input, args);
-                self.expression(input);
+                if !self.skip_text_views || !matches!(&**input, Expr::Variable { .. }) {
+                    self.expression(input);
+                }
                 self.expressions(args);
             }
             Expr::Caught { name, .. }
@@ -1048,10 +1047,17 @@ impl<'a> Effects<'a> {
                     self.expression(input);
                 }
             }
-            Expr::MapChange { name, args, .. } => {
+            Expr::MapChange { op, name, args } => {
                 self.names.insert(name);
                 self.assigned.insert(name);
-                self.expressions(args);
+                if self.skip_text_views
+                    && matches!(op, crate::ir::MapChange::Set | crate::ir::MapChange::Add)
+                    && let [Expr::Variable { .. }, rest @ ..] = args.as_slice()
+                {
+                    self.expressions(rest);
+                } else {
+                    self.expressions(args);
+                }
             }
             Expr::TextFromCodes { args, points } => {
                 self.fatal |= self.range_errors && *points && code_points_throw(args);

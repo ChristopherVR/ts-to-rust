@@ -92,6 +92,13 @@ mod __tsr_text_ops {
         if let [unit] = needle {
             return remaining.iter().position(|value| value == unit);
         }
+        // Common short separators and tags need no prefix allocation. Bound
+        // the amount of work per position even on repeated prefixes.
+        if needle.len() <= 16 {
+            return remaining.windows(needle.len()).position(|part| {
+                part[0] == needle[0] && part == needle
+            });
+        }
         // A prefix table lets mismatches reuse matching units instead of rescanning the haystack.
         let mut prefix = ::std::vec![0_usize; needle.len()];
         let mut matched = 0;
@@ -132,7 +139,7 @@ mod __tsr_text_ops {
         if separator == replacement {
             return text.to_vec();
         }
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(text.len());
         if separator.is_empty() {
             if let Some((first, rest)) = text.split_first() {
                 output.push(*first);
@@ -140,6 +147,17 @@ mod __tsr_text_ops {
                     output.extend_from_slice(replacement);
                     output.push(*unit);
                 }
+            }
+            return output;
+        }
+        if let [unit] = separator {
+            let mut parts = text.split(|item| item == unit);
+            if let Some(first) = parts.next() {
+                output.extend_from_slice(first);
+            }
+            for part in parts {
+                output.extend_from_slice(replacement);
+                output.extend_from_slice(part);
             }
             return output;
         }
@@ -507,6 +525,21 @@ mod __tsr_text_ops {
             .rev()
             .find(|&index| text[index..].starts_with(needle))
             .map_or(-1.0, |index| index as f64)
+    }
+
+    // @end-helper
+    // @helper split_prefixed
+    // Split at a single unit, omitting an optional prefix only when a delimiter
+    // follows. The last piece keeps a trailing prefix and may itself be empty.
+    pub(super) fn split_prefixed(text: &[u16], prefix: u16, delimiter: u16) -> impl Iterator<Item = &[u16]> {
+        let mut remaining = text.len();
+        text.split(move |&unit| unit == delimiter).map(move |part| {
+            if part.len() == remaining {
+                return part;
+            }
+            remaining -= part.len() + 1;
+            part.strip_suffix(&[prefix]).unwrap_or(part)
+        })
     }
 
     // @end-helper

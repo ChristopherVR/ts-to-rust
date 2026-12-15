@@ -950,18 +950,19 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
         })
         .map(|(binding, _)| (*binding, State::Unknown))
         .collect();
-    // Writes to bindings that are not candidates do not matter.
-    let writes: Vec<&(Binding, Write<'_>, Visible<'_>)> = collected
+    // Group each binding's writes once. A pass then visits each relevant
+    // write once instead of rescanning the entire function for every local.
+    let mut writes: Vec<_> = collected
         .writes
         .iter()
         .filter(|(binding, ..)| states.contains_key(binding))
         .collect();
-    let mut bindings: Vec<Binding> = states.keys().copied().collect();
-    bindings.sort_unstable();
+    writes.sort_by_key(|(binding, ..)| *binding);
     let mut stable = false;
     for _ in 0..64 {
         let mut changed = false;
-        for &binding in &bindings {
+        for group in writes.chunk_by(|a, b| a.0 == b.0) {
+            let binding = group[0].0;
             let state = states[&binding];
             if state == State::Out {
                 continue;
@@ -972,7 +973,7 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
             };
             let mut joined: Option<Range> = None;
             let mut out = false;
-            for (_, write, visible) in writes.iter().filter(|(target, ..)| *target == binding) {
+            for (_, write, visible) in group {
                 let env = PlanEnv {
                     bounded_reads: &collected.bounded_reads,
                     states: &states,
@@ -988,7 +989,10 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
                 match eval {
                     Eval::Int(range) => joined = Some(joined.map_or(range, |r| r.join(range))),
                     Eval::Pending => {}
-                    Eval::Not => out = true,
+                    Eval::Not => {
+                        out = true;
+                        break;
+                    }
                 }
             }
             let next = if out {
@@ -1284,7 +1288,7 @@ impl Emitter<'_> {
     }
 
     /// ToUint32 of the left operand of `>>>`.
-    fn uint32_operand(&self, expr: &Expr, scope: &Scopes) -> Result<String> {
+    pub(super) fn uint32_operand(&self, expr: &Expr, scope: &Scopes) -> Result<String> {
         if let Some(int) = self.int_expression(expr, scope)? {
             return Ok(int.operand_as(IntTy::U32));
         }
@@ -2013,7 +2017,7 @@ impl Emitter<'_> {
                     return Ok(String::new());
                 }
                 let (_, rendered) = distinct(emitted.clone(), rendered);
-                return Ok(format!("{emitted} {symbol} {rendered};"));
+                return Ok(format!("{emitted} {symbol} {};", unparen(&rendered)));
             }
             let current = Expr::Variable {
                 name: name.to_owned(),
@@ -2033,7 +2037,7 @@ impl Emitter<'_> {
         };
         if local.ty.holds(operand.range) {
             let (_, rendered) = distinct(emitted.clone(), operand.as_ty(local.ty));
-            return Ok(format!("{emitted} {symbol}= {rendered};"));
+            return Ok(format!("{emitted} {symbol}= {};", unparen(&rendered)));
         }
         // The operand alone does not fit the local's type: compute in i64.
         let (a, b) = distinct(

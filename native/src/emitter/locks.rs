@@ -232,18 +232,31 @@ impl Emitter<'_> {
 /// same entry (the same field of the same local object, the same local key), when it is the
 /// only read of the Map: the write can then update the entry with a single lookup.
 pub(super) fn same_entry<'e>(target: &Target, key: &Expr, value: &'e Expr) -> Option<&'e Expr> {
-    let Expr::Variable { name: key_name } = key else {
+    let Target::Field { object, field } = target else {
         return None;
     };
-    let Target::Field { object, field } = target else {
+    entry_read(key, value, |input| {
+        matches!(input, Expr::Load { target: Target::Field { object: read, field: read_field } }
+            if read_field == field && matches!((&**read, &**object),
+            (Expr::Variable { name: a }, Expr::Variable { name: b }) if a == b))
+    })
+}
+
+/// A single read of the same key, in an expression with no other Map access
+/// and no calls or side effects. The update closure owns this one read.
+pub(super) fn entry_read<'e>(
+    key: &Expr,
+    value: &'e Expr,
+    same_map: impl Fn(&Expr) -> bool,
+) -> Option<&'e Expr> {
+    let Expr::Variable { name: key_name } = key else {
         return None;
     };
     let mut found = None;
     let mut others = 0;
     fn walk<'e>(
         expr: &'e Expr,
-        object: &Expr,
-        field: &str,
+        same_map: &dyn Fn(&Expr) -> bool,
         key: &str,
         found: &mut Option<&'e Expr>,
         others: &mut usize,
@@ -252,10 +265,8 @@ pub(super) fn same_entry<'e>(target: &Target, key: &Expr, value: &'e Expr) -> Op
             Expr::MapGet {
                 input, key: read, ..
             } => {
-                let same_field = matches!(&**input, Expr::Load { target: Target::Field { object: read_object, field: read_field } }
-                    if read_field == field && matches!((&**read_object, object), (Expr::Variable { name: a }, Expr::Variable { name: b }) if a == b));
                 let same_key = matches!(&**read, Expr::Variable { name } if name == key);
-                if same_field && same_key && found.is_none() {
+                if same_map(input) && same_key && found.is_none() {
                     *found = Some(expr);
                 } else {
                     *others += 1;
@@ -265,23 +276,23 @@ pub(super) fn same_entry<'e>(target: &Target, key: &Expr, value: &'e Expr) -> Op
             | Expr::Unary { value, .. }
             | Expr::Some { value }
             | Expr::Unwrap { value }
-            | Expr::Math { value, .. } => walk(value, object, field, key, found, others),
+            | Expr::Math { value, .. } => walk(value, same_map, key, found, others),
             Expr::Binary { left, right, .. }
             | Expr::Choose { left, right, .. }
             | Expr::ByteFallback { left, right } => {
-                walk(left, object, field, key, found, others);
-                walk(right, object, field, key, found, others);
+                walk(left, same_map, key, found, others);
+                walk(right, same_map, key, found, others);
             }
             Expr::Conditional { test, yes, no } => {
                 for part in [test, yes, no] {
-                    walk(part, object, field, key, found, others);
+                    walk(part, same_map, key, found, others);
                 }
             }
             Expr::Literal { .. } | Expr::NonFinite { .. } | Expr::Variable { .. } => {}
             _ => *others += 1,
         }
     }
-    walk(value, object, field, key_name, &mut found, &mut others);
+    walk(value, &same_map, key_name, &mut found, &mut others);
     if others > 0 {
         return None;
     }

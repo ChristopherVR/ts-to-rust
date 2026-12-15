@@ -688,6 +688,34 @@ pub mod __tsr_regex {
         last_index: usize,
         caps: &mut Captures,
     ) -> bool {
+        // A single character range or a greedy, unbounded run of it has
+        // no captures, alternatives or assertions to backtrack through.
+        if !re.unicode && !re.sticky && re.groups == 0 {
+            let (node, repeat) = match &re.node {
+                Node::Repeat { min: 1, max: UNBOUNDED, greedy: true, body, .. } => (&**body, true),
+                node => (node, false),
+            };
+            if let Node::Set(ranges) = node
+                && let &[(low, high)] = ranges.as_ref()
+            {
+                let Some(rest) = input.get(last_index..) else {
+                    return false;
+                };
+                let matches = |unit: &u16| (low..=high).contains(&u32::from(*unit));
+                let Some(skip) = rest.iter().position(matches) else {
+                    return false;
+                };
+                let start = last_index + skip;
+                let mut end = start + 1;
+                if repeat {
+                    while end < input.len() && matches(&input[end]) {
+                        end += 1;
+                    }
+                }
+                caps[0] = Some((start, end));
+                return true;
+            }
+        }
         let mut index = last_index;
         while index <= input.len() {
             if let Some(first) = first
@@ -1036,7 +1064,8 @@ pub mod __tsr_regex {
             Some(MatchRef {
                 index: whole.0 as f64,
                 input,
-                caps: self.caps.clone(),
+                whole,
+                groups: self.caps[1..].to_vec(),
                 names: &re.names,
             })
         }
@@ -1046,14 +1075,16 @@ pub mod __tsr_regex {
     pub struct MatchRef<'a> {
         pub index: f64,
         input: &'a [u16],
-        caps: Captures,
+        // No allocation per match for patterns without capturing groups.
+        whole: (usize, usize),
+        groups: Captures,
         names: &'a [(String, usize)],
     }
 
     impl<'a> MatchRef<'a> {
         /// Capture `index` in place.
         pub fn slice(&self, index: usize) -> Option<&'a [u16]> {
-            let (start, end) = (*self.caps.get(index)?)?;
+            let (start, end) = if index == 0 { self.whole } else { (*self.groups.get(index - 1)?)? };
             Some(&self.input[start..end])
         }
 
@@ -1070,7 +1101,7 @@ pub mod __tsr_regex {
 
         /// `match.length`: the groups and the whole match.
         pub fn length(&self) -> f64 {
-            self.caps.len() as f64
+            (self.groups.len() + 1) as f64
         }
 
         /// `match.index` (a lazily found match is never the list of a global match).
@@ -1095,10 +1126,10 @@ pub mod __tsr_regex {
 
     /// `input.match(re)` for a global regex: every matched string, or None when none match.
     pub fn match_global(re: &Regex, input: &[u16]) -> Option<Vec<Vec<u16>>> {
-        let found: Vec<Vec<u16>> = all(re, input)
-            .iter()
-            .map(|caps| capture(input, caps, 0).expect("a match has a range"))
-            .collect();
+        let mut found = Vec::new();
+        each_from(re, input, 0, |caps| {
+            found.push(capture(input, caps, 0).expect("a match has a range"));
+        });
         if found.is_empty() { None } else { Some(found) }
     }
 
@@ -1213,6 +1244,25 @@ pub mod __tsr_regex {
 
     /// `input.replace(re, replacement)` (and `replaceAll`, which requires a global regex).
     pub fn replace(re: &Regex, input: &[u16], replacement: &[u16]) -> Vec<u16> {
+        // A string substitution never calls user code. It can consume global
+        // matches as they are found, reusing one set of capture offsets.
+        if re.global {
+            let mut output = Vec::with_capacity(input.len());
+            let mut copied = 0;
+            let literal = !replacement.contains(&u16::from(b'$'));
+            each_from(re, input, 0, |caps| {
+                let (start, end) = caps[0].expect("a match has a range");
+                output.extend_from_slice(&input[copied..start]);
+                if literal {
+                    output.extend_from_slice(replacement);
+                } else {
+                    substitute(&re.names, input, caps, replacement, &mut output);
+                }
+                copied = end;
+            });
+            output.extend_from_slice(&input[copied..]);
+            return output;
+        }
         let found = found(re, input);
         splice(input, &found, |caps, output| {
             substitute(&re.names, input, caps, replacement, output);

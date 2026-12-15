@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { compareStrings, success, workspace } from './support/compare.mjs';
+
+const workloads = readFileSync(new URL('../scripts/bench/workloads.ts', import.meta.url), 'utf8');
+
+test('binary, text, search and array workloads match Node over mixed and empty inputs', async t => {
+  await compareStrings(t, workloads + `
+function values(data: Uint8Array, text: string): string {
+  const chars = latin1(data);
+  return [byteIteration(data), pixels(data), partialWords(data), pipeline(data),
+    chars.length, chars.charCodeAt(0), chars.charCodeAt(chars.length - 1),
+    trimmedLines(text), words(text), tags(text), frequencies(text)].join('/') + ':' + escaped(text);
+}
+export function workloads(): string {
+  return values(new Uint8Array(0), '') + '|' + values(new Uint8Array([0, 255, 1, 2, 3]), '<w:p>😀 & <w:r>') +
+    '|' + values(new Uint8Array([255, 128, 4, 42, 47, 8, 9, 22, 23]), '  A\\r\\nB\\nB\\n\\n<C>&\\r');
+}
+`, ['workloads']);
+});
+
+test('split iterators preserve empty fields, optional prefixes and snapshots', async t => {
+  await compareStrings(t, `
+function lines(text: string): string {
+  let result = '';
+  for (const part of text.split(/\\r?\\n/)) result += '[' + part + ']';
+  for (const part of text.split(/x?y/g)) result += ':' + String(part.length);
+  for (const part of text.split(/x?x/)) result += '/' + String(part.length);
+  for (const part of text.split(/(y)/)) result += '=' + part;
+  for (const part of text.split(/y/, 2)) result += '#' + part;
+  return result;
+}
+export function test_splits(): string {
+  let input = 'a\\nb\\nc';
+  let result = '';
+  for (const part of input.split(/\\r?\\n/)) {
+    input = 'lost';
+    result += part;
+  }
+  return result + input + lines('') + lines('\\nA\\r\\nB\\r\\r\\n\\n') + lines('xyyyxxxy\\r') + lines('xxyx');
+}
+`, ['test_splits']);
+});
+
+test('string and regexp replacements preserve empty matches, captures, dollar patterns and sticky searches', async t => {
+  await compareStrings(t, `
+function substituted(s: string): string {
+  let result = s.replaceAll('ab', '->') + s.replaceAll('ab', '[$&]$$') + s.replaceAll('', '.');
+  result += '|' + s.replace(/ab/g, 'cd') + s.replace(/a(b)?/g, '($1)') + s.replace(/a*/g, '$&.');
+  result += '|' + s.replace(/a/gy, 'Y') + s.replace(/[a-z]+/g, 'X') + s.replace(/😀/gu, '!');
+  for (const match of s.matchAll(/[a-z]+/g)) result += ':' + match.index + ':' + match.length + match[0];
+  for (const match of s.matchAll(/([ab])([cd])?/g)) {
+    result += ':' + match.index + ':' + match.length + match[0] + match[1] + (match[2] ?? '-');
+  }
+  return result;
+}
+export function changed(): string {
+  return substituted('') + '|' + substituted('aababcd ab123abc') + '|' + '😀a😀'.replace(/😀/gu, '!');
+}
+`, ['changed']);
+});
+
+test('single-lookup map updates read one matching key and preserve other reads', async t => {
+  await compareStrings(t, `
+export function maps(): string {
+  const keys = 'foo\\nbar\\nfoo\\nbar\\nfoo';
+  const counts = new Map<string, number>();
+  const other = new Map<string, number>();
+  const k = 'foo';
+  const second = 'bar';
+  other.set(k, 10);
+  for (const key of keys.split('\\n')) counts.set(key, (counts.get(key) ?? 0) + 1);
+  counts.set(second, (counts.get(second) ?? 0) + (counts.get(k) ?? 0));
+  counts.set(k, (counts.get(k) ?? 0) + (counts.get(k) ?? 0));
+  counts.set(second, (other.get(k) ?? 0) + (counts.get(k) ?? 0));
+  return String(counts.get(k)) + ',' + String(counts.get(second));
+}
+`, ['maps']);
+});
+
+test('append converts each code unit once, preserving wrapping, nonfinite values and side effects', async t => {
+  await compareStrings(t, `
+export function units(): string {
+  let text = '';
+  for (const n of [-1, 65536, 65537, NaN, Infinity, -Infinity, -258.231, 1e30]) {
+    text += String.fromCharCode(n, n + 1);
+  }
+  let x = 10;
+  text += String.fromCharCode(x++, x++);
+  const result: number[] = [];
+  for (let i = 0; i < text.length; i++) result.push(text.charCodeAt(i));
+  return result.join(',') + ':' + x;
+}
+`, ['units']);
+});
+
+test('generated text loops avoid match arrays, entry reprobes and temporary character vectors', t => {
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', workloads);
+  success(compile());
+  const rust = read('generated.rs');
+  assert.match(rust, /split_prefixed\(text\.as_slice\(\), 13, 10\)/u);
+  assert.match(rust, /counts\.update_ref\(line,/u);
+  assert.match(rust, /::rejoin\(/u);
+  assert.doesNotMatch(rust, /::from_codes\(|::split\(&__TSR_REGEX/u);
+});

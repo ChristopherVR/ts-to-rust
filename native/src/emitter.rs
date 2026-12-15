@@ -13,6 +13,7 @@ mod locks;
 mod moves;
 mod promises;
 mod regexp;
+mod strings;
 mod views;
 mod weak;
 
@@ -2501,123 +2502,102 @@ impl<'m> Emitter<'m> {
                 body,
                 labels,
             } => {
-                // A one-code-unit split yields subslices, including empty leading
-                // and trailing ones. Borrow them only while the source is stable.
-                let split = if !*mutable
-                    && let Expr::TextOp {
-                        op: crate::ir::TextOp::Split,
-                        input: text,
-                        args,
-                    } = input
-                    && let [Expr::TextLiteral { units }] = args.as_slice()
-                    && let [unit] = units.as_slice()
-                    && let Expr::Variable { name: source } = &**text
-                    && scope
-                        .get(source)
-                        .is_some_and(|local| local.ty == Scalar::Text && !local.mutable)
-                    && !crate::effects::assigned_names(body).contains(source.as_str())
-                    && crate::effects::only_text_views(body, name)
-                {
-                    Some(format!(
-                        "{}.split(|&unit| unit == {unit})",
-                        self.text_view(text, scope)?
-                    ))
-                } else {
+                let split = if *mutable {
                     None
-                };
-                let slice = split.is_some();
-                let (element, items, taken) = if let Some(items) = split {
-                    (Scalar::Text, items, false)
                 } else {
-                    match self.expression_type(input, scope)? {
-                        Scalar::Bytes => (
+                    self.split_items(input, name, body, scope)?
+                };
+                let slice = matches!(split, Some((_, true)));
+                let ty = if split.is_some() {
+                    Scalar::TextArray
+                } else {
+                    self.expression_type(input, scope)?
+                };
+                let (element, items, taken) = match ty {
+                    _ if let Some((items, borrowed)) = split => (Scalar::Text, items, !borrowed),
+                    Scalar::Bytes => (
+                        Scalar::F64,
+                        format!(
+                            "{}.iter().copied().map(::core::primitive::f64::from)",
+                            self.render_expression(input, scope, true)?
+                                .expect(Scalar::Bytes, "iterated bytes")?
+                        ),
+                        false,
+                    ),
+                    ty if ty
+                        .typed()
+                        .is_some_and(|kind| kind != crate::types::Typed::View) =>
+                    {
+                        (
                             Scalar::F64,
                             format!(
-                                "{}.iter().copied().map(::core::primitive::f64::from)",
-                                self.render_expression(input, scope, true)?
-                                    .expect(Scalar::Bytes, "iterated bytes")?
+                                "{}.iter().copied(){}",
+                                self.array_view(input, scope)?,
+                                number_map(ty)
                             ),
                             false,
-                        ),
-                        ty if ty
-                            .typed()
-                            .is_some_and(|kind| kind != crate::types::Typed::View) =>
-                        {
-                            (
-                                Scalar::F64,
-                                format!(
-                                    "{}.iter().copied(){}",
-                                    self.array_view(input, scope)?,
-                                    number_map(ty)
-                                ),
-                                false,
-                            )
-                        }
-                        ty if !*mutable
-                            && let Expr::RegexCall {
-                                op: RegexOp::MatchAll,
-                                regex,
-                                input: searched,
-                                args,
-                            } = input
-                            && args.is_empty()
-                            && *regex < self.regexes.len()
-                            && moves::only_match_reads(body, name) =>
-                        {
-                            // Matches only read are found one at a time, borrowing the string.
-                            self.used_regexes.borrow_mut().insert(*regex);
-                            let searched = self.text_view(searched, scope)?;
-                            for statement in moves::copied_captures(body, name) {
-                                let buffer = format!(
-                                    "__tsr_capture_{}",
-                                    self.capture_buffers.borrow().len()
-                                );
-                                self.line(
+                        )
+                    }
+                    ty if !*mutable
+                        && let Expr::RegexCall {
+                            op: RegexOp::MatchAll,
+                            regex,
+                            input: searched,
+                            args,
+                        } = input
+                        && args.is_empty()
+                        && *regex < self.regexes.len()
+                        && moves::only_match_reads(body, name) =>
+                    {
+                        // Matches only read are found one at a time, borrowing the string.
+                        self.used_regexes.borrow_mut().insert(*regex);
+                        let searched = self.text_view(searched, scope)?;
+                        for statement in moves::copied_captures(body, name) {
+                            let buffer =
+                                format!("__tsr_capture_{}", self.capture_buffers.borrow().len());
+                            self.line(
                                 depth,
                                 &format!("let mut {buffer}: ::std::vec::Vec<u16> = ::std::vec::Vec::new();"),
                             );
-                                self.capture_buffers
-                                    .borrow_mut()
-                                    .push((statement as *const Stmt as usize, buffer));
-                            }
-                            let element = ty.element().expect("matchAll gives an array");
-                            (
-                                element,
-                                format!(
-                                    "self::__tsr_regex::matches(&__TSR_REGEX_{regex}, {searched})"
-                                ),
-                                false,
-                            )
+                            self.capture_buffers
+                                .borrow_mut()
+                                .push((statement as *const Stmt as usize, buffer));
                         }
-                        ty if !*mutable
-                            && ty.element().is_some_and(Scalar::is_owned)
-                            && self.takes_elements(input, name, body) =>
-                        {
-                            // A fresh array's elements are taken out of it, for the body to keep.
-                            let items = self
-                                .expression(input, scope)?
-                                .expect(ty, "iterated array")?;
-                            let element = ty.element().expect("checked element");
-                            (element, format!("({items}).into_iter()"), true)
-                        }
-                        ty => {
-                            let Some(element) = ty.element() else {
-                                return invalid("for...of requires an array or a Uint8Array");
-                            };
-                            // An immutable string element is borrowed from the array; uses clone it.
-                            let adapter = if !element.is_owned() {
-                                ".copied()"
-                            } else if *mutable {
-                                ".cloned()"
-                            } else {
-                                ""
-                            };
-                            (
-                                element,
-                                format!("{}.iter(){adapter}", self.array_view(input, scope)?),
-                                false,
-                            )
-                        }
+                        let element = ty.element().expect("matchAll gives an array");
+                        (
+                            element,
+                            format!("self::__tsr_regex::matches(&__TSR_REGEX_{regex}, {searched})"),
+                            false,
+                        )
+                    }
+                    ty if !*mutable
+                        && ty.element().is_some_and(Scalar::is_owned)
+                        && self.takes_elements(input, name, body) =>
+                    {
+                        // A fresh array's elements are taken out of it, for the body to keep.
+                        let items = self
+                            .expression(input, scope)?
+                            .expect(ty, "iterated array")?;
+                        let element = ty.element().expect("checked element");
+                        (element, format!("({items}).into_iter()"), true)
+                    }
+                    ty => {
+                        let Some(element) = ty.element() else {
+                            return invalid("for...of requires an array or a Uint8Array");
+                        };
+                        // An immutable string element is borrowed from the array; uses clone it.
+                        let adapter = if !element.is_owned() {
+                            ".copied()"
+                        } else if *mutable {
+                            ".cloned()"
+                        } else {
+                            ""
+                        };
+                        (
+                            element,
+                            format!("{}.iter(){adapter}", self.array_view(input, scope)?),
+                            false,
+                        )
                     }
                 };
                 scope.enter();
@@ -6415,6 +6395,15 @@ impl<'m> Emitter<'m> {
                 if *regex >= self.regexes.len() {
                     return invalid("unknown regular expression");
                 }
+                if let (RegexOp::Replace, [replacement]) = (op, args.as_slice())
+                    && let Some(rust) =
+                        self.literal_replace(&self.regexes[*regex], input, replacement, scope)?
+                {
+                    return Ok(Rendered {
+                        ty: Scalar::Text,
+                        rust,
+                    });
+                }
                 self.used_regexes.borrow_mut().insert(*regex);
                 let re = format!("&__TSR_REGEX_{regex}");
                 let input = self.text_view(input, scope)?;
@@ -7389,6 +7378,10 @@ impl<'m> Emitter<'m> {
                 let (Some(key_ty), Some(value)) = (ty.map_key(), ty.map_value()) else {
                     return invalid("get requires a Map");
                 };
+                if self.entry_read.get() == Some(std::ptr::from_ref(expr) as usize) {
+                    return Self::lookup_result(value, "__tsr_entry".to_owned(), *nullable)
+                        .map(|(ty, rust)| Rendered { ty, rust });
+                }
                 let key = self.map_query(key_ty, key, scope)?;
                 Self::lookup_result(value, format!("{map}.get({key})"), *nullable)?
             }
@@ -7609,6 +7602,22 @@ impl<'m> Emitter<'m> {
                     (MapChange::Set, [k, v], Some(value))
                         if let Some(view) = self.borrowed_key(key, k, &[v], scope)? =>
                     {
+                        if !scope.uses_emitted("__tsr_entry")
+                            && let Some(read) = locks::entry_read(
+                                k,
+                                v,
+                                |input| matches!(input, Expr::Variable { name: source } if source == name),
+                            )
+                        {
+                            self.entry_read.set(Some(std::ptr::from_ref(read) as usize));
+                            let rendered = self.owned_value(v, scope);
+                            self.entry_read.set(None);
+                            let v = rendered?.expect(value, "Map value")?;
+                            return Ok(Rendered {
+                                ty: Scalar::Void,
+                                rust: format!("{target}.update_ref({view}, |__tsr_entry| {v})"),
+                            });
+                        }
                         let v = self.owned_value(v, scope)?.expect(value, "Map value")?;
                         (Scalar::Void, format!("{target}.set_ref({view}, {v})"))
                     }

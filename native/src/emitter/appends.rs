@@ -67,6 +67,10 @@ fn plain_text(expr: &Expr) -> bool {
                     && plain_number(&args[0])
         ),
         Expr::NumberText { value } => plain_number(value),
+        Expr::TextFromCodes {
+            points: false,
+            args,
+        } => !args.is_empty() && args.iter().all(plain_number),
         _ => false,
     }
 }
@@ -93,6 +97,15 @@ impl Emitter<'_> {
             let line = match part {
                 Expr::TextLiteral { units } if units.len() == 1 => format!("push({})", units[0]),
                 Expr::TextLiteral { units } => format!("extend_from_slice(&{units:?})"),
+                Expr::TextFromCodes { args, .. } => {
+                    // ToUint16 takes the low 16 bits of ToUint32. Each argument
+                    // is side-effect-free and cannot read the string being built.
+                    for arg in args {
+                        let code = self.uint32_operand(arg, scope)?;
+                        lines.push(format!("push({code} as u16)"));
+                    }
+                    continue;
+                }
                 Expr::Unwrap { value } => match &**value {
                     Expr::TextOp { input, args, .. }
                         if self.int_expression(&args[0], scope)?.is_some() =>

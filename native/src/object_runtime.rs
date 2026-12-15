@@ -511,7 +511,7 @@ pub mod __tsr_object {
 
     impl Drop for Batch {
         fn drop(&mut self) {
-            // A deep graph must not use one stack frame per level.
+            // Release the frontiers of a deep graph iteratively.
             let mut next = self.next.take();
             while let Some(mut batch) = next {
                 next = batch.next.take();
