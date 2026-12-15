@@ -9,7 +9,8 @@ title: Values and control flow
 For a union like `number | string | Uint8Array | null | undefined`, both `typeof value` and a test such as `typeof value === "object"` inspect the current member. Null and typed arrays report `"object"`. Undefined reports `"undefined"`. An expression like `typeof source.read()` calls the method once.
 
 - Local scalar constants and mutable bindings, assignment, standalone prefix and postfix numeric increments and decrements, conditional branches, `while` loops, `do...while` (also with an assignment in the condition), C-style `for` loops, `break`/`continue`, explicit returns, scalar operators, and calls to the module's functions.
-- An increment or decrement must update a mutable numeric local and cannot supply a value to another expression (class fields are the exception: `object.n++` of a number field works as a value, see [Classes](classes.md)).
+- Prefix and postfix increments and decrements of mutable number locals can supply values to expressions. The prefix form yields the new value and the postfix form yields the old one.
+- Compound assignments on number and bigint locals and `+=` on string locals produce the stored value. In `const next = x += f()`, the addition uses the value of `x` from before `f()` ran, even if the call changes `x`.
 - A `for` initializer declares locals or assigns existing ones, and its update is a comma list of such standalone updates; `continue` still runs the update, as in JavaScript.
 - Generated loops use labels only when the body needs them, so they build with warnings denied.
 - Chained assignments `a = b = v` (`v` evaluated once) and `const x = (o.f = v)`.

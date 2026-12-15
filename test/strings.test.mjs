@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -54,6 +55,32 @@ const STRINGS = ['', ' ', '  a b  ', '\u00a0\ufeff\u2028x\t\n', 'abcabc', 'ab', 
   'zz', '0b11', '  0X10', 'ﬀ', 'é', 'a\u0307'];
 const NUMBERS = [0, -0, 1, -1, 2, 3, 7, 10, 15, 16, 255, 0.5, 0.1, -0.1, 1 / 3, 1e21, 1e-7, 123.456, -255.5, 2 ** 53, 2 ** 60 + 7,
   NaN, Infinity, -Infinity, 9007199254740993, 5e-324, 1.7976931348623157e308, 3.14159, 1e100, 0.000123, 4294967295.5];
+
+test('string += converts the right operand once using the default primitive hint', async t => {
+  await compareStrings(t, `
+let calls = 0;
+class Label {
+  [Symbol.toPrimitive](hint: string): string { calls++; return '[' + hint + ']'; }
+}
+function optional(n: number | undefined, flag: boolean | null): string {
+  let text = '';
+  text += n;
+  text += flag;
+  return text;
+}
+export function append(): string {
+  let text = '>';
+  for (const n of [0, -0, 1e-7, 1e21, NaN, Infinity]) {
+    text += n;
+    text += n > 0;
+  }
+  text += 12345678901234567890n;
+  text += new Label();
+  text += text.length;
+  return text + '|' + calls + '|' + optional(undefined, null) + '|' + optional(2, false);
+}
+`, ['append']);
+});
 
 test('string and number built-ins match JavaScript', async t => {
   const { root, run, write, compile } = workspace(t);

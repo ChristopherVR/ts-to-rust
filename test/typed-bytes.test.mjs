@@ -182,17 +182,43 @@ test('standalone prefix and postfix numeric updates preserve JS arithmetic in na
 });
 
 test('numeric updates do not erase used results', async t => {
-  for (const [body, expected] of [
-    ['let value = 0; return (value += 1);', /unsupported/u],
-  ]) await t.test(body, child => {
-    const { root, write, compile } = workspace(child);
-    write('entry.ts', 'export function change(bytes: Uint8Array): number { ' + body + ' }');
-    write('generated.rs', 'previous output');
-    const result = compile();
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, expected);
-    assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');
-  });
+  await compareStrings(t, `
+function change(): number { let value = 0; return (value += 1); }
+export function updates(): string {
+  let value = change();
+  const start = value += (value = 7);
+  const left = (value -= 3) * (value *= 2);
+  const right = (value /= 4) + (value %= 2);
+  const power = value **= 3;
+  let bits = -5;
+  const unsigned = bits >>>= 1;
+  const mask = (bits &= 255) ^ (bits |= 16);
+  const shift = (bits <<= 2) + (bits >>= 3) + (bits ^= 5);
+  value += (value = 9);
+  let text = 'first';
+  text += (text = 'second');
+  return [start, left, right, power, value, unsigned, mask, shift, bits].join() + text;
+}
+export function captured(): string {
+  let n = 2;
+  const reset = (): number => { n = 10; return n; };
+  const next = n += reset();
+  const again = n *= 3;
+  n **= 2;
+  n >>= 2;
+  let text = 'a';
+  const result = text += next;
+  return result + ':' + text + ':' + again + ':' + n;
+}
+export function large(): string {
+  let n = 5n;
+  const raised = n **= 3n;
+  const divided = n /= 2n;
+  let message = '';
+  try { const invalid = n %= 0n; message = String(invalid); } catch (e) { message = String(e); }
+  return String(raised) + ':' + divided + ':' + n + ':' + message;
+}
+`, ['updates', 'captured', 'large']);
 });
 
 test('DataView integer reads preserve the typed-array window, signedness and byte order', async t => {

@@ -31431,7 +31431,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const op = update.operatorToken.kind === K16.AsteriskAsteriskEqualsToken ? "**=" : assignment.get(update.operatorToken.kind);
     const right = expression(update.right, locals);
-    const stored = op === "=" ? coerce(right, type, update.right) : combineField(type, op, read, right, update.right);
+    const stored = op === "=" ? coerce(right, type, update.right) : compoundValue(type, op, read, right, update.right);
     return { type, ir: { kind: "mutate", target, op: "setfield", args: [stored] } };
   }
   function stateUpdate(update, locals) {
@@ -31486,7 +31486,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const value = owned(expression(update.right, locals), update.right);
     if (op === "=") return [{ kind: "store", target, value: coerce(value, binding.type, update.right) }];
     const read = { kind: "load", target };
-    return [{ kind: "store", target, value: combineField(binding.type, op, read, value, update.right) }];
+    return [{ kind: "store", target, value: compoundValue(binding.type, op, read, value, update.right) }];
   }
   function stateArrayChange(node, binding, locals, statement) {
     const type = binding.type;
@@ -34274,6 +34274,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isBinaryExpression(node) && (assignment.has(node.operatorToken.kind) || node.operatorToken.kind === K16.AsteriskAsteriskEqualsToken)) {
       const changed2 = stateElementUpdate(node, locals) ?? stateValueUpdate(node, locals);
       if (changed2) return changed2;
+      const target = stripParens3(node.left);
+      const local = typescript_default.isIdentifier(target) && locals.get(checker.getSymbolAtLocation(target));
+      if (node.operatorToken.kind !== K16.EqualsToken && (local?.mutable || local?.cell) && ["f64", "bigint", "text"].includes(local.type)) {
+        const op = node.operatorToken.kind === K16.AsteriskAsteriskEqualsToken ? "**=" : assignment.get(node.operatorToken.kind);
+        const value = compoundLocal(local, op, node.right, locals);
+        return { type: local.type, ir: { kind: "assignvalue", name: local.name, value, cell: !!local.cell } };
+      }
     }
     if (typescript_default.isBinaryExpression(node) && assignment.has(node.operatorToken.kind)) {
       const left = stripParens3(node.left);
@@ -34284,7 +34291,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const bound = { ...target, object: { kind: "variable", name } };
         const op = assignment.get(node.operatorToken.kind);
         const value = expression(node.right, locals);
-        const stored = op === "=" ? coerce(value, member.type, node.right) : combineField(member.type, op, { kind: "load", target: bound }, value, node.right);
+        const stored = op === "=" ? coerce(value, member.type, node.right) : compoundValue(member.type, op, { kind: "load", target: bound }, value, node.right);
         return { type: member.type, ir: {
           kind: "bind",
           name,
@@ -37548,17 +37555,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const inner = definedOf(type) ?? nullishOf(type) ?? type;
     return ["f64", "text", "bool", "bigint"].includes(inner) || Boolean(classOf(inner)) || Boolean(funcOf(inner)) || Boolean(sharedRecordOf(inner)) || Boolean(recordOf(inner));
   }
+  function compoundLocal(local, op, right, locals) {
+    const variable = { kind: "variable", name: local.name };
+    const read = local.cell ? { kind: "cellget", cell: variable } : variable;
+    const name = "__tsr_previous" + chainCount++;
+    const then = compoundValue(local.type, op, { kind: "variable", name }, expression(right, locals), right);
+    return { kind: "bind", name, value: read, then };
+  }
   function cellAssignment(local, op, right, left, locals) {
     if (!op) fail2(left, "unsupported assignment of a local shared with a closure");
     const cell = { kind: "variable", name: local.name };
     const expr = expression(right, locals);
-    let value;
-    if (op === "=") value = coerce(expr, local.type, right);
-    else if (op === "+=" && local.type === "text") {
-      value = { kind: "textconcat", left: { kind: "cellget", cell }, right: toText(expr, right) };
-    } else if (local.type === "f64" && expr.type === "f64" && ["+=", "-=", "*=", "/=", "%="].includes(op)) {
-      value = { kind: "binary", op: op.slice(0, -1), left: { kind: "cellget", cell }, right: expr.ir };
-    } else fail2(left, "unsupported compound assignment of a local shared with a closure");
+    const value = op === "=" ? coerce(expr, local.type, right) : compoundValue(local.type, op, { kind: "cellget", cell }, expr, right);
     return [{ kind: "expr", value: { kind: "cellset", cell, value } }];
   }
   function closureKind(fnNode, enclosing = currentFunction, seen = /* @__PURE__ */ new Set()) {
@@ -41939,32 +41947,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     const local = typescript_default.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
-    if (operatorToken.kind === K16.AsteriskAsteriskEqualsToken && local?.mutable && local.type === "bigint" && !local.cell) {
-      const exponent = expression(right, locals);
-      if (exponent.type !== "bigint") fail2(right, "unsupported operand types for **=");
+    const op = operatorToken.kind === K16.AsteriskAsteriskEqualsToken ? "**=" : assignment.get(operatorToken.kind);
+    if (local?.cell) return cellAssignment(local, op, right, left, locals);
+    if (op && op !== "=" && local?.mutable && ["f64", "bigint", "text"].includes(local.type) && assignedIn(checker.getSymbolAtLocation(left), right)) {
+      return [{ kind: "assign", name: local.name, op: "=", value: compoundLocal(local, op, right, locals) }];
+    }
+    if (op && op !== "=" && local?.mutable && (op === "**=" || local.type === "bigint")) {
       return [{
         kind: "assign",
         name: local.name,
         op: "=",
-        value: bigintOperation("**", { kind: "variable", name: local.name }, exponent.ir)
+        value: compoundValue(local.type, op, { kind: "variable", name: local.name }, expression(right, locals), right)
       }];
     }
-    if (operatorToken.kind === K16.AsteriskAsteriskEqualsToken && local?.mutable && local.type === "f64") {
-      const exponent = expression(right, locals);
-      if (exponent.type !== "f64") fail2(right, "unsupported operand types for **=");
-      return [{
-        kind: "assign",
-        name: local.name,
-        op: "=",
-        value: { kind: "pow", left: { kind: "variable", name: local.name }, right: exponent.ir }
-      }];
-    }
-    if (local?.cell) return cellAssignment(local, assignment.get(operatorToken.kind), right, left, locals);
     if (local?.reassignable && operatorToken.kind === K16.EqualsToken) return collectionAssignment(left, local, right, locals);
     if (local?.mutable && operatorToken.kind === K16.EqualsToken && isCollection(definedOf(local.type) ?? local.type)) {
       return collectionAssignment(left, local, right, locals);
     }
-    const op = assignment.get(operatorToken.kind);
     if (!op || !local?.mutable) fail2(left, "assignment requires a mutable scalar let binding in this function");
     const operand = stripParens3(right);
     const compound = op === "=" && local.type === "f64" && typescript_default.isBinaryExpression(operand) && { [K16.PlusToken]: "+=", [K16.MinusToken]: "-=", [K16.AsteriskToken]: "*=", [K16.SlashToken]: "/=" }[operand.operatorToken.kind];
@@ -41974,15 +41973,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const expr = expression(right, locals);
     if (op === "=") return [{ kind: "assign", name: local.name, op, value: coerce(expr, local.type, right) }];
-    if (local.type === "bigint" && expr.type === "bigint" && op !== ">>>=") {
-      return [{
-        kind: "assign",
-        name: local.name,
-        op: "=",
-        value: bigintOperation(op.slice(0, -1), { kind: "variable", name: local.name }, expr.ir)
-      }];
+    if (op === "+=" && local.type === "text") {
+      return [{ kind: "assign", name: local.name, op, value: toText(expr, right) }];
     }
-    if (expr.type !== local.type || local.type !== "f64" && !(op === "+=" && local.type === "text")) {
+    if (expr.type !== local.type || local.type !== "f64") {
       fail2(right, "assignment requires a matching scalar type; arithmetic assignment requires numbers");
     }
     return [{ kind: "assign", name: local.name, op, value: expr.ir }];
@@ -45737,7 +45731,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (definedOf(object.type)) fail2(access.expression, "changing a field of an object that may be missing is unsupported here; test it first");
     return { kind: "field", object: object.ir, field: member.ir };
   }
-  function combineField(type, op, read, value, valueNode, asserted = false) {
+  function compoundValue(type, op, read, value, valueNode, asserted = false) {
     if (asserted && type === "optionalnumber" && value.type === "f64") {
       return coerce(
         { type: "f64", ir: { kind: "binary", op: op.slice(0, -1), left: { kind: "unwrap", value: read }, right: value.ir } },
@@ -45746,6 +45740,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       );
     }
     if (op === "+=" && type === "text") return { kind: "textconcat", left: read, right: toText(value, valueNode) };
+    if (type === "bigint" && value.type === "bigint" && op !== ">>>=") return bigintOperation(op.slice(0, -1), read, value.ir);
     if (type !== "f64" || value.type !== "f64") fail2(valueNode, "arithmetic assignment requires numbers (or += on a string)");
     if (op === "**=") return { kind: "pow", left: read, right: value.ir };
     return { kind: "binary", op: op.slice(0, -1), left: read, right: value.ir };
@@ -45765,7 +45760,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: "expr", value: { kind: "call", name: fn.name, args: [object.ir, coerce(value, fn.params[0], valueNode)] } }];
     }
     const type = member.type;
-    const combine = (read) => combineField(type, op, read, value, valueNode, asserted);
+    const combine = (read) => compoundValue(type, op, read, value, valueNode, asserted);
     const local = ctorFieldLocal(left.expression, member);
     if (local) {
       if (op === "=") return [{ kind: "assign", name: local, op, value: coerce(value, type, valueNode) }];

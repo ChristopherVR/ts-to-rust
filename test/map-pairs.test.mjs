@@ -63,7 +63,7 @@ export async function iterators(): Promise<string> {
   const it = WEIGHTS[Symbol.iterator]();
   const first = it.next();
   let result = first.done ? '' : first.value[0];
-  for (const pair of it) result += String(pair[1]);
+  for (const pair of it) result += pair[1];
   for await (const [key, value] of WEIGHTS) result += key + value;
   for await (const item of SET) result += item;
   return result + [...pairsOf()].map(p => p[0] + p[1]).join() + [...SET[Symbol.iterator]()].join() + [...valuesOf()].join() + list(WEIGHTS, SET);
