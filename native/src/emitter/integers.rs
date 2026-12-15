@@ -1726,6 +1726,46 @@ impl Emitter<'_> {
         )))
     }
 
+    /// Optional byte reads still need a bounds check, but a proved integer
+    /// index needs neither a conversion to f64 nor a fractional-part test.
+    pub(super) fn optional_byte(&self, expr: &Expr, scope: &Scopes) -> Result<Option<String>> {
+        let Some((input @ Expr::Variable { name }, index, true)) = indexed(expr) else {
+            return Ok(None);
+        };
+        if scope
+            .get(name)
+            .is_none_or(|local| local.ty != Scalar::Bytes)
+            || self.int_range(index, scope).is_none()
+        {
+            return Ok(None);
+        }
+        let bytes = self
+            .expression(input, scope)?
+            .expect(Scalar::Bytes, "indexed bytes")?;
+        self.element_at(&format!("({bytes})"), index, ".copied()", scope)
+            .map(Some)
+    }
+
+    pub(super) fn byte_literal_equality(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        op: Binary,
+        scope: &Scopes,
+    ) -> Result<Option<String>> {
+        for (read, constant) in [(left, right), (right, left)] {
+            if let Some(byte) = literal(constant).and_then(|n| u8::try_from(n).ok())
+                && let Some(read) = self.optional_byte(strip(read), scope)?
+            {
+                let compare = if op == Binary::Eq { "==" } else { "!=" };
+                return Ok(Some(format!(
+                    "{read} {compare} ::core::option::Option::Some({byte}_u8)"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn element_at(
         &self,
         items: &str,

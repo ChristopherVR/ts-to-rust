@@ -76,6 +76,45 @@ fn plain_text(expr: &Expr) -> bool {
 }
 
 impl Emitter<'_> {
+    /// A single optional UTF-16 unit. Unlike string indexing, charAt returns
+    /// an empty string outside the input, so extending by None is a no-op.
+    fn append_unit(&self, value: &Expr, scope: &Scopes) -> Result<Option<String>> {
+        let some = "::core::option::Option::Some";
+        Ok(match super::integers::strip(value) {
+            Expr::TextLiteral { units } if units.is_empty() => {
+                Some("::core::option::Option::None::<u16>".into())
+            }
+            Expr::TextLiteral { units } if units.len() == 1 => {
+                Some(format!("{some}({}_u16)", units[0]))
+            }
+            Expr::TextFromCodes {
+                args,
+                points: false,
+            } if args.len() == 1 && plain_number(&args[0]) => {
+                let code = self.uint32_operand(&args[0], scope)?;
+                Some(format!("{some}({code} as u16)"))
+            }
+            Expr::TextCharAt { input, args }
+                if matches!(&**input, Expr::Variable { .. } | Expr::TextLiteral { .. })
+                    && args.len() == 1
+                    && plain_number(&args[0]) =>
+            {
+                let text = self.text_view(input, scope)?;
+                if self.int_expression(&args[0], scope)?.is_some() {
+                    Some(self.element_at(&text, &args[0], ".copied()", scope)?)
+                } else {
+                    let index = self
+                        .expression(&args[0], scope)?
+                        .expect(Scalar::F64, "charAt index")?;
+                    let module = self.text_module();
+                    self.require_helpers(&["text_at", "text_integer"]);
+                    Some(format!("self::{module}::at({text}, {index})"))
+                }
+            }
+            _ => None,
+        })
+    }
+
     /// The calls on the string local `name` that append `value`'s pieces to it, when every
     /// piece is computed without calls and none reads `name` (so appending piece by piece
     /// leaves the same string JavaScript builds); None otherwise.
@@ -85,11 +124,33 @@ impl Emitter<'_> {
         value: &Expr,
         scope: &Scopes,
     ) -> Result<Option<Vec<String>>> {
+        // The conditional remains lazy. Neither branch constructs a temporary Vec.
+        if crate::effects::expression_names(value).contains(name) {
+            return Ok(None);
+        }
+        match super::integers::strip(value) {
+            Expr::Conditional { test, yes, no } => {
+                if let (Some(yes), Some(no)) =
+                    (self.append_unit(yes, scope)?, self.append_unit(no, scope)?)
+                {
+                    let test = self
+                        .expression(test, scope)?
+                        .expect(Scalar::Bool, "conditional test")?;
+                    return Ok(Some(vec![format!(
+                        "extend(if {test} {{ {yes} }} else {{ {no} }})"
+                    )]));
+                }
+            }
+            Expr::TextCharAt { .. } => {
+                if let Some(unit) = self.append_unit(value, scope)? {
+                    return Ok(Some(vec![format!("extend({unit})")]));
+                }
+            }
+            _ => {}
+        }
         let mut parts = Vec::new();
         pieces(value, &mut parts);
-        if !parts.iter().all(|part| plain_text(part))
-            || crate::effects::expression_names(value).contains(name)
-        {
+        if !parts.iter().all(|part| plain_text(part)) {
             return Ok(None);
         }
         let mut lines = Vec::new();

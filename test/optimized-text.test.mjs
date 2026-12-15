@@ -5,6 +5,54 @@ import { compareStrings, success, workspace } from './support/compare.mjs';
 
 const workloads = readFileSync(new URL('../scripts/bench/workloads.ts', import.meta.url), 'utf8');
 
+test('single-unit appends preserve charAt bounds, truncation, surrogates and lazy branches', async t => {
+  const src = `
+function lower(text: string): string {
+  let result = '';
+  let i = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    result += c >= 65 && c <= 90 ? String.fromCharCode(c + 32) : text.charAt(i);
+    i++;
+  }
+  return result;
+}
+function unit(text: string, i: number): string {
+  let out = '';
+  out += text.charAt(i);
+  out += i < 0 ? text.charAt(i) : String.fromCharCode(65794);
+  out += i < 0 ? '' : 'X';
+  return out;
+}
+export function kept(): string {
+  const text = 'Ab9😀文Z';
+  return [lower(text), unit(text, -1), unit(text, -0.75), unit(text, NaN),
+    unit(text, 0.5), unit(text, 9007199254740992), unit(text, 6)].join('|');
+}
+`;
+  await compareStrings(t, src, ['kept']);
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', src);
+  success(compile());
+  assert.doesNotMatch(read('generated.rs'), /::char_at\(|::from_codes\(/u);
+});
+
+test('optional byte reads preserve negative, fractional, missing and very large indexes', async t => {
+  await compareStrings(t, `
+function inspect(bytes: Uint8Array, n: number): string {
+  let out = '';
+  for (let i = bytes.length - 1; i >= -1; i--) {
+    out += String(bytes[i] === 80) + String(75 !== bytes[i + 1]) + String(bytes[i] === bytes[i + 2]);
+    out += String(bytes[i + 4294967296] ?? -1);
+  }
+  return out + ':' + String(bytes[n] ?? 77) + ':' + String(bytes[bytes.length - 1] ?? 88);
+}
+export function reads(): string {
+  const data = new Uint8Array([80, 75, 255, 75, 0]);
+  return inspect(data, .25) + inspect(data, -1) + inspect(new Uint8Array(0), 1);
+}`, ['reads']);
+});
+
 test('binary, text, search and array workloads match Node over mixed and empty inputs', async t => {
   await compareStrings(t, workloads + `
 function values(data: Uint8Array, text: string): string {

@@ -10,7 +10,7 @@ mod __tsr_text_ops {
 
     // @end-helper
     // @helper text_at
-    fn at(text: &[u16], index: f64) -> Option<u16> {
+    pub(super) fn at(text: &[u16], index: f64) -> Option<u16> {
         let index = integer(index);
         if index < 0.0 || index >= text.len() as f64 {
             return None;

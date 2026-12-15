@@ -9615,6 +9615,12 @@ impl<'m> Emitter<'m> {
                 index,
                 relative,
             } => {
+                if let Some(read) = self.optional_byte(expr, scope)? {
+                    return Ok(Rendered {
+                        ty: Scalar::OptionalNumber,
+                        rust: format!("{read}.map(::core::primitive::f64::from)"),
+                    });
+                }
                 let input = self
                     .expression(input, scope)?
                     .expect(Scalar::Bytes, "byte input")?;
@@ -9731,7 +9737,9 @@ impl<'m> Emitter<'m> {
                         },
                     ))
                 };
-                if let Some(rust) =
+                if let Some(rust) = self.byte_literal_equality(left, right, *op, scope)? {
+                    (Scalar::Bool, wrap(rust))
+                } else if let Some(rust) =
                     self.text_byte_equality(left, right, *op == Binary::Ne, scope)?
                 {
                     (Scalar::Bool, wrap(rust))
