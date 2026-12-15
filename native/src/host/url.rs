@@ -73,6 +73,20 @@ pub mod __tsr_host_url {
 
     impl Eq for SearchParams {}
 
+    impl SearchParams {
+        // Each step reads the current list. Release the lock before running
+        // user code, which may change the parameters or replace the URL query.
+        pub fn entries(self) -> impl Iterator<Item = (Vec<u16>, Vec<u16>, Self)> {
+            let mut index = 0;
+            ::std::iter::from_fn(move || {
+                let state = lock(&self.0);
+                let (name, value) = state.list.get(index)?;
+                index += 1;
+                Some((units(name), units(value), self.clone()))
+            })
+        }
+    }
+
     fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
         state.lock().unwrap_or_else(PoisonError::into_inner)
     }

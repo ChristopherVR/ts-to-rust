@@ -231,6 +231,79 @@ export function invalid(): string {
 `);
 });
 
+test('URLSearchParams iteration follows live edits and keeps each current pair stable', async t => {
+  await matchesNode(t, `
+/// <reference lib="dom.iterable" />
+let calls = 0;
+function once(p: URLSearchParams): URLSearchParams { calls++; return p; }
+export function loops(): string {
+  const u = new URL('https://example.org/?a=1&b=2&a=3&c=4');
+  const p = u.searchParams;
+  const seen: string[] = [];
+  for (const [name, value] of once(p)) {
+    if (name === 'a') {
+      p.delete('b');
+      if (value === '1') p.append('z', '💡');
+    }
+    seen.push(name + value);
+  }
+  for (const key of p.keys()) {
+    if (key === 'c') continue;
+    seen.push(key);
+  }
+  for (const value of p.values()) {
+    seen.push(value);
+    if (value === '1') u.search = '?new=X&next=Y&last=Z';
+  }
+  for (const [, value] of p.entries()) {
+    if (value === 'Z') break;
+    seen.push(value);
+  }
+  for (const [key] of new URLSearchParams('')) seen.push(key);
+  return calls + '|' + seen.join(',') + '|' + u.href;
+}
+export function callbacks(): string {
+  const url = new URL('https://example.org/?k=0&k=1&a=2');
+  const p = url.searchParams;
+  let trace = '';
+  once(p).forEach((value, key, self) => {
+    trace += key + value + (self === p);
+    if (value === '0') { self.append('end', 'x'); return; }
+    if (value === '1') url.search = '?a=5&b=6&c=7&d=8';
+    trace += ':' + value;
+  });
+  let count = 0;
+  p.forEach(() => { count++; });
+  p.forEach(function(value) { trace += arguments.length + value; });
+  try {
+    p.forEach((value, key) => {
+      if (key === 'c') throw new Error(value);
+      trace += key;
+    });
+  } catch (e) { trace += String(e); }
+  return calls + '|' + trace + '|' + count;
+}
+`);
+});
+
+test('URLSearchParams iteration works with the compiler declarations without DOM', t => {
+  const space = workspace(t);
+  const config = JSON.parse(space.read('tsconfig.json'));
+  config.compilerOptions.lib = ['ES2022'];
+  space.write('tsconfig.json', JSON.stringify(config));
+  space.write('entry.ts', `
+    export function read(): string {
+      const p = new URLSearchParams('a=1&b=2');
+      let s = '';
+      for (const [key, value] of p.entries()) s += key + value;
+      p.forEach((value, key) => { s += value + key; });
+      return s;
+    }
+  `);
+  const result = space.compile();
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('fileURLToPath and pathToFileURL match Node for both variants and the platform', async t => {
   const next = random(23);
   const PIECES = ['/', '\\', 'a', 'C:', 'c:', '%', '#', '?', ' ', '\n', '\t', '..', '.', '😀', 'é', '\\\\', '//', 'srv',
@@ -445,7 +518,7 @@ test('URL forms the layer cannot make exact fail at conversion', async t => {
   const cases = [
     ['const u = new URL("http://h/"); export const x = u.origin;\nexport function f(): void { u.origin = "x"; }', /origin/u],
     ['export function f(): string { const u = new URL("http://h/"); u.pathname += "x"; return u.href; }', /only = assigns/u],
-    ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }); return n; }', /forEach/u],
+    ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }, p); return n; }', /forEach takes one callback/u],
     ['export function f(key: string): string { return new URLSearchParams({ [key]: "v" }).toString(); }', /literal property names/u],
     ['export function f(): string { return __dirname; }', /not defined in an ES module/u],
   ];

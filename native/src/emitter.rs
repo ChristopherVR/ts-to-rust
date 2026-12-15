@@ -2291,7 +2291,11 @@ impl<'m> Emitter<'m> {
                 self.line(depth, &format!("{rust};"));
             }
             Stmt::ForEach { input, callback }
-                if self.expression_type(input, scope)?.map_key().is_some() =>
+                if {
+                    let ty = self.expression_type(input, scope)?;
+                    ty.map_key().is_some()
+                        || ty == Scalar::host(crate::types::Host::UrlSearchParams)
+                } =>
             {
                 let ty = self.expression_type(input, scope)?;
                 if callback.accumulator.is_some() {
@@ -2316,7 +2320,7 @@ impl<'m> Emitter<'m> {
                     scope,
                     callback.result,
                     depth,
-                    Some(label),
+                    Some((label, callback.other.as_ref())),
                     &[],
                 )?;
             }
@@ -3012,9 +3016,8 @@ impl<'m> Emitter<'m> {
         outcome
     }
 
-    /// A loop over a `Map` (key and value) or a `Set` (key only), as `for...of` or, with a
-    /// callback label, `forEach` (where `return` ends the current call). Unnamed or unused
-    /// parts are not bound. The body cannot change the collection it iterates.
+    /// Map and Set borrow their entries. URLSearchParams yields owned pairs
+    /// and a handle for the third forEach argument, so the list can change.
     #[allow(clippy::too_many_arguments)]
     fn map_loop(
         &self,
@@ -3025,23 +3028,32 @@ impl<'m> Emitter<'m> {
         scope: &mut Scopes,
         result: Scalar,
         depth: usize,
-        callback: Option<usize>,
+        callback: Option<(usize, Option<&String>)>,
         labels: &[String],
     ) -> Result<()> {
         let ty = self.expression_type(input, scope)?;
-        let Some(key_ty) = ty.map_key() else {
-            return invalid("expected a Map or a Set to iterate");
+        let params = ty == Scalar::host(crate::types::Host::UrlSearchParams);
+        let (key_ty, value_ty) = if params {
+            (Scalar::Text, Some(Scalar::Text))
+        } else if let Some(key_ty) = ty.map_key() {
+            (key_ty, ty.map_value())
+        } else {
+            return invalid("expected a Map, Set or URLSearchParams to iterate");
         };
-        let value_ty = ty.map_value();
         if value.is_some() && value_ty.is_none() {
             return invalid("a Set has no separate values");
         }
-        if let Expr::Variable { name } = input
+        if !params
+            && let Expr::Variable { name } = input
             && crate::effects::assigned_names(body).contains(name.as_str())
         {
             return invalid("a Map or Set cannot change while it is iterated");
         }
-        let (source, _) = self.receiver(input, scope)?;
+        let source = if params {
+            self.expression(input, scope)?.rust
+        } else {
+            self.receiver(input, scope)?.0
+        };
         let used = crate::effects::used_names(body);
         let key = key.filter(|name| used.contains(name.as_str()));
         let value = value.filter(|name| used.contains(name.as_str()));
@@ -3058,17 +3070,26 @@ impl<'m> Emitter<'m> {
                     Local {
                         ty,
                         mutable: false,
-                        borrowed: ty.is_owned(),
+                        borrowed: !params && ty.is_owned(),
                     },
                 )?;
                 let emitted = self.emitted_name(name, scope);
-                Ok(if ty.is_owned() {
+                Ok(if params || ty.is_owned() {
                     emitted.to_owned()
                 } else {
                     format!("&{emitted}")
                 })
             };
             let header = match value_ty {
+                Some(value_ty) if params => {
+                    let owner = callback
+                        .and_then(|(_, name)| name)
+                        .filter(|name| used.contains(name.as_str()));
+                    let key = pattern(key, key_ty)?;
+                    let value = pattern(value, value_ty)?;
+                    let owner = pattern(owner, ty)?;
+                    format!("for ({key}, {value}, {owner}) in ({source}).entries() {{")
+                }
                 None => format!("for {} in {source}.iter() {{", pattern(key, key_ty)?),
                 Some(value_ty) => match (key, value) {
                     (_, None) => format!("for {} in {source}.keys() {{", pattern(key, key_ty)?),
@@ -3088,7 +3109,7 @@ impl<'m> Emitter<'m> {
                 None => self.loop_body(start, depth, Loop::Plain, labels, || {
                     self.statements(body, scope, result, depth + 1, Loop::Plain)
                 })?,
-                Some(label) => {
+                Some((label, _)) => {
                     let saved = self.output.replace(String::new());
                     self.callbacks
                         .borrow_mut()

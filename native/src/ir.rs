@@ -376,7 +376,7 @@ pub(crate) struct Callback {
     /// The element's index, as a number.
     #[serde(default)]
     pub index: Option<String>,
-    /// The second element a `sort` comparator compares the first with.
+    /// The second element in a sort comparator or the URLSearchParams owner in forEach.
     #[serde(default)]
     pub other: Option<String>,
     #[serde(rename = "type")]
@@ -2125,8 +2125,8 @@ pub(crate) enum Stmt {
         value: Expr,
     },
     /// `for (const [key, value] of map)`, `for (const key of map.keys())`,
-    /// `for (const value of map.values())` and `for (const value of set)`. Unnamed parts are
-    /// not bound. The body cannot change `input`.
+    /// `for (const value of map.values())` and `for (const value of set)`.
+    /// URLSearchParams uses the same key/value bindings with a live cursor.
     ForOfMap {
         #[serde(default)]
         key: Option<String>,

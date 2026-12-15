@@ -8236,9 +8236,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: 'arrayliteral', type, items };
   }
 
-  // The compiler type of a Map or Set expression, or undefined.
-  function collectionType(node) {
+  // URLSearchParams shares the entry loop, but not the Map operations.
+  function collectionType(node, iteration = false) {
     const value = valueType(typeAt(node));
+    if (iteration && value === 'host<urlsearchparams>') return value;
     const type = sharedCollectionOf(value)?.sharedCollection ?? value;
     return keyOf(type) ? type : undefined;
   }
@@ -8621,18 +8622,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { prefix, ir: { kind: 'mapchange', op, name: local.name, args: lowered }, local, symbol };
   }
 
-  // `for...of` over a Map (with `[key, value]` destructuring), its keys() or values(), or a Set.
+  // `for...of` over a Map, URLSearchParams, their keys or values, or a Set.
   function mapLoop(node, locals, result) {
     let source = stripParens(node.expression);
     let part = 'entries';
     if (ts.isCallExpression(source) && ts.isPropertyAccessExpression(source.expression) && !q(source.expression)
         && !q(source) && !source.arguments.length && ['keys', 'values', 'entries'].includes(source.expression.name.text)
-        && collectionType(source.expression.expression)) {
+        && collectionType(source.expression.expression, true)) {
       part = source.expression.name.text;
       source = stripParens(source.expression.expression);
     }
-    const type = collectionType(source);
+    const type = collectionType(source, true);
     if (!type) return undefined;
+    const params = type === 'host<urlsearchparams>';
     if (setOf(type)) {
       // `set.entries()`: `[value, value]` tuples, through an entries() iterator.
       if (part === 'entries' && source !== stripParens(node.expression)) return undefined;
@@ -8641,34 +8643,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const list = node.initializer;
     if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1 || list.declarations[0].type
         || (list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const) {
-      fail(list, 'for...of over a Map or Set requires one const binding');
+      fail(list, params ? 'for...of over URLSearchParams requires one const binding' : 'for...of over a Map or Set requires one const binding');
     }
     const binding = list.declarations[0].name;
     const names = [];
     if (part === 'entries') {
       if (!ts.isArrayBindingPattern(binding) || binding.elements.length > 2) {
-        fail(binding, 'for...of over a Map needs [key, value] destructuring');
+        fail(binding, params ? 'URLSearchParams entries need [key, value] destructuring' : 'for...of over a Map needs [key, value] destructuring');
       }
       binding.elements.forEach(element => {
         if (ts.isOmittedExpression(element)) return names.push(undefined);
         if (element.dotDotDotToken || element.initializer || element.propertyName || !ts.isIdentifier(element.name)) {
-          fail(element, 'Map entry bindings must be plain names');
+          fail(element, params ? 'URLSearchParams entry bindings must be plain names' : 'Map entry bindings must be plain names');
         }
         names.push(element.name);
       });
     } else {
-      if (!ts.isIdentifier(binding)) fail(binding, 'for...of over Map keys or values, or a Set, needs one name');
+      if (!ts.isIdentifier(binding)) fail(binding, params ? 'URLSearchParams keys and values need one name' : 'for...of over Map keys or values, or a Set, needs one name');
       names.push(part === 'keys' ? binding : undefined, part === 'values' ? binding : undefined);
     }
     const input = expression(source, locals);
     const bodyScope = new Map(locals);
-    const types = [keyOf(type), mapOf(type)?.[1]];
+    const types = params ? ['text', 'text'] : [keyOf(type), mapOf(type)?.[1]];
     const [key, value] = [0, 1].map(index => {
       if (!names[index]) return undefined;
-      loopBorrowed.add(checker.getSymbolAtLocation(names[index]));
-      return bindLocal(names[index], { type: types[index], mutable: false, loopBorrow: true }, bodyScope).name;
+      if (!params) loopBorrowed.add(checker.getSymbolAtLocation(names[index]));
+      return bindLocal(names[index], { type: types[index], mutable: false, loopBorrow: !params }, bodyScope).name;
     });
-    const iterated = ts.isIdentifier(source) && checker.getSymbolAtLocation(source);
+    const iterated = !params && ts.isIdentifier(source) && checker.getSymbolAtLocation(source);
     if (iterated) iterating.add(iterated);
     try {
       const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
@@ -8686,13 +8688,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `map.forEach((value, key) => ...)` and `set.forEach(value => ...)`.
   function mapForEach(call, locals) {
     const receiver = call.expression.expression;
-    const type = collectionType(receiver);
+    const type = collectionType(receiver, true);
     if (call.arguments.length !== 1) fail(call, 'forEach takes one callback (no thisArg)');
     const fnNode = stripParens(call.arguments[0]);
     if (setOf(type) && (isFunctionValue(fnNode)) && fnNode.parameters.length > 1) {
       fail(fnNode.parameters[1], 'Set.forEach passes each value twice; use one parameter');
     }
     const input = expression(receiver, locals);
+    if (type === 'host<urlsearchparams>') {
+      const callback = lowerCallback(call.arguments[0], locals, { element: 'text', index: 'text',
+        result: 'optionalnumber', void: true, owner: 'URLSearchParams' });
+      return [{ kind: 'foreach', input: input.ir, callback }];
+    }
     const iterated = ts.isIdentifier(stripParens(receiver)) && checker.getSymbolAtLocation(stripParens(receiver));
     if (iterated) iterating.add(iterated);
     try {
@@ -9077,6 +9084,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     owner = 'array', skipElement = false, spread = false, source }) {
     fnNode = stripParens(fnNode);
     const roles = reduce ? ['accumulator', 'element', 'index'] : owner === 'Set' ? ['element']
+      : owner === 'URLSearchParams' ? ['element', 'index', 'other']
       : owner === 'sort' ? ['element', 'other'] : ['element', 'index'];
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
@@ -9262,7 +9270,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         })(fnNode.body);
         return;
       }
-      const type = role === 'accumulator' ? result : role === 'index' ? indexType : element;
+      const type = role === 'accumulator' ? result : role === 'index' ? indexType
+        : owner === 'URLSearchParams' && role === 'other' ? 'host<urlsearchparams>' : element;
       const paramType = checker.getTypeAtLocation(param.name);
       // The `any` element of a dynamic array (`any[]`) is a dynamic value, and one TypeScript
       // types as a record or array is a view of it (see `dynamic.view`).
@@ -9274,7 +9283,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (declared !== type && !borrows) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true }, scope);
-      if (owner !== 'array' && owner !== 'sort' && role !== 'accumulator') loopBorrowed.add(checker.getSymbolAtLocation(param.name));
+      if (owner !== 'array' && owner !== 'sort' && owner !== 'URLSearchParams' && role !== 'accumulator') loopBorrowed.add(checker.getSymbolAtLocation(param.name));
       callback[role] = binding.name;
     });
     const savedTruthy = truthyReturn, savedSpread = spreadReturn;
@@ -15298,7 +15307,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fallback) return [fallback.statement];
       if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
           && call.expression.name.text === 'forEach' && !q(call.expression) && !q(call)
-          && collectionType(call.expression.expression)) {
+          && collectionType(call.expression.expression, true)) {
         return mapForEach(call, locals);
       }
       if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
