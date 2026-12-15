@@ -7370,7 +7370,19 @@ function createHost(ctx) {
     const crypto = lower(node.expression.expression, locals, "host<crypto>", "the crypto object");
     return [{ kind: "hostupdate", op: "getRandomValues", name: target.local.name, args: [crypto] }];
   }
-  const CONSOLE = { log: "log", info: "log", debug: "log", error: "error", warn: "error", assert: "assert" };
+  const CONSOLE = {
+    log: "log",
+    info: "log",
+    debug: "log",
+    dirxml: "log",
+    error: "error",
+    warn: "error",
+    assert: "assert",
+    dir: "dir",
+    group: "group",
+    groupCollapsed: "group",
+    groupEnd: "group_end"
+  };
   function statement(node, locals) {
     node = strip3(node);
     if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
@@ -7381,17 +7393,23 @@ function createHost(ctx) {
     if (!function_) fail3(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
     const args = [];
     const inputs = [...node.arguments];
-    if (function_ === "assert") {
+    if (function_ === "dir" && (inputs.length > 1 || inputs.some(typescript_default.isSpreadElement))) {
+      fail3(node, "console.dir supports a single primitive without inspection options");
+    }
+    if (function_ === "group_end" && inputs.length) fail3(node, "console.groupEnd takes no arguments");
+    const leadingSpread = function_ === "assert" && inputs.length && typescript_default.isSpreadElement(inputs[0]);
+    if (function_ === "assert" && !leadingSpread) {
       const test = inputs.shift();
-      if (test && typescript_default.isSpreadElement(test)) fail3(test, "console.assert requires a separate condition before a spread");
       args.push(test ? ctx.condition(test, locals).ir : { kind: "literal", type: "bool", value: "false" });
     }
     for (const arg of inputs) {
       if (typescript_default.isSpreadElement(arg)) {
-        const value2 = ctx.readShared(ctx.expression(arg.expression, locals), arg.expression);
+        const source = copyBuffer(ctx.readShared(ctx.expression(arg.expression, locals), arg.expression));
+        const value2 = ctx.numericUnionElements(source) ?? source;
         if (value2.type === "text") args.push({ kind: "textop", op: "codepoints", input: value2.ir });
+        else if (value2.type === "bytes" || ctx.numericTyped(value2.type)) args.push({ kind: "typedtoarray", input: value2.ir });
         else if (["array<text>", "array<f64>", "array<bool>"].includes(value2.type)) args.push(value2.ir);
-        else fail3(arg, "console spread requires a string or an array of strings, numbers or booleans");
+        else fail3(arg, "console spread requires a string, a numeric typed array, a Buffer or an array of strings, numbers or booleans");
         continue;
       }
       const value = ctx.expression(strip3(arg), locals);
@@ -7404,7 +7422,7 @@ function createHost(ctx) {
         fail3(arg, "console output supports strings, numbers, booleans, null and undefined");
       }
     }
-    return [{ kind: "expr", value: { kind: "host", op: "console." + function_, args } }];
+    return [{ kind: "expr", value: { kind: "host", op: leadingSpread ? "console.assert_spread" : "console." + function_, args } }];
   }
   function domException(node, locals) {
     node = strip3(node);
@@ -28692,6 +28710,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     rawBytes: (value) => isRawBufferMember(value.type) ? { type: "typed<u8>", ir: rawBufferBytes(value.ir) } : value,
     byteLengthIr,
     numericTyped,
+    numericUnionElements,
     changeableLocal,
     coerce: (value, target, node) => coerce(value, target, node),
     stripAssertions: (node) => stripAssertions(node),

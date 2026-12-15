@@ -247,21 +247,59 @@ pub mod __tsr_host_console {
         out
     }
 
+    ::std::thread_local! {
+        static INDENT: ::std::cell::Cell<usize> = const { ::std::cell::Cell::new(0) };
+    }
+
     fn line(text: Vec<u16>) -> Vec<u8> {
-        let mut line = ::std::string::String::from_utf16_lossy(&text).into_bytes();
-        line.push(b'\n');
+        let text = ::std::string::String::from_utf16_lossy(&text);
+        let indent = INDENT.get();
+        if indent == 0 {
+            let mut line = text.into_bytes();
+            line.push(b'\n');
+            return line;
+        }
+        // A trailing newline starts an empty line which also gets a prefix.
+        let prefix = " ".repeat(indent);
+        let mut line = Vec::new();
+        for part in text.split('\n') {
+            line.extend_from_slice(prefix.as_bytes());
+            line.extend_from_slice(part.as_bytes());
+            line.push(b'\n');
+        }
         line
+    }
+
+    pub fn group(args: &[Arg]) {
+        if !args.is_empty() {
+            log(args);
+        }
+        INDENT.set(INDENT.get() + 2);
+    }
+
+    pub fn group_end(_: &[Arg]) {
+        INDENT.set(INDENT.get().saturating_sub(2));
+    }
+
+    pub fn dir(args: &[Arg]) {
+        let mut text = Vec::new();
+        shown(&mut text, args.first().unwrap_or(&Arg::Undefined), true);
+        write_output(text);
     }
 
     /// `console.log(...)`: a line on standard output.
     pub fn log(args: &[Arg]) {
+        write_output(format(args));
+    }
+
+    fn write_output(text: Vec<u16>) {
         // `wasm32` has no standard output: the line goes to the host console.
         #[cfg(target_arch = "wasm32")]
-        super::__tsr_js::write_line(&line(format(args)), false);
+        super::__tsr_js::write_line(&line(text), false);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut stdout = ::std::io::stdout().lock();
-            let _ = stdout.write_all(&line(format(args)));
+            let _ = stdout.write_all(&line(text));
             let _ = stdout.flush();
         }
     }
@@ -269,6 +307,18 @@ pub mod __tsr_host_console {
     /// `console.error(...)`: a line on standard error.
     pub fn error(args: &[Arg]) {
         write_error(format(args));
+    }
+
+    // A leading spread can be empty. Only the fully expanded list tells
+    // us which argument is the condition.
+    pub fn assert_spread(args: &[Arg]) {
+        let condition = match args.first() {
+            Some(Arg::Bool(value)) => *value,
+            Some(Arg::Number(value)) => *value != 0.0 && !value.is_nan(),
+            Some(Arg::Text(value)) => !value.is_empty(),
+            _ => false,
+        };
+        assert(condition, args.get(1..).unwrap_or_default());
     }
 
     pub fn assert(condition: bool, args: &[Arg]) {

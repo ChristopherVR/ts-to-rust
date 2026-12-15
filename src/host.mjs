@@ -2410,7 +2410,10 @@ export function createHost(ctx) {
 
   // Keep the primitive argument types until util.format interprets the first
   // argument. An array in this IR represents a spread, never an inspected array.
-  const CONSOLE = { log: 'log', info: 'log', debug: 'log', error: 'error', warn: 'error', assert: 'assert' };
+  const CONSOLE = {
+    log: 'log', info: 'log', debug: 'log', dirxml: 'log', error: 'error', warn: 'error', assert: 'assert',
+    dir: 'dir', group: 'group', groupCollapsed: 'group', groupEnd: 'group_end',
+  };
   function statement(node, locals) {
     node = strip(node);
     if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
@@ -2422,17 +2425,23 @@ export function createHost(ctx) {
     if (!function_) fail(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
     const args = [];
     const inputs = [...node.arguments];
-    if (function_ === 'assert') {
+    if (function_ === 'dir' && (inputs.length > 1 || inputs.some(ts.isSpreadElement))) {
+      fail(node, 'console.dir supports a single primitive without inspection options');
+    }
+    if (function_ === 'group_end' && inputs.length) fail(node, 'console.groupEnd takes no arguments');
+    const leadingSpread = function_ === 'assert' && inputs.length && ts.isSpreadElement(inputs[0]);
+    if (function_ === 'assert' && !leadingSpread) {
       const test = inputs.shift();
-      if (test && ts.isSpreadElement(test)) fail(test, 'console.assert requires a separate condition before a spread');
       args.push(test ? ctx.condition(test, locals).ir : { kind: 'literal', type: 'bool', value: 'false' });
     }
     for (const arg of inputs) {
       if (ts.isSpreadElement(arg)) {
-        const value = ctx.readShared(ctx.expression(arg.expression, locals), arg.expression);
+        const source = copyBuffer(ctx.readShared(ctx.expression(arg.expression, locals), arg.expression));
+        const value = ctx.numericUnionElements(source) ?? source;
         if (value.type === 'text') args.push({ kind: 'textop', op: 'codepoints', input: value.ir });
+        else if (value.type === 'bytes' || ctx.numericTyped(value.type)) args.push({ kind: 'typedtoarray', input: value.ir });
         else if (['array<text>', 'array<f64>', 'array<bool>'].includes(value.type)) args.push(value.ir);
-        else fail(arg, 'console spread requires a string or an array of strings, numbers or booleans');
+        else fail(arg, 'console spread requires a string, a numeric typed array, a Buffer or an array of strings, numbers or booleans');
         continue;
       }
       const value = ctx.expression(strip(arg), locals);
@@ -2445,7 +2454,7 @@ export function createHost(ctx) {
         fail(arg, 'console output supports strings, numbers, booleans, null and undefined');
       }
     }
-    return [{ kind: 'expr', value: { kind: 'host', op: 'console.' + function_, args } }];
+    return [{ kind: 'expr', value: { kind: 'host', op: leadingSpread ? 'console.assert_spread' : 'console.' + function_, args } }];
   }
 
   // `new DOMException(message?, name?)` with a literal name: the error's name and message, or

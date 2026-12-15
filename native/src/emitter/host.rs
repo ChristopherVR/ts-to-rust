@@ -3561,8 +3561,13 @@ impl Emitter<'_> {
     /// Preserve primitive argument types for the console formatter. Spreads
     /// snapshot their elements before subsequent arguments can change them.
     fn console(&self, function: &str, args: &[Expr], scope: &Scopes) -> Result<(Scalar, String)> {
-        if !matches!(function, "log" | "error" | "assert") {
-            return invalid(format!("unknown console function {function}"));
+        match function {
+            "group_end" if !args.is_empty() => {
+                return invalid("console.groupEnd takes no arguments");
+            }
+            "dir" if args.len() > 1 => return invalid("console.dir takes at most one argument"),
+            "log" | "error" | "assert" | "assert_spread" | "dir" | "group" | "group_end" => {}
+            _ => return invalid(format!("unknown console function {function}")),
         }
         let (condition, args) = if function == "assert" {
             let Some((test, rest)) = args.split_first() else {
@@ -3598,6 +3603,9 @@ impl Emitter<'_> {
         for arg in args {
             let ty = self.expression_type(arg, scope)?;
             let element = ty.element();
+            if function == "dir" && element.is_some() {
+                return invalid("console.dir does not take a spread");
+            }
             let nullable = ty.defined().and_then(Scalar::defined);
             let variant = match element.or(nullable).unwrap_or(ty) {
                 Scalar::Text => "Text",

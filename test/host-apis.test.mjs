@@ -155,6 +155,77 @@ export function main(): string {
   assert.equal(stderr, nodeStderr);
 });
 
+test('console snapshots numeric spreads and finds assertion conditions after empty spreads', async t => {
+  const { stderr, nodeStderr } = await matchesNode(t, `
+import { Buffer } from 'node:buffer';
+function change(bytes: Buffer): string { bytes[0] = bytes[0]! + 1; return 'changed'; }
+function show(input: Int16Array | Float32Array): void { console.log('%d %s', ...input); }
+export function main(): string {
+  const bytes = Buffer.from([1, 2, 3]);
+  console.log(...bytes, change(bytes), ...bytes);
+  show(new Int16Array([65535, 1025]));
+  show(new Float32Array([1.25, -0]));
+  const empty: boolean[] = [];
+  const flags = [false, true];
+  console.assert(...empty);
+  console.assert(...empty, false, '%s', 'failed');
+  console.assert(...flags, 'extra');
+  console.assert(...[true], 'hidden', change(bytes));
+  console.assert(...empty, false, ...new Float64Array([NaN, -1]));
+  return String(bytes[0]);
+}
+`);
+  assert.equal(stderr, nodeStderr);
+});
+
+test('console groups indent both streams across calls and preserve empty and multiline labels', async t => {
+  const { stderr, nodeStderr } = await matchesNode(t, `
+function nested(): void {
+  console.log();
+  console.groupCollapsed('child %d\\nline', 2);
+  console.log('one\\n\\ntwo\\n');
+  console.error('error\\n%d', 3);
+  console.assert(false, 'failure\\ndetail');
+  console.groupEnd();
+  console.warn('back');
+}
+export function main(): string {
+  console.groupEnd();
+  console.group('outer %s', 'label');
+  nested();
+  const empty: string[] = [];
+  console.group(...empty);
+  console.info('unlabelled');
+  console.groupEnd();
+  console.group('');
+  console.debug('empty label');
+  console.groupEnd();
+  console.groupEnd();
+  console.groupEnd();
+  console.log('done');
+  return 'ok';
+}
+`);
+  assert.equal(stderr, nodeStderr);
+});
+
+test('console.dir quotes primitive strings while dirxml formats the argument list', async t => {
+  await matchesNode(t, `
+export function main(): string {
+  console.dir();
+  console.dir('a\\nb');
+  console.dir(-0);
+  console.group();
+  console.dir(false);
+  console.dir(null);
+  console.dir(undefined);
+  console.dirxml('value %d %o', 42, 'ok');
+  console.groupEnd();
+  return 'ok';
+}
+`);
+});
+
 test('structuredClone copies clonable values exactly', async t => {
   await matchesNode(t, `
 interface Point { readonly x: number; readonly y: number; readonly tags: readonly string[] }
@@ -510,6 +581,8 @@ test('unsupported host API forms fail closed', async t => {
   await rejects(t, [
     ['console object inspection', 'export function f(): void { console.log({ name: "x" }); }',
       /console output supports strings/u],
+    ['console dir options', 'export function f(): void { console.dir("test", { colors: true }); }',
+      /console.dir.*options/u],
     ['console object spread', 'export function f(): void { console.log(...[{ name: "x" }]); }',
       /console spread requires/u],
     ['AES-GCM', `export async function f(k: CryptoKey): Promise<number> {
