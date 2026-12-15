@@ -159,7 +159,7 @@ test('unsupported thrown values and error options fail closed', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['export function f(): number { throw () => 1; }', /thrown value must be/u],
-    ['export function f(): number { throw new Error("a", { cause: 1 }); }', /cause/u],
+    ['export function f(): number { const o = { cause: 1 }; throw new Error("a", o); }', /Error options must be an object literal/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

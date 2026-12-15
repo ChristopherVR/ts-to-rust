@@ -131,6 +131,11 @@ export function outsideCounter(limit: number): number {
   }
   return total * 10 + i;
 }
+export function chainedUpdate(limit: number): number {
+  let x = -1;
+  for (let i = 0; i < limit; x = (i += 1)) {}
+  return x;
+}
 `;
 
 test('JavaScript integer operators and C-style loops match JavaScript bit-for-bit', async t => {
@@ -169,8 +174,8 @@ test('JavaScript integer operators and C-style loops match JavaScript bit-for-bi
     rust.push(`{ let b: &[u8] = &[${buffer.join(', ')}]; p(&[g::crc32(b), ${reads.map(([at, size]) => `g::read_int(b, ${rustNumber(at)}, ${rustNumber(size)})`).join(', ')}]); }`);
   }
   for (const limit of [0, 1, 2, 5, 9, 20, 100, NaN, -3]) {
-    lines.push([js.control(limit), js.outsideCounter(limit)].map(bits).join(','));
-    rust.push(`p(&[g::control(${rustNumber(limit)}), g::outside_counter(${rustNumber(limit)})]);`);
+    lines.push([js.control(limit), js.outsideCounter(limit), js.chainedUpdate(limit)].map(bits).join(','));
+    rust.push(`p(&[g::control(${rustNumber(limit)}), g::outside_counter(${rustNumber(limit)}), g::chained_update(${rustNumber(limit)})]);`);
   }
   for (const n of [0, -0, NaN, 1, -1, 0.5, Infinity]) {
     for (const text of ['', 'x']) {
@@ -205,13 +210,11 @@ test('JavaScript integer operators and C-style loops match JavaScript bit-for-bi
   }
 });
 
-test('integer operators reject non-numeric operands and loop updates must be standalone', t => {
+test('integer operators reject non-numeric operands and const loop counters must stay mutable', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['export function f(a: boolean): number { return a ? 1 : 0 | 1; }\nexport function g(a: boolean, b: number): number { return (a as unknown as number) & b; }',
       /unsupported/u],
-    ['export function f(a: number): number { let x = 0; for (let i = 0; i < a; x = (i += 1)) {} return x; }',
-      /update requires|assignment requires|unsupported/u],
     ['export function f(a: number): number { for (const i = 0; i < a;) { return i; } return 0; }\nexport function g(a: number): number { for (const i = 0; i < a; i++) {} return 0; }',
       /TS2588|update requires a mutable numeric let binding/u],
   ]) {

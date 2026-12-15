@@ -13,7 +13,6 @@ pub mod __tsr_host_time {
 
     #[cfg(not(target_arch = "wasm32"))]
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    #[cfg(not(target_arch = "wasm32"))]
     static TIME_ORIGIN: OnceLock<f64> = OnceLock::new();
     #[cfg(target_arch = "wasm32")]
     static ORIGIN: OnceLock<f64> = OnceLock::new();
@@ -46,6 +45,9 @@ pub mod __tsr_host_time {
 
     #[cfg(target_arch = "wasm32")]
     pub fn performance_time_origin() -> f64 {
-        super::__tsr_js::now_ms()
+        *TIME_ORIGIN.get_or_init(|| {
+            let _ = ORIGIN.get_or_init(super::__tsr_js::monotonic_ms);
+            super::__tsr_js::epoch_ms()
+        })
     }
 }

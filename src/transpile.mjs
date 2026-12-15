@@ -5020,11 +5020,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const reason = rejectionReason(node.expression, locals);
       if (reason) return { type: 'f64', ir: { kind: 'errorpart', value: reason, part: 'domcode' } };
     }
-    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && !primitivePart(node.expression)) {
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && !primitivePart(node.expression)
+        && builtinErrorMember(node)) {
       const reason = rejectionReason(node.expression, locals);
       if (reason) return readReason(node, locals, { kind: 'errorpart', value: reason, part: 'cause' });
     }
-    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'errors' && !primitivePart(node.expression)) {
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'errors' && !primitivePart(node.expression)
+        && builtinErrorMember(node)) {
       const reason = rejectionReason(node.expression, locals);
       if (reason) return { type: 'array<error>', ir: { kind: 'errorpart', value: reason, part: 'errors' } };
     }
@@ -15288,7 +15290,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const local = reasonLocal(node, locals);
     if (local) return { kind: 'variable', name: local.name };
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
-    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause') {
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && builtinErrorMember(node)) {
       const base = rejectionReason(node.expression, locals);
       if (base) return { kind: 'errorpart', value: base, part: 'cause' };
     }
@@ -15354,6 +15356,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)
       && ts.isIdentifier(parent.expression.expression) && ['Array', 'Object', 'JSON'].includes(parent.expression.expression.text)
       && builtin(parent.expression.expression);
+  }
+
+  // `e.cause` and `e.errors` as the built-in Error members, not a field a class declares itself
+  // (a compiled package's `this.cause = cause` is an ordinary class field).
+  function builtinErrorMember(node) {
+    const declarations = checker.getSymbolAtLocation(node.name)?.declarations;
+    return !declarations?.length || declarations.every(decl => isDefaultLibrary(decl.getSourceFile()));
   }
 
   function primitivePart(node) {
