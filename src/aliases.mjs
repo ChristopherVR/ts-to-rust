@@ -60,6 +60,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   const exprNodes = new Map();
   const writes = [];
   const observes = [];
+  const backingReads = [];
   let memories = 0;
   const heap = makeNode();
   const memoryOf = new Map();
@@ -520,6 +521,8 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   const IDENTITY = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken]);
   function visit(node) {
     if (skipped?.has(node)) return;
+    if (ts.isPropertyAccessExpression(node) && (node.name.text === 'byteOffset' || node.name.text === 'buffer')
+        && bytesAt(node.expression)) backingReads.push(expr(node.expression));
     if (ts.isVariableDeclaration(node) && node.initializer) {
       if (ts.isIdentifier(node.name) ? trackedAt(node.initializer) : true) bind(node.name, trackedAt(node.initializer) ? expr(node.initializer) : heap);
     } else if (ts.isParameter(node)) {
@@ -676,19 +679,22 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   for (const node of writes) for (const id of node.pts) written.add(id);
   const observed = new Set();
   for (const node of observes) for (const id of node.pts) observed.add(id);
+  const backingObserved = new Set();
+  for (const node of backingReads) for (const id of node.pts) backingObserved.add(id);
 
   return {
     // Whether copying the collection (or the bytes) `node` is or views is exact: no code changes
-    // any memory it may be, and none compares one by identity.
-    copyExact(node) {
+    // any memory it may be, and none compares one by identity. Copying a window also
+    // resets its offset and changes the backing buffer size.
+    copyExact(node, { window = false } = {}) {
       const bare = strip(node);
-      if (ts.isConditionalExpression(bare)) return this.copyExact(bare.whenTrue) && this.copyExact(bare.whenFalse);
+      if (ts.isConditionalExpression(bare)) return this.copyExact(bare.whenTrue, { window }) && this.copyExact(bare.whenFalse, { window });
       if (ts.isBinaryExpression(bare) && [K.QuestionQuestionToken, K.BarBarToken].includes(bare.operatorToken.kind)) {
-        return this.copyExact(bare.left) && this.copyExact(bare.right);
+        return this.copyExact(bare.left, { window }) && this.copyExact(bare.right, { window });
       }
       const known = exprNodes.get(bare);
       if (!known) return false;
-      for (const id of known.pts) if (written.has(id) || observed.has(id)) return false;
+      for (const id of known.pts) if (written.has(id) || observed.has(id) || window && backingObserved.has(id)) return false;
       return true;
     },
     // Why copying is not exact, for diagnostics: the places that made the changed or compared memories.

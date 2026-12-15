@@ -4018,6 +4018,7 @@ test('mixed reader toString preserves Buffer decoding, ordinary joins and argume
         var r = new Reader(a);
         a[0] = 4;
         return [r.read("invalid"), new Reader("text").read("hex"),
+          new Reader(new Int16Array([65535, 1024])).read("hex"), new Reader(new Float32Array([0.5, -0, NaN])).read("invalid"),
           new Reader(new Uint8Array([65, 66])).read("invalid"), new Reader(Buffer.from("ABCD")).read("hex"),
           new Reader(Buffer.from("x")).read("invalid"), new Reader(null).read("hex"),
           new Reader(undefined).read("utf8")].join("|");
@@ -4039,6 +4040,7 @@ test('mixed reader searches distinguish text, byte offsets and ordinary array el
       };
       exports.run = function() {
         return [new Reader("éxx").search(), new Reader(Buffer.from("éxx")).search(),
+          new Reader(new Uint16Array([120])).search(), new Reader(new Float64Array([120.5])).search(),
           new Reader(new Uint8Array([120, 120])).search(), new Reader(["x", "b", "x"]).search()].join("|");
       };`,
   } }], "import { run } from 'searches'; export function main(): string { return run(); }",
@@ -4720,7 +4722,7 @@ test('plain array slices and byte windows retain their distinct tags and indexed
   ['--compile-package', 'windows']);
 });
 
-test('mixed reader slices preserve string, array, Uint8Array and Buffer results', async t => {
+test('mixed reader slices preserve string, array, typed array and Buffer results', async t => {
   await matchesNode(t, [{ readers: {
     'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
     'index.d.ts': 'export function run(): string;',
@@ -4728,13 +4730,14 @@ test('mixed reader slices preserve string, array, Uint8Array and Buffer results'
       function Reader(data) { this.data = data; }
       Reader.prototype.read = function(end) {
         var part = this.data.slice("-3", end);
-        return typeof part + ':' + Buffer.isBuffer(part) + ':' + String(part[0]) + '/' + part.length;
+        return typeof part + ':' + Buffer.isBuffer(part) + ':' + (part instanceof Int16Array) + ':' + String(part[0]) + '/' + part.length;
       };
       exports.run = function() {
         var list = [7, 8, 9];
         var reader = new Reader(list);
         list[0] = 17;
         return [new Reader('abcd').read(-1), reader.read(undefined),
+          new Reader(new Int16Array([300, -5, 9])).read(-1), new Reader(new Float64Array([1.25, 2.5])).read(),
           new Reader(new Uint8Array([4, 5, 6])).read(), new Reader(Buffer.from('abc')).read("-1"),
           new Reader('abcd').read(null), new Reader('abcd').read(false)].join('|');
       };`,
@@ -4759,6 +4762,7 @@ test('mixed byte reader windows preserve method errors and bound evaluation orde
       }
       exports.run = function() {
         return [read(new Reader(new Uint8Array([4, 5, 6]))), read(new Reader(Buffer.from('abc'))), read(new Reader([4, 5])),
+          read(new Reader(new Uint16Array([1, 512, 3]))), read(new Reader(new Float32Array([1.25, 2.5]))),
           read(new Reader('hello')), read(new Reader(null)), read(new Reader(undefined))].join('|');
       };`,
   } }], "import { run } from 'readers'; export function trace(): string { return run(); }",

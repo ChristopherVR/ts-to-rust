@@ -1467,10 +1467,11 @@ impl<'m> Emitter<'m> {
                         "#[allow(clippy::needless_return, clippy::collapsible_if, clippy::diverging_sub_expression)]\n",
                     );
                 }
-                // An iterator carrying a callable union can nest several
-                // independent object type parameters inside its request type.
+                // Union types with several object or typed array parameters
+                // can be nested inside options and iterator requests.
                 if params.iter().any(|param| param.ty.has_function())
                     || self.output.borrow()[header..].contains("OrObjectOrObject2<")
+                    || self.output.borrow()[header..].contains("OrArray2")
                 {
                     self.output
                         .borrow_mut()

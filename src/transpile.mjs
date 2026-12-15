@@ -6932,6 +6932,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           let input = expression(receiver, locals);
           if (input.type === 'typed<u8>') input = { type: 'bytes', ir: coerce(input, 'bytes', receiver) };
+          if (numericTyped(input.type) && args.length <= 2 && args.every(arg => arg.type === 'f64')) {
+            if (!aliasesOf().copyExact(node, { window: true })) fail(node, 'cannot copy a typed array subarray with observable storage or backing buffer');
+            const ir = { kind: 'arrayslice', input: input.ir, start: args[0]?.ir ?? { kind: 'literal', type: 'f64', value: '0' } };
+            if (args[1]) ir.end = args[1].ir;
+            return { type: input.type, ir };
+          }
           if (input.type !== 'bytes' || args.length > 2 || args.some(arg => arg.type !== 'f64'))
             fail(node, 'Uint8Array.subarray requires up to two numeric arguments');
           const sub = { kind: 'bytesubarray', input: input.ir, args: args.map(arg => arg.ir) };

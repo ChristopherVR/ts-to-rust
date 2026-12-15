@@ -11819,10 +11819,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       const stringMethod = key === "charCodeAt" || key === "substring";
       const stringify = key === "toString";
       const window = key === "slice" || key === "subarray";
-      const byteView = (fact) => fact === "lib:Uint8Array" || fact === "lib:Buffer";
-      const needle = ["indexOf", "lastIndexOf", "includes"].includes(key) && node.arguments.length === 1 && receiver.some(textFact) && receiver.some((f) => byteView(f) || f.startsWith("array:")) && !typescript_default.isSpreadElement(node.arguments[0]) && typeOf(node.arguments[0], context);
+      const view = (fact) => fact.startsWith("lib:") && INDEXED_LIBRARIES.has(fact.slice(4));
+      const needle = ["indexOf", "lastIndexOf", "includes"].includes(key) && node.arguments.length === 1 && receiver.some(textFact) && receiver.some((f) => view(f) || f.startsWith("array:")) && !typescript_default.isSpreadElement(node.arguments[0]) && typeOf(node.arguments[0], context);
       const search = needle && needle.length > 0 && needle.every(textFact);
-      if ((window || stringMethod || search || stringify) && !node.questionDotToken && !callee.questionDotToken && node.arguments.length <= (stringify ? 3 : key === "charCodeAt" ? 1 : 2) && !node.arguments.some(typescript_default.isSpreadElement) && new Set(receiver).size > 1 && receiver.every((fact) => byteView(fact) || fact.startsWith("array:") || textFact(fact) || isEmpty(fact)) && (search || stringMethod ? receiver.some(textFact) : key === "slice" || stringify ? receiver.some((f) => !isEmpty(f)) : receiver.some(byteView))) {
+      if ((window || stringMethod || search || stringify) && !node.questionDotToken && !callee.questionDotToken && node.arguments.length <= (stringify ? 3 : key === "charCodeAt" ? 1 : 2) && !node.arguments.some(typescript_default.isSpreadElement) && new Set(receiver).size > 1 && receiver.every((fact) => view(fact) || fact.startsWith("array:") || textFact(fact) || isEmpty(fact)) && (search || stringMethod ? receiver.some(textFact) : key === "slice" || stringify ? receiver.some((f) => !isEmpty(f)) : receiver.some(view))) {
         const id = nodeId(node) + sfx(node, context);
         const input = slot("reader-input:" + id, "reader receiver");
         add(input, receiver.filter((fact) => !isEmpty(fact)));
@@ -11831,7 +11831,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         if (stringify) return ["string"];
         if (search) return [key === "includes" ? "boolean" : "number"];
         if (stringMethod) return [key === "charCodeAt" ? "number" : "string"];
-        if (key === "subarray") return receiver.filter(byteView);
+        if (key === "subarray") return receiver.filter(view);
         const result = receiver.filter((fact) => !isEmpty(fact));
         if (arrayElement(result) !== void 0) sharing.allocations.set(id, { node, facts: result });
         return result;
@@ -16073,6 +16073,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
   function readerHelper(node, spec, typed2, classRef) {
     const module = moduleOf(node);
     const { key: method, views, empty, array, wrapper, bounds, search, stringElements } = spec;
+    const typedViews = views.filter((view) => view !== "Buffer");
     const input = typed2(spec.input, node, method + " receiver");
     const arity = node.arguments.length;
     const label = strip2(node.expression).getText();
@@ -16113,7 +16114,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
           if (args2.length) args2[0] = "encoding as Parameters<typeof Buffer.byteLength>[1]";
           arms.push(["Buffer.isBuffer(value)", `value.toString(${args2.join(", ")})`]);
         }
-        if (views.includes("Uint8Array")) arms.push(["value instanceof Uint8Array", 'value.join(",")']);
+        for (const view of typedViews) arms.push(["value instanceof " + view, 'value.join(",")']);
         if (array) arms.push([void 0, wrapper ? 'value.items.join(",")' : 'value.join(",")']);
         const [, last] = arms.pop();
         for (const [test, result2] of arms) text += `  if (${test}) return ${result2};
@@ -16135,7 +16136,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         if (views.includes("Buffer")) text += `  if (Buffer.isBuffer(value)) return value${invoke2};
 `;
         if (stringElements) {
-          if (views.includes("Uint8Array")) text += `  if (value instanceof Uint8Array) return ${miss};
+          for (const view of typedViews) text += `  if (value instanceof ${view}) return ${miss};
 `;
           text += `  return value${wrapper ? ".items" : ""}${invoke2};
 `;
@@ -16162,7 +16163,9 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
       if (spec.text && (slice || stringOnly) && (array || views.length)) text += '  if (typeof value === "string") ' + call;
       if (!stringOnly) {
         if (views.includes("Buffer") && (views.length > 1 || checked || array)) text += "  if (Buffer.isBuffer(value)) " + call;
-        if ((checked || array) && views.includes("Uint8Array")) text += "  if (value instanceof Uint8Array) " + call;
+        for (const view of checked || array ? typedViews : typedViews.slice(0, -1)) {
+          text += `  if (value instanceof ${view}) ` + call;
+        }
       }
       if (checked) text += "  throw new TypeError(" + JSON.stringify(label + " is not a function") + ");\n";
       else if (slice && wrapper) text += `  return new ${classValue(wrapper, classRef)}(value.items${invoke("value.items")});
@@ -27692,6 +27695,7 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
   const exprNodes = /* @__PURE__ */ new Map();
   const writes = [];
   const observes = [];
+  const backingReads = [];
   let memories = 0;
   const heap = makeNode();
   const memoryOf = /* @__PURE__ */ new Map();
@@ -28077,6 +28081,7 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
   const IDENTITY = /* @__PURE__ */ new Set([K15.EqualsEqualsEqualsToken, K15.ExclamationEqualsEqualsToken, K15.EqualsEqualsToken, K15.ExclamationEqualsToken]);
   function visit(node) {
     if (skipped?.has(node)) return;
+    if (typescript_default.isPropertyAccessExpression(node) && (node.name.text === "byteOffset" || node.name.text === "buffer") && bytesAt(node.expression)) backingReads.push(expr(node.expression));
     if (typescript_default.isVariableDeclaration(node) && node.initializer) {
       if (typescript_default.isIdentifier(node.name) ? trackedAt(node.initializer) : true) bind(node.name, trackedAt(node.initializer) ? expr(node.initializer) : heap);
     } else if (typescript_default.isParameter(node)) {
@@ -28221,18 +28226,21 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
   for (const node of writes) for (const id of node.pts) written2.add(id);
   const observed = /* @__PURE__ */ new Set();
   for (const node of observes) for (const id of node.pts) observed.add(id);
+  const backingObserved = /* @__PURE__ */ new Set();
+  for (const node of backingReads) for (const id of node.pts) backingObserved.add(id);
   return {
     // Whether copying the collection (or the bytes) `node` is or views is exact: no code changes
-    // any memory it may be, and none compares one by identity.
-    copyExact(node) {
+    // any memory it may be, and none compares one by identity. Copying a window also
+    // resets its offset and changes the backing buffer size.
+    copyExact(node, { window = false } = {}) {
       const bare = strip3(node);
-      if (typescript_default.isConditionalExpression(bare)) return this.copyExact(bare.whenTrue) && this.copyExact(bare.whenFalse);
+      if (typescript_default.isConditionalExpression(bare)) return this.copyExact(bare.whenTrue, { window }) && this.copyExact(bare.whenFalse, { window });
       if (typescript_default.isBinaryExpression(bare) && [K15.QuestionQuestionToken, K15.BarBarToken].includes(bare.operatorToken.kind)) {
-        return this.copyExact(bare.left) && this.copyExact(bare.right);
+        return this.copyExact(bare.left, { window }) && this.copyExact(bare.right, { window });
       }
       const known = exprNodes.get(bare);
       if (!known) return false;
-      for (const id of known.pts) if (written2.has(id) || observed.has(id)) return false;
+      for (const id of known.pts) if (written2.has(id) || observed.has(id) || window && backingObserved.has(id)) return false;
       return true;
     },
     // Why copying is not exact, for diagnostics: the places that made the changed or compared memories.
@@ -34369,6 +34377,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           let input = expression(receiver, locals);
           if (input.type === "typed<u8>") input = { type: "bytes", ir: coerce(input, "bytes", receiver) };
+          if (numericTyped(input.type) && args.length <= 2 && args.every((arg) => arg.type === "f64")) {
+            if (!aliasesOf().copyExact(node, { window: true })) fail2(node, "cannot copy a typed array subarray with observable storage or backing buffer");
+            const ir2 = { kind: "arrayslice", input: input.ir, start: args[0]?.ir ?? { kind: "literal", type: "f64", value: "0" } };
+            if (args[1]) ir2.end = args[1].ir;
+            return { type: input.type, ir: ir2 };
+          }
           if (input.type !== "bytes" || args.length > 2 || args.some((arg) => arg.type !== "f64"))
             fail2(node, "Uint8Array.subarray requires up to two numeric arguments");
           const sub = { kind: "bytesubarray", input: input.ir, args: args.map((arg) => arg.ir) };

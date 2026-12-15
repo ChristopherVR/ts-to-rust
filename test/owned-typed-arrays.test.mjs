@@ -196,8 +196,26 @@ export function read(): string {
 `, ['read']);
 });
 
+test('read-only typed subarrays clamp relative element bounds and retain the selected kind', async t => {
+  await compareStrings(t, `
+function read(input: Int16Array, start: number, end: number): string {
+  const part = input.subarray(start, end);
+  return [Object.prototype.toString.call(part), String(part.byteLength), part.join('/')].join(':');
+}
+export function windows(): string {
+  const a = new Int16Array([1024, 65535, 301, 511]);
+  const b = new Float32Array([0.25, -1.5, 2.75]);
+  return [read(a, -3, -1), read(a, 3, 1), read(a, -20, 5.5),
+    b.subarray(0.5).subarray(-2).join('/'), b.subarray().join('/')].join('|');
+}
+`, ['windows']);
+});
+
 test('typed array changes that JavaScript would share fail closed', async t => {
   for (const [body, expected] of [
+    ['const x = new Int16Array(4); const v = x.subarray(1); x[1] = 3; return v[0] ?? 0;', /subarray|view of a typed array/u],
+    ['const x = new Int16Array(4); const v = x.subarray(1); return v.byteOffset;', /observable storage or backing buffer/u],
+    ['const x = new Float32Array(4); const v = x.subarray(1); return v.buffer.byteLength;', /observable storage or backing buffer/u],
     ['const x = new Uint8Array(4); const v = x.subarray(0, 2); x[0] = 1; return v[0] ?? 0;', /view of a typed array that changes later/u],
     ['const x = new Uint8Array(4); const t = x.subarray(1); change(x); return t.length;', /view of a typed array that changes later/u],
     ['const x = new Uint8Array(4); for (const b of x) { x[0] = b; } return 0;', /cannot change while for...of/u],

@@ -272,9 +272,21 @@ impl<'m> Emitter<'m> {
                 }
             }
             let variants = self.variants(root);
+            // A nullish union can have two nested Options and a type parameter
+            // per typed array, in both the field and its accessors.
+            let complexity = if variants.iter().any(|variant| {
+                self.classes[variant]
+                    .chain
+                    .iter()
+                    .any(|(field, _)| field.ty.to_string().contains("OrArray2"))
+            }) {
+                ", clippy::type_complexity"
+            } else {
+                ""
+            };
             writeln!(
                 text,
-                "\n/// Instances of the `{root}` hierarchy: one variant per concrete class, holding the\n/// fields of its chain from the root down.\n#[allow(dead_code, clippy::large_enum_variant)]\npub enum {object} {{"
+                "\n/// Instances of the `{root}` hierarchy: one variant per concrete class, holding the\n/// fields of its chain from the root down.\n#[allow(dead_code, clippy::large_enum_variant{complexity})]\npub enum {object} {{"
             )
             .expect("writing to a String");
             for variant in &variants {
@@ -368,7 +380,7 @@ impl<'m> Emitter<'m> {
             if !accessors.is_empty() {
                 writeln!(
                     text,
-                    "\n#[allow(dead_code, clippy::match_single_binding)]\nimpl {object} {{\n{accessors}}}"
+                    "\n#[allow(dead_code, clippy::match_single_binding{complexity})]\nimpl {object} {{\n{accessors}}}"
                 )
                 .expect("writing to a String");
             }

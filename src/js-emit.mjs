@@ -2193,6 +2193,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   function readerHelper(node, spec, typed, classRef) {
     const module = moduleOf(node);
     const { key: method, views, empty, array, wrapper, bounds, search, stringElements } = spec;
+    // A Buffer also passes instanceof Uint8Array, so dispatch it first.
+    const typedViews = views.filter(view => view !== 'Buffer');
     const input = typed(spec.input, node, method + ' receiver');
     const arity = node.arguments.length;
     const label = strip(node.expression).getText();
@@ -2232,7 +2234,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           if (args.length) args[0] = 'encoding as Parameters<typeof Buffer.byteLength>[1]';
           arms.push(['Buffer.isBuffer(value)', `value.toString(${args.join(', ')})`]);
         }
-        if (views.includes('Uint8Array')) arms.push(['value instanceof Uint8Array', 'value.join(",")']);
+        for (const view of typedViews) arms.push(['value instanceof ' + view, 'value.join(",")']);
         if (array) arms.push([undefined, wrapper ? 'value.items.join(",")' : 'value.join(",")']);
         const [, last] = arms.pop();
         for (const [test, result] of arms) text += `  if (${test}) return ${result};\n`;
@@ -2247,10 +2249,10 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         text += `function ${name}(value: ${input}, needle: string): ${result} {\n`;
         text += `  if (typeof value === "string") return value${invoke};\n`;
         if (views.includes('Buffer')) text += `  if (Buffer.isBuffer(value)) return value${invoke};\n`;
-        // A string cannot match a numeric Uint8Array element. Buffer
+        // A string cannot match a numeric typed array element. Buffer
         // instead searches a UTF-8 byte sequence and returns byte offsets.
         if (stringElements) {
-          if (views.includes('Uint8Array')) text += `  if (value instanceof Uint8Array) return ${miss};\n`;
+          for (const view of typedViews) text += `  if (value instanceof ${view}) return ${miss};\n`;
           text += `  return value${wrapper ? '.items' : ''}${invoke};\n`;
         } else text += `  return ${miss};\n`;
         const helper = { name, module, present, text: text + '}\n' };
@@ -2275,7 +2277,9 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       if (spec.text && (slice || stringOnly) && (array || views.length)) text += '  if (typeof value === "string") ' + call;
       if (!stringOnly) {
         if (views.includes('Buffer') && (views.length > 1 || checked || array)) text += '  if (Buffer.isBuffer(value)) ' + call;
-        if ((checked || array) && views.includes('Uint8Array')) text += '  if (value instanceof Uint8Array) ' + call;
+        for (const view of checked || array ? typedViews : typedViews.slice(0, -1)) {
+          text += `  if (value instanceof ${view}) ` + call;
+        }
       }
       if (checked) text += '  throw new TypeError(' + JSON.stringify(label + ' is not a function') + ');\n';
       else if (slice && wrapper) text += `  return new ${classValue(wrapper, classRef)}(value.items${invoke('value.items')});\n`;

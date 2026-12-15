@@ -5204,16 +5204,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const stringMethod = key === 'charCodeAt' || key === 'substring';
       const stringify = key === 'toString';
       const window = key === 'slice' || key === 'subarray';
-      const byteView = fact => fact === 'lib:Uint8Array' || fact === 'lib:Buffer';
+      const view = fact => fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4));
       const needle = ['indexOf', 'lastIndexOf', 'includes'].includes(key) && node.arguments.length === 1
-        && receiver.some(textFact) && receiver.some(f => byteView(f) || f.startsWith('array:'))
+        && receiver.some(textFact) && receiver.some(f => view(f) || f.startsWith('array:'))
         && !ts.isSpreadElement(node.arguments[0]) && typeOf(node.arguments[0], context);
       const search = needle && needle.length > 0 && needle.every(textFact);
       if ((window || stringMethod || search || stringify) && !node.questionDotToken && !callee.questionDotToken
           && node.arguments.length <= (stringify ? 3 : key === 'charCodeAt' ? 1 : 2) && !node.arguments.some(ts.isSpreadElement)
           && new Set(receiver).size > 1
-          && receiver.every(fact => byteView(fact) || fact.startsWith('array:') || textFact(fact) || isEmpty(fact))
-          && (search || stringMethod ? receiver.some(textFact) : key === 'slice' || stringify ? receiver.some(f => !isEmpty(f)) : receiver.some(byteView))) {
+          && receiver.every(fact => view(fact) || fact.startsWith('array:') || textFact(fact) || isEmpty(fact))
+          && (search || stringMethod ? receiver.some(textFact) : key === 'slice' || stringify ? receiver.some(f => !isEmpty(f)) : receiver.some(view))) {
         const id = nodeId(node) + sfx(node, context);
         const input = slot('reader-input:' + id, 'reader receiver');
         add(input, receiver.filter(fact => !isEmpty(fact)));
@@ -5222,7 +5222,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (stringify) return ['string'];
         if (search) return [key === 'includes' ? 'boolean' : 'number'];
         if (stringMethod) return [key === 'charCodeAt' ? 'number' : 'string'];
-        if (key === 'subarray') return receiver.filter(byteView);
+        if (key === 'subarray') return receiver.filter(view);
         // slice creates a fresh ordinary array, distinct from its source.
         const result = receiver.filter(fact => !isEmpty(fact));
         if (arrayElement(result) !== undefined) sharing.allocations.set(id, { node, facts: result });
