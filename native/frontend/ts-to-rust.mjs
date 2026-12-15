@@ -34029,11 +34029,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const reason = rejectionReason(node.expression, locals);
       if (reason) return { type: "f64", ir: { kind: "errorpart", value: reason, part: "domcode" } };
     }
-    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "cause" && !primitivePart(node.expression)) {
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "cause" && !primitivePart(node.expression) && builtinErrorMember(node)) {
       const reason = rejectionReason(node.expression, locals);
       if (reason) return readReason(node, locals, { kind: "errorpart", value: reason, part: "cause" });
     }
-    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "errors" && !primitivePart(node.expression)) {
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "errors" && !primitivePart(node.expression) && builtinErrorMember(node)) {
       const reason = rejectionReason(node.expression, locals);
       if (reason) return { type: "array<error>", ir: { kind: "errorpart", value: reason, part: "errors" } };
     }
@@ -43269,7 +43269,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const local = reasonLocal(node, locals);
     if (local) return { kind: "variable", name: local.name };
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
-    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "cause") {
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "cause" && builtinErrorMember(node)) {
       const base = rejectionReason(node.expression, locals);
       if (base) return { kind: "errorpart", value: base, part: "cause" };
     }
@@ -43321,6 +43321,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === child) return true;
     if (typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K16.InKeyword && parent.right === child) return true;
     return typescript_default.isCallExpression(parent) && typescript_default.isPropertyAccessExpression(parent.expression) && typescript_default.isIdentifier(parent.expression.expression) && ["Array", "Object", "JSON"].includes(parent.expression.expression.text) && builtin(parent.expression.expression);
+  }
+  function builtinErrorMember(node) {
+    const declarations2 = checker.getSymbolAtLocation(node.name)?.declarations;
+    return !declarations2?.length || declarations2.every((decl) => isDefaultLibrary(decl.getSourceFile()));
   }
   function primitivePart(node) {
     const type = valueType(checker.getTypeAtLocation(node));
