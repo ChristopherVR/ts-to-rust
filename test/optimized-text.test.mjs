@@ -81,6 +81,64 @@ export function kept(): string {
   assert.doesNotMatch(read('generated.rs'), /::char_at\(|::from_codes\(/u);
 });
 
+test('while loops can resume at a break and only trust the index before any writes', async t => {
+  const src = `
+function upper(code: number): boolean { return code >= 65 && code <= 90; }
+function fold(text: string): string {
+  let i = 0;
+  while (i < text.length) {
+    if (upper(text.charCodeAt(i))) break;
+    i++;
+  }
+  let out = text.slice(0, i);
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    out += upper(code) ? String.fromCharCode(code + 32) : text.charAt(i);
+    i += 1;
+  }
+  return out;
+}
+function other(text: string): string {
+  let i = -1;
+  let s = '';
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    s += String(code);
+    i++;
+  }
+  let j = 0;
+  while (j < text.length) {
+    j++;
+    s += String(text.charCodeAt(j));
+  }
+  let k = 0;
+  if (text.length > 1) k = 0.5;
+  while (k < text.length) {
+    const c = text.charCodeAt(k);
+    s += String(c);
+    k++;
+  }
+  let p = 0;
+  let copy = text;
+  while (p < copy.length) {
+    copy = '';
+    s += String(copy.charCodeAt(p));
+    p++;
+  }
+  return s;
+}
+export function resume(): string {
+  return [fold(''), fold('no capitals'), fold('œΑ😀AZ!'), other('abc'), other('')].join('|');
+}
+`;
+  await compareStrings(t, src, ['resume']);
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', src);
+  success(compile());
+  const rust = read('generated.rs');
+  assert.equal(rust.match(/text\.as_slice\(\)\[i as usize\]/gu)?.length, 2);
+});
+
 test('optional byte reads preserve negative, fractional, missing and very large indexes', async t => {
   await compareStrings(t, `
 function inspect(bytes: Uint8Array, n: number): string {

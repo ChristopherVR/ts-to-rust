@@ -508,6 +508,8 @@ fn resolve(visible: &[(&str, Binding)], name: &str) -> Option<Binding> {
 struct Collected<'a> {
     /// Addresses of charCodeAt calls and array subscripts proved in bounds.
     bounded_reads: HashSet<usize>,
+    /// Reads at the start of a while loop that still need a nonnegative index.
+    leading_reads: HashMap<Binding, Vec<usize>>,
     /// Every binding of the body: its name, and whether it is a number `let`.
     bindings: HashMap<Binding, (&'a str, bool)>,
     /// Writes to bindings, with the bindings their values can read.
@@ -634,6 +636,11 @@ impl<'a> Collected<'a> {
             }
             Stmt::While { test, body, .. } => {
                 self.expression(test);
+                if let Some((name, reads)) = loops::leading_reads(test, body)
+                    && let Some(binding) = self.lookup(name)
+                {
+                    self.leading_reads.entry(binding).or_default().extend(reads);
+                }
                 // `while (i >= 0) { ...; i--; }`: a counter the loop's test bounds, changed by
                 // one top-level update and nowhere else in the loop, is a bounded counter.
                 for (index, update) in body.iter().enumerate() {
@@ -958,6 +965,25 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
         .filter(|(binding, ..)| states.contains_key(binding))
         .collect();
     writes.sort_by_key(|(binding, ..)| *binding);
+    // The counter may be shared by several loops. Every assignment must
+    // start it at a nonnegative integer or move it forward by an integer.
+    // Opaque writes and captures have already been excluded from states.
+    if !collected.leading_reads.is_empty() {
+        for group in writes.chunk_by(|a, b| a.0 == b.0) {
+            if let Some(reads) = collected.leading_reads.remove(&group[0].0)
+                && group
+                    .iter()
+                    .any(|(_, write, _)| matches!(write, Write::Set(_)))
+                && group.iter().all(|(_, write, _)| match write {
+                    Write::Set(value) => literal(value).is_some_and(|n| n >= 0),
+                    Write::Counter { step, .. } => *step > 0,
+                    Write::Compound(..) => false,
+                })
+            {
+                collected.bounded_reads.extend(reads);
+            }
+        }
+    }
     let mut stable = false;
     for _ in 0..64 {
         let mut changed = false;

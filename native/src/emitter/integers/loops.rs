@@ -233,6 +233,42 @@ pub(super) fn collect_bounded_reads(stmt: &Stmt, into: &mut HashSet<usize>) {
     }
 }
 
+/// A while loop may start at an earlier loop's stopping point. Its test
+/// proves the upper bound at the beginning of each iteration. Limit the
+/// proof to the first expression before any call, write or shadowing.
+pub(super) fn leading_reads<'a>(test: &'a Expr, body: &'a [Stmt]) -> Option<(&'a str, Vec<usize>)> {
+    let (Expr::Variable { name: counter }, length) = binary(test, Binary::Lt)? else {
+        return None;
+    };
+    let (Expr::TextLength { input } | Expr::ByteLength { input }) = length else {
+        return None;
+    };
+    let Expr::Variable { name: input } = &**input else {
+        return None;
+    };
+    let first = match body.first()? {
+        Stmt::If { test, .. } => test,
+        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Return { value } => value,
+        _ => return None,
+    };
+    let value = match strip(first) {
+        Expr::Call { args, .. } if args.len() == 1 => &args[0],
+        other => other,
+    };
+    let loop_ = Counted {
+        counter,
+        input,
+        length,
+        start: 0,
+        step: 1,
+        trailing: 0,
+        body,
+    };
+    let mut reads = Vec::new();
+    (input != counter && loop_.simple(value, &mut reads) && !reads.is_empty())
+        .then_some((counter, reads))
+}
+
 /// The coefficient of h modulo 2^32, in h * k, Math.imul(h, k), or
 /// (h << n) +/- h. Shifts and imul already wrap. An ordinary multiply and
 /// subsequent addition must both be exact even for the largest input unit.
