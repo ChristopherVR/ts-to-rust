@@ -189,11 +189,78 @@ function localize(item, owner, helpers) {
   return true;
 }
 
+// A local writer such as (i, hi, lo) => { ...; words[i] = ... } often
+// receives constant offsets and bounded integer values. Keep those facts
+// when all uses are consecutive direct calls with scalar arguments. The
+// only possible mutations are typed stores, so re-reading an argument
+// cannot observe a change to the scalar or cause an extra call.
+function inlineWriters(owner) {
+  const { body } = owner;
+  let names;
+  let serial = 0;
+  for (let i = 0; i < body.length; i++) {
+    const decl = body[i];
+    if (decl.kind !== 'let' || decl.value.kind !== 'closure'
+        || !/^fn<void(?:;f64)+>$/u.test(decl.type)) continue;
+    const writer = decl.value;
+    if (writer.params.some(p => p.default) || !writer.body.some(s => s.kind === 'typedset')
+        || !writer.body.every(s => (s.kind === 'typedset' && s.op === '=')
+          || (s.kind === 'let' && !s.mutable && s.type === 'f64'))) continue;
+    const calls = [];
+    const allowed = new Set([decl]);
+    for (const stmt of body.slice(i + 1)) {
+      const op = stmt.kind === 'expr' && stmt.value;
+      if (op?.kind !== 'invoke' || op.callee.kind !== 'variable' || op.callee.name !== decl.name
+          || op.args.length !== writer.params.length
+          || !op.args.every(a => a.kind === 'variable' || a.kind === 'literal')) break;
+      calls.push(op.args);
+      allowed.add(op.callee);
+    }
+    if (!calls.length || calls.length > 16) continue;
+    let cost = 0;
+    let safe = true;
+    walk(writer.body, node => {
+      cost++;
+      if (!['let', 'typedset', 'variable', 'literal', 'group', 'binary', 'unary', 'math',
+        'typedat', 'byteat', 'unwrap'].includes(node.kind)) safe = false;
+    });
+    if (!safe || cost * calls.length > 512) continue;
+    // A reference anywhere else (including a capture) needs the closure.
+    names ??= new Set();
+    walk(owner, node => {
+      if (node.name) names.add(node.name);
+      if (node.name === decl.name && !allowed.has(node)) safe = false;
+    });
+    if (!safe) continue;
+    const statements = [];
+    for (const args of calls) {
+      const bindings = new Map(writer.params.map((p, j) => [p.name, args[j]]));
+      function copy(expr) {
+        if (!expr || typeof expr !== 'object') return expr;
+        if (Array.isArray(expr)) return expr.map(copy);
+        if (expr.kind === 'variable' && bindings.has(expr.name)) return { ...bindings.get(expr.name) };
+        return Object.fromEntries(Object.entries(expr).map(([key, value]) => [key, copy(value)]));
+      }
+      for (const stmt of writer.body) {
+        const out = copy(stmt);
+        if (stmt.kind === 'let') {
+          do { out.name = '__tsr_word' + serial++; } while (names.has(out.name));
+          bindings.set(stmt.name, { kind: 'variable', name: out.name });
+        }
+        statements.push(out);
+      }
+    }
+    body.splice(i, calls.length + 1, ...statements);
+    i += statements.length - 1;
+  }
+}
+
 export function optimizeNumericLoops(ir) {
   const helpers = new Map();
   const buffers = new Map();
   const constants = new Map();
   for (const item of ir.items) {
+    if (item.kind === 'function') inlineWriters(item);
     if (bitHelper(item)) helpers.set(item.name, item);
     if (item.kind === 'static' && !item.exported && item.value.kind === 'literal'
         && (item.type === 'f64' || item.type === 'bool')) constants.set(item.name, new Set());

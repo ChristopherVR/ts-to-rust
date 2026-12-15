@@ -85,6 +85,42 @@ export function strides(): string {
 `, ['strides']);
 });
 
+test('consecutive numeric writers keep captured arrays, local scopes and argument evaluation', async t => {
+  const source = `
+function pairs(words: Uint32Array): number {
+  const __tsr_word0 = 12;
+  const write = (i: number, value: number) => {
+    const lo = (words[i + 1]! >>> 0) + (value >>> 0);
+    words[i] = (words[i]! + Math.floor(lo / 4294967296)) >>> 0;
+    words[i + 1] = lo >>> 0;
+  };
+  write(0, __tsr_word0);
+  write(2, 17);
+  return __tsr_word0;
+}
+export function writers(): string {
+  const first = new Uint32Array([100, 4294967295, 3, 25]);
+  const __tsr_word0 = pairs(first);
+  const words = new Uint16Array([100, 5, 3, 25]);
+  const update = (i: number, value: number) => { words[i] = value + value; };
+  let n = 0;
+  update(2, ++n);
+  const late = (i: number) => { words[i] = words[i]! + 1; };
+  late(3);
+  const saved = words[3]!;
+  late(3);
+  return [first[0]!, first[1]!, first[2]!, first[3]!, words[2]!, words[3]!, n, saved, __tsr_word0].join(',');
+}
+`;
+  await compareStrings(t, source, ['writers']);
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', source);
+  success(compile());
+  const rust = read('generated.rs');
+  assert.doesNotMatch(rust, /let (?:mut )?write = \|/u);
+  assert.match(rust, /let (?:mut )?late = \|/u);
+});
+
 test('prefix sums preserve tails, partial ranges, fractional seeds and double rounding', async t => {
   const source = `
 function totals(bytes: Uint8Array, a: number, b: number): string {
