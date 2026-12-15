@@ -3681,7 +3681,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 67, 68, 65, 84, 65, 83, 101, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 93, 93, 62, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
                         }
                         if split_cdata_sections {
-                            { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 33, 91, 67, 68, 65, 84, 65, 91])); let __tsr_arg1 = ::core::option::Option::Some(::core::option::Option::Some(self::__tsr_regex::replace(&__TSR_REGEX_7, (node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), [93, 93, 93, 93, 62, 60, 33, 91, 67, 68, 65, 84, 65, 91, 62].as_slice()))); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![93, 93, 62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
+                            { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 33, 91, 67, 68, 65, 84, 65, 91])); let __tsr_arg1 = ::core::option::Option::Some(::core::option::Option::Some(self::__tsr_text_ops::rejoin((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), &[93, 93, 62], [93, 93, 93, 93, 62, 60, 33, 91, 67, 68, 65, 84, 65, 91, 62].as_slice()))); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![93, 93, 62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
                         } else {
                             { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 33, 91, 67, 68, 65, 84, 65, 91])); let __tsr_arg1 = node_get_data_dyn(n); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![93, 93, 62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
                         }
@@ -4255,8 +4255,6 @@ static __TSR_REGEX_4: ::std::sync::LazyLock<self::__tsr_regex::Regex> = ::std::s
 static __TSR_REGEX_5: ::std::sync::LazyLock<self::__tsr_regex::Regex> = ::std::sync::LazyLock::new(|| self::__tsr_regex::Regex { source: ::std::borrow::Cow::Borrowed(&[94, 40, 63, 58, 34, 91, 92, 120, 50, 48, 92, 120, 48, 68, 92, 120, 48, 65, 97, 45, 122, 65, 45, 90, 48, 45, 57, 45, 39, 40, 41, 43, 44, 46, 47, 58, 61, 63, 59, 33, 42, 35, 64, 36, 95, 37, 93, 42, 34, 124, 39, 91, 92, 120, 50, 48, 92, 120, 48, 68, 92, 120, 48, 65, 97, 45, 122, 65, 45, 90, 48, 45, 57, 45, 40, 41, 43, 44, 46, 47, 58, 61, 63, 59, 33, 42, 35, 64, 36, 95, 37, 93, 42, 39, 41, 36]), flags: ::std::borrow::Cow::Borrowed("u"), global: false, sticky: false, unicode: true, groups: 0, names: ::std::sync::Arc::from(::std::vec![]), node: self::__tsr_regex::Node::Seq(::std::vec![self::__tsr_regex::Node::LineStart(false), self::__tsr_regex::Node::Alt(::std::vec![self::__tsr_regex::Node::Seq(::std::vec![self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(34, 34)])), self::__tsr_regex::Node::Repeat { min: 0, max: 4294967295, greedy: true, first: 1, count: 0, body: ::std::boxed::Box::new(self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(10, 10), (13, 13), (32, 33), (35, 37), (39, 59), (61, 61), (63, 90), (95, 95), (97, 122)]))) }, self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(34, 34)]))]), self::__tsr_regex::Node::Seq(::std::vec![self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(39, 39)])), self::__tsr_regex::Node::Repeat { min: 0, max: 4294967295, greedy: true, first: 1, count: 0, body: ::std::boxed::Box::new(self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(10, 10), (13, 13), (32, 33), (35, 37), (40, 59), (61, 61), (63, 90), (95, 95), (97, 122)]))) }, self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(39, 39)]))])]), self::__tsr_regex::Node::LineEnd(false)]) });
 
 static __TSR_REGEX_6: ::std::sync::LazyLock<self::__tsr_regex::Regex> = ::std::sync::LazyLock::new(|| self::__tsr_regex::Regex { source: ::std::borrow::Cow::Borrowed(&[94, 40, 63, 58, 34, 91, 94, 34, 93, 42, 34, 124, 39, 91, 94, 39, 93, 42, 39, 41, 36]), flags: ::std::borrow::Cow::Borrowed("u"), global: false, sticky: false, unicode: true, groups: 0, names: ::std::sync::Arc::from(::std::vec![]), node: self::__tsr_regex::Node::Seq(::std::vec![self::__tsr_regex::Node::LineStart(false), self::__tsr_regex::Node::Alt(::std::vec![self::__tsr_regex::Node::Seq(::std::vec![self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(34, 34)])), self::__tsr_regex::Node::Repeat { min: 0, max: 4294967295, greedy: true, first: 1, count: 0, body: ::std::boxed::Box::new(self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(0, 33), (35, 1114111)]))) }, self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(34, 34)]))]), self::__tsr_regex::Node::Seq(::std::vec![self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(39, 39)])), self::__tsr_regex::Node::Repeat { min: 0, max: 4294967295, greedy: true, first: 1, count: 0, body: ::std::boxed::Box::new(self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(0, 38), (40, 1114111)]))) }, self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(39, 39)]))])]), self::__tsr_regex::Node::LineEnd(false)]) });
-
-static __TSR_REGEX_7: ::std::sync::LazyLock<self::__tsr_regex::Regex> = ::std::sync::LazyLock::new(|| self::__tsr_regex::Regex { source: ::std::borrow::Cow::Borrowed(&[93, 93, 62]), flags: ::std::borrow::Cow::Borrowed("g"), global: true, sticky: false, unicode: false, groups: 0, names: ::std::sync::Arc::from(::std::vec![]), node: self::__tsr_regex::Node::Seq(::std::vec![self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(93, 93)])), self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(93, 93)])), self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(62, 62)]))]) });
 
 static __TSR_REGEX_8: ::std::sync::LazyLock<self::__tsr_regex::Regex> = ::std::sync::LazyLock::new(|| self::__tsr_regex::Regex { source: ::std::borrow::Cow::Borrowed(&[91, 60, 38, 62, 93]), flags: ::std::borrow::Cow::Borrowed("g"), global: true, sticky: false, unicode: false, groups: 0, names: ::std::sync::Arc::from(::std::vec![]), node: self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[(38, 38), (60, 60), (62, 62)])) });
 
@@ -4950,6 +4948,34 @@ pub mod __tsr_regex {
         last_index: usize,
         caps: &mut Captures,
     ) -> bool {
+        // A single character range or a greedy, unbounded run of it has
+        // no captures, alternatives or assertions to backtrack through.
+        if !re.unicode && !re.sticky && re.groups == 0 {
+            let (node, repeat) = match &re.node {
+                Node::Repeat { min: 1, max: UNBOUNDED, greedy: true, body, .. } => (&**body, true),
+                node => (node, false),
+            };
+            if let Node::Set(ranges) = node
+                && let &[(low, high)] = ranges.as_ref()
+            {
+                let Some(rest) = input.get(last_index..) else {
+                    return false;
+                };
+                let matches = |unit: &u16| (low..=high).contains(&u32::from(*unit));
+                let Some(skip) = rest.iter().position(matches) else {
+                    return false;
+                };
+                let start = last_index + skip;
+                let mut end = start + 1;
+                if repeat {
+                    while end < input.len() && matches(&input[end]) {
+                        end += 1;
+                    }
+                }
+                caps[0] = Some((start, end));
+                return true;
+            }
+        }
         let mut index = last_index;
         while index <= input.len() {
             if let Some(first) = first
@@ -5298,7 +5324,8 @@ pub mod __tsr_regex {
             Some(MatchRef {
                 index: whole.0 as f64,
                 input,
-                caps: self.caps.clone(),
+                whole,
+                groups: self.caps[1..].to_vec(),
                 names: &re.names,
             })
         }
@@ -5308,14 +5335,16 @@ pub mod __tsr_regex {
     pub struct MatchRef<'a> {
         pub index: f64,
         input: &'a [u16],
-        caps: Captures,
+        // No allocation per match for patterns without capturing groups.
+        whole: (usize, usize),
+        groups: Captures,
         names: &'a [(String, usize)],
     }
 
     impl<'a> MatchRef<'a> {
         /// Capture `index` in place.
         pub fn slice(&self, index: usize) -> Option<&'a [u16]> {
-            let (start, end) = (*self.caps.get(index)?)?;
+            let (start, end) = if index == 0 { self.whole } else { (*self.groups.get(index - 1)?)? };
             Some(&self.input[start..end])
         }
 
@@ -5332,7 +5361,7 @@ pub mod __tsr_regex {
 
         /// `match.length`: the groups and the whole match.
         pub fn length(&self) -> f64 {
-            self.caps.len() as f64
+            (self.groups.len() + 1) as f64
         }
 
         /// `match.index` (a lazily found match is never the list of a global match).
@@ -5357,10 +5386,10 @@ pub mod __tsr_regex {
 
     /// `input.match(re)` for a global regex: every matched string, or None when none match.
     pub fn match_global(re: &Regex, input: &[u16]) -> Option<Vec<Vec<u16>>> {
-        let found: Vec<Vec<u16>> = all(re, input)
-            .iter()
-            .map(|caps| capture(input, caps, 0).expect("a match has a range"))
-            .collect();
+        let mut found = Vec::new();
+        each_from(re, input, 0, |caps| {
+            found.push(capture(input, caps, 0).expect("a match has a range"));
+        });
         if found.is_empty() { None } else { Some(found) }
     }
 
@@ -5475,6 +5504,25 @@ pub mod __tsr_regex {
 
     /// `input.replace(re, replacement)` (and `replaceAll`, which requires a global regex).
     pub fn replace(re: &Regex, input: &[u16], replacement: &[u16]) -> Vec<u16> {
+        // A string substitution never calls user code. It can consume global
+        // matches as they are found, reusing one set of capture offsets.
+        if re.global {
+            let mut output = Vec::with_capacity(input.len());
+            let mut copied = 0;
+            let literal = !replacement.contains(&u16::from(b'$'));
+            each_from(re, input, 0, |caps| {
+                let (start, end) = caps[0].expect("a match has a range");
+                output.extend_from_slice(&input[copied..start]);
+                if literal {
+                    output.extend_from_slice(replacement);
+                } else {
+                    substitute(&re.names, input, caps, replacement, &mut output);
+                }
+                copied = end;
+            });
+            output.extend_from_slice(&input[copied..]);
+            return output;
+        }
         let found = found(re, input);
         splice(input, &found, |caps, output| {
             substitute(&re.names, input, caps, replacement, output);
@@ -6733,7 +6781,7 @@ pub mod __tsr_object {
 
     impl Drop for Batch {
         fn drop(&mut self) {
-            // A deep graph must not use one stack frame per level.
+            // Release the frontiers of a deep graph iteratively.
             let mut next = self.next.take();
             while let Some(mut batch) = next {
                 next = batch.next.take();
@@ -7042,6 +7090,13 @@ mod __tsr_text_ops {
         if let [unit] = needle {
             return remaining.iter().position(|value| value == unit);
         }
+        // Common short separators and tags need no prefix allocation. Bound
+        // the amount of work per position even on repeated prefixes.
+        if needle.len() <= 16 {
+            return remaining.windows(needle.len()).position(|part| {
+                part[0] == needle[0] && part == needle
+            });
+        }
         // A prefix table lets mismatches reuse matching units instead of rescanning the haystack.
         let mut prefix = ::std::vec![0_usize; needle.len()];
         let mut matched = 0;
@@ -7072,6 +7127,43 @@ mod __tsr_text_ops {
     pub(super) fn index_of(text: &[u16], needle: &[u16], position: f64) -> f64 {
         let start = clamped(text, position);
         find_units(&text[start..], needle).map_or(-1.0, |index| (start + index) as f64)
+    }
+
+    pub(super) fn rejoin(mut text: &[u16], separator: &[u16], replacement: &[u16]) -> Vec<u16> {
+        if separator == replacement {
+            return text.to_vec();
+        }
+        let mut output = Vec::with_capacity(text.len());
+        if separator.is_empty() {
+            if let Some((first, rest)) = text.split_first() {
+                output.push(*first);
+                for unit in rest {
+                    output.extend_from_slice(replacement);
+                    output.push(*unit);
+                }
+            }
+            return output;
+        }
+        if let [unit] = separator {
+            let mut parts = text.split(|item| item == unit);
+            if let Some(first) = parts.next() {
+                output.extend_from_slice(first);
+            }
+            for part in parts {
+                output.extend_from_slice(replacement);
+                output.extend_from_slice(part);
+            }
+            return output;
+        }
+        // Each match consumes its full separator. Do not search overlapping matches or create an
+        // intermediate array. Empty pieces are retained by writing one replacement per match.
+        while let Some(index) = find_units(text, separator) {
+            output.extend_from_slice(&text[..index]);
+            output.extend_from_slice(replacement);
+            text = &text[index + separator.len()..];
+        }
+        output.extend_from_slice(text);
+        output
     }
 
     pub(super) fn char_code_at(text: &[u16], index: f64) -> f64 {
