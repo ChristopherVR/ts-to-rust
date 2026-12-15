@@ -18585,6 +18585,22 @@ function linkConstantImports(program, host, fail3) {
     });
   }
 }
+function modulePropertyKey(checker, expr) {
+  let node = typescript_default.skipOuterExpressions(expr);
+  while (typescript_default.isIdentifier(node)) {
+    const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!decl || !typescript_default.isVariableDeclaration(decl) || !typescript_default.isIdentifier(decl.name) || !decl.initializer || !(decl.parent.flags & typescript_default.NodeFlags.Const) || decl.getSourceFile() !== node.getSourceFile() || decl.end >= node.pos) return;
+    node = typescript_default.skipOuterExpressions(decl.initializer);
+  }
+  if (typescript_default.isStringLiteralLike(node) || typescript_default.isNumericLiteral(node)) return node.text;
+}
+function namespaceBindingKey(checker, element, fail3) {
+  const key = element.propertyName ?? element.name;
+  if (typescript_default.isIdentifier(key) || typescript_default.isStringLiteralLike(key) || typescript_default.isNumericLiteral(key)) return key.text;
+  const name = typescript_default.isComputedPropertyName(key) ? modulePropertyKey(checker, key.expression) : void 0;
+  if (name === void 0) fail3(key, "a namespace binding needs a constant export key");
+  return name;
+}
 function matchesAlias(path, pattern) {
   const star = pattern.indexOf("*");
   return star < 0 ? path === pattern : path.startsWith(pattern.slice(0, star)) && path.endsWith(pattern.slice(star + 1)) && path.length >= pattern.length - 1;
@@ -18604,6 +18620,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
   const dynamicAliases = /* @__PURE__ */ new Map();
   const storedImports = /* @__PURE__ */ new Map();
   const importGroups = /* @__PURE__ */ new Map();
+  const importGroupReads = /* @__PURE__ */ new Map();
   let staticModules;
   const rootPath = project && realpathSync3(dirname8(project));
   function visitDependency(specifier, owner, require2 = false, dynamic = false) {
@@ -18893,7 +18910,18 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
   }
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
-  return { numbers, namespaceImports, dependencies: dependencies2, dynamicImports, dynamicAliases, storedImports, importGroups, staticModules, asyncStatements };
+  return {
+    numbers,
+    namespaceImports,
+    dependencies: dependencies2,
+    dynamicImports,
+    dynamicAliases,
+    storedImports,
+    importGroups,
+    importGroupReads,
+    staticModules,
+    asyncStatements
+  };
   function checkThen(call, exports) {
     const then = exports.find((symbol) => symbol.name === "then");
     if (then && !(checker.getTypeOfSymbolAtLocation(then, call).flags & typescript_default.TypeFlags.Primitive)) {
@@ -19005,11 +19033,17 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
             let value = node;
             while (typescript_default.isParenthesizedExpression(value.parent)) value = value.parent;
             const read = value.parent;
-            if (typescript_default.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & typescript_default.NodeFlags.Const && typescript_default.isArrayBindingPattern(read.name)) return groupBinding(read);
-            if (!typescript_default.isElementAccessExpression(read) || read.expression !== value || read.questionDotToken || !typescript_default.isNumericLiteral(read.argumentExpression) || typescript_default.isWriteAccess(read)) {
-              fail3(read, "an import group result supports destructuring and literal index reads only");
+            if (typescript_default.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & typescript_default.NodeFlags.Const) {
+              return groupBinding(read);
             }
-            if (Number(read.argumentExpression.text) === group.index) namespaceImports.set(read, moduleSymbol);
+            const key = typescript_default.isElementAccessExpression(read) ? modulePropertyKey(checker, read.argumentExpression) : typescript_default.isPropertyAccessExpression(read) ? read.name.text : void 0;
+            const length = group.layout.items.length;
+            const index = Number(key);
+            if (read.expression !== value || read.questionDotToken || typescript_default.isWriteAccess(read) || typescript_default.isDeleteExpression(read.parent) || key !== "length" && !(Number.isInteger(index) && String(index) === key && index >= 0 && index < length)) {
+              fail3(read, "an import group result supports destructuring, length and constant index reads only");
+            }
+            importGroupReads.set(read, key === "length" ? { length } : { index });
+            if (index === group.index) namespaceImports.set(read, moduleSymbol);
           }
           typescript_default.forEachChild(node, uses);
         })(typescript_default.isParameter(decl) ? decl.parent.body : decl.parent.parent.parent);
@@ -19061,10 +19095,10 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
     if (!typescript_default.isObjectBindingPattern(parent.name)) fail3(parent.name, usage2);
     if (selection) return false;
     for (const element of parent.name.elements) {
-      if (element.dotDotDotToken || element.initializer || !typescript_default.isIdentifier(element.name) || element.propertyName && !(typescript_default.isIdentifier(element.propertyName) || typescript_default.isStringLiteral(element.propertyName))) {
+      if (element.dotDotDotToken || element.initializer || !typescript_default.isIdentifier(element.name)) {
         fail3(element, "destructuring an import() result supports plain names only ({ a, b: c })");
       }
-      const name = (element.propertyName ?? element.name).text;
+      const name = namespaceBindingKey(checker, element, fail3);
       if (commonJs) {
         if (name !== "default") defaultOnly(element);
         dynamicAliases.set(checker.getSymbolAtLocation(element.name), { commonJsOf: call });
@@ -28803,7 +28837,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     boxRecords: (value, node) => boxRecords(value, node)
   });
   const selectedMembers = /* @__PURE__ */ new Map();
-  const { numbers: modules, namespaceImports, dependencies: dependencies2, dynamicImports, dynamicAliases, storedImports, importGroups, staticModules, asyncStatements } = discoverModules(
+  const {
+    numbers: modules,
+    namespaceImports,
+    dependencies: dependencies2,
+    dynamicImports,
+    dynamicAliases,
+    storedImports,
+    importGroups,
+    importGroupReads,
+    staticModules,
+    asyncStatements
+  } = discoverModules(
     source,
     program,
     project,
@@ -32224,7 +32269,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!module.choices) return moduleId(module.declarations.find(typescript_default.isSourceFile));
     if (typescript_default.isElementAccessExpression(node)) {
       const tuple = expression(node.expression, locals);
-      const field = tupleOf(tuple.type)?.[Number(node.argumentExpression.text)];
+      const field = tupleOf(tuple.type)?.[importGroupReads.get(node).index];
       if (field?.type !== "f64") fail2(node, "selected import group slot is unavailable here");
       return { kind: "field", input: tuple.ir, name: field.name };
     }
@@ -32243,13 +32288,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const name = "__tsr_namespace" + chainCount++;
     const statements = [{ kind: "let", name, type: "f64", mutable: false, value: id }];
     for (const field of decl.name.elements) {
-      const key = field.propertyName ?? field.name;
-      if (field.dotDotDotToken || !typescript_default.isIdentifier(field.name) || !(typescript_default.isIdentifier(key) || typescript_default.isStringLiteralLike(key))) {
+      if (field.dotDotDotToken || !typescript_default.isIdentifier(field.name)) {
         fail2(field, "selected namespace destructuring needs plain export names");
       }
+      const key = namespaceBindingKey(checker, field, fail2);
       let type;
       const value = selectImport(selection.choices, { kind: "variable", name }, (item) => moduleId(item.target), (item) => {
-        const target = canonical(checker.getExportsOfModule(item.symbol).find((entry) => entry.name === key.text));
+        const target = canonical(checker.getExportsOfModule(item.symbol).find((entry) => entry.name === key));
         let read;
         if (!target) {
           if (!field.initializer) fail2(field, "missing export in dynamic import alternative " + item.specifier.text);
@@ -32710,6 +32755,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (importGroups.get(node)?.all === node) {
       return importGroup(node, locals);
     }
+    const groupRead = importGroupReads.get(node);
+    if (groupRead?.length !== void 0) return { type: "f64", ir: numberIr("f64", String(groupRead.length)) };
     const promised = promises.expression(node, locals);
     if (promised) return promised;
     const iterated = generators.expression(node, locals);
@@ -32928,6 +32975,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isElementAccessExpression(node) && !q(node) && !namespaceIndex) {
       if (namespaceImports.has(node)) fail2(node, "a module namespace object used as a value is unsupported; read its members");
       const input = expression(node.expression, locals);
+      if (groupRead) {
+        const field = tupleOf(input.type)[groupRead.index];
+        return { type: field.type, ir: { kind: "field", input: input.ir, name: field.name } };
+      }
       const index = expression(node.argumentExpression, locals);
       const table = index.type === "symbol" && indexedRecords.get(recordOf(input.type));
       if (table) return presentRead(node, node.expression, {
@@ -40623,10 +40674,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           for (const element of decl.name.elements) {
             const symbol = checker.getSymbolAtLocation(element.name);
             if (module) {
-              const key = element.propertyName ?? element.name;
-              if (!typescript_default.isIdentifier(element.name) || !(typescript_default.isIdentifier(key) || typescript_default.isStringLiteralLike(key)) || element.initializer || element.dotDotDotToken) fail2(element, "namespace destructuring needs plain names");
-              const target = canonical(checker.getExportsOfModule(module).find((item) => item.name === key.text));
-              if (!target) fail2(element, "unresolved namespace property " + key.text);
+              if (!typescript_default.isIdentifier(element.name) || element.initializer || element.dotDotDotToken) fail2(element, "namespace destructuring needs plain names");
+              const key = namespaceBindingKey(checker, element, fail2);
+              const target = canonical(checker.getExportsOfModule(module).find((item) => item.name === key));
+              if (!target) fail2(element, "unresolved namespace property " + key);
               if (target.declarations?.some(typescript_default.isSourceFile)) namespaceAliases.set(symbol, target);
               else dynamicAliases.set(symbol, symbols.get(target)?.state ? { snapshot: target } : target);
             }

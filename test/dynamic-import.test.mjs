@@ -271,6 +271,28 @@ export async function errors(): Promise<string> {
   'errors: 1 2 3 4 5 6 7 8 fallback 9 Error: missing 10 11 12 13 14 15 16 17 fallback absent17 18 extra0 19 20 21 22',
 ]));
 
+test('computed namespace bindings use constant export keys and preserve snapshot order', t => traces(t, `
+import * as first from './one.js';
+const COUNT = 'count';
+async function read(path: './one.js' | './two.js'): Promise<string> {
+  const key = COUNT;
+  const ns = await import(path);
+  const { [key]: before, ['extra']: amount = ns.bump(), [COUNT]: after } = ns;
+  const { ['default']: label, [key]: copy } = await import(path);
+  ns.bump();
+  return label + before + '/' + amount + '/' + after + '/' + copy + '/' + ns.count;
+}
+export async function run(): Promise<string> {
+  const { [COUNT]: old } = first;
+  const { ['bump']: advance, [COUNT]: snapshot } = await import('./one.js');
+  advance();
+  return old + '/' + snapshot + '/' + first.count + ' ' + await read('./one.js') + ' ' + await read('./two.js');
+}
+`, {
+  'one.ts': "export default 'A'; export let count = 10; export const extra = 0; export function bump(): number { count++; return 7; }",
+  'two.ts': "export default 'B'; export let count = 20; export function bump(): number { count++; return 7; }",
+}, ['run'], ['run: 10/10/11 A11/0/11/11/12 B20/7/21/21/22']));
+
 test('selected namespace defaults await only undefined exports', t => traces(t, LOG + `
 async function fallback(log: Log): Promise<number> {
   log.put('begin');
@@ -693,6 +715,31 @@ export async function run(): Promise<string> {
   'run: 1 2 3 4 5 6 7 8 9 10 11 12 begin0 read1/true/4 13 end2 14 15 answer6 16 17 18 sametrue',
 ]));
 
+test('import group result aliases keep constant keys and length through callbacks', t => traces(t, `
+async function read(path: './a.js' | './b.js'): Promise<string> {
+  const selected = 0;
+  const fixed = ('2' as const);
+  const group = Promise.all([import(path), 4, import('./a.js')]);
+  const reaction = group.then(values => {
+    const alias = values;
+    const index = selected;
+    alias[index].bump();
+    return alias.length + '/' + alias[fixed].count + '/' + (alias[index] === alias[fixed]);
+  });
+  const values = await group;
+  const copy = (values);
+  const ordinary = 1;
+  const [m] = copy;
+  return await reaction + '/' + copy['length'] + '/' + copy[ordinary] + '/' + copy[selected].count + '/' + (copy['0'] === m);
+}
+export async function run(): Promise<string> {
+  return await read('./b.js') + ' ' + await read('./a.js');
+}
+`, {
+  'a.ts': 'export let count = 10; export function bump(): void { count++; }',
+  'b.ts': 'export let count = 20; export function bump(): void { count++; }',
+}, ['run'], ['run: 3/10/false/3/4/21/true 3/11/true/3/4/11/true']));
+
 test('stored import groups evaluate defaults for undefined tuple slots on each binding', t => traces(t, LOG + `
 function choose(log: Log, label: string): number | undefined {
   log.put(label);
@@ -763,6 +810,10 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /missing export in dynamic import alternative/u],
   ['a rest binding from a selected namespace', "export async function f(path: './entry.js'): Promise<number> { const { ...rest } = await import(path); return rest.N; }",
     /selected namespace destructuring needs plain export names/u],
+  ['a runtime namespace binding key', "export async function f(path: './entry.js', key: 'N'): Promise<number> { const { [key]: n } = await import(path); return n; }\nexport const N = 1;",
+    /namespace binding needs a constant export key/u],
+  ['an effectful namespace binding key', `${USE}const { [key()]: n } = await import('./entry.js'); return n; }\nfunction key(): 'N' { throw 'key'; } export const N = 1;`,
+    /namespace binding needs a constant export key/u],
   ['a mutable selected alias', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); let alias = m; return alias.N; }\nexport const N = 1;",
     /selected module namespace object used as a value/u],
   ['an escaping selected alias', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); const alias = m; return alias; }",
@@ -771,16 +822,18 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /selected module namespace object used as a value/u],
   ['an escaping selected namespace in a group', "export async function f(path: './entry.js'): Promise<number> { const [m] = await Promise.all([import(path)]); return m; }",
     /selected module namespace object used as a value/u],
-  ['a computed selected group index', "export async function f(path: './entry.js'): Promise<number> { const values = await Promise.all([import(path)]); const i = 0; return values[i].N; }",
-    /import group result supports destructuring and literal index reads only/u],
+  ['a runtime selected group index', "export async function f(path: './entry.js', i: 0): Promise<number> { const values = await Promise.all([import(path)]); return values[i].N; }",
+    /import group result supports destructuring, length and constant index reads only/u],
   ['a top-level import inside an expression', "export const x = (await import('./entry.js')).N; export const N = 1;",
     /import\(\) at the top level/u],
   ['variable-length spread in an import group', `${USE}const ns: number[] = [2]; const [m, n] = await Promise.all([import('./entry.js'), ...[...ns]]); return m.N + n!; }\nexport const N = 1;`,
     /an import group needs a fixed list of values/u],
   ['mutating a group result', `${USE}const values = await Promise.all([import('./entry.js'), 4]); values[1] = 2; return values[1]; }\nexport const N = 1;`,
-    /import group result supports destructuring and literal index reads only/u],
-  ['computed group index', `${USE}const group = Promise.all([import('./entry.js')]); const i = 0; return group.then(values => values[i].N); }\nexport const N = 1;`,
-    /import group result supports destructuring and literal index reads only/u],
+    /import group result supports destructuring, length and constant index reads only/u],
+  ['effectful group index', `${USE}const group = Promise.all([import('./entry.js')]); return group.then(values => values[index()].N); }\nfunction index(): 0 { throw 'bad key'; } export const N = 1;`,
+    /import group result supports destructuring, length and constant index reads only/u],
+  ['mutating a result alias', `${USE}const values = await Promise.all([import('./entry.js'), 4]); const alias = values; alias[1] = 2; return values[1]; }\nexport const N = 1;`,
+    /import group result supports destructuring, length and constant index reads only/u],
   ['group recovery that replaces a namespace', `${USE}const group = Promise.all([import('./entry.js')]); const [m] = await group.catch(() => [{ N: 7 }] as const); return m.N; }\nexport const N = 1;`,
     /an import catch callback must throw/u],
   ['a promise escaping', `${USE}const p = import('./entry.js'); return String(p).length; }\nexport const N = 1;`,

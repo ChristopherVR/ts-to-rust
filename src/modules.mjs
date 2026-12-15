@@ -210,6 +210,28 @@ export function linkConstantImports(program, host, fail) {
   }
 }
 
+// A literal type alone is insufficient here. Linking a namespace or tuple
+// position removes the key expression, so never fold a call or a mutable read.
+function modulePropertyKey(checker, expr) {
+  let node = ts.skipOuterExpressions(expr);
+  while (ts.isIdentifier(node)) {
+    const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer
+        || !(decl.parent.flags & ts.NodeFlags.Const) || decl.getSourceFile() !== node.getSourceFile()
+        || decl.end >= node.pos) return;
+    node = ts.skipOuterExpressions(decl.initializer);
+  }
+  if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return node.text;
+}
+
+export function namespaceBindingKey(checker, element, fail) {
+  const key = element.propertyName ?? element.name;
+  if (ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) return key.text;
+  const name = ts.isComputedPropertyName(key) ? modulePropertyKey(checker, key.expression) : undefined;
+  if (name === undefined) fail(key, 'a namespace binding needs a constant export key');
+  return name;
+}
+
 function matchesAlias(path, pattern) {
   const star = pattern.indexOf('*');
   return star < 0 ? path === pattern : path.startsWith(pattern.slice(0, star))
@@ -236,6 +258,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   const dynamicAliases = new Map();
   const storedImports = new Map();
   const importGroups = new Map();
+  const importGroupReads = new Map();
   // The modules the program's static graph loads before it runs (when it has import() calls).
   let staticModules;
   const rootPath = project && realpathSync(dirname(project));
@@ -567,7 +590,8 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   }
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
-  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups, staticModules, asyncStatements };
+  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups, importGroupReads,
+    staticModules, asyncStatements };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
@@ -701,7 +725,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       }
       importGroups.set(decl, group.layout);
       if (ts.isIdentifier(decl.name)) {
-        // Link a literal index to its actual module, even when a structural
+        // Link a constant index to its actual module, even when a structural
         // parameter annotation points at a different, compatible namespace.
         const symbol = checker.getSymbolAtLocation(decl.name);
         (function uses(node) {
@@ -710,13 +734,19 @@ export function discoverModules(source, program, project, allowPackages, fail, c
             let value = node;
             while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
             const read = value.parent;
-            if (ts.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & ts.NodeFlags.Const
-                && ts.isArrayBindingPattern(read.name)) return groupBinding(read);
-            if (!ts.isElementAccessExpression(read) || read.expression !== value || read.questionDotToken
-                || !ts.isNumericLiteral(read.argumentExpression) || ts.isWriteAccess(read)) {
-              fail(read, 'an import group result supports destructuring and literal index reads only');
+            if (ts.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & ts.NodeFlags.Const) {
+              return groupBinding(read);
             }
-            if (Number(read.argumentExpression.text) === group.index) namespaceImports.set(read, moduleSymbol);
+            const key = ts.isElementAccessExpression(read) ? modulePropertyKey(checker, read.argumentExpression)
+              : ts.isPropertyAccessExpression(read) ? read.name.text : undefined;
+            const length = group.layout.items.length;
+            const index = Number(key);
+            if (read.expression !== value || read.questionDotToken || ts.isWriteAccess(read) || ts.isDeleteExpression(read.parent)
+                || key !== 'length' && !(Number.isInteger(index) && String(index) === key && index >= 0 && index < length)) {
+              fail(read, 'an import group result supports destructuring, length and constant index reads only');
+            }
+            importGroupReads.set(read, key === 'length' ? { length } : { index });
+            if (index === group.index) namespaceImports.set(read, moduleSymbol);
           }
           ts.forEachChild(node, uses);
         })(ts.isParameter(decl) ? decl.parent.body : decl.parent.parent.parent);
@@ -772,11 +802,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     // available. A default can even supply an export absent from one choice.
     if (selection) return false;
     for (const element of parent.name.elements) {
-      if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)
-          || element.propertyName && !(ts.isIdentifier(element.propertyName) || ts.isStringLiteral(element.propertyName))) {
+      if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)) {
         fail(element, 'destructuring an import() result supports plain names only ({ a, b: c })');
       }
-      const name = (element.propertyName ?? element.name).text;
+      const name = namespaceBindingKey(checker, element, fail);
       if (commonJs) {
         if (name !== 'default') defaultOnly(element);
         dynamicAliases.set(checker.getSymbolAtLocation(element.name), { commonJsOf: call });

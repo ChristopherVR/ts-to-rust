@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import { originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost } from './lib-cache.mjs';
-import { discoverModules, linkConstantImports, typeOnlyStatement } from './modules.mjs';
+import { discoverModules, linkConstantImports, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
@@ -496,7 +496,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
   const selectedMembers = new Map();
-  const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups, staticModules, asyncStatements } = discoverModules(source,
+  const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups,
+    importGroupReads, staticModules, asyncStatements } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   const namespaceAliases = new Map();
   const hasImportChoices = [...dynamicImports.values()].some(entry => entry.choices);
@@ -4426,10 +4427,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const module = namespaceOf(node);
     if (!module.choices) return moduleId(module.declarations.find(ts.isSourceFile));
     if (ts.isElementAccessExpression(node)) {
-      // groupBinding validated this literal position when it linked the
+      // groupBinding validated this constant position when it linked the
       // namespace. Read its original ID even if the path has since changed.
       const tuple = expression(node.expression, locals);
-      const field = tupleOf(tuple.type)?.[Number(node.argumentExpression.text)];
+      const field = tupleOf(tuple.type)?.[importGroupReads.get(node).index];
       if (field?.type !== 'f64') fail(node, 'selected import group slot is unavailable here');
       return { kind: 'field', input: tuple.ir, name: field.name };
     }
@@ -4451,13 +4452,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const name = '__tsr_namespace' + chainCount++;
     const statements = [{ kind: 'let', name, type: 'f64', mutable: false, value: id }];
     for (const field of decl.name.elements) {
-      const key = field.propertyName ?? field.name;
-      if (field.dotDotDotToken || !ts.isIdentifier(field.name) || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) {
+      if (field.dotDotDotToken || !ts.isIdentifier(field.name)) {
         fail(field, 'selected namespace destructuring needs plain export names');
       }
+      const key = namespaceBindingKey(checker, field, fail);
       let type;
       const value = selectImport(selection.choices, { kind: 'variable', name }, item => moduleId(item.target), item => {
-        const target = canonical(checker.getExportsOfModule(item.symbol).find(entry => entry.name === key.text));
+        const target = canonical(checker.getExportsOfModule(item.symbol).find(entry => entry.name === key));
         let read;
         if (!target) {
           if (!field.initializer) fail(field, 'missing export in dynamic import alternative ' + item.specifier.text);
@@ -5002,6 +5003,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (importGroups.get(node)?.all === node) {
       return importGroup(node, locals);
     }
+    const groupRead = importGroupReads.get(node);
+    if (groupRead?.length !== undefined) return { type: 'f64', ir: numberIr('f64', String(groupRead.length)) };
     const promised = promises.expression(node, locals);
     if (promised) return promised;
     const iterated = generators.expression(node, locals);
@@ -5246,6 +5249,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isElementAccessExpression(node) && !q(node) && !namespaceIndex) {
       if (namespaceImports.has(node)) fail(node, 'a module namespace object used as a value is unsupported; read its members');
       const input = expression(node.expression, locals);
+      if (groupRead) {
+        const field = tupleOf(input.type)[groupRead.index];
+        return { type: field.type, ir: { kind: 'field', input: input.ir, name: field.name } };
+      }
       const index = expression(node.argumentExpression, locals);
       const table = index.type === 'symbol' && indexedRecords.get(recordOf(input.type));
       if (table) return presentRead(node, node.expression, {
@@ -13810,11 +13817,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           for (const element of decl.name.elements) {
             const symbol = checker.getSymbolAtLocation(element.name);
             if (module) {
-              const key = element.propertyName ?? element.name;
-              if (!ts.isIdentifier(element.name) || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))
-                  || element.initializer || element.dotDotDotToken) fail(element, 'namespace destructuring needs plain names');
-              const target = canonical(checker.getExportsOfModule(module).find(item => item.name === key.text));
-              if (!target) fail(element, 'unresolved namespace property ' + key.text);
+              if (!ts.isIdentifier(element.name) || element.initializer || element.dotDotDotToken) fail(element, 'namespace destructuring needs plain names');
+              const key = namespaceBindingKey(checker, element, fail);
+              const target = canonical(checker.getExportsOfModule(module).find(item => item.name === key));
+              if (!target) fail(element, 'unresolved namespace property ' + key);
               if (target.declarations?.some(ts.isSourceFile)) namespaceAliases.set(symbol, target);
               else dynamicAliases.set(symbol, symbols.get(target)?.state ? { snapshot: target } : target);
             }
