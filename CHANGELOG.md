@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.82
+
+- Iterate live URLSearchParams in for-of and forEach, including edits during callbacks (bfdd017)
+
+Built from main commit bfdd01723ef066c962c513af03fb86a1318eef93.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
