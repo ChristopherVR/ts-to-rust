@@ -99,6 +99,7 @@ function usedNames(input, replacements) {
 // installed packages by Node's CommonJS resolution, `exports` included).
 function requireHost(pkg) {
   const host = createCompilerHost(inferenceOptions);
+  const cache = ts.createModuleResolutionCache(host.getCurrentDirectory(), host.getCanonicalFileName, inferenceOptions);
   // A module read with its wrapper function blanked out (see unwrapModule in js-packages).
   const getSourceFile = host.getSourceFile.bind(host);
   host.getSourceFile = (fileName, languageVersion, ...rest) => {
@@ -107,7 +108,7 @@ function requireHost(pkg) {
       : ts.createSourceFile(fileName, text, languageVersion, true, ts.ScriptKind.JS);
   };
   const resolveDefault = (literal, containingFile, redirected, compilerOptions) => ts.resolveModuleName(literal.text, containingFile,
-    compilerOptions, host, undefined, redirected).resolvedModule;
+    compilerOptions, host, cache, redirected).resolvedModule;
   host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) => literals.map(literal => {
     const target = pkg.modules.get(resolve(containingFile))?.requires.get(literal.text);
     if (!target) return { resolvedModule: resolveDefault(literal, containingFile, redirected, compilerOptions) };
@@ -253,6 +254,7 @@ export function packageCoverage(name, fromDirectory, { builtinPackages = [] } = 
 // package has one identity in every program.
 export function packageHost(options, lowered) {
   const host = createCompilerHost(options);
+  const cache = ts.createModuleResolutionCache(host.getCurrentDirectory(), host.getCanonicalFileName, options);
   const { virtual, packages } = lowered;
   const byName = new Map(packages.map(pkg => [pkg.name, pkg]));
   lowered.sources ??= new Map();
@@ -284,7 +286,7 @@ export function packageHost(options, lowered) {
     }
     const pkg = byName.get(name);
     if (pkg) return { resolvedModule: { resolvedFileName: pkg.virtualEntry, extension: ts.Extension.Ts, isExternalLibraryImport: false } };
-    return ts.resolveModuleName(name, containingFile, compilerOptions, host, undefined, redirected);
+    return ts.resolveModuleName(name, containingFile, compilerOptions, host, cache, redirected);
   });
   return host;
 }

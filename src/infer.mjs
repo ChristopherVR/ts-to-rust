@@ -152,8 +152,21 @@ export function arrayPrototypeCall(node, alias) {
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 
+// The package model is complete by the time inference starts. Reuse answers
+// about its syntax and bindings across passes, never inferred facts or call
+// targets, which can change on every pass and across specializations.
+function byNode(lookup) {
+  const cache = new WeakMap();
+  return node => {
+    if (!cache.has(node)) cache.set(node, lookup(node));
+    return cache.get(node);
+  };
+}
+
 export function inferTypes(model, { seeds, imported, recordClasses = new Map(), assignedVars = new Set(), neverReturning = new Set(), taggedMethods } = {}) {
   const { checker, classes } = model;
+  const symbolAt = byNode(node => checker.getSymbolAtLocation(node));
+  const valueAt = byNode(model.valueAt);
   const owners = ownersOf(model);
   const classByOrder = new Map([...classes.values()].map(info => [info.order, info]));
 
@@ -412,7 +425,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const callee = strip(call.expression);
     const target = (ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee)) && functionAt(callee);
     const index = call.arguments.indexOf(node);
-    const match = fn && ts.isFunctionExpression(fn) && !fn.parameters.length && !checker.getSymbolAtLocation(node)?.valueDeclaration
+    const match = fn && ts.isFunctionExpression(fn) && !fn.parameters.length && !symbolAt(node)?.valueDeclaration
       && target && !call.arguments.some(ts.isSpreadElement) && listConsumer(target.parameters[index]) ? fn : undefined;
     argumentLists.set(node, match);
     return match;
@@ -667,7 +680,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         || !classesOf(facts[2]).every(info => model.findMember(info, key)?.kind === 'method'
           && methodsOf(info, key).every(m => m.kind === 'method' && !m.fn.parameters.length))) return;
     const symbols = fn.parameters.map(p => checker.getSymbolAtLocation(p.name));
-    const refers = (node, i) => ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbols[i];
+    const refers = (node, i) => ts.isIdentifier(node) && symbolAt(node) === symbols[i];
     const applications = new Set();
     function unsafe(node) {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
@@ -737,10 +750,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     own.set(info, names);
   }
+  const chains = new Map();
   function chain(info) {
-    const list = [];
-    for (let current = info; current; current = current.base) list.unshift(current);
-    return list;
+    if (!chains.has(info)) {
+      const list = [];
+      for (let current = info; current; current = current.base) list.unshift(current);
+      chains.set(info, list);
+    }
+    return chains.get(info);
   }
   // Fields declared only by subclasses but read or written through a base-typed handle are
   // hoisted onto the lowest base class that needs them, with an `undefined` default: reading a
@@ -909,7 +926,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const ERROR_CLASSES = ['Error', 'TypeError', 'RangeError'];
   function defaultLibraryName(node) {
     // Node's ambient declarations augment globals such as Blob from lib.dom.
-    const declarations = checker.getSymbolAtLocation(node)?.declarations;
+    const declarations = symbolAt(node)?.declarations;
     return declarations?.every(decl => decl.getSourceFile().isDeclarationFile)
       && declarations.some(decl => model.program.isSourceFileDefaultLibrary(decl.getSourceFile()));
   }
@@ -1530,12 +1547,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
 
   function functionConstant(node) {
     const base = strip(node.expression);
-    return ts.isIdentifier(base) ? model.functions.get(model.valueAt(base))?.constants?.get(node.name.text) : undefined;
+    return ts.isIdentifier(base) ? model.functions.get(valueAt(base))?.constants?.get(node.name.text) : undefined;
   }
 
   // The function declarations an identifier or property names, through imports.
   function functionAt(node) {
-    const symbol = model.valueAt(node);
+    const symbol = valueAt(node);
     if (model.functions.has(symbol)) return model.functions.get(symbol).decl;
     const decl = symbol?.valueDeclaration;
     if (!decl) return undefined;
@@ -1637,7 +1654,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     node = strip(node);
     if (ts.isStringLiteralLike(node)) return node.text;
     if (ts.isIdentifier(node)) {
-      const sym = checker.getSymbolAtLocation(node);
+      const sym = symbolAt(node);
       const decl = sym?.valueDeclaration;
       if (decl && ts.isParameter(decl) && !assignedVars.has(sym)) {
         const lits = paramLiterals.get(paramSlot(decl, sfx(node, context)));
@@ -1847,11 +1864,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // A guard counts only while nothing in its region assigns the reference. The emitted
   // TypeScript is checked with the checker's own narrowing, so a guard missed here only loses
   // precision.
-  function refOf(expression) {
+  const refOf = byNode(expression => {
     expression = strip(expression);
     if (ts.isIdentifier(expression)) {
       if (expression.text === 'undefined') return undefined;
-      const symbol = model.resolve(checker.getSymbolAtLocation(expression));
+      const symbol = model.resolve(symbolAt(expression));
       const decl = symbol?.valueDeclaration;
       return decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl)) ? { symbol } : undefined;
     }
@@ -1862,7 +1879,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return inner ? { base: inner.symbol, key: expression.name.text } : undefined;
     }
     return undefined;
-  }
+  });
   const sameRef = (a, b) => a && b && (a.symbol ? a.symbol === b.symbol : a.key === b.key && a.base === b.base);
   // Whether `region` may change the reference before `use` reads it: an assignment that ends
   // before the read, or one in a loop inside `region` that also contains the read (a later
@@ -1974,7 +1991,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (ts.isIdentifier(node) && node.text === parameter.name.text) {
           const parent = node.parent;
           if (ts.isShorthandPropertyAssignment(parent)) return true;
-          if (checker.getSymbolAtLocation(node) === symbol) {
+          if (symbolAt(node) === symbol) {
             if (parent.expression !== node || enclosingFunction(node) !== fn) return true;
             if (ts.isElementAccessExpression(parent)) return !numericKeys.has(parent) || nonNumericKeys.has(parent);
             return !ts.isPropertyAccessExpression(parent) || parent.name.text !== 'length';
@@ -2098,7 +2115,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (ts.isIdentifier(node) && node !== decl.name && node.text === decl.name.text) {
           const use = node.parent;
           const binding = ts.isShorthandPropertyAssignment(use)
-            ? checker.getShorthandAssignmentValueSymbol(use) : checker.getSymbolAtLocation(node);
+            ? checker.getShorthandAssignmentValueSymbol(use) : symbolAt(node);
           if (binding !== symbol) return false;
           if (enclosingFunction(node) !== fn || node.pos < decl.end || use.expression !== node) return true;
           if (ts.isPropertyAccessExpression(use)) return use.name.text !== 'length' || writes(use);
@@ -2310,7 +2327,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // blocks and `if` statements; loops, `catch`, `case` and function boundaries end the search.
   const assignmentFacts = new Map();
   function isSymbolAt(node, symbol) {
-    return ts.isIdentifier(node) && model.resolve(checker.getSymbolAtLocation(node)) === symbol;
+    return ts.isIdentifier(node) && model.resolve(symbolAt(node)) === symbol;
   }
   function writesLocal(node, symbol) {
     return writesIn(node).has(symbol);
@@ -2340,8 +2357,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     return undefined;
   }
-  function assignedFacts(node, context) {
-    const symbol = model.resolve(checker.getSymbolAtLocation(node));
+  const assignmentSource = byNode(node => {
+    const symbol = model.resolve(symbolAt(node));
     const declaration = symbol?.valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
     const fn = enclosingFunction(node);
@@ -2352,7 +2369,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         for (let index = parent.statements.indexOf(current) - 1; index >= 0; index--) {
           const found = lastAssignment(parent.statements[index], symbol);
           if (found === 'write') return undefined;
-          if (found) return assignmentFacts.get(nodeId(found) + sfx(found, context));
+          if (found) return found;
         }
       } else if (ts.isIterationStatement(parent, false) || ts.isCatchClause(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)
           || ts.isCaseBlock(parent) || isFunctionNode(parent) || ts.isLabeledStatement(parent)
@@ -2361,6 +2378,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       current = parent;
     }
     return undefined;
+  });
+  function assignedFacts(node, context) {
+    const source = assignmentSource(node);
+    return source && assignmentFacts.get(nodeId(source) + sfx(source, context));
   }
   // A local changed by a closure cannot be narrowed.
   const closureAssigned = new Map();
@@ -2423,7 +2444,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         assigned = true;
       }
       if (ts.isIdentifier(node)) {
-        if (checker.getSymbolAtLocation(node) !== symbol && !GUARD_GLOBALS.has(node.text)) pure = false;
+        if (symbolAt(node) !== symbol && !GUARD_GLOBALS.has(node.text)) pure = false;
         return;
       }
       if (!(ts.isBinaryExpression(node) || ts.isPrefixUnaryExpression(node) || ts.isParenthesizedExpression(node)
@@ -2487,6 +2508,25 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (!fn.body || assigns(fn.body, ref) || changedByClosure(ref.symbol)) return undefined;
     return argumentEvidence(fn, fn.parameters.indexOf(decl));
   }
+  // Look up aliases in every module once, even when several parameters or
+  // constant arrays need a closed-world check of all their uses.
+  let packageIdentifiers;
+  function identifiersFor(symbol) {
+    if (!packageIdentifiers) {
+      packageIdentifiers = new Map();
+      function visit(node) {
+        if (ts.isIdentifier(node)) {
+          const binding = model.resolve(symbolAt(node));
+          if (!binding) return;
+          if (!packageIdentifiers.has(binding)) packageIdentifiers.set(binding, []);
+          packageIdentifiers.get(binding).push(node);
+        }
+        ts.forEachChild(node, visit);
+      }
+      for (const module of model.modules.values()) visit(module.source);
+    }
+    return packageIdentifiers.get(symbol) ?? [];
+  }
   const evidenceCache = new Map();
   function argumentEvidence(fn, index) {
     const key = nodeId(fn) + ':' + index;
@@ -2515,41 +2555,37 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (value.kind === 'number') numbers.add(value.number);
       }
     };
-    for (const module of model.modules.values()) {
-      (function visit(node) {
-        if (!known) return;
-        if (ts.isIdentifier(node) && node !== fn.name && model.resolve(checker.getSymbolAtLocation(node)) === symbol) {
-          let use = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
-          while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
-          const parent = use.parent;
-          if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === use) {
-            take(parent.arguments?.[index]);
-          } else if (ts.isElementAccessExpression(parent) && parent.expression === use) {
-            // A property read or write (`F[key] = value` at load time).
-            if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent) known = false;
-          } else if (ts.isPropertyAccessExpression(parent) && parent.expression === use) {
-            const name = parent.name.text;
-            if (name === 'apply' || name === 'bind') known = false;
-            else if (name === 'call') {
-              const outer = parent.parent;
-              if (ts.isCallExpression(outer) && outer.expression === parent) take(outer.arguments[index + 1]);
-              else known = false;
-            }
-          } else if (ts.isVariableDeclaration(parent) && (parent.name === use
-              || parent.initializer === use && model.resolve(checker.getSymbolAtLocation(parent.name)) === symbol)) {
-            // An alias (`var DOMException = errors.DOMException`): its uses resolve here too.
-          } else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken
-              && (parent.left === use && isExportTarget(use) || parent.right === use && isExportTarget(strip(parent.left)))) {
-            // Exported: calls by the program were excluded above.
-          } else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InstanceOfKeyword && parent.right === use) {
-            // `x instanceof F`
-          } else if (!(ts.isCallExpression(parent) && parent.arguments.includes(use)
-              && readsPropertiesOnly(parent, parent.arguments.indexOf(use)))) {
-            known = false;
-          }
+    for (const node of identifiersFor(symbol)) {
+      if (!known) break;
+      if (node === fn.name) continue;
+      let use = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
+      while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === use) {
+        take(parent.arguments?.[index]);
+      } else if (ts.isElementAccessExpression(parent) && parent.expression === use) {
+        // A property read or write (`F[key] = value` at load time).
+        if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent) known = false;
+      } else if (ts.isPropertyAccessExpression(parent) && parent.expression === use) {
+        const name = parent.name.text;
+        if (name === 'apply' || name === 'bind') known = false;
+        else if (name === 'call') {
+          const outer = parent.parent;
+          if (ts.isCallExpression(outer) && outer.expression === parent) take(outer.arguments[index + 1]);
+          else known = false;
         }
-        ts.forEachChild(node, visit);
-      })(module.source);
+      } else if (ts.isVariableDeclaration(parent) && (parent.name === use
+          || parent.initializer === use && model.resolve(checker.getSymbolAtLocation(parent.name)) === symbol)) {
+        // An alias (`var DOMException = errors.DOMException`): its uses resolve here too.
+      } else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken
+          && (parent.left === use && isExportTarget(use) || parent.right === use && isExportTarget(strip(parent.left)))) {
+        // Exported: calls by the program were excluded above.
+      } else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InstanceOfKeyword && parent.right === use) {
+        // `x instanceof F`
+      } else if (!(ts.isCallExpression(parent) && parent.arguments.includes(use)
+          && readsPropertiesOnly(parent, parent.arguments.indexOf(use)))) {
+        known = false;
+      }
     }
     return known ? { kinds, numbers } : undefined;
   }
@@ -2573,7 +2609,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     let only = true;
     (function visit(node) {
       if (!only) return;
-      if (ts.isIdentifier(node) && node !== parameter.name && checker.getSymbolAtLocation(node) === symbol) {
+      if (ts.isIdentifier(node) && node !== parameter.name && symbolAt(node) === symbol) {
         const parent = node.parent;
         // The `constructor` of a property descriptor (`{ constructor: { value: F } }`): reached
         // only by a `.constructor` read, which compiled code can neither call nor construct.
@@ -2661,22 +2697,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     let value = !info || info.loadTime ? undefined : info.constant ? Array.isArray(info.constant.value) && info.constant.value
       : init && ts.isArrayLiteralExpression(init) && init.elements.every(element => !ts.isSpreadElement(element) && !ts.isOmittedExpression(element))
         && init.elements;
-    for (const module of model.modules.values()) {
+    for (const node of value ? identifiersFor(symbol) : []) {
       if (!value) break;
-      (function visit(node) {
-        if (!value) return;
-        if (ts.isIdentifier(node) && node !== info.declaration.name && model.resolve(checker.getSymbolAtLocation(node)) === symbol) {
-          let use = node;
-          while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
-          const parent = use.parent;
-          const read = (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent) && parent.name.text === 'length')
-            && parent.expression === use && !writes(parent);
-          const method = ts.isPropertyAccessExpression(parent) && parent.expression === use && READ_ONLY_METHODS.has(parent.name.text)
-            && ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
-          if (!read && !method) value = undefined;
-        }
-        ts.forEachChild(node, visit);
-      })(module.source);
+      if (node === info.declaration.name) continue;
+      let use = node;
+      while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      const read = (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent) && parent.name.text === 'length')
+        && parent.expression === use && !writes(parent);
+      const method = ts.isPropertyAccessExpression(parent) && parent.expression === use && READ_ONLY_METHODS.has(parent.name.text)
+        && ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
+      if (!read && !method) value = undefined;
     }
     unchangedArrays.set(symbol, value);
     return value;
@@ -2730,7 +2761,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function builtinPath(node) {
     node = strip(node);
     if (ts.isIdentifier(node)) {
-      const declarations = checker.getSymbolAtLocation(node)?.declarations;
+      const declarations = symbolAt(node)?.declarations;
       return Boolean(declarations?.length && declarations.every(ecmascript));
     }
     if (!ts.isPropertyAccessExpression(node) || !builtinPath(node.expression)) return false;
@@ -2740,7 +2771,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     let other = false;
     (function visit(node) {
       if (other) return;
-      if (ts.isIdentifier(node) && node !== allowed && checker.getSymbolAtLocation(node) === symbol && writes(node)) other = true;
+      if (ts.isIdentifier(node) && node !== allowed && symbolAt(node) === symbol && writes(node)) other = true;
       ts.forEachChild(node, visit);
     })(region);
     return !other;
@@ -2748,14 +2779,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // The built-in path a defaulted parameter's reference stands for, or undefined.
   const builtinAlias = node => {
     node = strip(node);
-    return ts.isIdentifier(node) ? defaultedParameter(checker.getSymbolAtLocation(node))?.path : undefined;
+    return ts.isIdentifier(node) ? defaultedParameter(symbolAt(node))?.path : undefined;
   };
   // Only the Node global or an alias resolved at module initialization. A
   // parameter or package constructor named Buffer has its own semantics.
   function nodeBuffer(node) {
     node = strip(node);
     if (!ts.isIdentifier(node)) return false;
-    const symbol = checker.getSymbolAtLocation(node);
+    const symbol = symbolAt(node);
     if (model.variables.get(model.resolve(symbol))?.builtinAlias === 'Buffer') return true;
     return node.text === 'Buffer' && symbol?.declarations?.length && symbol.declarations.every(nodeBufferDeclaration);
   }
@@ -2994,12 +3025,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // Restrict helper analysis to stable bindings. A property on a
   // runtime receiver may be a getter or an overridden method.
   function stableHelper(callee) {
-    if (ts.isIdentifier(callee)) return !runtimeAssigned(model.valueAt(callee));
+    if (ts.isIdentifier(callee)) return !runtimeAssigned(valueAt(callee));
     return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
       && (moduleOfNode(callee)?.namespaces.has(checker.getSymbolAtLocation(callee.expression))
         || callee.expression.text === 'exports' && !refOf(callee.expression)
           && moduleOfNode(callee)?.exports.get(callee.name.text)?.value === functionAt(callee))
-      && !runtimeAssigned(model.valueAt(callee.expression)) && !writtenKeys().has(callee.name.text);
+      && !runtimeAssigned(valueAt(callee.expression)) && !writtenKeys().has(callee.name.text);
   }
   function tagComparison(condition, ref) {
     if (!ref.symbol || !ts.isBinaryExpression(condition)
@@ -3020,7 +3051,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // A flag initialized before the test in an enclosing block. A write
   // to either the flag or the input would invalidate the relation.
   function guardAlias(node, ref) {
-    const symbol = checker.getSymbolAtLocation(node);
+    const symbol = symbolAt(node);
     const decl = symbol?.valueDeclaration;
     if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer || decl.end > node.pos
         || !ts.isVariableStatement(decl.parent.parent)) return;
@@ -3187,17 +3218,18 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     roots.forEach(visit);
     return found;
   }
-  function narrow(node, list) {
+  // Each read has the same enclosing guards and intervening writes on every
+  // pass. Keep those checks in source order and apply them to the current
+  // facts. Whether a call can return still depends on this pass's targets.
+  const guardsOf = byNode(node => {
     const ref = refOf(node);
-    // (A catch binding has no facts of its own: only `instanceof` tells what it holds.)
-    if (!list.length && !(ref?.symbol?.valueDeclaration && ts.isCatchClause(ref.symbol.valueDeclaration.parent))) return list;
-    if (!ref) return list;
-    if (ref.symbol && changedByClosure(ref.symbol)) return list;
+    const steps = [];
+    const paths = [];
     let dereferenced = false;
+    const guard = (condition, truth, region) => {
+      if (!assigns(region, ref, node)) steps.push(list => narrowBy(condition, truth, ref, list));
+    };
     for (let child = node, parent = node.parent; parent && !isFunctionNode(child); child = parent, parent = parent.parent) {
-      const guard = (condition, truth, region) => {
-        if (!assigns(region, ref, node)) list = narrowBy(condition, truth, ref, list);
-      };
       if (ts.isIfStatement(parent) && child !== parent.expression) {
         guard(parent.expression, child === parent.thenStatement, child);
       } else if (ts.isCaseClause(parent) && child !== parent.expression
@@ -3211,53 +3243,72 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (disc && ts.isPropertyAccessExpression(disc) && !disc.questionDotToken && sameRef(refOf(disc.expression), ref)
             && !assigns(parent, ref, node)) {
           const constant = constantValue(strip(parent.expression));
-          const kept = constant && classNarrowing(list, disc.name.text, constant.value, true);
-          if (kept?.length) list = kept;
+          if (constant) steps.push(list => {
+            const kept = classNarrowing(list, disc.name.text, constant.value, true);
+            return kept?.length ? kept : list;
+          });
         }
       } else if (ts.isConditionalExpression(parent) && child !== parent.condition) {
         guard(parent.condition, child === parent.whenTrue, child);
       } else if (ts.isBinaryExpression(parent) && child === parent.right
           && (parent.operatorToken.kind === K.AmpersandAmpersandToken || parent.operatorToken.kind === K.BarBarToken)) {
         guard(parent.left, parent.operatorToken.kind === K.AmpersandAmpersandToken, child);
-      } else if (ts.isForInStatement(parent) && child === parent.statement && list.some(isEmpty) && ref.symbol
+      } else if (ts.isForInStatement(parent) && child === parent.statement && ref.symbol
           && sameRef(refOf(strip(parent.expression)), ref) && !assigns(parent.statement, ref, node)) {
         // `for (k in x)` runs its body only for keys of an object: `x` is neither null nor
         // undefined there, while the body leaves it alone.
-        list = list.filter(fact => !isEmpty(fact));
-        forInReads.add(nodeId(node));
+        steps.push(list => {
+          if (!list.some(isEmpty)) return list;
+          forInReads.add(nodeId(node));
+          return list.filter(fact => !isEmpty(fact));
+        });
       } else if ((ts.isWhileStatement(parent) || ts.isForStatement(parent)) && child === parent.statement) {
         // The loop runs its body again after the body and the incrementor.
         const condition = ts.isWhileStatement(parent) ? parent.expression : parent.condition;
         // A read in the body sees the condition's narrowing unless the body may change the
         // reference before the read (the incrementor runs before the condition again).
-        if (condition && !assigns(condition, ref) && !assigns(parent.statement, ref, node)) list = narrowBy(condition, true, ref, list);
+        if (condition && !assigns(condition, ref)) guard(condition, true, parent.statement);
       } else if (ts.isBlock(parent) || ts.isSourceFile(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
         const statements = parent.statements;
         const index = statements.indexOf(child);
+        let needDeref = !dereferenced;
         for (let i = index - 1; i >= 0; i--) {
+          // Stop at the first intervening write. Earlier guards and reads
+          // cannot tell us anything about the value after that write.
+          if (assigns(statements[i + 1], ref, i + 1 === index ? node : undefined)) break;
           const statement = statements[i];
           // A statement that always reads a member of the reference (`ref.x`) has thrown a
           // TypeError unless the reference held an object. Nothing in between may change it:
           // no assignment to it, and for a property (`a.k`, `this.k`) no code that could run
           // anything else (a call, `new`, a tagged template, `delete`, an accessor).
           // (Applied last, where nothing else narrows the read.)
-          if (dereferences(statement, ref)
-              && !statements.slice(i + 1, index).some(later => assigns(later, ref)) && !assigns(statements[index], ref, node)
-              && (ref.symbol || ![statement, ...statements.slice(i + 1, index)].map(reaching).some(runsCode)
-                && !runsCode(statements[index], node))) {
-            dereferenced = true;
+          if (needDeref && dereferences(statement, ref)) {
+            // Every earlier read would have to cross this same region.
+            needDeref = false;
+            if (ref.symbol) dereferenced = true;
+            else if (!runsCode(statements[index], node)) paths.push({ statements, from: i, to: index });
           }
           if (!ts.isIfStatement(statement)) continue;
-          // Everything after the guard up to the read must leave the reference alone.
-          const changed = statements.slice(i + 1, index).some(later => assigns(later, ref)) || assigns(statements[index], ref, node);
-          if (changed) break;
-          if (exits(statement.thenStatement) && !statement.elseStatement) list = narrowBy(statement.expression, false, ref, list);
+          if (exits(statement.thenStatement) && !statement.elseStatement) steps.push(list => narrowBy(statement.expression, false, ref, list));
           else if (statement.elseStatement && exits(statement.elseStatement) && !exits(statement.thenStatement)
-            && !assigns(statement.thenStatement, ref)) list = narrowBy(statement.expression, true, ref, list);
+            && !assigns(statement.thenStatement, ref)) steps.push(list => narrowBy(statement.expression, true, ref, list));
         }
       }
     }
-    if (dereferenced && list.some(isEmpty)) {
+    return { steps, dereferenced, paths };
+  });
+  function noCallsBetween({ statements, from, to }) {
+    for (let i = from; i < to; i++) if (runsCode(reaching(statements[i]))) return false;
+    return true;
+  }
+  function narrow(node, list) {
+    const ref = refOf(node);
+    // A catch binding has no facts of its own. Only `instanceof` tells what it holds.
+    if (!list.length && !(ref?.symbol?.valueDeclaration && ts.isCatchClause(ref.symbol.valueDeclaration.parent))) return list;
+    if (!ref || ref.symbol && changedByClosure(ref.symbol)) return list;
+    const { steps, dereferenced, paths } = guardsOf(node);
+    for (const step of steps) list = step(list);
+    if (list.some(isEmpty) && (dereferenced || paths.some(noCallsBetween))) {
       list = list.filter(fact => !isEmpty(fact));
       dereferenceNarrowings++;
     }
@@ -3351,7 +3402,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const found = [];
     (function visit(node) {
       const named = ts.isIdentifier(node) && node !== decl.name && (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
-        ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node));
+        ? checker.getShorthandAssignmentValueSymbol(node.parent) : symbolAt(node));
       if (named && model.resolve(named) === symbol) found.push(node);
       ts.forEachChild(node, visit);
     })(scope);
@@ -3472,8 +3523,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (table) return read(tableSlots.get(table));
         if (node.text === 'undefined') return ['undefined'];
         const assigned = assignedFacts(node, context);
-        const facts = narrowedRead(node, assigned ?? bindingFacts(checker.getSymbolAtLocation(node), node, context), context);
-        capturedRead(node, model.resolve(checker.getSymbolAtLocation(node)), facts);
+        const facts = narrowedRead(node, assigned ?? bindingFacts(symbolAt(node), node, context), context);
+        capturedRead(node, model.resolve(symbolAt(node)), facts);
         return facts;
       }
       case K.ArrayLiteralExpression: {
@@ -4165,7 +4216,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return [call.arguments[0], call.arguments[1]];
     }
     if (depth || !ts.isIdentifier(callee)) return undefined;
-    const declaration = model.valueAt(callee)?.valueDeclaration;
+    const declaration = valueAt(callee)?.valueDeclaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.parameters.length !== 2 || !declaration.body
         || declaration.asteriskToken || isAsync(declaration) || declaration.parameters.some(p => p.initializer || p.dotDotDotToken)
         || declaration.body.statements.length !== 1 || !ts.isReturnStatement(declaration.body.statements[0])) return undefined;
@@ -4420,7 +4471,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       } else inputs.push(node);
     }
     flatten(returned.expression);
-    const parameter = node => ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === checker.getSymbolAtLocation(param.name);
+    const parameter = node => ts.isIdentifier(node) && symbolAt(node) === checker.getSymbolAtLocation(param.name);
     const [guard, test] = inputs;
     if (!parameter(guard) || !test || !ts.isBinaryExpression(test) || test.operatorToken.kind !== K.EqualsEqualsEqualsToken
         || !ts.isStringLiteral(test.right) || test.right.text !== 'function' || !ts.isTypeOfExpression(test.left)) return false;
@@ -4520,7 +4571,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // initialization. Only the selected allocation can reach later reads.
     if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
         && moduleOfNode(node)?.namespaces.has(checker.getSymbolAtLocation(node.expression))) {
-      const info = model.variables.get(model.valueAt(node));
+      const info = model.variables.get(valueAt(node));
       if (typeof info?.constant?.value === 'boolean' && !info.mutableState && stableHelper(node)) {
         return { value: info.constant.value };
       }
@@ -4552,7 +4603,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return operand && { value: !operand.value };
     }
     if (ts.isIdentifier(node)) {
-      const symbol = model.resolve(checker.getSymbolAtLocation(node));
+      const symbol = model.resolve(symbolAt(node));
       const decl = symbol?.valueDeclaration;
       if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer || seen.has(decl)) return undefined;
       let scope = decl.parent;
@@ -4741,14 +4792,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function ecmascript(decl) {
     return /(^|[\\/])lib\.es[\w.]*\.d\.ts$/u.test(decl.getSourceFile().fileName);
   }
-  function absentBuiltin(node) {
+  const absentBuiltin = byNode(node => {
     const global = node.expression;
     if (!ts.isIdentifier(global) || node.questionDotToken) return false;
-    const declarations = checker.getSymbolAtLocation(global)?.declarations;
+    const declarations = symbolAt(global)?.declarations;
     if (!declarations?.length || !declarations.every(ecmascript)) return false;
     const member = checker.getTypeAtLocation(global).getProperty(node.name.text);
     return !member?.declarations?.some(ecmascript);
-  }
+  });
 
   // The generic library declaration permits SharedArrayBuffer even when a
   // constructor copied elements into its own whole ArrayBuffer.
@@ -4778,7 +4829,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (constant) return fromValue(constant.value);
     // A directly exported CommonJS function can have an assignment as
     // its declaration. Use the same function body as a direct call.
-    const symbol = model.valueAt(node);
+    const symbol = valueAt(node);
     const decl = model.functions.get(symbol)?.decl ?? symbol?.valueDeclaration;
     if (symbol && classes.has(symbol)) return ['ctor:' + classes.get(symbol).order];
     if (decl && isFunctionNode(decl)) {
@@ -4898,7 +4949,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function isPromiseConstructor(node) {
     node = strip(node);
     if (ts.isIdentifier(node)) {
-      const symbol = checker.getSymbolAtLocation(node);
+      const symbol = symbolAt(node);
       return node.text === 'Promise' && symbol?.declarations?.every(decl => model.program.isSourceFileDefaultLibrary(decl.getSourceFile()))
         || model.variables.get(symbol)?.builtinAlias === 'Promise';
     }
@@ -4944,7 +4995,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const callee = strip(node.expression);
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'call') {
       const fn = strip(callee.expression);
-      if (ts.isIdentifier(fn) && model.variables.get(model.valueAt(fn))?.builtinAlias === 'Object.prototype.toString'
+      if (ts.isIdentifier(fn) && model.variables.get(valueAt(fn))?.builtinAlias === 'Object.prototype.toString'
           || ts.isPropertyAccessExpression(fn) && fn.getText() === 'Object.prototype.toString' && builtinPath(fn)) {
         for (const arg of node.arguments) typeOf(arg, context);
         return ['string'];
@@ -5552,7 +5603,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // only supplies some of those globals. Local declarations always win.
   function missingHostGlobal(node) {
     if (!ts.isIdentifier(node) || node.text in globalThis) return false;
-    const declarations = checker.getSymbolAtLocation(node)?.declarations;
+    const declarations = symbolAt(node)?.declarations;
     return declarations?.length && declarations.every(decl => /(^|[\\/])lib\.dom\.d\.ts$/u.test(decl.getSourceFile().fileName));
   }
   // Follow only the first evaluation of a statement. An absent global
@@ -5650,7 +5701,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (!safe) return;
       if (ts.isIdentifier(node) && node !== decl.name && node !== statement.expression.left && (nested || node.pos < statement.end)) {
         const ref = ts.isShorthandPropertyAssignment(node.parent)
-          ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+          ? checker.getShorthandAssignmentValueSymbol(node.parent) : symbolAt(node);
         if (ref === symbol) safe = false;
       }
       ts.forEachChild(node, child => visit(child, nested || isFunctionNode(node)));
@@ -5719,7 +5770,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       (function visit(node) {
         if (found) return;
         if (ts.isIdentifier(node) && !declarations.some(decl => decl.name === node)
-            && checker.getSymbolAtLocation(node) === symbol
+            && symbolAt(node) === symbol
             && !declarations.some(decl => node.pos >= decl.pos && node.end <= scopeOf(decl.parent).end)
             && !declarations.some(decl => dominates(decl, node))) found = true;
         ts.forEachChild(node, visit);
@@ -5866,7 +5917,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (!node) return;
       (function visit(child) {
         if (ts.isIdentifier(child)) {
-          const symbol = model.valueAt(child);
+          const symbol = valueAt(child);
           if (symbol) mark(symbol);
           for (const info of model.constructorTables.get(child)?.choices.values() ?? []) mark(info.symbol);
         } else if (ts.isBinaryExpression(child)) {
@@ -6166,7 +6217,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (ts.isLiteralExpression(node) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(node.kind)) return false;
     if (ts.isParenthesizedExpression(node) || ts.isTypeOfExpression(node)) return false;
     if (ts.isIdentifier(node)) {
-      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      const declaration = symbolAt(node)?.valueDeclaration;
       return !(node.text === 'undefined' || declaration && (ts.isParameter(declaration) || ts.isFunctionDeclaration(declaration)
         || ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.BlockScoped)));
     }
@@ -6194,7 +6245,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
     const fn = declarations.length && ts.findAncestor(declarations[0].parent, isFunctionNode);
     if (!fn || !fn.body || !ts.isBlock(fn.body)) return false;
-    const isRef = node => ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol;
+    const isRef = node => ts.isIdentifier(node) && symbolAt(node) === symbol;
     const unassigned = [];
     let unsupported = false;
     const frames = [];
@@ -6539,7 +6590,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return runtimeKeyWrites;
   }
   function constantOf(info, key) {
-    for (const current of chain(info).reverse()) {
+    for (let current = info; current; current = current.base) {
       const member = current.members.get(key);
       if (!member) continue;
       if (member.kind !== 'data' || !member.constant && !member.init) return { unknown: true };
@@ -6548,7 +6599,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       else {
         // A prototype data initializer: a literal, or a module binding no function assigns.
         const init = strip(member.init);
-        const symbol = ts.isIdentifier(init) ? model.resolve(checker.getSymbolAtLocation(init)) : undefined;
+        const symbol = ts.isIdentifier(init) ? model.resolve(symbolAt(init)) : undefined;
         if (!(ts.isLiteralExpression(init) || symbol && !runtimeAssigned(symbol))) return { unknown: true };
         const folded = model.fold(init);
         if (folded.error) return { unknown: true };
@@ -6560,7 +6611,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   }
   // The value of a literal or of a module binding no function assigns: { value } or undefined.
   function constantBinding(node) {
-    const symbol = ts.isIdentifier(node) ? model.resolve(checker.getSymbolAtLocation(node)) : undefined;
+    const symbol = ts.isIdentifier(node) ? model.resolve(symbolAt(node)) : undefined;
     const declaration = symbol?.valueDeclaration;
     return Boolean(declaration && (ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration))
       && !enclosingFunction(declaration) && !runtimeAssigned(symbol));
@@ -6780,7 +6831,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return written;
     }
     if (!ts.isIdentifier(node)) return false;
-    const symbol = checker.getSymbolAtLocation(node);
+    const symbol = symbolAt(node);
     const decl = symbol?.valueDeclaration;
     if (!decl || !ts.isParameter(decl) || seen.has(decl) || decl.initializer || decl.dotDotDotToken
         || !decl.parent.body || assigns(decl.parent.body, { symbol }) || changedByClosure(symbol)) return false;

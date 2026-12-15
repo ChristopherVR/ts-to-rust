@@ -22,6 +22,17 @@ const isLibFile = fileName => {
 // `ts.createCompilerHost`, with lib files served from the process-wide cache.
 export function createCompilerHost(options, setParentNodes) {
   const host = ts.createCompilerHost(options, setParentNodes);
+  // Resolving each import probes the same parent directories and package
+  // candidates. Only reuse existence checks within this compiler host. A new
+  // conversion must see newly added, removed or renamed project files.
+  for (const method of ['fileExists', 'directoryExists']) {
+    const check = host[method];
+    const seen = new Map();
+    host[method] = path => {
+      if (!seen.has(path)) seen.set(path, check.call(host, path));
+      return seen.get(path);
+    };
+  }
   const getSourceFile = host.getSourceFile;
   host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
     if (shouldCreateNewSourceFile || !isLibFile(fileName)) {

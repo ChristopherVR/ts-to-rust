@@ -38,6 +38,18 @@ function fixture(t) {
   return { dir, write, descriptor, pkg, run };
 }
 
+test('fresh compiler hosts see changed imports and project files at the same path', t => {
+  const { write, run } = fixture(t);
+  write('entry.ts', "export { rate } from './next/value';\n");
+  assert.throws(run, /Cannot find module/u);
+  const file = write('next/value.ts', 'export function rate(): number { return 42; }\n');
+  const first = run();
+  write('next/value.ts', 'export function rate(): number { return 43; }\n');
+  assert.notDeepEqual(run(), first);
+  unlinkSync(file);
+  assert.throws(run, /Cannot find module/u);
+});
+
 // Leave resolution entirely to Node. The fixtures contain plain ESM in .ts
 // files, which Node's default loader refuses to strip inside node_modules.
 function nodeResult(dir, specifier) {

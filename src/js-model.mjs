@@ -1308,32 +1308,43 @@ function varScope(declarationList) {
   return statement.parent;
 }
 
+// Inspect a function (including nested closures) once for all of its vars.
+// Resolve each matching identifier with the checker to exclude shadowed uses.
+const identifiers = new WeakMap();
+function identifiersNamed(fn, name) {
+  let byName = identifiers.get(fn);
+  if (!byName) {
+    byName = new Map();
+    (function visit(node) {
+      if (ts.isIdentifier(node)) {
+        const key = node.escapedText;
+        if (!byName.has(key)) byName.set(key, []);
+        byName.get(key).push(node);
+      }
+      ts.forEachChild(node, visit);
+    })(fn);
+    identifiers.set(fn, byName);
+  }
+  return byName.get(name) ?? [];
+}
+
 // Why the `var` `symbol` of `fn` (a function, or a source file) cannot become a block-scoped
 // `let` per declaration: a use outside every block that declares it, or a loop variable
 // captured by a closure. Undefined when it can.
 export function varProblem(checker, symbol, fn) {
-  const source = fn.getSourceFile();
   const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
-  let problem;
-  (function visit(node) {
-    if (problem) return;
-    if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol
-        && !declarations.some(decl => decl.name === node)) {
-      const ok = declarations.some(decl => {
-        const scope = varScope(decl.parent);
-        return node.pos >= decl.pos && node.end <= scope.end;
-      });
-      if (!ok) problem = { node, message: `var ${symbol.name} is used outside the block that declares it` };
-      const closure = ts.findAncestor(node, isFunctionLike);
-      const loop = declarations.map(decl => varScope(decl.parent)).find(scope => ts.isIterationStatement(scope, false)
-        && node.pos >= scope.pos && node.end <= scope.end);
-      if (!problem && closure && closure !== fn && loop && closure.pos > loop.pos) {
-        problem = { node, message: `loop variable ${symbol.name} is captured by a closure` };
-      }
+  const scopes = declarations.map(decl => varScope(decl.parent));
+  for (const node of identifiersNamed(fn, symbol.escapedName)) {
+    if (declarations.some(decl => decl.name === node) || checker.getSymbolAtLocation(node) !== symbol) continue;
+    if (!declarations.some((decl, i) => node.pos >= decl.pos && node.end <= scopes[i].end)) {
+      return { node, message: `var ${symbol.name} is used outside the block that declares it` };
     }
-    ts.forEachChild(node, visit);
-  })(fn === source ? source : fn);
-  return problem;
+    const loop = scopes.find(scope => ts.isIterationStatement(scope, false) && node.pos >= scope.pos && node.end <= scope.end);
+    const closure = loop && ts.findAncestor(node, isFunctionLike);
+    if (closure && closure !== fn && closure.pos > loop.pos) {
+      return { node, message: `loop variable ${symbol.name} is captured by a closure` };
+    }
+  }
 }
 
 // Whether two declarations of a `var` would be block-scoped to the same or nested blocks
