@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.62
+
+- Fill shared Buffer ranges and allocate repeated Uint8Array or union patterns (51098a0)
+
+Built from main commit 51098a061c9944e4445498507c3c2b69a7e19128.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
