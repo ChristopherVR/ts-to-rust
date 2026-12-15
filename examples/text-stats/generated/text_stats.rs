@@ -1931,11 +1931,10 @@ pub mod __tsr_regex {
 ///   candidates (at least `MIN_THRESHOLD`, and at least as many as the objects the previous
 ///   collection visited, so the work stays proportional to the program's). One collection runs
 ///   at a time across threads.
-/// - A collection numbers every object reachable from the candidates through traced fields,
-///   write-locks them (`try_write`: an object locked by anyone, including the current thread
-///   in the middle of a field write, is treated as alive), and counts the references among
-///   them. An object is alive when its handle count exceeds those internal references (a
-///   handle is held elsewhere: a local, a static, an untraced value) or when an alive object
+/// - A collection numbers and write-locks objects as it reaches them through traced fields,
+///   counting the references among them. An object already locked by anyone is treated as
+///   alive and its references are external. An object is alive when its handle count exceeds
+///   the internal count (a local, a static or an untraced value holds a handle) or an alive object
 ///   reaches it. The rest is garbage: nothing outside reaches it, and while its locks are held
 ///   nothing can obtain a handle to it. Its values are dropped under the locks, which drops the
 ///   handles among them, and the objects are freed when the collection lets go of them.
@@ -1945,7 +1944,7 @@ pub mod __tsr_regex {
 pub mod __tsr_object {
     #![allow(dead_code)]
 
-    use ::std::cell::{Cell, RefCell};
+    use ::std::cell::{Cell, OnceCell, RefCell};
     use ::std::sync::atomic::{AtomicBool, Ordering};
     use ::std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak};
     use ::std::vec::Vec;
@@ -1959,40 +1958,36 @@ pub mod __tsr_object {
         fn trace(&self, _tracer: &mut Tracer) {}
     }
 
-    /// What a collection does with the handles a traced object holds: number the objects not
-    /// seen yet (discovery), or list the numbers of those in the subgraph (counting).
+    /// Number newly reached objects and record each edge while its source stays locked.
     pub struct Tracer {
-        counting: bool,
-        next: u32,
+        incoming: Vec<u32>,
         found: Vec<Arc<dyn Erased>>,
         edges: Vec<u32>,
     }
 
     impl Tracer {
         fn visit<T: Object>(&mut self, node: &Arc<Node<T>>) {
-            let mark = node.mark.load(Ordering::Relaxed);
-            if self.counting {
-                if mark != 0 {
-                    self.edges.push(mark - 1);
-                }
-            } else if mark == 0 {
-                self.next += 1;
-                node.mark.store(self.next, Ordering::Relaxed);
+            let mut mark = node.mark.load(Ordering::Relaxed);
+            if mark == 0 {
+                self.incoming.push(0);
+                mark = self.incoming.len() as u32;
+                node.mark.store(mark, Ordering::Relaxed);
                 self.found.push(node.clone());
             }
+            self.incoming[mark as usize - 1] += 1;
+            self.edges.push(mark - 1);
         }
 
         fn visit_erased(&mut self, node: &Arc<dyn Erased>) {
-            let mark = node.mark();
-            if self.counting {
-                if mark != 0 {
-                    self.edges.push(mark - 1);
-                }
-            } else if mark == 0 {
-                self.next += 1;
-                node.number(self.next);
+            let mut mark = node.mark();
+            if mark == 0 {
+                self.incoming.push(0);
+                mark = self.incoming.len() as u32;
+                node.number(mark);
                 self.found.push(node.clone());
             }
+            self.incoming[mark as usize - 1] += 1;
+            self.edges.push(mark - 1);
         }
     }
 
@@ -2288,8 +2283,7 @@ pub mod __tsr_object {
         fn mark(&self) -> u32;
         /// Numbers it (discovery) or clears its number.
         fn number(&self, mark: u32);
-        fn try_read_trace(&self, tracer: &mut Tracer);
-        fn try_lock(&self) -> Option<Box<dyn Locked + '_>>;
+        fn try_lock(&self) -> Option<RwLockWriteGuard<'_, dyn Locked>>;
     }
 
     /// An object write-locked by the collector.
@@ -2320,35 +2314,27 @@ pub mod __tsr_object {
             self.mark.store(mark, Ordering::Relaxed);
         }
 
-        fn try_read_trace(&self, tracer: &mut Tracer) {
-            let guard = match self.value.try_read() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => return,
-            };
-            if let Some(value) = &*guard {
-                value.trace(tracer);
-            }
-        }
-
-        fn try_lock(&self) -> Option<Box<dyn Locked + '_>> {
-            match self.value.try_write() {
-                Ok(guard) => Some(Box::new(guard)),
-                Err(TryLockError::Poisoned(poisoned)) => Some(Box::new(poisoned.into_inner())),
+        fn try_lock(&self) -> Option<RwLockWriteGuard<'_, dyn Locked>> {
+            // Erase the value before locking so the guards fit in one vector.
+            // This avoids a heap allocation per object on every collection.
+            let value: &RwLock<dyn Locked> = &self.value;
+            match value.try_write() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
                 Err(TryLockError::WouldBlock) => None,
             }
         }
     }
 
-    impl<T: Object> Locked for RwLockWriteGuard<'_, Option<T>> {
+    impl<T: Object> Locked for Option<T> {
         fn trace(&self, tracer: &mut Tracer) {
-            if let Some(value) = &**self {
+            if let Some(value) = self {
                 value.trace(tracer);
             }
         }
 
         fn clear(&mut self) {
-            drop((**self).take());
+            drop(self.take());
         }
     }
 
@@ -2432,6 +2418,24 @@ pub mod __tsr_object {
         collector.threshold.set(visited.max(MIN_THRESHOLD));
     }
 
+    /// Each frontier holds its references at stable addresses until the write
+    /// guards borrowing them have been released. Discovery can append another
+    /// frontier without moving any reference already borrowed.
+    struct Batch {
+        nodes: Vec<Arc<dyn Erased>>,
+        next: OnceCell<Box<Batch>>,
+    }
+
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            // A deep graph must not use one stack frame per level.
+            let mut next = self.next.take();
+            while let Some(mut batch) = next {
+                next = batch.next.take();
+            }
+        }
+    }
+
     /// Trial deletion over the objects reachable from `roots`, freeing the unreachable ones.
     /// Returns how many objects it visited.
     fn scan(roots: Vec<Weak<dyn Erased>>) -> usize {
@@ -2449,35 +2453,32 @@ pub mod __tsr_object {
             }
         }
         let mut tracer = Tracer {
-            counting: false,
-            next: nodes.len() as u32,
+            incoming: vec![0; nodes.len()],
             found: Vec::new(),
-            edges: Vec::new(),
+            edges: Vec::with_capacity(nodes.len()),
         };
-        let mut next = 0;
-        while next < nodes.len() {
-            nodes[next].try_read_trace(&mut tracer);
-            next += 1;
-            nodes.append(&mut tracer.found);
-        }
-        // Lock every object, then count the references among them. From here until the
-        // garbage is cleared, no object of the subgraph can change its fields, and a handle
-        // to an object whose every reference is internal cannot be obtained (only cloned from
-        // another handle to it, or read from a field holding it).
-        let mut locked: Vec<Option<Box<dyn Locked + '_>>> =
-            nodes.iter().map(|node| node.try_lock()).collect();
-        tracer.counting = true;
-        let mut internal = vec![0u32; nodes.len()];
         let mut starts = Vec::with_capacity(nodes.len() + 1);
-        for guard in &locked {
-            starts.push(tracer.edges.len());
-            if let Some(guard) = guard {
-                let from = tracer.edges.len();
-                guard.trace(&mut tracer);
-                for &to in &tracer.edges[from..] {
-                    internal[to as usize] += 1;
+        let first = Batch { nodes, next: OnceCell::new() };
+        let mut batch = &first;
+        let mut nodes = Vec::with_capacity(first.nodes.len());
+        let mut locked = Vec::with_capacity(first.nodes.len());
+        loop {
+            for node in &batch.nodes {
+                let guard = node.try_lock();
+                starts.push(tracer.edges.len());
+                if let Some(guard) = &guard {
+                    guard.trace(&mut tracer);
                 }
+                nodes.push(node);
+                locked.push(guard);
             }
+            if tracer.found.is_empty() {
+                break;
+            }
+            batch = batch.next.get_or_init(|| Box::new(Batch {
+                nodes: ::std::mem::take(&mut tracer.found),
+                next: OnceCell::new(),
+            }));
         }
         starts.push(tracer.edges.len());
         // Alive: an object the collector could not lock, one with a handle held from outside
@@ -2486,7 +2487,7 @@ pub mod __tsr_object {
         let mut pending = Vec::new();
         for (position, node) in nodes.iter().enumerate() {
             if locked[position].is_none()
-                || Arc::strong_count(node) - 1 > internal[position] as usize
+                || Arc::strong_count(node) - 1 > tracer.incoming[position] as usize
             {
                 alive[position] = true;
                 pending.push(position);
