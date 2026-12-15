@@ -1,4 +1,4 @@
-//! One lock for consecutive field writes of one object.
+//! One lock for related field accesses on one object.
 //!
 //! `this.lines++; this.characters += line.length;` would lock `this` four times (a read and a
 //! write per statement). A run of statements that only write fields of the same local object
@@ -10,8 +10,8 @@
 //! Anything that could run program code (a call, a getter, a closure) or lock another object
 //! (which could be the same object under another name: `RwLock` is not reentrant) ends the run.
 
-use super::{Emitter, Result, Scopes};
-use crate::ir::{Expr, Mutation, Stmt, Target};
+use super::{Emitter, Rendered, Result, Scopes};
+use crate::ir::{Binary, Expr, Mutation, Stmt, Target};
 
 /// The local object whose field `target` names.
 fn receiver(target: &Target) -> Option<&str> {
@@ -45,6 +45,7 @@ fn plain(expr: &Expr, object: &str, reads: &mut usize) -> bool {
         | Expr::Nullish { value, .. }
         | Expr::Field { input: value, .. } => plain(value, object, reads),
         Expr::Binary { left, right, .. }
+        | Expr::ByteCompare { left, right, .. }
         | Expr::Choose { left, right, .. }
         | Expr::ByteFallback { left, right }
         | Expr::TextConcat { left, right } => {
@@ -62,6 +63,11 @@ fn plain(expr: &Expr, object: &str, reads: &mut usize) -> bool {
             let own = receiver(target) == Some(object);
             *reads += usize::from(own);
             own
+        }
+        Expr::InstanceOf { value, .. } if matches!(&**value, Expr::Variable { name } if name == object) =>
+        {
+            *reads += 1;
+            true
         }
         _ => false,
     }
@@ -102,6 +108,65 @@ fn field_write(statement: &Stmt) -> Option<(&str, usize)> {
 }
 
 impl Emitter<'_> {
+    /// A chain of tests of a single object's fields or variant can share a read
+    /// lock. Keep short-circuit evaluation inside the closure.
+    pub(super) fn held_predicate(&self, expr: &Expr, scope: &Scopes) -> Result<Option<Rendered>> {
+        if !matches!(
+            expr,
+            Expr::Binary {
+                op: Binary::And | Binary::Or,
+                ..
+            }
+        ) || self.held.borrow().is_some()
+            || scope.uses_emitted("o")
+        {
+            return Ok(None);
+        }
+        let mut first = expr;
+        while let Expr::Binary { left, .. }
+        | Expr::ByteCompare { left, .. }
+        | Expr::Group { value: left }
+        | Expr::Unary { value: left, .. } = first
+        {
+            first = left;
+        }
+        let object = match first {
+            Expr::Load { target } => receiver(target),
+            Expr::InstanceOf { value, .. } => match &**value {
+                Expr::Variable { name } => Some(name.as_str()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(object) =
+            object.filter(|name| scope.get(name).is_some_and(|local| local.ty.is_class()))
+        else {
+            return Ok(None);
+        };
+        let mut reads = 0;
+        if !plain(expr, object, &mut reads) || reads < 2 {
+            return Ok(None);
+        }
+        let object = self.emitted_name(object, scope);
+        *self.held.borrow_mut() = Some(object.to_owned());
+        let rendered = self.expression(expr, scope);
+        self.held.borrow_mut().take();
+        let Rendered { ty, rust } = rendered?;
+        // Some specialised field operations acquire their own locks. Let the
+        // regular renderer handle those and anything that propagates an error.
+        if rust.contains(".with(")
+            || rust.contains(".with_mut(")
+            || rust.contains('?')
+            || !rust.contains("o.ref_") && !rust.contains("matches!(o,")
+        {
+            return Ok(None);
+        }
+        Ok(Some(Rendered {
+            ty,
+            rust: format!("{object}.with(|o| {rust})"),
+        }))
+    }
+
     /// Emits the run of field writes to one object that starts at `items[0]` under a single
     /// lock, and returns how many statements it covered (0 when there is no such run, or a
     /// lock would save nothing).
@@ -122,7 +187,7 @@ impl Emitter<'_> {
             count += 1;
         }
         // One write that reads nothing of the object locks once anyway.
-        if count == 1 && reads == 0 || self.held.borrow().is_some() {
+        if count == 1 && reads == 0 || self.held.borrow().is_some() || scope.uses_emitted("o") {
             return Ok(0);
         }
         let Some(local) = scope.get(object) else {

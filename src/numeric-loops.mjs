@@ -192,21 +192,29 @@ function localize(item, owner, helpers) {
 export function optimizeNumericLoops(ir) {
   const helpers = new Map();
   const buffers = new Map();
+  const constants = new Map();
   for (const item of ir.items) {
     if (bitHelper(item)) helpers.set(item.name, item);
+    if (item.kind === 'static' && !item.exported && item.value.kind === 'literal'
+        && (item.type === 'f64' || item.type === 'bool')) constants.set(item.name, new Set());
     if (item.kind === 'static' && !item.exported && item.value.kind === 'typednew'
         && !item.value.fill && !item.value.buffer
         && integer(item.value.length) > 0 && integer(item.value.length) <= 1024) {
       buffers.set(item.name, item);
     }
   }
-  if (!helpers.size && !buffers.size) return;
+  if (!helpers.size && !buffers.size && !constants.size) return;
   const owners = new Map();
   const calls = new Map();
   const blocked = new Set();
   function references(value, owner) {
     walk(value, node => {
       const { name } = node;
+      if (node.kind === 'load' && node.target.kind === 'static' && constants.has(node.target.name)) {
+        constants.get(node.target.name).add(node);
+        return false;
+      }
+      if (constants.has(name)) blocked.add(name);
       if (buffers.has(name)) {
         if (node.kind !== 'static' || !owner || (owners.has(name) && owners.get(name) !== owner)) blocked.add(name);
         else owners.set(name, owner);
@@ -228,6 +236,17 @@ export function optimizeNumericLoops(ir) {
   }
   references(ir.classes);
   references(ir.interop);
+  // Private, literal-initialized fields used exclusively through loads cannot
+  // change. Keep a named constant so the emitter can share it across modules.
+  for (const item of ir.items) {
+    const sites = constants.get(item.name);
+    if (!sites?.size || blocked.has(item.name)) continue;
+    item.kind = 'constant';
+    for (const site of sites) {
+      delete site.target;
+      Object.assign(site, { kind: 'variable', name: item.name });
+    }
+  }
   const removed = new Set();
   for (const [name, owner] of owners) {
     if (!blocked.has(name) && localize(buffers.get(name), owner, helpers)) removed.add(name);

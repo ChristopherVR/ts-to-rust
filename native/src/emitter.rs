@@ -6227,6 +6227,9 @@ impl<'m> Emitter<'m> {
         parenthesize: bool,
         propagate: bool,
     ) -> Result<Rendered> {
+        if let Some(predicate) = self.held_predicate(expr, scope)? {
+            return Ok(predicate);
+        }
         let wrap = |source: String| {
             if parenthesize {
                 format!("({source})")

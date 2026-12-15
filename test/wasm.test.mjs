@@ -6,6 +6,30 @@ import { test } from 'node:test';
 import { httpFixture } from './support/host.mjs';
 import { compareWasm } from './support/wasm.mjs';
 
+test('wasm32: generated integer, byte and UTF-16 loops match Node in both hosts', async t => {
+  const loops = readFileSync(new URL('../scripts/bench/loops.ts', import.meta.url), 'utf8');
+  await compareWasm(t, loops.replace(/^export /gmu, '') + `
+const scratch = new Uint32Array(8);
+function rotate(x: number, n: number): number {
+  return (x >>> n) | (x << (32 - n));
+}
+function mixed(seed: number): number {
+  for (let i = 0; i < 4; i++) scratch[i] = seed + i;
+  for (let i = 4; i < 8; i++) scratch[i] = rotate(scratch[i - 4]!, i);
+  return scratch[7]!;
+}
+export async function main(): Promise<string> {
+  const text = '\\n<文\\n\\n😀\\ud800\\n<\\n';
+  const data = new Uint8Array(70000).fill(255);
+  data[0] = 0;
+  data[65536] = 128;
+  return [byteSum(data), squareSum(data), differences(data), highBytes(data),
+    histogram(data), hash(data), rolling(data), textHash(text), lineCount(text),
+    lineStarts(text), mixed(-1), mixed(4294967295)].join(',');
+}
+`, 'main');
+});
+
 test('wasm32: promise jobs, microtasks and timers run in Node.js order', async t => {
   await compareWasm(t, `
 const sleep = (ms: number): Promise<void> => new Promise<void>(resolve => { setTimeout(resolve, ms); });

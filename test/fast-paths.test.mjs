@@ -2,7 +2,8 @@
 // arithmetic, string building) must stay exact: each case runs in Node and as Rust and the
 // results must match.
 import { test } from 'node:test';
-import { compareStrings } from './support/compare.mjs';
+import assert from 'node:assert/strict';
+import { compareStrings, success, workspace } from './support/compare.mjs';
 
 test('Map and Set fields are read in place, with the key evaluated before the lock', async t => {
   await compareStrings(t, `
@@ -240,6 +241,54 @@ export function ties(): string {
 // Consecutive writes to fields of one object run under one lock; a write whose value calls a
 // method (which may touch the same object) is emitted on its own, so the call sees every
 // earlier write. `map.set(k, f(map.get(k)))` updates the entry with one lookup.
+const predicates = `
+class Shape {
+  static square = 2;
+  static enabled = true;
+  width = 2;
+  height = 3;
+  get changed(): boolean { this.width++; return true; }
+  grow(): boolean { this.height++; return true; }
+}
+class Square extends Shape {}
+function fits(shape: Shape): boolean {
+  return (shape.width === Shape.square && shape instanceof Square)
+    || (shape.width === shape.height && Shape.enabled);
+}
+function compare(shape: Shape, o: number): boolean {
+  return shape.width === o && shape.height === o;
+}
+function both(shape: Shape, other: Shape): boolean {
+  return shape.width < 3 && other.changed && shape.width === 3
+    && shape.grow() && shape.height === 4;
+}
+export function predicates(): string {
+  const a = new Shape();
+  const b = new Square();
+  const initial = String(fits(a)) + String(fits(b));
+  Shape.square++;
+  const changed = String(fits(b)) + String(both(a, a));
+  a.width = 4;
+  return initial + changed + String(fits(a)) + String(compare(a, 4)) + String(compare(a, 5));
+}
+`;
+
+test('field tests preserve short circuiting, variant checks, aliasing and reentrant getters', async t => {
+  await compareStrings(t, predicates, ['predicates']);
+});
+
+test('pure tests of one object and immutable statics use a single read lock', t => {
+  const { write, read, compile } = workspace(t);
+  write('entry.ts', predicates.replace('Shape.square++;', ''));
+  success(compile());
+  const rust = read('generated.rs');
+  const fits = /fn fits\([\s\S]*?\n\}/u.exec(rust)?.[0];
+  assert.ok(fits);
+  assert.equal(fits.match(/\.with\(/gu)?.length, 1, fits);
+  assert.match(fits, /matches!\(o,/u);
+  assert.doesNotMatch(fits, /\.with_mut\(/u);
+});
+
 test('field writes under one lock match JavaScript, including re-entrant calls', async t => {
   await compareStrings(t, `
 class Tally {

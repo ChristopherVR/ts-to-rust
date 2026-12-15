@@ -1513,6 +1513,16 @@ impl<'m> Emitter<'m> {
     /// `value instanceof class`, reading the object's variant under a brief lock.
     /// The closure testing an object of the hierarchy `root` for being an instance of `class`.
     pub(super) fn instance_test(&self, root: &str, class: &str) -> Result<String> {
+        let test = self.instance_predicate(root, class)?;
+        let parameter = if test == "true" || test == "false" {
+            "_"
+        } else {
+            "o"
+        };
+        Ok(format!("|{parameter}| {test}"))
+    }
+
+    fn instance_predicate(&self, root: &str, class: &str) -> Result<String> {
         let Some(info) = self.classes.get(class) else {
             return invalid(format!("unknown class {class}"));
         };
@@ -1527,11 +1537,11 @@ impl<'m> Emitter<'m> {
             Vec::new()
         };
         Ok(if matching.is_empty() {
-            "|_| false".to_owned()
+            "false".to_owned()
         } else if matching.len() == variants.len() {
-            "|_| true".to_owned()
+            "true".to_owned()
         } else {
-            format!("|o| ::core::matches!(o, {})", matching.join(" | "))
+            format!("::core::matches!(o, {})", matching.join(" | "))
         })
     }
 
@@ -1544,6 +1554,12 @@ impl<'m> Emitter<'m> {
         let Some(root) = handle.class_name() else {
             return invalid("instanceof requires an object");
         };
+        if !optional
+            && let Expr::Variable { name } = value
+            && self.held.borrow().as_deref() == Some(self.emitted_name(name, scope))
+        {
+            return self.instance_predicate(&root, class);
+        }
         let test = self.instance_test(&root, class)?;
         if optional {
             let input = match self.place(value, scope)? {
