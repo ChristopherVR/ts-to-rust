@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.63
+
+- Measure borrowed DataViews and binary Buffer.byteLength inputs by visible range (8c233cc)
+
+Built from main commit 8c233ccf3a3df5c54c6c3ef8e90a93c67cef17ae.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
