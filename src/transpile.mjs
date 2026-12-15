@@ -4230,9 +4230,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Promise.all attaches a reaction per position, including repeated imports.
   function importGroup(node, locals) {
     const fields = [];
-    const items = node.arguments[0].elements.map((item, index) => {
-      if (ts.isSpreadElement(item) || ts.isOmittedExpression(item)) fail(item, 'an import group needs a fixed list of values');
-      const value = promises.tupleItem(item, locals);
+    const items = importGroups.get(node).items.map((item, index) => {
+      const value = ts.isOmittedExpression(item) ? { type: 'unit', ir: UNIT } : promises.tupleItem(item, locals);
       const type = promisedOf(value.type) ?? value.type;
       fields.push({ name: '_' + index, type: type === 'void' ? 'unit' : type });
       return value.ir;
@@ -5000,7 +4999,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (hasImportChoices && ts.isIdentifier(node) && namespaceImports.get(checker.getSymbolAtLocation(node))?.choices) {
       fail(node, 'a selected module namespace object used as a value is unsupported; read its members');
     }
-    if (ts.isCallExpression(node) && importGroups.has(node) && node.arguments.length && ts.isArrayLiteralExpression(node.arguments[0])) {
+    if (importGroups.get(node)?.all === node) {
       return importGroup(node, locals);
     }
     const promised = promises.expression(node, locals);
@@ -13413,6 +13412,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isParameter(target.parent) && target.parent.initializer && definedOf(declared) === value.type) declared = value.type;
     // A destructured parameter is a local that the body may assign.
     const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(target), currentFunction);
+    // TypeScript can infer an optional tail after a spread. The import group
+    // has a fixed layout, so a present field needs no synthetic Some/unwrap.
+    if (!changes && ts.isBindingElement(target.parent) && importGroups.has(target.parent.parent.parent)
+        && definedOf(declared) === value.type) declared = value.type;
     const local = bindLocal(target, { type: declared, mutable: changes }, locals);
     return [{ kind: 'let', name: local.name, type: declared, mutable: changes, value: coerce(value, declared, target) }];
   }
@@ -13779,7 +13782,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const binding = bindLocal(decl.name, { type: value.type, mutable: false }, locals);
           return [{ kind: 'let', name: binding.name, type: value.type, mutable: false, value: value.ir }];
         }
-        return tuplePattern(decl.name, value, false, locals, importGroups.get(decl));
+        return tuplePattern(decl.name, value, false, locals, importGroups.get(decl).slots);
       }
       if (!mutable && namespaceAlias(decl)) return [];
       // A local naming a module kept as JavaScript has no value of its own; its members are

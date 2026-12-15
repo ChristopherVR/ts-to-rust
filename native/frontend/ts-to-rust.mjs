@@ -18900,8 +18900,35 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       fail3(call, "import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts");
     }
   }
+  function importGroupFor(array) {
+    let outer = array;
+    for (; ; ) {
+      while (typescript_default.isOuterExpression(outer.parent)) outer = outer.parent;
+      if (!typescript_default.isSpreadElement(outer.parent) || !typescript_default.isArrayLiteralExpression(outer.parent.parent)) break;
+      outer = outer.parent.parent;
+    }
+    const all = outer.parent;
+    if (!typescript_default.isCallExpression(all) || all.arguments.length !== 1 || all.arguments[0] !== outer) return;
+    if (importGroups.has(all)) return all;
+    const head = all.expression;
+    if (!typescript_default.isPropertyAccessExpression(head) || head.name.text !== "all" || !typescript_default.isIdentifier(head.expression) || head.expression.text !== "Promise" || !checker.getSymbolAtLocation(head.expression)?.declarations?.every((d) => program.isSourceFileDefaultLibrary(d.getSourceFile()))) return;
+    const items = [];
+    function append(literal) {
+      for (const element of literal.elements) {
+        if (!typescript_default.isSpreadElement(element)) items.push(element);
+        else {
+          const nested = typescript_default.skipOuterExpressions(element.expression);
+          if (!typescript_default.isArrayLiteralExpression(nested)) fail3(element, "an import group needs a fixed list of values");
+          append(nested);
+        }
+      }
+    }
+    append(typescript_default.skipOuterExpressions(outer));
+    importGroups.set(all, { all, items, slots: /* @__PURE__ */ new Set() });
+    return all;
+  }
   function dynamicUse(call, reference = call, group) {
-    if (group) importGroups.set(reference, group.slots);
+    if (group) importGroups.set(reference, group.layout);
     else if (reference !== call) storedImports.set(reference, call);
     const usage2 = "import() is supported as `const m = await import(...)` (then m.name), `const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`";
     let operand = reference;
@@ -18945,14 +18972,13 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
     if (typescript_default.isBinaryExpression(access) && [K6.EqualsEqualsEqualsToken, K6.ExclamationEqualsEqualsToken].includes(access.operatorToken.kind)) {
       return commonJs;
     }
-    if (!group && !commonJs && typescript_default.isArrayLiteralExpression(access) && typescript_default.isCallExpression(access.parent)) {
-      const all = access.parent;
-      const head = all.expression;
-      if (typescript_default.isPropertyAccessExpression(head) && head.name.text === "all" && typescript_default.isIdentifier(head.expression) && head.expression.text === "Promise" && all.arguments.length === 1 && all.arguments[0] === access && checker.getSymbolAtLocation(head.expression)?.declarations?.every((d) => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
-        const slots = importGroups.get(all) ?? /* @__PURE__ */ new Set();
-        const index = access.elements.indexOf(operand);
-        if (!selection) slots.add(index);
-        return dynamicUse(call, all, { slots, index });
+    if (!group && !commonJs && typescript_default.isArrayLiteralExpression(access)) {
+      const all = importGroupFor(access);
+      if (all) {
+        const layout = importGroups.get(all);
+        const index = layout.items.indexOf(operand);
+        if (!selection) layout.slots.add(index);
+        return dynamicUse(call, all, { layout, index });
       }
     }
     if (typescript_default.isVariableDeclaration(access) && access.initializer === operand && typescript_default.isIdentifier(access.name) && access.parent.flags & typescript_default.NodeFlags.Const && typescript_default.isVariableStatement(access.parent.parent) && typescript_default.isBlock(access.parent.parent.parent)) {
@@ -18970,7 +18996,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       if (decl.dotDotDotToken || decl.initializer && typescript_default.isParameter(decl)) {
         fail3(decl, "an import group callback needs one parameter without a default");
       }
-      importGroups.set(decl, group.slots);
+      importGroups.set(decl, group.layout);
       if (typescript_default.isIdentifier(decl.name)) {
         const symbol = checker.getSymbolAtLocation(decl.name);
         (function uses(node) {
@@ -24356,7 +24382,7 @@ function createPromiseLowering(ctx) {
       if (ctx.importGroups.has(param)) {
         if (typescript_default.isIdentifier(param.name)) return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
         const name = ctx.receiverName();
-        wrapped.push(...ctx.tuplePattern(param.name, { type, ir: { kind: "variable", name } }, false, scope, ctx.importGroups.get(param)));
+        wrapped.push(...ctx.tuplePattern(param.name, { type, ir: { kind: "variable", name } }, false, scope, ctx.importGroups.get(param).slots));
         return { name, type };
       }
       if (type === "error") {
@@ -32036,9 +32062,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function importGroup(node, locals) {
     const fields = [];
-    const items = node.arguments[0].elements.map((item, index) => {
-      if (typescript_default.isSpreadElement(item) || typescript_default.isOmittedExpression(item)) fail2(item, "an import group needs a fixed list of values");
-      const value = promises.tupleItem(item, locals);
+    const items = importGroups.get(node).items.map((item, index) => {
+      const value = typescript_default.isOmittedExpression(item) ? { type: "unit", ir: UNIT } : promises.tupleItem(item, locals);
       const type2 = promisedOf(value.type) ?? value.type;
       fields.push({ name: "_" + index, type: type2 === "void" ? "unit" : type2 });
       return value.ir;
@@ -32682,7 +32707,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (hasImportChoices && typescript_default.isIdentifier(node) && namespaceImports.get(checker.getSymbolAtLocation(node))?.choices) {
       fail2(node, "a selected module namespace object used as a value is unsupported; read its members");
     }
-    if (typescript_default.isCallExpression(node) && importGroups.has(node) && node.arguments.length && typescript_default.isArrayLiteralExpression(node.arguments[0])) {
+    if (importGroups.get(node)?.all === node) {
       return importGroup(node, locals);
     }
     const promised = promises.expression(node, locals);
@@ -40249,6 +40274,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!declared) fail2(target, "unsupported destructured binding type: " + typeName(checker.getTypeAtLocation(target)));
     if (typescript_default.isParameter(target.parent) && target.parent.initializer && definedOf(declared) === value.type) declared = value.type;
     const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(target), currentFunction);
+    if (!changes && typescript_default.isBindingElement(target.parent) && importGroups.has(target.parent.parent.parent) && definedOf(declared) === value.type) declared = value.type;
     const local = bindLocal(target, { type: declared, mutable: changes }, locals);
     return [{ kind: "let", name: local.name, type: declared, mutable: changes, value: coerce(value, declared, target) }];
   }
@@ -40575,7 +40601,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const binding = bindLocal(decl.name, { type: value.type, mutable: false }, locals);
           return [{ kind: "let", name: binding.name, type: value.type, mutable: false, value: value.ir }];
         }
-        return tuplePattern(decl.name, value, false, locals, importGroups.get(decl));
+        return tuplePattern(decl.name, value, false, locals, importGroups.get(decl).slots);
       }
       if (!mutable && namespaceAlias(decl)) return [];
       const jsModule = !mutable && interop.localModule(decl);

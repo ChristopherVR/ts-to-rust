@@ -491,7 +491,7 @@ export function createPromiseLowering(ctx) {
       if (ctx.importGroups.has(param)) {
         if (ts.isIdentifier(param.name)) return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
         const name = ctx.receiverName();
-        wrapped.push(...ctx.tuplePattern(param.name, { type, ir: { kind: 'variable', name } }, false, scope, ctx.importGroups.get(param)));
+        wrapped.push(...ctx.tuplePattern(param.name, { type, ir: { kind: 'variable', name } }, false, scope, ctx.importGroups.get(param).slots));
         return { name, type };
       }
       if (type === 'error') {

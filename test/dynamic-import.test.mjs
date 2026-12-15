@@ -528,6 +528,40 @@ export async function errors(): Promise<string> {
   'errors: 1 2 early 3 4 5 6 7 after1 8 9 10 11 12 13 14',
 ]));
 
+test('literal spreads in import groups preserve order, holes and namespace positions', t => traces(t, LOG + `
+type Path = './a.js' | './b.js';
+function mark(log: Log, n: number): number { log.put('start' + n); return n; }
+async function load(path: Path, log: Log): Promise<void> {
+  const pending = import('./a.js');
+  const group = Promise.all(([
+    ...([mark(log, 1), ...[pending, , import(path)] as const] as const),
+    ...[], Promise.resolve(mark(log, 2)), ...[import('./b.js'), pending] as const
+  ] as const));
+  const result = group.then(([n, a, hole = 8, chosen, k, b, again]): number => {
+    chosen.bump();
+    log.put('same' + (a === again) + '/' + (chosen === b) + '/' + hole);
+    return n + k + b.count;
+  });
+  const values = await group;
+  log.put('index' + values[1].count + '/' + values[3].count + '/' + values[5].count);
+  log.put('result' + await result);
+  const [m, n] = await Promise.all([import('./a.js'), ...[2]]);
+  log.put('direct' + (m.count + n!));
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 15);
+  await load('./b.js', log);
+  await clock;
+  return log.text;
+}
+`, {
+  'a.ts': 'export let count = 10; export function bump(): void { count++; }',
+  'b.ts': 'export let count = 20; export function bump(): void { count++; }',
+}, ['run'], [
+  'run: start1 start2 1 2 3 4 5 6 7 8 9 10 11 12 sametrue/true/8 index10/21/21 13 result24 14 15 direct12',
+]));
+
 test('stored import groups keep live namespaces through reactions, cleanup and repeated awaits', t => traces(t, LOG + `
 export async function run(): Promise<string> {
   const log = new Log();
@@ -741,7 +775,7 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /import group result supports destructuring and literal index reads only/u],
   ['a top-level import inside an expression', "export const x = (await import('./entry.js')).N; export const N = 1;",
     /import\(\) at the top level/u],
-  ['spread in an import group', `${USE}const [m, n] = await Promise.all([import('./entry.js'), ...[2]]); return m.N + n!; }\nexport const N = 1;`,
+  ['variable-length spread in an import group', `${USE}const ns: number[] = [2]; const [m, n] = await Promise.all([import('./entry.js'), ...[...ns]]); return m.N + n!; }\nexport const N = 1;`,
     /an import group needs a fixed list of values/u],
   ['mutating a group result', `${USE}const values = await Promise.all([import('./entry.js'), 4]); values[1] = 2; return values[1]; }\nexport const N = 1;`,
     /import group result supports destructuring and literal index reads only/u],

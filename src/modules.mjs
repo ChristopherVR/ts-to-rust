@@ -579,8 +579,39 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       fail(call, 'import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts');
     }
   }
+  // Follow only literal spreads up to Promise.all. Link and emit from the same
+  // list so nested spreads and holes count exactly once in every slot number.
+  function importGroupFor(array) {
+    let outer = array;
+    for (;;) {
+      while (ts.isOuterExpression(outer.parent)) outer = outer.parent;
+      if (!ts.isSpreadElement(outer.parent) || !ts.isArrayLiteralExpression(outer.parent.parent)) break;
+      outer = outer.parent.parent;
+    }
+    const all = outer.parent;
+    if (!ts.isCallExpression(all) || all.arguments.length !== 1 || all.arguments[0] !== outer) return;
+    if (importGroups.has(all)) return all;
+    const head = all.expression;
+    if (!ts.isPropertyAccessExpression(head) || head.name.text !== 'all' || !ts.isIdentifier(head.expression)
+        || head.expression.text !== 'Promise'
+        || !checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) return;
+    const items = [];
+    function append(literal) {
+      for (const element of literal.elements) {
+        if (!ts.isSpreadElement(element)) items.push(element);
+        else {
+          const nested = ts.skipOuterExpressions(element.expression);
+          if (!ts.isArrayLiteralExpression(nested)) fail(element, 'an import group needs a fixed list of values');
+          append(nested);
+        }
+      }
+    }
+    append(ts.skipOuterExpressions(outer));
+    importGroups.set(all, { all, items, slots: new Set() });
+    return all;
+  }
   function dynamicUse(call, reference = call, group) {
-    if (group) importGroups.set(reference, group.slots);
+    if (group) importGroups.set(reference, group.layout);
     else if (reference !== call) storedImports.set(reference, call);
     const usage = 'import() is supported as `const m = await import(...)` (then m.name), '
       + '`const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`';
@@ -637,19 +668,16 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (ts.isBinaryExpression(access) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(access.operatorToken.kind)) {
       return commonJs;
     }
-    if (!group && !commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
-      const all = access.parent;
-      const head = all.expression;
-      if (ts.isPropertyAccessExpression(head) && head.name.text === 'all' && ts.isIdentifier(head.expression)
-          && head.expression.text === 'Promise' && all.arguments.length === 1 && all.arguments[0] === access
-          && checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+    if (!group && !commonJs && ts.isArrayLiteralExpression(access)) {
+      const all = importGroupFor(access);
+      if (all) {
         // Each import visits the group independently. All aliases and consumers
         // skip the same statically linked slots when destructuring. Runtime
         // choices have a module ID in the tuple and need a real binding.
-        const slots = importGroups.get(all) ?? new Set();
-        const index = access.elements.indexOf(operand);
-        if (!selection) slots.add(index);
-        return dynamicUse(call, all, { slots, index });
+        const layout = importGroups.get(all);
+        const index = layout.items.indexOf(operand);
+        if (!selection) layout.slots.add(index);
+        return dynamicUse(call, all, { layout, index });
       }
     }
     if (ts.isVariableDeclaration(access) && access.initializer === operand
@@ -671,7 +699,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (decl.dotDotDotToken || decl.initializer && ts.isParameter(decl)) {
         fail(decl, 'an import group callback needs one parameter without a default');
       }
-      importGroups.set(decl, group.slots);
+      importGroups.set(decl, group.layout);
       if (ts.isIdentifier(decl.name)) {
         // Link a literal index to its actual module, even when a structural
         // parameter annotation points at a different, compatible namespace.
