@@ -83,6 +83,17 @@ mod __tsr_int_ops {
     }
 
     // @end-helper
+    // @helper typed_copy_within
+    /// Move elements without converting them to numbers or allocating a temporary array.
+    pub(super) fn typed_copy_within<T: ::core::marker::Copy>(items: &mut [T], target: f64, start: f64, end: f64) {
+        let target = relative_index(target, items.len());
+        let start = relative_index(start, items.len());
+        let end = relative_index(end, items.len());
+        let count = end.saturating_sub(start).min(items.len() - target);
+        items.copy_within(start..start + count, target);
+    }
+
+    // @end-helper
     // @helper clamped_count
     /// A count (`splice`'s delete count): ToIntegerOrInfinity clamped to `0..=most`.
     pub(super) fn clamped_count(value: f64, most: usize) -> usize {

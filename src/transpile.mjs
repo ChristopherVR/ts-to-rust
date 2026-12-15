@@ -5161,11 +5161,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (changed) return changed;
       }
     }
-    if (ts.isCallExpression(node) && sharedCollections.size && ts.isPropertyAccessExpression(node.expression)
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && (sharedCollections.size || node.expression.name.text === 'copyWithin')
         && !q(node.expression) && !q(node)
         && ['push', 'pop', 'shift', 'unshift', 'splice', 'fill', 'copyWithin', 'sort', 'reverse'].includes(node.expression.name.text)) {
       const receiver = stripParens(node.expression.expression);
-      const info = handleAt(receiver, locals);
+      let info = handleAt(receiver, locals);
+      if (!info && node.expression.name.text === 'copyWithin') {
+        // A fresh typed array needs a handle too when copyWithin returns it.
+        const kind = shareableKind(plainValueType(typeAt(receiver)));
+        if (numericTyped(kind)) {
+          info = sharedCollections.get(kind);
+          if (!info) failShared(node, kind, 'copyWithin returns the same typed array');
+        }
+      }
       if (info && elementOf(info.sharedCollection)) {
         const op = node.expression.name.text;
         if (op === 'sort' || op === 'reverse') return sharedSort(node, receiver, info, locals);
@@ -14626,7 +14635,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
   }
 
-  // `bytes.set(source, offset?)`, `bytes.fill(value, start?, end?)` and DataView setters.
+  // Only an omitted or undefined end extends to the full length. Positions
+  // are converted to relative indices after evaluating the arguments.
+  function copyWithinPositions(node, locals) {
+    const args = node.arguments;
+    if (args.length > 3) fail(node, 'copyWithin takes a target, start and optional end');
+    const zero = numberIr('f64', '0');
+    return [zero, zero, { kind: 'nonfinite', value: 'infinity' }].map((fallback, index) => {
+      const argument = args[index];
+      if (!argument) return fallback;
+      if (stripParens(argument).kind === K.NullKeyword) return zero;
+      if (isUndefined(argument)) return fallback;
+      const value = expression(argument, locals);
+      if (value.type === 'optionalnumber') return { kind: 'bytefallback', left: value.ir, right: fallback };
+      if (value.type !== 'f64') fail(argument, 'copyWithin takes numeric positions');
+      return value.ir;
+    });
+  }
+
+  // Typed array mutations and DataView setters.
   function typedChange(update, locals) {
     const hosted = host.update(update, locals, changeableLocal);
     if (hosted) return hosted;
@@ -14715,6 +14742,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (values[1]) ir.start = values[1].ir;
       if (values[2]) ir.end = values[2].ir;
       return [ir];
+    }
+    if (method === 'copyWithin') {
+      return [{ kind: 'typedcopywithin', name: target.local.name, positions: copyWithinPositions(update, locals) }];
     }
     if ((method === 'reverse' || method === 'sort') && !args.length) {
       // As a statement: the result (the same typed array) is not used.
@@ -18330,92 +18360,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       };
     }
     if (op === 'copyWithin') {
-      if (args.length > 3) fail(node, 'copyWithin takes a target, start and optional end');
-      const zero = { kind: 'literal', type: 'f64', value: '0' };
-      const inf = { kind: 'nonfinite', value: 'infinity' };
-      const number = arg => {
-        const lowered = expression(arg, locals);
-        if (lowered.type !== 'f64') fail(arg, 'copyWithin takes numeric positions');
-        return lowered.ir;
-      };
-      const toArg = args[0] && !isUndefined(args[0]) ? number(args[0]) : zero;
-      const startArg = args[1] && !isUndefined(args[1]) ? number(args[1]) : zero;
-      const endArg = args[2] && !isUndefined(args[2]) ? number(args[2]) : inf;
-      const toArgName = '__tsr_cw_to_arg' + chainCount++;
-      const startArgName = '__tsr_cw_start_arg' + chainCount++;
-      const endArgName = '__tsr_cw_end_arg' + chainCount++;
-      const lenName = '__tsr_cw_len' + chainCount++;
-      const toName = '__tsr_cw_to' + chainCount++;
-      const fromName = '__tsr_cw_from' + chainCount++;
-      const finName = '__tsr_cw_fin' + chainCount++;
-      const countName = '__tsr_cw_count' + chainCount++;
-      const lenRef = { kind: 'variable', name: lenName };
-      const toRef = { kind: 'variable', name: toName };
-      const fromRef = { kind: 'variable', name: fromName };
-      const finRef = { kind: 'variable', name: finName };
-      const countRef = { kind: 'variable', name: countName };
-      const relative = argName => {
-        const v = { kind: 'variable', name: argName };
-        const intName = '__tsr_cw_int' + chainCount++;
-        const i = { kind: 'variable', name: intName };
-        return {
-          kind: 'bind',
-          name: intName,
-          value: {
-            kind: 'conditional',
-            test: { kind: 'binary', op: '!==', left: v, right: v },
-            yes: zero,
-            no: { kind: 'math', name: 'trunc', value: v },
-          },
-          then: {
-            kind: 'conditional',
-            test: { kind: 'binary', op: '<', left: i, right: zero },
-            yes: { kind: 'extremum', op: 'max', args: [{ kind: 'binary', op: '+', left: lenRef, right: i }, zero] },
-            no: { kind: 'extremum', op: 'min', args: [i, lenRef] },
-          },
-        };
-      };
-      const countExpr = {
-        kind: 'extremum',
-        op: 'max',
-        args: [
-          zero,
-          {
-            kind: 'extremum',
-            op: 'min',
-            args: [
-              { kind: 'binary', op: '-', left: finRef, right: fromRef },
-              { kind: 'binary', op: '-', left: lenRef, right: toRef },
-            ],
-          },
-        ],
-      };
-      const slice = {
-        kind: 'arrayslice',
-        input: { kind: 'load', target },
-        start: fromRef,
-        end: { kind: 'binary', op: '+', left: fromRef, right: countRef },
-      };
-      const inner = {
-        kind: 'bind',
-        name: countName,
-        value: countExpr,
-        ...finish({ kind: 'mutate', target, op: 'typedcopy', args: [slice, toRef] }),
-      };
-      const bindings = [
-        [name, value.ir],
-        [toArgName, toArg],
-        [startArgName, startArg],
-        [endArgName, endArg],
-        [lenName, { kind: 'arraylength', input: { kind: 'load', target } }],
-        [toName, relative(toArgName)],
-        [fromName, relative(startArgName)],
-        [finName, relative(endArgName)],
-      ];
-      return {
-        type: resultType,
-        ir: bindings.reduceRight((then, [bName, bVal]) => ({ kind: 'bind', name: bName, value: bVal, then }), inner),
-      };
+      return { type: resultType, ir: { kind: 'bind', name, value: value.ir,
+        ...finish({ kind: 'mutate', target, op: 'copywithin', args: copyWithinPositions(node, locals) }) } };
     }
     fail(node, `typed array ${op} on a shared typed array is unsupported`);
   }
@@ -18465,12 +18411,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'void', ir: { kind: 'mutate', target, op: 'fill', args: [filled, start, end] } };
     }
     if (op === 'copyWithin') {
-      if (args.length > 3) fail(node, 'copyWithin takes a target, start and optional end');
-      const positions = args.map(arg => isUndefined(arg) ? undefined : number(arg));
-      const to = positions[0] ?? { kind: 'literal', type: 'f64', value: '0' };
-      const start = positions[1] ?? { kind: 'literal', type: 'f64', value: '0' };
-      const end = positions[2] ?? { kind: 'nonfinite', value: 'infinity' };
-      return { type: 'void', ir: { kind: 'mutate', target, op: 'copywithin', args: [to, start, end] } };
+      return { type: 'void', ir: { kind: 'mutate', target, op: 'copywithin', args: copyWithinPositions(node, locals) } };
     }
     // splice: no arguments deletes nothing; a start alone deletes to the end.
     if (args.slice(0, 2).some(ts.isSpreadElement)) fail(node, 'splice requires explicit positions before spread insertions');
@@ -18631,6 +18572,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return items.map(item => ({ kind: 'push', name: local, value: item }));
       }
       return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'push', args: items } }];
+    }
+    if (numericTyped(type) && op === 'copyWithin') {
+      // An argument can replace the field. Keep the original handle while
+      // evaluating the positions, then mutate that handle.
+      failShared(update, type, 'copyWithin changes the typed array held by a field');
     }
     if (numericTyped(type) && (op === 'set' || op === 'fill') && !local) {
       // `o.words.set(source, offset?)`, `o.words.fill(v, start?, end?)`: under the object's lock.

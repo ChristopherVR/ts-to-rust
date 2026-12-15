@@ -514,6 +514,13 @@ impl<'a> Effects<'a> {
                     self.names.insert(name);
                     self.assigned.insert(name);
                 }
+                Stmt::TypedCopyWithin { name, positions } => {
+                    self.names.insert(name);
+                    self.assigned.insert(name);
+                    for position in positions {
+                        self.expression(position);
+                    }
+                }
                 Stmt::TypedFill {
                     name,
                     value,

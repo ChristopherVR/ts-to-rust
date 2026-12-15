@@ -211,6 +211,64 @@ export function windows(): string {
 `, ['windows']);
 });
 
+test('owned typed copyWithin handles overlaps, optional bounds and argument order', async t => {
+  await compareStrings(t, `
+function copy(end?: number): string {
+  const a = new Uint32Array([1, 2, 3, 4, 5]);
+  a.copyWithin(1, 0, end);
+  const first = a.join(',');
+  a.copyWithin(-5, 1.9, -1);
+  return first + ':' + a.join(',');
+}
+export function copies(): string {
+  const f = new Float64Array([0, -0, NaN, 0.125, Infinity]);
+  f.copyWithin(NaN, 1, Infinity);
+  f.copyWithin(3, 4, 2);
+  f.copyWithin(Infinity, 0);
+  const empty = new Uint8Array(0);
+  empty.copyWithin(0, 0);
+  const b = new Int16Array([10, 20, 30, 40, 50]);
+  let i = 0;
+  b.copyWithin(i++, i++, b.length - i++);
+  return [copy(), copy(2), copy(0), String(1 / f[0]!), f.join('/'), b.join('/'),
+    String(i), String(empty.length)].join('|');
+}
+`, ['copies']);
+});
+
+test('copyWithin as a typed array value preserves its receiver', async t => {
+  await compareStrings(t, `
+export function result(): string {
+  const a = new Uint8ClampedArray([256, 4, 5, 6]);
+  const same = a.copyWithin(1, 0) === a;
+  const fresh = new Float32Array([-2.5, 0, 1]).copyWithin(-1, 0, 1);
+  return String(same) + ':' + a.join('/') + ':' + fresh.join(',');
+}
+`, ['result']);
+});
+
+test('typed copyWithin writes through fields and parameters and captures the receiver before arguments', async t => {
+  await compareStrings(t, `
+class Reader {
+  data = new Int16Array([1, 2, 3, 4]);
+  constructor() { this.data.copyWithin(2, 1, 2); }
+  next(): number { this.data = new Int16Array([11, 22, 33]); return 1; }
+  shift(): string {
+    this.data.copyWithin(0, 1);
+    const old = this.data;
+    this.data.copyWithin(this.next(), 0);
+    return old.join(',') + ':' + this.data.join(',');
+  }
+}
+function move(a: Uint8Array): void { a.copyWithin(1, 0, a.length - 1); }
+export function fields(): string {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  move(bytes);
+  return new Reader().shift() + ':' + bytes.join('/');
+}
+`, ['fields']);
+});
+
 test('typed array changes that JavaScript would share fail closed', async t => {
   for (const [body, expected] of [
     ['const x = new Int16Array(4); const v = x.subarray(1); x[1] = 3; return v[0] ?? 0;', /subarray|view of a typed array/u],
@@ -221,7 +279,6 @@ test('typed array changes that JavaScript would share fail closed', async t => {
     ['const x = new Uint8Array(4); for (const b of x) { x[0] = b; } return 0;', /cannot change while for...of/u],
     ['const x = [1, 2]; try { x[5] = 1; } catch { return 1; } return 0;', /try block/u],
     ['const x = new Uint8Array(4); change2(x, x); return 0;', /cannot also be used in another argument/u],
-    ['const x = new Uint32Array(4); x.copyWithin(0, 1); return 0;', /unsupported/u],
     ['const x = new Uint8Array(4); const v = x.subarray(0, 2); x.reverse(); return v[0] ?? 0;', /view of a typed array that changes later/u],
     ['const x = new Uint8Array(4); for (const b of x) { x.sort(); } return 0;', /cannot change while for...of/u],
     ['const x = new Uint8Array(4); x.set(x.subarray(1)); return 0;', /only be read by copying/u],

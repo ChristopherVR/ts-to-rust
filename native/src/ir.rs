@@ -184,7 +184,7 @@ pub(crate) enum Mutation {
     SpliceSpread,
     /// `array.fill(value, start, end)` (`start` and `end` as JavaScript defaults them).
     Fill,
-    /// `array.copyWithin(target, start, end)` including overlapping ranges.
+    /// `array.copyWithin(target, start, end)` for ordinary and typed arrays.
     CopyWithin,
     /// `array[index] = value`: an index at the end appends; one beyond it, or one that is not
     /// an array index, panics (JavaScript would make a hole or a plain property).
@@ -2245,6 +2245,11 @@ pub(crate) enum Stmt {
     TypedReorder {
         name: String,
         sort: bool,
+    },
+    /// `items.copyWithin(target, start, end)` with defaulted bounds.
+    TypedCopyWithin {
+        name: String,
+        positions: [Expr; 3],
     },
     /// `target.fill(value, start?, end?)`.
     TypedFill {

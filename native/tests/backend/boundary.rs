@@ -13,6 +13,29 @@ fn rejects(value: &Value, diagnostic: &str) {
 }
 
 #[test]
+fn typed_copy_within_checks_positions_before_emitting_rust() {
+    let input = |positions: Value| {
+        module(vec![
+            json!({"kind":"let", "name":"items", "type":"typed<u16>", "mutable":true,
+            "value":{"kind":"typednew", "type":"typed<u16>", "length":number("4")}}),
+            json!({"kind":"typedcopywithin", "name":"items", "positions":positions}),
+            return_value(number("0")),
+        ])
+    };
+    let positions = json!([number("0"), number("1"), number("2")]);
+    assert!(compile_json(&input(positions.clone())).is_ok());
+    for index in 0..3 {
+        let mut invalid = positions.clone();
+        invalid[index] = boolean("true");
+        rejects(&input(invalid), "copyWithin position");
+    }
+    assert!(matches!(
+        compile_json(&input(json!([number("0"), number("1")]))),
+        Err(CompileError::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn wire_schema_is_strict_at_every_nesting_level() {
     let original = module(vec![return_value(number("1"))]);
     for (path, invalid) in [

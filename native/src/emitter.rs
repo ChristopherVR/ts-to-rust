@@ -2784,6 +2784,29 @@ impl<'m> Emitter<'m> {
                     self.line(depth, &format!("{emitted}[..].{method}();"));
                 }
             }
+            Stmt::TypedCopyWithin { name, positions } => {
+                let (emitted, ty) = self.mutable_sequence(name, scope, "typed array copyWithin")?;
+                if !ty
+                    .typed()
+                    .is_some_and(|kind| kind != crate::types::Typed::View)
+                {
+                    return invalid("copyWithin requires a typed array");
+                }
+                let bounds = self.fresh_local_name("__tsr_bounds", scope);
+                let positions = positions
+                    .iter()
+                    .map(|position| {
+                        self.expression(position, scope)?
+                            .expect(Scalar::F64, "copyWithin position")
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                self.require_helpers(&["relative_index", "typed_copy_within"]);
+                self.line(depth, &format!(
+                    "{{ let {bounds} = ({positions}); self::{}::typed_copy_within(&mut {emitted}[..], {bounds}.0, {bounds}.1, {bounds}.2); }}",
+                    self.int_module()
+                ));
+            }
             Stmt::TypedFill {
                 name,
                 value,

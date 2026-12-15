@@ -1202,6 +1202,35 @@ impl<'m> Emitter<'m> {
                     ),
                 ));
             }
+            (Mutation::CopyWithin, [_, _, _])
+                if ty
+                    .typed()
+                    .is_some_and(|kind| kind != crate::types::Typed::View) =>
+            {
+                let mut positions = Vec::new();
+                for arg in args {
+                    let value = self
+                        .expression(arg, scope)?
+                        .expect(Scalar::F64, "copyWithin position")?;
+                    positions.push(temp(value, &mut place));
+                }
+                self.require_helpers(&["relative_index", "typed_copy_within"]);
+                let (binding, target) = match &place.accessor {
+                    Some(field) => ("o", format!("o.mut_{field}()")),
+                    None => ("v", "v".to_owned()),
+                };
+                let call = format!(
+                    "self::{}::typed_copy_within({target}.as_mut_slice(), {})",
+                    self.int_module(),
+                    positions.join(", ")
+                );
+                let change = if held {
+                    call
+                } else {
+                    format!("{}.with_mut(|{binding}| {call})", place.receiver)
+                };
+                return Ok((Scalar::Void, wrap_prelude(&place.prelude, change)));
+            }
             (Mutation::TypedFill, [value, bounds @ ..]) if bounds.len() <= 2 => {
                 let Some(kind) = ty.typed().filter(|kind| *kind != crate::types::Typed::View)
                 else {
