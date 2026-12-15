@@ -61,23 +61,30 @@ export function crc32(data: Uint8Array): number {
 ```
 
 ```rust
-// Abridged: the generated code reads data[i] inline.
+// Abridged names for the generated helper module and table.
 pub fn crc32(data: &[u8]) -> f64 {
     let mut crc: i64 = 4294967295_i64;
-    {
-        let mut i: i64 = 0_i64;
-        while i < ((data).len() as i64) {
-            let byte = data.get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined");
-            crc = i64::from((CRC_TABLE.as_slice().get((((crc as i32) ^ i32::from(byte)) & 255_i32) as usize)
-                .copied().expect("value is not undefined") as i32) ^ (((crc as u32) >> 8) as i32));
-            i += 1_i64;
-        }
+    if !data.is_empty() {
+        static POWERS: int_ops::BytePowers = std::sync::OnceLock::new();
+        crc = i64::from(int_ops::xor_table(crc as u32, data, CRC_TABLE.as_slice(), &POWERS));
     }
     f64::from(((crc as i32) ^ (-1_i32)) as u32)
 }
 ```
 
-Each declaration is planned on its own: two loops that both declare `i` get separate ranges, so one that counts by `0.5` or goes negative leaves the other an integer. Locals used inside closures or callbacks, and locals changed inside expressions (`x = i++`), stay `f64`.
+For this update with an immutable table, the first input of at least 4,096 bytes triggers a check that all 256 entries are linear under XOR. If so, the helper caches seven extra rows (7 KiB) and processes eight bytes at a time. Short inputs, incomplete groups, short tables and nonlinear tables use the original byte update. An empty input leaves the seed untouched and skips table initialization.
+
+Each declaration gets its own range. Two loops that both declare `i` can use different types, so one loop can count by `0.5` while the other uses integers. Locals used inside closures or callbacks, and locals changed inside expressions (`x = i++`), stay `f64`.
+
+### Numeric loops
+
+A counted loop can establish that an indexed read is in bounds. For example, `i + 3 < bytes.length` protects four consecutive bytes starting at `i`. When all uses of the counter and input are those reads and the step is four, the loop can iterate complete four-byte chunks. The compiler leaves reads checked if an assignment or a call could invalidate the bound. An unproved `charCodeAt` still produces `NaN` outside the string.
+
+For a sum of integer terms, the compiler bounds each term and the number of iterations. When all partial sums are exact, Rust can add several lanes at a time. Large or fractional totals retain JavaScript's addition order. The same rule applies to pairs of running totals. A recurrence such as `h = (h * 31 + byte) | 0` can use grouped wrapping products only when the original multiply and add are exact or explicitly wrap with `Math.imul`.
+
+Small typed arrays used only for indexed reads, writes and length can have fixed storage. The compiler reserves up to 4 KiB for these arrays per function. An array returned to the caller still uses the normal collection representation. A private scratch array can become local only when the compiler proves full initialization before later use, with no alias or call that could observe an intermediate write.
+
+An arithmetic `filter` or `map` feeding a numeric `reduce` can run in one loop. The compiler checks that callbacks depend only on their scalar arguments. Index arguments, side effects and calls keep the separate evaluation phases.
 
 ## Exponentiation
 

@@ -74,6 +74,10 @@ default `mimalloc` feature; `--system-alloc` builds them with the system allocat
 
 ## Performance
 
+See the [performance guide](performance.md) for a comparison of compiler revisions,
+including Wasm, and commands to reproduce the measurements. The earlier host
+benchmarks below include the allocator choices and workloads of each example.
+
 The benchmarks were measured with release builds on an AMD Ryzen 7 9800X3D (8 cores,
 16 threads), Windows 11, Rust 1.99.0 and Node 24.14.1, on a machine that was also running other
 work. Each example's README has the full table.

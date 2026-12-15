@@ -43,6 +43,7 @@ export default defineConfig({
           { text: 'Getting started', link: '/getting-started' },
           { text: 'How it works', link: '/how-it-works' },
           { text: 'Examples', link: '/examples' },
+          { text: 'Performance', link: '/performance' },
         ],
       },
       {

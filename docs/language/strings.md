@@ -32,6 +32,12 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 
 `repeat` with a negative or infinite count or a result longer than JavaScript strings can be, and `padStart`/`padEnd` beyond that length, are RangeErrors: they panic, unless the module has a `try` statement, in which case they are catchable errors (a literal count or length proved to be in range stays infallible). See [Errors](errors.md#built-in-rangeerrors).
 
+## Text loops
+
+A loop over `text.split('\n')` or `text.split(/\r?\n/)` can stream its fields from the original UTF-16 buffer. Read-only operations can use a slice of that buffer. The compiled loop preserves empty fields, including the final one, and a trailing carriage return without a newline. Reassigning the source or keeping a field beyond the iteration can require an owned copy.
+
+Appending a single code unit with `String.fromCharCode` can write directly into the result. An out-of-range `charAt` appends nothing. UTF-8 decoding widens ASCII bytes directly, while the general decoder handles multi-byte sequences. UTF-16 decoding converts pairs in bulk, then checks for invalid surrogate pairs. Fatal and replacement modes retain their respective error behavior.
+
 ## Custom string patterns
 
 Pass a class instance as a string pattern to invoke its instance method, or pass the class itself to invoke a static method. Both forms support inherited methods and overrides. Each hook receives the original string first.

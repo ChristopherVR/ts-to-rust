@@ -34,7 +34,7 @@ No. `--compile-package` handles the CommonJS patterns described in [JavaScript p
 
 ## Is the compiler fast? Is the output fast?
 
-Neither has been benchmarked yet. Native performance depends on the workload.
+The [performance guide](performance.md) compares the same TypeScript on Node, native Rust and WebAssembly. It measures the conversion command separately. Results depend on the workload, the input size and how much data crosses the Wasm boundary.
 
 ## Does it run my code at compile time?
 
