@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.87
+
+- Support Map pair snapshots and loops, plus Map and Set default iterators (77a3c99)
+
+Built from main commit 77a3c99126f037e5b6505a433f5c625cfc3ce370.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
