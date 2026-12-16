@@ -74,6 +74,19 @@ Host APIs:
 - Classes in functions can be returned and kept as values (`return class { ... }`; each run of
   the declaration is a distinct class for `new`, `instanceof` and static members) and can use
   variables that change after they are declared.
+- Records: `Partial`, `Required`, `Readonly`, `Pick` and `Omit` of a `Record` with finitely many
+  literal keys are records. Discriminated unions may have intersection members (TypeScript's
+  distribution of `(A | B) & { extra?: T }`); `T | undefined` shares `T`'s record, and a member a
+  narrowing predicate gives (`list.find(e => e.kind === 'x')`) is a value of the union's record.
+- Records reachable only through a record that became a shared class are emitted (the emitter
+  rejected the IR with `unknown record`).
+- JavaScript packages: a getter-only accessor overriding an inherited property hides its setter
+  as in JavaScript, and `x ?? field` of an option field no caller sets keeps `x` (both reached by
+  xmldom's `DOMParser` under `exactOptionalPropertyTypes`).
+- `ts-to-rust project --entry file.ts` converts package entry points with `--compile-package`,
+  `--package-source`, `--interop-package` and `--builtin-package`, and reports them in `entries`;
+  `--entries-only` skips the per-source sweep.
+- `TS_TO_RUST_DUMP_PACKAGE=1` prints the typed modules lowered from JavaScript packages.
 
 ## 0.1.0
 

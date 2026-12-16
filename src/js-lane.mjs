@@ -188,6 +188,7 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
       : memberNames;
     const files = emitPackage(model, types, names, { memberNames: used });
     for (const file of files.values()) virtual.set(resolve(file.path), file);
+    if (process.env.TS_TO_RUST_DUMP_PACKAGE) for (const file of files.values()) process.stderr.write(`--- ${file.path}\n${file.text}\n`);
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }
   const consumers = new Map();

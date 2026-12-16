@@ -1102,6 +1102,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     recordNames.add(name);
     return name;
   }
+  // A library mapped type over a program type (`Partial<Limits>`, `Pick<T, 'a'>`), or over a
+  // `Record` with finitely many literal keys (`Partial<Record<'hue' | 'amount', number>>`), maps
+  // known properties and is a record of them.
+  function libraryMappedRecord(type) {
+    const fromLibrary = alias => alias?.declarations?.length
+      && alias.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()));
+    if (!['Partial', 'Required', 'Readonly', 'Pick', 'Omit'].includes(type.aliasSymbol?.name)
+        || !fromLibrary(type.aliasSymbol)) return false;
+    const argument = type.aliasTypeArguments?.[0];
+    if (!argument) return false;
+    if (argument.aliasSymbol?.name === 'Record' && fromLibrary(argument.aliasSymbol)) {
+      const keys = argument.aliasTypeArguments?.[0];
+      const literal = key => key.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral);
+      return Boolean(keys && (keys.isUnion() ? keys.types.every(literal) : literal(keys)));
+    }
+    if (libraryMappedRecord(argument)) return true;
+    return !fromLibrary(argument.aliasSymbol ?? argument.symbol);
+  }
   function recordType(type) {
     if (pendingRecords.has(type)) {
       // A namespace that holds itself (`path.posix` of `node:path`) is no record.
@@ -1113,6 +1131,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return 'record<' + pending.name + '>';
     }
     if (recordsByType.has(type)) return recordsByType.get(type);
+    // An anonymous member of a discriminated union (the result of a narrowing predicate,
+    // `effects.find(e => e.kind === 'alpha')`) is a value of the union's record.
+    const variantOf = unionOfMember.get(type.id);
+    if (variantOf) return variantOf;
     const F = ts.TypeFlags;
     // An intersection of plain object types (`Entry & { readonly category: Id }`) is one record.
     const index = symbolSignature(type);
@@ -1122,12 +1144,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!(type.flags & F.Object) && !objects || checker.isArrayType(type) || checker.isTupleType(type)
         || type.getCallSignatures().length || type.getConstructSignatures().length
         || !index && checker.getIndexInfosOfType(type).length) return undefined;
-    // The library's mapped types over a program type (`Partial<Limits>`, `Pick<T, 'a'>`) are
-    // records of the properties they map.
-    const mapped = ['Partial', 'Required', 'Readonly', 'Pick', 'Omit'].includes(type.aliasSymbol?.name)
-      && type.aliasSymbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))
-      && type.aliasTypeArguments?.[0] && !(type.aliasTypeArguments[0].aliasSymbol ?? type.aliasTypeArguments[0].symbol)
-        ?.declarations?.some(decl => isDefaultLibrary(decl.getSourceFile()));
+    const mapped = libraryMappedRecord(type);
     // The library's `Disposable` is a record of its one disposal method.
     const disposable = !type.aliasSymbol && type.symbol?.name === 'Disposable';
     const declarations = mapped ? [] : (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
@@ -1252,6 +1269,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A discriminated union of object types flattened into one record: fields every variant
   // has keep their type; variant-only fields are optional. Records never change, so the
   // checker's narrowing of the union proves when a variant field is present.
+  const unionRecordsByMembers = new Map();
+  // Anonymous object members (type literals, distributed intersections) of union records, by
+  // type id: the record of the one union holding each, or null when several unions do.
+  const unionOfMember = new Map();
+  const anonymousMember = member => member.isIntersection()
+    ? !member.aliasSymbol : !member.aliasSymbol && (!member.symbol || member.symbol.name === '__type');
   function unionRecordType(union, members) {
     const fulfilled = members.filter(member => libraryResult(member, 'PromiseFulfilledResult'));
     if (fulfilled.length && fulfilled.length === members.length - 1
@@ -1262,6 +1285,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const key = union.aliasSymbol ?? union;
     if (recordsByType.has(key)) return recordsByType.get(key);
+    // `T | undefined` lists the same object members as `T`: one record serves both.
+    const memberKey = members.map(member => member.id).sort((a, b) => a - b).join(',');
+    if (unionRecordsByMembers.has(memberKey)) {
+      const known = unionRecordsByMembers.get(memberKey);
+      recordsByType.set(key, known);
+      return known;
+    }
     recordsByType.set(key, undefined);
     // A property every member has with a literal type: a string, number or boolean (`ok: true`).
     const discriminant = checker.getPropertiesOfType(members[0]).find(property => members.every(member => {
@@ -1298,6 +1328,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     unionRecordNames.add(name);
     const result = 'record<' + name + '>';
     recordsByType.set(key, result);
+    unionRecordsByMembers.set(memberKey, result);
+    for (const member of members) {
+      if (!anonymousMember(member) || recordsByType.has(member)) continue;
+      const known = unionOfMember.get(member.id);
+      unionOfMember.set(member.id, known === undefined || known === result ? result : null);
+    }
     return result;
   }
 
@@ -1759,9 +1795,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const union = unionType([promise, classType(classes[0])]);
         return !empty ? union : optionalOf(union);
       }
-      if (defined.length > 1 && defined.every(part => part.flags & F.Object && !checker.isArrayType(part)
-          && !checker.isTupleType(part) && !(TYPED_ARRAYS.has(part.symbol?.name) && libraryType(part, part.symbol.name))
-          && host.valueType(part) !== 'host<buffer>')) {
+      // (A member can be an intersection of plain object types, as TypeScript distributes
+      // `(A | B) & { extra?: T }` into `(A & { extra?: T }) | (B & { extra?: T })`.)
+      const objectMember = part => part.flags & F.Object && !checker.isArrayType(part)
+        && !checker.isTupleType(part) && !(TYPED_ARRAYS.has(part.symbol?.name) && libraryType(part, part.symbol.name))
+        && host.valueType(part) !== 'host<buffer>';
+      if (defined.length > 1 && defined.every(part => objectMember(part) || part.isIntersection()
+          && part.types.every(piece => objectMember(piece) && !piece.getCallSignatures().length
+            && !piece.getConstructSignatures().length && !checker.getIndexInfosOfType(piece).length))) {
         const record = unionRecordType(type, defined);
         if (!record) return undefined;
         return !empty ? record : optionalOf(record);
@@ -6517,8 +6558,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A left side that can never be undefined or null is the result; the right never runs.
       if (operator === K.QuestionQuestionToken && !definedOf(left.type) && !nullishOf(left.type) && left.type !== 'undefined') return left;
       // `x ?? null` / `x ?? undefined` keeps the optional value as it is.
-      if (operator === K.QuestionQuestionToken && definedOf(left.type) && right.type === 'undefined'
-          && valueType(checker.getTypeAtLocation(node)) === left.type) return left;
+      // (So is a pure right side that is always `undefined`, such as an option field no caller sets.)
+      if (operator === K.QuestionQuestionToken && definedOf(left.type) && (right.type === 'undefined'
+          && valueType(checker.getTypeAtLocation(node)) === left.type
+          || (right.type === 'undefined' || right.type === 'unit') && isPure(node.right))) return left;
       if (operator === K.QuestionQuestionToken && definedOf(left.type) && right.type === left.type) {
         return { type: left.type, ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
       }
@@ -21329,7 +21372,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   if (!interopIr && !promises.hasSymbolReason() && !dataReasons) {
     for (const conversion of implicitReasons) conversion.part = 'text';
   }
-  const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr)
+  // (Every shared record and collection is emitted as a class: the records its fields hold are
+  // emitted too.)
+  const sharedClasses = sharedClassIr();
+  const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr) + JSON.stringify(sharedClasses)
     + (interopIr ? interopIr.types.filter(type => type.t === 'record' || type.t === 'tuple')
       .map(type => `record<${type.name}>`).join() : '')));
   for (const name of reachable) {

@@ -119,3 +119,30 @@ test('CLI verifies a fully supported project through the actual native emitter w
   assert.equal(readFileSync(join(root, 'audit.json'), 'utf8'), firstReport);
   assert.deepEqual(readdirSync(root).sort(), ['audit.json', 'first.ts', 'inventory.json', 'second.ts', 'tsconfig.json']);
 });
+
+test('package entry points convert with their compiled packages, as separately deployed modules', t => {
+  const root = fixture(t, {
+    'tsconfig.json': { include: ['src/**/*'], compilerOptions },
+    'src/units.ts': 'export function twips(points: number): number { return points * 20; }',
+    'src/shapes.ts': 'import { area } from "shapes"; export function size(w: number): number { return area(w, 2); }',
+    'src/broken.ts': 'export class Example<T> { value?: T }',
+    'node_modules/shapes/package.json': { name: 'shapes', version: '1.0.0', main: 'index.js', types: 'index.d.ts' },
+    'node_modules/shapes/index.js': 'exports.area = function (w, h) { return w * h; };',
+    'node_modules/shapes/index.d.ts': 'export declare function area(w: number, h: number): number;',
+  });
+  const config = [join(root, 'tsconfig.json')];
+  const entries = ['src/units.ts', 'src/shapes.ts', 'src/broken.ts'].map(path => join(root, path));
+  // Without the package, the entry importing it fails; with it, only the unsupported entry blocks.
+  const without = auditProjects(config, fakeEmit, { entries, entriesOnly: true });
+  assert.deepEqual(Object.fromEntries(without.entries.map(entry => [entry.path, entry.status])),
+    { 'src/broken.ts': 'unsupported', 'src/shapes.ts': 'unsupported', 'src/units.ts': 'converted' });
+  assert.match(without.entries.find(entry => entry.path === 'src/shapes.ts').diagnostic, /--compile-package/u);
+  const report = auditProjects(config, fakeEmit, { entries, entriesOnly: true, packages: { compilePackages: ['shapes'] } });
+  assert.equal(report.status, 'blocked');
+  assert.deepEqual(report.sources, []);
+  assert.deepEqual(Object.fromEntries(report.entries.map(entry => [entry.path, entry.status])),
+    { 'src/broken.ts': 'unsupported', 'src/shapes.ts': 'converted', 'src/units.ts': 'converted' });
+  const passed = auditProjects(config, fakeEmit, { entries: entries.slice(0, 2), entriesOnly: true, packages: { compilePackages: ['shapes'] } });
+  assert.equal(passed.status, 'passed', JSON.stringify(passed));
+  assert.throws(() => auditProjects(config, fakeEmit, { entriesOnly: true }), /--entries-only requires/u);
+});

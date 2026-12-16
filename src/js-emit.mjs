@@ -1639,6 +1639,22 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const where = owner && [member.node, `property ${owner.name}.${key}`];
         if (member.get) emitAccessor(key, member.get, 'get', out, classRef, typed, undefined, ov(key));
         if (member.set) emitAccessor(key, member.set, 'set', out, classRef, typed, overrides && typed(types.stored(owner, key, classRef), ...where), ov(key));
+        else if (member.get && overrides) {
+          // A getter alone hides the inherited property's writes: an assignment throws in strict
+          // code and does nothing in sloppy code, as JavaScript's [[Set]] finds no setter.
+          const strict = moduleOf(member.get).strict || !!ts.findAncestor(member.get.parent, scope => {
+            if (!ts.isFunctionLike(scope) || !scope.body || !ts.isBlock(scope.body)) return false;
+            for (const statement of scope.body.statements) {
+              if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) break;
+              if (statement.expression.text === 'use strict') return true;
+            }
+            return false;
+          });
+          const type = typed(types.stored(owner, key, classRef), ...where);
+          out.add(`  ${ov(key)}set ${key}(_value: ${type}) {${strict
+            ? ` throw new TypeError(${JSON.stringify(`Cannot set property ${key} of #<${info.name}> which has only a getter`)}); `
+            : ''}}\n`);
+        }
       }
     }
     for (const [key, member] of info.statics) {

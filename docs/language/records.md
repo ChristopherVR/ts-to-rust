@@ -6,7 +6,7 @@ title: Records and collections
 
 ## Records
 
-Interfaces, type aliases, inferred object types and intersections of them (`Entry & { category: Id }`), and the library's `Partial`, `Required`, `Readonly`, `Pick` and `Omit` of them with supported fields become Rust structs (records), including optional fields, object literals, shorthand properties and object spreads (also conditional `...(c ? {a} : {})`).
+Interfaces, type aliases, inferred object types and intersections of them (`Entry & { category: Id }`), and the library's `Partial`, `Required`, `Readonly`, `Pick` and `Omit` of them (or of a `Record` with finitely many literal keys, `Partial<Record<'hue' | 'amount', number>>`) with supported fields become Rust structs (records), including optional fields, object literals, shorthand properties and object spreads (also conditional `...(c ? {a} : {})`).
 
 - Records are immutable values; sharing that would make object identity observable fails at conversion.
 - A field named by a Rust keyword (`type`, `self`) is the struct field `type_`.
@@ -16,7 +16,7 @@ Interfaces, type aliases, inferred object types and intersections of them (`Entr
 - `const { a, b: c, d = 1, e: { f } } = record` destructures fields, with defaults (taken when the field is `undefined`) and nested patterns; object rest (`...rest`) is a new record of the remaining fields (a shallow copy, as JavaScript makes), unless the object's fields change.
 - A `const` local bound to an array or typed array read from a record (`const xs = r.xs`, `const { xs } = r`) owns a copy: neither the record nor the local may change, so the copy cannot be told apart from the shared array, and changing the local (`push`, element writes, `sort`, `fill`, passing it to a function that changes it) fails at conversion; `let` destructuring of a collection field fails.
 - `record[key]` where the key's type is a union of the record's field names (`TABLE[key]` with `key: keyof typeof TABLE` over an `as const` object) reads the field the key names; the record and the key must be pure reads.
-- Discriminated unions of records are told apart by a string, number or boolean literal property (see [Values and control flow](control-flow.md#locals-and-statements)).
+- Discriminated unions of records are told apart by a string, number or boolean literal property (see [Values and control flow](control-flow.md#locals-and-statements)). A member may be an intersection of object types, as TypeScript distributes `(A | B) & { sourceXml?: string }`. `T | undefined` holds the same record as `T`, and a member that a narrowing predicate gives (`effects.find(e => e.kind === 'alpha')`) is a value of the union's record.
 
 ### Optional fields and spreads
 

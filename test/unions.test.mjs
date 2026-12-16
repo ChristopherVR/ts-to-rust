@@ -256,3 +256,49 @@ test('primitive unions are enums whose typeof, ===, String() and truthiness matc
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.equal(success(run(executable, [])), js.main());
 });
+
+// TypeScript distributes \`(A | B) & { extra?: T }\` into a union of intersections, and \`T | undefined\`
+// lists the members of \`T\`: both share one record with the plain union.
+test("discriminated unions of intersections and their optional forms match JavaScript", async t => {
+  await compareStrings(t, `
+interface Art { kind: 'artistic'; name: string; radius: number; unhandled?: string[] }
+interface Std { kind: 'standard'; name: 'a' | 'b'; amount?: number }
+type Effect = (Art | Std | { kind: 'grayscale' } | { kind: 'luminance'; brightness?: number }) & { sourceXml?: string };
+function describe(x: Effect | undefined): string {
+  if (!x) return 'none';
+  if (x.kind === 'artistic') return x.name + ':' + x.radius + ':' + (x.unhandled?.length ?? 0) + ':' + (x.sourceXml ?? '-');
+  if (x.kind === 'standard') return x.name + ':' + (x.amount ?? 0) + ':' + (x.sourceXml ?? '-');
+  if (x.kind === 'luminance') return 'lum' + (x.brightness ?? 0);
+  return x.kind + (x.sourceXml ?? '');
+}
+function first(list: readonly Effect[]): Effect | undefined { return list[0]; }
+export function main(): string {
+  const list: Effect[] = [{ kind: 'artistic', name: 'blur', radius: 3, unhandled: ['x'] },
+    { kind: 'standard', name: 'a', amount: 5, sourceXml: '<x/>' }, { kind: 'grayscale', sourceXml: '<g/>' }, { kind: 'luminance' }];
+  return list.map(e => describe(e)).join('|') + '|' + describe(first(list)) + '|' + describe(first([]));
+}
+`, ["main"]);
+});
+
+// A narrowing predicate gives the anonymous member type (\`find(e => e.kind === 'alpha')\`): it is
+// a value of the union's record, for plain members and for distributed intersections alike.
+test("narrowed members of discriminated unions keep the union's record and match JavaScript", async t => {
+  await compareStrings(t, `
+type Plain = { kind: 'grayscale' } | { kind: 'alpha'; amount: number };
+type Tagged = ({ kind: 'grayscale' } | { kind: 'alpha'; amount: number }) & { sourceXml?: string };
+function plainAmount(list: Plain[] | undefined): number {
+  const found = list?.find(e => e.kind === 'alpha');
+  return found ? found.amount : -1;
+}
+function taggedAmount(list: readonly Tagged[]): string {
+  const found = list.find(e => e.kind === 'alpha');
+  return found ? found.amount + (found.sourceXml ?? '-') : 'none';
+}
+export function main(): string {
+  const plain: Plain[] = [{ kind: 'grayscale' }, { kind: 'alpha', amount: 0.25 }];
+  const tagged: Tagged[] = [{ kind: 'grayscale', sourceXml: '<g/>' }, { kind: 'alpha', amount: 0.5, sourceXml: '<a/>' }];
+  return plainAmount(plain) + ' ' + plainAmount(undefined) + ' ' + plainAmount([{ kind: 'grayscale' }]) + ' '
+    + taggedAmount(tagged) + ' ' + taggedAmount([{ kind: 'alpha', amount: 1 }]) + ' ' + taggedAmount([]);
+}
+`, ["main"]);
+});

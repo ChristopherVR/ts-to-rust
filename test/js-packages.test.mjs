@@ -6475,3 +6475,55 @@ test('JS package initialization evaluates deterministic Date constants and rejec
     assert.notEqual(result.status, 0, `${label} should fail closed at compile time`);
   }
 });
+
+// xmldom's DOMParser: `options.onError || options.errorHandler`, where no caller passes the
+// deprecated `errorHandler`, so that option field only ever holds `undefined` and the fallback
+// keeps the optional handler as it is. LiveNodeList's getter-only `length` overrides the
+// NodeList data property: in strict code an assignment through the subclass throws.
+test('fallbacks to unset option fields and getter-only accessor overrides match JavaScript', async t => {
+  await matchesNode(t, [{ parsing: {
+    'package.json': JSON.stringify({ name: 'parsing', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': [
+      'export declare class Parser {',
+      '\tconstructor(options?: { onError?: (message: string) => void; strictLists?: boolean });',
+      '\tparse(text: string): number;',
+      '}',
+      'export declare function lists(): string;',
+    ].join('\n'),
+    'index.js': [
+      "'use strict';",
+      'function Parser(options) {',
+      '\toptions = options || {};',
+      '\tthis.onError = options.onError || options.errorHandler;',
+      '\tthis.strictLists = !!options.strictLists;',
+      '}',
+      'Parser.prototype.parse = function (text) {',
+      "\tif (text.indexOf('<') !== 0 && this.onError) this.onError('not markup: ' + text);",
+      '\treturn text.length;',
+      '};',
+      'function List() {}',
+      'List.prototype = { length: 0, size: function () { return this.length; } };',
+      'function Live(source) { this.source = source; }',
+      'Live.prototype = Object.create(List.prototype);',
+      "Object.defineProperty(Live.prototype, 'length', { get: function () { return this.source.length * 2; } });",
+      'function lists() {',
+      '\tvar plain = new List();',
+      '\tplain.length = 3;',
+      "\tvar live = new Live('abc');",
+      "\tvar out = plain.size() + ',' + live.size();",
+      "\ttry { live.length = 1; out += ',set'; } catch (error) { out += ',' + (error instanceof TypeError); }",
+      "\treturn out + ',' + live.length;",
+      '}',
+      'exports.Parser = Parser;',
+      'exports.lists = lists;',
+    ].join('\n'),
+  } }], [
+    "import { Parser, lists } from 'parsing';",
+    'export function main(): string {',
+    '\tconst seen: string[] = [];',
+    '\tconst quiet = new Parser();',
+    '\tconst loud = new Parser({ onError: message => { seen.push(message); } });',
+    "\treturn quiet.parse('x') + ',' + loud.parse('y') + ',' + loud.parse('<a/>') + ',' + seen.join(';') + ',' + lists();",
+    '}',
+  ].join('\n') + '\n', ['--compile-package', 'parsing']);
+});
