@@ -1,6 +1,7 @@
 // Classes the lowering needs written another way first: decorated classes (src/decorators.mjs),
 // `accessor` fields, classes made by mixin functions or replaced by class decorators
-// (src/mixins.mjs), and classes declared in functions (src/local-classes.mjs). The compiler edits
+// (src/mixins.mjs), classes declared in functions (src/local-classes.mjs), and classes extending
+// Map or Set (src/builtin-subclasses.mjs). The compiler edits
 // the sources, builds the program again from the edited text (TypeScript checks it), and
 // compiles that program; diagnostics point at the source as written. Modules still load at
 // compile time from the source as written (src/const-eval.mjs), so decorators run there.
@@ -9,6 +10,7 @@ import ts from 'typescript';
 import { setEvaluatedTexts } from './const-eval.mjs';
 import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
+import { hasBuiltinSubclasses, lowerBuiltinSubclasses } from './builtin-subclasses.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits, blank } from './source-edits.mjs';
 import { afterImports, createImporter } from './rewrite-imports.mjs';
@@ -352,7 +354,8 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
       ts.forEachChild(node, visit);
     })(file);
   }
-  if (!found.decorators && !found.mixins && !receivers.size) return undefined;
+  const builtins = [...files].some(file => hasBuiltinSubclasses(file.text));
+  if (!found.decorators && !found.mixins && !receivers.size && !builtins) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -370,6 +373,13 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     generatedNames.add(name);
     return name;
   };
+  // Classes extending Map or Set extend a generated class instead; the rest of the rewrite sees
+  // ordinary classes.
+  if (builtins && lowerBuiltinSubclasses({ program, checker, files, fail, edits, fresh })) {
+    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+  }
   const replaced = new Set();
   const wrapped = new Set();
   for (const literal of receivers) {

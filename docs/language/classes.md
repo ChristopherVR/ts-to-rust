@@ -21,10 +21,10 @@ A lock is held only while a field is read, written or changed in place: argument
 - Abstract classes and methods; abstract `readonly` properties (an abstract getter: each concrete subclass implements it with `get`; a subclass field of that name fails).
 - `extends` with `super(...)`, `super.method()`, and `super.x` / `super.x = v` of a base class's accessor (called on this object without dispatch, as JavaScript looks it up from the base prototype).
 - Generic classes and generic methods (see [Generic classes](#generic-classes)).
-- Classes extending `Array<T>` (see [Classes extending Array](#classes-extending-array)).
+- Classes extending `Array<T>` (see [Classes extending Array](#classes-extending-array)), `Map<K, V>` and `Set<T>` (see [Classes extending Map and Set](#classes-extending-map-and-set)).
 - Module constants holding objects (`const registry = new Registry()`).
 - Class expressions held by a module-level `const` (`const Point = class { ... }`), or a `let` that no code assigns again: the class is named by the binding, and can be extended and tested with `instanceof`.
-- Classes declared in functions that capture nothing from the function (see [Classes in functions](#classes-in-functions)).
+- Classes declared in functions, including ones using the function's variables and ones returned or kept as values (see [Classes in functions](#classes-in-functions)).
 - Decorators, both TC39 standard decorators and `experimentalDecorators` (see [Decorators](#decorators)), and `accessor` fields (see [Accessor fields](#accessor-fields)).
 - Mixins: functions returning a class expression that extends their parameter (see [Mixins](#mixins)).
 - Overriding with dynamic dispatch through base-typed handles (closed-world: a dispatcher function tests the object's class, deepest override first).
@@ -83,6 +83,18 @@ Consecutive statements that write fields of one local object (`this.words++; thi
 - `list instanceof AttrList` and `list instanceof Array` are true.
 
 `map`, `filter`, `slice` and the other methods making a new array create it with the class's constructor in JavaScript (`Symbol.species`). Here their results are plain arrays: exact when that construction cannot be observed (TypeScript types the results as plain arrays, and `instanceof AttrList` of one fails at conversion since it requires an object of a compiled class). A subclass can explicitly request plain results with `static get [Symbol.species]() { return Array; }`. In that case, methods like `map`, `filter`, `slice` and `splice` skip the subclass constructor and its field initializers. Other species getters are unsupported. With the inherited species, an explicit constructor or an effectful field initializer prevents using the result of these methods. Copy the elements first with `[...list].map(...)`. Also failing at conversion: index signatures in such a class, arguments to `new AttrList(...)` without a constructor of its own, `super(...)` with arguments, a class extending it, generic classes extending Array, and passing a list where an array is expected (copy it with `[...list]`).
+
+## Classes extending Map and Set
+
+`class Registry extends Map<string, Entry[]>` and `class Tags extends Set<string>` add fields, methods, accessors and a constructor to a Map or Set. The compiler writes the built-in as a class of its own next to the subclass, which the subclass extends instead, so instances are class objects (shared, compared by identity) and overriding, `super.set(...)`, dispatch, `instanceof` and further subclasses work as for any hierarchy:
+
+- `size`, `get`, `set` (returning the instance), `has`, `delete`, `clear`, `add`, `forEach` (whose third argument is the instance), `keys`, `values`, `entries`, `for...of`, spread, `Array.from` and `new Map(registry)` behave as the built-in's: insertion order, SameValueZero keys (`NaN` is one key, `-0` is stored as `0`), and a deleted and re-added key moves to the end. `String(registry)` is `"[object Map]"` unless the class defines `toString`.
+- Iteration is live, as in JavaScript: a `for...of`, an iterator from `keys()`, `values()` or `entries()`, and `forEach` see entries added while they run and skip entries deleted before they reach them, even through `clear()`. Overriding `entries` or `values` does not change what `for...of` iterates, as the built-in's `[Symbol.iterator]` is its own function.
+- `new Registry(entries)` and `super(entries)` take an array of entries, `null` or `undefined`; another iterable is first spread into an array. JavaScript's constructor adds the entries with `this.set` (`this.add` for a Set): when a class overrides it, `new Tags(['A'])` calls the override, which works when no class of its chain has a constructor or an instance field (the override would run before they are initialized in JavaScript).
+- `x instanceof Map` (or `Set`) is true for an instance; the operand's type must tell whether it may be one.
+- A module constant holding an instance (`const registry = new Registry()`) holds its entries as they are once the modules have loaded (see [Objects made while the modules load](#objects-made-while-the-modules-load)).
+
+The instances are not built-in Maps or Sets themselves, so these fail at conversion: passing one where a `Map`, `ReadonlyMap`, `Set` or `ReadonlySet` type is expected (copy it with `new Map(registry)`), other built-in members (`forEach`'s `thisArg`, the ES2025 Set methods, `Map.groupBy` through the subclass), generic subclasses and type arguments naming types declared in a function, `super(entries)` in a constructor of a hierarchy that overrides `set` or `add`, construction through an override when a class of the chain has a constructor or an instance field, and `instanceof Map` of an `unknown` or `object` value while such a class exists. Subclassing `WeakMap`, `WeakSet`, `Promise` and other built-ins still fails.
 
 ## Objects made while the modules load
 
@@ -190,7 +202,36 @@ For a `static accessor` field, TypeScript keeps the backing value on the declari
 
 In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 
-Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, field initializers, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. An instance field that reads a capture and subsequent initialized fields need identifier names. Their initializers run in order before the constructor body, after `super()` in a subclass. A constructor local that would shadow a name there fails at conversion. Local classes cannot be generic or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+Captured variables must be declared before the class and hold primitives or class instances. Constructors, field initializers, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. An instance field that reads a capture and subsequent initialized fields need identifier names. Their initializers run in order before the constructor body, after `super()` in a subclass. A constructor local that would shadow a name there fails at conversion. Local classes cannot be generic. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+
+A `let` variable or a parameter the class uses may change after the class is declared, by the function, its closures or the class's own methods: as in JavaScript, they all share the variable, so each sees the others' changes.
+
+```ts
+function sequence(start: number) {
+  class Step { next(): number { return start++; } }
+  start += 100;
+  return Step;
+}
+```
+
+Such a variable is held in a cell (an object of a generated class) shared by everything that uses it. It can be assigned with `=`, an operator assignment (`+=`, `??=`, ...) or `++`/`--`; assigning it by destructuring or as a `for...of` variable fails at conversion, as does a loop variable declared in a `for` statement's head (each iteration has its own) or a `let` declared without an initializer.
+
+### Classes as values
+
+A class in a function can be a value: returned (`return Dog`, `return class { ... }`, `(...) => class { ... }`), kept in a variable, put in an object literal (`return { Item }`) and compared (`===`, `!==`). Each run of the declaration makes a new class, so the value is the environment of that run: `new Made(...)` makes an object of the class that run made, `x instanceof Made` is true only for its objects (and its subclasses'), `Made.count` and `Made.next()` use that run's static state, and `kennel('!') === kennel('!')` is `false`, as in JavaScript:
+
+```ts
+function kennel(suffix: string) {
+  return class extends Animal {
+    speak(): string { return `${this.name}${suffix} barks`; }
+  };
+}
+const Loud = kennel('!');
+const rex = new Loud('rex');
+rex instanceof Loud; // true; false for kennel('?')
+```
+
+A value of such a class can only be constructed, tested with `instanceof` (both operands a variable, `this` or a property of them), read for its static members, kept, returned, put in an object literal or compared, in the module declaring it. Passing it as an argument (for a parameter of a constructor type such as `new () => T`), reading other properties (`name`), `typeof`, converting it to a string, and using it in another module or inside a class in a function fail at conversion.
 
 ### Decorators on local classes
 
@@ -329,4 +370,4 @@ Cost: a hierarchy that cannot be part of a cycle has none. For a cyclic one, the
 
 ## Not supported
 
-Class expressions other than one a module-level binding holds, a mixin returns or a function declares as above, the decorator, mixin and class-in-function cases listed above, `extends` of other values, subclassing built-ins other than `Error` and `Array`, index signatures other than the one numeric signature above, computed member names and other computed member access, abstract static accessors, `declare` fields, overloads, methods used as values, `this` in static methods, `super.field` (a field is the object's own property: `undefined` in JavaScript) and `super.method` as a value, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.
+Class expressions other than one a module-level binding holds, a mixin returns or a function declares as above, the decorator, mixin and class-in-function cases listed above, `extends` of other values, subclassing built-ins other than `Error`, `Array`, `Map` and `Set`, index signatures other than the one numeric signature above, computed member names and other computed member access, abstract static accessors, `declare` fields, overloads, methods used as values, `this` in static methods, `super.field` (a field is the object's own property: `undefined` in JavaScript) and `super.method` as a value, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.

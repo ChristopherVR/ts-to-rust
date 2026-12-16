@@ -57,6 +57,12 @@ Host APIs:
 - Built-in RangeErrors are catchable errors in programs with async code (rejections that
   `.catch`, `.then` and `Promise.allSettled` observe), not only in programs with a `try`
   statement.
+- Classes can extend `Map` and `Set`: overriding, `super` calls, live iteration while entries
+  change, construction through an overridden `set`/`add`, `instanceof Map` and module constants
+  holding instances behave as in Node.js.
+- Classes in functions can be returned and kept as values (`return class { ... }`; each run of
+  the declaration is a distinct class for `new`, `instanceof` and static members) and can use
+  variables that change after they are declared.
 
 ## 0.1.0
 

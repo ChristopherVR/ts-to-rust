@@ -88,6 +88,27 @@ function pureArgument(node, checker) {
 }
 
 export function lowerMixins({ program, checker, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements, instanceHooks }) {
+  // Whether a function is used as a decorator (`@f` or `@f(...)`) anywhere.
+  let decorators;
+  const decorates = symbol => {
+    if (!decorators) {
+      decorators = new Set();
+      for (const file of files) {
+        if (!file.text.includes('@')) continue;
+        (function visit(node) {
+          if (ts.isDecorator(node)) {
+            let callee = stripParens(node.expression);
+            if (ts.isCallExpression(callee)) callee = stripParens(callee.expression);
+            let target = ts.isIdentifier(callee) ? checker.getSymbolAtLocation(callee) : undefined;
+            if (target && target.flags & ts.SymbolFlags.Alias) target = checker.getAliasedSymbol(target);
+            if (target) decorators.add(target);
+          }
+          ts.forEachChild(node, visit);
+        })(file);
+      }
+    }
+    return decorators.has(symbol);
+  };
   // ---- Mixin functions: module-level functions returning a class expression extending a parameter.
   const mixins = new Map();
   const factories = new Map();
@@ -123,6 +144,8 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       const classNode = mixinClass(fn);
       const heritage = classNode?.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
       if (classNode && !classNode.heritageClauses && fn.parameters[0]) {
+        // Otherwise it is a class in a function (src/local-classes.mjs), which may be its result.
+        if (!decorates(checker.getSymbolAtLocation(nameNode))) continue;
         // `return class { ... }`: only a class decorator replacing the class with it is lowered.
         mixins.set(checker.getSymbolAtLocation(nameNode), { fn, statement, name: nameNode.text, classNode, baseIndex: 0, file, plain: true });
         continue;

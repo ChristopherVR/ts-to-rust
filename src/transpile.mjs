@@ -13,6 +13,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { rewriteClasses } from './class-rewrite.mjs';
+import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
@@ -21,7 +22,7 @@ import { createAliases } from './aliases.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 
 const K = ts.SyntaxKind;
-const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic or used as values. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
+const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
@@ -10386,7 +10387,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
         && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return true;
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) {
-      if (sharedCollectionOf(local.type)) return false;
+      // A class object's fields change behind its shared handle, not the local holding it.
+      if (sharedCollectionOf(local.type) || classOf(local.type) && ts.isPropertyAccessExpression(parent)) return false;
       let access = parent;
       while (ts.isParenthesizedExpression(access.parent) || ts.isNonNullExpression(access.parent)) access = access.parent;
       const grand = access.parent;
@@ -16761,7 +16763,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isIdentifier(target) && builtin(target)) {
       if (target.text !== 'Error') {
-        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error can be extended)`);
+        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map and Set can be extended)`);
       }
       info.base = errorClass();
       return;
@@ -21065,7 +21067,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fields = [];
     for (const owner of chain) {
       if (owner.index) return undefined;
+      // The class a class extending Map or Set extends instead (src/builtin-subclasses.mjs).
+      const builtin = builtinFieldValues(owner.tsName, value);
       for (const field of owner.fields) {
+        if (builtin && Object.hasOwn(builtin, field.key)) {
+          // Its private Maps are rebuilt from their entries, as a static field's are.
+          const saved = staticCollections;
+          staticCollections = true;
+          let item;
+          try {
+            item = materialize(builtin[field.key], field.type, node, depth + 1);
+          } finally {
+            staticCollections = saved;
+          }
+          if (!item) return undefined;
+          fields.push(item);
+          continue;
+        }
         if (field.key.startsWith('#') || symbolNames.has(field.key)) return undefined;
         const item = field === owner.items
           ? materialize(Array.from(value), field.type, node, depth + 1)
