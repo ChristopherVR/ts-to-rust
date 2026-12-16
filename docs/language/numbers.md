@@ -38,6 +38,28 @@ Rounding is exact: the digits come from the double's exact decimal expansion, an
 
 Out-of-range digits or a radix outside 2 through 36 raise a catchable `RangeError`. With a non-finite receiver, `toPrecision` and `toExponential` return its text before checking the digit range. `toFixed` and `toString` still check their arguments.
 
+## Locale formatting
+
+`n.toLocaleString(locales, options)`, `new Intl.NumberFormat(locales, options).format(n)` (also without `new`, or on a `const` bound to the formatter) and `new Intl.PluralRules(locales, options).select(n)` take locales and options as [`Date` locale formatting](dates.md#locale-formatting) does: a literal locale, a list of them, or expressions whose type is a finite union of literals, with a guaranteed available locale; options as an object literal or a record whose values are literals or finite unions; no locale for the [`en-US` default locale](dates.md#the-default-locale). Every combination is resolved at conversion by the compiler's ICU into a format the program carries; an invalid choice made at run time throws Node.js's catchable `RangeError` or `TypeError`, and an invalid literal fails at conversion.
+
+```ts
+const price = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+
+export function label(amount: number, compact: boolean): string {
+  return compact ? amount.toLocaleString('en', { notation: 'compact' }) : price.format(amount); // "1.2K", "1.234,50 €"
+}
+```
+
+Supported options: `style` (`decimal`, `percent`, `currency` with `currency`, `currencyDisplay` and `currencySign`, `unit` with `unit` and `unitDisplay`), `notation` (`standard`, `compact` with `compactDisplay`), `minimumIntegerDigits`, `minimumFractionDigits`, `maximumFractionDigits`, `minimumSignificantDigits`, `maximumSignificantDigits`, `roundingPriority`, `roundingIncrement`, `roundingMode` (all nine modes), `trailingZeroDisplay`, `useGrouping` (`true`, `false`, `'always'`, `'auto'`, `'min2'`), `signDisplay` (all five), `numberingSystem` and locale extensions such as `-u-nu-deva`. `Intl.PluralRules` takes `type` (`cardinal`, `ordinal`) and the digit options. A property of `resolvedOptions()` read directly is a constant (see [`Intl.DateTimeFormat`](dates.md#intldatetimeformat)).
+
+The compiler asks ICU for the format's digits, separators and grouping (including the Indian 3;2 grouping and minimum grouping digits), its rounding settings, the text around the number for each sign, and for compact notation each magnitude's divisor and text. Where the text depends on the plural form (`1 kilometer`, `2 kilometers`, `1 Million`, `2 Millionen`), it also takes the locale's CLDR plural rules from a table in the compiler, chosen by agreeing with `Intl.PluralRules` on several hundred probes. It then checks a JavaScript copy of the run-time formatter against ICU on several hundred values (ties, limits, every magnitude, random values); any difference fails at conversion.
+
+Rounding is ICU's, which is not `toFixed`'s: ICU rounds the shortest decimal that round-trips the double, so `(1.005).toLocaleString('en', { maximumFractionDigits: 2 })` is `1.01` where `(1.005).toFixed(2)` is `1.00`. With a `roundingIncrement` other than 1 and 5 (2, 25, 50, ...) ICU first approximates the double with 15 to 17 digits, and compiled code does the same. Plural forms follow ICU's operands, including its truncation of the integer part to its last 18 digits (`1e21` takes the singular in French).
+
+`new Intl.RelativeTimeFormat(locales, options).format(value, unit)` works the same way, with `numeric` (`always`, `auto`), `style` and `numberingSystem`, and a unit that is a literal or a finite union of literals (`'day' | 'days' | 'week'`). The number is formatted as the locale's decimal format (rounded half to even, as ICU does there), and with `numeric: 'auto'` the locale's phrases replace offsets whose hundredfold rounds to -2, -1, 0, 1 or 2 (`yesterday`, `today`, `übermorgen`; `1.004` days is `tomorrow`, as in Node.js). A value that is not finite throws Node.js's `RangeError`. Arabic and other locales that spell out small counts (`خلال سنة واحدة`) fail at conversion.
+
+Fails at conversion: locales or option values of type `string`, `notation: 'scientific'` and `'engineering'`, formats whose output spells a number out (French and Italian compact long `mille`, Arabic `يوم` for one day), plural-dependent formats of locales whose rules the table lacks, `formatToParts`, `formatRange`, `formatRangeToParts`, `bigint` and string arguments, and formatters as values.
+
 ## Integer operators
 
 JavaScript integer operators `&`, `|`, `^`, `<<`, `>>`, `>>>` and `~`, plus their compound assignments, convert operands with ECMAScript ToInt32 (ToUint32 for the left side of `>>>`), mask shift counts to five bits and return a number. NaN, infinities, fractions, negative zero and values beyond 2^53 match JavaScript bit for bit.

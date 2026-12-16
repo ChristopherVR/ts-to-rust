@@ -1,0 +1,685 @@
+/// `Intl.NumberFormat` and `Number.prototype.toLocaleString` (docs/language/numbers.md#locale-formatting).
+/// Embedded in generated code that formats numbers for a locale.
+///
+/// The front end (src/intl.mjs) resolves each format with the compiler's ICU into a spec: the
+/// digits, separators and grouping, the rounding settings, the text around the number for each
+/// sign and plural form, and for compact notation each magnitude's divisor. This module formats
+/// a number with a spec exactly as src/intl.mjs's `formatModel` does, which the front end checked
+/// against ICU's own output. As ICU does, it rounds the shortest decimal that round-trips the
+/// double (`String(n)`'s digits), and for rounding increments other than 1 and 5 ICU's own
+/// approximation of the double.
+pub mod __tsr_host_intl {
+    #![allow(dead_code)]
+
+    use ::std::string::String;
+    use ::std::vec::Vec;
+
+    /// A decimal `digits * 10^exponent`, its digits (0 to 9) without leading zeros (none for zero).
+    #[derive(Clone)]
+    struct Decimal {
+        digits: Vec<u8>,
+        exponent: i32,
+    }
+
+    impl Decimal {
+        fn zero() -> Self {
+            Decimal {
+                digits: Vec::new(),
+                exponent: 0,
+            }
+        }
+
+        fn from_digits(mut digits: Vec<u8>, exponent: i32) -> Self {
+            let leading = digits.iter().take_while(|d| **d == 0).count();
+            digits.drain(..leading);
+            Decimal { digits, exponent }
+        }
+
+        fn is_zero(&self) -> bool {
+            self.digits.is_empty()
+        }
+
+        /// The power of ten of the leading digit (0 for zero).
+        fn magnitude(&self) -> i32 {
+            if self.is_zero() {
+                0
+            } else {
+                self.digits.len() as i32 - 1 + self.exponent
+            }
+        }
+
+        fn is_integer(&self) -> bool {
+            if self.exponent >= 0 {
+                return true;
+            }
+            let fraction = (-self.exponent) as usize;
+            fraction <= self.digits.len()
+                && self.digits[self.digits.len() - fraction..]
+                    .iter()
+                    .all(|d| *d == 0)
+                || self.is_zero()
+        }
+    }
+
+    /// The shortest decimal that round-trips the magnitude of `x`.
+    fn shortest(x: f64) -> Decimal {
+        if x == 0.0 {
+            return Decimal::zero();
+        }
+        let text = ::std::format!("{:e}", x.abs());
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+        let digits: Vec<u8> = mantissa
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|b| b - b'0')
+            .collect();
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        let count = digits.len() as i32;
+        Decimal::from_digits(digits, exponent - (count - 1))
+    }
+
+    const POWERS: [f64; 22] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21,
+    ];
+
+    /// ICU's `DecimalQuantity::_setToDoubleFast`: the approximate digits ICU keeps for a double.
+    fn approximate(x: f64) -> Decimal {
+        let mut n = x.abs();
+        let exponent = ((n.to_bits() >> 52) & 0x7ff) as i32 - 0x3ff;
+        if exponent <= 52 && n.fract() == 0.0 {
+            return decimal_of(n as u64, 0);
+        }
+        if exponent == -1023 || exponent == 1024 {
+            return shortest(x);
+        }
+        let fraction = (f64::from(52 - exponent) / ::std::f64::consts::LOG2_10) as i32;
+        let mut i = fraction;
+        if fraction >= 0 {
+            while i >= 22 {
+                n *= 1e22;
+                i -= 22;
+            }
+            n *= POWERS[i as usize];
+        } else {
+            while i <= -22 {
+                n /= 1e22;
+                i += 22;
+            }
+            n /= POWERS[(-i) as usize];
+        }
+        let result = (n + 0.5).floor() as i64;
+        if result == 0 {
+            Decimal::zero()
+        } else {
+            decimal_of(result.unsigned_abs(), -fraction)
+        }
+    }
+
+    fn decimal_of(value: u64, exponent: i32) -> Decimal {
+        let digits = value.to_string().bytes().map(|b| b - b'0').collect();
+        Decimal::from_digits(digits, exponent)
+    }
+
+    /// The rounding modes, in the order of the spec's codes.
+    const CEIL: u8 = 0;
+    const FLOOR: u8 = 1;
+    const EXPAND: u8 = 2;
+    const TRUNC: u8 = 3;
+    const HALF_CEIL: u8 = 4;
+    const HALF_FLOOR: u8 = 5;
+    const HALF_EXPAND: u8 = 6;
+    const HALF_TRUNC: u8 = 7;
+    const HALF_EVEN: u8 = 8;
+
+    /// Round `value` to a multiple of `increment * 10^m`.
+    fn round_at(value: &Decimal, m: i32, increment: u32, mode: u8, negative: bool) -> Decimal {
+        // The units of 10^m kept, and the discarded fraction of one unit (its digits).
+        let (units, rest): (Vec<u8>, Vec<u8>) = if value.exponent >= m {
+            let mut units = value.digits.clone();
+            units.resize(units.len() + (value.exponent - m) as usize, 0);
+            (units, Vec::new())
+        } else {
+            let dropped = (m - value.exponent) as usize;
+            if dropped >= value.digits.len() {
+                let mut rest = ::std::vec![0; dropped - value.digits.len()];
+                rest.extend_from_slice(&value.digits);
+                (Vec::new(), rest)
+            } else {
+                let split = value.digits.len() - dropped;
+                (
+                    value.digits[..split].to_vec(),
+                    value.digits[split..].to_vec(),
+                )
+            }
+        };
+        // Divide the units by the increment.
+        let mut quotient = Vec::with_capacity(units.len());
+        let mut remainder: u64 = 0;
+        for digit in &units {
+            let current = remainder * 10 + u64::from(*digit);
+            quotient.push((current / u64::from(increment)) as u8);
+            remainder = current % u64::from(increment);
+        }
+        let fraction = rest.iter().any(|d| *d != 0);
+        let mut up = false;
+        if remainder != 0 || fraction {
+            // Compare (remainder + 0.rest) / increment with one half.
+            let twice = 2 * remainder;
+            let increment = u64::from(increment);
+            let half = if !fraction {
+                twice.cmp(&increment)
+            } else if twice >= increment {
+                ::std::cmp::Ordering::Greater
+            } else if twice + 2 <= increment {
+                ::std::cmp::Ordering::Less
+            } else {
+                let exact = rest.first() == Some(&5) && rest[1..].iter().all(|d| *d == 0);
+                if exact {
+                    ::std::cmp::Ordering::Equal
+                } else if rest.first().is_some_and(|d| *d >= 5) {
+                    ::std::cmp::Ordering::Greater
+                } else {
+                    ::std::cmp::Ordering::Less
+                }
+            };
+            let odd = quotient.last().is_some_and(|d| d % 2 == 1);
+            use ::std::cmp::Ordering::{Equal, Greater};
+            up = match mode {
+                CEIL => !negative,
+                FLOOR => negative,
+                EXPAND => true,
+                TRUNC => false,
+                HALF_CEIL => half == Greater || half == Equal && !negative,
+                HALF_FLOOR => half == Greater || half == Equal && negative,
+                HALF_EXPAND => half != ::std::cmp::Ordering::Less,
+                HALF_TRUNC => half == Greater,
+                HALF_EVEN => half == Greater || half == Equal && odd,
+                _ => false,
+            };
+        }
+        if up {
+            let mut carry = true;
+            for digit in quotient.iter_mut().rev() {
+                if *digit == 9 {
+                    *digit = 0;
+                } else {
+                    *digit += 1;
+                    carry = false;
+                    break;
+                }
+            }
+            if carry {
+                quotient.insert(0, 1);
+            }
+        }
+        // Multiply back by the increment.
+        let mut product = Vec::with_capacity(quotient.len() + 4);
+        let mut carry: u64 = 0;
+        for digit in quotient.iter().rev() {
+            let current = u64::from(*digit) * u64::from(increment) + carry;
+            product.push((current % 10) as u8);
+            carry = current / 10;
+        }
+        while carry > 0 {
+            product.push((carry % 10) as u8);
+            carry /= 10;
+        }
+        product.reverse();
+        Decimal::from_digits(product, m)
+    }
+
+    struct Rounding {
+        kind: u8,
+        min_int: usize,
+        min_frac: i32,
+        max_frac: i32,
+        min_sig: i32,
+        max_sig: i32,
+        increment: u32,
+        mode: u8,
+        strip: bool,
+    }
+
+    /// ICU's `RoundingImpl::apply`: the rounded value and the fraction digits it shows at least.
+    fn apply_rounding(value: &Decimal, r: &Rounding, negative: bool) -> (Decimal, i32) {
+        let zero = value.is_zero();
+        let (result, min_fraction) = match r.kind {
+            b'f' => (
+                round_at(value, -r.max_frac, r.increment, r.mode, negative),
+                r.min_frac,
+            ),
+            b's' => {
+                let result = if zero {
+                    value.clone()
+                } else {
+                    round_at(
+                        value,
+                        value.magnitude() - r.max_sig + 1,
+                        1,
+                        r.mode,
+                        negative,
+                    )
+                };
+                let shown = (-(result.magnitude() - r.min_sig + 1)).max(0);
+                (result, shown)
+            }
+            kind => {
+                let fraction_mag = -r.max_frac;
+                let mut significant_mag = value.magnitude() - r.max_sig + 1;
+                let relaxed = kind == b'm';
+                let rounding_mag = if relaxed {
+                    fraction_mag.min(significant_mag)
+                } else {
+                    fraction_mag.max(significant_mag)
+                };
+                let mut result = value.clone();
+                if !zero {
+                    let upper = value.magnitude();
+                    result = round_at(value, rounding_mag, 1, r.mode, negative);
+                    if !result.is_zero()
+                        && result.magnitude() != upper
+                        && fraction_mag == significant_mag
+                    {
+                        significant_mag += 1;
+                    }
+                }
+                let fraction_display = -r.min_frac;
+                let significant_display = result.magnitude() - r.min_sig + 1;
+                let display = if relaxed == (significant_mag <= fraction_mag) {
+                    significant_display
+                } else {
+                    fraction_display
+                };
+                (result, (-display).max(0))
+            }
+        };
+        let min_fraction = if r.strip && result.is_integer() {
+            0
+        } else {
+            min_fraction
+        };
+        (result, min_fraction)
+    }
+
+    /// The integer and fraction digits shown for a rounded value (ASCII digits).
+    fn displayed(value: &Decimal, min_fraction: i32, min_int: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut digits = value.digits.clone();
+        let mut exponent = if value.is_zero() { 0 } else { value.exponent };
+        while exponent < 0 && digits.len() > 1 && digits.last() == Some(&0) {
+            digits.pop();
+            exponent += 1;
+        }
+        if digits.is_empty() {
+            digits.push(0);
+        }
+        let (mut int, mut frac) = if exponent >= 0 {
+            let mut int = digits;
+            int.resize(int.len() + exponent as usize, 0);
+            (int, Vec::new())
+        } else {
+            let fraction = (-exponent) as usize;
+            let mut padded = ::std::vec![0; (fraction + 1).saturating_sub(digits.len())];
+            padded.extend_from_slice(&digits);
+            let split = padded.len() - fraction;
+            (padded[..split].to_vec(), padded[split..].to_vec())
+        };
+        let leading = int
+            .iter()
+            .take_while(|d| **d == 0)
+            .count()
+            .min(int.len() - 1);
+        int.drain(..leading);
+        while frac.len() < min_fraction.max(0) as usize {
+            frac.push(0);
+        }
+        while int.len() < min_int {
+            int.insert(0, 0);
+        }
+        let ascii = |list: Vec<u8>| list.into_iter().map(|d| d + b'0').collect();
+        (ascii(int), ascii(frac))
+    }
+
+    // --- Plural rules -------------------------------------------------------------------------
+
+    struct Operands {
+        n: f64,
+        i: f64,
+        v: f64,
+        w: f64,
+        f: f64,
+        t: f64,
+        e: f64,
+    }
+
+    fn parse_number(text: &str) -> f64 {
+        text.parse().unwrap_or(0.0)
+    }
+
+    fn operands(int: &[u8], frac: &[u8], e: i32) -> Operands {
+        let mut int = String::from_utf8_lossy(int).into_owned();
+        let mut frac = String::from_utf8_lossy(frac).into_owned();
+        if e > 0 {
+            let mut moved = frac.clone();
+            while moved.len() < e as usize {
+                moved.push('0');
+            }
+            int.push_str(&moved[..e as usize]);
+            let trimmed = int.trim_start_matches('0');
+            int = if trimmed.is_empty() {
+                String::from("0")
+            } else {
+                String::from(trimmed)
+            };
+            frac = String::from(&moved[e as usize..]);
+        }
+        let trimmed = frac.trim_end_matches('0');
+        let fraction = |digits: &str| {
+            let head = &digits[..digits.len().min(19)];
+            if head.is_empty() {
+                0.0
+            } else {
+                parse_number(head)
+            }
+        };
+        let whole = if frac.is_empty() {
+            ::std::format!("{int}.0")
+        } else {
+            ::std::format!("{int}.{frac}")
+        };
+        Operands {
+            n: parse_number(&whole),
+            i: parse_number(&int[int.len().saturating_sub(18)..]),
+            v: frac.len() as f64,
+            w: trimmed.len() as f64,
+            f: fraction(&frac),
+            t: fraction(trimmed),
+            e: f64::from(e),
+        }
+    }
+
+    /// The category of the first rule (`one: i = 1 and v = 0; ...`) the operands satisfy.
+    fn select<'a>(rules: &'a str, operands: &Operands) -> &'a str {
+        for rule in rules.split(';') {
+            let Some((category, condition)) = rule.split_once(':') else {
+                continue;
+            };
+            let satisfied = condition.split(" or ").any(|and| {
+                and.split(" and ").all(|relation| {
+                    let relation = relation.trim();
+                    let (left, negate, ranges) =
+                        if let Some((left, right)) = relation.split_once("!=") {
+                            (left, true, right)
+                        } else if let Some((left, right)) = relation.split_once('=') {
+                            (left, false, right)
+                        } else {
+                            return false;
+                        };
+                    let (operand, modulus) = match left.split_once('%') {
+                        Some((operand, modulus)) => {
+                            (operand.trim(), Some(parse_number(modulus.trim())))
+                        }
+                        None => (left.trim(), None),
+                    };
+                    let mut value = match operand {
+                        "n" => operands.n,
+                        "i" => operands.i,
+                        "v" => operands.v,
+                        "w" => operands.w,
+                        "f" => operands.f,
+                        "t" => operands.t,
+                        _ => operands.e,
+                    };
+                    let mut inside = value == value.floor();
+                    if let Some(modulus) = modulus {
+                        value %= modulus;
+                    }
+                    inside = inside
+                        && ranges.split(',').any(|range| {
+                            let (low, high) = range.split_once("..").unwrap_or((range, range));
+                            value >= parse_number(low.trim()) && value <= parse_number(high.trim())
+                        });
+                    inside != negate
+                })
+            });
+            if satisfied {
+                return category.trim();
+            }
+        }
+        "other"
+    }
+
+    /// `Intl.PluralRules.prototype.select` with a spec: the rules, then the digit settings.
+    pub fn plural_select(value: f64, spec: &[u16]) -> Vec<u16> {
+        let text = String::from_utf16_lossy(spec);
+        let fields: Vec<&str> = text.split('\u{1}').collect();
+        let rules = fields.get(1).copied().unwrap_or_default();
+        let rounding = parse_rounding(fields.get(2).copied().unwrap_or_default());
+        if !value.is_finite() {
+            return "other".encode_utf16().collect();
+        }
+        let negative = value < 0.0;
+        let source = if rounding.kind == b'f' && rounding.increment != 1 && rounding.increment != 5
+        {
+            approximate(value)
+        } else {
+            shortest(value)
+        };
+        let (rounded, min_fraction) = apply_rounding(&source, &rounding, negative);
+        let (int, frac) = displayed(&rounded, min_fraction, rounding.min_int);
+        select(rules, &operands(&int, &frac, 0))
+            .encode_utf16()
+            .collect()
+    }
+
+    // --- Formatting ---------------------------------------------------------------------------
+
+    fn parse_rounding(field: &str) -> Rounding {
+        let items: Vec<&str> = field.split('\u{2}').collect();
+        let number = |index: usize| {
+            items
+                .get(index)
+                .and_then(|item| item.parse::<i32>().ok())
+                .unwrap_or(0)
+        };
+        Rounding {
+            kind: items
+                .first()
+                .and_then(|item| item.bytes().next())
+                .unwrap_or(b'f'),
+            min_int: number(1).max(1) as usize,
+            min_frac: number(2),
+            max_frac: number(3),
+            min_sig: number(4),
+            max_sig: number(5),
+            increment: number(6).max(1) as u32,
+            mode: number(7) as u8,
+            strip: number(8) == 1,
+        }
+    }
+
+    struct Magnitude<'a> {
+        divisor: i32,
+        affixes: Vec<(&'a str, &'a str, &'a str)>,
+    }
+
+    /// `Intl.RelativeTimeFormat.prototype.format` of a finite value for one unit: the phrases of
+    /// `numeric: 'auto'` (each offset and its text, separated by U+0005), then a number spec.
+    pub fn relative_format(value: f64, spec: &[u16]) -> Vec<u16> {
+        let mut sections: Vec<&[u16]> = spec.split(|unit| *unit == 5).collect();
+        let number = sections.pop().unwrap_or_default();
+        // ICU's test: the hundredfold, rounded half away from zero, within (-2.1, 2.1).
+        if value > -2.1 && value < 2.1 {
+            let hundred = value * 100.0;
+            let rounded = hundred.signum().mul_add(0.5, hundred) as i32;
+            if rounded % 100 == 0 {
+                let offset = ::std::format!("{}", rounded / 100);
+                for pair in sections.chunks(2) {
+                    if let [key, text] = pair
+                        && String::from_utf16_lossy(key) == offset
+                    {
+                        return text.to_vec();
+                    }
+                }
+            }
+        }
+        number_format(value, number)
+    }
+
+    /// Format `value` with a spec from src/intl.mjs's `serialize`.
+    pub fn number_format(value: f64, spec: &[u16]) -> Vec<u16> {
+        let text = String::from_utf16_lossy(spec);
+        let fields: Vec<&str> = text.split('\u{1}').collect();
+        let field = |index: usize| fields.get(index).copied().unwrap_or_default();
+        if value.is_nan() {
+            return field(7).encode_utf16().collect();
+        }
+        if value.is_infinite() {
+            return field(if value > 0.0 { 8 } else { 9 })
+                .encode_utf16()
+                .collect();
+        }
+        let digits: Vec<&str> = field(1).split('\u{2}').collect();
+        let decimal = field(2);
+        let group = field(3);
+        let grouping: Vec<usize> = field(4)
+            .split('\u{2}')
+            .map(|item| item.parse().unwrap_or(0))
+            .collect();
+        let (primary, secondary, min_grouping) = (
+            grouping.first().copied().unwrap_or(3).max(1),
+            grouping.get(1).copied().unwrap_or(3).max(1),
+            grouping.get(2).copied().unwrap_or(0),
+        );
+        let rounding = parse_rounding(field(5));
+        let shift: i32 = field(6).parse().unwrap_or(0);
+        let zero_forms: Vec<&str> = field(10).split('\u{2}').collect();
+        let rules = field(11);
+        let compact = field(12) == "1";
+        let magnitudes: Vec<Magnitude> = fields
+            .get(13..)
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| {
+                let mut items = entry.split('\u{2}');
+                let divisor = items.next().and_then(|item| item.parse().ok()).unwrap_or(0);
+                let affixes = items
+                    .map(|item| {
+                        let mut parts = item.split('\u{3}');
+                        let key = parts.next().unwrap_or_default();
+                        let prefix = parts.next().unwrap_or_default();
+                        let suffix = parts.next().unwrap_or_default();
+                        (key, prefix, suffix)
+                    })
+                    .collect();
+                Magnitude { divisor, affixes }
+            })
+            .collect();
+        let divisor_for = |mag: i32| {
+            let index = mag.clamp(0, magnitudes.len().saturating_sub(1) as i32) as usize;
+            magnitudes.get(index).map_or(0, |m| m.divisor)
+        };
+
+        let negative = value.is_sign_negative();
+        let approximate_input =
+            rounding.kind == b'f' && rounding.increment != 1 && rounding.increment != 5;
+        let mut source = if approximate_input {
+            approximate(value)
+        } else {
+            shortest(value)
+        };
+        source.exponent += shift;
+        let mut divisor = 0;
+        let (rounded, min_fraction) = if compact && !source.is_zero() {
+            let mag = source.magnitude();
+            divisor = divisor_for(mag);
+            let scaled = Decimal {
+                digits: source.digits.clone(),
+                exponent: source.exponent - divisor,
+            };
+            let mut result = apply_rounding(&scaled, &rounding, negative);
+            if !result.0.is_zero() && result.0.magnitude() != mag - divisor {
+                let next = divisor_for(mag + 1);
+                if next != divisor {
+                    let rescaled = Decimal {
+                        digits: result.0.digits.clone(),
+                        exponent: result.0.exponent - (next - divisor),
+                    };
+                    result = apply_rounding(&rescaled, &rounding, negative);
+                    divisor = next;
+                }
+            }
+            result
+        } else {
+            apply_rounding(&source, &rounding, negative)
+        };
+        let zero = rounded.is_zero();
+        let pattern = if zero {
+            0
+        } else {
+            (rounded.magnitude() + divisor).max(0)
+        };
+        let (int, frac) = displayed(&rounded, min_fraction, rounding.min_int);
+
+        // The digits, grouped, in the numbering system.
+        let mut number: Vec<u16> = Vec::new();
+        let glyph = |out: &mut Vec<u16>, digit: u8| {
+            out.extend(
+                digits
+                    .get(usize::from(digit - b'0'))
+                    .copied()
+                    .unwrap_or_default()
+                    .encode_utf16(),
+            );
+        };
+        let grouped = min_grouping > 0 && int.len() >= primary + min_grouping;
+        for (index, digit) in int.iter().enumerate() {
+            let left = int.len() - index;
+            if grouped
+                && index > 0
+                && (left == primary || left > primary && (left - primary) % secondary == 0)
+            {
+                number.extend(group.encode_utf16());
+            }
+            glyph(&mut number, *digit);
+        }
+        if !frac.is_empty() {
+            number.extend(decimal.encode_utf16());
+            for digit in &frac {
+                glyph(&mut number, *digit);
+            }
+        }
+
+        let (prefix, suffix) = if zero {
+            let offset = if negative { 2 } else { 0 };
+            (
+                zero_forms.get(offset).copied().unwrap_or_default(),
+                zero_forms.get(offset + 1).copied().unwrap_or_default(),
+            )
+        } else {
+            let sign = if negative { "-" } else { "+" };
+            let mut key = String::from(sign);
+            if !rules.is_empty() {
+                if compact {
+                    key.push_str(select(rules, &operands(&int, &frac, 0)));
+                    key.push('/');
+                }
+                key.push_str(select(rules, &operands(&int, &frac, divisor)));
+            }
+            let index = (pattern as usize).min(magnitudes.len().saturating_sub(1));
+            match magnitudes
+                .get(index)
+                .and_then(|m| m.affixes.iter().find(|(k, _, _)| *k == key))
+            {
+                Some((_, prefix, suffix)) => (*prefix, *suffix),
+                None => ::std::panic!(
+                    "Intl.NumberFormat has no compiled text for the plural form {key}"
+                ),
+            }
+        };
+        let mut out: Vec<u16> = prefix.encode_utf16().collect();
+        out.extend(number);
+        out.extend(suffix.encode_utf16());
+        out
+    }
+}
