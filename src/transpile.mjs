@@ -486,6 +486,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     byteLengthIr, numericTyped, numericUnionElements, elementOf, nullishOf, changeableLocal,
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
+    assignedIn: (symbol, root) => assignedIn(symbol, root),
     staticDecoder: node => staticDecoder(node),
     staticDecoderFacts: node => decoderFacts.get(staticDecoder(node)),
     valueType: type => valueType(type), recordFields: type => recordFields(type),
