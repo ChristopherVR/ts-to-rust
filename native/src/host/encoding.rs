@@ -23,8 +23,12 @@ pub mod __tsr_host_encoding {
         fatal: bool,
         ignore_bom: bool,
         stream: ::std::sync::Arc<::std::sync::Mutex<Stream>>,
-        /// How a GBK or gb18030 decoder decodes (from the `host_legacy_text` fragment).
+        /// How a GBK or gb18030 decoder decodes (from the `host_legacy_text` fragment), or a
+        /// Shift_JIS, EUC-JP, Big5 or EUC-KR decoder (the `host_table_text` fragment).
         legacy: Option<LegacyChunk>,
+        /// The decoding table of a Shift_JIS, EUC-JP, Big5 or EUC-KR decoder, which the front end
+        /// derived from Node.js's own decoder (src/legacy-text.mjs).
+        table: Option<::std::sync::Arc<[u16]>>,
     }
 
     /// Decodes a chunk with a multi-byte legacy encoding: the decoder, its stream state, the
@@ -75,14 +79,16 @@ pub mod __tsr_host_encoding {
         fatal: bool,
         ignore_bom: bool,
     ) -> Result<TextDecoder, Error> {
-        make_decoder(label, fatal, ignore_bom, None)
+        make_decoder(label, fatal, ignore_bom, None, &[])
     }
 
+    /// A decoder; `legacy` decodes the encodings in `legacy_names`.
     fn make_decoder(
         label: &[u16],
         fatal: bool,
         ignore_bom: bool,
         legacy: Option<LegacyChunk>,
+        legacy_names: &[&str],
     ) -> Result<TextDecoder, Error> {
         let Some(encoding) = lookup(label) else {
             let mut message = units("The \"");
@@ -97,7 +103,7 @@ pub mod __tsr_host_encoding {
                 units("The \"replacement\" encoding is not supported"),
             ));
         }
-        let legacy = legacy.filter(|_| name == "gbk" || name == "gb18030");
+        let legacy = legacy.filter(|_| legacy_names.contains(&name));
         if usize::from(encoding) < FIRST_SINGLE_BYTE && !name.starts_with("utf-") && legacy.is_none()
         {
             ::std::panic!("TextDecoder: the {name} encoding is not supported by compiled code");
@@ -111,6 +117,7 @@ pub mod __tsr_host_encoding {
             ignore_bom,
             stream: ::std::sync::Arc::default(),
             legacy,
+            table: None,
         })
     }
 
@@ -343,7 +350,7 @@ pub mod __tsr_host_encoding {
         fatal: bool,
         ignore_bom: bool,
     ) -> Result<TextDecoder, Error> {
-        make_decoder(label, fatal, ignore_bom, Some(gb18030_chunk))
+        make_decoder(label, fatal, ignore_bom, Some(gb18030_chunk), &["gbk", "gb18030"])
     }
 
     /// A gb18030 stream: `encoding_rs`'s decoder, and the bytes of the unfinished sequence
@@ -478,6 +485,144 @@ pub mod __tsr_host_encoding {
             gb.held = held;
         }
         if failed {
+            return Err(invalid(name));
+        }
+        Ok(out)
+    }
+    // @end-helper
+
+    // @helper host_table_text
+    /// `new TextDecoder(label, { fatal, ignoreBOM })` with a literal label naming Shift_JIS,
+    /// EUC-JP, Big5 or EUC-KR, and the table src/legacy-text.mjs derived from Node.js's decoder.
+    pub fn text_decoder_table(
+        label: &[u16],
+        fatal: bool,
+        ignore_bom: bool,
+        table: &[u16],
+    ) -> Result<TextDecoder, Error> {
+        let mut decoder = make_decoder(
+            label,
+            fatal,
+            ignore_bom,
+            Some(table_chunk),
+            &["shift_jis", "euc-jp", "big5", "euc-kr"],
+        )?;
+        decoder.table = Some(::std::sync::Arc::from(table));
+        Ok(decoder)
+    }
+
+    /// Table markers: U+FFFD, then decode the last byte (or two bytes) again; and a longer
+    /// sequence.
+    const AGAIN_ONE: u16 = 0xFFFF;
+    const AGAIN_TWO: u16 = 0xFFFE;
+    const READ_MORE: u16 = 0xFFFC;
+
+    /// Decodes a chunk with a table (see src/legacy-text.mjs for its layout). The unfinished
+    /// sequence of a streamed chunk waits in the stream's pending bytes.
+    fn table_chunk(
+        decoder: &TextDecoder,
+        state: &mut Stream,
+        bytes: &[u8],
+        stream: bool,
+    ) -> Result<Vec<u16>, Error> {
+        let name = NAMES[usize::from(decoder.encoding)];
+        let table: &[u16] = decoder.table.as_deref().unwrap_or_default();
+        let at = |index: usize| table.get(index).copied().unwrap_or(0xFFFD);
+        let prefixes = usize::from(at(513));
+        let rows = 514 + prefixes * 3;
+        let row = |r: u16, index: usize| at(rows + (usize::from(r).max(1) - 1) * 257 + index);
+        let prefix_row = |lead: u8, second: u8| {
+            (0..prefixes)
+                .map(|n| 514 + n * 3)
+                .find(|&p| at(p) == u16::from(lead) && at(p + 1) == u16::from(second))
+                .map_or(0, |p| at(p + 2))
+        };
+        let three_byte_lead = |lead: u8| (0..prefixes).any(|n| at(514 + n * 3) == u16::from(lead));
+        // Node.js's ICU mishandles some malformed three-byte sequences (EUC-JP's 0x8F) whose
+        // first bytes came in an earlier chunk (it throws even when not fatal, or decodes bytes
+        // twice), so compiled code does not guess.
+        let split = || -> ! {
+            ::std::panic!(
+                "TextDecoder: a malformed {name} sequence split across streamed chunks is not supported by compiled code"
+            )
+        };
+        let held = state.pending.len();
+        let joined: Vec<u8> = [state.pending.as_slice(), bytes].concat();
+        state.pending.clear();
+        let input = joined.as_slice();
+        let mut out = Vec::with_capacity(input.len());
+        let mut i = 0;
+        while i < input.len() {
+            let lead = input[i];
+            let single = at(1 + usize::from(lead));
+            if single != READ_MORE {
+                out.push(single);
+                i += 1;
+                continue;
+            }
+            let r = at(257 + usize::from(lead));
+            let Some(&second) = input.get(i + 1) else {
+                if stream {
+                    state.pending.extend_from_slice(&input[i..]);
+                    break;
+                }
+                out.push(row(r, 256));
+                i += 1;
+                continue;
+            };
+            let entry = row(r, usize::from(second));
+            if i == 0 && held == 1 && three_byte_lead(lead) && entry != READ_MORE && entry != AGAIN_ONE {
+                split();
+            }
+            if entry == AGAIN_ONE {
+                out.push(0xFFFD);
+                i += 1;
+                continue;
+            }
+            if entry != READ_MORE {
+                out.push(entry);
+                i += 2;
+                continue;
+            }
+            let r3 = prefix_row(lead, second);
+            let Some(&third) = input.get(i + 2) else {
+                if stream {
+                    state.pending.extend_from_slice(&input[i..]);
+                    break;
+                }
+                let end = row(r3, 256);
+                if end == AGAIN_ONE {
+                    out.push(0xFFFD);
+                    i += 1;
+                } else {
+                    out.push(end);
+                    i += 2;
+                }
+                continue;
+            };
+            let entry = row(r3, usize::from(third));
+            if i == 0 && held >= 2 && entry == AGAIN_TWO {
+                split();
+            }
+            match entry {
+                AGAIN_ONE => {
+                    out.push(0xFFFD);
+                    i += 2;
+                }
+                AGAIN_TWO => {
+                    out.push(0xFFFD);
+                    i += 1;
+                }
+                unit => {
+                    out.push(unit);
+                    i += 3;
+                }
+            }
+        }
+        // Every U+FFFD is an error (no sequence decodes to it): a fatal decoder throws and
+        // starts the next chunk afresh.
+        if decoder.fatal && out.contains(&0xFFFD) {
+            state.pending.clear();
             return Err(invalid(name));
         }
         Ok(out)

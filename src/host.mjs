@@ -13,6 +13,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { ENCODINGS, FIRST_SINGLE_BYTE, encodingOfLabel } from './host-encoding.mjs';
+import { TABLE_ENCODINGS, decodingTable } from './legacy-text.mjs';
 
 const K = ts.SyntaxKind;
 import { BROWSER_GLOBALS, CANVAS_TYPES, createCanvas } from './canvas.mjs';
@@ -212,6 +213,8 @@ const isOwnDeclarationFile = file => normalized(file.fileName) === normalized(UR
 const isUndiciDeclarationFile = file => normalized(file.fileName).includes('/node_modules/undici-types/');
 // The multi-byte encodings whose decoding matches Node.js's (the others are ICU's own).
 const LEGACY_ENCODINGS = new Set(['gbk', 'gb18030']);
+// The multi-byte encodings Node.js decodes with ICU's own tables, which the compiler derives
+// from its Node.js (src/legacy-text.mjs).
 const TEXT_ENCODINGS = new Map([['utf8', false], ['utf-8', false], ['latin1', true]]);
 
 export function createHost(ctx) {
@@ -848,6 +851,7 @@ export function createHost(ctx) {
     // GBK and gb18030 decode as WHATWG specifies (encoding_rs), which Node.js's ICU matches; a
     // decoder for one is a run-time value (see `newDecoder`).
     if (LEGACY_ENCODINGS.has(encoding)) return { legacy: encoding };
+    if (TABLE_ENCODINGS.has(encoding)) return { table: encoding };
     if (!encoding.startsWith('utf-')) fail(node, `TextDecoder: the ${encoding} encoding is not supported by the host layer`);
     return { utf: encoding };
   }
@@ -865,13 +869,26 @@ export function createHost(ctx) {
     if (args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'TextDecoder takes a label and options');
     const given = args[0] && !(ts.isIdentifier(strip(args[0])) && strip(args[0]).text === 'undefined') ? strip(args[0]) : undefined;
     // A literal label Node.js rejects, or that names an encoding the layer lacks, fails here.
-    const legacy = given && ts.isStringLiteralLike(given) ? literalEncoding(given, given.text).legacy : given && legacyLabelType(given);
+    const literal = given && ts.isStringLiteralLike(given) && literalEncoding(given, given.text);
+    const legacy = literal ? literal.legacy : given && legacyLabelType(given);
+    if (!literal && given && tableLabelType(given)) {
+      fail(given, 'TextDecoder: a Shift_JIS, EUC-JP, Big5 or EUC-KR decoder needs a literal label');
+    }
     const label = given ? lower(given, locals, 'text', 'the TextDecoder label') : { kind: 'textliteral', units: Array.from('utf-8', char => char.charCodeAt(0)) };
     const flags = { fatal: { kind: 'literal', type: 'bool', value: 'false' }, ignoreBOM: { kind: 'literal', type: 'bool', value: 'false' } };
     if (args[1]) {
       const properties = literalProperties(args[1], 'TextDecoder options', ['fatal', 'ignoreBOM']);
       if (!properties) fail(args[1], 'TextDecoder options must be an object literal');
       for (const [key, value] of properties) flags[key] = lower(value, locals, 'bool', `the ${key} option`);
+    }
+    if (literal?.table) {
+      let table;
+      try {
+        table = decodingTable(literal.table);
+      } catch (error) {
+        fail(given, error.message);
+      }
+      return host('textDecoderTable', [label, flags.fatal, flags.ignoreBOM, { kind: 'textliteral', units: table }], 'host<textdecoder>');
     }
     return host(legacy ? 'textDecoderLegacy' : 'textDecoder', [label, flags.fatal, flags.ignoreBOM], 'host<textdecoder>');
   }
@@ -882,6 +899,13 @@ export function createHost(ctx) {
     const type = checker.getTypeAtLocation(node);
     return (type.isUnion?.() ? type.types : [type])
       .some(part => part.isStringLiteral?.() && LEGACY_ENCODINGS.has(encodingOfLabel(part.value)));
+  }
+
+  // Whether a label computed at run time can name an encoding decoded with a derived table.
+  function tableLabelType(node) {
+    const type = checker.getTypeAtLocation(node);
+    return (type.isUnion?.() ? type.types : [type])
+      .some(part => part.isStringLiteral?.() && TABLE_ENCODINGS.has(encodingOfLabel(part.value)));
   }
 
   function omittedDecoderArgument(arg) {

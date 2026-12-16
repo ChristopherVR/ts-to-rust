@@ -400,7 +400,10 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (
         ENCODING,
         include_str!("../host/encoding.rs"),
-        &[(Some("host_legacy_text"), &[r#"encoding_rs = "=0.8.35""#])],
+        &[
+            (Some("host_legacy_text"), &[r#"encoding_rs = "=0.8.35""#]),
+            (Some("host_table_text"), &[]),
+        ],
     ),
     (TIME, include_str!("../host/time.rs"), &[]),
     // std natively; on `wasm32` the Node.js host's own `node:fs`.
@@ -2604,6 +2607,15 @@ const OPS: &[Op] = &[
         "text_decoder_legacy",
         Some("host_legacy_text"),
         [Text, Bool, Bool],
+        Returns::Type(decoder),
+        true
+    ),
+    op!(
+        "textDecoderTable",
+        ENCODING,
+        "text_decoder_table",
+        Some("host_table_text"),
+        [Text, Bool, Bool, Text],
         Returns::Type(decoder),
         true
     ),
