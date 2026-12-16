@@ -1,0 +1,555 @@
+// Intl.NumberFormat, resolved at conversion with the compiler's ICU (docs/language/numbers.md#locale-formatting).
+//
+// `numberFormatSpec(locales, options)` asks ICU for everything a format depends on: the digits,
+// separators and grouping, the rounding settings, the text around the number for each sign (and
+// each plural form, when the text depends on it), and for compact notation the divisor and text of
+// every magnitude. The spec is a string the run-time formatter (native/src/host/intl.rs) reads.
+// `formatModel` is that formatter in JavaScript: every spec is checked against ICU's own output for
+// several hundred values, and a format the model cannot reproduce fails at conversion.
+//
+// ICU rounds the shortest decimal that round-trips the double (as `String(n)` prints it), not the
+// double's exact binary value: `(1.005).toLocaleString('en', { maximumFractionDigits: 2 })` is
+// `1.01`, where `(1.005).toFixed(2)` is `1.00`.
+
+export class IntlUnsupported extends Error {}
+
+const unsupported = message => { throw new IntlUnsupported(message); };
+
+// CLDR 48 cardinal and ordinal plural rules. A locale uses the first rule set that agrees with
+// Intl.PluralRules on every probe (see `pluralRulesFor`); no locale-to-rule table is needed.
+const CARDINAL_RULES = [
+  '',
+  'one: i = 1 and v = 0',
+  'one: n = 1',
+  'one: i = 0 or n = 1',
+  'one: i = 0,1',
+  'one: n = 0..1',
+  'one: i = 1 and v = 0; many: e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5',
+  'one: n = 1; many: e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5',
+  'one: i = 0,1; many: e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5',
+  'one: i = 0..1; many: e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5',
+  'one: n = 1 or t != 0 and i = 0,1',
+  'one: v = 0 and i % 10 = 1 and i % 100 != 11; few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14; many: v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14',
+  'one: i = 1 and v = 0; few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14; many: v = 0 and i != 1 and i % 10 = 0..1 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 12..14',
+  'one: i = 1 and v = 0; few: i = 2..4 and v = 0; many: v != 0',
+  'zero: n = 0; one: n = 1; two: n = 2; few: n % 100 = 3..10; many: n % 100 = 11..99',
+  'one: i = 1 and v = 0 or i = 0 and v != 0; two: i = 2 and v = 0',
+  'one: t = 0 and i % 10 = 1 and i % 100 != 11 or t % 10 = 1 and t % 100 != 11',
+  'one: n % 10 = 1 and n % 100 != 11..19; few: n % 10 = 2..9 and n % 100 != 11..19; many: f != 0',
+  'zero: n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19; one: n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1',
+  'one: i = 1 and v = 0; few: v != 0 or n = 0 or n != 1 and n % 100 = 1..19',
+  'one: v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11; few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14',
+  'one: v = 0 and i % 100 = 1; two: v = 0 and i % 100 = 2; few: v = 0 and i % 100 = 3..4 or v != 0',
+  'one: v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9',
+  'zero: n = 0; one: n = 1; two: n = 2; few: n = 3; many: n = 6',
+  'one: n = 1; two: n = 2; few: n = 3..6; many: n = 7..10',
+  'one: n % 10 = 1 and n % 100 != 11,71,91; two: n % 10 = 2 and n % 100 != 12,72,92; few: n % 10 = 3..4,9 and n % 100 != 10..19,70..79,90..99; many: n != 0 and n % 1000000 = 0',
+  'one: n = 0,1 or i = 0 and f = 1',
+  'one: i = 0,1 and n != 0',
+  'one: n = 1; few: n = 0 or n % 100 = 2..10; many: n % 100 = 11..19',
+  'one: n = 1,11; two: n = 2,12; few: n = 3..10,13..19',
+  'one: v = 0 and i % 10 = 1 and i % 100 != 11; few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14; many: v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14; other: v != 0',
+  'one: n % 10 = 1 and n % 100 != 11; two: n % 10 = 2 and n % 100 != 12; few: n % 10 = 3 and n % 100 != 13',
+  'one: n = 1; two: n = 2; few: n = 3,4; many: n = 5,6',
+  'one: n = 1,5,7,8,9,10; two: n = 2,3; few: n = 4; many: n = 6',
+  'one: n = 1; many: n = 11,8,80,800',
+  'one: n = 1; many: n = 11,8,80..89,800..899',
+  'many: i % 10 = 6 or i % 10 = 9 or i % 10 = 0 and n != 0',
+  'one: n = 1,5,7..9; two: n = 2,3; few: n = 4; many: n = 6',
+  'one: n = 1; two: n = 2,3; few: n = 4; many: n = 6',
+  'few: n % 10 = 3 and n % 100 != 13',
+  'one: n = 1,3; two: n = 2; few: n = 4',
+  'one: i % 10 = 1,2,5,7,8 or i % 100 = 20,50,70,80; few: i % 10 = 3,4 or i % 1000 = 100,200,300,400,500,600,700,800,900; many: i = 0 or i % 10 = 6 or i % 100 = 40,60,90',
+  'one: n = 1',
+  'one: n % 10 = 1 and n % 100 != 11; many: n % 10 = 8 and n % 100 != 18 or i % 10 = 6 or i % 10 = 9 or i % 10 = 0 and n != 0',
+  'many: n % 10 = 6 or n % 10 = 9 or n % 10 = 0 and n != 0',
+  'one: n % 10 = 1 and n % 100 != 11',
+  'few: n % 10 = 2,3 and n % 100 != 12,13',
+  'one: n % 10 = 1,2,5,7,8 or n % 100 = 20,50,70,80; few: n % 10 = 3,4 or n % 1000 = 100,200,300,400,500,600,700,800,900; many: n = 0 or n % 10 = 6 or n % 100 = 40,60,90',
+  'zero: n = 0,7,8,9; one: n = 1; two: n = 2; few: n = 3,4; many: n = 5,6',
+  'one: n = 1..4',
+  'many: n = 11,8,80,800',
+  'one: n % 10 = 2..9 and n % 100 != 11..19',
+  'one: v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11',
+  'one: n % 10 = 1 and n % 100 != 11; few: n % 10 = 2..4 and n % 100 != 12..14; many: n % 10 = 0 or n % 10 = 5..9 or n % 100 = 11..14',
+  'one: n = 1; two: n = 2; few: n = 0 or n % 100 = 3..10; many: n % 100 = 11..19',
+  'one: n % 10 = 1,2 and n % 100 != 11,12',
+];
+
+// --- Plural rules -------------------------------------------------------------------------------
+
+function parseRules(text) {
+  if (!text) return [];
+  return text.split(';').map(rule => {
+    const [category, condition] = rule.split(':').map(s => s.trim());
+    const or = condition.split(' or ').map(and => and.split(' and ').map(relation => {
+      const match = /^([nivwfte]) ?(?:% ?(\d+))? ?(!?=) ?(.+)$/u.exec(relation.trim());
+      if (!match) throw new Error('bad plural relation ' + relation);
+      const ranges = match[4].split(',').map(r => r.split('..').map(Number));
+      return { operand: match[1], mod: match[2] ? Number(match[2]) : undefined, negate: match[3] === '!=', ranges };
+    }));
+    return { category, or };
+  });
+}
+
+// The operands of a displayed decimal: integer digits, fraction digits (as shown, with trailing
+// zeros) and the compact exponent, which moves digits from the fraction into the integer. ICU
+// compares doubles: `n` is the value, `i` its integer part's last 18 digits.
+export function pluralOperands(int, frac, e = 0) {
+  if (e > 0) {
+    const moved = frac.padEnd(e, '0');
+    int = (int + moved.slice(0, e)).replace(/^0+(?=\d)/u, '');
+    frac = moved.slice(e);
+  }
+  const trimmed = frac.replace(/0+$/u, '');
+  const fraction = digits => Number(digits.slice(0, 19) || '0');
+  return { n: Number(int + '.' + (frac || '0')), i: Number(int.slice(-18)), v: frac.length, w: trimmed.length,
+    f: fraction(frac), t: fraction(trimmed), e };
+}
+
+function selectPlural(rules, operands) {
+  for (const { category, or } of rules) {
+    if (or.some(and => and.every(({ operand, mod, negate, ranges }) => {
+      let value = operands[operand];
+      let inside = value === Math.floor(value);
+      if (mod !== undefined) value %= mod;
+      inside &&= ranges.some(([low, high = low]) => value >= low && value <= high);
+      return inside !== negate;
+    }))) return category;
+  }
+  return 'other';
+}
+
+// Plural probes: each value with 0 to 3 fraction digits shown.
+const PLURAL_PROBES = (() => {
+  const values = [];
+  for (let n = 0; n <= 230; n++) values.push([n, 0]);
+  for (const n of [1000, 1001, 1002, 1011, 1100, 10000, 100000, 1000000, 1000001, 2000000, 10000000, 100000000, 1000000000]) {
+    values.push([n, 0]);
+  }
+  for (let n = 0; n <= 230; n++) values.push([n / 10, 1]);
+  for (let n = 0; n <= 230; n++) values.push([n / 100, 2]);
+  for (let n = 0; n <= 30; n++) values.push([n, 1], [n, 2], [n / 1000, 3]);
+  return values;
+})();
+
+const ruleCache = new Map();
+// The rule text (one of the rules above) that agrees with ICU for this locale and type.
+export function pluralRulesFor(locale, type = 'cardinal') {
+  const key = locale + '\u0000' + type;
+  if (ruleCache.has(key)) return ruleCache.get(key);
+  const selectors = [0, 1, 2, 3].map(digits => new Intl.PluralRules(locale,
+    { type, minimumFractionDigits: digits, maximumFractionDigits: digits }));
+  const categories = new Set(selectors[0].resolvedOptions().pluralCategories);
+  let found;
+  for (const text of CARDINAL_RULES) {
+    const rules = parseRules(text);
+    if (rules.some(rule => !categories.has(rule.category))) continue;
+    const agrees = PLURAL_PROBES.every(([value, digits]) => {
+      const [int, frac = ''] = value.toFixed(digits).split('.');
+      return selectors[digits].select(value) === selectPlural(rules, pluralOperands(int, frac));
+    });
+    if (agrees) { found = text; break; }
+  }
+  ruleCache.set(key, found);
+  return found;
+}
+
+// --- Decimal arithmetic -------------------------------------------------------------------------
+
+// The shortest decimal that round-trips the magnitude of `x`: value = N * 10^Q.
+function shortest(x) {
+  if (x === 0) return { N: 0n, Q: 0 };
+  const [mantissa, exponent] = Math.abs(x).toExponential().split('e');
+  const digits = mantissa.replace('.', '');
+  return { N: BigInt(digits), Q: Number(exponent) - (digits.length - 1) };
+}
+
+// ICU's DecimalQuantity::_setToDoubleFast: the approximate digits ICU keeps for a double until
+// it needs exact ones. Rounding increments other than 1 and 5 divide this approximation.
+const POWERS = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+  1e18, 1e19, 1e20, 1e21];
+function approximate(x) {
+  let n = Math.abs(x);
+  const exponent = ((new DataView(new Float64Array([n]).buffer).getUint16(6, true) >> 4) & 0x7ff) - 0x3ff;
+  if (exponent <= 52 && Number.isInteger(n)) return { N: BigInt(n), Q: 0 };
+  if (exponent === -1023 || exponent === 1024) return shortest(x);
+  const fracLength = Math.trunc((52 - exponent) / 3.32192809488736234787031942948939017586);
+  let i = fracLength;
+  if (fracLength >= 0) {
+    for (; i >= 22; i -= 22) n *= 1e22;
+    n *= POWERS[i];
+  } else {
+    for (; i <= -22; i += 22) n /= 1e22;
+    n /= POWERS[-i];
+  }
+  const result = Math.floor(n + 0.5);
+  return result === 0 ? { N: 0n, Q: 0 } : { N: BigInt(result), Q: -fracLength };
+}
+
+const magnitude = ({ N, Q }) => N === 0n ? 0 : N.toString().length - 1 + Q;
+
+const MODES = ['ceil', 'floor', 'expand', 'trunc', 'halfCeil', 'halfFloor', 'halfExpand', 'halfTrunc', 'halfEven'];
+
+// Round N * 10^Q to a multiple of `increment * 10^m`.
+function roundAt({ N, Q }, m, increment, mode, negative) {
+  let U;
+  let rem;
+  let den;
+  if (Q >= m) {
+    U = N * 10n ** BigInt(Q - m);
+    rem = 0n;
+    den = 1n;
+  } else {
+    den = 10n ** BigInt(m - Q);
+    U = N / den;
+    rem = N % den;
+  }
+  const step = BigInt(increment);
+  const q = U / step;
+  rem += (U % step) * den;
+  den *= step;
+  let up = false;
+  if (rem !== 0n) {
+    const half = 2n * rem === den ? 0 : 2n * rem > den ? 1 : -1;
+    up = {
+      ceil: !negative, floor: negative, expand: true, trunc: false,
+      halfCeil: half > 0 || half === 0 && !negative, halfFloor: half > 0 || half === 0 && negative,
+      halfExpand: half >= 0, halfTrunc: half > 0, halfEven: half > 0 || half === 0 && q % 2n === 1n,
+    }[mode];
+  }
+  return { N: (q + (up ? 1n : 0n)) * step, Q: m };
+}
+
+// ICU's RoundingImpl::apply: the rounded value and the fraction digits it shows at least.
+function applyRounding(value, rounding, negative) {
+  const { type, minFrac, maxFrac, minSig, maxSig, increment, mode, strip } = rounding;
+  const zero = value.N === 0n;
+  let result;
+  let minFraction;
+  if (type === 'f') {
+    result = roundAt(value, -maxFrac, increment, mode, negative);
+    minFraction = minFrac;
+  } else if (type === 's') {
+    result = zero ? value : roundAt(value, magnitude(value) - maxSig + 1, 1, mode, negative);
+    minFraction = Math.max(0, -((result.N === 0n ? 0 : magnitude(result)) - minSig + 1));
+  } else {
+    const fractionMag = -maxFrac;
+    let significantMag = (zero ? 0 : magnitude(value)) - maxSig + 1;
+    const relaxed = type === 'm';
+    const roundingMag = relaxed ? Math.min(fractionMag, significantMag) : Math.max(fractionMag, significantMag);
+    result = value;
+    if (!zero) {
+      const upper = magnitude(value);
+      result = roundAt(value, roundingMag, 1, mode, negative);
+      if (result.N !== 0n && magnitude(result) !== upper && fractionMag === significantMag) significantMag += 1;
+    }
+    const fractionDisplay = -minFrac;
+    const significantDisplay = (result.N === 0n ? 0 : magnitude(result)) - minSig + 1;
+    const display = relaxed ? (significantMag <= fractionMag ? significantDisplay : fractionDisplay)
+      : significantMag <= fractionMag ? fractionDisplay : significantDisplay;
+    minFraction = Math.max(0, -display);
+  }
+  if (strip && isInteger(result)) minFraction = 0;
+  return { value: result, minFraction };
+}
+
+function isInteger({ N, Q }) {
+  return Q >= 0 || N % 10n ** BigInt(-Q) === 0n;
+}
+
+// The integer and fraction digits shown for a rounded value.
+function displayed({ N, Q }, minFraction, minInt) {
+  let digits = N.toString();
+  let q = Q;
+  if (N === 0n) q = 0;
+  while (q < 0 && digits.length > 1 && digits.endsWith('0')) {
+    digits = digits.slice(0, -1);
+    q++;
+  }
+  if (N === 0n) digits = '0';
+  let int;
+  let frac;
+  if (q >= 0) {
+    int = digits + '0'.repeat(q);
+    frac = '';
+  } else {
+    const padded = digits.padStart(-q + 1, '0');
+    int = padded.slice(0, padded.length + q);
+    frac = padded.slice(padded.length + q);
+  }
+  int = int.replace(/^0+(?=\d)/u, '');
+  frac = frac.padEnd(minFraction, '0');
+  return { int: int.padStart(minInt, '0'), frac };
+}
+
+// --- The model ----------------------------------------------------------------------------------
+
+function group(int, { primary, secondary, minGrouping }) {
+  if (!minGrouping || int.length < primary + minGrouping) return [int];
+  const groups = [int.slice(-primary)];
+  let rest = int.slice(0, -primary);
+  while (rest.length > secondary) {
+    groups.unshift(rest.slice(-secondary));
+    rest = rest.slice(0, -secondary);
+  }
+  if (rest) groups.unshift(rest);
+  return groups;
+}
+
+// The number as the formatter rounds and scales it: digits and plural keys, before the affixes.
+function quantity(spec, x) {
+  const negative = x < 0 || Object.is(x, -0);
+  const { type, increment } = spec.rounding;
+  let value = type === 'f' && increment !== 1 && increment !== 5 ? approximate(x) : shortest(x);
+  value = { N: value.N, Q: value.Q + spec.shift };
+  let divisor = 0;
+  let rounded;
+  if (spec.compact && value.N !== 0n) {
+    const mag = magnitude(value);
+    divisor = divisorFor(spec, mag);
+    rounded = applyRounding({ N: value.N, Q: value.Q - divisor }, spec.rounding, negative);
+    if (rounded.value.N !== 0n && magnitude(rounded.value) !== mag - divisor) {
+      const next = divisorFor(spec, mag + 1);
+      if (next !== divisor) {
+        rounded = applyRounding({ N: rounded.value.N, Q: rounded.value.Q - (next - divisor) }, spec.rounding, negative);
+        divisor = next;
+      }
+    }
+  } else {
+    rounded = applyRounding(value, spec.rounding, negative);
+  }
+  const zero = rounded.value.N === 0n;
+  const patternMag = zero ? 0 : Math.max(0, magnitude(rounded.value) + divisor);
+  const { int, frac } = displayed(rounded.value, rounded.minFraction, spec.rounding.minInt);
+  return { negative, zero, int, frac, divisor, patternMag };
+}
+
+function divisorFor(spec, mag) {
+  const { magnitudes } = spec;
+  return magnitudes[Math.max(0, Math.min(mag, magnitudes.length - 1))].divisor;
+}
+
+// The plural key of the affixes: the compact pattern's form (of the scaled number) and the unit
+// or currency name's form (of the whole number, with the compact exponent).
+function pluralKey(spec, { negative, int, frac, divisor }) {
+  const sign = negative ? '-' : '+';
+  if (!spec.rules) return sign;
+  const own = selectPlural(spec.rules, pluralOperands(int, frac, divisor));
+  if (!spec.compact) return sign + own;
+  return sign + selectPlural(spec.rules, pluralOperands(int, frac)) + '/' + own;
+}
+
+function numberText(spec, { int, frac }) {
+  const map = text => text.replace(/\d/gu, d => spec.digits[Number(d)]);
+  let text = group(int, spec.grouping).map(map).join(spec.group);
+  if (frac) text += spec.decimal + map(frac);
+  return text;
+}
+
+export function formatModel(spec, x) {
+  if (Number.isNaN(x)) return spec.nan;
+  if (x === Infinity) return spec.infinity;
+  if (x === -Infinity) return spec.negativeInfinity;
+  const q = quantity(spec, x);
+  const text = numberText(spec, q);
+  if (q.zero) {
+    const [prefix, suffix] = q.negative ? spec.negativeZero : spec.zero;
+    return prefix + text + suffix;
+  }
+  const affixes = spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
+  return affixes && affixes[0] + text + affixes[1];
+}
+
+// --- Deriving a spec ----------------------------------------------------------------------------
+
+const NUMERIC_PARTS = new Set(['integer', 'group', 'decimal', 'fraction']);
+
+// The text before and after the number in ICU's parts.
+function split(parts) {
+  const first = parts.findIndex(p => NUMERIC_PARTS.has(p.type));
+  let last = -1;
+  parts.forEach((p, i) => { if (NUMERIC_PARTS.has(p.type)) last = i; });
+  if (first < 0) return undefined;
+  if (parts.slice(first, last + 1).some(p => !NUMERIC_PARTS.has(p.type))) return undefined;
+  const join = list => list.map(p => p.value).join('');
+  return [join(parts.slice(0, first)), join(parts.slice(first, last + 1)), join(parts.slice(last + 1))];
+}
+
+const SAMPLES = (() => {
+  const values = [0, -0, 1, -1, 2, 0.5, -0.5, 1.5, 2.5, -2.5, 0.125, 1.005, 999.995, 9.995, 0.045, 1e-7, 1e-10, 123.456,
+    1234.5678, 12345.678, 999999.5, 1e21, 1.7976931348623157e308, 5e-324, 0.1, 0.2, 0.3, 1 / 3, 2 / 3, 99.95, 999.95,
+    9999.5, 99999, 999950, 1e15, 1.5e20, 123456789.125, 1000, 1500, 10000, 100000, 1e6, 2e6, 12345678901234567890,
+    0.001, 0.005, 0.015, 0.0045, 21, 22, 101, 111, 1000001, 4.35, 1.45, 8.345, 0.95, 0.0095];
+  for (let e = -12; e <= 24; e++) values.push(10 ** e, -(10 ** e), 10 ** e * 1.5, 10 ** e * 9.99, 10 ** e * 2.5);
+  let seed = 20241217;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let i = 0; i < 240; i++) {
+    const r = next();
+    const s = next();
+    values.push((r - 0.5) * 10 ** Math.round(s * 30 - 12), Math.round(r * 1e6) / 1000, Math.round((s - 0.5) * 1e4) / 8,
+      -(Math.round(s * 1000) / 100 + 0.005), Math.round(r * 100) + 0.5);
+  }
+  return values;
+})();
+
+// Values that display each plural form at each magnitude: their affixes fill the spec.
+function affixPool(compact) {
+  const values = [];
+  for (let n = 0; n <= 25; n++) values.push(n);
+  for (const n of [100, 101, 102, 103, 105, 111, 112, 121, 1000, 1001, 1e6, 2e6, 1e7, 0.1, 0.2, 0.5, 1.1, 1.2, 1.5, 2.1, 2.5,
+    0.01, 0.02, 1.01, 1.25, 21.5, 0.001, 1e21, 2e21, 1.5e22, 1e25, 1e40, 1.7976931348623157e308,
+    123456789012345680000]) values.push(n);
+  if (compact) {
+    for (let mag = 1; mag <= 24; mag++) {
+      for (const k of [1, 1.1, 1.5, 2, 3, 5, 6, 11, 21, 25, 101]) values.push(k * 10 ** mag);
+    }
+  }
+  return values;
+}
+
+const DIGIT_OPTIONS = ['minimumIntegerDigits', 'minimumFractionDigits', 'maximumFractionDigits',
+  'minimumSignificantDigits', 'maximumSignificantDigits', 'roundingIncrement', 'roundingMode', 'roundingPriority',
+  'trailingZeroDisplay'];
+
+export function numberFormatSpec(locales, options) {
+  const format = new Intl.NumberFormat(locales, options);
+  const resolved = format.resolvedOptions();
+  if (resolved.notation === 'scientific' || resolved.notation === 'engineering') {
+    unsupported(`notation '${resolved.notation}' is not supported`);
+  }
+  const compact = resolved.notation === 'compact';
+  // Digits: the numbering system's ten glyphs, in order.
+  const digits = [...new Intl.NumberFormat('en', { numberingSystem: resolved.numberingSystem, useGrouping: false,
+    minimumIntegerDigits: 10 }).format(123456789)];
+  if (digits.length !== 10 || new Set(digits).size !== 10) unsupported(`numbering system '${resolved.numberingSystem}' is not decimal`);
+  // Separators and grouping sizes, from the same style with grouping always on and a fraction.
+  const probeOptions = Object.fromEntries(Object.entries(options ?? {}).filter(([key]) => !DIGIT_OPTIONS.includes(key)
+    && !['notation', 'compactDisplay', 'useGrouping', 'signDisplay'].includes(key)));
+  const probe = new Intl.NumberFormat(resolved.locale, { ...probeOptions, numberingSystem: resolved.numberingSystem,
+    useGrouping: 'always', minimumFractionDigits: 1, maximumFractionDigits: 1 }).formatToParts(123456789012345.5);
+  const integers = probe.filter(p => p.type === 'integer').map(p => p.value.length);
+  const grouping = { primary: integers.at(-1), secondary: integers.length > 2 ? integers.at(-2) : integers.at(-1), minGrouping: 0 };
+  const groupSymbol = probe.find(p => p.type === 'group')?.value ?? '';
+  const decimal = probe.find(p => p.type === 'decimal')?.value ?? '.';
+  if (resolved.useGrouping !== false && integers.length > 1) {
+    const plain = new Intl.NumberFormat(resolved.locale, { ...probeOptions, numberingSystem: resolved.numberingSystem,
+      useGrouping: resolved.useGrouping, maximumFractionDigits: 0 });
+    for (let min = 1; min <= 4; min++) {
+      if (plain.formatToParts(10 ** (grouping.primary + min - 1)).some(p => p.type === 'group')) {
+        grouping.minGrouping = min;
+        break;
+      }
+    }
+  }
+  const rounding = roundingOf(resolved);
+  const spec = {
+    digits, decimal, group: groupSymbol, grouping, rounding, shift: resolved.style === 'percent' ? 2 : 0, compact,
+    nan: format.format(NaN), infinity: format.format(Infinity), negativeInfinity: format.format(-Infinity),
+    rules: undefined, ruleText: '', magnitudes: [],
+  };
+  const affixesOf = x => {
+    const parts = split(format.formatToParts(x));
+    if (!parts) unsupported(`${x} formats as ${JSON.stringify(format.format(x))}, which is not one run of digits`);
+    return parts;
+  };
+  const zero = affixesOf(0);
+  const negativeZero = affixesOf(-0);
+  spec.zero = [zero[0], zero[2]];
+  spec.negativeZero = [negativeZero[0], negativeZero[2]];
+  // Divisors of each magnitude (compact notation).
+  const magnitudes = compact ? 25 : 1;
+  for (let mag = 0; mag < magnitudes; mag++) {
+    let divisor = 0;
+    if (compact) {
+      const text = affixesOf(10 ** mag)[1];
+      const shown = [...text].filter(c => digits.includes(c)).length;
+      divisor = mag - (shown - 1);
+    }
+    spec.magnitudes.push({ divisor, affixes: new Map() });
+  }
+  // Affixes for each magnitude and plural key, from values that display them.
+  const collect = keyed => {
+    for (const m of spec.magnitudes) m.affixes = new Map();
+    for (const x of affixPool(compact).flatMap(x => [x, -x])) {
+      const q = quantity(spec, x);
+      if (q.zero) continue;
+      const parts = affixesOf(x);
+      const expected = numberText(spec, q);
+      if (parts[1] !== expected) unsupported(`${x} formats as ${JSON.stringify(parts[1])}, but the model gives ${JSON.stringify(expected)}`);
+      const entry = [parts[0], parts[2]];
+      const key = keyed ? pluralKey(spec, q) : q.negative ? '-' : '+';
+      const target = spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes;
+      const seen = target.get(key);
+      if (seen && seen.join('\u0000') !== entry.join('\u0000')) return false;
+      target.set(key, entry);
+    }
+    return true;
+  };
+  if (!collect(false)) {
+    const text = pluralRulesFor(resolved.locale);
+    if (text === undefined) unsupported(`the format depends on plural forms of ${resolved.locale}, whose rules are not known`);
+    spec.ruleText = text;
+    spec.rules = parseRules(text);
+    if (!collect(true)) unsupported('the text around the number varies within a plural form');
+  }
+  // Fill magnitudes without samples (compact notation above the largest pattern) from below.
+  for (let mag = 1; mag < spec.magnitudes.length; mag++) {
+    if (!spec.magnitudes[mag].affixes.size) spec.magnitudes[mag].affixes = spec.magnitudes[mag - 1].affixes;
+  }
+  for (const x of SAMPLES) {
+    const got = formatModel(spec, x);
+    const want = format.format(x);
+    if (got !== want) unsupported(`${x} formats as ${JSON.stringify(want)}, but the model gives ${JSON.stringify(got)}`);
+  }
+  return { spec, text: serialize(spec), resolved };
+}
+
+// The rounding settings of resolved NumberFormat or PluralRules options.
+function roundingOf(resolved) {
+  const auto = resolved.roundingPriority === 'auto';
+  return {
+    type: auto ? (resolved.minimumSignificantDigits !== undefined ? 's' : 'f') : resolved.roundingPriority === 'morePrecision' ? 'm' : 'l',
+    minInt: resolved.minimumIntegerDigits,
+    minFrac: resolved.minimumFractionDigits ?? 0, maxFrac: resolved.maximumFractionDigits ?? 0,
+    minSig: resolved.minimumSignificantDigits ?? 1, maxSig: resolved.maximumSignificantDigits ?? 21,
+    increment: resolved.roundingIncrement, mode: resolved.roundingMode,
+    strip: resolved.trailingZeroDisplay === 'stripIfInteger',
+  };
+}
+
+const serializeRounding = r => [r.type, r.minInt, r.minFrac, r.maxFrac, r.minSig, r.maxSig, r.increment,
+  MODES.indexOf(r.mode), r.strip ? 1 : 0].join('\u0002');
+
+// Intl.PluralRules' `select`: the plural form of the number rounded with the digit options.
+export function pluralSelectModel(spec, x) {
+  if (!Number.isFinite(x)) return 'other';
+  const { int, frac } = quantity({ rounding: spec.rounding, shift: 0, compact: false }, x);
+  return selectPlural(spec.rules, pluralOperands(int, frac));
+}
+
+export function pluralRulesSpec(locales, options) {
+  const rules = new Intl.PluralRules(locales, options);
+  const resolved = rules.resolvedOptions();
+  const text = pluralRulesFor(resolved.locale, resolved.type);
+  if (text === undefined) unsupported(`the ${resolved.type} plural rules of ${resolved.locale} are not known`);
+  const spec = { rules: parseRules(text), rounding: roundingOf(resolved) };
+  for (const x of [...SAMPLES, ...PLURAL_PROBES.map(([value]) => value), NaN, Infinity, -Infinity]) {
+    const got = pluralSelectModel(spec, x);
+    const want = rules.select(x);
+    if (got !== want) unsupported(`${x} is ${want}, but the model gives ${got}`);
+  }
+  return { spec, text: ['P1', text, serializeRounding(spec.rounding)].join('\u0001'), resolved };
+}
+
+// Fields separated by U+0001, their items by U+0002, and an affix set's strings by U+0003.
+export function serialize(spec) {
+  const { rounding: r, grouping: g } = spec;
+  const magnitudes = spec.magnitudes.map(m => [m.divisor, ...[...m.affixes].map(([key, affixes]) => [key, ...affixes].join('\u0003'))].join('\u0002'));
+  return [
+    'N1', spec.digits.join('\u0002'), spec.decimal, spec.group, [g.primary, g.secondary, g.minGrouping].join('\u0002'),
+    serializeRounding(r),
+    spec.shift, spec.nan, spec.infinity, spec.negativeInfinity, [...spec.zero, ...spec.negativeZero].join('\u0002'),
+    spec.ruleText, spec.compact ? 1 : 0, ...magnitudes,
+  ].join('\u0001');
+}

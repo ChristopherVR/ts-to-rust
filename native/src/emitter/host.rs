@@ -366,6 +366,7 @@ const CONSOLE: &str = "__tsr_host_console";
 const PATH: &str = "__tsr_host_path";
 const LOCALTIME: &str = "__tsr_host_localtime";
 const LOCALE: &str = "__tsr_host_locale";
+const INTL: &str = "__tsr_host_intl";
 const PROCESS: &str = "__tsr_host_process";
 const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
@@ -505,6 +506,8 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
             ],
         )],
     ),
+    // Intl.NumberFormat and Intl.PluralRules with specs resolved at conversion (src/intl.mjs).
+    (INTL, include_str!("../host/intl.rs"), &[]),
     (
         LOCALTIME,
         concat!(
@@ -1433,6 +1436,24 @@ const OPS: &[Op] = &[
         "default_tag()",
         None,
         [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.numberFormat",
+        INTL,
+        "number_format",
+        None,
+        [Number, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.pluralSelect",
+        INTL,
+        "plural_select",
+        None,
+        [Number, Text],
         Returns::Type(text),
         false
     ),
