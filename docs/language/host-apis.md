@@ -17,11 +17,13 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 |---|---|---|
 | `__tsr_host_base64` | `atob`, `btoa` | none (std) |
 | `__tsr_host_uri` | `encodeURIComponent`, `encodeURI`, `decodeURIComponent`, `decodeURI` | none (std) |
-| `__tsr_host_encoding` | `TextDecoder` for labels computed at run time and the single-byte encodings | none (std) |
+| `__tsr_host_encoding` | `TextDecoder` for labels computed at run time and the single-byte encodings | none (std); `encoding_rs = "=0.8.35"` for GBK and gb18030 |
 | `__tsr_host_time` | `performance.now()` | none (std) |
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
 | `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std) |
 | `__tsr_host_os` | `node:os` | none (std) |
+| `__tsr_host_node_crypto` | `node:crypto` hashes, HMACs, `randomBytes`, `randomUUID`, `timingSafeEqual` (see [`node:crypto`](#node-js-crypto-nodecrypto)) | `md-5 = "=0.10.6"`, `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `sha3 = "=0.10.8"`, `ripemd = "=0.1.3"`, `hmac = "=0.12.1"` for hashes; `getrandom = "=0.3.4"` for random values |
+| `__tsr_host_zlib` | `node:zlib` decompression and `crc32` (see [`node:zlib`](#node-js-zlib-nodezlib)) | `flate2 = "=1.1.9"` (feature `zlib-rs`) and `zlib-rs = "=0.6.9"` for decompression |
 | `__tsr_host_console` | Console output, inspection of primitives, groups and assertions | none (std) |
 | `__tsr_host_path` | `node:path` | none (std) |
 | `__tsr_host_process` | `process` | none (std) |
@@ -72,7 +74,9 @@ Decoders whose label and options are literals are configured at compile time (se
 - **The single-byte encodings** (`windows-1250` to `windows-1258`, `windows-874`, the `iso-8859-*` family, `koi8-r`, `koi8-u`, `ibm866`, `macintosh`, `x-mac-cyrillic`, `x-user-defined`), decoded by WHATWG's index tables, which Node.js uses too. Note that `latin1`, `ascii` and `iso-8859-1` are all `windows-1252`. A byte the encoding does not map is U+FFFD, or with `fatal` a `TypeError: The encoded data was not valid for encoding <name>`. Node.js caches one fatal decoder for `iso-8859-8` and `iso-8859-8-i`, so its error names whichever of the two was made first in the process; compiled code does the same.
 - **Decoders as values**: `new TextDecoder(label, { fatal, ignoreBOM })` with a label computed at run time (`` `windows-${page}` ``) and options that are expressions, stored in locals, fields, maps and returned. An unknown label (or `replacement`, `hz-gb-2312`, `iso-2022-kr`) throws `RangeError: The "<label>" encoding is not supported` at construction; `decoder.decode(bytes)`, `decoder.encoding`, `decoder.fatal` and `decoder.ignoreBOM` read it. Each `new TextDecoder(...)` is its own object: `===` compares identity, as in JavaScript. A decoder with a literal label and literal options (`new TextDecoder('latin1').encoding`) is known at compile time, so its properties are constants.
 
-Node.js decodes the multi-byte legacy encodings (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5, EUC-KR) with ICU, whose error handling is not WHATWG's, so they are not provided: a literal label naming one fails at conversion, and a decoder made at run time for one panics (`TextDecoder: the shift_jis encoding is not supported by compiled code`) rather than decode differently.
+- **GBK and gb18030** (`gbk`, `gb2312`, `chinese`, `gb18030`, ...), decoded by WHATWG's gb18030 decoder (the `encoding_rs` crate). Node.js decodes them with ICU, whose results match WHATWG's: one-shot and fatal decodes agree on every two-byte input and on hundreds of thousands of random inputs, streamed decodes on random chunkings. A leading U+FEFF is kept, as in Node.js. The decoder is embedded when the label is a literal or its type is a union of literals that names one of them (`label === 'gbk' ? 'gbk' : 'gb18030'`); a decoder made from a label of type `string` that names one panics (`TextDecoder: the gbk encoding is not supported by compiled code`). One streamed case differs in Node.js: when a four-byte sequence's first two or three bytes end one chunk and the next chunk shows the sequence malformed, ICU throws or drops bytes even without `fatal`. Compiled code panics there (`TextDecoder: a malformed gbk sequence split across streamed chunks is not supported by compiled code`) rather than guess. With `fatal`, that case throws the usual `TypeError` in both. A module-level decoder for GBK or gb18030 fails at conversion.
+
+Node.js decodes the other multi-byte legacy encodings (Shift_JIS, EUC-JP, ISO-2022-JP, Big5, EUC-KR) with ICU, whose mapping tables and error handling are not WHATWG's (they differ on thousands of random inputs), so they are not provided: a literal label naming one fails at conversion, and a decoder made at run time for one panics (`TextDecoder: the shift_jis encoding is not supported by compiled code`) rather than decode differently.
 
 ### Streaming decode
 
@@ -126,7 +130,9 @@ export function cancellation(): string {
 
 `AbortSignal.any(signals)` creates a distinct signal from an array of signals. If any inputs have already aborted, it takes the reason of the first aborted input in array order. Otherwise the first future abort wins, including a timeout. Nested combinations work even when intermediate signals go out of scope. Changing the input array later has no effect. `AbortSignal.any([])` never aborts.
 
-`signal.addEventListener('abort', listener, options?)` and `signal.removeEventListener('abort', listener)` (also through `signal?.`) take a function of no arguments: an arrow, or a local closure or function value, which the signal holds. As in the DOM, a function is added once, `{ once: true }` removes it when it runs, removal matches the same function value, and listeners run in the order they were added, after the signal has aborted (`signal.aborted` is true), the source's before those of an `AbortSignal.any` signal that depends on it. A listener added later, or removed while others run, does not run. An error a listener throws is reported as uncaught. Other event types, capture listeners and `onabort` fail at conversion.
+`signal.addEventListener('abort', listener, options?)` and `signal.removeEventListener('abort', listener)` (also through `signal?.`) take a function of no arguments: an arrow, or a local closure or function value, which the signal holds. As in the DOM, a function is added once, `{ once: true }` removes it when it runs, removal matches the same function value, and listeners run in the order they were added, after the signal has aborted (`signal.aborted` is true), the source's before those of an `AbortSignal.any` signal that depends on it. A listener added later, or removed while others run, does not run. An error a listener throws is reported as uncaught. Other event types and capture listeners fail at conversion.
+
+`signal.onabort = listener` sets the signal's handler, a function of no arguments, and `signal.onabort = null` clears it. As in Node.js, the handler takes its place among the listeners when it is first set (even to `null`) and keeps that place when it is replaced or cleared later. Reading `onabort`, and compound assignments to it, fail at conversion.
 
 ## `DOMException`
 
@@ -450,6 +456,43 @@ Cloning locks the previous `response.body` stream and replaces it with a fresh b
 
 Streams other than a response's body fail at conversion. `FormData` supports string and `Blob` fields (`append`, `set`, `get`, `getAll`, `has`, `delete`, `keys`, `values`, `entries`, `forEach`, `for...of`) and multipart encoding as a `fetch`/`Request`/`Response` body.
 
+## Node.js crypto: `node:crypto`
+
+Import the functions by name from `node:crypto` or `crypto` (or read them from `process.getBuiltinModule('node:crypto')`):
+
+```ts
+import { createHash, createHmac } from 'node:crypto';
+
+export function etag(body: string): string {
+  return createHash('sha256').update(body).digest('base64url');
+}
+
+export function sign(key: Uint8Array, message: string): string {
+  return createHmac('sha512', key).update(message).digest('hex');
+}
+```
+
+- `createHash(algorithm)` and `createHmac(algorithm, key)` take a literal algorithm name: `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`, `sha512-224`, `sha512-256`, `sha3-224`, `sha3-256`, `sha3-384`, `sha3-512` or `ripemd160`, and the other names OpenSSL gives them (`SHA256`, `sha-256`, `RSA-SHA256`, `sha256WithRSAEncryption`, `rmd160`, ...), matched without regard to case. A key is a string (UTF-8) or a `Uint8Array` or `Buffer`.
+- A hash is an object with identity: store it in a local and call `update` several times; `update` returns the same object, so calls chain. `update(data)` takes a string (UTF-8, a lone surrogate as U+FFFD), a `Uint8Array` or a `Buffer`; `update(text, encoding)` decodes the string as `Buffer.from` does.
+- `digest()` returns a `Buffer`; `digest(encoding)` a string, encoded as `buffer.toString(encoding)` does. After `digest`, `update`, `digest` and `copy` of a hash throw `Error: Digest already called`; an HMAC digests to an empty result again, and its `update` throws.
+- `hash.copy()` copies a running hash (an HMAC has no `copy`).
+- `hash(algorithm, data, outputEncoding?)` hashes at once: `'hex'` by default, `'buffer'` for a `Buffer`.
+- `randomBytes(size)` returns a `Buffer` of random bytes from the operating system. A size outside 0 to 2^31 - 1 (or `NaN`) throws Node.js's `RangeError`; a fraction is truncated.
+- `randomUUID()` returns a random version 4 UUID.
+- `timingSafeEqual(a, b)` compares two `Uint8Array`s or `Buffer`s in time independent of their contents; inputs of different lengths throw `RangeError: Input buffers must have the same byte length`.
+
+Encodings (`update`'s input encoding, `digest`'s and `hash`'s output encoding) are literals: `hex`, `base64`, `base64url`, `latin1`, `binary`, `utf8`, `utf-8`, `ascii`, `utf16le`, `utf-16le`, `ucs2` or `ucs-2`. Algorithm names and encodings computed at run time, options (`outputLength`), the callback form of `randomBytes`, namespace and default imports, and the rest of `node:crypto` (ciphers, key derivation, signatures, `KeyObject`, `getHashes`, `randomInt`, `webcrypto`, streams of hashes) fail at conversion. The digests are byte-exact (they are defined by their input); the error objects have Node.js's `name` and `message` but no `code`.
+
+## Node.js zlib: `node:zlib`
+
+Import the functions by name from `node:zlib` or `zlib`:
+
+- `inflateSync(data)` (zlib format), `inflateRawSync(data)` (raw deflate), `gunzipSync(data)` and `unzipSync(data)` (gzip or zlib, by the first two bytes) return a `Buffer` of the decompressed bytes. `data` is a `Uint8Array`, a `Buffer` or a string (UTF-8). As in Node.js, `gunzipSync` and `unzipSync` decode every gzip member of the input in turn unless the bytes after a member start with a zero byte, and bytes after the end of a zlib or raw stream are ignored.
+- Decompressed bytes are defined by the input, so they are Node.js's. So are the errors: a damaged stream throws an `Error` with zlib's message (`incorrect header check`, `invalid distance too far back`, `incorrect data check`, ...), one that stops early `unexpected end of file`, and one that needs a preset dictionary `Missing dictionary`. Damaged and truncated streams are checked against Node.js in `test/zlib-decompress.test.mjs`.
+- `crc32(data, value?)` is the CRC-32 of a string (UTF-8) or `Uint8Array`, continuing from `value`, which must be an integer from 0 to 2^32 - 1 (else Node.js's `RangeError`).
+
+Options (`finishFlush`, `maxOutputLength`, `dictionary`, ...), the asynchronous and stream forms, Brotli and Zstandard, and compression (see [Compression](#compression)) fail at conversion.
+
 ## Node.js OS metadata: `node:os`
 
 Named imports (and `process.getBuiltinModule('node:os')` / `'os'`) provide `platform()`, `arch()`, `EOL`, `endianness()`, `type()`, `tmpdir()`, `homedir()` and `availableParallelism()`.
@@ -492,9 +535,11 @@ Everything not listed above fails at conversion, among them:
 - Web Crypto: RSA, ECDSA, Ed25519, formats other than `'raw'`, `CryptoKey.algorithm` fields beyond `.name`, and algorithm parameters computed at run time;
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
-- `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
-- `AbortSignal` events other than `abort` listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members (besides `now()` and `timeOrigin`), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:os`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
+- `TextDecoder` for the multi-byte legacy encodings other than GBK and gb18030 (see [`TextDecoder`](#textdecoder));
+- `AbortSignal` events other than `abort` listeners and `onabort`, streams other than `response.body` (`ReadableStream`, `WritableStream` and `TransformStream` made by the program, `DecompressionStream`, `CompressionStream`), workers, other `performance` members (besides `now()` and `timeOrigin`), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:crypto`, `node:fs`, `node:os`, `node:path`, `node:url` and `node:zlib` functions above.
+
+Streams made by the program need a streams runtime with Node.js's queuing and chunking (the sizes of the chunks a `DecompressionStream` produces, the order of `start`, `pull` and `transform` callbacks against other jobs), which the host layer does not have yet; `node:zlib`'s synchronous functions decompress whole inputs exactly.
 
 ### Compression
 
-`CompressionStream`, `DecompressionStream` and `node:zlib` fail at conversion. Node.js compresses with its bundled zlib, Chromium's fork, whose output depends on its own hashing and on the processor (it uses CRC32C hashing where the processor has it), so no Rust crate reproduces Node.js's bytes: on 660 inputs (levels 0 to 9, sizes up to 300 KB), zlib-rs 0.6.9 produced Node.js's exact bytes for 419 and stock zlib 1.3.1 (through `libz-sys`) for 406. Byte-identical compression needs Chromium's zlib itself. Decompression is exact in principle (its output is defined by the input) but needs the streams API; packages that compress in JavaScript (such as `fflate`) compile from source instead.
+`CompressionStream`, `DecompressionStream` and `node:zlib`'s compression functions fail at conversion (decompression with `node:zlib` is supported, see [`node:zlib`](#node-js-zlib-nodezlib)). Node.js compresses with its bundled zlib, Chromium's fork, whose output depends on its own hashing and on the processor (it uses CRC32C hashing where the processor has it), so no Rust crate reproduces Node.js's bytes: on 660 inputs (levels 0 to 9, sizes up to 300 KB), zlib-rs 0.6.9 produced Node.js's exact bytes for 419 and stock zlib 1.3.1 (through `libz-sys`) for 406. Byte-identical compression needs Chromium's zlib itself. Decompression is exact (its output is defined by the input): `node:zlib`'s synchronous functions provide it, while `DecompressionStream` needs the streams API; packages that compress in JavaScript (such as `fflate`) compile from source instead.

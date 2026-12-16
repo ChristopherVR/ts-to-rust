@@ -372,7 +372,7 @@ export function status(): number {
 test('getBuiltinModule and process forms the layer cannot make exact fail at conversion', t => {
   const cases = [
     ['export function f(): string { const p = process.getBuiltinModule("node:path"); let q = p; return q.sep; }', /not a value/u],
-    ['const z = process.getBuiltinModule("node:zlib"); export const n = 1;', /does not provide/u],
+    ['const z = process.getBuiltinModule("node:http"); export const n = 1;', /does not provide/u],
     ['export function f(name: "fs"): boolean { return process.getBuiltinModule(name).existsSync("x"); }', /name literal/u],
     ['export function f(): string { return JSON.stringify(process.versions); }', /read by name/u],
     ['export function f(): void { process.exitCode ??= 1; }', /only = assigns/u],
