@@ -32,3 +32,27 @@ test('host reads that would throw, and ECMAScript globals, are not folded', asyn
     ['an ECMAScript global', "export function f(): boolean { return typeof globalThis.Math === 'object'; }", /typeof|unsupported|expected/u],
   ]);
 });
+
+// A built-in prototype member that the lib files lack, read through a cast to feature-detect it
+// (Node.js 24 has no `Uint8Array.prototype.toBase64`): the read and the `const` holding it are
+// `undefined`, so the portable branch runs.
+const PROTOTYPE_SOURCE = `
+const nativeToHex = (Uint8Array.prototype as Uint8Array & { toHexString?: (this: Uint8Array) => string }).toHexString;
+
+export function hex(values: number[]): string {
+  const bytes = new Uint8Array(values);
+  if (nativeToHex) return nativeToHex.call(bytes);
+  let out = '';
+  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+
+export function probe(): string {
+  const direct = typeof (Uint8Array.prototype as Uint8Array & { toHexString?: () => string }).toHexString;
+  return direct + ' ' + (nativeToHex === undefined) + ' ' + hex([1, 171, 255]);
+}
+`;
+
+test('undeclared built-in prototype members read undefined, as in Node.js', async t => {
+  await compareStrings(t, PROTOTYPE_SOURCE, ['probe']);
+});

@@ -4569,14 +4569,16 @@ impl<'m> Emitter<'m> {
                     if environment.is_some() && self.traced_capture(local.ty) {
                         continue;
                     }
-                    if local.borrowed {
+                    // A byte view (`&[u8]`) is a borrowed slice even when not marked borrowed: the
+                    // function value owns a copy of the bytes it reads, as it does an array's.
+                    if local.borrowed || matches!(local.ty, Scalar::Bytes | Scalar::DataView) {
                         write!(
                             outside,
                             "let {emitted} = ::std::borrow::ToOwned::to_owned({emitted}); "
                         )
                         .expect("writing to a String cannot fail");
                         // Only slice-backed values (`&[u8]`, `&[u16]`, `&[T]`) deref after `ToOwned`.
-                        let deref = if matches!(local.ty, Scalar::Bytes | Scalar::Text)
+                        let deref = if matches!(local.ty, Scalar::Bytes | Scalar::DataView | Scalar::Text)
                             || local.ty.element().is_some()
                         {
                             "*"

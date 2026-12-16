@@ -91,6 +91,57 @@ test('package input unions specialize independently from checked callers', async
   `, ['--compile-package', 'codec']);
 });
 
+// The program resolves the package's ESM declarations under bundler conditions while the package
+// is typed from its CommonJS ones: the program's calls are evidence for the same declarations, so
+// callbacks it passes (an option, an argument) seed their declared types, and only the overload
+// it calls seeds the constructor.
+const dualDeclarations = `
+  export interface FormatOptions { digits?: number; decorate?: (text: string) => string }
+  export declare function format(value: number, options?: FormatOptions): string;
+  export declare function each(values: number[], visit: (value: number, index: number) => void): void;
+  export declare class Counter {
+    constructor(start?: number);
+    constructor(onChange: (count: number) => void);
+    add(step: number): number;
+  }
+`;
+const dual = {
+  dual: {
+    'package.json': JSON.stringify({ name: 'dual', main: 'lib/index.cjs', exports: { '.': {
+      import: { types: './esm/index.d.ts', default: './lib/index.cjs' },
+      require: { types: './lib/index.d.cts', default: './lib/index.cjs' } } } }),
+    'esm/index.d.ts': dualDeclarations,
+    'lib/index.d.cts': dualDeclarations,
+    'lib/index.cjs': `
+      function format(value, options) {
+        var text = String(value * ((options && options.digits) || 1));
+        var decorate = options && options.decorate;
+        return decorate ? decorate(text) : text;
+      }
+      function each(values, visit) { for (var i = 0; i < values.length; i++) visit(values[i], i); }
+      function Counter(start) { this.count = start || 0; }
+      Counter.prototype.add = function (step) { this.count += step; return this.count; };
+      exports.format = format;
+      exports.each = each;
+      exports.Counter = Counter;
+    `,
+  },
+};
+
+test('packages with CommonJS and ESM declarations take the program calls as evidence', async t => {
+  await matchesNode(t, [dual], `
+    import { Counter, each, format } from 'dual';
+    export function money(): string { return format(3.14159, { digits: 2, decorate: text => text + ' USD' }); }
+    export function plain(): string { return format(2.5); }
+    export function visited(): string {
+      const seen: string[] = [];
+      each([4, 5], (value, index) => { seen.push(index + ':' + value); });
+      return seen.join(',');
+    }
+    export function counted(): number { const counter = new Counter(3); counter.add(2); return counter.add(1); }
+  `, ['--compile-package', 'dual']);
+});
+
 test('package inference preserves multiple typed array kinds in fields and returned values', async t => {
   await matchesNode(t, [{ samples: {
     'package.json': JSON.stringify({ name: 'samples', main: 'index.js', types: 'index.d.ts' }),

@@ -86,6 +86,13 @@ Host APIs:
 - `ts-to-rust project --entry file.ts` converts package entry points with `--compile-package`,
   `--package-source`, `--interop-package` and `--builtin-package`, and reports them in `entries`;
   `--entries-only` skips the per-source sweep.
+- A built-in prototype member the lib files do not declare, read through a cast for feature
+  detection (`Uint8Array.prototype.toBase64`), is `undefined`, as in Node.js 24.
+- A returned function value that captures a `Uint8Array` or `DataView` parameter owns a copy of
+  its bytes (rustc rejected the borrowed slice with `lifetime may not live long enough`).
+- JavaScript packages: caller evidence for a package function is keyed by its declaration path,
+  so a package typed by both `.d.cts` and `.d.ts` files is seeded from the declarations the
+  program resolves, and only the overloads the program calls are seeded.
 - `TS_TO_RUST_DUMP_PACKAGE=1` prints the typed modules lowered from JavaScript packages.
 
 ## 0.1.0

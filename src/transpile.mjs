@@ -3865,6 +3865,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `const fs = process.getBuiltinModule('node:fs')`: resolved where its functions are called.
       if (ts.isVariableStatement(statement) && host.moduleBinding(statement)) continue;
       if (ts.isVariableStatement(statement) && dateTimeFormatBinding(statement)) continue;
+      // A feature-detection constant that reads `undefined` (see `missingBuiltinBinding`).
+      if (ts.isVariableStatement(statement) && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)
+          && statement.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name))) continue;
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (ts.isVariableStatement(statement)) {
@@ -5595,6 +5598,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return value;
     }
     if (isUndefined(node)) return { type: 'undefined', ir: null, null: stripParens(node).kind === K.NullKeyword };
+    if (missingBuiltinMember(node) || missingBuiltinBinding(node)) return { type: 'undefined', ir: null };
     if (ts.isVoidExpression(node)) {
       const operand = expression(node.expression, locals);
       if (!operand.ir) return { type: 'undefined', ir: null };
@@ -13326,8 +13330,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return found;
   }
 
+  // A member of a built-in prototype that the program's lib files do not declare, read through a
+  // cast for feature detection (`(Uint8Array.prototype as Uint8Array & { toBase64?: () => string })
+  // .toBase64`): Node.js 24, the reference host, lacks it, so it reads `undefined`.
+  function unwrapCasts(node) {
+    while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)
+        || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
+    return node;
+  }
+  function missingBuiltinMember(node) {
+    node = unwrapCasts(node);
+    if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return false;
+    const target = unwrapCasts(node.expression);
+    if (!ts.isPropertyAccessExpression(target) || target.name.text !== 'prototype' || !ts.isIdentifier(target.expression)
+        || !builtin(target.expression)) return false;
+    return !checker.getPropertyOfType(checker.getTypeAtLocation(target), node.name.text);
+  }
+  // A `const` initialized with such a read: it holds `undefined` wherever it is in scope.
+  function missingBuiltinBinding(node) {
+    node = unwrapCasts(node);
+    if (!ts.isIdentifier(node)) return false;
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    return Boolean(declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+      && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer && missingBuiltinMember(declaration.initializer));
+  }
+
   function hostTypeof(subject) {
     subject = stripParens(subject);
+    if (missingBuiltinMember(subject) || missingBuiltinBinding(subject)) return 'undefined';
     if (ts.isMetaProperty(subject) && subject.keywordToken === K.ImportKeyword || namespaceOf(subject)) return 'object';
     if (timerHandle(subject)) {
       const type = typeAt(subject);
@@ -16052,6 +16082,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isVariableStatement(node)) {
       ensureModifiers(node, []);
       if (host.moduleBinding(node) || dateTimeFormatBinding(node)) return [];
+      // Feature-detection constants that read `undefined` (see `missingBuiltinBinding`): their
+      // tests fold, and any other use fails where it is read.
+      if (node.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name))) return [];
       return declarationsIr(node.declarationList, locals);
     }
     if (ts.isExpressionStatement(node)) {
