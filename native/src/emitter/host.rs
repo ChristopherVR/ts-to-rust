@@ -59,6 +59,9 @@ enum Param {
     Bool,
     /// A compile-time integer (a literal the front end computed), such as key usage bits.
     Bits,
+    /// Web Crypto key usages: a literal of their codes as decimal digits (`0` for none),
+    /// passed as a `&[u8]` of the codes in order.
+    Usages,
 }
 
 /// What an operation returns.
@@ -99,6 +102,18 @@ fn text() -> Scalar {
 
 fn promised_bytes() -> Scalar {
     Scalar::promise(Scalar::typed_of(Typed::U8)).expect("a promise of bytes")
+}
+
+fn key_pair() -> Scalar {
+    Scalar::host(Host::CryptoKeyPair)
+}
+
+fn promised_pair() -> Scalar {
+    Scalar::promise(key_pair()).expect("a promise of a key pair")
+}
+
+fn dynamic() -> Scalar {
+    Scalar::dynamic()
 }
 
 fn promised_key() -> Scalar {
@@ -452,6 +467,21 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                 ],
             ),
             (Some("host_subtle_gen"), &[r#"getrandom = "=0.3.4""#]),
+            (
+                Some("host_subtle_asym"),
+                &[
+                    r#"ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }"#,
+                    r#"getrandom = "=0.3.4""#,
+                    r#"p256 = { version = "=0.13.2", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }"#,
+                    r#"p384 = { version = "=0.13.1", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }"#,
+                    r#"p521 = { version = "=0.13.3", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }"#,
+                    r#"pkcs8 = "=0.10.2""#,
+                    r#"rand_core = "=0.6.4""#,
+                    r#"rsa = { version = "=0.9.10", default-features = false, features = ["hazmat", "std", "u64_digit"] }"#,
+                    r#"spki = "=0.7.3""#,
+                    r#"x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets"] }"#,
+                ],
+            ),
         ],
     ),
 ];
@@ -470,7 +500,7 @@ macro_rules! op {
     };
 }
 
-use Param::{Bits, Bool, Bytes, DataView, Number, Text, TypedBytes, Value};
+use Param::{Bits, Bool, Bytes, DataView, Number, Text, TypedBytes, Usages, Value};
 
 const OPS: &[Op] = &[
     op!(
@@ -2992,7 +3022,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "import_aes_cbc",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Bool, Bits],
+        [Value(subtle), Bytes, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3001,7 +3031,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "import_hmac",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Text, Bool, Bits],
+        [Value(subtle), Bytes, Text, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3082,7 +3112,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "import_aes_ctr",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Bool, Bits],
+        [Value(subtle), Bytes, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3091,7 +3121,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "import_aes_gcm",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Bool, Bits],
+        [Value(subtle), Bytes, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3100,7 +3130,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "import_aes_kw",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Bool, Bits],
+        [Value(subtle), Bytes, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3109,7 +3139,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "import_pbkdf2",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Bool, Bits],
+        [Value(subtle), Bytes, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3118,7 +3148,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "import_hkdf",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Bool, Bits],
+        [Value(subtle), Bytes, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3181,7 +3211,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "unwrap_key_aes_kw_aes",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Value(key), Number, Bool, Bits],
+        [Value(subtle), Bytes, Value(key), Number, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3190,7 +3220,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "unwrap_key_aes_kw_hmac",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Value(key), Text, Bool, Bits],
+        [Value(subtle), Bytes, Value(key), Text, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3226,7 +3256,7 @@ const OPS: &[Op] = &[
             Number,
             Number,
             Bool,
-            Bits
+            Usages
         ],
         Returns::Type(promised_key),
         false
@@ -3245,7 +3275,7 @@ const OPS: &[Op] = &[
             Number,
             Number,
             Bool,
-            Bits
+            Usages
         ],
         Returns::Type(promised_key),
         false
@@ -3264,7 +3294,7 @@ const OPS: &[Op] = &[
             Text,
             Number,
             Bool,
-            Bits
+            Usages
         ],
         Returns::Type(promised_key),
         false
@@ -3283,7 +3313,7 @@ const OPS: &[Op] = &[
             Text,
             Number,
             Bool,
-            Bits
+            Usages
         ],
         Returns::Type(promised_key),
         false
@@ -3293,7 +3323,7 @@ const OPS: &[Op] = &[
         CRYPTO,
         "generate_aes_key",
         Some("host_subtle_gen"),
-        [Value(subtle), Number, Number, Bool, Bits],
+        [Value(subtle), Number, Number, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -3302,7 +3332,222 @@ const OPS: &[Op] = &[
         CRYPTO,
         "generate_hmac_key",
         Some("host_subtle_gen"),
-        [Value(subtle), Text, Number, Bool, Bits],
+        [Value(subtle), Text, Number, Bool, Usages],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "key.algorithmLength",
+        CRYPTO,
+        "key_algorithm_length",
+        Some("host_subtle"),
+        [Value(key)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "key.algorithmCurve",
+        CRYPTO,
+        "key_algorithm_curve",
+        Some("host_subtle"),
+        [Value(key)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "key.algorithmHash",
+        CRYPTO,
+        "key_algorithm_hash",
+        Some("host_subtle"),
+        [Value(key)],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "key.algorithmModulusLength",
+        CRYPTO,
+        "key_algorithm_modulus_length",
+        Some("host_subtle"),
+        [Value(key)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "key.algorithmPublicExponent",
+        CRYPTO,
+        "key_algorithm_public_exponent",
+        Some("host_subtle"),
+        [Value(key)],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "keyPair.publicKey",
+        CRYPTO,
+        "pair_public_key",
+        Some("host_subtle_asym"),
+        [Value(key_pair)],
+        Returns::Type(key),
+        false
+    ),
+    op!(
+        "keyPair.privateKey",
+        CRYPTO,
+        "pair_private_key",
+        Some("host_subtle_asym"),
+        [Value(key_pair)],
+        Returns::Type(key),
+        false
+    ),
+    op!(
+        "importAsymmetric",
+        CRYPTO,
+        "import_asymmetric",
+        Some("host_subtle_asym"),
+        [Value(subtle), Number, Bytes, Number, Text, Bool, Usages],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "exportKeySpki",
+        CRYPTO,
+        "export_key_spki",
+        Some("host_subtle_asym"),
+        [Value(subtle), Value(key)],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "exportKeyPkcs8",
+        CRYPTO,
+        "export_key_pkcs8",
+        Some("host_subtle_asym"),
+        [Value(subtle), Value(key)],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "generateKeyPair",
+        CRYPTO,
+        "generate_key_pair",
+        Some("host_subtle_asym"),
+        [Value(subtle), Number, Text, Bool, Usages],
+        Returns::Type(promised_pair),
+        false
+    ),
+    op!(
+        "generateRsaKeyPair",
+        CRYPTO,
+        "generate_rsa_key_pair",
+        Some("host_subtle_asym"),
+        [Value(subtle), Number, Number, Bytes, Text, Bool, Usages],
+        Returns::Type(promised_pair),
+        false
+    ),
+    op!(
+        "signAsymmetric",
+        CRYPTO,
+        "sign_asymmetric",
+        Some("host_subtle_asym"),
+        [Value(subtle), Number, Text, Number, Value(key), Bytes],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "verifyAsymmetric",
+        CRYPTO,
+        "verify_asymmetric",
+        Some("host_subtle_asym"),
+        [
+            Value(subtle),
+            Number,
+            Text,
+            Number,
+            Value(key),
+            Bytes,
+            Bytes
+        ],
+        Returns::Type(promised_bool),
+        false
+    ),
+    op!(
+        "encryptRsaOaep",
+        CRYPTO,
+        "encrypt_rsa_oaep",
+        Some("host_subtle_asym"),
+        [Value(subtle), Bytes, Value(key), Bytes],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "decryptRsaOaep",
+        CRYPTO,
+        "decrypt_rsa_oaep",
+        Some("host_subtle_asym"),
+        [Value(subtle), Bytes, Value(key), Bytes],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "deriveBitsAgreement",
+        CRYPTO,
+        "derive_bits_agreement",
+        Some("host_subtle_asym"),
+        [Value(subtle), Number, Value(key), Value(key), Number],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "deriveKeyAgreementAes",
+        CRYPTO,
+        "derive_key_agreement_aes",
+        Some("host_subtle_asym"),
+        [
+            Value(subtle),
+            Number,
+            Value(key),
+            Value(key),
+            Number,
+            Number,
+            Bool,
+            Usages
+        ],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "deriveKeyAgreementHmac",
+        CRYPTO,
+        "derive_key_agreement_hmac",
+        Some("host_subtle_asym"),
+        [
+            Value(subtle),
+            Number,
+            Value(key),
+            Value(key),
+            Text,
+            Number,
+            Bool,
+            Usages
+        ],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
+        "exportKeyJwk",
+        CRYPTO,
+        "export_key_jwk",
+        Some("host_subtle_jwk"),
+        [Value(subtle), Value(key)],
+        Returns::Type(promised_dynamic),
+        false
+    ),
+    op!(
+        "importKeyJwk",
+        CRYPTO,
+        "import_key_jwk",
+        Some("host_subtle_jwk"),
+        [Value(subtle), Value(dynamic), Number, Text, Bool, Usages],
         Returns::Type(promised_key),
         false
     ),
@@ -4292,6 +4537,11 @@ pub(crate) fn throws(name: &str, update: bool) -> bool {
     op(name).is_some_and(|op| op.throws)
 }
 
+/// Whether a type is a float typed array (`getRandomValues` rejects them).
+fn float_array(ty: Scalar) -> bool {
+    matches!(ty.typed(), Some(Typed::F16 | Typed::F32 | Typed::F64))
+}
+
 /// Whether a type can be copied by `structuredClone` with an exact result: primitives, strings,
 /// and arrays, records, dictionaries, `Map`s, `Set`s and typed arrays of them. Functions, class
 /// instances (which lose their prototype), promises and host objects cannot.
@@ -4436,6 +4686,19 @@ impl Emitter<'_> {
             Param::Bool => self
                 .expression(arg, scope)?
                 .expect(Scalar::Bool, "host boolean argument"),
+            Param::Usages => match arg {
+                Expr::Literal { value, .. }
+                    if value.bytes().all(|digit| matches!(digit, b'0'..=b'8')) =>
+                {
+                    let codes: Vec<String> = value
+                        .bytes()
+                        .filter(|digit| *digit != b'0')
+                        .map(|digit| format!("{}_u8", digit - b'0'))
+                        .collect();
+                    Ok(format!("&[{}]", codes.join(", ")))
+                }
+                _ => invalid("Web Crypto usages must be a literal"),
+            },
             Param::Bits => match arg {
                 Expr::Literal { value, .. } if value.parse::<u32>().is_ok() => {
                     Ok(format!("{value}_u32"))
@@ -4471,8 +4734,11 @@ impl Emitter<'_> {
         self.host_module(op.module)?;
         if let Some(fragment) = op.fragment {
             self.require_helpers(&[fragment]);
-            if fragment == "host_subtle_gen" {
-                self.require_helpers(&["host_subtle"]);
+            match fragment {
+                "host_subtle_gen" | "host_subtle_asym" => self.require_helpers(&["host_subtle"]),
+                // A JSON Web Key of an EC, Ed25519, X25519 or RSA key uses their runtime.
+                "host_subtle_jwk" => self.require_helpers(&["host_subtle", "host_subtle_asym"]),
+                _ => {}
             }
         }
         let result = match op.returns {
@@ -4490,13 +4756,22 @@ impl Emitter<'_> {
                                 | Typed::U16
                                 | Typed::I32
                                 | Typed::U32
+                                | Typed::F16
+                                | Typed::F32
+                                | Typed::F64
                         )
                     )
                 {
-                    return invalid("getRandomValues fills an integer typed array");
+                    return invalid("getRandomValues fills a typed array");
                 }
                 ty
             }
+        };
+        // A float array: Node.js throws a TypeMismatchError (after evaluating the array).
+        let function = if name == "getRandomValues" && float_array(result) {
+            "reject_random_array"
+        } else {
+            op.function
         };
         let mut rendered = Vec::new();
         for (index, (param, arg)) in op.params.iter().zip(args).enumerate() {
@@ -4513,7 +4788,7 @@ impl Emitter<'_> {
             };
             rendered.push(self.host_argument(param, arg, scope)?);
         }
-        let path = format!("self::{}::{}", op.module, op.function);
+        let path = format!("self::{}::{function}", op.module);
         let call = if op.params.is_empty() {
             path
         } else {
@@ -4700,18 +4975,26 @@ impl Emitter<'_> {
         self.host_module(module)?;
         self.require_helpers(&["host_random"]);
         let (emitted, ty) = self.mutable_sequence(name, scope, op)?;
-        if !matches!(
-            ty.typed(),
-            Some(
-                Typed::I8
-                    | Typed::U8
-                    | Typed::U8Clamped
-                    | Typed::I16
-                    | Typed::U16
-                    | Typed::I32
-                    | Typed::U32
+        // A float array: Node.js throws a TypeMismatchError.
+        let function = if float_array(ty) {
+            "reject_random_values"
+        } else {
+            function
+        };
+        if !float_array(ty)
+            && !matches!(
+                ty.typed(),
+                Some(
+                    Typed::I8
+                        | Typed::U8
+                        | Typed::U8Clamped
+                        | Typed::I16
+                        | Typed::U16
+                        | Typed::I32
+                        | Typed::U32
+                )
             )
-        ) {
+        {
             return invalid("getRandomValues fills an integer typed array");
         }
         let mut rendered = Vec::new();

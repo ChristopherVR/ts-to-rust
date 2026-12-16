@@ -13863,6 +13863,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return statements;
   }
 
+  // `const { publicKey, privateKey } = await crypto.subtle.generateKey(...)`.
+  function keyPairPattern(pattern, expr, mutable, locals) {
+    const name = '__tsr_record' + forOfEntries++;
+    const statements = [{ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir }];
+    for (const item of pattern.elements) {
+      const key = item.propertyName ?? item.name;
+      if (item.dotDotDotToken || item.initializer || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))
+          || key.text !== 'publicKey' && key.text !== 'privateKey') {
+        fail(item, 'a key pair binding takes publicKey and privateKey');
+      }
+      const value = { type: 'host<cryptokey>', ir: { kind: 'host', op: `keyPair.${key.text}`, args: [{ kind: 'variable', name }] } };
+      statements.push(...bindTarget(item.name, value, mutable, locals));
+    }
+    return statements;
+  }
+
   function objectPattern(pattern, expr, mutable, locals) {
     const fields = recordFields(expr.type);
     const table = indexedRecords.get(recordOf(expr.type));
@@ -14353,6 +14369,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return objectPattern(decl.name, expr, mutable, locals);
       }
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<readresult>') return readResultPattern(decl.name, expr, mutable, locals);
+      if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<cryptokeypair>') return keyPairPattern(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
         if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
           fail(decl, 'only const destructuring of a Uint8Array binding is supported');

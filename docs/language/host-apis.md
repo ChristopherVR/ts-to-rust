@@ -32,6 +32,8 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_blob` | In-memory Blob construction, slicing and asynchronous reads | none (std) |
 | `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` |
 | `__tsr_host_crypto`, subtle part | `crypto.subtle` | `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `hmac = "=0.12.1"`, `aes = "=0.8.4"`, `cbc = "=0.1.2"` (feature `alloc`) |
+| `__tsr_host_crypto`, asymmetric part | ECDSA, ECDH, Ed25519, X25519, RSA-OAEP, RSA-PSS, RSASSA-PKCS1-v1_5, `spki`/`pkcs8` keys | `p256 = "=0.13.2"`, `p384 = "=0.13.1"`, `p521 = "=0.13.3"` (features `ecdh`, `ecdsa`, `pkcs8`, `std`), `ed25519-dalek = "=2.2.0"`, `x25519-dalek = "=2.0.1"` (feature `static_secrets`), `rsa = "=0.9.10"` (features `hazmat`, `std`, `u64_digit`), `pkcs8 = "=0.10.2"`, `spki = "=0.7.3"`, `rand_core = "=0.6.4"`, `getrandom = "=0.3.4"` |
+| `__tsr_host_crypto`, JWK part | `importKey('jwk', ...)`, `exportKey('jwk', ...)` | none (uses the asymmetric part and [dynamic values](dynamic-values.md)) |
 | (inline) | `structuredClone` | none |
 | `__tsr_host_fetch` | `fetch`, `Response`, `Headers` (see [`fetch`](#fetch)) | `ureq = "=3.6.0"` (features `rustls`, `gzip`) on targets other than `wasm32`; `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32` |
 | `__tsr_host_canvas` | Canvas 2D with `--target browser` (see [Canvas](#canvas)) | `tiny-skia = "=0.12.0"` and `svgtypes = "=0.16.2"` on targets other than `wasm32`; `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32` |
@@ -368,7 +370,7 @@ A program that returns normally ends with `process.exitCode` in Node.js. Compile
 
 ## `structuredClone`
 
-`structuredClone(value)` of a value whose type is made of numbers, booleans, strings, `bigint`s, `Date`s, `RegExp`s, `Blob`s, typed arrays, arrays, records, dictionaries, `Map`s, `Set`s, primitive unions and optional values: an owned deep copy. Compiled values never share (see [the value model](../how-it-works.md#values-and-handles)), so a copy is exactly what JavaScript's clone is; `-0`, `NaN` and property order are kept. `Date`, `RegExp` and `Blob` clones produce distinct instances (`RegExp` resets `lastIndex` to 0).
+`structuredClone(value)` (or `structuredClone(value, options)` with options that transfer nothing: `undefined`, `{}` or `{ transfer: [] }`) of a value whose type is made of numbers, booleans, strings, `bigint`s, `Date`s, `RegExp`s, `Blob`s, typed arrays, arrays, records, dictionaries, `Map`s, `Set`s, primitive unions and optional values: an owned deep copy. Compiled values never share (see [the value model](../how-it-works.md#values-and-handles)), so a copy is exactly what JavaScript's clone is; `-0`, `NaN` and property order are kept. `Date`, `RegExp` and `Blob` clones produce distinct instances (`RegExp` resets `lastIndex` to 0).
 
 Fails at conversion: the `options` argument (transfer lists), and values whose clone differs from the original in JavaScript or throws: functions (`DataCloneError`), class instances (the clone is a plain object without the prototype), promises, errors, symbols and host objects.
 
@@ -376,7 +378,7 @@ Fails at conversion: the `options` argument (transfer lists), and values whose c
 
 ### `crypto.getRandomValues`
 
-`crypto.getRandomValues(array)` fills an `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array` or `Uint32Array` with random values from the operating system (`getrandom`):
+`crypto.getRandomValues(array)` fills an `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array` or `Uint32Array` with random values from the operating system (`getrandom`). A `Float16Array`, `Float32Array` or `Float64Array` throws `TypeMismatchError: The data argument must be an integer-type TypedArray` (code 17), as Node.js does. The array is given:
 
 - as a statement on a local (or a parameter the function changes, which callers lend mutably, as for `bytes.fill`);
 - as a value of a fresh array: `crypto.getRandomValues(new Uint32Array(1))[0]`.
@@ -406,9 +408,19 @@ A random version 4 UUID in lowercase hexadecimal.
 | `deriveBits({ name: 'PBKDF2', salt, iterations, hash } \| { name: 'HKDF', hash, salt, info }, baseKey, length)` | Derives bits with PBKDF2-HMAC or HKDF. |
 | `deriveKey(kdfAlgorithm, baseKey, { name: 'AES-CBC' \| 'AES-CTR' \| 'AES-GCM' \| 'AES-KW', length } \| { name: 'HMAC', hash, length? }, extractable, usages)` | Derives an AES or HMAC `CryptoKey`. |
 | `sign('HMAC', key, data)` / `verify('HMAC', key, signature, data)` | `verify` compares in constant time; a signature of another length is `false`. |
+| `importKey('raw' \| 'spki' \| 'pkcs8', key, { name: 'ECDSA' \| 'ECDH', namedCurve } \| 'Ed25519' \| 'X25519' \| { name: 'RSA-OAEP' \| 'RSA-PSS' \| 'RSASSA-PKCS1-v1_5', hash }, extractable, usages)` | `P-256`, `P-384`, `P-521` (a string computed at run time); `'raw'` imports public keys only (EC points compressed or not, 32-byte Ed25519/X25519 keys), RSA keys only `spki`/`pkcs8`. Malformed keys, curve mismatches and usage errors reject with Node.js's `DataError`/`SyntaxError` messages. |
+| `importKey('jwk', jwk, algorithm, extractable, usages)` | A `JsonWebKey` (an object literal, a `JSON.parse` result or an exported key: see [dynamic values](dynamic-values.md)) for any algorithm above but PBKDF2 and HKDF. `kty`, `crv`, `alg`, `use`, `key_ops` and `ext` are checked as Node.js checks them. |
+| `exportKey('raw' \| 'spki' \| 'pkcs8' \| 'jwk', key)` | `'raw'`: AES and HMAC keys, and EC/Ed25519/X25519 public keys; `'spki'`/`'pkcs8'`: public/private asymmetric keys (DER, byte for byte as Node.js writes them); `'jwk'`: a `JsonWebKey` dynamic value with Node.js's member order. A key that cannot be exported in a format rejects with Node.js's `NotSupportedError`/`InvalidAccessError`. |
+| `generateKey({ name: 'ECDSA' \| 'ECDH', namedCurve } \| 'Ed25519' \| 'X25519' \| { name: RSA algorithm, modulusLength, publicExponent, hash }, extractable, usages)` | A `CryptoKeyPair` (`pair.publicKey`, `pair.privateKey`, or `const { publicKey, privateKey } = ...`). Public keys are extractable, private keys as given; usages are split between the keys in Node.js's order. RSA generation is slow for large moduli, as in Node.js. |
+| `sign({ name: 'ECDSA', hash } \| 'Ed25519' \| { name: 'RSA-PSS', saltLength } \| 'RSASSA-PKCS1-v1_5', key, data)` / `verify(...)` | ECDSA signatures are raw `r \|\| s` (64, 96 or 132 bytes) and randomized, as in Node.js; RSA-PSS uses a random salt; Ed25519 and RSASSA-PKCS1-v1_5 signatures are deterministic and byte-identical to Node.js's. |
+| `encrypt({ name: 'RSA-OAEP', label? }, key, data)` / `decrypt(...)` | OAEP with MGF1 over the key's hash. |
+| `deriveBits({ name: 'ECDH' \| 'X25519', public }, privateKey, length?)` / `deriveKey({ name: 'ECDH' \| 'X25519', public }, privateKey, AES or HMAC algorithm, extractable, usages)` | Key agreement; an omitted or `null` length derives every bit, a length that is not a multiple of 8 masks the last byte. |
 | `key.type`, `key.extractable`, `key.usages`, `key.algorithm.name` | Inspects the `CryptoKey`'s metadata. |
+| `(key.algorithm as EcKeyAlgorithm).namedCurve`, `(... as AesKeyAlgorithm \| HmacKeyAlgorithm).length`, `(... as RsaHashedKeyAlgorithm).modulusLength` / `.publicExponent` / `.hash.name`, `(... as HmacKeyAlgorithm).hash.name` | Reads an algorithm member through the cast the declarations need. A cast that does not hold (`namedCurve` of an AES key) panics, as the compiler's other casts do; `hash.name` of a key without a hash throws Node.js's `TypeError`. |
 
-Algorithm names other than `digest`'s must be string literals (or `{ name: '...' }` literals), and usages an array literal, so the operation is known at compile time. The results are `ArrayBuffer`s; see the next section.
+Algorithm names other than `digest`'s must be string literals (or `{ name: '...' }` literals), and usages an array literal, so the operation is known at compile time. An algorithm can also be a `const` local initialized with such a literal whose members are literals or `const` bindings, when the local is used only as `crypto.subtle` arguments (`const params = { name: 'AES-GCM', iv }; await subtle.encrypt(params, key, data)`). Hashes, curves and other parameters may be computed at run time. The key formats must be string literals. The results are `ArrayBuffer`s; see the next section.
+
+The RSA operations use the `rsa` crate's constant-time-blinded private-key primitive (`rsa::hazmat`); the padding schemes (PKCS #1 v1.5, PSS, OAEP) are implemented in the runtime. The `rsa` crate has a published timing side channel advisory (RUSTSEC-2023-0071, "Marvin") with no fixed release; do not use compiled RSA decryption where an attacker can measure timing of many decryptions.
 
 ### `ArrayBuffer` results
 
@@ -489,9 +501,9 @@ Text needs fonts, which a native program does not have, so `fillText`, `strokeTe
 
 Everything not listed above fails at conversion, among them:
 
-- Web Crypto: RSA, ECDSA, Ed25519, formats other than `'raw'`, `CryptoKey.algorithm` fields beyond `.name`, and algorithm parameters computed at run time;
-- `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
-- `structuredClone` with options, and of the values listed above;
+- Web Crypto: algorithm names and key formats computed at run time, algorithm objects that are not literals (or `const` locals used only as `crypto.subtle` arguments), `key.algorithm` as a value, `wrapKey`/`unwrapKey` other than AES-KW of `'raw'` keys, `SHA3-*` and other experimental Node.js algorithms (`Ed448`, `X448`, ML-DSA, ...), and importing or exporting PBKDF2/HKDF keys as JWK;
+- `getRandomValues` of `BigInt64Array`s and `BigUint64Array`s (the compiler has no 64-bit typed arrays) or of arrays that are neither fresh nor a changeable local (`rows[0]`: the compiler's typed arrays do not share storage, so the filled array would not be the one read later);
+- `structuredClone` with options that transfer objects (transferring detaches an `ArrayBuffer`, which the compiler's buffer model does not have), and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
 - `AbortSignal` events other than `abort` listeners, streams other than `response.body` (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, other `performance` members (besides `now()` and `timeOrigin`), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:os`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
