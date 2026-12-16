@@ -444,9 +444,11 @@ pub mod __tsr_async {
         #[cfg(all(not(test), not(target_arch = "wasm32")))]
         {
             flush_warnings();
-            // Node.js ends the lines of a fatal error with CRLF on Windows.
+            // Node.js ends the lines of a fatal error with CRLF on Windows (an inspected object
+            // can have several).
             let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
-            ::std::eprint!("{error}{end}");
+            let text = ::std::format!("{error}").replace('\n', end);
+            ::std::eprint!("{text}{end}");
             ::std::process::exit(1)
         }
     }

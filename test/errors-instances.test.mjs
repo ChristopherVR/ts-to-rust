@@ -1,5 +1,9 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
+import { build } from 'esbuild';
+import { compareAwaited, compareStrings, rejects, success, workspace } from './support/compare.mjs';
+import { matchesNode } from './support/interop.mjs';
 
 test('objects of classes not extending Error can be thrown and caught', async t => {
   await compareStrings(t, `
@@ -144,34 +148,278 @@ export async function rejections(): Promise<string> {
 `, ['rejections']);
 });
 
-test('unsupported uses of thrown class instances fail at conversion', async t => {
+test('reads of a caught value that is not narrowed dispatch over the thrown classes', async t => {
+  await compareAwaited(t, `
+class HttpFailure {
+  extra?: string;
+  constructor(public status: number, public detail: string) {}
+  get shout(): string { return this.detail.toUpperCase(); }
+}
+class NotFound extends HttpFailure {
+  tag = 'nf';
+  constructor(public path: string) { super(404, 'missing'); }
+}
+class Failure { constructor(public message: string, public code: number) {} }
+class Plain {}
+
+function fetchPage(path: string): string {
+  if (path === '/') return 'home';
+  if (path === '/admin') throw new HttpFailure(403, 'forbidden');
+  if (path === '/failure') throw new Failure('boom', 7);
+  if (path === '/plain') throw new Plain();
+  if (path === '/error') throw new TypeError('bad');
+  if (path === '/data') throw { status: 1, detail: 'data' };
+  if (path === '/null') throw null;
+  if (path === '/text') throw 'text';
+  throw new NotFound(path);
+}
+
+const paths = ['/', '/admin', '/failure', '/plain', '/error', '/data', '/null', '/text', '/x'];
+
+export function reads(): string {
+  const out: string[] = [];
+  for (const p of paths) {
+    try {
+      out.push(fetchPage(p));
+    } catch (e: any) {
+      out.push(String(e?.status), String(e?.detail), String(e?.path), String(e?.shout), String(e?.tag),
+        String(e?.message), String(e?.code), String(e?.extra), \`\${e?.['status']}\`);
+    }
+  }
+  return out.join(',');
+}
+
+export function asserted(): string {
+  const out: string[] = [];
+  for (const p of paths.filter(p => p !== '/null')) {
+    try {
+      fetchPage(p);
+    } catch (e) {
+      const message: unknown = (e as Error).message;
+      out.push(String(message), typeof message, String((e as Error).name), String((e as { status: number }).status),
+        \`\${(e as Error).message}!\`, String(JSON.stringify(e)));
+    }
+  }
+  return out.join(',');
+}
+
+export function enumerated(): string {
+  const out: string[] = [];
+  for (const p of paths.filter(p => p !== '/null')) {
+    try {
+      fetchPage(p);
+    } catch (e: any) {
+      out.push(JSON.stringify(Object.keys(e)), JSON.stringify(Object.entries(e)), String(Object.hasOwn(e, 'status')),
+        String(Array.isArray(e)), String(e == null));
+    }
+  }
+  return out.join(' ');
+}
+
+export function live(): string {
+  const failure = new HttpFailure(500, 'before');
+  try {
+    throw failure;
+  } catch (e: any) {
+    failure.detail = 'after';
+    return String(e.detail) + ' ' + String(e.shout) + ' ' + JSON.stringify(e);
+  }
+}
+
+export async function rejected(): Promise<string> {
+  const out: string[] = [await Promise.reject(new Failure('r', 3)).catch((e: any) => String(e.code) + String(e.message))];
+  const results = await Promise.allSettled([Promise.reject(new NotFound('/r')), Promise.reject(new Plain())]);
+  for (const r of results) if (r.status === 'rejected') out.push(String(r.reason.path), JSON.stringify(r.reason));
+  return out.join(',');
+}
+`, ['reads', 'asserted', 'enumerated', 'live', 'rejected']);
+});
+
+test('reads of a caught value that is not narrowed see Error subclass fields', async t => {
+  await compareStrings(t, `
+class AppError extends Error {
+  constructor(message: string, public code: number) { super(message); this.name = 'AppError'; }
+}
+class Failure { constructor(public code: number) {} }
+
+function fail(n: number): string {
+  if (n === 0) throw new AppError('app', 9);
+  if (n === 1) throw new Failure(5);
+  if (n === 2) throw new RangeError('range');
+  return 'ok';
+}
+
+export function reads(): string {
+  const out: string[] = [];
+  for (const n of [0, 1, 2, 3]) {
+    try {
+      out.push(fail(n));
+    } catch (e: any) {
+      out.push(String(e.code), String(e.message), String(e.name));
+    }
+  }
+  return out.join(',');
+}
+`, ['reads']);
+});
+
+test('thrown objects of classes converting themselves convert as in JavaScript', async t => {
+  await compareAwaited(t, `
+class Named { constructor(public label: string) {} toString(): string { return 'Named(' + this.label + ')'; } }
+class Valued { valueOf(): number { return 42; } }
+class Prim { [Symbol.toPrimitive](hint: string): string { return 'prim:' + hint; } }
+class Tagged { get [Symbol.toStringTag](): string { return 'Tagged'; } }
+class Sub extends Named { constructor() { super('sub'); } }
+class Plain { x = 1; }
+
+function fail(n: number): string {
+  if (n === 0) throw new Named('a');
+  if (n === 1) throw new Valued();
+  if (n === 2) throw new Prim();
+  if (n === 3) throw new Tagged();
+  if (n === 4) throw new Sub();
+  if (n === 5) throw new Plain();
+  if (n === 6) throw new Error('err');
+  if (n === 7) throw 'str';
+  return 'ok';
+}
+
+export function converted(): string {
+  const out: string[] = [];
+  for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+    try {
+      out.push(fail(n));
+    } catch (e) {
+      out.push(String(e), \`\${e}\`, '' + e, e + '!');
+      if (e instanceof Named) out.push(String(e), \`[\${e}]\`);
+    }
+  }
+  return out.join('|');
+}
+
+export function live(): string {
+  const named = new Named('before');
+  try {
+    throw named;
+  } catch (e) {
+    named.label = 'after';
+    return String(e);
+  }
+}
+
+export async function rejected(): Promise<string> {
+  const out: string[] = [];
+  await Promise.reject(new Named('r')).catch((e: unknown) => { out.push(String(e)); });
+  const [r] = await Promise.allSettled([Promise.reject(new Prim())]);
+  if (r && r.status === 'rejected') out.push(String(r.reason));
+  return out.join(',');
+}
+`, ['converted', 'live', 'rejected']);
+});
+
+test('reads of thrown objects that cannot be exact fail at conversion', async t => {
   await rejects(t, [
-    ['a message read of an unnarrowed reason when a thrown class declares message', `
-class Failure { constructor(public message: string) {} }
+    ['a method read', `
+class Failure { describe(): string { return 'x'; } }
 export function run(): string {
-  try { throw new Failure('x'); } catch (e: any) { return String(e.message); }
+  try { throw new Failure(); } catch (e: any) { return String(e.describe); }
 }
-`, /of a caught value that may be an object of a class not extending Error/u],
-    ['an assertion to Error', `
+`, /reading describe of a caught value that may be an object of a class with a method of that name is unsupported/u],
+    ['a method call', `
+class Failure { describe(): string { return 'x'; } }
+export function run(): string {
+  try { throw new Failure(); } catch (e: any) { return String(e.describe()); }
+}
+`, /reading properties of a caught value that may be an object of a class not extending Error or a function is unsupported/u],
+    ['a write', `
 class Failure { code = 1; }
-function fail(): never { throw new Failure(); }
 export function run(): string {
-  try { return fail(); } catch (e) { return (e as Error).message; }
+  try { throw new Failure(); } catch (e: any) { e.code = 2; return 'x'; }
 }
-`, /reading message of a caught value that may be an object of a class not extending Error/u],
-    ['a data read of a caught value', `
+`, /reading properties of a caught value that may be an object of a class not extending Error or a function is unsupported/u],
+    ['a computed key', `
+class Failure { code = 1; }
+export function run(key: string): string {
+  try { throw new Failure(); } catch (e: any) { return String(e[key]); }
+}
+`, /reading properties of a caught value that may be an object of a class not extending Error or a function is unsupported/u],
+    ['an array field', `
+class Failure { items = [1]; }
+export function run(): string {
+  try { throw new Failure(); } catch (e: any) { return String(e.items); }
+}
+`, /reading items of a caught value .* \(its array<f64> value cannot become a dynamic value\)/u],
+    ['a read stored as its asserted type', `
 class Failure { code = 1; }
 export function run(): string {
-  try { throw new Failure(); } catch (e) { return String((e as { code: number }).code); }
+  try { throw new Failure(); } catch (e) { const message: string = (e as Error).message; return message; }
 }
-`, /reading properties of a caught value that may be an object of a class not extending Error/u],
-    ['a class with its own toString', `
-class Failure { toString(): string { return 'failure'; } }
+`, /a property of a caught value that may be an object of a class not extending Error can be undefined/u],
+    ['an inherited Object.prototype member', `
+class Failure { code = 1; }
 export function run(): string {
-  try { throw new Failure(); } catch (e) { return String(e); }
+  try { throw new Failure(); } catch (e: any) { return String(e.constructor); }
 }
-`, /throwing an object of a class that defines toString\(\) is unsupported/u],
+`, /reading constructor of a caught value .* \(an inherited Object.prototype member\)/u],
+    ['enumerating with Error subclasses', `
+class AppError extends Error { code = 1; }
+class Failure { code = 1; }
+export function run(n: number): string {
+  try { if (n) throw new AppError('x'); throw new Failure(); } catch (e) { return JSON.stringify(e); }
+}
+`, /enumerating the properties of a caught value is unsupported in a program with classes extending Error/u],
+    ['adding an object converting itself to a number', `
+class Valued { valueOf(): number { return 1; } }
+export function run(): string {
+  try { throw new Valued(); } catch (e: any) { return String(e + 1); }
+}
+`, /unsupported operand types for \+/u],
+    ['loose equality with an object converting itself', `
+class Valued { valueOf(): number { return 1; } }
+export function run(): string {
+  try { throw new Valued(); } catch (e: any) { return String(e == 1); }
+}
+`, /reading properties of a caught value that may be an object of a class not extending Error or a function is unsupported/u],
   ]);
+});
+
+test('class instances and functions thrown through an interop package keep their identity', async t => {
+  await matchesNode(t, ['counter-kit', 'async-kit'], ['counter-kit', 'async-kit'], `
+import { twice } from 'counter-kit';
+import { settleWith, sumAsync } from 'async-kit';
+
+class Stop { constructor(public at: number) {} }
+const handler = (n: number): number => n;
+
+export function thrown(): string {
+  const stop = new Stop(2);
+  const out: string[] = [];
+  try {
+    twice((x: number) => { if (x > 1) throw stop; return x + 1; }, 1);
+  } catch (e) {
+    out.push(String(e === stop), String(e instanceof Stop), e instanceof Stop ? String(e.at) : '?', String(e instanceof Error));
+  }
+  try {
+    twice(() => { throw handler; }, 1);
+  } catch (e) {
+    out.push(typeof e);
+  }
+  try {
+    throw new Stop(9);
+  } catch (e: any) {
+    out.push(String(e.at));
+  }
+  return out.join(',');
+}
+
+export async function rejected(): Promise<string> {
+  const stop = new Stop(3);
+  const settled = await settleWith(Promise.reject(stop)).catch((e: unknown) => String(e === stop) + String(e instanceof Stop));
+  const summed = await sumAsync([1, 2], async (n: number) => { if (n > 1) throw stop; return n; })
+    .catch((e: unknown) => e === stop ? -1 : -2);
+  return settled + ',' + String(summed);
+}
+`);
 });
 
 test('functions can be thrown and rejected', async t => {
@@ -218,6 +466,19 @@ export async function rejected(): Promise<string> {
 `, ['thrown', 'rejected']);
 });
 
+test('reads of a caught function that is not narrowed give undefined', async t => {
+  await compareStrings(t, `
+const arrow = (n: number): number => n + 1;
+export function read(): string {
+  try {
+    throw arrow;
+  } catch (e: any) {
+    return String(e.x) + ',' + String(JSON.stringify(e)) + ',' + JSON.stringify(Object.keys(e)) + ',' + String(e?.y);
+  }
+}
+`, ['read']);
+});
+
 test('converting a caught value to a string fails in a program that throws functions', async t => {
   await rejects(t, [
     ['String(e)', `
@@ -239,4 +500,60 @@ export function run(): string {
 }
 `, /a rejection reason can be compared with a primitive/u],
   ]);
+});
+
+// An uncaught thrown object prints as Node.js's util.inspect shows it (the line Node.js prints
+// between the throw site and its version), and a thrown function as `[Function: name]`.
+test('uncaught class instances and functions print as util.inspect shows them', async t => {
+  const cases = {
+    instance: 'new Failure(1, "it\'s")',
+    long: 'new Long()',
+    plain: 'new Plain()',
+    named: 'handler',
+    anonymous: 'arrow',
+  };
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', `
+class Failure { extra?: string; constructor(public code: number, public detail: string) {} get hidden(): number { return 1; } }
+class Long { alpha = 'aaaaaaaaaaaaaaaaaaaaaa'; beta = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; gamma = 12345678; zero = -0; ok = true; }
+class Plain {}
+function handler(n: number): number { return n; }
+const arrow = (n: number): number => n;
+${Object.entries(cases).map(([name, thrown]) => `
+export async function ${name}(): Promise<string> {
+  setTimeout(() => { throw ${thrown}; }, 0);
+  await new Promise<void>(resolve => setTimeout(resolve, 20));
+  return 'done';
+}`).join('\n')}
+`);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true, platform: 'node',
+    format: 'cjs', logLevel: 'silent' });
+  success(compile());
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  for (const name of Object.keys(cases)) {
+    write('node-main.cjs', `require('./bundle.cjs').${name}().then(v => console.log(v));`);
+    const node = run(process.execPath, ['node-main.cjs']);
+    assert.equal(node.status, 1);
+    // The inspected value follows the throw site's caret line and ends before Node's version.
+    const inspected = /\^\r?\n([\s\S]*?)\r?\n\r?\nNode\.js v/u.exec(node.stderr)?.[1];
+    assert.ok(inspected, node.stderr);
+    write('main.rs', ['#[allow(dead_code, unused_imports)]', 'mod generated;',
+      `fn main() { let _ = generated::${name}(); }`].join('\n'));
+    success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+    const rust = run(executable, []);
+    assert.equal(rust.status, 1);
+    assert.equal(rust.stderr, inspected + (process.platform === 'win32' ? '\r\n' : '\n'));
+  }
+});
+
+// A package's thrown object that is not plain data keeps its prototype, accessors and symbol
+// keys when the program passes the error back.
+test('objects a package throws pass back through the program unchanged', async t => {
+  await matchesNode(t, ['counter-kit'], ['counter-kit'], `
+import { checkFault, throwFault } from 'counter-kit';
+
+export function roundTrip(): string {
+  return checkFault(() => throwFault());
+}
+`, 'roundTrip: true,true,FAULT 7,tagged\n');
 });

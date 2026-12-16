@@ -59,3 +59,20 @@ exports.lie = () => 'not a number';
 let held;
 exports.hold = f => { held = f; };
 exports.callHeld = () => held();
+
+// A thrown object with a custom prototype, an accessor and a symbol key, and a check that the
+// error passed back through a callback is that object.
+class Fault {
+  constructor(code) { this.code = code; this[Symbol.for('counter-kit.tag')] = 'tagged'; }
+  get loud() { return 'FAULT ' + this.code; }
+}
+let lastFault;
+exports.throwFault = () => { throw (lastFault = new Fault(7)); };
+exports.checkFault = f => {
+  try {
+    f();
+    return 'no error';
+  } catch (error) {
+    return [error === lastFault, error instanceof Fault, error.loud, error[Symbol.for('counter-kit.tag')]].join(',');
+  }
+};

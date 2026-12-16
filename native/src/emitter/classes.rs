@@ -13,7 +13,7 @@
 //! call or across the evaluation of another expression.
 
 use super::{ClassInfo, Emitter, Global, Result, Scopes, identifier, invalid, standardized_name};
-use crate::ir::{Expr, Module, Mutation, Scalar, Target};
+use crate::ir::{Expr, InspectClass, Module, Mutation, Scalar, Target};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -1629,15 +1629,116 @@ impl<'m> Emitter<'m> {
         ))
     }
 
+    /// The `util.inspect` of a thrown object of the hierarchy `root` (a closure converting to
+    /// `__tsr_error::Inspect`), one arm per concrete class; `None` when a class or field is not
+    /// described or has a type it cannot show.
+    fn inspect_closure(&self, root: &str, classes: &[InspectClass]) -> Result<Option<String>> {
+        let mut arms = Vec::new();
+        for variant in self.variants(root) {
+            let Some(class) = classes.iter().find(|class| class.class == variant) else {
+                return Ok(None);
+            };
+            let Some(info) = self.classes.get(variant) else {
+                return Ok(None);
+            };
+            let mut bindings = Vec::new();
+            let mut entries = Vec::new();
+            for (index, field) in class.fields.iter().enumerate() {
+                let Some((declared, emitted)) = info
+                    .chain
+                    .iter()
+                    .find(|(declared, _)| declared.name == field.field)
+                else {
+                    return Ok(None);
+                };
+                let local = format!("__tsr_f{index}");
+                bindings.push(format!("{emitted}: {local}"));
+                let shown = |ty: Scalar, value: &str| -> Option<String> {
+                    let units = |text: &str| format!("{text:?}.encode_utf16().collect()");
+                    Some(match ty {
+                        Scalar::F64 => {
+                            self.require_helpers(&["number_text"]);
+                            let module = self.int_module();
+                            format!(
+                                "self::__tsr_error::Inspected::Formatted({{ let __tsr_n: f64 = {value}; if __tsr_n == 0.0 && __tsr_n.is_sign_negative() {{ {} }} else {{ self::{module}::number_text(__tsr_n) }} }})",
+                                units("-0")
+                            )
+                        }
+                        Scalar::Text => {
+                            format!("self::__tsr_error::Inspected::Text({value}.clone())")
+                        }
+                        Scalar::Bool => format!(
+                            "self::__tsr_error::Inspected::Formatted(if {value} {{ {} }} else {{ {} }})",
+                            units("true"),
+                            units("false")
+                        ),
+                        _ => return None,
+                    })
+                };
+                let value = if let Some(inner) = declared.ty.defined() {
+                    let Some(some) = shown(
+                        inner,
+                        if inner == Scalar::Text {
+                            "__tsr_v"
+                        } else {
+                            "*__tsr_v"
+                        },
+                    ) else {
+                        return Ok(None);
+                    };
+                    format!(
+                        "match {local} {{ ::core::option::Option::Some(__tsr_v) => {some}, ::core::option::Option::None => self::__tsr_error::Inspected::Formatted({:?}.encode_utf16().collect()) }}",
+                        "undefined"
+                    )
+                } else {
+                    let read = if declared.ty == Scalar::Text {
+                        local.clone()
+                    } else {
+                        format!("*{local}")
+                    };
+                    let Some(value) = shown(declared.ty, &read) else {
+                        return Ok(None);
+                    };
+                    value
+                };
+                entries.push(format!("({:?}, {value})", field.key));
+            }
+            let pattern = if bindings.is_empty() {
+                format!("{root}TsrObject::{variant} {{ .. }}")
+            } else {
+                format!(
+                    "{root}TsrObject::{variant} {{ {}, .. }}",
+                    bindings.join(", ")
+                )
+            };
+            arms.push(format!(
+                "{pattern} => self::__tsr_error::inspect_object({:?}, ::std::vec![{}])",
+                class.label,
+                entries.join(", ")
+            ));
+        }
+        Ok(Some(format!(
+            "|__tsr_value| __tsr_value.downcast_ref::<{root}>().map_or_else(::std::vec::Vec::new, |__tsr_object| __tsr_object.with(|__tsr_o| match __tsr_o {{ {} }}))",
+            arms.join(", ")
+        )))
+    }
+
     /// Preserve object identity for thrown and rejected error instances.
-    pub(super) fn error_object(&self, value: &Expr, scope: &Scopes) -> Result<String> {
+    pub(super) fn error_object(
+        &self,
+        value: &Expr,
+        inspect: Option<&[InspectClass]>,
+        label: Option<&str>,
+        scope: &Scopes,
+    ) -> Result<String> {
         let ty = self.expression_type(value, scope)?;
         if ty.func_signature().is_some() {
             // A function value: the error holds it, with its identity.
             let value = self.expression(value, scope)?.rust;
             let temp = self.fresh_local_name("__tsr_thrown", scope);
+            let label = label.map_or_else(String::new, |label| format!(".labelled({label:?})"));
             return Ok(format!(
-                "{{ let {temp} = {value}; self::__tsr_error::Error::function({temp}.identity(), {temp}) }}"
+                "{{ let {temp} = {value}; self::__tsr_error::Error::function({temp}.identity(), {temp}){label} }}"
             ));
         }
         let Some(root) = ty.class_name() else {
@@ -1650,8 +1751,14 @@ impl<'m> Emitter<'m> {
             // An object of a class not extending Error: the error holds the object.
             let value = self.expression(value, scope)?.rust;
             let temp = self.fresh_local_name("__tsr_thrown", scope);
+            let inspect = match inspect {
+                Some(classes) => self.inspect_closure(&root, classes)?,
+                None => None,
+            };
+            let inspect =
+                inspect.map_or_else(String::new, |inspect| format!(".inspected({inspect})"));
             return Ok(format!(
-                "{{ let {temp} = {value}; self::__tsr_error::Error::instance({temp}.address(), {temp}) }}"
+                "{{ let {temp} = {value}; self::__tsr_error::Error::instance({temp}.address(), {temp}){inspect} }}"
             ));
         }
         let (_, name, _) = self.class_field(&root, "name")?;

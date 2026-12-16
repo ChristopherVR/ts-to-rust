@@ -31,6 +31,7 @@ The catch binding (`unknown` or `any`) supports:
 
 - `e.message`, `e.name` and data properties such as `e.detail` and `e[0]` on thrown data, including reads through a record or array assertion
 - `Array.isArray(e)` and `JSON.stringify(e)` for data
+- the same reads of a thrown [class instance](#class-instances-and-functions), without narrowing first
 - `String(e)`, template and `+` conversion (`Error.prototype.toString`);
 - assertions to `Error` such as `(e as Error).message`;
 - `typeof e`, strict equality with a primitive, [loose equality](dynamic-values.md#narrowing) with a dynamic value, string, number, boolean, `null` or `undefined`, and operations on strings, numbers, booleans, bigints or symbols after a `typeof` check;
@@ -55,7 +56,9 @@ function describe(n: number): string {
 
 ### Class instances and functions
 
-`throw new HttpFailure(404, 'missing')`, `Promise.reject(new Refusal(code))` and a rejection from an `async` function or a promise executor keep the object itself as the reason. A catch clause sees the same object: `e instanceof HttpFailure` narrows `e` to it, its fields and methods work, and changes made through `e` show through every other reference. `typeof e` is `"object"`, `e instanceof Error` and `Error.isError(e)` are false, `===` compares identity, `throw e` rethrows the same object, and `String(e)` is `"[object Object]"`.
+`throw new HttpFailure(404, 'missing')`, `Promise.reject(new Refusal(code))` and a rejection from an `async` function or a promise executor keep the object itself as the reason. A catch clause sees the same object: `e instanceof HttpFailure` narrows `e` to it, its fields and methods work, and changes made through `e` show through every other reference. `typeof e` is `"object"`, `e instanceof Error` and `Error.isError(e)` are false, `===` compares identity, and `throw e` rethrows the same object.
+
+`String(e)`, a template and `+` convert the object as JavaScript does when the conversion happens: through the class's `toString`, `valueOf`, `[Symbol.toPrimitive]` or `[Symbol.toStringTag]` when it defines one, and to `"[object Object]"` otherwise.
 
 ```ts
 class HttpFailure {
@@ -74,14 +77,27 @@ function load(path: string): string {
 
 A thrown function keeps its identity through rethrows and `finally`; `typeof e` is `"function"`, and `e instanceof Error` is false.
 
-When nothing catches one of these values, the program prints `[object Object]` or `[Function]`. Node.js prints the inspected value instead (see [unhandled rejections](async.md#unhandled-rejections-and-uncaught-errors)).
+A caught value that is not narrowed can be read as the thrown object without `instanceof`: `e.detail`, `e?.detail`, `e['detail']`, `(e as { code: number }).code` and `(e as Error).message` read the object's own field, or call its getter, at the time of the read, and give `undefined` when its class has neither. The program tests the value against each thrown class in turn (and against the classes extending `Error`, whose fields such as `e.code` read the same way), and reads any other reason (an `Error`, data or a primitive) as before. `JSON.stringify(e)`, `Object.keys(e)`, `Object.values(e)`, `Object.entries(e)` and `Object.hasOwn(e, key)` see the object's own fields in the order JavaScript defines them (each class's parameter properties, then its declared fields, base classes first); getters and methods are on the prototype, so they are left out.
 
-Some reads of a caught value that is not narrowed fail at conversion once the program throws or rejects with one of these values. A catch clause can come before the throw it catches, so this applies to every catch clause in the program.
+```ts
+try {
+  return fetchPage(path);
+} catch (e: any) {
+  return `failed: ${e.status ?? e.message}`;
+}
+```
 
-- If the program throws class instances, reading the value's properties fails: `e.detail`, `(e as { code: number }).code` or `JSON.stringify(e)`. Reading `message` or `name` through `as Error` also fails. So does reading either on an `any` value when a thrown class declares a member with that name. Narrow first with `instanceof Error` or `instanceof C`.
-- If the program throws functions, converting the value to a string fails (`String(e)`, a template or `+`), because JavaScript would give the function's source text. Comparing two caught values also fails, because each use of a module function as a value makes a new function value. So does comparing a caught value with a function.
-- A class that defines `toString`, `valueOf`, `[Symbol.toPrimitive]` or `[Symbol.toStringTag]` cannot be thrown, because `String(e)` would not call it.
-- A program that uses [interop packages](../modules/interop.md) cannot throw class instances or functions, because the package could not see their class or prototype.
+When nothing catches one of these values, the program prints it as Node.js's `util.inspect` shows it, the line Node.js prints between the throw site and its version: `HttpFailure { status: 404, detail: 'missing' }` (on several lines when it is longer than 80 characters), and `[Function: handler]` for a function the `throw` names. An object with a field of another type than a string, number or boolean (optional or not), or with `[Symbol.toStringTag]`, prints `[object Object]`, and a function the `throw` does not name prints `[Function]`. For an unhandled rejection, Node.js prints its `UnhandledPromiseRejection` message instead (see [unhandled rejections](async.md#unhandled-rejections-and-uncaught-errors)).
+
+Some uses of a caught value that is not narrowed fail at conversion once the program throws or rejects with one of these values, because they could not match Node.js. A catch clause can come before the throw it catches, so this applies to every catch clause in the program. Narrow the value with `instanceof C` (or `typeof`) first.
+
+- Reading a property that a thrown class defines as a method (the value would be a function), an inherited `Object.prototype` member (`e.constructor`), a property with a computed key (`e[key]`), or a field whose type is not a string, number or boolean (optional or not) or a union of them. `JSON.stringify(e)` and the `Object` functions also take array fields.
+- Storing or passing such a read as its asserted type (`const message: string = (e as Error).message`): the value can be `undefined`. Keep it `unknown`, or convert it where it is read (`String((e as Error).message)`).
+- Changing a property of the value, calling a method on it, `key in e`, and loose equality with a value other than `null` or `undefined` when a thrown class converts itself.
+- `JSON.stringify(e)` and the `Object` functions in a program that also has classes extending `Error`, whose own enumerable properties depend on their constructors.
+- If the program throws functions, converting the value to a string fails (`String(e)`, a template or `+`), because JavaScript would give the function's source text, and so does reading its `name` or `length`. Comparing two caught values also fails, because each use of a module function as a value makes a new function value. So does comparing a caught value with a function.
+
+In a program that uses [interop packages](../modules/interop.md), a thrown class instance or function that reaches the package (thrown by a callback it calls, or rejecting a promise it awaits) crosses as an opaque object. The package can hold it, compare it, and throw or reject with it, and the program then catches the original value. Looking inside it in JavaScript (reading a property, converting it to a string, listing its keys) is a `TypeError` naming the boundary.
 
 ## Built-in RangeErrors
 
@@ -106,4 +122,4 @@ A few JavaScript failures are panics in the compiled code: a failed non-null ass
 
 ## Not supported
 
-Objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. Class instances and functions thrown in a program that uses interop packages, and the reads of a caught value listed under [Class instances and functions](#class-instances-and-functions), fail at conversion. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as passing or storing it as an arbitrary value), destructuring it, Error options other than `{ cause }`, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.
+Objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. The uses of a caught value listed under [Class instances and functions](#class-instances-and-functions) fail at conversion. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as passing or storing it as an arbitrary value), destructuring it, Error options other than `{ cause }`, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.

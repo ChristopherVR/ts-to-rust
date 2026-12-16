@@ -40,3 +40,8 @@ export declare function readConfig(): string;
 export declare function lie(): number;
 export declare function hold(f: () => number): void;
 export declare function callHeld(): number;
+
+/** Throws an object with a custom prototype, an accessor and a symbol key. */
+export declare function throwFault(): number;
+/** Calls `f` and describes what it threw: whether it is the object `throwFault` threw. */
+export declare function checkFault(f: () => number): string;

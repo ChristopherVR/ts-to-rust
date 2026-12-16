@@ -834,6 +834,23 @@ pub(crate) struct Record {
     pub fields: Vec<Field>,
 }
 
+/// How `util.inspect` shows an object of a concrete class: its name and own fields in order.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectClass {
+    pub class: String,
+    pub label: String,
+    pub fields: Vec<InspectField>,
+}
+
+/// An own field `util.inspect` shows: its property key and the IR field holding it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectField {
+    pub key: String,
+    pub field: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Field {
@@ -1800,9 +1817,14 @@ pub(crate) enum Expr {
     CaughtError {
         name: String,
     },
-    /// An instance of a class extending `Error` as an error value.
+    /// An instance of a class extending `Error` as an error value, or a thrown object of another
+    /// class (with how an uncaught error prints it) or function (with its printed label).
     ErrorObject {
         value: Box<Expr>,
+        #[serde(default)]
+        inspect: Option<Vec<InspectClass>>,
+        #[serde(default)]
+        label: Option<String>,
     },
     /// A primitive rejection reason. A void value is undefined, or null with `null`.
     PrimitiveReason {
