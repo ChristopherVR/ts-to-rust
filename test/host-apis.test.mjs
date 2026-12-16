@@ -637,21 +637,30 @@ test('unsupported host API forms fail closed', async t => {
       /console spread requires/u],
     ['console mixed collection', 'export function f(value: string | number[]): void { console.log(value); }',
       /console output supports strings/u],
-    ['RSA-OAEP', `export async function f(k: CryptoKey): Promise<number> {
-  return (await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, k, new Uint8Array(1))).byteLength;
+    ['RSA-OAEP key wrapping', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
+  return (await crypto.subtle.wrapKey('raw', k, w, { name: 'RSA-OAEP' })).byteLength;
 }`, /RSA-OAEP algorithm is not supported by the host layer/u],
-    ['the jwk format', `export async function f(): Promise<boolean> {
-  const key = await crypto.subtle.importKey('jwk', { kty: 'oct' }, { name: 'AES-CBC' }, false, ['encrypt']);
-  return key.extractable;
-}`, /only the 'raw' format/u],
+    ['wrapping in the jwk format', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
+  return (await crypto.subtle.wrapKey('jwk', k, w, 'AES-KW')).byteLength;
+}`, /the format must be 'raw'/u],
+    ['a runtime format', `export async function f(format: 'raw' | 'spki', k: CryptoKey): Promise<number> {
+  return (await crypto.subtle.exportKey(format, k)).byteLength;
+}`, /the format must be/u],
+    ['a changeable algorithm object', `export async function f(k: CryptoKey): Promise<number> {
+  const params = { name: 'ECDSA', hash: 'SHA-256' };
+  params.hash = 'SHA-1';
+  return (await crypto.subtle.sign(params, k, new Uint8Array(1))).byteLength;
+}`, /algorithm name must be a string literal/u],
+    ['structuredClone transferring a buffer', `export function f(): number {
+  const bytes = new Uint8Array(2);
+  return structuredClone(bytes, { transfer: [bytes.buffer] }).length;
+}`, /structuredClone options are supported only without transferred objects/u],
     ['a runtime algorithm object for importKey', `export async function f(name: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', new Uint8Array(16), { name }, false, ['encrypt']);
 }`, /algorithm name must be a string literal/u],
-    ['a float array', `export function f(): number {
-  const values = new Float64Array(2);
-  crypto.getRandomValues(values);
-  return values.length;
-}`, /getRandomValues|Float64Array|unsupported/u],
+    ['an array that is neither fresh nor a local', `export function f(rows: Uint8Array[]): number {
+  return crypto.getRandomValues(rows[0]!).length;
+}`, /needs a fresh typed array/u],
     ['a class instance', `class Box { value = 1; }
 export function f(): number { return structuredClone(new Box()).value; }`, /structuredClone cannot copy/u],
     ['two views of one buffer', `export async function f(): Promise<number> {

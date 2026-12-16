@@ -15,6 +15,15 @@ release workflow uses it as the GitHub release notes.
   index value type (`{ [tag]: number; [key: symbol]: number | string }`).
 - `WeakMap` values can be changeable arrays, Maps, Sets, dictionaries and typed arrays. They are
   shared with the map, as in JavaScript.
+- Web Crypto: ECDSA and ECDH (P-256, P-384, P-521), Ed25519, X25519, RSA-OAEP, RSA-PSS and
+  RSASSA-PKCS1-v1_5 keys (import, export, generation, signing, encryption and key agreement);
+  the `spki`, `pkcs8` and `jwk` key formats; `CryptoKeyPair`; algorithm members read through
+  casts (`namedCurve`, `length`, `modulusLength`, `publicExponent`, `hash.name`); hashes and
+  curves computed at run time and `const` algorithm objects. New crates for programs that use
+  them: `p256`, `p384`, `p521`, `ed25519-dalek`, `x25519-dalek`, `rsa`, `pkcs8`, `spki`,
+  `rand_core`.
+- `crypto.getRandomValues` of a float array throws Node.js's `TypeMismatchError`.
+- `structuredClone(value, options)` with options that transfer nothing.
 
 ## 0.1.0
 

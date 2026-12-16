@@ -27,7 +27,8 @@ const HOST_TYPES = new Map([
   ['SubtleCrypto', { type: 'host<subtle>', members: { digest: 'function', importKey: 'function', exportKey: 'function',
     generateKey: 'function', deriveBits: 'function', deriveKey: 'function', encrypt: 'function',
     decrypt: 'function', sign: 'function', verify: 'function' } }],
-  ['CryptoKey', { type: 'host<cryptokey>', members: { type: 'string', extractable: 'boolean', usages: 'object' } }],
+  ['CryptoKey', { type: 'host<cryptokey>', members: { type: 'string', extractable: 'boolean', usages: 'object', algorithm: 'object' } }],
+  ['CryptoKeyPair', { type: 'host<cryptokeypair>', members: { publicKey: 'object', privateKey: 'object' } }],
   ['AbortController', { type: 'host<abortcontroller>', members: { signal: 'object', abort: 'function' } }],
   ['AbortSignal', { type: 'host<abortsignal>', members: { aborted: 'boolean', throwIfAborted: 'function',
     addEventListener: 'function', removeEventListener: 'function' } }],
@@ -112,7 +113,8 @@ const NODE_VERSION = 'v24.14.1';
 const ARRAY_MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
 // Global functions from one string to a string (that can throw).
 const TEXT_FUNCTIONS = new Set(['atob', 'btoa', 'encodeURIComponent', 'encodeURI', 'decodeURIComponent', 'decodeURI']);
-const USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
+// Key usages by the code the runtime knows them by.
+const USAGES = { encrypt: 1, decrypt: 2, sign: 3, verify: 4, deriveKey: 5, deriveBits: 6, wrapKey: 7, unwrapKey: 8 };
 const TYPED = new Map([
   ['Int8Array', 'typed<i8>'],
   ['Uint8Array', 'typed<u8>'],
@@ -122,6 +124,8 @@ const TYPED = new Map([
   ['Int32Array', 'typed<i32>'],
   ['Uint32Array', 'typed<u32>'],
 ]);
+// The float arrays `getRandomValues` takes, to throw Node.js's TypeMismatchError.
+const FLOAT_TYPED = new Map([['Float16Array', 'typed<f16>'], ['Float32Array', 'typed<f32>'], ['Float64Array', 'typed<f64>']]);
 
 // The Node.js built-in modules the layer provides, and the declarations of them it adds to a
 // program without `@types/node` (they declare only the supported functions).
@@ -306,6 +310,9 @@ export function createHost(ctx) {
     const name = hostInterface(type);
     if (name) return HOST_TYPES.get(name).type;
     if (readResult(type)) return 'host<readresult>';
+    // A JSON Web Key is a plain object: a dynamic value (see docs/language/dynamic-values.md).
+    const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
+    if (symbol?.name === 'JsonWebKey' && libraryDeclared(symbol)) return 'dyn';
     // `RequestInfo | URL` (`string | URL | Request`): a fetch input.
     if (type.isUnion?.() && type.types.length === 3 && type.types.some(part => part.flags & ts.TypeFlags.String)
         && ['URL', 'Request'].every(want => type.types.some(part => hostInterface(part) === want))) return 'host<fetchinput>';
@@ -347,10 +354,66 @@ export function createHost(ctx) {
     return properties;
   }
 
+  // The key `node` reads a member of the algorithm of: `key.algorithm.name`, a member of
+  // `(key.algorithm as EcKeyAlgorithm)` (the cast the declarations need for members other
+  // than `name`), or `.hash.name` of either (which throws for a key without a hash).
+  function keyAlgorithmOf(node) {
+    if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return undefined;
+    let owner = strip(node.expression);
+    if (node.name.text === 'name' && ts.isPropertyAccessExpression(owner) && !owner.questionDotToken && owner.name.text === 'hash') {
+      owner = strip(owner.expression);
+    } else if (!['name', 'length', 'namedCurve', 'modulusLength', 'publicExponent'].includes(node.name.text)) {
+      return undefined;
+    }
+    if (!ts.isPropertyAccessExpression(owner) || owner.questionDotToken || owner.name.text !== 'algorithm') return undefined;
+    return interfaceAt(owner.expression) === 'CryptoKey' ? owner.expression : undefined;
+  }
+
+  // A Web Crypto algorithm (or hash) argument: a literal, or a const local initialized with one
+  // (`const params = { name: 'AES-GCM', iv }`) whose members are literals, const bindings or
+  // such objects, and that is only ever passed to `crypto.subtle` calls, so nothing changes its
+  // members between the declaration and the call (the members are read at the call).
+  function algorithmNode(node) {
+    const stripped = strip(node);
+    if (!ts.isIdentifier(stripped)) return node;
+    const symbol = checker.getSymbolAtLocation(stripped);
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer || !ts.isIdentifier(declaration.name)
+        || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return node;
+    const initializer = strip(declaration.initializer);
+    if (!ts.isObjectLiteralExpression(initializer) && !ts.isStringLiteralLike(initializer) || !stableMember(initializer)) return node;
+    let passedOnly = true;
+    (function scan(child) {
+      if (ts.isIdentifier(child) && child !== declaration.name && checker.getSymbolAtLocation(child) === symbol) {
+        let use = child;
+        while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) || ts.isSatisfiesExpression(use.parent)) use = use.parent;
+        const call = use.parent;
+        if (!ts.isCallExpression(call) || !call.arguments.includes(use) || !ts.isPropertyAccessExpression(call.expression)
+            || interfaceAt(call.expression.expression) !== 'SubtleCrypto') passedOnly = false;
+      }
+      if (passedOnly) ts.forEachChild(child, scan);
+    })(stripped.getSourceFile());
+    return passedOnly ? initializer : node;
+  }
+
+  function stableMember(node) {
+    node = strip(node);
+    if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) return true;
+    if (ts.isIdentifier(node)) {
+      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      return Boolean(declaration && ts.isVariableDeclaration(declaration) && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const);
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+      return node.properties.every(property => ts.isShorthandPropertyAssignment(property) ? stableMember(property.name)
+        : ts.isPropertyAssignment(property) && stableMember(property.initializer));
+    }
+    return false;
+  }
+
   // An algorithm name given as a string literal or `{ name: '...' }` (normalized as Web
   // Crypto's case-insensitive matching does), with the object's other properties.
   function literalAlgorithm(node, what, allowed) {
-    const literal = strip(node);
+    const literal = strip(algorithmNode(node));
     let nameNode = literal;
     let properties = new Map();
     if (ts.isObjectLiteralExpression(literal)) {
@@ -361,16 +424,63 @@ export function createHost(ctx) {
     return { name: nameNode.text.toUpperCase(), properties };
   }
 
+  // A hash (or curve) parameter: a string computed at run time, or `{ name }` of one.
+  function hashName(node, locals, what) {
+    const literal = algorithmNode(node);
+    const properties = literalProperties(literal, what, ['name']);
+    const name = properties ? properties.get('name') : literal;
+    if (!name) fail(node, `${what}: the hash needs a name`);
+    return lower(name, locals, 'text', what);
+  }
+
+  // Key usages: an array literal of their names, passed as their codes (1 to 8) in order, with
+  // repeats, as `key.usages` keeps them; `0` for none.
   function usageBits(node) {
     const list = strip(node);
     if (!ts.isArrayLiteralExpression(list)) fail(node, 'importKey: key usages must be an array literal of strings');
-    let bits = 0;
+    let codes = '';
     for (const element of list.elements) {
       const usage = strip(element);
       if (!ts.isStringLiteralLike(usage) || !(usage.text in USAGES)) fail(element, 'importKey: unknown key usage');
-      bits |= USAGES[usage.text];
+      codes += USAGES[usage.text];
     }
-    return { kind: 'literal', type: 'f64', value: String(bits) };
+    return { kind: 'literal', type: 'f64', value: codes || '0' };
+  }
+
+  const AES_NAMES = ['AES-CBC', 'AES-CTR', 'AES-GCM', 'AES-KW'];
+  // Asymmetric algorithms and the numbers the runtime knows them by (see native/src/host/crypto.rs).
+  const ASYMMETRIC = { ECDSA: 0, ECDH: 1, ED25519: 2, X25519: 3, 'RSA-OAEP': 4, 'RSA-PSS': 5, 'RSASSA-PKCS1-V1_5': 6 };
+  // The algorithms a JSON Web Key imports as: the asymmetric ones, then these.
+  const JWK_KINDS = { ...ASYMMETRIC, 'AES-CBC': 7, 'AES-CTR': 8, 'AES-GCM': 9, 'AES-KW': 10, HMAC: 11, PBKDF2: 12, HKDF: 13 };
+  const RSA_NAMES = ['RSA-OAEP', 'RSA-PSS', 'RSASSA-PKCS1-V1_5'];
+  const number = value => ({ kind: 'literal', type: 'f64', value: String(value) });
+  const noText = { kind: 'textliteral', units: [] };
+  const literalFormat = (node, method, formats) => {
+    const format = strip(node);
+    if (!ts.isStringLiteralLike(format) || !formats.includes(format.text)) {
+      fail(node, `${method}: the format must be ${formats.map(name => `'${name}'`).join(', ')}`);
+    }
+    return format.text;
+  };
+  const emptyBytes = node => ctx.coerce({ type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', length: number(0) } }, 'bytes', node);
+
+  // The named curve (ECDSA, ECDH) or hash (RSA, HMAC) parameter of an algorithm, as text.
+  function algorithmParam(name, properties, node, locals, what) {
+    if (name === 'ECDSA' || name === 'ECDH') {
+      if (!properties.has('namedCurve')) fail(node, `${what}: ${name} needs a namedCurve`);
+      return lower(properties.get('namedCurve'), locals, 'text', 'the named curve');
+    }
+    if (RSA_NAMES.includes(name) || name === 'HMAC') {
+      if (!properties.has('hash')) fail(node, `${what}: ${name} needs a hash`);
+      return hashName(properties.get('hash'), locals, `${what} hash`);
+    }
+    return noText;
+  }
+
+  // The public key of an ECDH or X25519 algorithm (`{ name, public }`).
+  function agreementKey(name, properties, node, locals, what) {
+    if (!properties.has('public')) fail(node, `${what}: ${name} needs a public key`);
+    return lower(properties.get('public'), locals, 'host<cryptokey>', 'the public key');
   }
 
   // `crypto.subtle.method(...)` on a lowered `subtle` receiver.
@@ -380,90 +490,106 @@ export function createHost(ctx) {
     const promise = inner => `promise<${inner}>`;
     if (method === 'digest') {
       if (args.length !== 2) fail(node, 'digest takes an algorithm and data');
-      const algorithm = strip(args[0]);
-      const properties = literalProperties(algorithm, 'digest', ['name']);
-      const name = properties ? properties.get('name') : algorithm;
-      if (!name) fail(algorithm, 'digest: the algorithm needs a name');
-      return host('digest', [receiver, lower(name, locals, 'text', 'the digest algorithm'),
+      return host('digest', [receiver, hashName(args[0], locals, 'the digest algorithm'),
         lower(args[1], locals, 'bytes', 'digest data')], promise('typed<u8>'));
     }
     if (method === 'importKey') {
       if (args.length !== 5) fail(node, 'importKey takes a format, key data, an algorithm, extractable and usages');
-      const format = strip(args[0]);
-      if (!ts.isStringLiteralLike(format) || format.text !== 'raw') fail(args[0], "importKey: only the 'raw' format is supported");
+      const format = literalFormat(args[0], 'importKey', ['raw', 'spki', 'pkcs8', 'jwk']);
+      const { name, properties } = literalAlgorithm(args[2], 'importKey', ['hash', 'namedCurve', 'length']);
+      if (properties.has('length')) fail(args[2], 'importKey: the length parameter is unsupported');
+      const extractable = () => lower(args[3], locals, 'bool', 'extractable');
+      if (format === 'jwk') {
+        if (!(name in JWK_KINDS)) fail(args[2], `importKey: the ${name} algorithm is not supported by the host layer`);
+        const value = ctx.expression(strip(args[1]), locals);
+        const jwk = value.type === 'dyn' ? value.ir : ctx.coerce(value, 'dyn', args[1]);
+        return host('importKeyJwk', [receiver, jwk, number(JWK_KINDS[name]), algorithmParam(name, properties, args[2], locals, 'importKey'),
+          extractable(), usageBits(args[4])], promise('host<cryptokey>'));
+      }
+      if (name in ASYMMETRIC) {
+        if (format === 'raw' && RSA_NAMES.includes(name)) fail(args[0], `importKey: ${name} keys have no 'raw' format`);
+        const keyData = lower(args[1], locals, 'bytes', 'importKey key data');
+        return host('importAsymmetric', [receiver, number(['raw', 'spki', 'pkcs8'].indexOf(format)), keyData, number(ASYMMETRIC[name]),
+          algorithmParam(name, properties, args[2], locals, 'importKey'), extractable(), usageBits(args[4])], promise('host<cryptokey>'));
+      }
+      if (format !== 'raw') fail(args[0], `importKey: ${name} keys have no '${format}' format`);
       const keyData = lower(args[1], locals, 'bytes', 'importKey key data');
-      const { name, properties } = literalAlgorithm(args[2], 'importKey', ['hash']);
-      if (name === 'AES-CBC' || name === 'AES-CTR' || name === 'AES-GCM' || name === 'AES-KW') {
+      if (AES_NAMES.includes(name)) {
         if (properties.has('hash')) fail(args[2], `importKey: ${name} takes no hash`);
         const op = name === 'AES-CTR' ? 'importAesCtr' : name === 'AES-GCM' ? 'importAesGcm' : name === 'AES-KW' ? 'importAesKw' : 'importAesCbc';
-        return host(op,
-          [receiver, keyData, lower(args[3], locals, 'bool', 'extractable'), usageBits(args[4])],
-          promise('host<cryptokey>'));
+        return host(op, [receiver, keyData, extractable(), usageBits(args[4])], promise('host<cryptokey>'));
       }
       if (name === 'PBKDF2' || name === 'HKDF') {
         if (properties.has('hash')) fail(args[2], `importKey: ${name} takes no hash`);
-        return host(name === 'PBKDF2' ? 'importPbkdf2' : 'importHkdf',
-          [receiver, keyData, lower(args[3], locals, 'bool', 'extractable'), usageBits(args[4])],
+        return host(name === 'PBKDF2' ? 'importPbkdf2' : 'importHkdf', [receiver, keyData, extractable(), usageBits(args[4])],
           promise('host<cryptokey>'));
       }
       if (name === 'HMAC') {
-        const hashNode = properties.get('hash');
-        if (!hashNode) fail(args[2], 'importKey: HMAC needs a hash');
-        const hashProperties = literalProperties(hashNode, 'importKey hash', ['name']);
-        const hash = hashProperties ? hashProperties.get('name') : hashNode;
-        if (!hash) fail(hashNode, 'importKey: the hash needs a name');
-        return host('importHmac', [receiver, keyData, lower(hash, locals, 'text', 'the HMAC hash'),
-          lower(args[3], locals, 'bool', 'extractable'), usageBits(args[4])], promise('host<cryptokey>'));
+        return host('importHmac', [receiver, keyData, algorithmParam(name, properties, args[2], locals, 'importKey'),
+          extractable(), usageBits(args[4])], promise('host<cryptokey>'));
       }
       fail(args[2], `importKey: the ${name} algorithm is not supported by the host layer`);
     }
     if (method === 'exportKey') {
       if (args.length !== 2) fail(node, 'exportKey takes a format and a key');
-      const format = strip(args[0]);
-      if (!ts.isStringLiteralLike(format) || format.text !== 'raw') fail(args[0], "exportKey: only the 'raw' format is supported");
-      return host('exportKeyRaw', [receiver, lower(args[1], locals, 'host<cryptokey>', 'the key')], promise('typed<u8>'));
+      const format = literalFormat(args[0], 'exportKey', ['raw', 'spki', 'pkcs8', 'jwk']);
+      const key = lower(args[1], locals, 'host<cryptokey>', 'the key');
+      if (format === 'jwk') return host('exportKeyJwk', [receiver, key], promise('dyn'));
+      const op = { raw: 'exportKeyRaw', spki: 'exportKeySpki', pkcs8: 'exportKeyPkcs8' }[format];
+      return host(op, [receiver, key], promise('typed<u8>'));
     }
-    const aesKindIr = algName => ({
-      kind: 'literal',
-      type: 'f64',
-      value: String(algName === 'AES-CTR' ? 1 : algName === 'AES-GCM' ? 2 : algName === 'AES-KW' ? 3 : 0),
-    });
+    const aesKindIr = algName => number(algName === 'AES-CTR' ? 1 : algName === 'AES-GCM' ? 2 : algName === 'AES-KW' ? 3 : 0);
     if (method === 'generateKey') {
       if (args.length !== 3) fail(node, 'generateKey takes an algorithm, extractable and usages');
-      const { name, properties } = literalAlgorithm(args[0], 'generateKey', ['length', 'hash']);
-      if (name === 'AES-CBC' || name === 'AES-CTR' || name === 'AES-GCM' || name === 'AES-KW') {
+      const { name, properties } = literalAlgorithm(args[0], 'generateKey',
+        ['length', 'hash', 'namedCurve', 'modulusLength', 'publicExponent']);
+      const extractable = lower(args[1], locals, 'bool', 'extractable');
+      const usages = usageBits(args[2]);
+      if (AES_NAMES.includes(name)) {
         const length = properties.get('length');
         if (!length) fail(args[0], `generateKey: ${name} needs a length`);
-        return host('generateAesKey', [receiver, aesKindIr(name), lower(length, locals, 'f64', 'key length'),
-          lower(args[1], locals, 'bool', 'extractable'), usageBits(args[2])], promise('host<cryptokey>'));
+        return host('generateAesKey', [receiver, aesKindIr(name), lower(length, locals, 'f64', 'key length'), extractable, usages],
+          promise('host<cryptokey>'));
       }
       if (name === 'HMAC') {
-        const hashNode = properties.get('hash');
-        if (!hashNode) fail(args[0], 'generateKey: HMAC needs a hash');
-        const hashProperties = literalProperties(hashNode, 'generateKey hash', ['name']);
-        const hash = hashProperties ? hashProperties.get('name') : hashNode;
-        if (!hash) fail(hashNode, 'generateKey: the hash needs a name');
-        const length = properties.get('length') ? lower(properties.get('length'), locals, 'f64', 'HMAC key length')
-          : { kind: 'literal', type: 'f64', value: '0' };
-        return host('generateHmacKey', [receiver, lower(hash, locals, 'text', 'the HMAC hash'), length,
-          lower(args[1], locals, 'bool', 'extractable'), usageBits(args[2])], promise('host<cryptokey>'));
+        const hash = algorithmParam(name, properties, args[0], locals, 'generateKey');
+        const length = properties.get('length') ? lower(properties.get('length'), locals, 'f64', 'HMAC key length') : number(0);
+        return host('generateHmacKey', [receiver, hash, length, extractable, usages], promise('host<cryptokey>'));
+      }
+      if (RSA_NAMES.includes(name)) {
+        if (!properties.has('modulusLength') || !properties.has('publicExponent')) {
+          fail(args[0], `generateKey: ${name} needs a modulusLength and a publicExponent`);
+        }
+        return host('generateRsaKeyPair', [receiver, number(ASYMMETRIC[name]), lower(properties.get('modulusLength'), locals, 'f64', 'modulusLength'),
+          lower(properties.get('publicExponent'), locals, 'bytes', 'publicExponent'), algorithmParam(name, properties, args[0], locals, 'generateKey'),
+          extractable, usages], promise('host<cryptokeypair>'));
+      }
+      if (name in ASYMMETRIC) {
+        return host('generateKeyPair', [receiver, number(ASYMMETRIC[name]), algorithmParam(name, properties, args[0], locals, 'generateKey'),
+          extractable, usages], promise('host<cryptokeypair>'));
       }
       fail(args[0], `generateKey: the ${name} algorithm is not supported by the host layer`);
     }
     if (method === 'deriveBits') {
-      if (args.length !== 3) fail(node, 'deriveBits takes an algorithm, a base key and a length');
-      const { name, properties } = literalAlgorithm(args[0], 'deriveBits', ['salt', 'iterations', 'hash', 'info']);
+      if (args.length !== 2 && args.length !== 3) fail(node, 'deriveBits takes an algorithm, a base key and a length');
+      const { name, properties } = literalAlgorithm(args[0], 'deriveBits', ['salt', 'iterations', 'hash', 'info', 'public']);
       const baseKey = lower(args[1], locals, 'host<cryptokey>', 'the base key');
+      if (name === 'ECDH' || name === 'X25519') {
+        const lengthNode = args[2] && strip(args[2]);
+        // An omitted or `null` length derives every bit; the runtime takes a negative length.
+        const length = !lengthNode || lengthNode.kind === K.NullKeyword ? number(-1) : lower(args[2], locals, 'f64', 'deriveBits length');
+        return host('deriveBitsAgreement', [receiver, number(ASYMMETRIC[name]), agreementKey(name, properties, args[0], locals, 'deriveBits'),
+          baseKey, length], promise('typed<u8>'));
+      }
+      if (args.length !== 3) fail(node, 'deriveBits takes an algorithm, a base key and a length');
       const length = lower(args[2], locals, 'f64', 'deriveBits length');
       if (name === 'PBKDF2') {
         const saltNode = properties.get('salt');
         const iterNode = properties.get('iterations');
         const hashNode = properties.get('hash');
         if (!saltNode || !iterNode || !hashNode) fail(args[0], 'deriveBits: PBKDF2 needs salt, iterations and hash');
-        const hashProperties = literalProperties(hashNode, 'PBKDF2 hash', ['name']);
-        const hash = hashProperties ? hashProperties.get('name') : hashNode;
         return host('deriveBitsPbkdf2', [receiver, lower(saltNode, locals, 'bytes', 'salt'),
-          lower(iterNode, locals, 'f64', 'iterations'), lower(hash, locals, 'text', 'hash'), baseKey, length],
+          lower(iterNode, locals, 'f64', 'iterations'), hashName(hashNode, locals, 'PBKDF2 hash'), baseKey, length],
           promise('typed<u8>'));
       }
       if (name === 'HKDF') {
@@ -471,9 +597,7 @@ export function createHost(ctx) {
         const saltNode = properties.get('salt');
         const infoNode = properties.get('info');
         if (!hashNode || !saltNode || !infoNode) fail(args[0], 'deriveBits: HKDF needs hash, salt and info');
-        const hashProperties = literalProperties(hashNode, 'HKDF hash', ['name']);
-        const hash = hashProperties ? hashProperties.get('name') : hashNode;
-        return host('deriveBitsHkdf', [receiver, lower(hash, locals, 'text', 'hash'),
+        return host('deriveBitsHkdf', [receiver, hashName(hashNode, locals, 'HKDF hash'),
           lower(saltNode, locals, 'bytes', 'salt'), lower(infoNode, locals, 'bytes', 'info'), baseKey, length],
           promise('typed<u8>'));
       }
@@ -481,77 +605,59 @@ export function createHost(ctx) {
     }
     if (method === 'deriveKey') {
       if (args.length !== 5) fail(node, 'deriveKey takes an algorithm, base key, derived key algorithm, extractable and usages');
-      const { name, properties } = literalAlgorithm(args[0], 'deriveKey', ['salt', 'iterations', 'hash', 'info']);
+      const { name, properties } = literalAlgorithm(args[0], 'deriveKey', ['salt', 'iterations', 'hash', 'info', 'public']);
       const baseKey = lower(args[1], locals, 'host<cryptokey>', 'the base key');
       const derived = literalAlgorithm(args[2], 'deriveKey derivedKeyType', ['length', 'hash']);
       const extractable = lower(args[3], locals, 'bool', 'extractable');
       const usages = usageBits(args[4]);
-      if (derived.name === 'HMAC') {
-        const hmacHashNode = derived.properties.get('hash');
-        if (!hmacHashNode) fail(args[2], 'deriveKey: HMAC needs a hash');
-        const hmacHashProps = literalProperties(hmacHashNode, 'deriveKey HMAC hash', ['name']);
-        const hmacHash = lower(hmacHashProps ? hmacHashProps.get('name') : hmacHashNode, locals, 'text', 'HMAC hash');
-        const lenIr = derived.properties.get('length') ? lower(derived.properties.get('length'), locals, 'f64', 'HMAC key length')
-          : { kind: 'literal', type: 'f64', value: '0' };
+      const agreement = name === 'ECDH' || name === 'X25519';
+      const publicKey = agreement && agreementKey(name, properties, args[0], locals, 'deriveKey');
+      const kdf = () => {
         if (name === 'PBKDF2') {
           const saltNode = properties.get('salt');
           const iterNode = properties.get('iterations');
           const hashNode = properties.get('hash');
           if (!saltNode || !iterNode || !hashNode) fail(args[0], 'deriveKey: PBKDF2 needs salt, iterations and hash');
-          const hashProperties = literalProperties(hashNode, 'PBKDF2 hash', ['name']);
-          const hash = hashProperties ? hashProperties.get('name') : hashNode;
-          return host('deriveKeyPbkdf2Hmac', [receiver, lower(saltNode, locals, 'bytes', 'salt'),
-            lower(iterNode, locals, 'f64', 'iterations'), lower(hash, locals, 'text', 'hash'),
-            baseKey, hmacHash, lenIr, extractable, usages], promise('host<cryptokey>'));
+          return ['Pbkdf2', [lower(saltNode, locals, 'bytes', 'salt'), lower(iterNode, locals, 'f64', 'iterations'),
+            hashName(hashNode, locals, 'PBKDF2 hash')]];
         }
         if (name === 'HKDF') {
           const hashNode = properties.get('hash');
           const saltNode = properties.get('salt');
           const infoNode = properties.get('info');
           if (!hashNode || !saltNode || !infoNode) fail(args[0], 'deriveKey: HKDF needs hash, salt and info');
-          const hashProperties = literalProperties(hashNode, 'HKDF hash', ['name']);
-          const hash = hashProperties ? hashProperties.get('name') : hashNode;
-          return host('deriveKeyHkdfHmac', [receiver, lower(hash, locals, 'text', 'hash'),
-            lower(saltNode, locals, 'bytes', 'salt'), lower(infoNode, locals, 'bytes', 'info'),
-            baseKey, hmacHash, lenIr, extractable, usages], promise('host<cryptokey>'));
+          return ['Hkdf', [hashName(hashNode, locals, 'HKDF hash'), lower(saltNode, locals, 'bytes', 'salt'),
+            lower(infoNode, locals, 'bytes', 'info')]];
         }
         fail(args[0], `deriveKey: the ${name} algorithm is not supported by the host layer`);
+      };
+      if (derived.name === 'HMAC') {
+        const hmacHash = algorithmParam('HMAC', derived.properties, args[2], locals, 'deriveKey');
+        const lenIr = derived.properties.get('length') ? lower(derived.properties.get('length'), locals, 'f64', 'HMAC key length') : number(0);
+        if (agreement) {
+          return host('deriveKeyAgreementHmac', [receiver, number(ASYMMETRIC[name]), publicKey, baseKey, hmacHash, lenIr, extractable, usages],
+            promise('host<cryptokey>'));
+        }
+        const [kind, params] = kdf();
+        return host(`deriveKey${kind}Hmac`, [receiver, ...params, baseKey, hmacHash, lenIr, extractable, usages], promise('host<cryptokey>'));
       }
-      if (derived.name !== 'AES-CBC' && derived.name !== 'AES-CTR' && derived.name !== 'AES-GCM' && derived.name !== 'AES-KW') {
+      if (!AES_NAMES.includes(derived.name)) {
         fail(args[2], `deriveKey: derived algorithm ${derived.name} is not supported by the host layer`);
       }
       const derivedLen = derived.properties.get('length');
       if (!derivedLen) fail(args[2], `deriveKey: ${derived.name} needs a length`);
-      const kindIr = aesKindIr(derived.name);
       const lenIr = lower(derivedLen, locals, 'f64', 'derived key length');
-      if (name === 'PBKDF2') {
-        const saltNode = properties.get('salt');
-        const iterNode = properties.get('iterations');
-        const hashNode = properties.get('hash');
-        if (!saltNode || !iterNode || !hashNode) fail(args[0], 'deriveKey: PBKDF2 needs salt, iterations and hash');
-        const hashProperties = literalProperties(hashNode, 'PBKDF2 hash', ['name']);
-        const hash = hashProperties ? hashProperties.get('name') : hashNode;
-        return host('deriveKeyPbkdf2Aes', [receiver, lower(saltNode, locals, 'bytes', 'salt'),
-          lower(iterNode, locals, 'f64', 'iterations'), lower(hash, locals, 'text', 'hash'),
-          baseKey, kindIr, lenIr, extractable, usages], promise('host<cryptokey>'));
+      if (agreement) {
+        return host('deriveKeyAgreementAes', [receiver, number(ASYMMETRIC[name]), publicKey, baseKey, aesKindIr(derived.name), lenIr,
+          extractable, usages], promise('host<cryptokey>'));
       }
-      if (name === 'HKDF') {
-        const hashNode = properties.get('hash');
-        const saltNode = properties.get('salt');
-        const infoNode = properties.get('info');
-        if (!hashNode || !saltNode || !infoNode) fail(args[0], 'deriveKey: HKDF needs hash, salt and info');
-        const hashProperties = literalProperties(hashNode, 'HKDF hash', ['name']);
-        const hash = hashProperties ? hashProperties.get('name') : hashNode;
-        return host('deriveKeyHkdfAes', [receiver, lower(hash, locals, 'text', 'hash'),
-          lower(saltNode, locals, 'bytes', 'salt'), lower(infoNode, locals, 'bytes', 'info'),
-          baseKey, kindIr, lenIr, extractable, usages], promise('host<cryptokey>'));
-      }
-      fail(args[0], `deriveKey: the ${name} algorithm is not supported by the host layer`);
+      const [kind, params] = kdf();
+      return host(`deriveKey${kind}Aes`, [receiver, ...params, baseKey, aesKindIr(derived.name), lenIr, extractable, usages],
+        promise('host<cryptokey>'));
     }
     if (method === 'wrapKey') {
       if (args.length !== 4) fail(node, 'wrapKey takes a format, a key, a wrapping key and a wrap algorithm');
-      const format = strip(args[0]);
-      if (!ts.isStringLiteralLike(format) || format.text !== 'raw') fail(args[0], "wrapKey: only the 'raw' format is supported");
+      literalFormat(args[0], 'wrapKey', ['raw']);
       const key = lower(args[1], locals, 'host<cryptokey>', 'the key');
       const wrappingKey = lower(args[2], locals, 'host<cryptokey>', 'the wrapping key');
       const { name } = literalAlgorithm(args[3], 'wrapKey', []);
@@ -562,8 +668,7 @@ export function createHost(ctx) {
     }
     if (method === 'unwrapKey') {
       if (args.length !== 7) fail(node, 'unwrapKey takes a format, wrapped key, unwrapping key, unwrap algorithm, unwrapped key algorithm, extractable and usages');
-      const format = strip(args[0]);
-      if (!ts.isStringLiteralLike(format) || format.text !== 'raw') fail(args[0], "unwrapKey: only the 'raw' format is supported");
+      literalFormat(args[0], 'unwrapKey', ['raw']);
       const wrapped = lower(args[1], locals, 'bytes', 'the wrapped key');
       const unwrappingKey = lower(args[2], locals, 'host<cryptokey>', 'the unwrapping key');
       const wrapAlg = literalAlgorithm(args[3], 'unwrapKey', []);
@@ -571,58 +676,62 @@ export function createHost(ctx) {
       const target = literalAlgorithm(args[4], 'unwrapKey target', ['hash']);
       const extractable = lower(args[5], locals, 'bool', 'extractable');
       const usages = usageBits(args[6]);
-      if (target.name === 'AES-CBC' || target.name === 'AES-CTR' || target.name === 'AES-GCM' || target.name === 'AES-KW') {
+      if (AES_NAMES.includes(target.name)) {
         if (target.properties.has('hash')) fail(args[4], `unwrapKey: ${target.name} takes no hash`);
         return host('unwrapKeyAesKwAes', [receiver, wrapped, unwrappingKey, aesKindIr(target.name), extractable, usages], promise('host<cryptokey>'));
       }
       if (target.name === 'HMAC') {
-        const hashNode = target.properties.get('hash');
-        if (!hashNode) fail(args[4], 'unwrapKey: HMAC needs a hash');
-        const hashProps = literalProperties(hashNode, 'unwrapKey HMAC hash', ['name']);
-        const hash = hashProps ? hashProps.get('name') : hashNode;
-        if (!hash) fail(hashNode, 'unwrapKey: the hash needs a name');
-        return host('unwrapKeyAesKwHmac', [receiver, wrapped, unwrappingKey, lower(hash, locals, 'text', 'HMAC hash'), extractable, usages], promise('host<cryptokey>'));
+        return host('unwrapKeyAesKwHmac', [receiver, wrapped, unwrappingKey, algorithmParam('HMAC', target.properties, args[4], locals, 'unwrapKey'),
+          extractable, usages], promise('host<cryptokey>'));
       }
       fail(args[4], `unwrapKey: target algorithm ${target.name} is not supported by the host layer`);
     }
     if (method === 'encrypt' || method === 'decrypt') {
       if (args.length !== 3) fail(node, `${method} takes an algorithm, a key and data`);
-      const { name, properties } = literalAlgorithm(args[0], method, ['iv', 'counter', 'length', 'additionalData', 'tagLength']);
+      const { name, properties } = literalAlgorithm(args[0], method, ['iv', 'counter', 'length', 'additionalData', 'tagLength', 'label']);
+      const operands = () => [lower(args[1], locals, 'host<cryptokey>', 'the key'), lower(args[2], locals, 'bytes', `${method} data`)];
       if (name === 'AES-CBC') {
         if (!properties.has('iv')) fail(args[0], `${method}: AES-CBC needs an iv`);
         const iv = lower(properties.get('iv'), locals, 'bytes', 'the iv');
-        return host(method === 'encrypt' ? 'encryptAesCbc' : 'decryptAesCbc', [receiver, iv,
-          lower(args[1], locals, 'host<cryptokey>', 'the key'), lower(args[2], locals, 'bytes', `${method} data`)], promise('typed<u8>'));
+        return host(method === 'encrypt' ? 'encryptAesCbc' : 'decryptAesCbc', [receiver, iv, ...operands()], promise('typed<u8>'));
       }
       if (name === 'AES-CTR') {
         if (!properties.has('counter') || !properties.has('length')) fail(args[0], `${method}: AES-CTR needs counter and length`);
         const counter = lower(properties.get('counter'), locals, 'bytes', 'the counter');
         const length = lower(properties.get('length'), locals, 'f64', 'counter length');
-        return host(method === 'encrypt' ? 'encryptAesCtr' : 'decryptAesCtr', [receiver, counter, length,
-          lower(args[1], locals, 'host<cryptokey>', 'the key'), lower(args[2], locals, 'bytes', `${method} data`)], promise('typed<u8>'));
+        return host(method === 'encrypt' ? 'encryptAesCtr' : 'decryptAesCtr', [receiver, counter, length, ...operands()], promise('typed<u8>'));
       }
       if (name === 'AES-GCM') {
         if (!properties.has('iv')) fail(args[0], `${method}: AES-GCM needs an iv`);
         const iv = lower(properties.get('iv'), locals, 'bytes', 'the iv');
-        const aad = properties.has('additionalData') ? lower(properties.get('additionalData'), locals, 'bytes', 'additionalData')
-          : ctx.coerce({ type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', length: { kind: 'literal', type: 'f64', value: '0' } } }, 'bytes', args[0]);
-        const tagLength = properties.has('tagLength') ? lower(properties.get('tagLength'), locals, 'f64', 'tagLength')
-          : { kind: 'literal', type: 'f64', value: '128' };
-        return host(method === 'encrypt' ? 'encryptAesGcm' : 'decryptAesGcm', [receiver, iv, aad, tagLength,
-          lower(args[1], locals, 'host<cryptokey>', 'the key'), lower(args[2], locals, 'bytes', `${method} data`)], promise('typed<u8>'));
+        const aad = properties.has('additionalData') ? lower(properties.get('additionalData'), locals, 'bytes', 'additionalData') : emptyBytes(args[0]);
+        const tagLength = properties.has('tagLength') ? lower(properties.get('tagLength'), locals, 'f64', 'tagLength') : number(128);
+        return host(method === 'encrypt' ? 'encryptAesGcm' : 'decryptAesGcm', [receiver, iv, aad, tagLength, ...operands()], promise('typed<u8>'));
+      }
+      if (name === 'RSA-OAEP') {
+        const label = properties.has('label') ? lower(properties.get('label'), locals, 'bytes', 'the label') : emptyBytes(args[0]);
+        return host(method === 'encrypt' ? 'encryptRsaOaep' : 'decryptRsaOaep', [receiver, label, ...operands()], promise('typed<u8>'));
       }
       fail(args[0], `${method}: the ${name} algorithm is not supported by the host layer`);
     }
     if (method === 'sign' || method === 'verify') {
       if (args.length !== (method === 'sign' ? 3 : 4)) fail(node, `${method} takes an algorithm, a key${method === 'verify' ? ', a signature' : ''} and data`);
-      const { name } = literalAlgorithm(args[0], method, []);
-      if (name !== 'HMAC') fail(args[0], `${method}: the ${name} algorithm is not supported by the host layer`);
+      const { name, properties } = literalAlgorithm(args[0], method, ['hash', 'saltLength']);
       const key = lower(args[1], locals, 'host<cryptokey>', 'the key');
-      if (method === 'sign') {
-        return host('signHmac', [receiver, key, lower(args[2], locals, 'bytes', 'sign data')], promise('typed<u8>'));
+      const rest = method === 'sign' ? [lower(args[2], locals, 'bytes', 'sign data')]
+        : [lower(args[2], locals, 'bytes', 'the signature'), lower(args[3], locals, 'bytes', 'verify data')];
+      if (name === 'HMAC') {
+        return host(method === 'sign' ? 'signHmac' : 'verifyHmac', [receiver, key, ...rest], promise(method === 'sign' ? 'typed<u8>' : 'bool'));
       }
-      return host('verifyHmac', [receiver, key, lower(args[2], locals, 'bytes', 'the signature'),
-        lower(args[3], locals, 'bytes', 'verify data')], promise('bool'));
+      if (['ECDSA', 'ED25519', 'RSA-PSS', 'RSASSA-PKCS1-V1_5'].includes(name)) {
+        if (name === 'ECDSA' && !properties.has('hash')) fail(args[0], `${method}: ECDSA needs a hash`);
+        if (name === 'RSA-PSS' && !properties.has('saltLength')) fail(args[0], `${method}: RSA-PSS needs a saltLength`);
+        const hash = name === 'ECDSA' ? hashName(properties.get('hash'), locals, `${method} hash`) : noText;
+        const salt = name === 'RSA-PSS' ? lower(properties.get('saltLength'), locals, 'f64', 'saltLength') : number(0);
+        return host(method === 'sign' ? 'signAsymmetric' : 'verifyAsymmetric', [receiver, number(ASYMMETRIC[name]), hash, salt, key, ...rest],
+          promise(method === 'sign' ? 'typed<u8>' : 'bool'));
+      }
+      fail(args[0], `${method}: the ${name} algorithm is not supported by the host layer`);
     }
     fail(node, `crypto.subtle.${method} is not supported by the host layer`);
   }
@@ -662,6 +771,17 @@ export function createHost(ctx) {
     const offset = lower(args[1], locals, 'f64', 'the offset');
     if (args.length === 2) return host('bufferFrom', [bytes, offset], 'typed<u8>');
     return host('bufferRange', [bytes, offset, lower(args[2], locals, 'f64', 'the length')], 'typed<u8>');
+  }
+
+  // `structuredClone` options that transfer nothing: `undefined`, `{}` or `{ transfer: [] }` (moving a
+  // buffer would detach it, which the compiler's ArrayBuffer model does not have).
+  function noTransfer(node) {
+    node = strip(node);
+    if (ctx.isUndefined(node)) return true;
+    if (!ts.isObjectLiteralExpression(node)) return false;
+    return node.properties.every(property => ts.isPropertyAssignment(property) && ts.isIdentifier(property.name)
+      && property.name.text === 'transfer' && ts.isArrayLiteralExpression(strip(property.initializer))
+      && !strip(property.initializer).elements.length);
   }
 
   // The typed array `crypto.getRandomValues(x)` changes in place, if a node is that call.
@@ -2313,10 +2433,22 @@ export function createHost(ctx) {
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'subtle' && interfaceAt(node.expression) === 'Crypto') {
       return host('subtle', [lower(node.expression, locals, 'host<crypto>', 'the crypto object')], 'host<subtle>');
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === 'name'
-        && ts.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken
-        && node.expression.name.text === 'algorithm' && interfaceAt(node.expression.expression) === 'CryptoKey') {
-      return host('key.algorithmName', [lower(node.expression.expression, locals, 'host<cryptokey>', 'the key')], 'text');
+    const algorithmKey = keyAlgorithmOf(node);
+    if (algorithmKey) {
+      const key = () => lower(algorithmKey, locals, 'host<cryptokey>', 'the key');
+      if (node.name.text === 'name') {
+        // `key.algorithm.hash.name` (HMAC and RSA keys), or `key.algorithm.name`.
+        const viaHash = ts.isPropertyAccessExpression(strip(node.expression)) && strip(node.expression).name.text === 'hash';
+        return viaHash ? host('key.algorithmHash', [key()], 'text') : host('key.algorithmName', [key()], 'text');
+      }
+      // A member a cast says the algorithm has (a cast that does not hold panics).
+      const op = { length: ['key.algorithmLength', 'f64'], namedCurve: ['key.algorithmCurve', 'text'],
+        modulusLength: ['key.algorithmModulusLength', 'f64'], publicExponent: ['key.algorithmPublicExponent', 'typed<u8>'] }[node.name.text];
+      if (op) return host(op[0], [key()], op[1]);
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'CryptoKeyPair'
+        && (node.name.text === 'publicKey' || node.name.text === 'privateKey')) {
+      return host(`keyPair.${node.name.text}`, [lower(node.expression, locals, 'host<cryptokeypair>', 'the key pair')], 'host<cryptokey>');
     }
     if (ts.isCallExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(node.expression)
         && !node.expression.questionDotToken && node.expression.name.text === 'bigint'
@@ -2359,7 +2491,9 @@ export function createHost(ctx) {
       return host(callee, [lower(node.arguments[0], locals, 'text', `the ${callee} argument`)], 'text');
     }
     if (callee === 'structuredClone') {
-      if (node.arguments.length !== 1) fail(node, 'structuredClone options are unsupported');
+      if (node.arguments.length !== 1 && !(node.arguments.length === 2 && noTransfer(node.arguments[1]))) {
+        fail(node, 'structuredClone options are supported only without transferred objects (omitted, {} or { transfer: [] })');
+      }
       const value = ctx.expression(strip(node.arguments[0]), locals);
       return { type: value.type, ir: { kind: 'host', op: 'structuredClone', args: [value.ir] } };
     }
@@ -2375,7 +2509,8 @@ export function createHost(ctx) {
       if (method === 'getRandomValues' && node.arguments.length === 1) {
         // As a value: of a fresh typed array (a local changes in place as a statement).
         const array = strip(node.arguments[0]);
-        if (!ts.isNewExpression(array) || !ts.isIdentifier(array.expression) || !TYPED.has(array.expression.text)) {
+        if (!ts.isNewExpression(array) || !ts.isIdentifier(array.expression) || !TYPED.has(array.expression.text)
+            && !FLOAT_TYPED.has(array.expression.text)) {
           fail(node, 'crypto.getRandomValues as a value needs a fresh typed array (new Uint8Array(n)); fill a local as a statement');
         }
         const value = ctx.expression(array, locals);
@@ -2868,8 +3003,8 @@ export function createHost(ctx) {
     const array = randomFillTarget(node);
     if (!array) return undefined;
     const target = changeableLocal(array, 'getRandomValues', locals);
-    if (!target || !['typed<i8>', 'typed<u8>', 'typed<u8c>', 'typed<i16>', 'typed<u16>', 'typed<u32>', 'typed<i32>'].includes(target.local.type)) {
-      fail(array, 'getRandomValues fills a local integer typed array (or a parameter the function changes)');
+    if (!target || ![...TYPED.values(), ...FLOAT_TYPED.values()].includes(target.local.type)) {
+      fail(array, 'getRandomValues fills a local typed array (or a parameter the function changes)');
     }
     const crypto = lower(node.expression.expression, locals, 'host<crypto>', 'the crypto object');
     return [{ kind: 'hostupdate', op: 'getRandomValues', name: target.local.name, args: [crypto] }];
