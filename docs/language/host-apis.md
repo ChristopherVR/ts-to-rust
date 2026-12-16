@@ -18,7 +18,7 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_base64` | `atob`, `btoa` | none (std) |
 | `__tsr_host_uri` | `encodeURIComponent`, `encodeURI`, `decodeURIComponent`, `decodeURI` | none (std) |
 | `__tsr_host_encoding` | `TextDecoder` for labels computed at run time, the single-byte encodings, and Shift_JIS, EUC-JP, Big5 and EUC-KR with tables derived from Node.js | none (std); `encoding_rs = "=0.8.35"` for GBK and gb18030 |
-| `__tsr_host_intl` | `Intl.NumberFormat`, `Number.prototype.toLocaleString` and `Intl.PluralRules` (see [Numbers](numbers.md#locale-formatting)) | none (std) |
+| `__tsr_host_intl` | `Intl.NumberFormat`, `Number.prototype.toLocaleString`, `Intl.PluralRules` and `Intl.RelativeTimeFormat` (see [Numbers](numbers.md#locale-formatting)) | none (std) |
 | `__tsr_host_time` | `performance.now()` | none (std) |
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
 | `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std); `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32`, where Node.js's own `node:fs` does the I/O |

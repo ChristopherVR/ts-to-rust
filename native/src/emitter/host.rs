@@ -1452,6 +1452,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "intl.relativeFormat",
+        INTL,
+        "relative_format",
+        None,
+        [Number, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
         "intl.pluralSelect",
         INTL,
         "plural_select",

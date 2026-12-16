@@ -413,7 +413,52 @@ const DIGIT_OPTIONS = ['minimumIntegerDigits', 'minimumFractionDigits', 'maximum
   'trailingZeroDisplay'];
 
 export function numberFormatSpec(locales, options) {
-  const format = new Intl.NumberFormat(locales, options);
+  return formatSpec(new Intl.NumberFormat(locales, options), options);
+}
+
+// Intl.RelativeTimeFormat's `format(value, unit)` for one unit: the number formatted as the
+// locale's decimal format, with the text of the unit, sign and plural form around it, and with
+// `numeric: 'auto'` the phrases of particular values (`yesterday`, `now`).
+export function relativeTimeSpec(locales, options) {
+  const { __unit: unit, ...rest } = options ?? {};
+  const relative = new Intl.RelativeTimeFormat(locales, rest);
+  const resolved = relative.resolvedOptions();
+  relative.format(1, unit);
+  // ICU formats the number with its locale's decimal format, rounding half to even.
+  const numbers = new Intl.NumberFormat(resolved.locale, { numberingSystem: resolved.numberingSystem });
+  const format = {
+    format: x => relative.format(x, unit),
+    formatToParts: x => relative.formatToParts(x, unit),
+    resolvedOptions: () => ({ ...numbers.resolvedOptions(), roundingMode: 'halfEven' }),
+    relative: true,
+  };
+  // With `numeric: 'auto'`, ICU's RelativeDateTimeFormatter gives a phrase for an offset whose
+  // hundredfold rounds to -200, -100, 0, 100 or 200 (`1.004` is `tomorrow`), when the locale has one.
+  const always = new Intl.RelativeTimeFormat(resolved.locale, { ...rest, numeric: 'always' });
+  const specials = [-2, -1, 0, 1, 2].map(k => [k, relative.format(k, unit)]).filter(([k, text]) => text !== always.format(k, unit));
+  const special = new Set(specials.map(([k]) => k));
+  const skip = x => special.has(autoOffset(x));
+  for (const x of [-2.004, -1.996, -1.005, -0.995, -0.004, -0, 0.0049, 0.995, 1.004, 2.0049, 1.9951]) {
+    const want = relative.format(x, unit);
+    if (skip(x) !== (want !== always.format(x, unit))) unsupported(`${x} formats as ${JSON.stringify(want)}, unlike the model`);
+    if (skip(x) && want !== specials.find(([k]) => k === autoOffset(x))[1]) unsupported(`${x} formats as ${JSON.stringify(want)}`);
+  }
+  const spec = formatSpec(format, {}, skip);
+  return { ...spec, text: [...specials.flat(), spec.text].join('\u0005'), resolved };
+}
+
+// ICU's offset test: the hundredfold rounded half away from zero, within (-2.1, 2.1), as whole
+// offsets (undefined otherwise).
+export function autoOffset(x) {
+  if (!(x > -2.1 && x < 2.1)) return undefined;
+  const hundred = x * 100;
+  const rounded = Math.trunc(hundred < 0 ? hundred - 0.5 : hundred + 0.5);
+  return rounded % 100 === 0 ? rounded / 100 : undefined;
+}
+
+// The spec of a formatter (an Intl.NumberFormat, or an adapter with its methods), whose style
+// options are `options`; values for which `skip` holds are not checked.
+function formatSpec(format, options, skip = () => false) {
   const resolved = format.resolvedOptions();
   if (resolved.notation === 'scientific' || resolved.notation === 'engineering') {
     unsupported(`notation '${resolved.notation}' is not supported`);
@@ -445,7 +490,9 @@ export function numberFormatSpec(locales, options) {
   const rounding = roundingOf(resolved);
   const spec = {
     digits, decimal, group: groupSymbol, grouping, rounding, shift: resolved.style === 'percent' ? 2 : 0, compact,
-    nan: format.format(NaN), infinity: format.format(Infinity), negativeInfinity: format.format(-Infinity),
+    // Intl.RelativeTimeFormat throws for these (the caller checks).
+    nan: format.relative ? '' : format.format(NaN), infinity: format.relative ? '' : format.format(Infinity),
+    negativeInfinity: format.relative ? '' : format.format(-Infinity),
     rules: undefined, ruleText: '', magnitudes: [],
   };
   const affixesOf = x => {
@@ -453,8 +500,9 @@ export function numberFormatSpec(locales, options) {
     if (!parts) unsupported(`${x} formats as ${JSON.stringify(format.format(x))}, which is not one run of digits`);
     return parts;
   };
-  const zero = affixesOf(0);
-  const negativeZero = affixesOf(-0);
+  // Zero never shows when it is a phrase (`today`): any affixes do.
+  const zero = affixesOf(skip(0) ? 3 : 0);
+  const negativeZero = affixesOf(skip(-0) ? -3 : -0);
   spec.zero = [zero[0], zero[2]];
   spec.negativeZero = [negativeZero[0], negativeZero[2]];
   // Divisors of each magnitude (compact notation).
@@ -471,7 +519,7 @@ export function numberFormatSpec(locales, options) {
   // Affixes for each magnitude and plural key, from values that display them.
   const collect = keyed => {
     for (const m of spec.magnitudes) m.affixes = new Map();
-    for (const x of affixPool(compact).flatMap(x => [x, -x])) {
+    for (const x of affixPool(compact).flatMap(x => [x, -x]).filter(x => !skip(x))) {
       const q = quantity(spec, x);
       if (q.zero) continue;
       const parts = affixesOf(x);
@@ -497,7 +545,7 @@ export function numberFormatSpec(locales, options) {
   for (let mag = 1; mag < spec.magnitudes.length; mag++) {
     if (!spec.magnitudes[mag].affixes.size) spec.magnitudes[mag].affixes = spec.magnitudes[mag - 1].affixes;
   }
-  for (const x of SAMPLES) {
+  for (const x of SAMPLES.filter(x => !skip(x) && (Number.isFinite(x) || !format.relative))) {
     const got = formatModel(spec, x);
     const want = format.format(x);
     if (got !== want) unsupported(`${x} formats as ${JSON.stringify(want)}, but the model gives ${JSON.stringify(got)}`);

@@ -503,6 +503,29 @@ pub mod __tsr_host_intl {
         affixes: Vec<(&'a str, &'a str, &'a str)>,
     }
 
+    /// `Intl.RelativeTimeFormat.prototype.format` of a finite value for one unit: the phrases of
+    /// `numeric: 'auto'` (each offset and its text, separated by U+0005), then a number spec.
+    pub fn relative_format(value: f64, spec: &[u16]) -> Vec<u16> {
+        let mut sections: Vec<&[u16]> = spec.split(|unit| *unit == 5).collect();
+        let number = sections.pop().unwrap_or_default();
+        // ICU's test: the hundredfold, rounded half away from zero, within (-2.1, 2.1).
+        if value > -2.1 && value < 2.1 {
+            let hundred = value * 100.0;
+            let rounded = hundred.signum().mul_add(0.5, hundred) as i32;
+            if rounded % 100 == 0 {
+                let offset = ::std::format!("{}", rounded / 100);
+                for pair in sections.chunks(2) {
+                    if let [key, text] = pair
+                        && String::from_utf16_lossy(key) == offset
+                    {
+                        return text.to_vec();
+                    }
+                }
+            }
+        }
+        number_format(value, number)
+    }
+
     /// Format `value` with a spec from src/intl.mjs's `serialize`.
     pub fn number_format(value: f64, spec: &[u16]) -> Vec<u16> {
         let text = String::from_utf16_lossy(spec);

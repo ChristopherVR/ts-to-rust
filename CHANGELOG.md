@@ -5,8 +5,8 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
-- `Number.prototype.toLocaleString`, `Intl.NumberFormat`'s `format` and `Intl.PluralRules`' `select`
-  with literal or finite-union locales and options: decimal, percent, currency, unit and compact
+- `Number.prototype.toLocaleString`, `Intl.NumberFormat`'s `format`, `Intl.PluralRules`' `select`
+  and `Intl.RelativeTimeFormat`'s `format` with literal or finite-union locales and options: decimal, percent, currency, unit and compact
   formats, significant and fraction digits, rounding modes and increments, grouping and sign
   display, resolved with the compiler's ICU and checked against it. Properties of
   `resolvedOptions()` read directly are constants. `TextDecoder` decodes Shift_JIS, EUC-JP, Big5

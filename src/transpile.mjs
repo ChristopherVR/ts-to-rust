@@ -20,7 +20,7 @@ import { createDynamic, DYN } from './dynamic.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
-import { IntlUnsupported, numberFormatSpec, pluralRulesSpec } from './intl.mjs';
+import { IntlUnsupported, numberFormatSpec, pluralRulesSpec, relativeTimeSpec } from './intl.mjs';
 
 const K = ts.SyntaxKind;
 const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
@@ -52,7 +52,7 @@ const MATH_CONSTANTS = ['PI', 'E', 'LN2', 'LN10', 'LOG2E', 'LOG10E', 'SQRT2', 'S
 const NUMBER_CONSTANTS = ['EPSILON', 'MAX_SAFE_INTEGER', 'MIN_SAFE_INTEGER', 'MAX_VALUE', 'MIN_VALUE',
   'NaN', 'NEGATIVE_INFINITY', 'POSITIVE_INFINITY'];
 // The Intl constructors whose objects the compiler resolves at conversion (no run-time value).
-const INTL_CONSTRUCTORS = ['DateTimeFormat', 'NumberFormat', 'PluralRules'];
+const INTL_CONSTRUCTORS = ['DateTimeFormat', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat'];
 // The options each kind of locale formatting accepts, and the types of their values.
 const DATE_OPTIONS = { label: 'Date locale', keys: ['year', 'month', 'day', 'hour', 'minute', 'second', 'weekday', 'era',
   'fractionalSecondDigits', 'dayPeriod', 'hour12', 'hourCycle', 'dateStyle', 'timeStyle', 'timeZone', 'timeZoneName',
@@ -63,6 +63,8 @@ const NUMBER_OPTIONS = { label: 'Number locale', keys: ['localeMatcher', 'style'
   'currencySign', 'unit', 'unitDisplay', 'useGrouping', 'notation', 'compactDisplay', 'signDisplay', 'roundingMode',
   'roundingPriority', 'trailingZeroDisplay', 'numberingSystem', ...DIGIT_OPTIONS], bool: ['useGrouping'], number: DIGIT_OPTIONS,
   text: ['useGrouping'] };
+const RELATIVE_OPTIONS = { label: 'Intl.RelativeTimeFormat', keys: ['localeMatcher', 'numeric', 'style', 'numberingSystem'],
+  bool: [], number: [] };
 const PLURAL_OPTIONS = { label: 'Intl.PluralRules', keys: ['localeMatcher', 'type', 'roundingMode', 'roundingPriority',
   'trailingZeroDisplay', ...DIGIT_OPTIONS], bool: [], number: DIGIT_OPTIONS };
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
@@ -11702,7 +11704,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // conversion as `toLocaleString` is (docs/language/dates.md#intldatetimeformat). A `const`
   // binding of one is inlined where it is used, so its arguments must be literals.
   // Which Intl constructor a construction from dateTimeFormatConstruction calls.
-  const intlKind = construction => stripParens(construction.expression).name.text;
+  function intlKind(construction) { return stripParens(construction.expression).name.text; }
   function dateTimeFormatConstruction(node) {
     node = stripAssertions(node);
     if (!ts.isNewExpression(node) && !ts.isCallExpression(node)) return undefined;
@@ -11762,6 +11764,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       DateTimeFormat: 'an Intl.DateTimeFormat is supported only as the receiver of format(date)',
       NumberFormat: 'an Intl.NumberFormat is supported only as the receiver of format(number) or resolvedOptions().property',
       PluralRules: 'an Intl.PluralRules is supported only as the receiver of select(number) or resolvedOptions().property',
+      RelativeTimeFormat: 'an Intl.RelativeTimeFormat is supported only as the receiver of format(value, unit) or resolvedOptions().property',
     }[intlKind(construction)]);
     if (ts.isIdentifier(node) && boundDateTimeFormat(node)) escaped(boundDateTimeFormat(node));
     if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && dateTimeFormatConstruction(node)) escaped(node);
@@ -11982,16 +11985,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
     if (method === 'resolvedOptions') fail(node, `resolvedOptions() of an Intl.${kind} is supported only to read one of its properties`);
     const expected = kind === 'PluralRules' ? 'select' : 'format';
-    if (method !== expected) fail(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}(number)${kind === 'NumberFormat' ? ' or resolvedOptions()' : ''}`);
-    const [arg, ...more] = node.arguments;
-    if (!arg || more.length || ts.isSpreadElement(arg)) fail(node, `${method} takes one number`);
+    if (method !== expected) fail(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}()`);
+    const relative = kind === 'RelativeTimeFormat';
+    const [arg, unit, ...more] = node.arguments;
+    if (!arg || (relative ? !unit : unit) || more.length || node.arguments.some(ts.isSpreadElement)) {
+      fail(node, relative ? 'format takes a number and a unit' : `${method} takes one number`);
+    }
+    if (relative && !isPure(unit) && !literalDateTimeFormat(construction)) fail(unit, 'format of an Intl.RelativeTimeFormat with computed arguments takes a variable or literal unit');
     // The constructor's arguments run before the number; a number with effects would run first.
     if (!isPure(arg) && !literalDateTimeFormat(construction)) {
       fail(arg, `${method} of an Intl.${kind} with computed arguments takes a variable or literal`);
     }
     const value = expression(arg, locals);
     if (value.type !== 'f64') fail(arg, `${method} takes a number`);
-    return { type: 'text', ir: intlLocaleCall(args, kind, value.ir, locals) };
+    return { type: 'text', ir: intlLocaleCall(args, kind, value.ir, locals, unit) };
   }
   // A literal's value (string, number, boolean, or an array or object literal of them).
   function constantValue(node) {
@@ -12007,6 +12014,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return undefined;
   }
   function intlSpec(kind, locales, options) {
+    if (kind === 'RelativeTimeFormat') {
+      if (!options?.__unit) return { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
+      return relativeTimeSpec(locales, options);
+    }
     return kind === 'PluralRules' ? pluralRulesSpec(locales, options) : numberFormatSpec(locales, options);
   }
   // `n.toLocaleString(locales, options)`, `Intl.NumberFormat(locales, options).format(n)` and
@@ -12014,9 +12025,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `value` the number, evaluated first). As for dates, locales and option values are literals or
   // finite unions of literals; every combination is resolved with ICU (src/intl.mjs) into a spec
   // the run-time formatter reads (native/src/host/intl.rs).
-  function intlLocaleCall(node, kind, value, locals) {
+  function intlLocaleCall(node, kind, value, locals, unit) {
     const [locales] = node.arguments;
-    const label = kind === 'PluralRules' ? 'Intl.PluralRules' : 'Number locale formatting';
+    const label = kind === 'PluralRules' || kind === 'RelativeTimeFormat' ? 'Intl.' + kind : 'Number locale formatting';
     const arg = locales && stripAssertions(locales);
     const requested = arg && ts.isArrayLiteralExpression(arg) ? arg.elements.map(e => stripAssertions(e)) : [arg];
     const number = '__tsr_locale_number' + chainCount++;
@@ -12065,8 +12076,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fallback ||= available;
     }
     if (!fallback) fail(node, `Unsupported ${label} locale: include an available fallback after the locale choices`);
-    const schema = kind === 'PluralRules' ? PLURAL_OPTIONS : NUMBER_OPTIONS;
+    const schema = { PluralRules: PLURAL_OPTIONS, RelativeTimeFormat: RELATIVE_OPTIONS }[kind] ?? NUMBER_OPTIONS;
     const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings, schema);
+    // Intl.RelativeTimeFormat's unit: a literal or a finite union of literals, chosen like an option.
+    if (unit) {
+      const plain = stripAssertions(unit);
+      if (ts.isStringLiteralLike(plain)) config.__unit = plain.text;
+      else {
+        const type = checker.getTypeAtLocation(plain);
+        const members = type.isUnion() ? type.types : [type];
+        const lowered = expression(plain, locals);
+        if (!members.every(t => t.isStringLiteral()) || lowered.type !== 'text') fail(unit, 'the unit of Intl.RelativeTimeFormat format must be a literal or a finite union of literals');
+        const name = '__tsr_locale_unit' + chainCount++;
+        bindings.push({ name, value: lowered.ir });
+        fields.push({ key: '__unit', choices: members.map(t => t.value), name, optional: false });
+      }
+    }
     const computed = bindings.length > 1;
     const failure = (name, message) => ({ kind: 'expect', value: { kind: 'undefined', type: 'optionaltext', annotated: true },
       error: { kind: 'newerror', name, message: literal(message) } });
@@ -12081,6 +12106,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (error instanceof IntlUnsupported) fail(node, `Unsupported ${label} for ${tag}: ${error.message}`);
           if (!computed) fail(node, `Invalid ${label} options: ` + error.message);
           return failure(error.name, error.message);
+        }
+        if (kind === 'RelativeTimeFormat') {
+          // A value that is not finite throws, as in Node.js.
+          return { kind: 'conditional', test: { kind: 'numbertest', op: 'finite', value: input },
+            yes: { kind: 'host', op: 'intl.relativeFormat', args: [input, literal(spec)] },
+            no: failure('RangeError', 'Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()') };
         }
         return { kind: 'host', op: kind === 'PluralRules' ? 'intl.pluralSelect' : 'intl.numberFormat', args: [input, literal(spec)] };
       }

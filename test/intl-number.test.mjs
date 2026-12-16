@@ -133,6 +133,29 @@ export function plural(): string {
   return out.join(' ');
 }
 
+function french(n: number, unit: Intl.RelativeTimeFormatUnit): string {
+  return new Intl.RelativeTimeFormat('fr').format(n, unit);
+}
+
+export function relative(): string {
+  const auto = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+  const out: string[] = [];
+  const units = ['day', 'hours', 'quarter', 'second'] as const;
+  for (const n of [-3, -2, -1.004, -1, -0.004, -0, 0, 0.5, 1, 1.0049, 1.006, 2, 1234.5678, -98765.4321, 0.0045]) {
+    for (const unit of units) {
+      out.push(auto.format(n, unit), new Intl.RelativeTimeFormat('de', { numeric: 'auto', style: 'short' }).format(n, unit),
+        new Intl.RelativeTimeFormat('ru').format(n, unit));
+    }
+  }
+  for (const unit of ['year', 'years', 'months', 'week', 'minute'] as const) out.push(french(-2.5, unit), french(1, unit));
+  try {
+    out.push(auto.format(NaN, 'day'));
+  } catch (error) {
+    out.push(error instanceof RangeError ? error.message : 'other');
+  }
+  return ascii(out.join('|'));
+}
+
 export function resolved(): string {
   const euro = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
   const date = new Intl.DateTimeFormat('fr-CA', { timeZone: 'Asia/Kolkata', dateStyle: 'long' });
@@ -142,7 +165,7 @@ export function resolved(): string {
     + date.resolvedOptions().timeZone + ' ' + date.resolvedOptions().dateStyle;
 }
 
-`, ['chosen', 'plural', 'resolved']);
+`, ['chosen', 'plural', 'relative', 'resolved']);
 });
 
 test('without a locale numbers use the default locale', async t => {
@@ -165,6 +188,8 @@ test('number formats that cannot be exact fail at conversion', async t => {
       /Invalid Number locale formatting options: maximumFractionDigits value is out of range/u],
     ['formatToParts', "const f = new Intl.NumberFormat('en');\nexport function g(x: number): string { return f.formatToParts(x).map(p => p.value).join(''); }\n",
       /Intl.NumberFormat.prototype.formatToParts is not supported/u],
+    ['spelled-out relative time', "export function f(x: number): string { return new Intl.RelativeTimeFormat('ar').format(x, 'year'); }\n",
+      /formats as "\u062e\u0644\u0627\u0644 \u0633\u0646\u0629 \u0648\u0627\u062d\u062f\u0629", which is not one run of digits/u],
     ['as a value', "const f = new Intl.NumberFormat('en');\nexport function g(): Intl.NumberFormat { return f; }\n",
       /unsupported result type: NumberFormat/u],
   ]);

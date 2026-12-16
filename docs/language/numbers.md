@@ -56,6 +56,8 @@ The compiler asks ICU for the format's digits, separators and grouping (includin
 
 Rounding is ICU's, which is not `toFixed`'s: ICU rounds the shortest decimal that round-trips the double, so `(1.005).toLocaleString('en', { maximumFractionDigits: 2 })` is `1.01` where `(1.005).toFixed(2)` is `1.00`. With a `roundingIncrement` other than 1 and 5 (2, 25, 50, ...) ICU first approximates the double with 15 to 17 digits, and compiled code does the same. Plural forms follow ICU's operands, including its truncation of the integer part to its last 18 digits (`1e21` takes the singular in French).
 
+`new Intl.RelativeTimeFormat(locales, options).format(value, unit)` works the same way, with `numeric` (`always`, `auto`), `style` and `numberingSystem`, and a unit that is a literal or a finite union of literals (`'day' | 'days' | 'week'`). The number is formatted as the locale's decimal format (rounded half to even, as ICU does there), and with `numeric: 'auto'` the locale's phrases replace offsets whose hundredfold rounds to -2, -1, 0, 1 or 2 (`yesterday`, `today`, `übermorgen`; `1.004` days is `tomorrow`, as in Node.js). A value that is not finite throws Node.js's `RangeError`. Arabic and other locales that spell out small counts (`خلال سنة واحدة`) fail at conversion.
+
 Fails at conversion: locales or option values of type `string`, `notation: 'scientific'` and `'engineering'`, formats whose output spells a number out (French and Italian compact long `mille`, Arabic `يوم` for one day), plural-dependent formats of locales whose rules the table lacks, `formatToParts`, `formatRange`, `formatRangeToParts`, `bigint` and string arguments, and formatters as values.
 
 ## Integer operators
