@@ -202,6 +202,32 @@ export async function main(): Promise<string> {
 `, 'main');
 });
 
+// node:crypto's randomBytes and randomUUID on wasm32 also draw from the host's
+// `crypto.getRandomValues` (chunked past its 65,536-byte limit).
+test('wasm32: node:crypto randomBytes and randomUUID use the host random source', async t => {
+  await compareWasm(t, `
+import { randomBytes, randomUUID } from 'node:crypto';
+
+export async function main(): Promise<string> {
+  const big = randomBytes(70000);
+  const seen = new Uint8Array(256);
+  let distinct = 0;
+  let tailSet = false;
+  for (let i = 0; i < big.length; i++) {
+    const b = big[i]!;
+    if (seen[b] === 0) distinct += 1;
+    seen[b] = 1;
+    if (i >= 65536 && b !== 0) tailSet = true;
+  }
+  console.log(String(big.length), distinct > 200 ? 'bytes vary' : 'bytes repeat', tailSet ? 'tail set' : 'tail zero');
+  console.log(String(randomBytes(0).length));
+  const ids: string[] = [randomUUID(), randomUUID()];
+  const shape = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  return String(ids.every(id => shape.test(id))) + ' ' + String(ids[0] !== ids[1]);
+}
+`, 'main');
+});
+
 // File I/O on wasm32 is Node.js's own node:fs (process.getBuiltinModule), so results and error
 // messages are Node.js's. A page has no file system: --target browser rejects node:fs.
 test('wasm32: node:fs and node:fs/promises use the Node.js host', async t => {

@@ -446,7 +446,13 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"sha3 = "=0.10.8""#,
                 ],
             ),
-            (Some("host_node_random"), &[r#"getrandom = "=0.3.4""#]),
+            (
+                Some("host_node_random"),
+                &[
+                    r#"native:getrandom = "=0.3.4""#,
+                    r#"wasm32:wasm-bindgen = "=0.2.130""#,
+                ],
+            ),
         ],
     ),
     // ureq natively; on `wasm32` the JavaScript host's own `fetch`.
