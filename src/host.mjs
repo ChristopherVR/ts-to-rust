@@ -1302,6 +1302,8 @@ export function createHost(ctx) {
       return host(entry[0], [], entry[1]);
     }
     if (module !== 'fs' && !promised) fail(node, `${module}.${name} is not supported by the host layer`);
+    // A page has no file system; on wasm32 the Node.js target reads Node.js's own node:fs.
+    if (ctx.browser) fail(node, `node:${module} is not available with --target browser, which has no file system`);
     const base = promised
       ? { readFile: 'readFile', writeFile: 'writeFile', appendFile: 'appendFile', readdir: 'readdir', mkdir: 'mkdir',
         unlink: 'unlink', rm: 'rm', rename: 'rename', copyFile: 'copyFile', stat: 'stat', lstat: 'lstat',

@@ -10,7 +10,6 @@ pub mod __tsr_host_fs {
 
     use super::__tsr_error::Error;
     use ::std::io::ErrorKind;
-    use ::std::path::PathBuf;
     use ::std::string::String;
     use ::std::vec::Vec;
 
@@ -70,8 +69,14 @@ pub mod __tsr_host_fs {
         failure(code(error), syscall, Some(path))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exists_at(path: &str) -> bool {
+        ::std::fs::metadata(path).is_ok()
+    }
+
     const IS_DIRECTORY: (&str, &str) = ("EISDIR", "illegal operation on a directory");
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn read(path: &str) -> Result<Vec<u8>, Error> {
         // Node.js opens a directory, then fails to read it.
         if ::std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
@@ -88,6 +93,7 @@ pub mod __tsr_host_fs {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn write(path: &str, data: &[u8]) -> Result<(), Error> {
         if ::std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(failure(IS_DIRECTORY, "open", Some(path)));
@@ -95,6 +101,7 @@ pub mod __tsr_host_fs {
         ::std::fs::write(path, data).map_err(|error| io_failure(&error, "open", path))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn list(path: &str) -> Result<Vec<Vec<u16>>, Error> {
         let entries =
             ::std::fs::read_dir(path).map_err(|error| io_failure(&error, "scandir", path))?;
@@ -113,6 +120,7 @@ pub mod __tsr_host_fs {
             .collect())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn make(path: &str, recursive: bool) -> Result<(), Error> {
         let made = if recursive {
             if ::std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir()) {
@@ -127,6 +135,182 @@ pub mod __tsr_host_fs {
             ::std::fs::create_dir(path)
         };
         made.map_err(|error| io_failure(&error, "mkdir", path))
+    }
+
+    // On `wasm32` the file system is the JavaScript host's: Node.js's own `node:fs`, found with
+    // `process.getBuiltinModule`, so results and error messages are Node.js's. A browser has no
+    // file system, and a call there stops the instance with a panic that says so.
+    #[cfg(target_arch = "wasm32")]
+    use self::node::{
+        access_entry, append, copy_entry, exists_at, list, make, mkdtemp_entry, read,
+        realpath_entry, remove_entry, remove_file, rename_entry, rmdir_entry, stat_entry,
+        truncate_entry, write,
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    mod node {
+        use super::{Error, Stats};
+        use ::js_sys::{Array, Function, Object, Reflect, Uint8Array};
+        use ::std::string::String;
+        use ::std::vec::Vec;
+        use ::wasm_bindgen::{JsCast, JsValue};
+
+        ::std::thread_local! {
+            static FS: JsValue = builtin();
+        }
+
+        /// `process.getBuiltinModule('node:fs')`, or a panic outside Node.js.
+        fn builtin() -> JsValue {
+            let global = ::js_sys::global();
+            let process = Reflect::get(&global, &JsValue::from_str("process")).unwrap_or(JsValue::UNDEFINED);
+            let loader = if process.is_object() {
+                Reflect::get(&process, &JsValue::from_str("getBuiltinModule")).unwrap_or(JsValue::UNDEFINED)
+            } else {
+                JsValue::UNDEFINED
+            };
+            let module = loader
+                .dyn_ref::<Function>()
+                .and_then(|loader| loader.call1(&process, &JsValue::from_str("node:fs")).ok())
+                .filter(JsValue::is_object);
+            module.unwrap_or_else(|| {
+                ::std::panic!(
+                    "Error: file I/O on wasm32 needs a Node.js host (process.getBuiltinModule('node:fs')); this JavaScript host has no file system"
+                )
+            })
+        }
+
+        /// The Error Node.js threw, with its name and message.
+        fn thrown(error: JsValue) -> Error {
+            let field = |key: &str| {
+                Reflect::get(&error, &JsValue::from_str(key))
+                    .ok()
+                    .and_then(|value| value.as_string())
+            };
+            let name = field("name").unwrap_or_else(|| String::from("Error"));
+            let message = field("message").unwrap_or_else(|| error.as_string().unwrap_or_default());
+            Error::new(&name, message.encode_utf16().collect())
+        }
+
+        /// `fs[name](...args)`.
+        fn call(name: &str, args: &[JsValue]) -> Result<JsValue, Error> {
+            FS.with(|fs| {
+                let method: Function = Reflect::get(fs, &JsValue::from_str(name))
+                    .map_err(thrown)?
+                    .unchecked_into();
+                let list: Array = args.iter().collect();
+                method.apply(fs, &list).map_err(thrown)
+            })
+        }
+
+        fn text(value: &str) -> JsValue {
+            JsValue::from_str(value)
+        }
+
+        fn bytes(data: &[u8]) -> JsValue {
+            Uint8Array::from(data).into()
+        }
+
+        fn options(entries: &[(&str, bool)]) -> JsValue {
+            let object = Object::new();
+            for (key, value) in entries {
+                Reflect::set(&object, &JsValue::from_str(key), &JsValue::from_bool(*value))
+                    .expect("a plain object takes a property");
+            }
+            object.into()
+        }
+
+        fn string(value: JsValue) -> Vec<u16> {
+            value.as_string().unwrap_or_default().encode_utf16().collect()
+        }
+
+        pub(super) fn read(path: &str) -> Result<Vec<u8>, Error> {
+            Ok(Uint8Array::new(&call("readFileSync", &[text(path)])?).to_vec())
+        }
+
+        pub(super) fn write(path: &str, data: &[u8]) -> Result<(), Error> {
+            call("writeFileSync", &[text(path), bytes(data)]).map(drop)
+        }
+
+        pub(super) fn append(path: &str, data: &[u8]) -> Result<(), Error> {
+            call("appendFileSync", &[text(path), bytes(data)]).map(drop)
+        }
+
+        pub(super) fn list(path: &str) -> Result<Vec<Vec<u16>>, Error> {
+            let names: Array = call("readdirSync", &[text(path)])?.unchecked_into();
+            Ok(names.iter().map(string).collect())
+        }
+
+        pub(super) fn make(path: &str, recursive: bool) -> Result<(), Error> {
+            call("mkdirSync", &[text(path), options(&[("recursive", recursive)])]).map(drop)
+        }
+
+        pub(super) fn exists_at(path: &str) -> bool {
+            call("existsSync", &[text(path)]).is_ok_and(|value| value.is_truthy())
+        }
+
+        pub(super) fn remove_file(path: &str) -> Result<(), Error> {
+            call("unlinkSync", &[text(path)]).map(drop)
+        }
+
+        pub(super) fn remove_entry(path: &str, recursive: bool, force: bool) -> Result<(), Error> {
+            call("rmSync", &[text(path), options(&[("recursive", recursive), ("force", force)])]).map(drop)
+        }
+
+        pub(super) fn rename_entry(old_path: &str, new_path: &str) -> Result<(), Error> {
+            call("renameSync", &[text(old_path), text(new_path)]).map(drop)
+        }
+
+        pub(super) fn copy_entry(src: &str, dest: &str) -> Result<(), Error> {
+            call("copyFileSync", &[text(src), text(dest)]).map(drop)
+        }
+
+        pub(super) fn stat_entry(path: &str, follow: bool) -> Result<Stats, Error> {
+            let stats = call(if follow { "statSync" } else { "lstatSync" }, &[text(path)])?;
+            let test = |method: &str| {
+                Reflect::get(&stats, &JsValue::from_str(method))
+                    .ok()
+                    .and_then(|method| method.dyn_into::<Function>().ok())
+                    .and_then(|method| method.call0(&stats).ok())
+                    .is_some_and(|value| value.is_truthy())
+            };
+            let number = |key: &str| {
+                Reflect::get(&stats, &JsValue::from_str(key))
+                    .ok()
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0)
+            };
+            Ok(Stats {
+                is_file: test("isFile"),
+                is_dir: test("isDirectory"),
+                is_symlink: test("isSymbolicLink"),
+                size: number("size"),
+                mtime_ms: number("mtimeMs"),
+                atime_ms: number("atimeMs"),
+                ctime_ms: number("ctimeMs"),
+                birthtime_ms: number("birthtimeMs"),
+            })
+        }
+
+        pub(super) fn realpath_entry(path: &str) -> Result<Vec<u16>, Error> {
+            call("realpathSync", &[text(path)]).map(string)
+        }
+
+        pub(super) fn mkdtemp_entry(prefix: &str) -> Result<Vec<u16>, Error> {
+            call("mkdtempSync", &[text(prefix)]).map(string)
+        }
+
+        pub(super) fn rmdir_entry(path: &str) -> Result<(), Error> {
+            call("rmdirSync", &[text(path)]).map(drop)
+        }
+
+        pub(super) fn truncate_entry(path: &str, len: f64) -> Result<(), Error> {
+            let size = if len.is_finite() && len > 0.0 { len.trunc() } else { 0.0 };
+            call("truncateSync", &[text(path), JsValue::from_f64(size)]).map(drop)
+        }
+
+        pub(super) fn access_entry(path: &str) -> Result<(), Error> {
+            call("accessSync", &[text(path)]).map(drop)
+        }
     }
 
     /// `readFileSync(path)`.
@@ -152,7 +336,7 @@ pub mod __tsr_host_fs {
     /// `existsSync(path)`.
     pub fn exists(path: &[u16]) -> bool {
         let path = String::from_utf16_lossy(path);
-        !path.contains('\0') && ::std::fs::metadata(PathBuf::from(path)).is_ok()
+        !path.contains('\0') && exists_at(&path)
     }
 
     /// `readdirSync(path)`.
@@ -165,6 +349,7 @@ pub mod __tsr_host_fs {
         make(&path_of(path), recursive)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn append(path: &str, data: &[u8]) -> Result<(), Error> {
         use ::std::io::Write;
         if ::std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
@@ -179,10 +364,12 @@ pub mod __tsr_host_fs {
             .map_err(|error| io_failure(&error, "write", path))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn remove_file(path: &str) -> Result<(), Error> {
         ::std::fs::remove_file(path).map_err(|error| io_failure(&error, "unlink", path))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn remove_entry(path: &str, recursive: bool, force: bool) -> Result<(), Error> {
         match ::std::fs::symlink_metadata(path) {
             Ok(meta) => {
@@ -204,10 +391,12 @@ pub mod __tsr_host_fs {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn rename_entry(old_path: &str, new_path: &str) -> Result<(), Error> {
         ::std::fs::rename(old_path, new_path).map_err(|error| io_failure(&error, "rename", old_path))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn copy_entry(src: &str, dest: &str) -> Result<(), Error> {
         ::std::fs::copy(src, dest)
             .map(|_| ())
@@ -278,6 +467,7 @@ pub mod __tsr_host_fs {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn stat_entry(path: &str, follow: bool) -> Result<Stats, Error> {
         let meta = if follow {
             ::std::fs::metadata(path).map_err(|error| io_failure(&error, "stat", path))?
@@ -287,6 +477,7 @@ pub mod __tsr_host_fs {
         Ok(stats_from_meta(&meta))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn realpath_entry(path: &str) -> Result<Vec<u16>, Error> {
         let canon = ::std::fs::canonicalize(path)
             .map_err(|error| io_failure(&error, "lstat", path))?;
@@ -299,6 +490,7 @@ pub mod __tsr_host_fs {
         Ok(trimmed.encode_utf16().collect())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mkdtemp_entry(prefix: &str) -> Result<Vec<u16>, Error> {
         use ::std::collections::hash_map::RandomState;
         use ::std::hash::{BuildHasher, Hasher};
@@ -322,10 +514,12 @@ pub mod __tsr_host_fs {
         Err(failure(("EEXIST", "file already exists"), "mkdtemp", Some(prefix)))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn rmdir_entry(path: &str) -> Result<(), Error> {
         ::std::fs::remove_dir(path).map_err(|error| io_failure(&error, "rmdir", path))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn truncate_entry(path: &str, len: f64) -> Result<(), Error> {
         let size = if len.is_finite() && len > 0.0 { len as u64 } else { 0 };
         let file = ::std::fs::OpenOptions::new()
@@ -336,6 +530,7 @@ pub mod __tsr_host_fs {
             .map_err(|error| io_failure(&error, "ftruncate", path))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn access_entry(path: &str) -> Result<(), Error> {
         ::std::fs::metadata(path)
             .map(|_| ())

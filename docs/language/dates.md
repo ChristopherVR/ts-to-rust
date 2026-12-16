@@ -39,7 +39,7 @@ The numeric offset uses the actual instant. For the name only, [V8 maps instants
 
 ## Locale formatting
 
-`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a locale string or a nonempty array literal of locale strings. Each entry can be a literal or an expression whose TypeScript type is a finite union of string literals. Node supplies the possible formats at conversion. At run time the program evaluates all locale expressions once, in order, then selects the first available locale.
+`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a locale string or a nonempty array literal of locale strings, or no locale for [the default locale](#the-default-locale). Each entry can be a literal or an expression whose TypeScript type is a finite union of string literals. Node supplies the possible formats at conversion. At run time the program evaluates all locale expressions once, in order, then selects the first available locale.
 
 ```ts
 function display(d: Date, preferred: 'zz-ZZ' | 'de-DE', fallback: 'fr-CA' | 'ja-JP') {
@@ -111,6 +111,40 @@ Invalid literal settings fail at conversion. With runtime option choices, an inv
 | `d.toLocaleTimeString('en-GB', { timeZone: 'America/New_York', timeZoneName: 'shortOffset' })` | `19:00:00 GMT-5` |
 | `d.toLocaleTimeString('fr-FR', { timeZone: '-03:30', timeStyle: 'full' })` | `20:30:00 UTC−03:30` |
 | `d.toLocaleTimeString('en-US', { timeZone: 'UTC', hour12: false, fractionalSecondDigits: 3, hour: 'numeric', minute: 'numeric', second: 'numeric' })` | `00:00:00.000` |
+
+### The default locale
+
+Without a locale (`d.toLocaleString()`, `d.toLocaleDateString(undefined, options)` or `d.toLocaleString([], options)`) the methods use the host's default locale, which the program reads when it first formats a date, as Node.js reads it from ICU:
+
+- On Windows, the user locale (`GetUserDefaultLocaleName`, through `current_locale = "=0.1.1"`).
+- On Unix, the first nonempty `LC_ALL`, `LC_MESSAGES` or `LANG`, without its encoding and modifier (`en_US.UTF-8` is `en-US`). `C`, `POSIX` and no setting mean `en-US`, as V8 maps ICU's `en_US_POSIX`.
+- On `wasm32`, the JavaScript host's default (`Intl.DateTimeFormat().resolvedOptions().locale`).
+
+The program carries the formats of the `en-US` default locale (a language alone, `en`, formats the same). A host with another default locale stops the program with a panic that names it, rather than format the date differently from Node.js; pass a locale to format for others. An invalid Date gives `Invalid Date` whatever the default locale.
+
+```ts
+function shortDate(d: Date): string {
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }); // "Jul 4, 2024"
+}
+```
+
+### `Intl.DateTimeFormat`
+
+`new Intl.DateTimeFormat(locales, options).format(date)`, also called without `new`, formats as the locale methods do with the same arguments, including [the default locale](#the-default-locale). Its defaults are `toLocaleDateString`'s: the date alone unless the options name time fields or styles, and `timeStyle` alone is accepted. `format` takes a Date or a timestamp; without an argument it formats the current time. An invalid time throws a catchable `RangeError: Invalid time value`, where the Date methods give `Invalid Date`.
+
+```ts
+const medium = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+
+export function label(d: Date): string {
+  return medium.format(d); // "Jan 1, 1970" for new Date(0)
+}
+```
+
+A formatter has no run-time value: the compiler resolves its format at conversion and inlines it where `format` is called.
+
+- A formatter bound to a `const` (in a module or a function) needs literal locales and an object literal of literal options, since each `format` call is converted with them. It must be bound alone and cannot be exported.
+- `new Intl.DateTimeFormat(locales, options).format(date)` written in one expression can also use the finite choices the locale methods accept. Its `format` argument must then be a variable or a literal, so the constructor's arguments still run first, and every choice must be valid, since the constructor would throw before `format` checks the time.
+- Any other use of a formatter fails at conversion, including `formatToParts`, `formatRange`, `resolvedOptions`, passing it as a value and `format` as a callback.
 
 ### Calendars
 
@@ -194,6 +228,6 @@ The compile-time evaluator used for top-level statements and [JavaScript package
 
 ## Not supported yet
 
-Locale methods reject omitted locales, unrestricted `string` inputs, lists without a guaranteed available locale and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). A broad `Intl.DateTimeFormatOptions` annotation permits arbitrary zone names, so use a record with finite choices instead. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject unrestricted `string` inputs, lists without a guaranteed available locale and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). A broad `Intl.DateTimeFormatOptions` annotation permits arbitrary zone names, so use a record with finite choices instead. Option values known only at run time (an arbitrary `string` time zone or field width) stay unsupported: the compiler checks each possible pattern against ICU at conversion, and an exact match for any string would need ICU's data in the program. Without a locale, the program formats only for an `en-US` default locale. `Intl.DateTimeFormat` supports `format` only; `formatToParts`, `formatRange` and `resolvedOptions`, and the other `Intl` constructors (`NumberFormat`, `RelativeTimeFormat`, `PluralRules`, `Collator`, ...), fail at conversion. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()`, `Date()` or `Date.now()` remain unsupported. In the compile-time evaluator for top-level statements and JavaScript packages, local-timezone constructors (`new Date(year, month, ...)`), unzoned or legacy date strings, local-time methods (`getFullYear`, `getHours`, `getTimezoneOffset`, `toString`, `toLocaleString`, etc.), and materializing a `Date` object directly also fail closed.

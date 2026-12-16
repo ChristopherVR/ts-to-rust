@@ -75,8 +75,8 @@ function dependencies(read, root) {
 // Runs `name`, an exported async function resolving to a string, in Node.js (the expected
 // output), then compiled to wasm32 in Node.js and in Chromium. A program for the browser
 // (`target: 'browser'`, which `document` and the canvas need) runs only in Chromium, against
-// `expected`.
-export async function compareWasm(t, source, name, { target = 'node', expected: given } = {}) {
+// `expected`. `browser: false` runs it only in Node.js (file I/O needs Node.js's `node:fs`).
+export async function compareWasm(t, source, name, { target = 'node', expected: given, browser = true } = {}) {
   if (!requireWasm(t)) return;
   const { root, run, write, read, compile } = workspace(t, 'ts-rust-wasm-');
   write('entry.ts', source);
@@ -121,7 +121,7 @@ export async function compareWasm(t, source, name, { target = 'node', expected: 
     + `  const [errorName, ...rest] = String(text).split(': ');\n  const error = new Error(rest.join(': '));\n`
     + `  error.name = errorName;\n  throw error;\n}));\n`);
   if (!browserOnly) assert.equal(success(run(process.execPath, ['wasm.cjs'])), expected, 'wasm32 in Node.js');
-  assert.equal(await inBrowser(root, expected), expected, 'wasm32 in Chromium');
+  if (browser) assert.equal(await inBrowser(root, expected), expected, 'wasm32 in Chromium');
 }
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' };

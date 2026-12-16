@@ -701,16 +701,86 @@ export function run(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+// Without a locale (omitted, undefined or []) the methods use the host's default locale. The
+// program is compiled for en-US and stops on another default, which only Unix can show here
+// (Windows reads the user locale, not the environment).
+const DEFAULT_LOCALE = `
+export function defaults(): string {
+  const out: string[] = [];
+  for (const t of [0, Date.UTC(2024, 6, 4, 15, 5, 9), -1, NaN]) {
+    const d = new Date(t);
+    out.push(d.toLocaleString(), d.toLocaleDateString(), d.toLocaleTimeString(),
+      d.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
+      d.toLocaleString([], { timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short' }),
+      d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' }));
+  }
+  return out.join('|');
+}`;
+
+test('Date locale methods without a locale use the default locale', async t => {
+  const space = await matchesNodeIn(t, DEFAULT_LOCALE, [{ TZ: 'UTC', LANG: 'en_US.UTF-8', LC_ALL: undefined, LC_MESSAGES: undefined },
+    { TZ: 'America/New_York', LANG: 'C.UTF-8', LC_ALL: undefined, LC_MESSAGES: undefined },
+    { TZ: 'Asia/Kolkata', LANG: undefined, LC_ALL: 'en', LC_MESSAGES: undefined }]);
+  if (process.platform === 'win32') return;
+  const [run] = runRust(space.read('generated.rs'), dependencies(space), ['defaults'], space.root,
+    [{ TZ: 'UTC', LC_ALL: 'de_DE.UTF-8' }]);
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /compiled for the en-US default locale, but the host's default locale is "de-DE"/u);
+});
+
+// Intl.DateTimeFormat's format is the Date locale format of the same arguments, with
+// toLocaleDateString's defaults, a number or Date argument and a RangeError for invalid times.
+test('Intl.DateTimeFormat format matches Node for bound, chained and default-locale formats', async t => {
+  await matchesNodeIn(t, `
+const medium = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+const plain = new Intl.DateTimeFormat();
+export function formats(): string {
+  const out: string[] = [];
+  const german = new Intl.DateTimeFormat('de-DE', { weekday: 'long', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Tokyo' });
+  const times = Intl.DateTimeFormat('en-GB', { timeStyle: 'short' });
+  for (const t of [0, Date.UTC(2024, 1, 29, 23, 59, 30), -62198755200000, 8.64e15]) {
+    const d = new Date(t);
+    out.push(medium.format(d), german.format(t), plain.format(d), times.format(d),
+      new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' }).format(d),
+      new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(t));
+  }
+  out.push([0, 86400000].map(t => german.format(t)).join(','));
+  for (const bad of [NaN, 8.64e15 + 1, Infinity]) {
+    try { out.push(medium.format(bad)); } catch (e) { out.push(String(e)); }
+    try { out.push(plain.format(new Date(bad))); } catch (e) { out.push(String(e)); }
+  }
+  return out.join('|');
+}
+function computed(zone: 'UTC' | '+05:30', style: 'short' | 'long'): string {
+  const d = new Date(Date.UTC(2020, 6, 4, 12));
+  return new Intl.DateTimeFormat('en-US', { timeZone: zone, dateStyle: style }).format(d);
+}
+export function choices(): string {
+  return [computed('UTC', 'short'), computed('+05:30', 'long')].join('|');
+}
+`, [{ TZ: 'UTC' }, { TZ: 'America/New_York' }]);
+});
+
+test('Intl.DateTimeFormat outside format fails at conversion', async t => {
+  await rejects(t, [
+    ['passed as a value', 'const f = new Intl.DateTimeFormat("en-US");\nexport function g(): string { return String(f); }', /receiver of format/u],
+    ['computed bound options', 'export function g(d: Date, z: "UTC" | "+01:00"): string { const f = new Intl.DateTimeFormat("en-US", { timeZone: z }); return f.format(d); }', /literal locales/u],
+    ['choice that can be invalid', 'export function g(d: Date, z: "UTC" | "Mars/Base"): string { return new Intl.DateTimeFormat("en-US", { timeZone: z }).format(d); }', /valid for every choice/u],
+    ['formatToParts', 'export function g(d: Date): number { return new Intl.DateTimeFormat("en-US").formatToParts(d).length; }', /formatToParts is not supported/u],
+    ['exported', 'export const f = new Intl.DateTimeFormat("en-US");', /cannot be exported/u],
+    ['invalid option', 'const f = new Intl.DateTimeFormat("en-US", { timeZone: "Mars/Base" });\nexport function g(d: Date): string { return f.format(d); }', /Invalid Date locale options/u],
+  ]);
+});
+
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
-    ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
     ['unavailable calendar override', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR", { calendar: "dangi" }); }', /Unsupported Date calendar/u],
     ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic-umalqura"); }', /Unsupported Date calendar/u],
     ['non-tabular Islamic calendar', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic"); }', /Unsupported Date calendar/u],
     ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "chinese" }); }', /Unsupported Date calendar/u],
     ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],
     ['unavailable locale', 'export function f(d: Date): string { return d.toLocaleString(["zz-ZZ"]); }', /Unsupported Date locale/u],
-    ['empty list', 'export function f(d: Date): string { return d.toLocaleString([]); }', /literal locale/u],
+    ['null locale', 'export function f(d: Date): string { return d.toLocaleString(null as unknown as string); }', /literal locale/u],
     ['invalid later tag', 'export function f(d: Date): string { return d.toLocaleString(["en", "bad_tag"]); }', /Invalid Date locale/u],
     ['dynamic list', 'export function f(d: Date, l: string): string { return d.toLocaleString(["de", l]); }', /literal locale/u],
     ['missing fallback', 'export function f(d: Date, l: "de" | "zz-ZZ"): string { return d.toLocaleString(l); }', /available fallback/u],

@@ -32,6 +32,14 @@ Host APIs:
   messages for damaged input) and `crc32`.
 - `TextDecoder` for GBK and gb18030 (encoding_rs; Node.js's ICU decodes them alike).
 - `signal.onabort` handlers on an `AbortSignal`.
+- WebAssembly: Web Crypto's random source (`crypto.getRandomValues`, `crypto.randomUUID`,
+  `crypto.subtle.generateKey`) is the JavaScript host's `crypto.getRandomValues`, and
+  `node:fs`/`node:fs/promises` call Node.js's own `node:fs` (`process.getBuiltinModule`), with
+  Node.js's results and error messages. `--target browser` rejects `node:fs`.
+- Dates: the locale methods accept no locale (omitted, `undefined` or `[]`) for the host's
+  default locale, compiled for `en-US` and stopping on another default.
+  `Intl.DateTimeFormat(...).format(date)` formats as the locale methods do, bound to a `const`
+  or written in one expression.
 
 ## 0.1.0
 

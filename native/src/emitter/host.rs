@@ -365,6 +365,7 @@ const ABORT: &str = "__tsr_host_abort";
 const CONSOLE: &str = "__tsr_host_console";
 const PATH: &str = "__tsr_host_path";
 const LOCALTIME: &str = "__tsr_host_localtime";
+const LOCALE: &str = "__tsr_host_locale";
 const PROCESS: &str = "__tsr_host_process";
 const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
@@ -401,7 +402,18 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
         &[(Some("host_legacy_text"), &[r#"encoding_rs = "=0.8.35""#])],
     ),
     (TIME, include_str!("../host/time.rs"), &[]),
-    (FS, include_str!("../host/fs.rs"), &[]),
+    // std natively; on `wasm32` the Node.js host's own `node:fs`.
+    (
+        FS,
+        include_str!("../host/fs.rs"),
+        &[(
+            None,
+            &[
+                r#"wasm32:js-sys = "=0.3.107""#,
+                r#"wasm32:wasm-bindgen = "=0.2.130""#,
+            ],
+        )],
+    ),
     (ABORT, include_str!("../host/abort.rs"), &[]),
     (CONSOLE, include_str!("../host/console.rs"), &[]),
     (PATH, include_str!("../host/path.rs"), &[]),
@@ -479,6 +491,20 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
             ],
         )],
     ),
+    // The default locale of the Date locale methods: the user locale on Windows, the
+    // environment on Unix, the JavaScript host's on `wasm32`.
+    (
+        LOCALE,
+        include_str!("../host/locale.rs"),
+        &[(
+            None,
+            &[
+                r#"native:current_locale = "=0.1.1""#,
+                r#"wasm32:js-sys = "=0.3.107""#,
+                r#"wasm32:wasm-bindgen = "=0.2.130""#,
+            ],
+        )],
+    ),
     (
         LOCALTIME,
         concat!(
@@ -494,14 +520,23 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"jiff-tzdb = "=0.1.5""#,
                 ],
             ),
-            (Some("host_date_text"), &[r#"current_locale = "=0.1.1""#]),
+            (
+                Some("host_date_text"),
+                &[r#"native:current_locale = "=0.1.1""#],
+            ),
         ],
     ),
     (
         CRYPTO,
         include_str!("../host/crypto.rs"),
         &[
-            (Some("host_random"), &[r#"getrandom = "=0.3.4""#]),
+            (
+                Some("host_random"),
+                &[
+                    r#"native:getrandom = "=0.3.4""#,
+                    r#"wasm32:wasm-bindgen = "=0.2.130""#,
+                ],
+            ),
             (
                 Some("host_subtle"),
                 &[
@@ -512,12 +547,18 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"sha2 = "=0.10.9""#,
                 ],
             ),
-            (Some("host_subtle_gen"), &[r#"getrandom = "=0.3.4""#]),
+            (
+                Some("host_subtle_gen"),
+                &[
+                    r#"native:getrandom = "=0.3.4""#,
+                    r#"wasm32:wasm-bindgen = "=0.2.130""#,
+                ],
+            ),
             (
                 Some("host_subtle_asym"),
                 &[
                     r#"ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }"#,
-                    r#"getrandom = "=0.3.4""#,
+                    r#"native:getrandom = "=0.3.4""#,
                     r#"p256 = { version = "=0.13.2", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }"#,
                     r#"p384 = { version = "=0.13.1", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }"#,
                     r#"p521 = { version = "=0.13.3", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }"#,
@@ -525,6 +566,7 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"rand_core = "=0.6.4""#,
                     r#"rsa = { version = "=0.9.10", default-features = false, features = ["hazmat", "std", "u64_digit"] }"#,
                     r#"spki = "=0.7.3""#,
+                    r#"wasm32:wasm-bindgen = "=0.2.130""#,
                     r#"x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets"] }"#,
                 ],
             ),
@@ -1385,6 +1427,24 @@ const OPS: &[Op] = &[
         false
     ),
     op!("os.eol", OS, "eol()", None, [], Returns::Type(text), false),
+    op!(
+        "locale.default",
+        LOCALE,
+        "default_tag()",
+        None,
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "locale.unsupported",
+        LOCALE,
+        "unsupported",
+        None,
+        [Text],
+        Returns::Type(text),
+        false
+    ),
     op!(
         "os.endianness",
         OS,
