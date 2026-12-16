@@ -1178,7 +1178,8 @@ impl Scalar {
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
         Some(match text {
-            "f64" => Self::F64,
+            // A module namespace value is its module's number.
+            "f64" | "module" => Self::F64,
             "bool" => Self::Bool,
             "bytes" => Self::Bytes,
             "dataview" => Self::DataView,

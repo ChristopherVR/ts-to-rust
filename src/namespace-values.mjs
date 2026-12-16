@@ -88,9 +88,24 @@ export function findNamespaceParameters({ checker, modules, source, namespaceImp
   const entryExports = new Set(checker.getExportsOfModule(checker.getSymbolAtLocation(source) ?? source.symbol)
     .map(symbol => canonical(symbol)));
   const owners = new Set([...parameters.keys()].map(parameter => parameter.parent));
+  // A function whose namespace parameters are all typed as namespaces (`m: typeof lib`) or type
+  // parameters does not need this analysis: where it does not apply, the parameters hold
+  // runtime namespace values (findRuntimeNamespaces), and every member read selects among the
+  // modules TypeScript allows.
+  const typedAsNamespace = fn => fn.parameters.filter(parameter => parameters.has(parameter))
+    .every(parameter => {
+      const type = checker.getTypeAtLocation(parameter);
+      // A generic function is compiled for each type argument: a namespace one holds its number.
+      return type.flags & ts.TypeFlags.TypeParameter || namespaceTypeModules(checker, modules, type)?.modules;
+    });
+  const runtime = new Set();
+  const refuse = (fn, node, message) => {
+    if (!typedAsNamespace(fn)) fail(node, message);
+    runtime.add(fn);
+  };
   for (const fn of owners) {
     const symbol = checker.getSymbolAtLocation(fn.name);
-    if (fn.typeParameters?.length) fail(fn, 'a generic function cannot take a module namespace; give the parameter a concrete type');
+    if (fn.typeParameters?.length) refuse(fn, fn, 'a generic function cannot take a module namespace; give the parameter a concrete type');
     if (symbol.declarations.length !== 1) fail(fn, 'an overloaded function cannot take a module namespace');
     if (entryExports.has(symbol)) {
       fail(fn, 'an entry-point function cannot take a module namespace: Rust callers have no namespace to pass');
@@ -103,7 +118,7 @@ export function findNamespaceParameters({ checker, modules, source, namespaceImp
           while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
           const named = ts.isImportSpecifier(node.parent) || ts.isExportSpecifier(node.parent);
           if (!named && !(ts.isCallExpression(use.parent) && use.parent.expression === use)) {
-            fail(node, 'a function that takes a module namespace must be called directly, not used as a value');
+            refuse(fn, node, 'a function that takes a module namespace must be called directly, not used as a value');
           }
         }
         ts.forEachChild(node, scan);
@@ -112,7 +127,7 @@ export function findNamespaceParameters({ checker, modules, source, namespaceImp
   }
   for (const parameter of parameters.keys()) {
     if (!ts.isIdentifier(parameter.name) || parameter.initializer || parameter.dotDotDotToken || parameter.questionToken) {
-      fail(parameter, 'a parameter that takes a module namespace must be a plain required name');
+      refuse(parameter.parent, parameter, 'a parameter that takes a module namespace must be a plain required name');
     }
     const symbol = checker.getSymbolAtLocation(parameter.name);
     (function scan(node) {
@@ -121,39 +136,56 @@ export function findNamespaceParameters({ checker, modules, source, namespaceImp
         const written = ts.isBinaryExpression(parent) && parent.left === node && ts.isAssignmentOperator(parent.operatorToken.kind)
           || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && parent.operand === node
             && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken);
-        if (written) fail(node, 'a parameter that takes a module namespace cannot be reassigned');
+        if (written) refuse(parameter.parent, node, 'a parameter that takes a module namespace cannot be reassigned');
       }
       ts.forEachChild(node, scan);
     })(parameter.parent.body);
   }
+  const drop = () => {
+    for (const fn of runtime) {
+      owners.delete(fn);
+      for (const parameter of fn.parameters) parameters.delete(parameter);
+    }
+  };
+  drop();
 
   // Every call passes a namespace the compiler follows; parameters passed on from other
-  // namespace parameters take their modules too (repeat until nothing changes).
-  const argumentsGiven = new Set();
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const call of calls) {
-      const fn = calleeOf(call);
-      if (!fn || !owners.has(fn)) continue;
-      fn.parameters.forEach((parameter, index) => {
-        if (!parameters.has(parameter)) return;
-        const argument = call.arguments[index];
-        if (!argument || call.arguments.slice(0, index + 1).some(ts.isSpreadElement)) {
-          fail(call, 'pass the module namespace parameter ' + parameter.name.getText() + ' directly');
+  // namespace parameters take their modules too (repeat until nothing changes). A function
+  // given a namespace this cannot follow holds runtime values instead, which starts over.
+  let argumentsGiven;
+  restart: for (;;) {
+    argumentsGiven = new Set();
+    for (const held of parameters.values()) held.clear();
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const call of calls) {
+        const fn = calleeOf(call);
+        if (!fn || !owners.has(fn)) continue;
+        for (const [index, parameter] of fn.parameters.entries()) {
+          if (!parameters.has(parameter)) continue;
+          const argument = call.arguments[index];
+          if (!argument || call.arguments.slice(0, index + 1).some(ts.isSpreadElement)) {
+            refuse(fn, call, 'pass the module namespace parameter ' + parameter.name.getText() + ' directly');
+          }
+          const found = argument && modulesOf(argument);
+          if (!found) {
+            refuse(fn, argument ?? call, 'this parameter takes a module namespace at another call: pass a namespace import, a constant alias of one or a namespace parameter here');
+          }
+          if (runtime.has(fn)) {
+            drop();
+            continue restart;
+          }
+          argumentsGiven.add(argument);
+          const held = parameters.get(parameter);
+          for (const choice of found) {
+            if (held.has(choice.target)) continue;
+            held.set(choice.target, choice);
+            changed = true;
+          }
         }
-        const found = modulesOf(argument);
-        if (!found) {
-          fail(argument, 'this parameter takes a module namespace at another call: pass a namespace import, a constant alias of one or a namespace parameter here');
-        }
-        argumentsGiven.add(argument);
-        const held = parameters.get(parameter);
-        for (const choice of found) {
-          if (held.has(choice.target)) continue;
-          held.set(choice.target, choice);
-          changed = true;
-        }
-      });
+      }
     }
+    break;
   }
 
   const order = target => modules.get(target);
@@ -180,4 +212,84 @@ export function findNamespaceParameters({ checker, modules, source, namespaceImp
     })(parameter.parent.body);
   }
   return { parameters: new Set(parameters.keys()), arguments: argumentsGiven };
+}
+
+// The modules a type is the namespace object of (`typeof lib`, `typeof lib | typeof other`):
+// `modules` when every part but null and undefined is one, `mixed` when only some are.
+export function namespaceTypeModules(checker, modules, type) {
+  const parts = type.isUnion() ? type.types : [type];
+  const defined = parts.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)));
+  const found = defined.map(part => part.flags & ts.TypeFlags.Object
+    && part.symbol?.declarations?.find(decl => ts.isSourceFile(decl) && modules.has(decl)));
+  if (!found.length || !found.some(Boolean)) return undefined;
+  if (!found.every(Boolean)) return { mixed: true };
+  return { modules: found, nullable: found.length !== parts.length };
+}
+
+// Namespaces as runtime values: a namespace stored in a variable, a field or an array, returned
+// or passed where the compiler cannot follow it is its module's number, and a member read of
+// such a value selects among the modules whose namespace the program uses as a value and that
+// TypeScript lets the value be. The modules are those named as namespaces anywhere but as the
+// object of a member read, and the targets of import().
+export function findRuntimeNamespaces({ checker, modules, namespaceImports, dynamicImports, dynamicExportUses, canonical }) {
+  const moduleOf = symbol => symbol?.declarations?.find(decl => ts.isSourceFile(decl) && modules.has(decl));
+  const commonJs = file => file.fileName.endsWith('.cts') || file.symbol?.exports?.has('export=');
+  const escaping = new Set();
+  const add = file => { if (file && !commonJs(file)) escaping.add(file); };
+  for (const entry of dynamicImports.values()) {
+    for (const choice of entry.choices ?? [entry]) add(choice.target);
+  }
+  const isType = node => {
+    for (let current = node; current; current = current.parent) {
+      if (ts.isTypeNode(current) && !ts.isExpressionWithTypeArguments(current)) return true;
+      if (ts.isStatement(current) || ts.isSourceFile(current)) return false;
+    }
+    return false;
+  };
+  const read = node => (ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent)) && node.parent.expression === node;
+  for (const module of modules.keys()) {
+    (function scan(node) {
+      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isImportEqualsDeclaration(node)) return;
+      let named;
+      if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+        const symbol = checker.getSymbolAtLocation(node);
+        if (symbol && namespaceImports.has(symbol)) {
+          const entry = namespaceImports.get(symbol);
+          named = entry?.choices?.map(choice => choice.target) ?? [moduleOf(entry) ?? moduleOf(canonical(symbol))];
+        } else if (symbol?.flags & ts.SymbolFlags.Alias) {
+          named = [moduleOf(canonical(symbol))];
+        }
+      } else if (ts.isPropertyAccessExpression(node)) {
+        const symbol = checker.getSymbolAtLocation(node.name);
+        if (symbol?.flags & ts.SymbolFlags.Alias) named = [moduleOf(canonical(symbol))];
+      }
+      if (named?.some(Boolean)) {
+        let outer = node;
+        while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+        if (!read(outer) && !isType(node)) named.forEach(add);
+      }
+      ts.forEachChild(node, scan);
+    })(module);
+  }
+  if (!escaping.size) return [];
+  const list = [...escaping].sort((a, b) => modules.get(a) - modules.get(b));
+  // Keep the functions a runtime read may call.
+  for (const module of modules.keys()) {
+    (function scan(node) {
+      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !isType(node)) {
+        const key = ts.isPropertyAccessExpression(node) ? node.name.text
+          : ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
+        if (key !== undefined && namespaceTypeModules(checker, modules, checker.getTypeAtLocation(node.expression))?.modules) {
+          const targets = [];
+          for (const file of list) {
+            const entry = canonical(checker.getExportsOfModule(file.symbol).find(item => item.name === key));
+            if (entry?.valueDeclaration && ts.isFunctionDeclaration(entry.valueDeclaration)) targets.push(entry);
+          }
+          if (targets.length) dynamicExportUses.set(node, [...dynamicExportUses.get(node) ?? [], ...targets]);
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(module);
+  }
+  return list;
 }

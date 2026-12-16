@@ -279,6 +279,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   const dynamicImports = new Map();
   const dynamicAliases = new Map();
   const storedImports = new Map();
+  // import() calls whose promise is an ordinary value: it fulfills with the module's namespace,
+  // a runtime namespace value (src/namespace-values.mjs), for any consumer.
+  const valueImports = new Set();
   const importGroups = new Map();
   const importGroupReads = new Map();
   // The modules the program's static graph loads before it runs (when it has import() calls).
@@ -753,7 +756,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
   return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups, importGroupReads,
-    staticModules, asyncStatements };
+    staticModules, asyncStatements, valueImports };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
@@ -813,6 +816,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     const exports = moduleSymbol && !selection ? checker.getExportsOfModule(moduleSymbol) : [];
     const exported = name => exports.find(symbol => symbol.name === name);
     checkThen(call, exports);
+    // Any other consumer of an import() of one ES module gets its promise as a value.
+    const asValue = () => {
+      if (reference !== call || commonJs || selection || group) return false;
+      valueImports.add(call);
+      return true;
+    };
     const access = operand.parent;
     // These consumers preserve the fulfilled namespace. Keep each operation
     // as a real promise expression so callbacks, failures and jobs are retained.
@@ -924,7 +933,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (!commonJs && ts.isPropertyAccessExpression(access) && access.name.text === 'then'
         && !access.questionDotToken && ts.isCallExpression(access.parent) && access.parent.expression === access) {
       const callback = access.parent.arguments[0];
-      if (!callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) fail(access, usage);
+      if (!callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) {
+        if (asValue()) return false;
+        fail(access, usage);
+      }
       const parameter = callback.parameters[0];
       if (parameter) {
         if (group) return groupBinding(parameter);
@@ -935,7 +947,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       }
       return false;
     }
-    if (!ts.isAwaitExpression(operand.parent)) fail(call, usage);
+    if (!ts.isAwaitExpression(operand.parent)) {
+      if (asValue()) return false;
+      fail(call, usage);
+    }
     let awaited = operand.parent;
     while (ts.isParenthesizedExpression(awaited.parent)) awaited = awaited.parent;
     const parent = awaited.parent;
@@ -954,7 +969,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       return commonJs;
     }
     const list = ts.isVariableDeclaration(parent) && parent.initializer === awaited ? parent.parent : undefined;
-    if (!list || !(list.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(list.parent)) fail(call, usage);
+    if (!list || !(list.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(list.parent)) {
+      if (asValue()) return false;
+      fail(call, usage);
+    }
     if (ts.isIdentifier(parent.name)) {
       if (commonJs) defaultOnly(parent.name);
       namespaceImports.set(checker.getSymbolAtLocation(parent.name), moduleSymbol);

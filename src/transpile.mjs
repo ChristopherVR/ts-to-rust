@@ -7,7 +7,7 @@ import { originalCalleeText, lowerPackages, originOf, packageHost } from './js-l
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
-import { findNamespaceParameters } from './namespace-values.mjs';
+import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
@@ -123,9 +123,10 @@ const heldObject = member => elementOf(member) && !hasFn(member)
 const heldMember = member => member === 'bytes' ? 'typed<u8>' : member;
 const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
-const mapOf = type => /^map<(f64|bool|text|symbol),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol)>$/u.exec(type ?? '')?.[1];
-const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol']);
+const mapOf = type => /^map<(f64|bool|text|symbol|module),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module)>$/u.exec(type ?? '')?.[1];
+// A module namespace value (its module's number) compares by identity, as a key must.
+const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module']);
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // The weak collections and references, by their compiler type's name.
@@ -514,12 +515,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     boxRecords: (value, node) => boxRecords(value, node) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
-    importGroupReads, staticModules, asyncStatements } = discoverModules(source,
+    importGroupReads, staticModules, asyncStatements, valueImports } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   const namespaceAliases = new Map();
   // Namespaces passed to functions (src/namespace-values.mjs): parameters holding a module number.
   const namespaceValues = findNamespaceParameters({ checker, modules, source, namespaceImports, dynamicExportUses, canonical, fail });
-  const hasImportChoices = [...dynamicImports.values()].some(entry => entry.choices) || namespaceValues.parameters.size > 0;
+  // Namespaces held as runtime values: the modules a member read of one selects among.
+  const runtimeNamespaceModules = findRuntimeNamespaces({ checker, modules, namespaceImports, dynamicImports, dynamicExportUses, canonical });
+  const hasImportChoices = [...dynamicImports.values()].some(entry => entry.choices) || namespaceValues.parameters.size > 0
+    || runtimeNamespaceModules.length > 0;
+  // The checker's type of an expression, narrowed inside optional chains once `typeAt` exists.
+  let namespaceTypeAt = node => checker.getTypeAtLocation(node);
   // The key a runtime namespace key selects while that read is lowered (see namespaceKeyRead).
   const runtimeKeys = new Map();
   const namespaceAccessKey = (checker, member) => runtimeKeys.has(member) ? runtimeKeys.get(member) : constantAccessKey(checker, member);
@@ -1587,6 +1593,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function plainValueType(type) {
     const F = ts.TypeFlags;
+    // A namespace object is its module's number (see runtimeNamespace).
+    const namespaces = !(type.flags & F.TypeParameter) && namespaceTypeModules(checker, modules, type);
+    if (namespaces) {
+      if (namespaces.mixed || !runtimeNamespaceModules.length) return undefined;
+      const empty = type.isUnion() ? type.types.filter(part => part.flags & (F.Undefined | F.Null | F.Void)) : [];
+      if (empty.some(part => part.flags & F.Null) && empty.some(part => !(part.flags & F.Null))) return 'nullish<module>';
+      return empty.length ? optionalOf('module') : 'module';
+    }
     if (type.flags & F.TypeParameter) {
       if (type.isThisType) {
         const constraint = checker.getBaseConstraintOfType(type);
@@ -2582,7 +2596,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function fillsModuleData(statement, ownerClass = undefined) {
     const pure = new Set(['Math', 'Number', 'String', 'Boolean', 'BigInt', 'Array', 'NaN', 'Infinity', 'undefined',
       'isNaN', 'isFinite', 'parseInt', 'parseFloat', 'Map', 'Set', ...TYPED_ARRAYS.keys()]);
-    if (asyncStatements.has(statement)) pure.add('Promise');
+    // Top-level await can wait for a timer (on the evaluator's virtual clock, src/const-eval.mjs).
+    if (asyncStatements.has(statement)) for (const name of ['Promise', 'setTimeout', 'clearTimeout']) pure.add(name);
     const project = new Set(modules.keys());
     const moduleLevel = declaration => declaration && project.has(declaration.getSourceFile())
       && (ts.isFunctionDeclaration(declaration) && ts.isSourceFile(declaration.parent)
@@ -2596,7 +2611,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && declaration.getSourceFile() === statement.getSourceFile()) return 'own';
       if (ownerClass && declaration === ownerClass) return 'class';
       if (moduleLevel(declaration)) return ts.isFunctionDeclaration(declaration) ? 'function' : 'constant';
-      return builtin(identifier) && pure.has(identifier.text) ? 'builtin' : 'other';
+      return (builtin(identifier) || host.isGlobalFunction(identifier)) && pure.has(identifier.text) ? 'builtin' : 'other';
     };
     let ok = true;
     (function scan(node) {
@@ -3047,6 +3062,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function unsupportedType(type, depth = 0) {
     const name = typeName(type);
     if (depth > 3) return name;
+    if (namespaceTypeModules(checker, modules, type)?.mixed) return `${name} (a module namespace and other values in one union)`;
     const defined = checker.getNonNullableType(type);
     if (checker.isArrayType(defined)) {
       const element = checker.getTypeArguments(defined)[0];
@@ -3428,6 +3444,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters
       .some(parameter => checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown
         || objectParameter(checker.getTypeAtLocation(parameter)));
+    if (exported && module === source && runtimeNamespaceModules.length) {
+      // A namespace value is a module number only the compiled program can make.
+      const signature = checker.getSignatureFromDeclaration(implementation);
+      if (signature && [...signature.parameters.map(parameter => checker.getTypeOfSymbol(parameter)),
+        checker.getReturnTypeOfSignature(signature)].some(type => mentionsNamespace(type))) {
+        fail(implementation, 'an entry-point function cannot take or return a module namespace: Rust callers have no namespace to pass or receive');
+      }
+    }
     const binding = generic ? { ...base, generic: true, instances: new Map() }
       : { ...base, ...signatureOf(implementation) };
     if (nameNode) declare(nameNode, binding, funcs);
@@ -4196,7 +4220,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function awaitedImport(node) {
     const awaited = stripParens(node);
     const call = ts.isAwaitExpression(awaited) && stripParens(awaited.expression);
-    return call && dynamicImports.has(call) ? call : storedImports.get(call);
+    return call && dynamicImports.has(call) ? valueImports.has(call) ? undefined : call : storedImports.get(call);
   }
 
   // Static linking removes the namespace read, but resolving a class or an
@@ -4229,6 +4253,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function dynamicImport(call, locals) {
     const entry = dynamicImports.get(call);
     const load = ({ target, loaded, height }) => ({ kind: 'dynamicimport', module: modules.get(target), loaded, height });
+    // A promise used as a value fulfills with the namespace: its module's number.
+    if (valueImports.has(call)) return { type: 'promise<module>', ir: { ...load(entry), value: moduleId(entry.target) } };
     if (!entry.choices) return { type: 'promise<void>', ir: load(entry) };
     const key = expression(call.arguments[0], locals);
     if (key.type !== 'text') fail(call, 'a dynamic import path must be a string');
@@ -4265,11 +4291,44 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const symbol = checker.getSymbolAtLocation(node);
       if (namespaceAliases.has(symbol)) return namespaceAliases.get(symbol);
       if (namespaceImports.has(symbol)) return namespaceImports.get(symbol) ?? checker.getTypeAtLocation(node).symbol;
-      if (!(symbol?.flags & ts.SymbolFlags.Alias)) return undefined;
-    } else if (!(ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) || q(node)) return undefined;
+      if (!(symbol?.flags & ts.SymbolFlags.Alias)) return runtimeNamespace(node);
+    } else if (!(ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) || q(node)) return runtimeNamespace(node);
     const target = ts.isIdentifier(node) ? canonical(checker.getSymbolAtLocation(node))
       : namespaceMember(node, namespaceOf(node.expression));
-    return target?.declarations?.some(decl => ts.isSourceFile(decl) && modules.has(decl)) ? target : undefined;
+    return target?.declarations?.some(decl => ts.isSourceFile(decl) && modules.has(decl)) ? target : runtimeNamespace(node);
+  }
+
+  // Whether a type holds a namespace object anywhere: itself, a union member, a type argument
+  // (an array's element, a promise's value) or a property.
+  function mentionsNamespace(type, seen = new Set()) {
+    if (!type || seen.has(type)) return false;
+    seen.add(type);
+    if (namespaceTypeModules(checker, modules, type)) return true;
+    if (type.isUnionOrIntersection()) return type.types.some(part => mentionsNamespace(part, seen));
+    if (!(type.flags & ts.TypeFlags.Object)) return false;
+    if (type.objectFlags & ts.ObjectFlags.Reference && checker.getTypeArguments(type).some(part => mentionsNamespace(part, seen))) return true;
+    if (type.symbol?.declarations?.some(decl => isDefaultLibrary(decl.getSourceFile()))) return false;
+    return checker.getPropertiesOfType(type).some(property => mentionsNamespace(checker.getTypeOfSymbol(property), seen));
+  }
+
+  // A namespace held as a runtime value (its module's number): an expression TypeScript types as
+  // a namespace object that is not a name the compiler links statically. It can be any module
+  // whose namespace the program uses as a value and that TypeScript allows here.
+  function runtimeNamespace(node) {
+    if (!runtimeNamespaceModules.length || ts.isCallExpression(node) && dynamicImports.has(node) || awaitedImport(node)) return undefined;
+    let type = namespaceTypeAt(node);
+    if (type.flags & ts.TypeFlags.TypeParameter) {
+      // A generic function compiled for a namespace type argument: any module its constraint allows.
+      if (typeSubst.get(type) !== 'module') return undefined;
+      type = checker.getBaseConstraintOfType(type) ?? checker.getUnknownType();
+    } else {
+      const held = namespaceTypeModules(checker, modules, type);
+      if (!held?.modules || held.nullable) return undefined;
+    }
+    const choices = runtimeNamespaceModules.filter(file => checker.isTypeAssignableTo(checker.getTypeOfSymbol(file.symbol), type))
+      .map(target => ({ target, symbol: target.symbol, specifier: { text: target.fileName.split(/[\\/]/u).pop() } }));
+    if (!choices.length) fail(node, 'no module namespace the program uses as a value can be held here');
+    return { choices, runtime: true };
   }
 
   function namespaceMember(node, module) {
@@ -4335,6 +4394,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   };
   const typeAt = node => arrayView(chainValues.size && inChain(node)
     ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node));
+  namespaceTypeAt = typeAt;
   function optionalChain(node, locals) {
     if (absentGlobalChain(node)) return { type: 'undefined', ir: null };
     if (ts.isPropertyAccessExpression(node) && q(node)) {
@@ -4436,6 +4496,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     node = stripParens(node);
     const module = namespaceOf(node);
     if (!module.choices) return moduleId(module.declarations.find(ts.isSourceFile));
+    if (module.runtime && !(ts.isIdentifier(node) && namespaceImports.has(checker.getSymbolAtLocation(node)))) {
+      const value = expression(node, locals);
+      if (value.type !== 'module') fail(node, 'expected a module namespace value');
+      return value.ir;
+    }
     if (ts.isElementAccessExpression(node)) {
       // groupBinding validated this constant position when it linked the
       // namespace. Read its original ID even if the path has since changed.
@@ -4535,9 +4600,88 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type, ir };
   }
 
+  // A namespace's value exports in its property order (code units), and a read of one export.
+  const namespaceExports = symbol => checker.getExportsOfModule(symbol)
+    .filter(item => canonical(item)?.flags & ts.SymbolFlags.Value).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  function namespaceExportRead(entry, node) {
+    const symbol = canonical(entry);
+    if (symbol.flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Class)) return { callable: true };
+    const module = symbol.declarations?.find(decl => ts.isSourceFile(decl) && modules.has(decl));
+    if (module) return { type: 'module', ir: moduleId(module), module: symbol };
+    const binding = symbols.get(symbol);
+    if (!binding) fail(node, 'the export ' + entry.name + ' of this module namespace is not a value the compiler can read here');
+    if (binding.state) return stateRead(node, binding);
+    if (binding.data) {
+      usedData.add(binding);
+      return { type: binding.type, ir: { kind: 'variable', name: binding.irName } };
+    }
+    return { type: binding.type, ir: { kind: 'group', value: binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
+      : numberIr(binding.type, binding.value) } };
+  }
+  const textUnits = text => ({ kind: 'textliteral', units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) });
+
+  // `JSON.stringify(ns)`: the namespace's exports in property order, live, without its
+  // functions and classes (JSON skips functions); a namespace export is written in turn.
+  function namespaceJson(node, valueNode, locals) {
+    const module = namespaceOf(valueNode);
+    if (!module || commonJsNamespace(module)) return undefined;
+    if (node.arguments.length > 1) fail(node, 'JSON.stringify of a module namespace takes no replacer or indentation');
+    function write(symbol) {
+      const parts = [];
+      for (const entry of namespaceExports(symbol)) {
+        const read = namespaceExportRead(entry, valueNode);
+        if (read.callable) continue;
+        let json;
+        if (read.module) json = write(read.module);
+        else {
+          const shape = jsonShape(checker.getTypeOfSymbol(canonical(entry)), read.type, valueNode);
+          if (shape.t === 'dyn' || shape.t === 'opt' && !shape.null) {
+            fail(valueNode, 'JSON.stringify of a module namespace whose export ' + entry.name + ' may be undefined is unsupported');
+          }
+          json = jsonWriter(read.ir, shape);
+        }
+        parts.push(textUnits((parts.length ? ',' : '') + JSON.stringify(entry.name) + ':'), json);
+      }
+      return [...parts, textUnits('}')].reduce((left, right) => ({ kind: 'textconcat', left, right }), textUnits('{'));
+    }
+    if (!module.choices) return { type: 'text', ir: write(module) };
+    return { type: 'text', ir: selectImport(module.choices, namespaceId(valueNode, locals), item => moduleId(item.target),
+      item => write(item.symbol)) };
+  }
+
+  // `Object.values(ns)` and `Object.entries(ns)`: the exports in property order, live.
+  function namespaceEntries(node, method, subject, locals) {
+    const module = namespaceOf(subject);
+    if (!module || commonJsNamespace(module)) return undefined;
+    const type = valueType(checker.getTypeAtLocation(node));
+    const element = elementOf(type ?? '');
+    const pair = tupleOf(element ?? '');
+    const value = method === 'values' ? element : pair?.[0].type === 'text' ? pair[1]?.type
+      : elementOf(element ?? '') === 'text' ? 'text' : undefined;
+    if (!value) fail(node, 'Object.' + method + ' of this module namespace needs exports of a supported common type');
+    const list = symbol => ({ kind: 'arrayliteral', type, items: namespaceExports(symbol).map(entry => {
+      const read = namespaceExportRead(entry, subject);
+      if (read.callable) fail(node, 'Object.' + method + ' of a module namespace with function or class exports is unsupported');
+      if (isCollection(read.type)) fail(node, 'Object.' + method + ' of a module namespace with collection exports is unsupported');
+      const item = coerce(read, value, node);
+      if (method === 'values') return item;
+      return pair ? { kind: 'recordliteral', type: element, fields: [textUnits(entry.name), item] }
+        : { kind: 'arrayliteral', type: element, items: [textUnits(entry.name), item] };
+    }) });
+    if (!module.choices) return { type, ir: list(module) };
+    return { type, ir: selectImport(module.choices, namespaceId(subject, locals), item => moduleId(item.target), item => list(item.symbol)) };
+  }
+
   // `Object.keys(ns)` and `key in ns`: a namespace's own keys are its value exports, sorted by
   // code units, fixed when the module is linked.
   function namespaceKeys(node, locals) {
+    const enumeration = ts.isCallExpression(node) && node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0])
+      && ts.isPropertyAccessExpression(node.expression) && ['values', 'entries'].includes(node.expression.name.text)
+      && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Object' && builtin(node.expression.expression);
+    if (enumeration) {
+      const listed = namespaceEntries(node, node.expression.name.text, node.arguments[0], locals);
+      if (listed) return listed;
+    }
     const objectKeys = ts.isCallExpression(node) && node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0])
       && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'keys'
       && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Object' && builtin(node.expression.expression);
@@ -5091,7 +5235,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isClassExpression(node)) fail(node, LOCAL_CLASS);
     if (ts.isCallExpression(node) && dynamicImports.has(node)) return dynamicImport(node, locals);
     if (hasImportChoices && ts.isIdentifier(node) && namespaceImports.get(checker.getSymbolAtLocation(node))?.choices) {
-      fail(node, 'a selected module namespace object used as a value is unsupported; read its members');
+      // A selected namespace used as a value: its module's number.
+      if (!namespaceTypeModules(checker, modules, checker.getTypeAtLocation(node))?.modules) {
+        fail(node, 'a selected module namespace object used as a value is unsupported; read its members');
+      }
+      return { type: 'module', ir: namespaceId(node, locals) };
     }
     if (importGroups.get(node)?.all === node) {
       return importGroup(node, locals);
@@ -6045,9 +6193,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const binding = symbols.get(symbol);
       if (!binding && funcs.get(symbol)) return functionReference(funcs.get(symbol), node);
-      if (!binding && namespaceOf(node)) {
-        // A module namespace object is a live view of the module's bindings, with its own
-        // identity; only its members (`ns.name`) are compiled.
+      const namespace = !binding && namespaceOf(node);
+      if (namespace) {
+        // A module namespace object used as a value is its module's number: member reads of it
+        // select that module's live bindings, and it compares equal only to itself.
+        if (!namespace.choices && runtimeNamespaceModules.length) return { type: 'module', ir: moduleId(namespace.declarations.find(ts.isSourceFile)) };
         fail(node, 'a module namespace object used as a value is unsupported; read its members (ns.name) or import the names');
       }
       if (!binding) fail(node, 'unsupported expression; expected an initialized scalar binding or namespace constant');
@@ -6566,7 +6716,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (strictEquality.has(operator) && (nullishOf(left.type) || nullishOf(right.type))) {
         // Both sides as `T | null | undefined`, which compares the empty values apart.
         const type = nullishOf(left.type) ? left.type : right.type;
-        if (!['f64', 'bool', 'text', 'symbol'].includes(nullishOf(type)) && !handleOf(nullishOf(type))) {
+        if (!['f64', 'bool', 'text', 'symbol', 'module'].includes(nullishOf(type)) && !handleOf(nullishOf(type))) {
           fail(node, 'unsupported operand types for ' + strictEquality.get(operator));
         }
         return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
@@ -6574,8 +6724,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (strictEquality.has(operator)) {
         if ([left.type, right.type].includes('dataview')) fail(node, 'DataView identity is not supported');
-        if ([left.type, right.type].some(type => (definedOf(type) ?? type) === 'weakkey')) {
-          const type = definedOf(left.type) || definedOf(right.type) ? optionalOf('weakkey') : 'weakkey';
+        for (const kind of ['weakkey', 'module']) {
+          if (![left.type, right.type].some(type => (definedOf(type) ?? type) === kind)) continue;
+          const type = definedOf(left.type) || definedOf(right.type) ? optionalOf(kind) : kind;
           return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
             left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
         }
@@ -7668,6 +7819,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (name !== 'stringify') fail(node, `JSON.${name} is unsupported`);
     const [valueNode, replacer, space, ...rest] = node.arguments;
     if (!valueNode || rest.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'JSON.stringify takes a value, a replacer and a space');
+    const namespace = namespaceJson(node, valueNode, locals);
+    if (namespace) return namespace;
     let value = jsonInput(valueNode, locals);
     // A replacer works on dynamic values: a static value is boxed first (it must not be used
     // again, as boxing an array moves it).
@@ -9498,7 +9651,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fnNode.text === 'Boolean') {
         if (element === 'bool') value = item;
         else if (element === DYN) value = { type: 'bool', ir: { kind: 'dyn', op: 'truthy', args: [item.ir] } };
-        else if (['f64', 'text', 'bigint'].includes(element) || definedOf(element) || nullishOf(element)
+        // A namespace is truthy (its module's number may be 0).
+        else if (definedOf(element) === 'module') value = { type: 'bool', ir: { kind: 'isundefined', value: item.ir, negate: true } };
+        else if (nullishOf(element) === 'module') {
+          value = { type: 'bool', ir: nullishTest(item, inner => ({ kind: 'isundefined', value: inner.ir, negate: true })) };
+        } else if (['f64', 'text', 'bigint'].includes(element) || definedOf(element) || nullishOf(element)
             || unionAt(element)) {
           value = { type: 'bool', ir: { kind: 'truthy', value: item.ir } };
         } else if (['undefined', 'unit', 'nullunit'].includes(element)) {
@@ -12873,6 +13030,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === 'host<blob>') return { kind: 'bind', name: '__tsr_blob' + chainCount++, value: value.ir,
       then: { kind: 'textliteral', units: Array.from('[object Blob]', c => c.charCodeAt(0)) } };
     if (value.type === DYN) return dynamic.text(value);
+    // A module namespace object has a null prototype and no toString or valueOf, so converting
+    // one to a string throws a TypeError in Node.js (Object.prototype.toString.call gives its tag).
+    if ([value.type, definedOf(value.type), nullishOf(value.type)].includes('module')) {
+      fail(node, 'converting a module namespace object to a string throws a TypeError (it has no toString); use Object.prototype.toString.call(ns) for its tag');
+    }
     // A URL is its `href`, search parameters their serialization (their `toString`).
     if (value.type === 'host<url>') return { kind: 'host', op: 'url.get', args: [{ kind: 'literal', type: 'f64', value: '0' }, value.ir] };
     if (value.type === 'host<urlsearchparams>') return { kind: 'host', op: 'params.toString', args: [value.ir] };
@@ -13148,7 +13310,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const word = tag => ({ kind: 'textliteral', units: Array.from('[object ' + tag + ']', c => c.charCodeAt(0)) });
     const tags = new Map([['text', 'String'], ['bool', 'Boolean'], ['f64', 'Number'], ['symbol', 'Symbol'],
       ['bigint', 'BigInt'], ['unit', 'Undefined'], ['nullunit', 'Null'], ['date', 'Date'], ['regexp', 'RegExp'],
-      ['host<blob>', 'Blob'], ['host<buffer>', 'Uint8Array'], ['bytes', 'Uint8Array'], ['dataview', 'DataView']]);
+      ['host<blob>', 'Blob'], ['host<buffer>', 'Uint8Array'], ['bytes', 'Uint8Array'], ['dataview', 'DataView'], ['module', 'Module']]);
     function tagOf(type, ir) {
       type = unshared(type);
       if (isRawBufferMember(type)) return word('ArrayBuffer');
@@ -13285,7 +13447,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function hostTypeof(subject) {
     subject = stripParens(subject);
-    if (ts.isMetaProperty(subject) && subject.keywordToken === K.ImportKeyword || namespaceOf(subject)) return 'object';
+    const namespace = !ts.isMetaProperty(subject) && namespaceOf(subject);
+    // A namespace held at run time is still evaluated, unless reading it has no effect.
+    if (ts.isMetaProperty(subject) && subject.keywordToken === K.ImportKeyword || namespace && (!namespace.runtime || isPure(subject))) return 'object';
     if (timerHandle(subject)) {
       const type = typeAt(subject);
       const nullable = type.isUnion() && type.types.some(member => member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
@@ -13511,6 +13675,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'bool', ir: constantAfter(FALSE, value.ir) };
     }
     if (value.type === 'bool') return value;
+    // A namespace (an object) is truthy; its module's number may be 0.
+    if (value.type === 'module') return { type: 'bool', ir: constantAfter(TRUE, value.ir) };
+    if (definedOf(value.type) === 'module') return { type: 'bool', ir: { kind: 'isundefined', value: value.ir, negate: true } };
+    if (nullishOf(value.type) === 'module') return { type: 'bool', ir: nullishTest(value, inner => ({ kind: 'isundefined', value: inner.ir, negate: true })) };
     if (value.type === 'error') return dynamic.truthy({ type: DYN, ir: { kind: 'errorpart', value: value.ir, part: 'data' } });
     if (value.type === DYN) return dynamic.truthy(value);
     if (unionOf(value.type)) return { type: 'bool', ir: { kind: 'union', op: 'truthy', value: value.ir, type: 'bool' } };

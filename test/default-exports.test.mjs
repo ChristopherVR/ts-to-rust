@@ -83,8 +83,8 @@ test('namespace re-exports and aliases keep live bindings and module identity', 
 }));
 
 test('module edges that cannot be compiled exactly fail at conversion', t => rejects(t, [
-  ['a namespace object escaping', "import * as ns from './entry.js';\nexport const N = 1;\nexport function f(): string { return String(ns); }",
-    /module namespace object used as a value is unsupported/u],
+  ['a namespace object converted to a string', "import * as ns from './entry.js';\nexport const N = 1;\nexport function f(): string { return String(ns); }",
+    /converting a module namespace object to a string throws a TypeError/u],
   ['a default export of a let binding', 'let count = 0;\nexport function bump(): number { count++; return count; }\nexport default count;',
     /export default count exports the value count has when the module loads/u],
   ['a default export reading module state', 'let count = 0;\nexport function bump(): number { count++; return count; }\nexport default count + 1;',
