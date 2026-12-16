@@ -24,7 +24,7 @@ A lock is held only while a field is read, written or changed in place: argument
 - Classes extending `Array<T>` (see [Classes extending Array](#classes-extending-array)), `Map<K, V>` and `Set<T>` (see [Classes extending Map and Set](#classes-extending-map-and-set)).
 - Module constants holding objects (`const registry = new Registry()`).
 - Class expressions held by a module-level `const` (`const Point = class { ... }`), or a `let` that no code assigns again: the class is named by the binding, and can be extended and tested with `instanceof`.
-- Classes declared in functions that capture nothing from the function (see [Classes in functions](#classes-in-functions)).
+- Classes declared in functions, including ones using the function's variables and ones returned or kept as values (see [Classes in functions](#classes-in-functions)).
 - Decorators, both TC39 standard decorators and `experimentalDecorators` (see [Decorators](#decorators)), and `accessor` fields (see [Accessor fields](#accessor-fields)).
 - Mixins: functions returning a class expression that extends their parameter (see [Mixins](#mixins)).
 - Overriding with dynamic dispatch through base-typed handles (closed-world: a dispatcher function tests the object's class, deepest override first).
@@ -202,7 +202,36 @@ For a `static accessor` field, TypeScript keeps the backing value on the declari
 
 In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 
-Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, field initializers, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. An instance field that reads a capture and subsequent initialized fields need identifier names. Their initializers run in order before the constructor body, after `super()` in a subclass. A constructor local that would shadow a name there fails at conversion. Local classes cannot be generic or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+Captured variables must be declared before the class and hold primitives or class instances. Constructors, field initializers, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. An instance field that reads a capture and subsequent initialized fields need identifier names. Their initializers run in order before the constructor body, after `super()` in a subclass. A constructor local that would shadow a name there fails at conversion. Local classes cannot be generic. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+
+A `let` variable or a parameter the class uses may change after the class is declared, by the function, its closures or the class's own methods: as in JavaScript, they all share the variable, so each sees the others' changes.
+
+```ts
+function sequence(start: number) {
+  class Step { next(): number { return start++; } }
+  start += 100;
+  return Step;
+}
+```
+
+Such a variable is held in a cell (an object of a generated class) shared by everything that uses it. It can be assigned with `=`, an operator assignment (`+=`, `??=`, ...) or `++`/`--`; assigning it by destructuring or as a `for...of` variable fails at conversion, as does a loop variable declared in a `for` statement's head (each iteration has its own) or a `let` declared without an initializer.
+
+### Classes as values
+
+A class in a function can be a value: returned (`return Dog`, `return class { ... }`, `(...) => class { ... }`), kept in a variable, put in an object literal (`return { Item }`) and compared (`===`, `!==`). Each run of the declaration makes a new class, so the value is the environment of that run: `new Made(...)` makes an object of the class that run made, `x instanceof Made` is true only for its objects (and its subclasses'), `Made.count` and `Made.next()` use that run's static state, and `kennel('!') === kennel('!')` is `false`, as in JavaScript:
+
+```ts
+function kennel(suffix: string) {
+  return class extends Animal {
+    speak(): string { return `${this.name}${suffix} barks`; }
+  };
+}
+const Loud = kennel('!');
+const rex = new Loud('rex');
+rex instanceof Loud; // true; false for kennel('?')
+```
+
+A value of such a class can only be constructed, tested with `instanceof` (both operands a variable, `this` or a property of them), read for its static members, kept, returned, put in an object literal or compared, in the module declaring it. Passing it as an argument (for a parameter of a constructor type such as `new () => T`), reading other properties (`name`), `typeof`, converting it to a string, and using it in another module or inside a class in a function fail at conversion.
 
 ### Decorators on local classes
 

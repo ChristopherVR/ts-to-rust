@@ -21,7 +21,7 @@ import { createAliases } from './aliases.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 
 const K = ts.SyntaxKind;
-const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic or used as values. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
+const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
@@ -10252,7 +10252,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
         && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return true;
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) {
-      if (sharedCollectionOf(local.type)) return false;
+      // A class object's fields change behind its shared handle, not the local holding it.
+      if (sharedCollectionOf(local.type) || classOf(local.type) && ts.isPropertyAccessExpression(parent)) return false;
       let access = parent;
       while (ts.isParenthesizedExpression(access.parent) || ts.isNonNullExpression(access.parent)) access = access.parent;
       const grand = access.parent;
