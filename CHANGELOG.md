@@ -3,6 +3,35 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.100
+
+- Set the inspect field of SuppressedError, format, regenerate the examples and the front-end bundle (87fccb4)
+- Merge branch 'worktree-agent-a5da70637d06085bb' into integrate-unsupported (fecdc86)
+- Merge remote-tracking branch 'origin/main' into integrate-unsupported (1013ba2)
+- Update typed array and Blob tests to the uncaught RangeError exits and BigInt typed arrays (958474b)
+- Support disposable stacks, loop-head and module-level using, and symbol entry updates (1705f22)
+- Regenerate the examples and the front-end bundle (9a2bc9b)
+- Merge branch 'worktree-agent-ae4011924fad62408' into integrate-unsupported (3f6413a)
+- Merge branch 'worktree-agent-af3a7464bf85837d4' into integrate-unsupported (c46731f)
+- Merge branch 'worktree-agent-a51192fc032d68f7b' into integrate-unsupported (cae1247)
+- Merge branch 'worktree-agent-ad04f8efdbb95fe54' into integrate-unsupported (bf36d7a)
+- Merge branch 'worktree-agent-ae3dc1582909a57ba' into integrate-unsupported (70b5e93)
+- Merge branch 'worktree-agent-ad806a83e1b013949' into integrate-unsupported (2c105f4)
+- Read, convert and print thrown class instances as Node does (f92be5b)
+- Support Intl.RelativeTimeFormat format (145045b)
+- Support module namespaces as runtime values, import() promise values and top-level timers (7ab8a4a)
+- BigInt64Array and BigUint64Array as typed arrays, getRandomValues of them (a8e4e1d)
+- Document Intl number formatting and the derived legacy text tables (8558a58)
+- Support query-builder thenables and more stateful thenable literals (c68efec)
+- Read changing shared collections live and end synchronous programs on uncaught RangeErrors (aa9c9fa)
+- Decode Shift_JIS, EUC-JP, Big5 and EUC-KR as Node.js does (1d81eed)
+- Web Crypto algorithm names and formats chosen at run time, key.algorithm as a value (219f582)
+- Support Intl.NumberFormat, number toLocaleString and Intl.PluralRules (7648a0e)
+- Web Crypto wrapKey and unwrapKey in every format with AES and RSA-OAEP wrapping (b2225fc)
+- Use the host random source for node:crypto randomBytes and randomUUID on wasm32 (54d16a4)
+
+Built from main commit 87fccb4930299e5639bd554f3b6f4b38f9d12ee8.
+
 ## Unreleased
 
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
