@@ -23646,7 +23646,9 @@ var K10 = typescript_default.SyntaxKind;
 function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinClasses, instanceHooks = /* @__PURE__ */ new Map(), nativeFields = true }) {
   const valueSites = classValueSites(checker, files);
   for (const file of files) {
-    let isStaticMember = function(member) {
+    let valueSymbol = function(node) {
+      return typescript_default.isShorthandPropertyAssignment(node.parent) && node.parent.name === node ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+    }, isStaticMember = function(member) {
       return member.modifiers?.some((modifier) => modifier.kind === K10.StaticKeyword);
     }, staticOwner = function(node) {
       if (!typescript_default.isPropertyAccessExpression(node) || !typescript_default.isIdentifier(node.expression)) return void 0;
@@ -24130,14 +24132,15 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
       let misuse;
       (function visit(node2) {
         if (misuse || node2 === item.statement) return;
-        if (typescript_default.isIdentifier(node2) && itemOf(checker.getSymbolAtLocation(node2)) === item) {
+        if (typescript_default.isIdentifier(node2) && itemOf(valueSymbol(node2)) === item) {
           const parent = node2.parent;
           const constructed = typescript_default.isNewExpression(parent) && parent.expression === node2;
           const extended = typescript_default.isExpressionWithTypeArguments(parent) && typescript_default.isHeritageClause(parent.parent);
           const staticCall = typescript_default.isPropertyAccessExpression(parent) && parent.expression === node2 && typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent;
           const tested2 = typescript_default.isBinaryExpression(parent) && parent.right === node2 && parent.operatorToken.kind === K10.InstanceOfKeyword;
           if (tested2) item.instanceofs.push(parent);
-          if (!isTypePosition(node2) && !constructed && !extended && !staticCall && !tested2 && !staticOwner(parent)) {
+          const described = describes(item, node2);
+          if (!isTypePosition(node2) && !constructed && !extended && !staticCall && !tested2 && !staticOwner(parent) && !described) {
             if (passedOn(node2) && !typescript_default.findAncestor(node2.parent, (ancestor) => ancestor === item.node)) item.values.add(node2);
             else misuse = node2;
           }
@@ -24160,6 +24163,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
         if (typescript_default.isExpressionWithTypeArguments(parent) && typescript_default.isHeritageClause(parent.parent)) {
           fail3(site, "extends must name a class declared in the compiled modules (a class in a function used as a value is unsupported)");
         }
+        if (describes(item, outer)) continue;
         if (typescript_default.isNewExpression(parent) && parent.expression === outer) item.valueNews.add(parent);
         else if (typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K10.InstanceOfKeyword && parent.right === outer) {
           if (!stable(parent.left) || !stable(site)) fail3(parent, "instanceof of a class in a function used as a value needs a variable, `this` or a property of them on both sides");
@@ -24171,6 +24175,18 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
         } else if (!passedOn(outer)) fail3(site, misused);
       }
       return void 0;
+    }, describes = function(item, node) {
+      const parent = node.parent;
+      if (!stable(node)) return false;
+      if (typescript_default.isTypeOfExpression(parent)) {
+        item.typeofs.add(parent);
+        return true;
+      }
+      if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === node && parent.name.text === "name" && !written(parent) && !item.node.members.some((member) => isStaticMember(member) && member.name?.text === "name")) {
+        item.nameReads.add(parent);
+        return true;
+      }
+      return false;
     }, captureProblem = function(symbol, declaration, item) {
       const name = symbol.name;
       if (!(typescript_default.isVariableDeclaration(declaration) && typescript_default.isIdentifier(declaration.name)) && !(typescript_default.isParameter(declaration) && typescript_default.isIdentifier(declaration.name))) {
@@ -24180,15 +24196,22 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
         return `it uses ${name}, declared after the class`;
       }
       const scope = scopeOf2(declaration);
+      const list = declaration.parent;
+      const lexical = typescript_default.isVariableDeclarationList(list) && list.flags & (typescript_default.NodeFlags.Let | typescript_default.NodeFlags.Const);
+      const binding = typescript_default.isParameter(declaration) ? declaration.parent : lexical && typescript_default.isVariableStatement(list.parent) ? list.parent.parent : lexical && (typescript_default.isForStatement(list.parent) || typescript_default.isForOfStatement(list.parent) || typescript_default.isForInStatement(list.parent)) ? list.parent : scope;
+      const iteration = (node) => typescript_default.isForStatement(node) || typescript_default.isForOfStatement(node) || typescript_default.isForInStatement(node) || typescript_default.isWhileStatement(node) || typescript_default.isDoStatement(node);
+      const classStart = item.statement.getStart(file);
+      const inClassRun = (node) => node.getStart(file) <= classStart && node.end >= item.statement.end;
+      const before = (node) => node.end <= classStart && scopeOf2(item.statement) === scope && typescript_default.findAncestor(node.parent, (ancestor) => ancestor !== node && typescript_default.isFunctionLike(ancestor)) === scope && !typescript_default.findAncestor(node.parent, (ancestor) => ancestor === binding ? "quit" : iteration(ancestor) && inClassRun(ancestor));
       let changed2 = false;
       (function visit(node) {
         if (changed2) return;
-        if (typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node))) changed2 = true;
+        if (typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node)) && !before(node)) changed2 = true;
         typescript_default.forEachChild(node, visit);
       })(scope);
-      const list = declaration.parent;
       const owner = typescript_default.isParameter(declaration) ? declaration.parent : void 0;
-      const cellable = typescript_default.isVariableDeclaration(declaration) ? Boolean(declaration.initializer) && typescript_default.isVariableDeclarationList(list) && list.flags & typescript_default.NodeFlags.Let && list.declarations.length === 1 && typescript_default.isVariableStatement(list.parent) && (typescript_default.isBlock(list.parent.parent) || typescript_default.isCaseClause(list.parent.parent) || typescript_default.isDefaultClause(list.parent.parent)) : !declaration.dotDotDotToken && owner?.body && typescript_default.isBlock(owner.body);
+      const startsUndefined = !declaration.initializer && typescript_default.isVariableDeclaration(declaration) && (checker.getTypeOfSymbolAtLocation(symbol, declaration).isUnion() ? checker.getTypeOfSymbolAtLocation(symbol, declaration).types : [checker.getTypeOfSymbolAtLocation(symbol, declaration)]).some((t) => t.flags & typescript_default.TypeFlags.Undefined);
+      const cellable = typescript_default.isVariableDeclaration(declaration) ? (Boolean(declaration.initializer) || startsUndefined) && typescript_default.isVariableDeclarationList(list) && list.flags & typescript_default.NodeFlags.Let && list.declarations.length === 1 && typescript_default.isVariableStatement(list.parent) && (typescript_default.isBlock(list.parent.parent) || typescript_default.isCaseClause(list.parent.parent) || typescript_default.isDefaultClause(list.parent.parent)) : !declaration.dotDotDotToken && owner?.body && typescript_default.isBlock(owner.body);
       if (changed2 && !cellable) return `it uses ${name} from the function, which changes`;
       const type = checker.getTypeOfSymbolAtLocation(symbol, declaration);
       const plain = (t) => t.flags & (typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null) || Boolean(t.getSymbol()?.declarations?.some((other) => typescript_default.isClassDeclaration(other) && typescript_default.isSourceFile(other.parent)));
@@ -24243,7 +24266,11 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
         returned,
         values: new Set(returned ? [node] : []),
         valueNews: /* @__PURE__ */ new Set(),
-        valueTests: /* @__PURE__ */ new Set()
+        valueTests: /* @__PURE__ */ new Set(),
+        nameReads: /* @__PURE__ */ new Set(),
+        typeofs: /* @__PURE__ */ new Set(),
+        // The class's `name`: fixed by its declaration, the same for every run of it.
+        className: node.name?.text ?? (returned ? "" : binding.text)
       });
     }
     if (!hoisted.size) continue;
@@ -24417,7 +24444,8 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
     const outside = (node, visit = outside) => {
       const declared = cells.size && typescript_default.isVariableStatement(node) && [...cells.values()].find((cell2) => cell2.statement === node);
       if (declared) {
-        return `const ${declared.name} = new ${declared.className}(${emitNode(declared.declaration.initializer, visit)});`;
+        const initial = declared.declaration.initializer ? emitNode(declared.declaration.initializer, visit) : "undefined";
+        return `const ${declared.name} = new ${declared.className}(${initial});`;
       }
       const cellUpdated = cellUpdate(node, (child) => emitNode(child, visit), (target) => cellOf(target)?.name);
       if (cellUpdated) return cellUpdated;
@@ -24428,6 +24456,8 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
         }
         return typescript_default.isShorthandPropertyAssignment(node.parent) ? `${node.text}: ${cell.name}.value` : `${cell.name}.value`;
       }
+      const described = lowered.find((item) => item.nameReads.has(node) || item.typeofs.has(node));
+      if (described) return described.typeofs.has(node) ? "'function'" : JSON.stringify(described.className);
       const updated = visit === outside && inheritedUpdate(node, visit);
       if (updated) return updated;
       const owner = staticOwner(node);
@@ -24435,7 +24465,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
       if (typescript_default.isIdentifier(node)) {
         const parent = node.parent;
         if (typescript_default.isPropertyAccessExpression(parent) && parent.name === node) return void 0;
-        const other = itemOf(checker.getSymbolAtLocation(node));
+        const other = itemOf(valueSymbol(node));
         if (other?.values.has(node)) return typescript_default.isShorthandPropertyAssignment(parent) ? `${node.text}: ${other.envVar}` : other.envVar;
         return other?.name;
       }
@@ -25088,9 +25118,12 @@ function lowerMixins({ program, checker, files, fail: fail3, edits, fresh, erase
 
 // src/builtin-subclasses.mjs
 var K12 = typescript_default.SyntaxKind;
+var SET_OPERATIONS = ["union", "intersection", "difference", "symmetricDifference", "isSubsetOf", "isSupersetOf", "isDisjointFrom"];
 var MEMBERS = {
   Map: /* @__PURE__ */ new Set(["size", "get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries", "toString"]),
-  Set: /* @__PURE__ */ new Set(["size", "add", "has", "delete", "clear", "forEach", "keys", "values", "entries", "toString"])
+  Set: /* @__PURE__ */ new Set(["size", "add", "has", "delete", "clear", "forEach", "keys", "values", "entries", "toString", ...SET_OPERATIONS]),
+  WeakMap: /* @__PURE__ */ new Set(["get", "set", "has", "delete", "toString"]),
+  WeakSet: /* @__PURE__ */ new Set(["add", "has", "delete", "toString"])
 };
 var COLLECTION_TYPES = /* @__PURE__ */ new Set(["Map", "ReadonlyMap", "Set", "ReadonlySet", "WeakMap", "WeakSet"]);
 function builtinFieldValues(className, value) {
@@ -25103,14 +25136,14 @@ function builtinFieldValues(className, value) {
   return { ...fields, "#values": keys };
 }
 function hasBuiltinSubclasses(text) {
-  return /\bextends\s+(?:Map|Set)\b/u.test(text);
+  return /\bextends\s+(?:Weak)?(?:Map|Set)\b/u.test(text);
 }
-function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, fresh }) {
+function lowerBuiltinSubclasses({ program, checker, files, entry, fail: fail3, edits, fresh }) {
   const isLibrary = (node) => program.isSourceFileDefaultLibrary(node.getSourceFile());
   const libraryOnly = (symbol) => Boolean(symbol?.declarations?.length) && symbol.declarations.every(isLibrary);
   const builtinOf = (heritage) => {
     const target = heritage.expression;
-    if (!typescript_default.isIdentifier(target) || !(target.text === "Map" || target.text === "Set")) return void 0;
+    if (!typescript_default.isIdentifier(target) || !Object.hasOwn(MEMBERS, target.text)) return void 0;
     return libraryOnly(checker.getSymbolAtLocation(target)) ? target.text : void 0;
   };
   const extendsClause = (node) => node.heritageClauses?.find((clause) => clause.token === K12.ExtendsKeyword)?.types[0];
@@ -25161,8 +25194,9 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
   for (const root2 of roots) {
     const { node, heritage, kind } = root2;
     const label = node.name?.text ?? "class";
-    if (heritage.typeArguments?.length !== (kind === "Map" ? 2 : 1)) {
-      fail3(heritage, `a class extending ${kind} needs its type arguments: ${kind === "Map" ? "Map<K, V>" : "Set<T>"}`);
+    const keyed = kind === "Map" || kind === "WeakMap";
+    if (heritage.typeArguments?.length !== (keyed ? 2 : 1)) {
+      fail3(heritage, `a class extending ${kind} needs its type arguments: ${keyed ? `${kind}<K, V>` : `${kind}<T>`}`);
     }
     const generic = (arg) => {
       let found = false;
@@ -25173,12 +25207,13 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
       })(arg);
       return found;
     };
-    if (node.typeParameters?.length || heritage.typeArguments.some(generic)) {
-      fail3(node.typeParameters?.[0] ?? heritage, `a generic class extending ${kind} is unsupported (write its type arguments concretely)`);
-    }
+    root2.generic = Boolean(node.typeParameters?.length || heritage.typeArguments?.some(generic));
     root2.label = label;
-    root2.helper = fresh(kind === "Map" ? "__TsrMap" : "__TsrSet");
+    root2.helper = fresh(`__Tsr${kind}`);
     root2.fill = fresh("__tsr_addAll");
+    if (keyed && node.members.some((m) => typescript_default.isMethodDeclaration(m) && m.name && !typescript_default.isComputedPropertyName(m.name) && m.name.text === "get" && !m.modifiers?.some((modifier) => modifier.kind === K12.StaticKeyword))) {
+      root2.getName = fresh("__tsr_get");
+    }
   }
   const rootsOfType = (type, seen = /* @__PURE__ */ new Set()) => {
     const out = { roots: /* @__PURE__ */ new Set(), unknown: false, collection: false };
@@ -25222,6 +25257,12 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
   };
   const familyType = (type) => rootsOfType(type).roots.size > 0;
   const replacements = /* @__PURE__ */ new Map();
+  let importer;
+  const statementOf = (node) => {
+    let statement = node;
+    while (statement.parent && !typescript_default.isSourceFile(statement.parent)) statement = statement.parent;
+    return statement;
+  };
   const stable2 = (node) => node.kind === K12.ThisKeyword || typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node) && !typescript_default.isPrivateIdentifier(node.name) && stable2(node.expression) || typescript_default.isParenthesizedExpression(node) && stable2(node.expression);
   const entriesText = (arg, root2) => {
     const type = checker.getTypeAtLocation(arg);
@@ -25235,12 +25276,13 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
     if (nullish) fail3(arg, `a possibly null iterable for a class extending ${root2.kind} is unsupported; pass an array`);
     return `[...${inner(arg)}]`;
   };
+  const effectFree = (node) => node.kind === K12.ThisKeyword || node.kind === K12.NullKeyword || node.kind === K12.TrueKeyword || node.kind === K12.FalseKeyword || typescript_default.isIdentifier(node) || typescript_default.isLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node) && node.properties.every((p) => typescript_default.isPropertyAssignment(p) && !typescript_default.isComputedPropertyName(p.name) && effectFree(p.initializer)) || typescript_default.isParenthesizedExpression(node) && effectFree(node.expression);
   const inner = (node) => emitNode(node, (child) => child === node ? void 0 : override(child));
   function override(node) {
     const replace = replacements.get(node);
     return replace ? replace() : void 0;
   }
-  const adderOf = (root2) => root2.kind === "Map" ? "set" : "add";
+  const adderOf = (root2) => root2.kind === "Map" || root2.kind === "WeakMap" ? "set" : "add";
   const ownAdder = (node, root2) => node.members.some((m) => typescript_default.isMethodDeclaration(m) && m.name && !typescript_default.isComputedPropertyName(m.name) && m.name.text === adderOf(root2) && !m.modifiers?.some((modifier) => modifier.kind === K12.StaticKeyword));
   const chain = (node) => {
     const list = [];
@@ -25279,8 +25321,14 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
           if (root2 && !MEMBERS[root2.kind].has(node.name.text)) {
             fail3(node.name, `${node.name.text} of a class extending ${root2.kind} is unsupported`);
           }
+          if (root2 && SET_OPERATIONS.includes(node.name.text)) root2.operations = true;
           if (root2 && node.name.text === "forEach" && typescript_default.isCallExpression(node.parent) && node.parent.expression === node && node.parent.arguments.length > 1) {
-            fail3(node.parent, `forEach of a class extending ${root2.kind} takes no thisArg`);
+            const call = node.parent;
+            const [callback, thisArg] = call.arguments;
+            if (call.arguments.length > 2 || !typescript_default.isArrowFunction(callback) || !effectFree(thisArg)) {
+              fail3(call, `forEach of a class extending ${root2.kind} takes a thisArg only for an arrow function callback, as a variable, \`this\` or a literal`);
+            }
+            replacements.set(call, () => `${emitNode(call.expression, override)}(${emitNode(callback, override)})`);
           }
           const staticOf = typescript_default.isIdentifier(receiver) || typescript_default.isPropertyAccessExpression(receiver) ? checker.getSymbolAtLocation(receiver) : void 0;
           const declared = staticOf && declarationOf2.get(staticOf.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(staticOf) : staticOf);
@@ -25289,7 +25337,11 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
           }
         }
       }
-      if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K12.InstanceOfKeyword && typescript_default.isIdentifier(node.right) && (node.right.text === "Map" || node.right.text === "Set") && libraryOnly(checker.getSymbolAtLocation(node.right))) {
+      if (typescript_default.isPropertyAccessExpression(node) && node.expression.kind === K12.SuperKeyword && node.name.text === "get") {
+        const root2 = rootOfClass.get(typescript_default.findAncestor(node, typescript_default.isClassLike));
+        if (root2?.getName) replacements.set(node, () => `super.${root2.getName}`);
+      }
+      if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K12.InstanceOfKeyword && typescript_default.isIdentifier(node.right) && Object.hasOwn(MEMBERS, node.right.text) && libraryOnly(checker.getSymbolAtLocation(node.right))) {
         const kind = node.right.text;
         const kindRoots = roots.filter((root2) => root2.kind === kind);
         const found = rootsOfType(checker.getTypeAtLocation(node.left));
@@ -25298,14 +25350,21 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
           fail3(node, `instanceof ${kind} of a value that may be an instance of a class extending ${kind} is unsupported`);
         }
         if (matching.length) {
-          const elsewhere = matching.find((root2) => root2.node.getSourceFile() !== node.getSourceFile());
-          if (elsewhere) {
-            fail3(node, `instanceof ${kind} of an instance of ${elsewhere.label}, declared in another module, is unsupported; test instanceof ${elsewhere.label}`);
-          }
           if (!stable2(node.left)) fail3(node.left, `test a variable, \`this\` or a property of them with instanceof ${kind}`);
+          const file2 = node.getSourceFile();
+          const classes2 = matching.map((root2) => {
+            if (root2.node.getSourceFile() === file2) return root2.helper;
+            const name = root2.node.name ?? (typescript_default.isVariableDeclaration(root2.node.parent) ? root2.node.parent.name : void 0);
+            const symbol = classSymbol(root2.node);
+            if (!name || !symbol || !typescript_default.isSourceFile(statementOf(root2.node).parent) || !(typescript_default.isClassDeclaration(root2.node) || typescript_default.isVariableStatement(statementOf(root2.node)))) {
+              fail3(node, `instanceof ${kind} of an instance of ${root2.label}, declared in a function of another module, is unsupported`);
+            }
+            importer ??= createImporter({ checker, files, entry, edits, fresh, fail: fail3 });
+            return importer.nameIn(file2, symbol, name, `instanceof ${kind}`);
+          });
           replacements.set(node, () => {
             const left = emitNode(node.left, override);
-            const tests = matching.map((root2) => `${left} instanceof ${root2.helper}`);
+            const tests = classes2.map((name) => `${left} instanceof ${name}`);
             if (found.collection) tests.unshift(`${left} instanceof ${kind}`);
             return `(${tests.join(" || ")})`;
           });
@@ -25346,19 +25405,20 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
     if (!expected.collection) return;
     const root2 = [...rootsOfType(type).roots].find((own) => !expected.roots.has(own));
     if (!root2) return;
-    fail3(node, `an instance of a class extending ${root2.kind} cannot be used as a built-in ${root2.kind} (copy it: new ${root2.kind}(x))`);
+    const hint = root2.kind.startsWith("Weak") ? "" : ` (copy it: new ${root2.kind}(x))`;
+    fail3(node, `an instance of a class extending ${root2.kind} cannot be used as a built-in ${root2.kind}${hint}`);
   }
   for (const root2 of roots) {
     const { node, heritage, kind } = root2;
     const file = node.getSourceFile();
-    replacements.set(heritage, () => root2.helper);
+    replacements.set(heritage, () => root2.generic ? `${root2.helper}<${heritage.typeArguments.map((arg) => arg.getText(file)).join(", ")}>` : root2.helper);
     let statement = node;
     while (statement.parent && !typescript_default.isSourceFile(statement.parent)) statement = statement.parent;
     for (const arg of heritage.typeArguments) {
       (function visit(child) {
         if (typescript_default.isIdentifier(child)) {
           const declaration = checker.getSymbolAtLocation(child)?.declarations?.[0];
-          if (declaration && declaration.getSourceFile() === file && typescript_default.findAncestor(declaration.parent, (parent) => typescript_default.isFunctionLike(parent) || typescript_default.isBlock(parent))) {
+          if (declaration && declaration.getSourceFile() === file && !typescript_default.isTypeParameterDeclaration(declaration) && typescript_default.findAncestor(declaration.parent, (parent) => typescript_default.isFunctionLike(parent) || typescript_default.isBlock(parent))) {
             fail3(child, `the type arguments of a class extending ${kind} must name module-level types`);
           }
         }
@@ -25372,8 +25432,20 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
     const valueType = kind === "Map" && checker.getTypeFromTypeNode(heritage.typeArguments[1]);
     const optionalValue = valueType && (valueType.isUnion() ? valueType.types : [valueType]).some((t) => t.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown));
     const optionalKey = (keyType.isUnion() ? keyType.types : [keyType]).some((t) => t.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown));
-    const text = kind === "Map" ? mapClass(root2.helper, first, second, numeric2, root2.fill, optionalValue, optionalKey) : setClass(root2.helper, first, numeric2, root2.fill, optionalKey);
+    const text = kind === "WeakMap" ? weakMapClass(
+      root2.generic ? `${root2.helper}<K extends WeakKey, V>` : root2.helper,
+      root2.generic ? "K" : first,
+      root2.generic ? "V" : second,
+      root2.fill,
+      root2.getName
+    ) : kind === "WeakSet" ? weakSetClass(root2.generic ? `${root2.helper}<T extends WeakKey>` : root2.helper, root2.generic ? "T" : first, root2.fill) : root2.generic ? kind === "Map" ? mapClass(`${root2.helper}<K, V>`, "K", "V", "generic", root2.fill, true, true, root2.getName) : setClass(`${root2.helper}<T>`, "T", "generic", root2.fill, true, root2.operations) : kind === "Map" ? mapClass(root2.helper, first, second, numeric2, root2.fill, optionalValue, optionalKey, root2.getName) : setClass(root2.helper, first, numeric2, root2.fill, optionalKey, root2.operations);
     edits.get(file).push({ start: at, end: at, text: text + "\n", order: -1 });
+  }
+  if (importer) {
+    for (const file of importer.files()) {
+      const at = afterImports(file);
+      edits.get(file).push({ start: at, end: at, text: importer.importsOf(file).join("\n") + "\n", order: -2 });
+    }
   }
   for (const file of files) {
     (function visit(node) {
@@ -25387,9 +25459,9 @@ function lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, f
   }
   return true;
 }
-function mapClass(name, key, value, numeric2, fill, optionalValue, optionalKey) {
+function mapClass(name, key, value, numeric2, fill, optionalValue, optionalKey, getName = "get") {
   const key_at = optionalKey ? `(this.#keys[i] as ${key})` : "this.#keys[i]!";
-  const stored = numeric2 ? `(key === 0 ? 0 : key)` : "key";
+  const stored = numeric2 === "generic" ? `(typeof key === 'number' && key === 0 ? 0 : key) as ${key}` : numeric2 ? `(key === 0 ? 0 : key)` : "key";
   const read = (k) => optionalValue ? `this.#data.get(${k}) as ${value}` : `this.#data.get(${k})!`;
   return `class ${name} {
   #keys: (${key})[];
@@ -25418,7 +25490,7 @@ function mapClass(name, key, value, numeric2, fill, optionalValue, optionalKey) 
     this.#data = data;
   }
   get size(): number { return this.#data.size; }
-  get(key: ${key}): (${value}) | undefined { return this.#data.get(key); }
+  ${getName}(key: ${key}): (${value}) | undefined { return this.#data.get(key); }
   has(key: ${key}): boolean { return this.#data.has(key); }
   set(key: ${key}, value: ${value}): this {
     if (!this.#index.has(key)) {
@@ -25523,9 +25595,9 @@ function mapClass(name, key, value, numeric2, fill, optionalValue, optionalKey) 
   }
 }`;
 }
-function setClass(name, element, numeric2, fill, optionalElement) {
+function setClass(name, element, numeric2, fill, optionalElement, operations) {
   const value_at = optionalElement ? `(this.#values[i] as ${element})` : "this.#values[i]!";
-  const stored = numeric2 ? `(value === 0 ? 0 : value)` : "value";
+  const stored = numeric2 === "generic" ? `(typeof value === 'number' && value === 0 ? 0 : value) as ${element}` : numeric2 ? `(value === 0 ? 0 : value)` : "value";
   return `class ${name} {
   #values: (${element})[];
   #live: boolean[];
@@ -25621,8 +25693,120 @@ function setClass(name, element, numeric2, fill, optionalElement) {
   }
   [Symbol.iterator](): Generator<${element}, undefined, unknown> { return this.#items(); }
   toString(): string { return '[object Set]'; }
-  ${fill}(values: readonly (${element})[] | undefined): this {
+${operations ? setOperations(element, value_at) : ""}  ${fill}(values: readonly (${element})[] | undefined): this {
     if (values !== undefined) for (let i = 0; i < values.length; i++) this.add(values[i] as ${element});
+    return this;
+  }
+}`;
+}
+function setOperations(element, value_at) {
+  return `  #copy(): Set<${element}> {
+    const out = new Set<${element}>();
+    for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) out.add(value);
+    }
+    return out;
+  }
+  union(other: ReadonlySet<${element}>): Set<${element}> {
+    const out = this.#copy();
+    for (const value of other.keys()) out.add(value);
+    return out;
+  }
+  intersection(other: ReadonlySet<${element}>): Set<${element}> {
+    const out = new Set<${element}>();
+    if (this.#size <= other.size) {
+      for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) { if (other.has(value)) out.add(value); }
+    }
+    } else {
+      for (const value of other.keys()) if (this.#index.has(value)) out.add(value);
+    }
+    return out;
+  }
+  difference(other: ReadonlySet<${element}>): Set<${element}> {
+    const out = new Set<${element}>();
+    for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) { if (!other.has(value)) out.add(value); }
+    }
+    return out;
+  }
+  symmetricDifference(other: ReadonlySet<${element}>): Set<${element}> {
+    const out = this.#copy();
+    for (const value of other.keys()) {
+      if (this.#index.has(value)) out.delete(value);
+      else out.add(value);
+    }
+    return out;
+  }
+  isSubsetOf(other: ReadonlySet<${element}>): boolean {
+    if (this.#size > other.size) return false;
+    for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) { if (!other.has(value)) return false; }
+    }
+    return true;
+  }
+  isSupersetOf(other: ReadonlySet<${element}>): boolean {
+    if (this.#size < other.size) return false;
+    for (const value of other.keys()) if (!this.#index.has(value)) return false;
+    return true;
+  }
+  isDisjointFrom(other: ReadonlySet<${element}>): boolean {
+    for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) { if (other.has(value)) return false; }
+    }
+    return true;
+  }
+`;
+}
+function weakMapClass(name, key, value, fill, getName = "get") {
+  return `class ${name} {
+  #data: WeakMap<${key}, ${value}>;
+  constructor(entries?: readonly (readonly [${key}, ${value}])[]) {
+    const data = new WeakMap<${key}, ${value}>();
+    if (entries !== undefined) for (const [key, value] of entries) data.set(key, value);
+    this.#data = data;
+  }
+  ${getName}(key: ${key}): (${value}) | undefined { return this.#data.get(key); }
+  has(key: ${key}): boolean { return this.#data.has(key); }
+  set(key: ${key}, value: ${value}): this {
+    this.#data.set(key, value);
+    return this;
+  }
+  delete(key: ${key}): boolean { return this.#data.delete(key); }
+  toString(): string { return '[object WeakMap]'; }
+  ${fill}(entries: readonly (readonly [${key}, ${value}])[] | undefined): this {
+    if (entries !== undefined) {
+      for (let i = 0; i < entries.length; i++) {
+        const [key, value] = entries[i]!;
+        this.set(key, value);
+      }
+    }
+    return this;
+  }
+}`;
+}
+function weakSetClass(name, element, fill) {
+  return `class ${name} {
+  #data: WeakSet<${element}>;
+  constructor(values?: readonly (${element})[]) {
+    const data = new WeakSet<${element}>();
+    if (values !== undefined) for (const value of values) data.add(value);
+    this.#data = data;
+  }
+  has(value: ${element}): boolean { return this.#data.has(value); }
+  add(value: ${element}): this {
+    this.#data.add(value);
+    return this;
+  }
+  delete(value: ${element}): boolean { return this.#data.delete(value); }
+  toString(): string { return '[object WeakSet]'; }
+  ${fill}(values: readonly (${element})[] | undefined): this {
+    if (values !== undefined) for (let i = 0; i < values.length; i++) this.add(values[i]!);
     return this;
   }
 }`;
@@ -25927,7 +26111,7 @@ function rewriteClasses(program, entry, host, fail3, originals, instanceHooks = 
     generatedNames.add(name);
     return name;
   };
-  if (builtins2 && lowerBuiltinSubclasses({ program, checker, files, fail: fail3, edits, fresh })) {
+  if (builtins2 && lowerBuiltinSubclasses({ program, checker, files, entry, fail: fail3, edits, fresh })) {
     const sources = originals ?? new Map([...files].map((file) => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail3, sources, instanceHooks) ?? first.program;
@@ -45935,7 +46119,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (typescript_default.isIdentifier(target) && builtin(target)) {
       if (target.text !== "Error") {
-        fail2(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map and Set can be extended)`);
+        fail2(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map, Set, WeakMap and WeakSet can be extended)`);
       }
       info.base = errorClass();
       return;
@@ -45952,6 +46136,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail2(heritage, "extends must name a class declared in the compiled modules (mixins, class expressions and other values are unsupported)");
     }
     info.base = base;
+    if (!info.template && !info.generic && base.subst?.size && !info.subst) info.subst = base.subst;
   }
   function arrayClass(info, heritage) {
     if (info.template || info.synthetic) fail2(heritage, "a generic class extending Array is unsupported");
