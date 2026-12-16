@@ -4768,13 +4768,14 @@ impl<'m> Emitter<'m> {
                         )
                         .expect("writing to a String cannot fail");
                         // Only slice-backed values (`&[u8]`, `&[u16]`, `&[T]`) deref after `ToOwned`.
-                        let deref = if matches!(local.ty, Scalar::Bytes | Scalar::DataView | Scalar::Text)
-                            || local.ty.element().is_some()
-                        {
-                            "*"
-                        } else {
-                            ""
-                        };
+                        let deref =
+                            if matches!(local.ty, Scalar::Bytes | Scalar::DataView | Scalar::Text)
+                                || local.ty.element().is_some()
+                            {
+                                "*"
+                            } else {
+                                ""
+                            };
                         write!(inside, "let {emitted} = &{deref}{emitted}; ")
                             .expect("writing to a String cannot fail");
                     } else if local.ty.is_owned() {
@@ -11721,6 +11722,7 @@ pub mod __tsr_error {
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::Some(::std::sync::Arc::new(::std::vec![error, suppressed])),
                 instance: ::core::option::Option::None,
+                inspect: ::core::option::Option::None,
             }
         }
 
