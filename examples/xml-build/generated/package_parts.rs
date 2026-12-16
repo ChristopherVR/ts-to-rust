@@ -6383,7 +6383,7 @@ pub mod __tsr_object {
 
     use ::std::cell::{Cell, OnceCell, RefCell};
     use ::std::sync::atomic::{AtomicBool, Ordering};
-    use ::std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak};
+    use ::std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak};
     use ::std::vec::Vec;
 
     /// The object type of one class hierarchy (the enum of its concrete classes).
@@ -6415,7 +6415,8 @@ pub mod __tsr_object {
             self.edges.push(mark - 1);
         }
 
-        fn visit_erased(&mut self, node: &Arc<dyn Erased>) {
+        /// Passes a node of another runtime (a promise, see `__tsr_async`) to the collection.
+        pub fn visit_erased(&mut self, node: &Arc<dyn Erased>) {
             let mut mark = node.mark();
             if mark == 0 {
                 self.incoming.push(0);
@@ -6710,8 +6711,50 @@ pub mod __tsr_object {
         }
     }
 
-    /// An object seen by the collector, whatever its class.
-    trait Erased {
+    /// Buffers a node of another runtime (a promise) whose handle is dropped while others
+    /// remain, as `Handle`'s drop does for an object: it may now only be held by a garbage cycle.
+    pub fn candidate(node: Weak<dyn Erased>) {
+        buffer(node);
+    }
+
+    /// A node the collector has locked: an object (`RwLock`) or a promise (`Mutex`).
+    pub enum Guard<'a> {
+        Object(RwLockWriteGuard<'a, dyn Locked + 'a>),
+        Mutex(MutexGuard<'a, dyn Locked + 'a>),
+    }
+
+    impl<'a> Guard<'a> {
+        /// Locks a promise's state for the collector, unless another thread holds it.
+        pub fn try_mutex(mutex: &'a Mutex<dyn Locked + 'a>) -> Option<Self> {
+            match mutex.try_lock() {
+                Ok(guard) => Some(Guard::Mutex(guard)),
+                Err(TryLockError::Poisoned(poisoned)) => Some(Guard::Mutex(poisoned.into_inner())),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+    }
+
+    impl<'a> ::core::ops::Deref for Guard<'a> {
+        type Target = dyn Locked + 'a;
+        fn deref(&self) -> &(dyn Locked + 'a) {
+            match self {
+                Guard::Object(guard) => &**guard,
+                Guard::Mutex(guard) => &**guard,
+            }
+        }
+    }
+
+    impl<'a> ::core::ops::DerefMut for Guard<'a> {
+        fn deref_mut(&mut self) -> &mut (dyn Locked + 'a) {
+            match self {
+                Guard::Object(guard) => &mut **guard,
+                Guard::Mutex(guard) => &mut **guard,
+            }
+        }
+    }
+
+    /// A node seen by the collector: an object of any class, or a promise.
+    pub trait Erased {
         /// Marks it as buffered unless it is (whether it was not), for a cyclic type.
         fn buffer_once(&self) -> bool;
         fn unbuffer(&self);
@@ -6720,11 +6763,11 @@ pub mod __tsr_object {
         fn mark(&self) -> u32;
         /// Numbers it (discovery) or clears its number.
         fn number(&self, mark: u32);
-        fn try_lock(&self) -> Option<RwLockWriteGuard<'_, dyn Locked>>;
+        fn try_lock(&self) -> Option<Guard<'_>>;
     }
 
-    /// An object write-locked by the collector.
-    trait Locked {
+    /// A node write-locked by the collector.
+    pub trait Locked {
         fn trace(&self, tracer: &mut Tracer);
         /// Drops the value of an unreachable object.
         fn clear(&mut self);
@@ -6754,13 +6797,13 @@ pub mod __tsr_object {
             self.mark.store(mark, Ordering::Relaxed);
         }
 
-        fn try_lock(&self) -> Option<RwLockWriteGuard<'_, dyn Locked>> {
+        fn try_lock(&self) -> Option<Guard<'_>> {
             // Erase the value before locking so the guards fit in one vector.
             // This avoids a heap allocation per object on every collection.
             let value: &RwLock<dyn Locked> = &self.value;
             match value.try_write() {
-                Ok(guard) => Some(guard),
-                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Ok(guard) => Some(Guard::Object(guard)),
+                Err(TryLockError::Poisoned(poisoned)) => Some(Guard::Object(poisoned.into_inner())),
                 Err(TryLockError::WouldBlock) => None,
             }
         }

@@ -547,7 +547,7 @@ pub mod __tsr_object {
 
     use ::std::cell::{Cell, OnceCell, RefCell};
     use ::std::sync::atomic::{AtomicBool, Ordering};
-    use ::std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak};
+    use ::std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak};
     use ::std::vec::Vec;
 
     /// The object type of one class hierarchy (the enum of its concrete classes).
@@ -579,7 +579,8 @@ pub mod __tsr_object {
             self.edges.push(mark - 1);
         }
 
-        fn visit_erased(&mut self, node: &Arc<dyn Erased>) {
+        /// Passes a node of another runtime (a promise, see `__tsr_async`) to the collection.
+        pub fn visit_erased(&mut self, node: &Arc<dyn Erased>) {
             let mut mark = node.mark();
             if mark == 0 {
                 self.incoming.push(0);
@@ -874,8 +875,50 @@ pub mod __tsr_object {
         }
     }
 
-    /// An object seen by the collector, whatever its class.
-    trait Erased {
+    /// Buffers a node of another runtime (a promise) whose handle is dropped while others
+    /// remain, as `Handle`'s drop does for an object: it may now only be held by a garbage cycle.
+    pub fn candidate(node: Weak<dyn Erased>) {
+        buffer(node);
+    }
+
+    /// A node the collector has locked: an object (`RwLock`) or a promise (`Mutex`).
+    pub enum Guard<'a> {
+        Object(RwLockWriteGuard<'a, dyn Locked + 'a>),
+        Mutex(MutexGuard<'a, dyn Locked + 'a>),
+    }
+
+    impl<'a> Guard<'a> {
+        /// Locks a promise's state for the collector, unless another thread holds it.
+        pub fn try_mutex(mutex: &'a Mutex<dyn Locked + 'a>) -> Option<Self> {
+            match mutex.try_lock() {
+                Ok(guard) => Some(Guard::Mutex(guard)),
+                Err(TryLockError::Poisoned(poisoned)) => Some(Guard::Mutex(poisoned.into_inner())),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+    }
+
+    impl<'a> ::core::ops::Deref for Guard<'a> {
+        type Target = dyn Locked + 'a;
+        fn deref(&self) -> &(dyn Locked + 'a) {
+            match self {
+                Guard::Object(guard) => &**guard,
+                Guard::Mutex(guard) => &**guard,
+            }
+        }
+    }
+
+    impl<'a> ::core::ops::DerefMut for Guard<'a> {
+        fn deref_mut(&mut self) -> &mut (dyn Locked + 'a) {
+            match self {
+                Guard::Object(guard) => &mut **guard,
+                Guard::Mutex(guard) => &mut **guard,
+            }
+        }
+    }
+
+    /// A node seen by the collector: an object of any class, or a promise.
+    pub trait Erased {
         /// Marks it as buffered unless it is (whether it was not), for a cyclic type.
         fn buffer_once(&self) -> bool;
         fn unbuffer(&self);
@@ -884,11 +927,11 @@ pub mod __tsr_object {
         fn mark(&self) -> u32;
         /// Numbers it (discovery) or clears its number.
         fn number(&self, mark: u32);
-        fn try_lock(&self) -> Option<RwLockWriteGuard<'_, dyn Locked>>;
+        fn try_lock(&self) -> Option<Guard<'_>>;
     }
 
-    /// An object write-locked by the collector.
-    trait Locked {
+    /// A node write-locked by the collector.
+    pub trait Locked {
         fn trace(&self, tracer: &mut Tracer);
         /// Drops the value of an unreachable object.
         fn clear(&mut self);
@@ -918,13 +961,13 @@ pub mod __tsr_object {
             self.mark.store(mark, Ordering::Relaxed);
         }
 
-        fn try_lock(&self) -> Option<RwLockWriteGuard<'_, dyn Locked>> {
+        fn try_lock(&self) -> Option<Guard<'_>> {
             // Erase the value before locking so the guards fit in one vector.
             // This avoids a heap allocation per object on every collection.
             let value: &RwLock<dyn Locked> = &self.value;
             match value.try_write() {
-                Ok(guard) => Some(guard),
-                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Ok(guard) => Some(Guard::Object(guard)),
+                Err(TryLockError::Poisoned(poisoned)) => Some(Guard::Object(poisoned.into_inner())),
                 Err(TryLockError::WouldBlock) => None,
             }
         }
@@ -1172,6 +1215,115 @@ pub mod __tsr_async {
     pub enum Then<T, F> {
         Value(T),
         Method(F),
+    }
+
+    // Promises as nodes of the cycle collector (`__tsr_object`), inserted into `__tsr_async` when
+    // the program has both (see docs/language/classes.md#reference-cycles). A traced value
+    // holding a promise passes it to the collection with the function tracing its value type;
+    // the collection locks the promise's state like an object's, counts the handles to it, and
+    // follows its fulfilled value. Everything else a promise holds (reactions, observers, a
+    // rejection) stays untraced, so the objects it reaches count as held from outside.
+
+    impl<T: Clone + Send + 'static> super::__tsr_object::Erased for Shared<T> {
+        fn buffer_once(&self) -> bool {
+            !self.buffered.load(Ordering::Relaxed) && !self.buffered.swap(true, Ordering::Relaxed)
+        }
+
+        fn unbuffer(&self) {
+            self.buffered.store(false, Ordering::Relaxed);
+        }
+
+        fn finish(&self, garbage: bool) {
+            self.mark.store(0, Ordering::Relaxed);
+            if garbage {
+                self.buffered.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn mark(&self) -> u32 {
+            self.mark.load(Ordering::Relaxed)
+        }
+
+        fn number(&self, mark: u32) {
+            self.mark.store(mark, Ordering::Relaxed);
+        }
+
+        fn try_lock(&self) -> Option<super::__tsr_object::Guard<'_>> {
+            let inner: &Mutex<dyn super::__tsr_object::Locked> = &self.inner;
+            super::__tsr_object::Guard::try_mutex(inner)
+        }
+    }
+
+    impl<T: Clone + Send + 'static> super::__tsr_object::Locked for Inner<T> {
+        fn trace(&self, tracer: &mut super::__tsr_object::Tracer) {
+            if let (Some(hook), State::Fulfilled(value)) = (self.hook, &self.state) {
+                hook(value, tracer);
+            }
+        }
+
+        fn clear(&mut self) {
+            // Nothing can reach the promise any more: drop what it holds.
+            let state = ::core::mem::replace(&mut self.state, State::Pending(Vec::new()));
+            let observers = ::core::mem::take(&mut self.observers);
+            let init = self.then_init.take();
+            drop((state, observers, init));
+        }
+    }
+
+    fn rebuffer<T: Clone + Send + 'static>(node: &Arc<Shared<T>>) {
+        use super::__tsr_object::Erased as _;
+        if Arc::strong_count(node) > 1 && node.buffer_once() {
+            let node: Arc<dyn super::__tsr_object::Erased> = node.clone();
+            super::__tsr_object::candidate(Arc::downgrade(&node));
+        }
+    }
+
+    impl<T: Clone + Send + 'static> Promise<T> {
+        /// Passes this promise to a collection tracing a value holding it; `hook` passes the
+        /// handles its fulfilled value holds.
+        pub fn trace(
+            &self,
+            tracer: &mut super::__tsr_object::Tracer,
+            hook: fn(&T, &mut super::__tsr_object::Tracer),
+        ) {
+            if self.0.mark.load(Ordering::Relaxed) == 0 {
+                // Unnumbered, so the collection does not hold its lock.
+                let mut inner = match self.0.inner.try_lock() {
+                    Ok(inner) => Some(inner),
+                    Err(::std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                    Err(::std::sync::TryLockError::WouldBlock) => None,
+                };
+                if let Some(inner) = inner.as_mut() {
+                    inner.hook.get_or_insert(hook);
+                }
+                drop(inner);
+                let _ = self.0.rebuffer.set(rebuffer::<T>);
+            }
+            let node: Arc<dyn super::__tsr_object::Erased> = self.0.clone();
+            tracer.visit_erased(&node);
+        }
+    }
+
+    impl<T: Clone + Send + 'static> Resolver<T> {
+        /// Passes the promise these resolving functions settle to a collection.
+        pub fn trace(
+            &self,
+            tracer: &mut super::__tsr_object::Tracer,
+            hook: fn(&T, &mut super::__tsr_object::Tracer),
+        ) {
+            self.0.trace(tracer, hook);
+            if let Some(marker) = &self.1 {
+                marker.trace(tracer, hook);
+            }
+        }
+    }
+
+    impl<T> Drop for Promise<T> {
+        fn drop(&mut self) {
+            if let Some(rebuffer) = self.0.rebuffer.get() {
+                rebuffer(&self.0);
+            }
+        }
     }
 
     /// A rejected promise, checked for a handler once the microtask queue is empty.
@@ -1609,10 +1761,38 @@ pub mod __tsr_async {
         then_init: Option<ThenInit<T>>,
         /// Called at once when the promise settles (see `Promise::observe`).
         observers: Vec<Reaction<T>>,
+        /// Passes the handles a fulfilled value holds to the cycle collector (set when a traced
+        /// value holding the promise is traced; see `Promise::trace`).
+        hook: Hook<T>,
+    }
+
+    /// How a promise's value is traced: nothing unless the program has objects on reference
+    /// cycles, which replaces this with a function of the collector's `Tracer`.
+    type Hook<T> = Option<fn(&T, &mut super::__tsr_object::Tracer)>;
+
+    /// A promise's state, and what the cycle collector keeps about it (see
+    /// `__tsr_object::Erased`): a promise reached from a traced value is a node of the graph
+    /// the collector scans, so a cycle through its fulfilled value is reclaimed.
+    struct Shared<T> {
+        inner: Mutex<Inner<T>>,
+        /// Whether the promise is in a candidate buffer.
+        buffered: AtomicBool,
+        /// Its number plus one in the running collection, 0 outside one.
+        mark: ::core::sync::atomic::AtomicU32,
+        /// Buffers the promise as a candidate when a handle to it is dropped while others
+        /// remain; set once the promise has been traced.
+        rebuffer: ::std::sync::OnceLock<fn(&Arc<Shared<T>>)>,
+    }
+
+    impl<T> ::core::ops::Deref for Shared<T> {
+        type Target = Mutex<Inner<T>>;
+        fn deref(&self) -> &Mutex<Inner<T>> {
+            &self.inner
+        }
     }
 
     /// A JavaScript promise: pending, fulfilled or rejected, with its reactions.
-    pub struct Promise<T>(Arc<Mutex<Inner<T>>>);
+    pub struct Promise<T>(Arc<Shared<T>>);
 
     impl<T> Clone for Promise<T> {
         fn clone(&self) -> Self {
@@ -1632,7 +1812,7 @@ pub mod __tsr_async {
         }
     }
 
-    impl<T: Clone + Send + 'static> Tracked for Mutex<Inner<T>> {
+    impl<T: Clone + Send + 'static> Tracked for Shared<T> {
         fn unhandled(&self) -> Option<Error> {
             let inner = lock(self);
             match &inner.state {
@@ -1644,14 +1824,20 @@ pub mod __tsr_async {
 
     impl<T: Clone + Send + 'static> Promise<T> {
         fn with_state(state: State<T>, resolved: bool, direct: bool) -> Self {
-            Self(Arc::new(Mutex::new(Inner {
-                state,
-                handled: false,
-                resolved,
-                direct,
-                then_init: None,
-                observers: Vec::new(),
-            })))
+            Self(Arc::new(Shared {
+                inner: Mutex::new(Inner {
+                    state,
+                    handled: false,
+                    resolved,
+                    direct,
+                    then_init: None,
+                    observers: Vec::new(),
+                    hook: Default::default(),
+                }),
+                buffered: AtomicBool::new(false),
+                mark: ::core::sync::atomic::AtomicU32::new(0),
+                rebuffer: ::std::sync::OnceLock::new(),
+            }))
         }
 
         /// A pending promise, settled by `resolve_value`, `resolve_promise` or `reject` (the
