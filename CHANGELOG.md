@@ -3,6 +3,32 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.97
+
+- Regenerate the front-end bundle (da9a528)
+- Merge branch 'worktree-agent-a7c1de9dba8538353' into integrate-unsupported (e2ca208)
+- Support classes in functions as values and using changing variables (439b402)
+- Fix the host type count after merging, regenerate the examples and the front-end bundle (5ecd140)
+- Merge branch 'worktree-agent-a56ec4487cf0f2d60' into integrate-unsupported (7b9c8d4)
+- Merge branch 'worktree-agent-a0aeb36f3420895af' into integrate-unsupported (3fa111f)
+- Merge branch 'worktree-agent-afd2a6b0adb2f0385' into integrate-unsupported (14af66a)
+- Merge branch 'worktree-agent-ad1f0cc08125335a1' into integrate-unsupported (daf3bc4)
+- Merge branch 'worktree-agent-a0be472c126dc1521' into integrate-unsupported (cd315dd)
+- Merge branch 'worktree-agent-ab78f806dd5c3174c' into integrate-unsupported (e945f57)
+- Merge branch 'worktree-agent-aba28b78385285327' into integrate-unsupported (1d072a2)
+- Collect cycles through promises, iterate changing shared arrays live, and catch built-in RangeErrors in async programs (b438008)
+- Support namespaces as values, import.meta.main and cycles reading initialized bindings (e3b4087)
+- Regenerate the examples for the instance and function reasons runtime (21ce677)
+- Support the wasm host random source and node:fs, the default Date locale and Intl.DateTimeFormat format (29a4cac)
+- Support node:crypto hashing, node:zlib decompression, GBK/gb18030 TextDecoder and onabort (725ebeb)
+- Support asymmetric Web Crypto, spki/pkcs8/jwk key formats, float getRandomValues and structuredClone options (0daf4b5)
+- Support record disposers, narrower declared symbol fields, and changeable WeakMap values (ccbd96d)
+- Support classes extending Map and Set (ffff2f9)
+- Support stateful thenable literals across scopes, in arrow bodies and with lexical this (d23fa67)
+- Support throwing and rejecting with class instances and functions (b087592)
+
+Built from main commit da9a528d6e4a6de117943da8803cee508b3b2914.
+
 ## Unreleased
 
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
