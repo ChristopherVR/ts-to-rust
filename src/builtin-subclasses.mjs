@@ -1,4 +1,5 @@
-// Classes extending the built-in `Map` or `Set` (`class Registry extends Map<string, number>`).
+// Classes extending the built-in `Map`, `Set`, `WeakMap` or `WeakSet` (`class Registry extends
+// Map<string, number>`).
 //
 // The class extends a generated class instead, written in TypeScript next to it, that behaves as
 // the built-in does: insertion order, SameValueZero keys (through a compiled Map from each key to
@@ -8,19 +9,27 @@
 // no iteration is running. Since the generated class is an ordinary class, overriding, `super`
 // calls, fields, accessors and `instanceof` of the subclass work as for any hierarchy.
 //
+// A generic class extends a generic generated class. `WeakMap` and `WeakSet` are written the same
+// way, without iteration.
+//
 // What the generated class cannot be is a `Map` or `Set` itself, so the uses that need one fail
 // at conversion: passing an instance where a `Map` or `Set` type is expected, built-in members
-// other than the ones written here (`union`, `forEach`'s thisArg, `Map.groupBy` through the
-// subclass), generic subclasses, and `instanceof Map` of a value whose type does not tell whether
-// it is an instance of such a class.
+// other than the ones written here (`Map.groupBy` through the subclass), and `instanceof Map` of
+// a value whose type does not tell whether it is an instance of such a class.
 import ts from 'typescript';
+import { afterImports, createImporter } from './rewrite-imports.mjs';
 import { emitNode } from './source-edits.mjs';
 
 const K = ts.SyntaxKind;
 
+// The ES2025 Set methods, which make a plain Set (or test) from the instance's own entries and
+// the other Set's `size`, `has` and `keys`.
+const SET_OPERATIONS = ['union', 'intersection', 'difference', 'symmetricDifference', 'isSubsetOf', 'isSupersetOf', 'isDisjointFrom'];
 const MEMBERS = {
   Map: new Set(['size', 'get', 'set', 'has', 'delete', 'clear', 'forEach', 'keys', 'values', 'entries', 'toString']),
-  Set: new Set(['size', 'add', 'has', 'delete', 'clear', 'forEach', 'keys', 'values', 'entries', 'toString']),
+  Set: new Set(['size', 'add', 'has', 'delete', 'clear', 'forEach', 'keys', 'values', 'entries', 'toString', ...SET_OPERATIONS]),
+  WeakMap: new Set(['get', 'set', 'has', 'delete', 'toString']),
+  WeakSet: new Set(['add', 'has', 'delete', 'toString']),
 };
 const COLLECTION_TYPES = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet']);
 
@@ -39,16 +48,16 @@ export function builtinFieldValues(className, value) {
 }
 
 export function hasBuiltinSubclasses(text) {
-  return /\bextends\s+(?:Map|Set)\b/u.test(text);
+  return /\bextends\s+(?:Weak)?(?:Map|Set)\b/u.test(text);
 }
 
-export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, fresh }) {
+export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, edits, fresh }) {
   const isLibrary = node => program.isSourceFileDefaultLibrary(node.getSourceFile());
   const libraryOnly = symbol => Boolean(symbol?.declarations?.length) && symbol.declarations.every(isLibrary);
   // The built-in Map or Set an `extends` clause names.
   const builtinOf = heritage => {
     const target = heritage.expression;
-    if (!ts.isIdentifier(target) || !(target.text === 'Map' || target.text === 'Set')) return undefined;
+    if (!ts.isIdentifier(target) || !Object.hasOwn(MEMBERS, target.text)) return undefined;
     return libraryOnly(checker.getSymbolAtLocation(target)) ? target.text : undefined;
   };
   const extendsClause = node => node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
@@ -104,8 +113,9 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
   for (const root of roots) {
     const { node, heritage, kind } = root;
     const label = node.name?.text ?? 'class';
-    if (heritage.typeArguments?.length !== (kind === 'Map' ? 2 : 1)) {
-      fail(heritage, `a class extending ${kind} needs its type arguments: ${kind === 'Map' ? 'Map<K, V>' : 'Set<T>'}`);
+    const keyed = kind === 'Map' || kind === 'WeakMap';
+    if (heritage.typeArguments?.length !== (keyed ? 2 : 1)) {
+      fail(heritage, `a class extending ${kind} needs its type arguments: ${keyed ? `${kind}<K, V>` : `${kind}<T>`}`);
     }
     const generic = arg => {
       let found = false;
@@ -116,12 +126,19 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
       })(arg);
       return found;
     };
-    if (node.typeParameters?.length || heritage.typeArguments.some(generic)) {
-      fail(node.typeParameters?.[0] ?? heritage, `a generic class extending ${kind} is unsupported (write its type arguments concretely)`);
-    }
+    // A generic class extends a generic generated class, compiled per instantiation as other
+    // generic classes are.
+    root.generic = Boolean(node.typeParameters?.length || heritage.typeArguments?.some(generic));
     root.label = label;
-    root.helper = fresh(kind === 'Map' ? '__TsrMap' : '__TsrSet');
+    root.helper = fresh(`__Tsr${kind}`);
     root.fill = fresh('__tsr_addAll');
+    // A class overriding `get` often narrows its result (`get(key: K): V` of a default map),
+    // which an override cannot do here: the generated class names its `get` otherwise, so the
+    // class's `get` is a method of its own, and its `super.get(...)` calls are renamed.
+    if (keyed && node.members.some(m => ts.isMethodDeclaration(m) && m.name && !ts.isComputedPropertyName(m.name)
+        && m.name.text === 'get' && !m.modifiers?.some(modifier => modifier.kind === K.StaticKeyword))) {
+      root.getName = fresh('__tsr_get');
+    }
   }
 
   // The roots a type's values may belong to; `unknown: true` when the type does not tell.
@@ -155,6 +172,12 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
   const familyType = type => rootsOfType(type).roots.size > 0;
 
   const replacements = new Map();
+  let importer;
+  const statementOf = node => {
+    let statement = node;
+    while (statement.parent && !ts.isSourceFile(statement.parent)) statement = statement.parent;
+    return statement;
+  };
   const stable = node => node.kind === K.ThisKeyword || ts.isIdentifier(node)
     || ts.isPropertyAccessExpression(node) && !ts.isPrivateIdentifier(node.name) && stable(node.expression)
     || ts.isParenthesizedExpression(node) && stable(node.expression);
@@ -173,6 +196,10 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
     if (nullish) fail(arg, `a possibly null iterable for a class extending ${root.kind} is unsupported; pass an array`);
     return `[...${inner(arg)}]`;
   };
+  const effectFree = node => node.kind === K.ThisKeyword || node.kind === K.NullKeyword || node.kind === K.TrueKeyword
+    || node.kind === K.FalseKeyword || ts.isIdentifier(node) || ts.isLiteralExpression(node)
+    || ts.isObjectLiteralExpression(node) && node.properties.every(p => ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && effectFree(p.initializer))
+    || ts.isParenthesizedExpression(node) && effectFree(node.expression);
   // The text of `node` with the replacements below it (not its own).
   const inner = node => emitNode(node, child => child === node ? undefined : override(child));
   function override(node) {
@@ -181,7 +208,7 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
   }
   // JavaScript's constructor adds the entries with `this.set` (`this.add`): an override of it
   // would run before the object's fields are initialized.
-  const adderOf = root => root.kind === 'Map' ? 'set' : 'add';
+  const adderOf = root => root.kind === 'Map' || root.kind === 'WeakMap' ? 'set' : 'add';
   const ownAdder = (node, root) => node.members.some(m => ts.isMethodDeclaration(m) && m.name && !ts.isComputedPropertyName(m.name)
     && m.name.text === adderOf(root) && !m.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
   const chain = node => {
@@ -227,9 +254,18 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
           if (root && !MEMBERS[root.kind].has(node.name.text)) {
             fail(node.name, `${node.name.text} of a class extending ${root.kind} is unsupported`);
           }
+          // The generated class has the Set methods only when the program uses them.
+          if (root && SET_OPERATIONS.includes(node.name.text)) root.operations = true;
           if (root && node.name.text === 'forEach' && ts.isCallExpression(node.parent) && node.parent.expression === node
               && node.parent.arguments.length > 1) {
-            fail(node.parent, `forEach of a class extending ${root.kind} takes no thisArg`);
+            // The thisArg is the callback's `this`: no arrow function has one, so a thisArg
+            // without effects can be left out.
+            const call = node.parent;
+            const [callback, thisArg] = call.arguments;
+            if (call.arguments.length > 2 || !ts.isArrowFunction(callback) || !effectFree(thisArg)) {
+              fail(call, `forEach of a class extending ${root.kind} takes a thisArg only for an arrow function callback, as a variable, \`this\` or a literal`);
+            }
+            replacements.set(call, () => `${emitNode(call.expression, override)}(${emitNode(callback, override)})`);
           }
           // Static members inherited from MapConstructor or SetConstructor.
           const staticOf = ts.isIdentifier(receiver) || ts.isPropertyAccessExpression(receiver) ? checker.getSymbolAtLocation(receiver) : undefined;
@@ -239,9 +275,14 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
           }
         }
       }
+      // `super.get(...)` in a class whose generated class names its `get` otherwise.
+      if (ts.isPropertyAccessExpression(node) && node.expression.kind === K.SuperKeyword && node.name.text === 'get') {
+        const root = rootOfClass.get(ts.findAncestor(node, ts.isClassLike));
+        if (root?.getName) replacements.set(node, () => `super.${root.getName}`);
+      }
       // `x instanceof Map`: true for instances of the classes extending it.
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword && ts.isIdentifier(node.right)
-          && (node.right.text === 'Map' || node.right.text === 'Set') && libraryOnly(checker.getSymbolAtLocation(node.right))) {
+          && Object.hasOwn(MEMBERS, node.right.text) && libraryOnly(checker.getSymbolAtLocation(node.right))) {
         const kind = node.right.text;
         const kindRoots = roots.filter(root => root.kind === kind);
         const found = rootsOfType(checker.getTypeAtLocation(node.left));
@@ -250,14 +291,24 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
           fail(node, `instanceof ${kind} of a value that may be an instance of a class extending ${kind} is unsupported`);
         }
         if (matching.length) {
-          const elsewhere = matching.find(root => root.node.getSourceFile() !== node.getSourceFile());
-          if (elsewhere) {
-            fail(node, `instanceof ${kind} of an instance of ${elsewhere.label}, declared in another module, is unsupported; test instanceof ${elsewhere.label}`);
-          }
           if (!stable(node.left)) fail(node.left, `test a variable, \`this\` or a property of them with instanceof ${kind}`);
+          // The generated class is extended only by the class extending the built-in, so
+          // testing that class is the same; in another module it is imported by name.
+          const file = node.getSourceFile();
+          const classes = matching.map(root => {
+            if (root.node.getSourceFile() === file) return root.helper;
+            const name = root.node.name ?? (ts.isVariableDeclaration(root.node.parent) ? root.node.parent.name : undefined);
+            const symbol = classSymbol(root.node);
+            if (!name || !symbol || !ts.isSourceFile(statementOf(root.node).parent)
+                || !(ts.isClassDeclaration(root.node) || ts.isVariableStatement(statementOf(root.node)))) {
+              fail(node, `instanceof ${kind} of an instance of ${root.label}, declared in a function of another module, is unsupported`);
+            }
+            importer ??= createImporter({ checker, files, entry, edits, fresh, fail });
+            return importer.nameIn(file, symbol, name, `instanceof ${kind}`);
+          });
           replacements.set(node, () => {
             const left = emitNode(node.left, override);
-            const tests = matching.map(root => `${left} instanceof ${root.helper}`);
+            const tests = classes.map(name => `${left} instanceof ${name}`);
             if (found.collection) tests.unshift(`${left} instanceof ${kind}`);
             return `(${tests.join(' || ')})`;
           });
@@ -304,13 +355,15 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
     if (!expected.collection) return;
     const root = [...rootsOfType(type).roots].find(own => !expected.roots.has(own));
     if (!root) return;
-    fail(node, `an instance of a class extending ${root.kind} cannot be used as a built-in ${root.kind} (copy it: new ${root.kind}(x))`);
+    const hint = root.kind.startsWith('Weak') ? '' : ` (copy it: new ${root.kind}(x))`;
+    fail(node, `an instance of a class extending ${root.kind} cannot be used as a built-in ${root.kind}${hint}`);
   }
 
   for (const root of roots) {
     const { node, heritage, kind } = root;
     const file = node.getSourceFile();
-    replacements.set(heritage, () => root.helper);
+    replacements.set(heritage, () => root.generic
+      ? `${root.helper}<${heritage.typeArguments.map(arg => arg.getText(file)).join(', ')}>` : root.helper);
     // The generated class goes at module level, right before the statement holding the class
     // (which may be a function declaring it), so its type arguments must be module-level types.
     let statement = node;
@@ -319,7 +372,8 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
       (function visit(child) {
         if (ts.isIdentifier(child)) {
           const declaration = checker.getSymbolAtLocation(child)?.declarations?.[0];
-          if (declaration && declaration.getSourceFile() === file && ts.findAncestor(declaration.parent, parent => ts.isFunctionLike(parent) || ts.isBlock(parent))) {
+          if (declaration && declaration.getSourceFile() === file && !ts.isTypeParameterDeclaration(declaration)
+              && ts.findAncestor(declaration.parent, parent => ts.isFunctionLike(parent) || ts.isBlock(parent))) {
             fail(child, `the type arguments of a class extending ${kind} must name module-level types`);
           }
         }
@@ -334,11 +388,25 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
     const optionalValue = valueType && (valueType.isUnion() ? valueType.types : [valueType])
       .some(t => t.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
     const optionalKey = (keyType.isUnion() ? keyType.types : [keyType]).some(t => t.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
-    const text = kind === 'Map' ? mapClass(root.helper, first, second, numeric, root.fill, optionalValue, optionalKey)
-      : setClass(root.helper, first, numeric, root.fill, optionalKey);
+    // The generic class tests for a numeric key at run time and reads its keys and values with
+    // casts, since its type arguments may be numbers or include undefined.
+    const text = kind === 'WeakMap' ? weakMapClass(root.generic ? `${root.helper}<K extends WeakKey, V>` : root.helper,
+      root.generic ? 'K' : first, root.generic ? 'V' : second, root.fill, root.getName)
+      : kind === 'WeakSet' ? weakSetClass(root.generic ? `${root.helper}<T extends WeakKey>` : root.helper, root.generic ? 'T' : first, root.fill)
+      : root.generic
+      ? kind === 'Map' ? mapClass(`${root.helper}<K, V>`, 'K', 'V', 'generic', root.fill, true, true, root.getName)
+        : setClass(`${root.helper}<T>`, 'T', 'generic', root.fill, true, root.operations)
+      : kind === 'Map' ? mapClass(root.helper, first, second, numeric, root.fill, optionalValue, optionalKey, root.getName)
+        : setClass(root.helper, first, numeric, root.fill, optionalKey, root.operations);
     edits.get(file).push({ start: at, end: at, text: text + '\n', order: -1 });
   }
 
+  if (importer) {
+    for (const file of importer.files()) {
+      const at = afterImports(file);
+      edits.get(file).push({ start: at, end: at, text: importer.importsOf(file).join('\n') + '\n', order: -2 });
+    }
+  }
   for (const file of files) {
     (function visit(node) {
       if (replacements.has(node)) {
@@ -355,9 +423,10 @@ export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, f
 // The keys are in `keys` in insertion order, at the positions `index` maps them to; `live[i]` is
 // false for a deleted entry. The values are in the compiled Map `data`. Iterations (`active`)
 // keep positions stable: compaction waits for them.
-function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey) {
+function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, getName = 'get') {
   const key_at = optionalKey ? `(this.#keys[i] as ${key})` : 'this.#keys[i]!';
-  const stored = numeric ? `(key === 0 ? 0 : key)` : 'key';
+  const stored = numeric === 'generic' ? `(typeof key === 'number' && key === 0 ? 0 : key) as ${key}`
+    : numeric ? `(key === 0 ? 0 : key)` : 'key';
   const read = k => optionalValue ? `this.#data.get(${k}) as ${value}` : `this.#data.get(${k})!`;
   return `class ${name} {
   #keys: (${key})[];
@@ -386,7 +455,7 @@ function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey) {
     this.#data = data;
   }
   get size(): number { return this.#data.size; }
-  get(key: ${key}): (${value}) | undefined { return this.#data.get(key); }
+  ${getName}(key: ${key}): (${value}) | undefined { return this.#data.get(key); }
   has(key: ${key}): boolean { return this.#data.has(key); }
   set(key: ${key}, value: ${value}): this {
     if (!this.#index.has(key)) {
@@ -492,9 +561,10 @@ function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey) {
 }`;
 }
 
-function setClass(name, element, numeric, fill, optionalElement) {
+function setClass(name, element, numeric, fill, optionalElement, operations) {
   const value_at = optionalElement ? `(this.#values[i] as ${element})` : 'this.#values[i]!';
-  const stored = numeric ? `(value === 0 ? 0 : value)` : 'value';
+  const stored = numeric === 'generic' ? `(typeof value === 'number' && value === 0 ? 0 : value) as ${element}`
+    : numeric ? `(value === 0 ? 0 : value)` : 'value';
   return `class ${name} {
   #values: (${element})[];
   #live: boolean[];
@@ -590,8 +660,126 @@ function setClass(name, element, numeric, fill, optionalElement) {
   }
   [Symbol.iterator](): Generator<${element}, undefined, unknown> { return this.#items(); }
   toString(): string { return '[object Set]'; }
-  ${fill}(values: readonly (${element})[] | undefined): this {
+${operations ? setOperations(element, value_at) : ''}  ${fill}(values: readonly (${element})[] | undefined): this {
     if (values !== undefined) for (let i = 0; i < values.length; i++) this.add(values[i] as ${element});
+    return this;
+  }
+}`;
+}
+
+// The ES2025 Set methods: JavaScript reads the instance's own entries and the other Set's
+// `size`, `has` and `keys`. Which side `intersection` iterates decides the order of its result.
+function setOperations(element, value_at) {
+  return `  #copy(): Set<${element}> {
+    const out = new Set<${element}>();
+    for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) out.add(value);
+    }
+    return out;
+  }
+  union(other: ReadonlySet<${element}>): Set<${element}> {
+    const out = this.#copy();
+    for (const value of other.keys()) out.add(value);
+    return out;
+  }
+  intersection(other: ReadonlySet<${element}>): Set<${element}> {
+    const out = new Set<${element}>();
+    if (this.#size <= other.size) {
+      for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) { if (other.has(value)) out.add(value); }
+    }
+    } else {
+      for (const value of other.keys()) if (this.#index.has(value)) out.add(value);
+    }
+    return out;
+  }
+  difference(other: ReadonlySet<${element}>): Set<${element}> {
+    const out = new Set<${element}>();
+    for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) { if (!other.has(value)) out.add(value); }
+    }
+    return out;
+  }
+  symmetricDifference(other: ReadonlySet<${element}>): Set<${element}> {
+    const out = this.#copy();
+    for (const value of other.keys()) {
+      if (this.#index.has(value)) out.delete(value);
+      else out.add(value);
+    }
+    return out;
+  }
+  isSubsetOf(other: ReadonlySet<${element}>): boolean {
+    if (this.#size > other.size) return false;
+    for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) { if (!other.has(value)) return false; }
+    }
+    return true;
+  }
+  isSupersetOf(other: ReadonlySet<${element}>): boolean {
+    if (this.#size < other.size) return false;
+    for (const value of other.keys()) if (!this.#index.has(value)) return false;
+    return true;
+  }
+  isDisjointFrom(other: ReadonlySet<${element}>): boolean {
+    for (let i = 0; i < this.#live.length; i++) {
+      const value = ${value_at};
+      if (this.#live[i]) { if (other.has(value)) return false; }
+    }
+    return true;
+  }
+`;
+}
+
+// WeakMap and WeakSet have no iteration or size: the generated class keeps a compiled one.
+function weakMapClass(name, key, value, fill, getName = 'get') {
+  return `class ${name} {
+  #data: WeakMap<${key}, ${value}>;
+  constructor(entries?: readonly (readonly [${key}, ${value}])[]) {
+    const data = new WeakMap<${key}, ${value}>();
+    if (entries !== undefined) for (const [key, value] of entries) data.set(key, value);
+    this.#data = data;
+  }
+  ${getName}(key: ${key}): (${value}) | undefined { return this.#data.get(key); }
+  has(key: ${key}): boolean { return this.#data.has(key); }
+  set(key: ${key}, value: ${value}): this {
+    this.#data.set(key, value);
+    return this;
+  }
+  delete(key: ${key}): boolean { return this.#data.delete(key); }
+  toString(): string { return '[object WeakMap]'; }
+  ${fill}(entries: readonly (readonly [${key}, ${value}])[] | undefined): this {
+    if (entries !== undefined) {
+      for (let i = 0; i < entries.length; i++) {
+        const [key, value] = entries[i]!;
+        this.set(key, value);
+      }
+    }
+    return this;
+  }
+}`;
+}
+
+function weakSetClass(name, element, fill) {
+  return `class ${name} {
+  #data: WeakSet<${element}>;
+  constructor(values?: readonly (${element})[]) {
+    const data = new WeakSet<${element}>();
+    if (values !== undefined) for (const value of values) data.add(value);
+    this.#data = data;
+  }
+  has(value: ${element}): boolean { return this.#data.has(value); }
+  add(value: ${element}): this {
+    this.#data.add(value);
+    return this;
+  }
+  delete(value: ${element}): boolean { return this.#data.delete(value); }
+  toString(): string { return '[object WeakSet]'; }
+  ${fill}(values: readonly (${element})[] | undefined): this {
+    if (values !== undefined) for (let i = 0; i < values.length; i++) this.add(values[i]!);
     return this;
   }
 }`;

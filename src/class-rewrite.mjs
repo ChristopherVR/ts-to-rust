@@ -375,7 +375,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   };
   // Classes extending Map or Set extend a generated class instead; the rest of the rewrite sees
   // ordinary classes.
-  if (builtins && lowerBuiltinSubclasses({ program, checker, files, fail, edits, fresh })) {
+  if (builtins && lowerBuiltinSubclasses({ program, checker, files, entry, fail, edits, fresh })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;

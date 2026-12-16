@@ -1766,7 +1766,7 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /a function-local mixin class can only be constructed/u],
     ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T, n: number) { return class extends Base { k = n; }; }\nclass B {}\nfunction size(): number { return 3; }\nclass D extends M(B, size()) {}\nexport function f(): number { return new D().k; }',
       /arguments of a mixin other than its base must be literals, consts, or object and array literals/u],
-    ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { class P { n(): number { return j; } } t += new P().n(); } return t; }', /class declarations in functions are unsupported here/u],
+    ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { class P { n(): number { return j; } } j++; t += new P().n(); } return t; }', /class declarations in functions are unsupported here/u],
     ['function d(n: number) { return (v: undefined, c: ClassFieldDecoratorContext) => (x: number) => x + n++; }\nexport function f(): number { class P { @d(1) n = 1; } return new P().n; }',
       /cannot change its captured parameters/u],
     ['export function f(k: number): number { class P { n(): number { return k; } } const all = [P]; return all.length; }', /class declarations in functions are unsupported here/u],

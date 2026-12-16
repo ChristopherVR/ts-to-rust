@@ -134,11 +134,61 @@ test('classes in functions used as values fail closed where they would differ', 
     ['other properties', kennel + 'export function f(): string { return kennel("!").name; }', /a class in a function used as a value can only be constructed/u],
     ['unstable instanceof', kennel + 'export function f(): boolean { const D = kennel("!"); return new D() instanceof D; }',
       /instanceof of a class in a function used as a value needs a variable/u],
-    ['loop variable', 'export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { class P { n(): number { return j; } } t += new P().n(); } return t; }',
+    ['loop variable', 'export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { class P { n(): number { return j; } } j++; t += new P().n(); } return t; }',
       /class declarations in functions are unsupported here/u],
     ['destructuring write', 'export function f(): number { let j = 1; class P { n(): number { return j; } } [j] = [2]; return new P().n(); }',
       /can only be assigned with = or an operator assignment/u],
     ['declared after', 'export function f(): number { class P { n(): number { return j; } } let j = 1; j++; return new P().n(); }',
       /class declarations in functions are unsupported here/u],
   ]);
+});
+
+// Variables written only before the class is declared (also a loop's own variable, whose update
+// changes the next iteration's copy), a `let` without an initializer, and `name` and `typeof`
+// of class values.
+test('classes in functions capturing loop variables and reading their names match JavaScript', async t => {
+  await compareStrings(t, `export function loops(): string {
+  const made: { n(): number }[] = [];
+  for (let j = 0; j < 3; j++) {
+    class P { n(): number { return j * 10; } }
+    made.push(new P());
+  }
+  let t = 0;
+  for (let k = 0; k < 4; k += 2) { k++; class Q { n(): number { return k; } } t += new Q().n(); }
+  let shared = 0;
+  const seen: { n(): number }[] = [];
+  for (let i = 0; i < 2; i++) { shared += 5; class S { n(): number { return shared; } } seen.push(new S()); }
+  return \`\${made.map(p => p.n()).join(',')} \${t} \${seen.map(s => s.n()).join(',')}\`;
+}
+export function assigned(): string {
+  let label: string;
+  if (Math.min(1, 2) === 1) label = 'one'; else label = 'other';
+  class Show { get(): string { return label; } }
+  let later: number | undefined;
+  class Late { get(): string { return String(later); } }
+  const a = new Late().get();
+  later = 4;
+  let v = 3;
+  v += 1;
+  class V { get(): number { return v; } }
+  return \`\${new Show().get()} \${a} \${new Late().get()} \${new V().get()}\`;
+}
+class Animal { constructor(public name: string) {} }
+function kennel(suffix: string) {
+  class Dog extends Animal { speak(): string { return \`\${this.name}\${suffix}\`; } }
+  const label = \`\${Dog.name}:\${typeof Dog}\`;
+  return { Dog, label };
+}
+function anon(n: number) { return class { v = n; }; }
+function named() { const Point = class { x = 1; }; return Point; }
+function inner() { return class Inner { }; }
+export function names(): string {
+  const k = kennel('!');
+  const A = anon(1);
+  const P = named();
+  const I = inner();
+  const D = k.Dog;
+  return \`\${k.label} \${k.Dog.name} \${D.name}|\${A.name}|\${typeof A} \${P.name} \${I.name} \${new A().v} \${new D('rex').speak()}\`;
+}
+`, ['loops', 'assigned', 'names']);
 });

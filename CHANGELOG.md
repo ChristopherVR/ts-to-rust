@@ -5,6 +5,17 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
+  narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
+  arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend
+  `WeakMap` and `WeakSet`. A class extending an instantiation of a generic class whose base is
+  generic too (`class Words extends Counter<string>`) runs the inherited constructors with the
+  right type arguments.
+- Classes in functions can use variables written only before they are declared, including a
+  `for` loop's own variable (each iteration keeps its value) and a `let` without an initializer;
+  a changing `let` without an initializer whose type includes `undefined` is shared through a
+  cell. `C.name` and `typeof C` of local class values work, and `return { Item }` of a class
+  declared in the function no longer fails.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.

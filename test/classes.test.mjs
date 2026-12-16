@@ -595,10 +595,10 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const counter = 'class Counter { items: number[] = []; count = 0; add(n: number): void { this.items.push(n); } }\n';
   for (const [source, message] of [
-    ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { const C = class { x(): number { return j; } }; t += new C().x(); } return t; }', /class expressions are unsupported/u],
+    ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { const C = class { x(): number { return j; } }; j++; t += new C().x(); } return t; }', /class expressions are unsupported/u],
     ['class B { x = 2; }\nfunction dec(t: typeof A, c: ClassDecoratorContext) { return B; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /a class decorator replacing the class is unsupported/u],
     ['function make() { return class { x = 1; }; }\nclass A extends make() {}\nexport function f(): number { return new A().x; }', /extends must name a class declared in the compiled modules/u],
-    ['class Bag extends WeakSet<object> {}\nexport function f(): number { return 1; }', /subclassing the built-in WeakSet is unsupported/u],
+    ['class Bag extends Uint8Array {}\nexport function f(): number { return 1; }', /subclassing the built-in Uint8Array is unsupported/u],
     ['class D { [key: string]: number; }\nexport function f(): number { return 1; }', /only numeric index signatures are supported on classes/u],
     ['class D { [i: number]: number; }\nexport function f(): number { return 1; }', /an index signature type must include undefined/u],
     ['class E { ["x"] = 1; }\nexport function f(): number { return new E().x; }', /computed member names are unsupported/u],

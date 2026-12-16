@@ -9,9 +9,9 @@
 //   - `new C(a)` becomes `new C(env, a)`;
 //   - `x instanceof C` becomes `x instanceof C && C.envOf(x) === env`: true only for objects
 //     made by the same run of the declaration (or a subclass of that class), as in JavaScript.
-// The variables a class uses must keep their value once it is declared (they are not assigned
-// again or changed in place), and hold primitives or objects of classes, which the environment
-// shares. Without static fields, captures or `instanceof`, a class only moves.
+// The variables a class uses hold primitives or objects of classes, which the environment
+// shares. One written only before the declaration runs is copied into the environment; one that
+// changes later is held in a cell that the function, its closures and the classes share. Without static fields, captures or `instanceof`, a class only moves.
 import ts from 'typescript';
 import { blank, emitNode } from './source-edits.mjs';
 import { written } from './decorators.mjs';
@@ -58,7 +58,9 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       const classSymbol = ts.isClassExpression(node) ? node.name ? checker.getSymbolAtLocation(node.name) : node.symbol : undefined;
       const symbol = returned ? classSymbol : checker.getSymbolAtLocation(binding);
       hoisted.set(node, { node, binding, statement, symbol, classSymbol, captures: [], uses: new Set(), instanceofs: [], returned,
-        values: new Set(returned ? [node] : []), valueNews: new Set(), valueTests: new Set() });
+        values: new Set(returned ? [node] : []), valueNews: new Set(), valueTests: new Set(), nameReads: new Set(), typeofs: new Set(),
+        // The class's `name`: fixed by its declaration, the same for every run of it.
+        className: node.name?.text ?? (returned ? '' : binding.text) });
     }
     if (!hoisted.size) continue;
     // Variables the classes use that change after they are declared: each is held in a cell (an
@@ -245,7 +247,8 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     const outside = (node, visit = outside) => {
       const declared = cells.size && ts.isVariableStatement(node) && [...cells.values()].find(cell => cell.statement === node);
       if (declared) {
-        return `const ${declared.name} = new ${declared.className}(${emitNode(declared.declaration.initializer, visit)});`;
+        const initial = declared.declaration.initializer ? emitNode(declared.declaration.initializer, visit) : 'undefined';
+        return `const ${declared.name} = new ${declared.className}(${initial});`;
       }
       const cellUpdated = cellUpdate(node, child => emitNode(child, visit), target => cellOf(target)?.name);
       if (cellUpdated) return cellUpdated;
@@ -256,6 +259,8 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         }
         return ts.isShorthandPropertyAssignment(node.parent) ? `${node.text}: ${cell.name}.value` : `${cell.name}.value`;
       }
+      const described = lowered.find(item => item.nameReads.has(node) || item.typeofs.has(node));
+      if (described) return described.typeofs.has(node) ? "'function'" : JSON.stringify(described.className);
       const updated = visit === outside && inheritedUpdate(node, visit);
       if (updated) return updated;
       const owner = staticOwner(node);
@@ -263,7 +268,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       if (ts.isIdentifier(node)) {
         const parent = node.parent;
         if (ts.isPropertyAccessExpression(parent) && parent.name === node) return undefined;
-        const other = itemOf(checker.getSymbolAtLocation(node));
+        const other = itemOf(valueSymbol(node));
         if (other?.values.has(node)) return ts.isShorthandPropertyAssignment(parent) ? `${node.text}: ${other.envVar}` : other.envVar;
         return other?.name;
       }
@@ -306,6 +311,12 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       }
       ts.forEachChild(node, visit);
     })(file);
+
+    // The symbol of the value `node` names (in `{ Item }`, the variable's, not the property's).
+    function valueSymbol(node) {
+      return ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+    }
 
     function isStaticMember(member) {
       return member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
@@ -863,7 +874,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       let misuse;
       (function visit(node) {
         if (misuse || node === item.statement) return;
-        if (ts.isIdentifier(node) && itemOf(checker.getSymbolAtLocation(node)) === item) {
+        if (ts.isIdentifier(node) && itemOf(valueSymbol(node)) === item) {
           const parent = node.parent;
           const constructed = ts.isNewExpression(parent) && parent.expression === node;
           const extended = ts.isExpressionWithTypeArguments(parent) && ts.isHeritageClause(parent.parent);
@@ -871,7 +882,8 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
             && parent.parent.expression === parent;
           const tested = ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === K.InstanceOfKeyword;
           if (tested) item.instanceofs.push(parent);
-          if (!isTypePosition(node) && !constructed && !extended && !staticCall && !tested && !staticOwner(parent)) {
+          const described = describes(item, node);
+          if (!isTypePosition(node) && !constructed && !extended && !staticCall && !tested && !staticOwner(parent) && !described) {
             // The class as a value: its environment, which stands for the class each run makes.
             if (passedOn(node) && !ts.findAncestor(node.parent, ancestor => ancestor === item.node)) item.values.add(node);
             else misuse = node;
@@ -898,6 +910,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         if (ts.isExpressionWithTypeArguments(parent) && ts.isHeritageClause(parent.parent)) {
           fail(site, 'extends must name a class declared in the compiled modules (a class in a function used as a value is unsupported)');
         }
+        if (describes(item, outer)) continue;
         if (ts.isNewExpression(parent) && parent.expression === outer) item.valueNews.add(parent);
         else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InstanceOfKeyword && parent.right === outer) {
           if (!stable(parent.left) || !stable(site)) fail(parent, 'instanceof of a class in a function used as a value needs a variable, `this` or a property of them on both sides');
@@ -912,6 +925,23 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       return undefined;
     }
 
+    // `C.name` and `typeof C` of a class value held by a variable, `this` or a property of them:
+    // the declaration's name and 'function', for every class the declaration makes.
+    function describes(item, node) {
+      const parent = node.parent;
+      if (!stable(node)) return false;
+      if (ts.isTypeOfExpression(parent)) {
+        item.typeofs.add(parent);
+        return true;
+      }
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === node && parent.name.text === 'name'
+          && !written(parent) && !item.node.members.some(member => isStaticMember(member) && member.name?.text === 'name')) {
+        item.nameReads.add(parent);
+        return true;
+      }
+      return false;
+    }
+
     // Why the class cannot hold `symbol` (declared in an enclosing function) in its environment.
     function captureProblem(symbol, declaration, item) {
       const name = symbol.name;
@@ -922,15 +952,37 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         return `it uses ${name}, declared after the class`;
       }
       const scope = scopeOf(declaration);
+      const list = declaration.parent;
+      // Where the variable lives: a binding of a `for (let ...)` head or a `for...of` and
+      // `for...in` with let or const is made again for each iteration.
+      const lexical = ts.isVariableDeclarationList(list) && list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const);
+      const binding = ts.isParameter(declaration) ? declaration.parent
+        : lexical && ts.isVariableStatement(list.parent) ? list.parent.parent
+          : lexical && (ts.isForStatement(list.parent) || ts.isForOfStatement(list.parent) || ts.isForInStatement(list.parent)) ? list.parent
+            : scope;
+      const iteration = node => ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node)
+        || ts.isWhileStatement(node) || ts.isDoStatement(node);
+      const classStart = item.statement.getStart(file);
+      const inClassRun = node => node.getStart(file) <= classStart && node.end >= item.statement.end;
+      // A write that runs only before the declaration does: before it in the function's own
+      // code (not in a closure, which may run later), and not in a loop that also runs the
+      // declaration again within the variable's binding. For a loop's own binding, the update
+      // in its head changes the next iteration's copy, not the one the class keeps.
+      const before = node => node.end <= classStart && scopeOf(item.statement) === scope
+        && ts.findAncestor(node.parent, ancestor => ancestor !== node && ts.isFunctionLike(ancestor)) === scope
+        && !ts.findAncestor(node.parent, ancestor => ancestor === binding ? 'quit' : iteration(ancestor) && inClassRun(ancestor));
       let changed = false;
       (function visit(node) {
         if (changed) return;
-        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node))) changed = true;
+        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node)) && !before(node)) changed = true;
         ts.forEachChild(node, visit);
       })(scope);
-      const list = declaration.parent;
       const owner = ts.isParameter(declaration) ? declaration.parent : undefined;
-      const cellable = ts.isVariableDeclaration(declaration) ? Boolean(declaration.initializer) && ts.isVariableDeclarationList(list)
+      // A `let` without an initializer starts as undefined, which its type must hold.
+      const startsUndefined = !declaration.initializer && ts.isVariableDeclaration(declaration)
+        && (checker.getTypeOfSymbolAtLocation(symbol, declaration).isUnion() ? checker.getTypeOfSymbolAtLocation(symbol, declaration).types : [checker.getTypeOfSymbolAtLocation(symbol, declaration)])
+          .some(t => t.flags & ts.TypeFlags.Undefined);
+      const cellable = ts.isVariableDeclaration(declaration) ? (Boolean(declaration.initializer) || startsUndefined) && ts.isVariableDeclarationList(list)
           && list.flags & ts.NodeFlags.Let && list.declarations.length === 1 && ts.isVariableStatement(list.parent)
           && (ts.isBlock(list.parent.parent) || ts.isCaseClause(list.parent.parent) || ts.isDefaultClause(list.parent.parent))
         : !declaration.dotDotDotToken && owner?.body && ts.isBlock(owner.body);

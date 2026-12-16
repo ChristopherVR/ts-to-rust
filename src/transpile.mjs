@@ -16763,7 +16763,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isIdentifier(target) && builtin(target)) {
       if (target.text !== 'Error') {
-        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map and Set can be extended)`);
+        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map, Set, WeakMap and WeakSet can be extended)`);
       }
       info.base = errorClass();
       return;
@@ -16780,6 +16780,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(heritage, 'extends must name a class declared in the compiled modules (mixins, class expressions and other values are unsupported)');
     }
     info.base = base;
+    // A class extending an instance of a generic class runs the base's constructor and
+    // inherited members under the base's substitution.
+    if (!info.template && !info.generic && base.subst?.size && !info.subst) info.subst = base.subst;
   }
 
   // `class List extends Array<T>`: an object (with identity, like other class instances) holding
