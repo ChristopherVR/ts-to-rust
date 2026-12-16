@@ -852,3 +852,46 @@ export function typedSortThrow(): string {
 test('sort, reverse and copyWithin on shared typed arrays match JavaScript', async t => {
   await compareStrings(t, SHARED_TYPED_METHODS, ['typedSortAndReverse', 'typedCopyWithinAndChain', 'typedSortThrow']);
 });
+
+// `for...of` over a shared array whose body changes arrays of its kind reads the array live,
+// as JavaScript's array iterator does: the current length and element at each step.
+const LIVE = `
+function record(log: number[], x: number): void { log.push(x); }
+interface P { x: number; y: number }
+export function grows(): string {
+  const a = [1, 2, 3];
+  const b = a;
+  b.push(4);
+  const out: number[] = [];
+  for (const x of a) { if (x < 3) record(b, x + 10); out.push(x * 2); if (x === 11) a.shift(); }
+  return out.join(',') + ' ' + a.join(',') + String(a === b);
+}
+export function shrinks(): string {
+  const a = [5, 6, 7, 8, 9];
+  const b = a;
+  const seen: number[] = [];
+  for (let x of a) { x += 1; seen.push(x); b.splice(0, 1); a[0] = a[0]! * 10; }
+  return seen.join(',') + ' ' + a.join(',');
+}
+export function labelled(): string {
+  const a = [1, 2, 3, 4];
+  const alias = a;
+  alias.push(5);
+  const ps: P[] = [{ x: 1, y: 2 }, { x: 3, y: 1 }];
+  const qs = ps;
+  const log: string[] = [];
+  outer: for (const { x, y } of ps) {
+    for (const z of a) {
+      if (z === x + 2) continue outer;
+      if (z > 4) break outer;
+      log.push(x + '/' + z);
+    }
+    if (x < 4) qs.push({ x: x + y, y });
+  }
+  return log.join(',') + ' ' + ps.map((p) => p.x + ':' + p.y).join(',');
+}
+`;
+
+test('for...of over a shared array the loop changes reads it live', async t => {
+  await compareStrings(t, LIVE, ['grows', 'shrinks', 'labelled']);
+});

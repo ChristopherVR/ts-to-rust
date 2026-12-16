@@ -53,7 +53,7 @@ function describe(n: number): string {
 
 ## Built-in RangeErrors
 
-A `RangeError` from a built-in operation (such as `repeat` with a negative count) panics, unless the module has a `try` statement. In a module with a `try` statement, built-in RangeErrors are errors instead of panics, so they can be caught:
+A `RangeError` from a built-in operation (such as `repeat` with a negative count) panics, unless the program has a `try` statement or async code (an async function, a promise executor or a callback run from a job). In such a program, built-in RangeErrors are errors instead of panics, so a `catch`, a rejection handler (`.catch`, `.then(_, onRejected)`, `Promise.allSettled`) or the event loop's report of an uncaught error observes them as in Node:
 
 - `repeat` with a negative or infinite count or a result longer than JavaScript strings can be;
 - `padStart`/`padEnd` beyond that length (a literal count or length proved to be in range stays infallible);

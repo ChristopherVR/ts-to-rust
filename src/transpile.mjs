@@ -4579,6 +4579,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const confined = confinedHandle(node);
     if (confined) confinedStaleCheck(node, confined);
     else staleCheck(node, info.items);
+    let read = node;
+    while (ts.isParenthesizedExpression(read.parent) || ts.isNonNullExpression(read.parent)) read = read.parent;
+    if (liveLoops.has(read.parent) && read.parent.expression === read) liveLoops.set(read.parent, value);
     return consumeShared(value, info);
   }
 
@@ -15913,6 +15916,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const body = [...unpacked,
           ...lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true)];
         generators.checkSuspendedLoop(node, input.ir);
+        const live = liveLoops.get(node);
+        if (live) {
+          // `for (const x of shared)` whose body may change the array: each step compares the
+          // index with the current length and reads the current element, as JavaScript's array
+          // iterator does, from the handle evaluated once before the loop.
+          const handle = '__tsr_live' + forOfEntries++;
+          const counter = '__tsr_index' + forOfEntries++;
+          const items = { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: handle }, field: 'items' } };
+          const index = { kind: 'variable', name: counter };
+          return [
+            { kind: 'let', name: handle, type: live.type, mutable: false, value: live.ir },
+            { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
+            { kind: 'while', test: { kind: 'binary', op: '<', left: index, right: { kind: 'arraylength', input: items } }, body: [
+              { kind: 'let', name: local.name, type: element, mutable, value: { kind: 'unwrap', value: { kind: 'arrayat', input: items, index } } },
+              { kind: 'assign', name: counter, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } },
+              ...body,
+            ] },
+          ];
+        }
+        if (liveLoops.has(node)) {
+          fail(node.expression, 'reading a shared collection copies it, but the surrounding statement may change it in place while the copy '
+            + 'is in use; read it in a separate statement, or copy it explicitly');
+        }
         return [{ kind: 'forof', name: local.name, mutable, input: input.ir, body }];
       } finally {
         if (iterated) iterating.delete(iterated);
@@ -19321,6 +19347,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const filteredEffects = effectsOf(filtered);
       if (!filteredEffects.has(effectKey(member)) && !filteredEffects.has(ALL_FIELDS)) return;
     }
+    if ((effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) && member.class?.sharedCollection
+        && ts.isForOfStatement(parent) && parent.expression === read && !parent.awaitModifier && elementOf(member.type)) {
+      // The loop reads the array live instead of a copy (see liveLoops).
+      liveLoops.set(parent, undefined);
+      return;
+    }
     if ((effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) && member.class?.sharedCollection) {
       fail(node, 'reading a shared collection copies it, but the surrounding statement may change it in place while the copy '
         + 'is in use; read it in a separate statement, or copy it explicitly');
@@ -20310,6 +20342,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const escapingChecks = [];
   const usedData = new Set();
   const iterating = new Set();
+  // `for...of` loops over a shared array whose body may change it: the loop reads the array's
+  // current length and element at each step, as JavaScript's array iterator does (the handle
+  // it iterates, once its read is lowered; see readShared).
+  const liveLoops = new Map();
   // Bindings of a Map's or Set's keys and values while it is iterated (borrowed in Rust).
   const loopBorrowed = new Set();
   // `const view = items` locals: other names of a collection local.

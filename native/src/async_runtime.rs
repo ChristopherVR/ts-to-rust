@@ -42,6 +42,8 @@ pub mod __tsr_async {
         Method(F),
     }
 
+    // @object-cycles
+
     /// A rejected promise, checked for a handler once the microtask queue is empty.
     trait Tracked: Send + Sync {
         fn unhandled(&self) -> Option<Error>;
@@ -477,10 +479,38 @@ pub mod __tsr_async {
         then_init: Option<ThenInit<T>>,
         /// Called at once when the promise settles (see `Promise::observe`).
         observers: Vec<Reaction<T>>,
+        /// Passes the handles a fulfilled value holds to the cycle collector (set when a traced
+        /// value holding the promise is traced; see `Promise::trace`).
+        hook: Hook<T>,
+    }
+
+    /// How a promise's value is traced: nothing unless the program has objects on reference
+    /// cycles, which replaces this with a function of the collector's `Tracer`.
+    type Hook<T> = ::core::marker::PhantomData<fn(&T)>;
+
+    /// A promise's state, and what the cycle collector keeps about it (see
+    /// `__tsr_object::Erased`): a promise reached from a traced value is a node of the graph
+    /// the collector scans, so a cycle through its fulfilled value is reclaimed.
+    struct Shared<T> {
+        inner: Mutex<Inner<T>>,
+        /// Whether the promise is in a candidate buffer.
+        buffered: AtomicBool,
+        /// Its number plus one in the running collection, 0 outside one.
+        mark: ::core::sync::atomic::AtomicU32,
+        /// Buffers the promise as a candidate when a handle to it is dropped while others
+        /// remain; set once the promise has been traced.
+        rebuffer: ::std::sync::OnceLock<fn(&Arc<Shared<T>>)>,
+    }
+
+    impl<T> ::core::ops::Deref for Shared<T> {
+        type Target = Mutex<Inner<T>>;
+        fn deref(&self) -> &Mutex<Inner<T>> {
+            &self.inner
+        }
     }
 
     /// A JavaScript promise: pending, fulfilled or rejected, with its reactions.
-    pub struct Promise<T>(Arc<Mutex<Inner<T>>>);
+    pub struct Promise<T>(Arc<Shared<T>>);
 
     impl<T> Clone for Promise<T> {
         fn clone(&self) -> Self {
@@ -500,7 +530,7 @@ pub mod __tsr_async {
         }
     }
 
-    impl<T: Clone + Send + 'static> Tracked for Mutex<Inner<T>> {
+    impl<T: Clone + Send + 'static> Tracked for Shared<T> {
         fn unhandled(&self) -> Option<Error> {
             let inner = lock(self);
             match &inner.state {
@@ -512,14 +542,20 @@ pub mod __tsr_async {
 
     impl<T: Clone + Send + 'static> Promise<T> {
         fn with_state(state: State<T>, resolved: bool, direct: bool) -> Self {
-            Self(Arc::new(Mutex::new(Inner {
-                state,
-                handled: false,
-                resolved,
-                direct,
-                then_init: None,
-                observers: Vec::new(),
-            })))
+            Self(Arc::new(Shared {
+                inner: Mutex::new(Inner {
+                    state,
+                    handled: false,
+                    resolved,
+                    direct,
+                    then_init: None,
+                    observers: Vec::new(),
+                    hook: Default::default(),
+                }),
+                buffered: AtomicBool::new(false),
+                mark: ::core::sync::atomic::AtomicU32::new(0),
+                rebuffer: ::std::sync::OnceLock::new(),
+            }))
         }
 
         /// A pending promise, settled by `resolve_value`, `resolve_promise` or `reject` (the

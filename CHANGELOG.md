@@ -3,6 +3,17 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## Unreleased
+
+- Reference cycles through promises' fulfilled values (a cache of promises whose values point
+  back to their owner, a promise of the object holding it) are reclaimed by the cycle collector,
+  which now traces promises held by traced values.
+- `for...of` over a shared array whose body changes arrays of its kind reads the array live, as
+  JavaScript's array iterator does, instead of failing at conversion.
+- Built-in RangeErrors are catchable errors in programs with async code (rejections that
+  `.catch`, `.then` and `Promise.allSettled` observe), not only in programs with a `try`
+  statement.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly

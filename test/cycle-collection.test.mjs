@@ -257,3 +257,105 @@ test('reference cycles between objects are reclaimed without changing results', 
   run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);
   assert.deepEqual(run(executable, []).split(/\r?\n/u), expected);
 });
+
+// Cycles through promises' fulfilled values: a cache of promises whose values point back to
+// their owner, a promise of the owner itself, and an async function's result. A promise kept
+// from outside keeps its cycle alive and usable.
+const PROMISE_SOURCE = `
+class Loader {
+  cache = new Map<string, Promise<Doc>>();
+  ready: Promise<Loader> | undefined;
+  constructor(readonly id: number) {}
+}
+class Doc { constructor(readonly loader: Loader, readonly name: string) {} }
+export function promises(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const loader = new Loader(i);
+    loader.cache.set('a', Promise.resolve(new Doc(loader, 'a')));
+    loader.ready = Promise.resolve(loader);
+    total += loader.cache.size;
+  }
+  return total;
+}
+async function load(loader: Loader, name: string): Promise<Doc> { return new Doc(loader, name); }
+export async function loads(n: number): Promise<number> {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const loader = new Loader(i);
+    const p = load(loader, 'bb');
+    loader.cache.set('b', p);
+    total += (await p).name.length;
+  }
+  return total;
+}
+class Keeper { static held: Promise<Loader> | undefined; static doc: Promise<Doc> | undefined; }
+export function keep(): void {
+  const loader = new Loader(7);
+  const doc = Promise.resolve(new Doc(loader, 'kept'));
+  loader.cache.set('k', doc);
+  Keeper.doc = doc;
+  Keeper.held = Promise.resolve(new Loader(8));
+}
+export async function check(): Promise<string> {
+  const d = await Keeper.doc!;
+  const again = await d.loader.cache.get('k')!;
+  const other = await Keeper.held!;
+  return d.name + again.loader.id + other.id;
+}
+export function forget(): void { Keeper.doc = undefined; Keeper.held = undefined; }
+`;
+
+const PROMISE_MAIN = `
+#[allow(dead_code, unused_imports)]
+mod generated;
+use generated::__tsr_object::{collect, live_objects};
+
+fn main() {
+    collect();
+    let base = live_objects();
+    println!("{}", generated::promises(5000.0));
+    println!("{}", generated::loads(3000.0).unwrap());
+    collect();
+    assert_eq!(live_objects(), base, "every cycle through a promise is reclaimed");
+    generated::keep();
+    generated::promises(3000.0);
+    collect();
+    assert_eq!(live_objects(), base + 3, "cycles held through promises survive");
+    println!("{}", String::from_utf16(&generated::check().unwrap()).unwrap());
+    generated::forget();
+    collect();
+    assert_eq!(live_objects(), base, "released cycles are reclaimed");
+    println!("ok");
+}
+`;
+
+test('reference cycles through promises are reclaimed', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-promise-cycles-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 240_000, windowsHide: true });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return result.stdout.trim();
+  };
+  writeFileSync(join(root, 'tsconfig.json'), TSCONFIG);
+  writeFileSync(join(root, 'entry.ts'), PROMISE_SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const expected = [String(js.promises(5000)), String(await js.loads(3000))];
+  js.keep();
+  expected.push(await js.check(), 'ok');
+  const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+  frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    ...(emitter ? ['--emitter', emitter] : [])]);
+  const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
+  // The promise holding a value of the hierarchy is traced with its value.
+  assert.match(generated, /impl self::__tsr_object::Object for DocTsrObject \{\n {4}const CYCLIC: bool = true;/u);
+  assert.match(generated, /\.trace\(__tsr_tracer, \|__tsr_v1, __tsr_tracer\| \{/u);
+  writeFileSync(join(root, 'main.rs'), PROMISE_MAIN);
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);
+  assert.deepEqual(run(executable, []).split(/\r?\n/u), expected);
+});

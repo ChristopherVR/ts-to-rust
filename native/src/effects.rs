@@ -48,9 +48,10 @@ pub(crate) struct Fallible<'a> {
     pub closures: HashSet<usize>,
     /// `try` statements (by the address of their `Stmt::Try`) whose block can fail.
     pub tries: HashSet<usize>,
-    /// The module has a `try` statement: built-in operations that throw a `RangeError` in
-    /// JavaScript (such as `repeat` with a negative count) fail instead of panicking, so a
-    /// `catch` can observe them.
+    /// The module has a `try` statement or async code (async bodies, promise executors,
+    /// callbacks run from jobs): built-in operations that throw a `RangeError` in JavaScript
+    /// (such as `repeat` with a negative count) fail instead of panicking, so a `catch`, a
+    /// rejection handler or the event loop's report of an uncaught error can observe them.
     pub catches: bool,
 }
 
@@ -91,7 +92,8 @@ struct Effects<'a> {
     closures: Vec<(Option<&'a str>, &'a Expr)>,
     /// Built-in RangeErrors fail (the module catches errors).
     range_errors: bool,
-    /// The body has a `try` statement (also inside closures).
+    /// The body has a `try` statement, an async body, a promise executor or a callback run
+    /// from a job (also inside closures): errors can be observed.
     has_try: bool,
     /// `try` blocks in this body (not nested in closures).
     tries: Vec<TryBlock<'a>>,
@@ -691,6 +693,10 @@ impl<'a> Effects<'a> {
             | Expr::PromiseNew { .. }
             | Expr::Generator { .. } => {
                 self.throws = true;
+                // A failure of code that runs from a job is a rejection or an uncaught error,
+                // which other jobs, handlers and Node's report observe: built-in RangeErrors
+                // must fail there rather than panic.
+                self.has_try |= !matches!(expr, Expr::Generator { .. });
                 if let Expr::Generator {
                     bind: Some(bound), ..
                 } = expr

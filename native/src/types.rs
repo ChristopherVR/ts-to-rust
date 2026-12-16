@@ -356,9 +356,12 @@ impl Scalar {
             Def::Class(root) => TRACED.with(|traced| traced.borrow().roots.contains(&root)),
             Def::Record(name) => TRACED.with(|traced| traced.borrow().records.contains(&name)),
             Def::Func(..) => TRACED.with(|traced| traced.borrow().functions),
-            Def::Optional(inner) | Def::Array(inner) | Def::Dict(inner) | Def::Cell(inner) => {
-                inner.traced()
-            }
+            Def::Optional(inner)
+            | Def::Array(inner)
+            | Def::Dict(inner)
+            | Def::Cell(inner)
+            | Def::Promise(inner)
+            | Def::Resolver(inner) => inner.traced(),
             Def::Map(_, value) => value.traced(),
             Def::Union(members) => members.iter().any(|member| member.traced()),
             _ => false,

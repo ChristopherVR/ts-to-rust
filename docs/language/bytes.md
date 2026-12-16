@@ -124,7 +124,7 @@ Built-in `DataView` parameters are borrowed byte slices covering only the view's
 - Out-of-window reads return a typed error. A module with these reads uses a shared `ReadError` for propagated range and strict text decode errors.
 - `DataView` writes over borrowed bytes or a window and view identity are unsupported.
 
-In a module with a `try` statement, `DataView` range errors are catchable, with JavaScript's names and messages (see [Errors](errors.md#built-in-rangeerrors)).
+In a program with a `try` statement or async code, `DataView` range errors are catchable, with JavaScript's names and messages (see [Errors](errors.md#built-in-rangeerrors)).
 
 ## Text encoding
 
