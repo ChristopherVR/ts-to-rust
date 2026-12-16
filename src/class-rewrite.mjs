@@ -98,12 +98,16 @@ function receiverSource(spread, checker, fail) {
     if (!decl || !ts.isVariableDeclaration(decl) || !(decl.parent.flags & ts.NodeFlags.Const)
         || !decl.initializer || decl.type || decl.end > spread.pos) return;
     const block = decl.parent.parent.parent;
-    if (!ts.isBlock(block)) return;
+    if (!ts.isBlock(block) && !ts.isSourceFile(block)) return;
     literal = ts.skipParentheses(decl.initializer);
   }
+  // A call of a function returning a new literal: `{ ...make(1) }`.
+  const maker = ts.isCallExpression(name) ? returnedLiteral(name, checker) : undefined;
+  if (maker) literal = maker.literal;
   if (!ts.isObjectLiteralExpression(literal)) return;
   const accessors = literal.properties.some(p => ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p));
   if (!accessors && literal === name) return;
+  if (maker && accessors) fail(spread, 'spreading accessors from a call result is unsupported');
   const methods = [];
   const fields = new Map();
   const source = checker.getTypeAtLocation(literal);
@@ -136,15 +140,34 @@ function receiverSource(spread, checker, fail) {
     }
   }
   const shadowed = methods.length && literal !== name && shadowedName(methods, spread, checker);
+  if (shadowed && maker && checker.getSymbolAtLocation(shadowed)?.declarations?.some(decl => decl.pos >= maker.fn.pos && decl.end <= maker.fn.end)) {
+    fail(spread, `a method spread from a call result uses ${shadowed.text}, a name of the function that made it`);
+  }
   if (shadowed) fail(spread, `a spread method uses ${shadowed.text}, which a nearer declaration shadows at the spread`);
   if (!methods.length && !accessors) return;
-  return { literal, methods, name, fields };
+  return { literal, methods, name, fields, maker };
+}
+
+// The object literal a module function or const arrow returns as its only statement or concise
+// body, so each call makes a new object nothing else holds.
+function returnedLiteral(call, checker) {
+  if (!ts.isIdentifier(call.expression) || call.questionDotToken || call.typeArguments) return;
+  let fn = checker.getSymbolAtLocation(call.expression)?.valueDeclaration;
+  if (fn && ts.isVariableDeclaration(fn) && fn.parent.flags & ts.NodeFlags.Const && fn.initializer && !fn.type) {
+    fn = ts.skipParentheses(fn.initializer);
+  }
+  if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || !fn.body
+      || fn.asteriskToken || fn.typeParameters || fn.type || fn.modifiers?.some(mod => mod.kind === K.AsyncKeyword)) return;
+  const body = ts.isBlock(fn.body) ? fn.body.statements.length === 1 && ts.isReturnStatement(fn.body.statements[0])
+    && fn.body.statements[0].expression : fn.body;
+  const literal = body && ts.skipParentheses(body);
+  if (literal && ts.isObjectLiteralExpression(literal)) return { fn, literal };
 }
 
 // A thenable with state needs one shared receiver per evaluation. Put the
 // declaration in the enclosing block so local-class lowering handles captures.
 // Field initializers stay at the expression site, in source order.
-function receiverLiteral(node, checker, fresh, sources, asSource) {
+function receiverLiteral(node, checker, fresh, sources, asSource, fail) {
   const copied = new Set();
   const all = receiverProperties(node, checker).flatMap(prop => {
     const named = sources.get(prop);
@@ -168,21 +191,58 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
   // it from a local saved where the literal is evaluated. A literal with only
   // that arrow stays a plain function.
   const lexical = method && ts.isArrowFunction(method) && usesReceiver(method);
-  if (lexical && node.properties.length === 1 && !asSource) return;
+  // A literal initializing an instance field: a lexical this is the object being built.
+  let holder = node.parent;
+  while (ts.isParenthesizedExpression(holder)) holder = holder.parent;
+  const field = ts.isPropertyDeclaration(holder) && holder.initializer && ts.skipParentheses(holder.initializer) === node
+    && !holder.modifiers?.some(mod => mod.kind === K.StaticKeyword) && ts.isClassDeclaration(holder.parent)
+    && (ts.isIdentifier(holder.name) || ts.isPrivateIdentifier(holder.name)) ? holder : undefined;
+  if (lexical && node.properties.length === 1 && !asSource && !field) return;
   if (then && !asSource && !getter && node.properties.length === 1 && node.properties[0] === then && ts.isIdentifier(then.name) && !usesReceiver(method)
       && !method.modifiers?.some(mod => mod.kind === K.AsyncKeyword)) return;
   const type = checker.getTypeAtLocation(node);
   const awaited = checker.getAwaitedType(type);
   if (!asSource && (!awaited || awaited === type)) return;
   let statement = node;
-  while (!ts.isBlock(statement.parent)) {
+  let inField = false;
+  while (!ts.isBlock(statement.parent) && !ts.isSourceFile(statement.parent)) {
     // A concise arrow body becomes a block declaring the class and returning
     // the expression, which still evaluates once per call.
     if (ts.isArrowFunction(statement.parent) && statement.parent.body === statement) break;
-    if (ts.isSourceFile(statement.parent) || ts.isFunctionLike(statement.parent)) return;
+    if (ts.isFunctionLike(statement.parent)) return;
     statement = statement.parent;
+    if (ts.isPropertyDeclaration(statement)) inField = true;
   }
-  const concise = ts.isBlock(statement.parent) ? undefined : statement;
+  // A module-level literal declares its class at module level. Its lexical this is undefined.
+  if (ts.isSourceFile(statement.parent) && lexical && !field) return;
+  // The class keeps a field holding the object, which its constructor sets once every field
+  // exists (a field initializer cannot pass this on). The then function runs in a later job.
+  let backReference;
+  if (lexical) {
+    if (!field) {
+      if (inField) return;
+    } else {
+      const owner = field.parent;
+      const constructor = owner.members.find(member => ts.isConstructorDeclaration(member) && member.body);
+      const derived = owner.heritageClauses?.some(clause => clause.token === K.ExtendsKeyword);
+      const early = constructor && (function returns(child) {
+        return ts.isReturnStatement(child) || !ts.isFunctionLike(child) && !ts.isClassLike(child) && ts.forEachChild(child, returns);
+      })(constructor.body);
+      if (owner.typeParameters?.length || early || !constructor && derived) return;
+      const name = field.name.getText();
+      (function direct(child) {
+        if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression) && child.expression.name.text === 'then') {
+          const target = ts.skipParentheses(child.expression.expression);
+          if (ts.isPropertyAccessExpression(target) && target.expression.kind === K.ThisKeyword && target.name.getText() === name) {
+            fail(child, 'a thenable field initializer using this cannot be called directly in its class');
+          }
+        }
+        ts.forEachChild(child, direct);
+      })(owner);
+      backReference = { owner, constructor, name };
+    }
+  }
+  const concise = ts.isBlock(statement.parent) || ts.isSourceFile(statement.parent) ? undefined : statement;
   let outer, outerType;
   const fields = new Map();
   const spreadTypes = new Map();
@@ -191,6 +251,14 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
   const args = [];
   const methods = [];
   const render = t => checker.typeToString(t, statement, ts.TypeFormatFlags.NoTruncation);
+  // A method naming the const the literal initializes means the receiver itself: alias it to
+  // this, so the class captures nothing declared after it. Copies keep the original binding.
+  const declaration = ts.isVariableDeclaration(holder) && holder.initializer && ts.skipParentheses(holder.initializer) === node
+    && ts.isIdentifier(holder.name) && holder.parent.flags & ts.NodeFlags.Const ? holder : undefined;
+  const self = declaration && checker.getSymbolAtLocation(declaration.name);
+  const selfAlias = body => self && (function refers(child) {
+    return ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === self || ts.forEachChild(child, refers);
+  })(body) ? ` const ${declaration.name.text} = this;` : '';
   function argument(text, annotation) {
     const name = fresh('thenInput');
     params.push(`${name}: ${annotation}`);
@@ -205,8 +273,11 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
         // reading the first getter. A named source already has its receiver.
         let receiver = named.name.getText();
         const inline = named.literal === named.name;
-        if (inline) {
-          const source = receiverLiteral(named.literal, checker, fresh, sources, true);
+        if (named.maker) {
+          // The new object's fields are read once in the constructor, in property order.
+          receiver = argument(receiver, `ReturnType<typeof ${named.name.expression.text}>`);
+        } else if (inline) {
+          const source = receiverLiteral(named.literal, checker, fresh, sources, true, fail);
           if (!source) return;
           snapshots.push(source.declaration);
           const snapshot = fresh('ThenSpread');
@@ -221,7 +292,7 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
         }
         for (const [key, field] of named.fields) {
           const read = `${receiver}.${key}`;
-          const value = field.setterOnly ? 'undefined' : inline ? read : argument(read, render(checker.getBaseTypeOfLiteralType(field.type)));
+          const value = field.setterOnly ? 'undefined' : inline || named.maker ? read : argument(read, render(checker.getBaseTypeOfLiteralType(field.type)));
           spreadTypes.set(key, field.setterOnly ? 'undefined' : render(field.type));
           if (key !== 'then' || !then) fields.set(key, value);
         }
@@ -262,8 +333,14 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
     if (!copied.has(prop) && ts.isComputedPropertyName(prop.name) && !ts.isStringLiteralLike(prop.name.expression)) {
       argument(prop.name.expression.getText(), 'string');
     }
-    const namedMethod = () => prop.getText().slice(0, prop.name.getStart() - prop.getStart())
-      + key + prop.getText().slice(prop.name.end - prop.getStart());
+    const namedMethod = () => {
+      const text = prop.getText();
+      const head = text.slice(0, prop.name.getStart() - prop.getStart()) + key;
+      const alias = !copied.has(prop) && prop.body && selfAlias(prop.body);
+      if (!alias) return head + text.slice(prop.name.end - prop.getStart());
+      const open = prop.body.getStart() - prop.getStart() + 1;
+      return head + text.slice(prop.name.end - prop.getStart(), open) + alias + text.slice(open);
+    };
     if (prop === then) {
       if (getter || ts.isMethodDeclaration(prop)) methods.push(namedMethod());
       else {
@@ -272,6 +349,7 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
         let text = method.body.getText();
         if (lexical) {
           outer = fresh('outerThis');
+          const replacement = backReference ? `this.#${outer}!` : outer;
           const start = method.body.getStart();
           const uses = [];
           (function scan(child) {
@@ -284,9 +362,10 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
               if (!ts.isClassLike(child)) ts.forEachChild(child, scan);
             }
           })(method.body);
-          for (const at of uses.reverse()) text = text.slice(0, at) + outer + text.slice(at + 4);
+          for (const at of uses.reverse()) text = text.slice(0, at) + replacement + text.slice(at + 4);
         }
-        const body = ts.isBlock(method.body) ? text : `{ return ${text}; }`;
+        const alias = selfAlias(method.body);
+        const body = ts.isBlock(method.body) ? `{${alias}${text.slice(1)}` : `{${alias} return ${text}; }`;
         methods.push(`${prefix}then(${method.parameters.map(p => p.getText()).join(', ')})${result} ${body}`);
       }
       continue;
@@ -305,6 +384,11 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
     fields.set(key, argument(value.getText(), render(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(value)))));
   }
   const declarations = [], assignments = [];
+  // A private field keeps the object out of the receiver's own enumerable properties.
+  if (backReference) {
+    declarations.push(`#${outer}: ${outerType} | undefined = undefined;`);
+    methods.push(`${outer}(value: ${outerType}): void { this.#${outer} = value; }`);
+  }
   for (const [key, value] of fields) {
     const field = type.getProperty(key);
     const annotation = field ? render(checker.getTypeOfSymbolAtLocation(field, node)) : spreadTypes.get(key);
@@ -315,8 +399,113 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
   const name = fresh('ThenReceiver');
   const start = statement.getStart();
   const constructor = `constructor(${params.join(', ')}) { ${assignments.join(' ')} }`;
-  return { name, start, concise, declaration: `${outer ? `const ${outer}: ${outerType} = this;\n` : ''}${snapshots.join('\n')}class ${name} { ${declarations.join(' ')} ${constructor} ${methods.join('\n')} }\n`,
+  let extra;
+  if (backReference) {
+    const { owner, constructor, name: key } = backReference;
+    const set = `this.${key}.${outer}(this);`;
+    extra = constructor ? { at: constructor.body.end - 1, text: ` ${set} ` }
+      : { at: owner.members.pos, text: ` constructor() { ${set} }` };
+  }
+  return { name, start, concise, extra, moduleLevel: ts.isSourceFile(statement.parent), declaration: `${outer && !backReference ? `const ${outer}: ${outerType} = this;\n` : ''}${snapshots.join('\n')}class ${name} { ${declarations.join(' ')} ${constructor} ${methods.join('\n')} }\n`,
     expression: `new ${name}(${args.join(', ')})` };
+}
+
+// The method a promise-forwarding class `then` becomes (see `forwardingThen`). The compiler
+// finds it by this name (src/transpile.mjs, thenBinding).
+export const THEN_PROMISE = '__tsr_thenPromise';
+
+// A query builder's generic `then<R1, R2>(onfulfilled?, onrejected?)` whose body ends by
+// forwarding both parameters to a promise: `{ ...; return promise.then(onfulfilled, onrejected); }`.
+// Returns the promise expression's access, or undefined. The parameters may only appear there.
+function forwardingThen(member, checker, program) {
+  if (!ts.isMethodDeclaration(member) || member.name?.getText() !== 'then' || !member.typeParameters?.length
+      || !member.body || member.asteriskToken || member.modifiers?.some(mod => mod.kind === K.StaticKeyword
+        || mod.kind === K.AsyncKeyword || mod.kind === K.AbstractKeyword)
+      || !member.parameters.length || member.parameters.length > 2
+      || member.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken)) return;
+  const last = member.body.statements.at(-1);
+  const call = last && ts.isReturnStatement(last) && last.expression && ts.skipParentheses(last.expression);
+  if (!call || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression) || call.questionDotToken
+      || call.expression.questionDotToken || call.expression.name.text !== 'then') return;
+  const symbol = checker.getTypeAtLocation(call.expression.expression).getSymbol();
+  if (symbol?.name !== 'Promise' || !symbol.declarations?.length
+      || !symbol.declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return;
+  const params = member.parameters.map(param => checker.getSymbolAtLocation(param.name));
+  if (call.arguments.length !== params.length || call.arguments.some((arg, i) =>
+    !ts.isIdentifier(arg) || checker.getSymbolAtLocation(arg) !== params[i])) return;
+  // No other use of the parameters, no earlier return and no arguments object.
+  let plain = true;
+  (function scan(node, inFunction, inPlainFunction) {
+    if (!plain || call.arguments.includes(node)) return;
+    if (ts.isIdentifier(node) && (params.includes(checker.getSymbolAtLocation(node)) || node.text === 'arguments' && !inPlainFunction)) plain = false;
+    if (ts.isReturnStatement(node) && node !== last && !inFunction) plain = false;
+    ts.forEachChild(node, child => scan(child, inFunction || ts.isFunctionLike(child),
+      inPlainFunction || ts.isFunctionLike(child) && !ts.isArrowFunction(child)));
+  })(member.body, false, false);
+  return plain ? call.expression : undefined;
+}
+
+// A call `receiver.then(a, b)` on such a class runs the body up to the promise and forwards the
+// callbacks: `receiver.__tsr_thenPromise().then(a, b)`. Evaluating the body before the arguments
+// is unobservable only for arguments without effects.
+const effectFree = arg => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg) || ts.isIdentifier(arg)
+  || arg.kind === K.NullKeyword || ts.isParenthesizedExpression(arg) && effectFree(arg.expression);
+
+function forwardingThens(program, files, checker, edits, fail) {
+  const classes = new Map();
+  for (const file of files) {
+    (function visit(node) {
+      if (ts.isClassLike(node)) {
+        const then = node.members.find(member => member.name?.getText() === 'then');
+        const access = then && !node.members.some(member => member.name?.getText() === THEN_PROMISE) && forwardingThen(then, checker, program);
+        if (access) {
+          if (!ts.isSourceFile(node.parent)) fail(then, 'a promise-forwarding then method must belong to a module-level class');
+          classes.set(checker.getTypeAtLocation(node).getSymbol(), { then, access });
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  if (!classes.size) return false;
+  const forwarding = type => {
+    for (let base = type; base; base = checker.getBaseTypes(base)[0]) {
+      const info = classes.get(base.getSymbol());
+      if (info) return info;
+      if (!(base.flags & ts.TypeFlags.Object) || !(base.objectFlags & ts.ObjectFlags.ClassOrInterface)) return;
+    }
+  };
+  for (const file of files) {
+    (function visit(node) {
+      // A subclass replacing then would need its own forwarding body.
+      if (ts.isClassLike(node) && !classes.has(checker.getTypeAtLocation(node).getSymbol())
+          && node.members.some(member => member.name?.getText() === 'then')) {
+        const base = checker.getBaseTypes(checker.getTypeAtLocation(node))[0];
+        if (base && forwarding(base)) fail(node, 'a subclass cannot override a promise-forwarding then method');
+      }
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'then'
+          && !node.questionDotToken && !node.expression.questionDotToken && node.expression.expression.kind !== K.SuperKeyword) {
+        const receiver = checker.getTypeAtLocation(node.expression.expression);
+        let type = checker.getNonNullableType(receiver);
+        if (type.isTypeParameter()) type = checker.getBaseConstraintOfType(type) ?? type;
+        const info = !type.isUnion() && forwarding(checker.getApparentType(type));
+        if (info) {
+          if (!node.arguments.every(effectFree)) fail(node, 'a promise-forwarding then call needs function, name or null arguments');
+          if (receiver.isUnion()) fail(node.expression.expression, 'narrow the receiver of a promise-forwarding then call first');
+          const at = node.expression.expression.end;
+          edits.get(file).push({ start: at, end: at, text: `.${THEN_PROMISE}()` });
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  for (const { then, access } of classes.values()) {
+    const file = then.getSourceFile();
+    const at = then.getStart();
+    // The method returns the promise the body forwards to; TypeScript infers its type.
+    edits.get(file).push({ start: at, end: at,
+      text: `${THEN_PROMISE}() ${file.text.slice(then.body.getStart(), access.expression.end)}; }\n  `, order: -1 });
+  }
+  return true;
 }
 
 export function rewriteClasses(program, entry, host, fail, originals, instanceHooks = new Map()) {
@@ -355,7 +544,8 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     })(file);
   }
   const builtins = [...files].some(file => hasBuiltinSubclasses(file.text));
-  if (!found.decorators && !found.mixins && !receivers.size && !builtins) return undefined;
+  const thens = [...files].some(file => /\bthen\b/u.test(file.text));
+  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -384,7 +574,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   const wrapped = new Set();
   for (const literal of receivers) {
     if (ts.findAncestor(literal.parent, parent => replaced.has(parent))) continue;
-    const result = receiverLiteral(literal, checker, fresh, spreadSources, methodSources.has(literal));
+    const result = receiverLiteral(literal, checker, fresh, spreadSources, methodSources.has(literal), fail);
     if (!result) continue;
     const list = edits.get(literal.getSourceFile());
     if (result.concise && !wrapped.has(result.concise)) {
@@ -394,11 +584,20 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
       list.push({ start: result.concise.end, end: result.concise.end, text: '; }', order: 1 });
     }
     list.push({ start: result.start, end: result.start, text: result.declaration });
+    if (result.extra) list.push({ start: result.extra.at, end: result.extra.at, text: result.extra.text });
     list.push({ start: literal.getStart(), end: literal.end, text: result.expression });
     replaced.add(literal);
+    if (result.moduleLevel && originals && originals.get(literal.getSourceFile().fileName) !== literal.getSourceFile().text) {
+      fail(literal, 'a module-level stateful thenable literal is unsupported in a module the compiler also rewrites another way');
+    }
   }
-  if (replaced.size) {
-    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+  if (replaced.size || thens && forwardingThens(program, files, checker, edits, fail)) {
+    // These rewrites are plain TypeScript with the same behavior. The modules loading at
+    // compile time run them too, so a module-level receiver is made as a class instance.
+    const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
+    for (const [file, list] of edits) {
+      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+    }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
   }

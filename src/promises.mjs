@@ -745,6 +745,22 @@ export function createPromiseLowering(ctx) {
     const name = ctx.receiverName();
     const job = { kind: 'promisenew', type, thenable: defer };
     const args = [{ kind: 'variable', name }];
+    if (binding.promise) {
+      // `then(resolve, reject)` runs the body up to its promise and forwards both resolving
+      // functions to that promise's then, in this job: one reaction later the value settles.
+      const forwarded = promisedOf(binding.promise.result);
+      if (!forwarded || isThenable(checker.getAwaitedType(source))) fail(node, 'unsupported promise-forwarding then result');
+      job.resolve = name + '_resolve';
+      job.reject = name + '_reject';
+      const value = name + '_value', reason = name + '_reason';
+      const settle = (target, reject, settled) => ({ kind: 'detached', params: [{ name: reject ? reason : value, type: reject ? 'error' : forwarded }],
+        result: 'void', body: [{ kind: 'expr', value: { kind: 'settle', name: target, reject, value: settled } }] });
+      job.body = [{ kind: 'expr', value: { kind: 'promisethen', type: 'promise<void>',
+        input: { kind: 'call', name: binding.promise.name, args },
+        fulfilled: settle(job.resolve, false, ctx.coerce({ type: forwarded, ir: { kind: 'variable', name: value } }, inner, node)),
+        rejected: settle(job.reject, true, { kind: 'caughterror', name: reason }) } }];
+      return { type, ir: { kind: 'bind', name, value: receiver, then: job } };
+    }
     if (binding.optionalLookup) {
       // A non-callable then fulfills with the receiver itself. Keep the
       // original handle even if a later read would produce a function.
@@ -1279,14 +1295,20 @@ export function createPromiseLowering(ctx) {
     return isNextTick(callee) || isGlobalCall(call, 'queueMicrotask')
       || ts.isIdentifier(callee) && TIMERS.has(callee.text) && scheduler(callee)
       || ts.isPropertyAccessExpression(callee) && ['then', 'catch', 'finally'].includes(callee.name.text)
-        && isPromiseType(ctx.typeAt(callee.expression));
+        // Class declarations scan parameters before typeAt exists. Only the symbol matters.
+        && isPromiseType(checker.getNonNullableType(checker.getTypeAtLocation(callee.expression)));
   }
 
   // Both explicit await and an async generator's implicit awaits read then
   // immediately and queue its invocation before suspending the body.
+  // Await results of a new promise made by assimilating a thenable.
+  const assimilated = new WeakSet();
   function awaitOperand(node, locals, expected) {
     const adopted = assimilate(node, locals, false, expected);
-    if (adopted) return adopted;
+    if (adopted) {
+      assimilated.add(adopted);
+      return adopted;
+    }
     if (!isThenable(ctx.typeAt(node))) return ctx.expression(node, locals);
     // Package thenables are already assimilated by the interop boundary.
     let value;
@@ -1310,7 +1332,8 @@ export function createPromiseLowering(ctx) {
       const settled = settleUnion(value, node, true);
       if (settled) return settled;
       const inner = promisedOf(value.type);
-      const fresh = !(ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand));
+      const fresh = assimilated.has(value)
+        || !(ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand));
       if (inner) return { type: inner, ir: { kind: 'await', value: value.ir, fresh } };
       return { type: value.type, ir: { kind: 'await', value: ctx.owned(value, node.expression).ir ?? value.ir, fresh: true } };
     }
