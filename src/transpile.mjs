@@ -13726,6 +13726,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A label computed at run time makes a host decoder value (src/host.mjs).
     if (label !== undefined && !ts.isStringLiteralLike(label)) return undefined;
     const resolved = label === undefined ? { utf: 'utf-8' } : host.literalEncoding(label, label.text);
+    // GBK and gb18030 decoders are run-time values (src/host.mjs).
+    if (resolved.legacy) return undefined;
     const encoding = resolved.utf ? decoderLabels.get(resolved.utf) : 'single';
     const options = argument(args[1]);
     let keepBom = false;

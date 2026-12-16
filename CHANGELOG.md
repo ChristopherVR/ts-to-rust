@@ -24,6 +24,14 @@ release workflow uses it as the GitHub release notes.
   `rand_core`.
 - `crypto.getRandomValues` of a float array throws Node.js's `TypeMismatchError`.
 - `structuredClone(value, options)` with options that transfer nothing.
+Host APIs:
+
+- `node:crypto`: `createHash`, `createHmac` (MD5, SHA-1, SHA-2, SHA-3 and RIPEMD-160, with
+  OpenSSL's aliases), `hash`, `randomBytes`, `randomUUID` and `timingSafeEqual`.
+- `node:zlib`: `inflateSync`, `inflateRawSync`, `gunzipSync`, `unzipSync` (with Node.js's error
+  messages for damaged input) and `crc32`.
+- `TextDecoder` for GBK and gb18030 (encoding_rs; Node.js's ICU decodes them alike).
+- `signal.onabort` handlers on an `AbortSignal`.
 
 ## 0.1.0
 

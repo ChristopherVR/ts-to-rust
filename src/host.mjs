@@ -60,6 +60,9 @@ const HOST_TYPES = new Map([
   ['FormData', { type: 'host<formdata>', members: { append: 'function', delete: 'function', get: 'function',
     getAll: 'function', has: 'function', set: 'function', keys: 'function', values: 'function',
     entries: 'function', forEach: 'function' } }],
+  // node:crypto's hash objects (src/host-node.d.ts or `@types/node`).
+  ['Hash', { type: 'host<hash>', members: { update: 'function', digest: 'function', copy: 'function' } }],
+  ['Hmac', { type: 'host<hash>', members: { update: 'function', digest: 'function' } }],
   ['Stats', { type: 'host<stats>', members: { isFile: 'function', isDirectory: 'function',
     isSymbolicLink: 'function', size: 'number', mtimeMs: 'number', atimeMs: 'number',
     ctimeMs: 'number', birthtimeMs: 'number' } }],
@@ -96,7 +99,7 @@ const HOST_GLOBALS = new Map([
 const FETCH_INTERFACES = new Set(['Response', 'Request', 'Headers', 'FormData', 'ReadableStream', 'ReadableStreamDefaultReader']);
 // Interfaces Node.js's declarations (`@types/node`, undici's types) declare beside the DOM's.
 const NODE_DECLARED = new Set(['Blob', 'Response', 'Headers', 'FormData', 'Request', 'RequestInit', 'ReadableStream',
-  'ReadableStreamDefaultReader', 'Stats']);
+  'ReadableStreamDefaultReader', 'Stats', 'Hash', 'Hmac']);
 // `process.versions` of the Node.js release the host layer is verified against.
 const NODE_VERSIONS = Object.freeze({ node: '24.14.1', acorn: '8.15.0', ada: '3.4.2', amaro: '1.1.7', ares: '1.34.6',
   brotli: '1.2.0', cldr: '48.0', icu: '78.2', llhttp: '9.3.0', merve: '1.0.0', modules: '137', napi: '10', nbytes: '0.1.1',
@@ -131,7 +134,29 @@ const FLOAT_TYPED = new Map([['Float16Array', 'typed<f16>'], ['Float32Array', 't
 // program without `@types/node` (they declare only the supported functions).
 const PATH_MODULES = new Set(['node:path', 'path', 'node:path/posix', 'path/posix', 'node:path/win32', 'path/win32']);
 const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', 'node:url', 'url',
-  'node:os', 'os', 'buffer', 'node:buffer', ...PATH_MODULES]);
+  'node:os', 'os', 'buffer', 'node:buffer', 'node:crypto', 'crypto', 'node:zlib', 'zlib', ...PATH_MODULES]);
+// The decompressions of node:zlib, by the mode the runtime (native/src/host/zlib.rs) takes.
+const ZLIB_DECOMPRESSIONS = new Map([['inflateSync', 0], ['inflateRawSync', 1], ['gunzipSync', 2], ['unzipSync', 3]]);
+// The digests of node:crypto, by the index the runtime (native/src/host/node_crypto.rs) takes,
+// and the names OpenSSL (so Node.js) knows each by, matched without regard to case.
+const NODE_DIGESTS = [
+  ['md5', 'rsa-md5', 'md5withrsaencryption', 'ssl3-md5'],
+  ['sha1', 'sha-1', 'rsa-sha1', 'sha1withrsaencryption', 'ssl3-sha1', 'rsa-sha1-2'],
+  ['sha224', 'sha-224', 'rsa-sha224', 'sha224withrsaencryption'],
+  ['sha256', 'sha-256', 'rsa-sha256', 'sha256withrsaencryption'],
+  ['sha384', 'sha-384', 'rsa-sha384', 'sha384withrsaencryption'],
+  ['sha512', 'sha-512', 'rsa-sha512', 'sha512withrsaencryption'],
+  ['sha512-224', 'sha-512/224', 'rsa-sha512/224', 'sha512-224withrsaencryption'],
+  ['sha512-256', 'sha-512/256', 'rsa-sha512/256', 'sha512-256withrsaencryption'],
+  ['sha3-224', 'rsa-sha3-224', 'id-rsassa-pkcs1-v1_5-with-sha3-224'],
+  ['sha3-256', 'rsa-sha3-256', 'id-rsassa-pkcs1-v1_5-with-sha3-256'],
+  ['sha3-384', 'rsa-sha3-384', 'id-rsassa-pkcs1-v1_5-with-sha3-384'],
+  ['sha3-512', 'rsa-sha3-512', 'id-rsassa-pkcs1-v1_5-with-sha3-512'],
+  ['ripemd160', 'ripemd', 'rmd160', 'rsa-ripemd160', 'ripemd160withrsa'],
+];
+// The Buffer encodings node:crypto's strings may be in (`update(text, encoding)`, `digest(encoding)`).
+const CRYPTO_ENCODINGS = new Set(['hex', 'base64', 'base64url', 'latin1', 'binary', 'utf8', 'utf-8', 'ascii',
+  'utf16le', 'utf-16le', 'ucs2', 'ucs-2']);
 // The functions and constants of `node:path` the layer provides.
 const PATH_FUNCTIONS = new Set(['join', 'resolve', 'normalize', 'isAbsolute', 'relative', 'dirname', 'basename', 'extname',
   'parse', 'format', 'toNamespacedPath']);
@@ -185,6 +210,8 @@ export const isNodeDeclarationFile = file => normalized(file.fileName) === norma
 const isOwnDeclarationFile = file => normalized(file.fileName) === normalized(URL_DECLARATIONS);
 // undici's declarations, which `@types/node` declares fetch's classes with.
 const isUndiciDeclarationFile = file => normalized(file.fileName).includes('/node_modules/undici-types/');
+// The multi-byte encodings whose decoding matches Node.js's (the others are ICU's own).
+const LEGACY_ENCODINGS = new Set(['gbk', 'gb18030']);
 const TEXT_ENCODINGS = new Map([['utf8', false], ['utf-8', false], ['latin1', true]]);
 
 export function createHost(ctx) {
@@ -205,7 +232,9 @@ export function createHost(ctx) {
       && symbol.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()) || isNodeDeclarationFile(decl.getSourceFile()));
   // The host interface a checked type is (by its standard library declaration), if any.
   function hostInterface(type) {
-    const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
+    // `@types/node` names `Buffer<ArrayBuffer>` by an alias (`NonSharedBuffer`).
+    const alias = type?.aliasSymbol?.name === 'NonSharedBuffer' ? undefined : type?.aliasSymbol;
+    const symbol = alias ?? type?.getSymbol?.() ?? type?.symbol;
     if (NODE_DECLARED.has(symbol?.name) && symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile())
         || isNodeDeclarationFile(decl.getSourceFile()) || isUndiciDeclarationFile(decl.getSourceFile()))) return symbol.name;
     if (symbol?.name === 'Buffer' && symbol.declarations?.every(decl => isNodeDeclarationFile(decl.getSourceFile()))) return 'Buffer';
@@ -816,6 +845,9 @@ export function createHost(ctx) {
     if (!encoding || encoding === 'replacement') fail(node, `TextDecoder: the "${label}" encoding is not supported (a RangeError)`);
     const index = ENCODINGS.indexOf(encoding);
     if (index >= FIRST_SINGLE_BYTE) return { single: index, name: encoding };
+    // GBK and gb18030 decode as WHATWG specifies (encoding_rs), which Node.js's ICU matches; a
+    // decoder for one is a run-time value (see `newDecoder`).
+    if (LEGACY_ENCODINGS.has(encoding)) return { legacy: encoding };
     if (!encoding.startsWith('utf-')) fail(node, `TextDecoder: the ${encoding} encoding is not supported by the host layer`);
     return { utf: encoding };
   }
@@ -833,7 +865,7 @@ export function createHost(ctx) {
     if (args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'TextDecoder takes a label and options');
     const given = args[0] && !(ts.isIdentifier(strip(args[0])) && strip(args[0]).text === 'undefined') ? strip(args[0]) : undefined;
     // A literal label Node.js rejects, or that names an encoding the layer lacks, fails here.
-    if (given && ts.isStringLiteralLike(given)) literalEncoding(given, given.text);
+    const legacy = given && ts.isStringLiteralLike(given) ? literalEncoding(given, given.text).legacy : given && legacyLabelType(given);
     const label = given ? lower(given, locals, 'text', 'the TextDecoder label') : { kind: 'textliteral', units: Array.from('utf-8', char => char.charCodeAt(0)) };
     const flags = { fatal: { kind: 'literal', type: 'bool', value: 'false' }, ignoreBOM: { kind: 'literal', type: 'bool', value: 'false' } };
     if (args[1]) {
@@ -841,7 +873,15 @@ export function createHost(ctx) {
       if (!properties) fail(args[1], 'TextDecoder options must be an object literal');
       for (const [key, value] of properties) flags[key] = lower(value, locals, 'bool', `the ${key} option`);
     }
-    return host('textDecoder', [label, flags.fatal, flags.ignoreBOM], 'host<textdecoder>');
+    return host(legacy ? 'textDecoderLegacy' : 'textDecoder', [label, flags.fatal, flags.ignoreBOM], 'host<textdecoder>');
+  }
+
+  // Whether a label computed at run time can name GBK or gb18030 by its checked type (a union
+  // of literals): such a decoder embeds their decoder, which a label of type `string` does not.
+  function legacyLabelType(node) {
+    const type = checker.getTypeAtLocation(node);
+    return (type.isUnion?.() ? type.types : [type])
+      .some(part => part.isStringLiteral?.() && LEGACY_ENCODINGS.has(encodingOfLabel(part.value)));
   }
 
   function omittedDecoderArgument(arg) {
@@ -1083,6 +1123,14 @@ export function createHost(ctx) {
       if (set) return set;
     }
     const owner = interfaceAt(node.left.expression);
+    if (dot && owner === 'AbortSignal' && node.left.name.text === 'onabort') {
+      // Node.js registers the handler as a listener when it is first set, and keeps that place.
+      if (node.operatorToken.kind !== K.EqualsToken) fail(node, 'only = assigns signal.onabort');
+      const signal = lower(node.left.expression, locals, 'host<abortsignal>', 'the signal');
+      const right = strip(node.right);
+      const handler = right.kind === K.NullKeyword ? { kind: 'undefined', type: 'optional<func<void>>' } : { kind: 'some', value: abortListener(right, locals) };
+      return [{ kind: 'expr', value: host('abort.setHandler', [signal, handler], 'void').ir }];
+    }
     if (owner !== 'URL' && owner !== 'URLSearchParams') return undefined;
     const key = dot ? node.left.name : strip(node.left.argumentExpression);
     if (!dot && !ts.isStringLiteralLike(key)) fail(key, 'URL assignment needs a literal component');
@@ -1112,11 +1160,131 @@ export function createHost(ctx) {
     fail(node, `unsupported assignment to URL.${name}`);
   }
 
+  // The index of a literal digest name (NODE_DIGESTS).
+  function digestAlgorithm(node, what) {
+    const name = node && strip(node);
+    if (!name || !ts.isStringLiteralLike(name)) fail(node ?? what, `${what} takes a literal algorithm name`);
+    const index = NODE_DIGESTS.findIndex(names => names.includes(name.text.toLowerCase()));
+    if (index < 0) fail(name, `${what}: the ${name.text} digest is not supported by the host layer`);
+    return bits(index);
+  }
+
+  // A literal Buffer encoding of node:crypto.
+  function cryptoEncoding(node, what) {
+    const name = strip(node);
+    if (!ts.isStringLiteralLike(name) || !CRYPTO_ENCODINGS.has(name.text)) {
+      fail(node, `${what} must be a literal encoding (${[...CRYPTO_ENCODINGS].join(', ')})`);
+    }
+    return textLiteral(name.text);
+  }
+
+  // Data to hash: bytes, or a string as UTF-8.
+  function hashData(node, locals, what) {
+    const value = ctx.expression(strip(node), locals);
+    if (value.type === 'text') return ctx.coerce(host('nodeCrypto.utf8', [value.ir], 'typed<u8>'), 'bytes', node);
+    return lower(node, locals, 'bytes', what);
+  }
+
+  // `inflateSync(data)`, the other decompressions and `crc32` of node:zlib.
+  function zlibCall(node, name, locals) {
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    const data = arg => {
+      const value = ctx.expression(strip(arg), locals);
+      if (value.type === 'text') return ctx.coerce(host('zlib.utf8', [value.ir], 'typed<u8>'), 'bytes', arg);
+      return lower(arg, locals, 'bytes', 'the data');
+    };
+    if (ZLIB_DECOMPRESSIONS.has(name)) {
+      if (args.length !== 1) fail(node, `${name} takes the data (options are unsupported)`);
+      return host('zlib.decompress', [bits(ZLIB_DECOMPRESSIONS.get(name)), data(args[0])], 'host<buffer>');
+    }
+    if (name === 'crc32') {
+      if (args.length !== 1 && args.length !== 2) fail(node, 'crc32 takes data and an optional starting value');
+      const value = args[1] ? lower(args[1], locals, 'f64', 'the starting value') : bits(0);
+      return host('zlib.crc32', [data(args[0]), value], 'f64');
+    }
+    if (/^(deflate|deflateRaw|gzip|brotliCompress|zstdCompress)(Sync)?$|^create(Deflate|DeflateRaw|Gzip|BrotliCompress)$/u.test(name)) {
+      fail(node, `${name} of node:zlib is not supported: Node.js's compressed bytes come from its own zlib build and cannot be reproduced`);
+    }
+    fail(node, `${name} of node:zlib is not supported by the host layer`);
+  }
+
+  // `createHash(...)` and the other functions of node:crypto.
+  function cryptoModuleCall(node, name, locals) {
+    const args = node.arguments;
+    const expect = (count, usage) => {
+      if (!count.includes(args.length)) fail(node, `${name} takes ${usage}`);
+    };
+    switch (name) {
+      case 'createHash':
+        expect([1], 'a literal algorithm name (options are unsupported)');
+        return host('nodeCrypto.createHash', [digestAlgorithm(args[0], 'createHash')], 'host<hash>');
+      case 'createHmac': {
+        expect([2], 'a literal algorithm name and a key (options are unsupported)');
+        const algorithm = digestAlgorithm(args[0], 'createHmac');
+        const key = ctx.expression(strip(args[1]), locals);
+        if (key.type === 'text') return host('nodeCrypto.createHmacText', [algorithm, key.ir], 'host<hash>');
+        return host('nodeCrypto.createHmac', [algorithm, lower(args[1], locals, 'bytes', 'the HMAC key')], 'host<hash>');
+      }
+      case 'hash': {
+        expect([2, 3], 'a literal algorithm name, data and an optional literal output encoding');
+        const algorithm = digestAlgorithm(args[0], 'hash');
+        const data = hashData(args[1], locals, 'the data');
+        const output = args[2] && strip(args[2]);
+        if (output && ts.isStringLiteralLike(output) && output.text === 'buffer') {
+          return host('nodeCrypto.hashBytes', [algorithm, data], 'host<buffer>');
+        }
+        const encoding = output ? cryptoEncoding(output, 'the output encoding') : textLiteral('hex');
+        return host('nodeCrypto.hashText', [algorithm, data, encoding], 'text');
+      }
+      case 'randomBytes':
+        expect([1], 'a size (the callback form is unsupported)');
+        return host('nodeCrypto.randomBytes', [lower(args[0], locals, 'f64', 'the size')], 'host<buffer>');
+      case 'randomUUID':
+        expect([0], 'no arguments (options are unsupported)');
+        return host('nodeCrypto.randomUUID', [], 'text');
+      case 'timingSafeEqual':
+        expect([2], 'two Uint8Arrays');
+        return host('nodeCrypto.timingSafeEqual', [lower(args[0], locals, 'bytes', 'the first input'),
+          lower(args[1], locals, 'bytes', 'the second input')], 'bool');
+      default:
+        fail(node, `${name} of node:crypto is not supported by the host layer`);
+    }
+  }
+
+  // `hash.update(data)`, `hash.digest(encoding?)` and `hash.copy()`.
+  function hashCall(node, owner, method, receiver, locals) {
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    if (method === 'update') {
+      if (args.length !== 1 && args.length !== 2) fail(node, `${owner}.update takes data and an optional encoding`);
+      const data = ctx.expression(strip(args[0]), locals);
+      if (data.type === 'text') {
+        const encoding = args[1] ? cryptoEncoding(args[1], 'the input encoding') : textLiteral('utf8');
+        return host('nodeCrypto.updateText', [receiver, data.ir, encoding], 'host<hash>');
+      }
+      if (args.length === 2) fail(args[1], 'an input encoding applies only to string data');
+      return host('nodeCrypto.update', [receiver, lower(args[0], locals, 'bytes', 'the data')], 'host<hash>');
+    }
+    if (method === 'digest') {
+      if (args.length > 1) fail(node, `${owner}.digest takes an optional encoding`);
+      if (!args.length) return host('nodeCrypto.digest', [receiver], 'host<buffer>');
+      return host('nodeCrypto.digestText', [receiver, cryptoEncoding(args[0], 'the digest encoding')], 'text');
+    }
+    if (method === 'copy' && owner === 'Hash') {
+      if (args.length) fail(node, 'Hash.copy takes no arguments (options are unsupported)');
+      return host('nodeCrypto.copy', [receiver], 'host<hash>');
+    }
+    fail(node, `${owner}.${method} is not supported by the host layer`);
+  }
+
   // `readFileSync(...)` and the other functions of `node:fs` and `node:fs/promises`.
   function nodeCall(node, { module, name }, locals) {
     const args = node.arguments;
     if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
     if (module === 'url') return urlModuleCall(node, name, locals);
+    if (module === 'crypto') return cryptoModuleCall(node, name, locals);
+    if (module === 'zlib') return zlibCall(node, name, locals);
     const promised = module === 'fs/promises';
     if (module === 'os') {
       if (args.length) fail(node, `os.${name} takes no arguments`);
@@ -2533,6 +2701,9 @@ export function createHost(ctx) {
     if (owner === 'URL' || owner === 'URLSearchParams') {
       const receiver = lower(target.expression, locals, owner === 'URL' ? 'host<url>' : 'host<urlsearchparams>', `the ${owner}`);
       return urlCall(node, owner, method, receiver, locals);
+    }
+    if (owner === 'Hash' || owner === 'Hmac') {
+      return hashCall(node, owner, method, lower(target.expression, locals, 'host<hash>', `the ${owner}`), locals);
     }
     if (owner === 'TextDecoder') {
       // A decoder the front end configures at compile time decodes there (see transpile.mjs).

@@ -139,6 +139,8 @@ interface NodeProcess {
   getBuiltinModule(id: 'node:path/win32' | 'path/win32'): typeof import('node:path').win32;
   getBuiltinModule(id: 'node:url' | 'url'): typeof import('node:url');
   getBuiltinModule(id: 'node:os' | 'os'): typeof import('node:os');
+  getBuiltinModule(id: 'node:crypto' | 'crypto'): typeof import('node:crypto');
+  getBuiltinModule(id: 'node:zlib' | 'zlib'): typeof import('node:zlib');
   getBuiltinModule(id: string): unknown;
   /** Runs the callback when the current job ends, before promise jobs (see docs/language/async.md). */
   nextTick<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, ...args: Args): void;
@@ -417,6 +419,50 @@ declare module 'node:os' {
 
 declare module 'os' {
   export * from 'node:os';
+}
+
+declare module 'node:crypto' {
+  type BinaryLike = string | Uint8Array | DataView;
+  type BinaryToTextEncoding = 'base64' | 'base64url' | 'hex' | 'binary';
+  type Encoding = BinaryToTextEncoding | 'utf8' | 'utf-8' | 'utf16le' | 'utf-16le' | 'latin1' | 'ascii' | 'ucs2' | 'ucs-2';
+  export interface Hash {
+    update(data: BinaryLike): Hash;
+    update(data: string, inputEncoding: Encoding): Hash;
+    digest(): Buffer;
+    digest(encoding: Encoding): string;
+    copy(): Hash;
+  }
+  export interface Hmac {
+    update(data: BinaryLike): Hmac;
+    update(data: string, inputEncoding: Encoding): Hmac;
+    digest(): Buffer;
+    digest(encoding: Encoding): string;
+  }
+  export function createHash(algorithm: string): Hash;
+  export function createHmac(algorithm: string, key: BinaryLike): Hmac;
+  export function hash(algorithm: string, data: BinaryLike, outputEncoding?: BinaryToTextEncoding): string;
+  export function hash(algorithm: string, data: BinaryLike, outputEncoding: 'buffer'): Buffer;
+  export function randomBytes(size: number): Buffer;
+  export function randomBytes(size: number, callback: (error: Error | null, buffer: Buffer) => void): void;
+  export function randomUUID(): `${string}-${string}-${string}-${string}-${string}`;
+  export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean;
+}
+
+declare module 'crypto' {
+  export * from 'node:crypto';
+}
+
+declare module 'node:zlib' {
+  type InputType = string | Uint8Array | DataView;
+  export function inflateSync(buffer: InputType): Buffer;
+  export function inflateRawSync(buffer: InputType): Buffer;
+  export function gunzipSync(buffer: InputType): Buffer;
+  export function unzipSync(buffer: InputType): Buffer;
+  export function crc32(data: string | Uint8Array, value?: number): number;
+}
+
+declare module 'zlib' {
+  export * from 'node:zlib';
 }
 
 interface ImportMeta {

@@ -3,10 +3,12 @@
 ///
 /// Labels resolve as Node.js resolves them (WHATWG's table, matched exactly or after
 /// lowercasing and trimming ASCII whitespace). UTF-8 and UTF-16 decode as WHATWG specifies, the
-/// single-byte encodings by WHATWG's index tables (which Node.js uses too). The multi-byte
-/// encodings Node.js decodes with ICU (Shift_JIS, GBK, Big5, ...) are not provided: a decoder
-/// for one panics rather than decoding differently. The tables below are generated from
-/// Node.js's own (`test/host-platform.test.mjs` checks them). Std only.
+/// single-byte encodings by WHATWG's index tables (which Node.js uses too). GBK and gb18030
+/// decode with `encoding_rs` (WHATWG's decoder, whose output Node.js's ICU matches) in a decoder
+/// made from a literal label (the `host_legacy_text` fragment). The other multi-byte encodings
+/// Node.js decodes with ICU (Shift_JIS, Big5, ...) are not provided: a decoder for one panics
+/// rather than decoding differently. The tables below are generated from Node.js's own
+/// (`test/host-platform.test.mjs` checks them). Std only, but for that fragment.
 pub mod __tsr_host_encoding {
     #![allow(dead_code)]
 
@@ -21,7 +23,13 @@ pub mod __tsr_host_encoding {
         fatal: bool,
         ignore_bom: bool,
         stream: ::std::sync::Arc<::std::sync::Mutex<Stream>>,
+        /// How a GBK or gb18030 decoder decodes (from the `host_legacy_text` fragment).
+        legacy: Option<LegacyChunk>,
     }
+
+    /// Decodes a chunk with a multi-byte legacy encoding: the decoder, its stream state, the
+    /// bytes and whether more follow.
+    type LegacyChunk = fn(&TextDecoder, &mut Stream, &[u8], bool) -> Result<Vec<u16>, Error>;
 
     /// At most three trailing bytes: a UTF-8 prefix or a UTF-16 high surrogate
     /// followed by a partial code unit. Aliases share the same pending input.
@@ -29,6 +37,8 @@ pub mod __tsr_host_encoding {
     struct Stream {
         pending: Vec<u8>,
         started: bool,
+        /// A legacy decoder's own state.
+        legacy: Option<::std::boxed::Box<dyn ::std::any::Any + Send>>,
     }
 
     impl PartialEq for TextDecoder {
@@ -65,6 +75,15 @@ pub mod __tsr_host_encoding {
         fatal: bool,
         ignore_bom: bool,
     ) -> Result<TextDecoder, Error> {
+        make_decoder(label, fatal, ignore_bom, None)
+    }
+
+    fn make_decoder(
+        label: &[u16],
+        fatal: bool,
+        ignore_bom: bool,
+        legacy: Option<LegacyChunk>,
+    ) -> Result<TextDecoder, Error> {
         let Some(encoding) = lookup(label) else {
             let mut message = units("The \"");
             message.extend_from_slice(label);
@@ -78,7 +97,9 @@ pub mod __tsr_host_encoding {
                 units("The \"replacement\" encoding is not supported"),
             ));
         }
-        if usize::from(encoding) < FIRST_SINGLE_BYTE && !name.starts_with("utf-") {
+        let legacy = legacy.filter(|_| name == "gbk" || name == "gb18030");
+        if usize::from(encoding) < FIRST_SINGLE_BYTE && !name.starts_with("utf-") && legacy.is_none()
+        {
             ::std::panic!("TextDecoder: the {name} encoding is not supported by compiled code");
         }
         if fatal {
@@ -89,6 +110,7 @@ pub mod __tsr_host_encoding {
             fatal,
             ignore_bom,
             stream: ::std::sync::Arc::default(),
+            legacy,
         })
     }
 
@@ -159,6 +181,9 @@ pub mod __tsr_host_encoding {
             .stream
             .lock()
             .unwrap_or_else(::std::sync::PoisonError::into_inner);
+        if let Some(legacy) = decoder.legacy {
+            return legacy(&decoder, &mut state, bytes, stream);
+        }
         let joined;
         let continued = !state.pending.is_empty();
         let bytes = if continued {
@@ -309,6 +334,155 @@ pub mod __tsr_host_encoding {
         }
         Ok(out)
     }
+
+    // @helper host_legacy_text
+    /// `new TextDecoder(label, { fatal, ignoreBOM })` with a literal label naming GBK or
+    /// gb18030.
+    pub fn text_decoder_legacy(
+        label: &[u16],
+        fatal: bool,
+        ignore_bom: bool,
+    ) -> Result<TextDecoder, Error> {
+        make_decoder(label, fatal, ignore_bom, Some(gb18030_chunk))
+    }
+
+    /// A gb18030 stream: `encoding_rs`'s decoder, and the bytes of the unfinished sequence
+    /// (first, second and third byte, 0 when absent) as WHATWG's decoder holds them.
+    struct Gb18030 {
+        decoder: ::encoding_rs::Decoder,
+        held: [u8; 3],
+    }
+
+    impl Gb18030 {
+        fn new() -> Self {
+            Gb18030 {
+                decoder: ::encoding_rs::GB18030.new_decoder_without_bom_handling(),
+                held: [0; 3],
+            }
+        }
+    }
+
+    /// What one byte does to an unfinished gb18030 sequence.
+    #[derive(PartialEq)]
+    enum Step {
+        Pending,
+        Finished,
+        Malformed,
+    }
+
+    /// WHATWG's gb18030 decoder, but for the code points: how `byte` advances the sequence.
+    fn gb18030_step(held: &mut [u8; 3], byte: u8) -> Step {
+        let lead = (0x81..=0xFE).contains(&byte);
+        let digit = byte.is_ascii_digit();
+        let [first, second, third] = *held;
+        if third != 0 {
+            if digit {
+                *held = [0; 3];
+                return Step::Finished;
+            }
+            // The second byte is reprocessed (ASCII), then the third, a lead, then this byte.
+            *held = [third, 0, 0];
+            gb18030_step(held, byte);
+            return Step::Malformed;
+        }
+        if second != 0 {
+            if lead {
+                held[2] = byte;
+                return Step::Pending;
+            }
+            *held = [0; 3];
+            return Step::Malformed;
+        }
+        if first != 0 {
+            if digit {
+                held[1] = byte;
+                return Step::Pending;
+            }
+            *held = [0; 3];
+            return Step::Finished;
+        }
+        if lead {
+            held[0] = byte;
+            return Step::Pending;
+        }
+        Step::Finished
+    }
+
+    fn gb18030_chunk(
+        decoder: &TextDecoder,
+        state: &mut Stream,
+        bytes: &[u8],
+        stream: bool,
+    ) -> Result<Vec<u16>, Error> {
+        let name = NAMES[usize::from(decoder.encoding)];
+        let gb = state
+            .legacy
+            .get_or_insert_with(|| ::std::boxed::Box::new(Gb18030::new()))
+            .downcast_mut::<Gb18030>()
+            .expect("a gb18030 stream");
+        // Node.js's ICU mishandles a malformed four-byte sequence whose first two or three
+        // bytes came in an earlier chunk (it throws or drops bytes even when not fatal), so
+        // compiled code does not guess.
+        let continued = gb.held[1] != 0;
+        let mut held = gb.held;
+        for (at, &byte) in bytes.iter().enumerate() {
+            let step = gb18030_step(&mut held, byte);
+            if continued && at < 2 && step != Step::Pending {
+                if step == Step::Malformed && !decoder.fatal {
+                    ::std::panic!(
+                        "TextDecoder: a malformed {name} sequence split across streamed chunks is not supported by compiled code"
+                    );
+                }
+                break;
+            }
+        }
+        let last = !stream;
+        let mut out = Vec::new();
+        let mut input = bytes;
+        let mut failed = false;
+        loop {
+            let room = gb
+                .decoder
+                .max_utf16_buffer_length(input.len())
+                .expect("a chunk that fits in memory");
+            let start = out.len();
+            out.resize(start + room, 0);
+            if decoder.fatal {
+                let (result, read, written) = gb
+                    .decoder
+                    .decode_to_utf16_without_replacement(input, &mut out[start..], last);
+                out.truncate(start + written);
+                input = &input[read..];
+                match result {
+                    ::encoding_rs::DecoderResult::InputEmpty => break,
+                    ::encoding_rs::DecoderResult::OutputFull => {}
+                    ::encoding_rs::DecoderResult::Malformed(..) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            } else {
+                let (result, read, written, _) =
+                    gb.decoder.decode_to_utf16(input, &mut out[start..], last);
+                out.truncate(start + written);
+                input = &input[read..];
+                if result == ::encoding_rs::CoderResult::InputEmpty {
+                    break;
+                }
+            }
+        }
+        // A flush, and a fatal error, start the next chunk afresh.
+        if failed || last {
+            *gb = Gb18030::new();
+        } else {
+            gb.held = held;
+        }
+        if failed {
+            return Err(invalid(name));
+        }
+        Ok(out)
+    }
+    // @end-helper
 
     /// The encodings, by index: the ones Node.js decodes with ICU, then the single-byte ones.
     pub const NAMES: [&str; 40] = [

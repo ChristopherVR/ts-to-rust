@@ -140,6 +140,8 @@ pub(crate) enum Host {
     Gradient,
     Path2d,
     ImageData,
+    /// A `node:crypto` `Hash` or `Hmac`.
+    Hash,
 }
 
 impl Host {
@@ -238,6 +240,7 @@ impl Host {
             "imagedata",
             "self::__tsr_host_canvas::ImageData",
         ),
+        (Self::Hash, "hash", "self::__tsr_host_node_crypto::Hash"),
     ];
 
     fn named(name: &str) -> Option<Self> {

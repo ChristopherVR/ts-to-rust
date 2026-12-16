@@ -172,6 +172,11 @@ fn optional_signal() -> Scalar {
     Scalar::optional(abort_signal()).expect("an optional signal")
 }
 
+/// An `onabort` handler, or `null`.
+fn optional_abort_listener() -> Scalar {
+    Scalar::optional(abort_listener()).expect("an optional listener")
+}
+
 /// An `abort` event listener.
 fn abort_listener() -> Scalar {
     Scalar::func(vec![], Scalar::Void).expect("an abort listener")
@@ -227,6 +232,10 @@ fn optional_url() -> Scalar {
 
 fn search_params() -> Scalar {
     Scalar::host(Host::UrlSearchParams)
+}
+
+fn node_hash() -> Scalar {
+    Scalar::host(Host::Hash)
 }
 
 fn bytes() -> Scalar {
@@ -361,6 +370,8 @@ const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
 const FORMDATA: &str = "__tsr_host_formdata";
 const OS: &str = "__tsr_host_os";
+const NODE_CRYPTO: &str = "__tsr_host_node_crypto";
+const ZLIB: &str = "__tsr_host_zlib";
 const CANVAS: &str = "__tsr_host_canvas";
 
 /// Runtime modules another module's source uses (embedded along with it).
@@ -368,6 +379,8 @@ const MODULE_NEEDS: &[(&str, &[&str])] = &[
     (URL, &[PATH]),
     (FETCH, &[URL, PATH, BLOB, ABORT]),
     (CANVAS, &[BLOB]),
+    (NODE_CRYPTO, &[NODE_BUFFER]),
+    (ZLIB, &[NODE_BUFFER]),
 ];
 /// The event loop (native/src/async_runtime.rs), embedded with promises.
 const ASYNC: &str = "__tsr_async";
@@ -382,7 +395,11 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (BUFFER, include_str!("../host/buffer.rs"), &[]),
     (NODE_BUFFER, include_str!("../host/node_buffer.rs"), &[]),
     (URI, include_str!("../host/uri.rs"), &[]),
-    (ENCODING, include_str!("../host/encoding.rs"), &[]),
+    (
+        ENCODING,
+        include_str!("../host/encoding.rs"),
+        &[(Some("host_legacy_text"), &[r#"encoding_rs = "=0.8.35""#])],
+    ),
     (TIME, include_str!("../host/time.rs"), &[]),
     (FS, include_str!("../host/fs.rs"), &[]),
     (ABORT, include_str!("../host/abort.rs"), &[]),
@@ -391,6 +408,35 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (PROCESS, include_str!("../host/process.rs"), &[]),
     (FORMDATA, include_str!("../host/formdata.rs"), &[]),
     (OS, include_str!("../host/os.rs"), &[]),
+    (
+        ZLIB,
+        include_str!("../host/zlib.rs"),
+        &[(
+            Some("host_zlib_inflate"),
+            &[
+                r#"flate2 = { version = "=1.1.9", default-features = false, features = ["zlib-rs"] }"#,
+                r#"zlib-rs = "=0.6.9""#,
+            ],
+        )],
+    ),
+    (
+        NODE_CRYPTO,
+        include_str!("../host/node_crypto.rs"),
+        &[
+            (
+                Some("host_node_hash"),
+                &[
+                    r#"hmac = "=0.12.1""#,
+                    r#"md-5 = "=0.10.6""#,
+                    r#"ripemd = "=0.1.3""#,
+                    r#"sha1 = "=0.10.7""#,
+                    r#"sha2 = "=0.10.9""#,
+                    r#"sha3 = "=0.10.8""#,
+                ],
+            ),
+            (Some("host_node_random"), &[r#"getrandom = "=0.3.4""#]),
+        ],
+    ),
     // ureq natively; on `wasm32` the JavaScript host's own `fetch`.
     (
         FETCH,
@@ -1563,6 +1609,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "abort.setHandler",
+        ABORT,
+        "set_handler",
+        Some("host_abort_events"),
+        [Value(abort_signal), Value(optional_abort_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
         "abort.removeListener",
         ABORT,
         "remove_listener",
@@ -2305,6 +2360,168 @@ const OPS: &[Op] = &[
         ENCODING,
         "text_decoder",
         None,
+        [Text, Bool, Bool],
+        Returns::Type(decoder),
+        true
+    ),
+    op!(
+        "zlib.decompress",
+        ZLIB,
+        "decompress",
+        Some("host_zlib_inflate"),
+        [Bits, Bytes],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "zlib.crc32",
+        ZLIB,
+        "crc32",
+        None,
+        [Bytes, Number],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.utf8",
+        ZLIB,
+        "utf8",
+        None,
+        [Text],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "nodeCrypto.createHash",
+        NODE_CRYPTO,
+        "create_hash",
+        Some("host_node_hash"),
+        [Bits],
+        Returns::Type(node_hash),
+        false
+    ),
+    op!(
+        "nodeCrypto.createHmac",
+        NODE_CRYPTO,
+        "create_hmac",
+        Some("host_node_hash"),
+        [Bits, Bytes],
+        Returns::Type(node_hash),
+        false
+    ),
+    op!(
+        "nodeCrypto.createHmacText",
+        NODE_CRYPTO,
+        "create_hmac_text",
+        Some("host_node_hash"),
+        [Bits, Text],
+        Returns::Type(node_hash),
+        false
+    ),
+    op!(
+        "nodeCrypto.update",
+        NODE_CRYPTO,
+        "update",
+        Some("host_node_hash"),
+        [Value(node_hash), Bytes],
+        Returns::Type(node_hash),
+        true
+    ),
+    op!(
+        "nodeCrypto.updateText",
+        NODE_CRYPTO,
+        "update_text",
+        Some("host_node_hash"),
+        [Value(node_hash), Text, Text],
+        Returns::Type(node_hash),
+        true
+    ),
+    op!(
+        "nodeCrypto.digest",
+        NODE_CRYPTO,
+        "digest",
+        Some("host_node_hash"),
+        [Value(node_hash)],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "nodeCrypto.digestText",
+        NODE_CRYPTO,
+        "digest_text",
+        Some("host_node_hash"),
+        [Value(node_hash), Text],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "nodeCrypto.copy",
+        NODE_CRYPTO,
+        "copy",
+        Some("host_node_hash"),
+        [Value(node_hash)],
+        Returns::Type(node_hash),
+        true
+    ),
+    op!(
+        "nodeCrypto.hashBytes",
+        NODE_CRYPTO,
+        "hash_bytes",
+        Some("host_node_hash"),
+        [Bits, Bytes],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "nodeCrypto.hashText",
+        NODE_CRYPTO,
+        "hash_text",
+        Some("host_node_hash"),
+        [Bits, Bytes, Text],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "nodeCrypto.utf8",
+        NODE_CRYPTO,
+        "utf8",
+        Some("host_node_hash"),
+        [Text],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "nodeCrypto.randomBytes",
+        NODE_CRYPTO,
+        "random_bytes",
+        Some("host_node_random"),
+        [Number],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "nodeCrypto.randomUUID",
+        NODE_CRYPTO,
+        "random_uuid()",
+        Some("host_node_random"),
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "nodeCrypto.timingSafeEqual",
+        NODE_CRYPTO,
+        "timing_safe_equal",
+        None,
+        [Bytes, Bytes],
+        Returns::Type(boolean),
+        true
+    ),
+    op!(
+        "textDecoderLegacy",
+        ENCODING,
+        "text_decoder_legacy",
+        Some("host_legacy_text"),
         [Text, Bool, Bool],
         Returns::Type(decoder),
         true

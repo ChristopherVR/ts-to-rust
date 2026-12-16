@@ -297,6 +297,30 @@ pub mod __tsr_host_abort {
         listen(&signal, identity, once, Arc::new(call));
     }
 
+    /// `signal.onabort = listener` (or `null`). As in Node.js, the handler becomes a listener
+    /// when it is first set, and keeps that place when it is replaced or cleared.
+    pub fn set_handler(
+        signal: AbortSignal,
+        listener: Option<super::__tsr_func::Func<dyn Fn() -> Result<(), Error> + Send + Sync>>,
+    ) {
+        let call: Arc<dyn Fn() + Send + Sync> = match listener {
+            Some(listener) => Arc::new(move || {
+                if let Err(error) = (listener.0)() {
+                    super::__tsr_async::queue_microtask(move || Err(error));
+                }
+            }),
+            None => Arc::new(|| {}),
+        };
+        let mut listeners = events(&signal.0);
+        match listeners.iter_mut().find(|listener| listener.0 == HANDLER) {
+            Some(handler) => handler.2 = call,
+            None => listeners.push((HANDLER, false, call)),
+        }
+    }
+
+    /// The identity of the `onabort` handler's place among the listeners.
+    const HANDLER: usize = usize::MAX;
+
     /// `signal.removeEventListener('abort', listener)`.
     pub fn remove_listener(
         signal: Option<AbortSignal>,
