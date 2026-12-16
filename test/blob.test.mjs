@@ -223,7 +223,7 @@ test('Blob snapshots follow argument evaluation and promise jobs retain chunk or
 test('Blobs reject BigInt arrays, unsupported streams and mutation of reused promise results', t => {
   const space = workspace(t);
   for (const [code, reason] of [
-    ['const b = new Blob([new BigInt64Array(1)]); await b.text();', /unsupported|BigInt64Array/u],
+    ['const b = new Blob([new BigInt64Array(1)]); await b.text();', /unsupported|BigInt64Array|Blob parts must be/u],
     ["const b = new Blob(['x']); b.stream();", /unsupported|not supported/u],
     ["const b = new Blob(['x']); const p = b.bytes(); const bytes = await p; bytes[0] = 9;", /every await/u],
   ]) {

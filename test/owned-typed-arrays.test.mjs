@@ -159,7 +159,9 @@ test('owned typed arrays, TextEncoder, DataView writes and bigint match JavaScri
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
 });
 
-test('typed array range errors panic like JavaScript throws', async t => {
+// A program without a `try` statement or async code: nothing can catch these RangeErrors, so
+// each ends the program as Node reports an uncaught error (its first line, exit code 1).
+test('typed array range errors end the program like uncaught JavaScript throws', async t => {
   const { root, run, write, compile } = workspace(t, 'ts-rust-typed-');
   write('entry.ts', [
     'export function length(n: number): number { return new Uint8Array(n).length; }',
@@ -169,22 +171,32 @@ test('typed array range errors panic like JavaScript throws', async t => {
   success(compile());
   write('main.rs', [
     'mod generated;',
-    'fn fails(f: impl FnOnce() + std::panic::UnwindSafe) -> bool { std::panic::catch_unwind(f).is_err() }',
     'fn main() {',
-    '    std::panic::set_hook(Box::new(|_| {}));',
-    '    assert_eq!(generated::length(3.0), 3.0);',
-    '    assert!(fails(|| { generated::length(-1.0); }));',
-    '    assert_eq!(generated::length(1.5), 1.0);',
-    '    assert_eq!(generated::place(2.0), 2.0);',
-    '    assert!(fails(|| { generated::place(3.0); }));',
-    '    assert!(fails(|| { generated::place(-1.0); }));',
-    '    assert_eq!(generated::big(258.0).unwrap(), 2.0);',
-    '    assert!(fails(|| { let _ = generated::big(0.5); }));',
+    '    match std::env::args().nth(1).as_deref() {',
+    '        Some("length") => { generated::length(-1.0); }',
+    '        Some("after") => { generated::place(3.0); }',
+    '        Some("before") => { generated::place(-1.0); }',
+    '        Some("fraction") => { let _ = generated::big(0.5); }',
+    '        _ => {',
+    '            assert_eq!(generated::length(3.0), 3.0);',
+    '            assert_eq!(generated::length(1.5), 1.0);',
+    '            assert_eq!(generated::place(2.0), 2.0);',
+    '            assert_eq!(generated::big(258.0).unwrap(), 2.0);',
+    '        }',
+    '    }',
     '}',
   ].join('\n'));
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   success(run(executable, []));
+  const end = process.platform === 'win32' ? '\r\n' : '\n';
+  for (const [arg, line] of [['length', 'RangeError: Invalid typed array length: -1'],
+    ['after', 'RangeError: offset is out of bounds'], ['before', 'RangeError: offset is out of bounds'],
+    ['fraction', 'RangeError: The number 0.5 cannot be converted to a BigInt because it is not an integer']]) {
+    const result = run(executable, [arg]);
+    assert.equal(result.status, 1, arg);
+    assert.equal(result.stderr, line + end, arg);
+  }
 });
 
 test('a Uint8Array over a borrowed buffer reads its bytes', async t => {
