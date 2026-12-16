@@ -3,6 +3,13 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## Unreleased
+
+- `throw` and promise rejections accept objects of classes that do not extend `Error`, and
+  functions. A catch clause narrows the object with `instanceof`, and the object keeps its
+  identity. Reads of caught values that are not narrowed fail at conversion when they could
+  differ from Node.js. See [Errors](https://christophervr.github.io/ts-to-rust/language/errors#class-instances-and-functions).
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly

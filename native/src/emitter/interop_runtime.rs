@@ -1492,7 +1492,8 @@ pub mod __tsr_js {
                 Some(Primitive::Boolean(b)) => Ok(q::Value::new_bool(ctx, *b)),
                 Some(Primitive::Null) => Ok(q::Value::new_null(ctx)),
                 Some(Primitive::Undefined) => Ok(q::Value::new_undefined(ctx)),
-                None => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
+                // The front end rejects class instance reasons in programs that use interop.
+                None | Some(Primitive::Object(_) | Primitive::Function(_)) => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
             }
         }
 

@@ -1617,15 +1617,27 @@ impl<'m> Emitter<'m> {
     /// Preserve object identity for thrown and rejected error instances.
     pub(super) fn error_object(&self, value: &Expr, scope: &Scopes) -> Result<String> {
         let ty = self.expression_type(value, scope)?;
+        if ty.func_signature().is_some() {
+            // A function value: the error holds it, with its identity.
+            let value = self.expression(value, scope)?.rust;
+            let temp = self.fresh_local_name("__tsr_thrown", scope);
+            return Ok(format!(
+                "{{ let {temp} = {value}; self::__tsr_error::Error::function({temp}.identity(), {temp}) }}"
+            ));
+        }
         let Some(root) = ty.class_name() else {
-            return invalid("only objects of classes extending Error can be thrown");
+            return invalid("only class instances and functions can be thrown as objects");
         };
-        if !self
-            .classes
-            .get(root.as_str())
-            .is_some_and(|info| info.error)
-        {
-            return invalid("only objects of classes extending Error can be thrown");
+        let Some(info) = self.classes.get(root.as_str()) else {
+            return invalid("only objects of compiled classes can be thrown");
+        };
+        if !info.error {
+            // An object of a class not extending Error: the error holds the object.
+            let value = self.expression(value, scope)?.rust;
+            let temp = self.fresh_local_name("__tsr_thrown", scope);
+            return Ok(format!(
+                "{{ let {temp} = {value}; self::__tsr_error::Error::instance({temp}.address(), {temp}) }}"
+            ));
         }
         let (_, name, _) = self.class_field(&root, "name")?;
         let (_, message, _) = self.class_field(&root, "message")?;

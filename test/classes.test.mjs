@@ -611,7 +611,7 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     ['class A { k = 1; f = (n: number): number => n + this.k; }\nexport function f(): number { return new A().f(1); }', /function value cannot use `this`/u],
 
     ['let seen = 0;\nclass A { static n = 0; static { seen++; A.n = 1; } }\nexport function f(): number { return A.n + seen; }', /a static initialization block may only use its class/u],
-    ['class Oops { x = 1; }\nexport function f(): number { if (Math.abs(1) > 0) throw new Oops(); return 1; }', /only objects of classes extending Error can be thrown/u],
+    ['class Oops { x = 1; toString(): string { return "oops"; } }\nexport function f(): number { if (Math.abs(1) > 0) throw new Oops(); return 1; }', /throwing an object of a class that defines toString\(\) is unsupported/u],
     ['class A { m(): number { return 1; } }\nexport function f(): number { const a = new A(); const g = a.m; return g(); }', /a method cannot be used as a value/u],
     ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l[0] ??= 2; return l[0]!; }', /\?\?= on an element of a L is unsupported/u],
     ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l.length ??= 0; return l.length; }', /\?\?= on the length of a L is unsupported/u],

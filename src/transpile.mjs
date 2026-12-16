@@ -387,10 +387,18 @@ export function analyzeSource(source, program, project, options = {}) {
   const indexedViews = new Set();
   // A JavaScript package may throw data without a corresponding local throw.
   let dataReasons = Boolean(options.interopPackages?.length);
+  // The member names of the classes not extending Error whose objects are thrown or rejected
+  // (null while none are): catch clauses lowered before such a throw depend on them.
+  let instanceReasons = null;
   for (;;) {
     try {
-      return analyzeSharing(source, program, project, options, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews);
+      return analyzeSharing(source, program, project, options, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews,
+        instanceReasons);
     } catch (error) {
+      if (error?.instanceReasons) {
+        instanceReasons = new Set([...instanceReasons ?? [], ...error.instanceReasons]);
+        continue;
+      }
       if (error?.indexedView && !indexedViews.has(error.indexedView)) {
         indexedViews.add(error.indexedView);
         continue;
@@ -419,6 +427,10 @@ export function analyzeSource(source, program, project, options = {}) {
 }
 
 const MAX_SHARED_KINDS = 64;
+// The mark of thrown functions among the member names of thrown objects.
+const FUNCTION_REASONS = '@@function';
+const INSTANCE_READ = 'reading properties of a caught value that may be an object of a class not extending Error or a function'
+  + ' is unsupported; narrow it with instanceof first';
 // A catch binding can precede the throw that determines its representation.
 const DATA_REASONS = Symbol('data reasons');
 
@@ -433,7 +445,7 @@ function failShared(node, kind, message) {
 }
 
 function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {},
-  sharedKinds, reasonBindings, dataReasons, indexedViews) {
+  sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = file => isDateDeclarationFile(file)
     || isNodeTypesDeclaration(file)
@@ -664,6 +676,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     typeAt: node => typeAt(node), stripParens: node => stripParens(node), referenced: node => referenced(node),
     isWriteSite: (node, local) => isWriteSite(node, local), builtin: node => builtin(node), dataRoot: node => dataRoot(node),
     currentFunction: () => currentFunction, pushedArrays: () => pushedArrays, errorRoot: () => errorRoot,
+    instanceReason: (node, value, operation) => instanceReason(node, value, operation),
+    functionReason: (node, locals, operation) => functionReason(node, locals, operation),
     withFunction: (fnNode, lower) => {
       const savedTruthy = truthyReturn, savedSpread = spreadReturn;
       truthyReturn = false;
@@ -4309,7 +4323,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isPropertyAccessExpression(node) && q(node)) {
       const base = stripAssertions(node.expression);
       const caught = ts.isIdentifier(base) && locals.get(checker.getSymbolAtLocation(base));
-      if (caught?.caught && !['message', 'name'].includes(node.name.text)) {
+      if (caught?.caught && !['message', 'name'].includes(node.name.text) && !narrowedInstance(base)) {
+        if (instanceReasons) fail(node, INSTANCE_READ);
         const key = node.name.text;
         return { type: DYN, ir: { kind: 'dyn', op: 'get', args: [
           { kind: 'caught', name: caught.name, part: 'data' },
@@ -4998,10 +5013,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const left = rejectionReason(node.left, locals);
       const right = rejectionReason(node.right, locals);
       if (left || right) {
+        if (left && right && instanceReasons?.has(FUNCTION_REASONS)) {
+          // A module function used as a value makes a new owned value at each use.
+          fail(node, 'comparing two caught values is unsupported in a program that throws or rejects with functions');
+        }
         if (left && right) return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(node.operatorToken.kind), left, right } };
         const other = left ? node.right : node.left;
         const otherType = valueType(typeAt(other));
         if (!isUndefined(other) && !dynamic.isDynamicNode(other)
+            && !(classOf(otherType) && classList.some(info => info.root.name === classOf(otherType)))
             && !(errorRoot && classOf(otherType) === errorRoot.name)
             && !['text', 'f64', 'bool', 'bigint', 'symbol', DYN].includes(otherType)) {
           fail(other, 'a rejection reason can be compared with a primitive, a compiled Error instance or a dynamic value');
@@ -5031,11 +5051,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (reason) return { type: 'array<error>', ir: { kind: 'errorpart', value: reason, part: 'errors' } };
     }
     if (ts.isPropertyAccessExpression(node) && ['name', 'message'].includes(node.name.text)
-        && !primitivePart(node.expression)) {
+        && !primitivePart(node.expression) && !narrowedInstance(node.expression)) {
       const reason = rejectionReason(node.expression, locals);
       if (reason) {
         // An unguarded reason can be a primitive. Its display text isn't a JS property.
         const unknown = checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
+        if (instanceReasons) {
+          // A thrown class instance has `name` and `message` only as its own members: an unguarded
+          // read is undefined, unless a thrown class declares the member, and an assertion to
+          // Error claims a string. A reason narrowed by `instanceof Error` is an Error.
+          let base = node.expression;
+          while (ts.isParenthesizedExpression(base) || ts.isNonNullExpression(base)) base = base.expression;
+          const asserted = ts.isAsExpression(base) || ts.isTypeAssertionExpression(base);
+          if (asserted || (unknown || q(node)) && (dataReasons || instanceReasons.has(node.name.text))) {
+            fail(node, `reading ${node.name.text} of a caught value that may be an object of a class not extending Error`
+              + ' or a function is unsupported; narrow it with instanceof first');
+          }
+        }
         if (dataReasons && unknown) {
           // Object properties named name or message need not be strings.
           return { type: DYN, ir: { kind: 'dyn', op: 'get', args: [
@@ -12639,6 +12671,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right };
     }
     if (value.type === 'error' || value.type === 'caught' || value.ir?.kind === 'caughtobject') {
+      if (instanceReasons?.has(FUNCTION_REASONS) && value.ir?.kind !== 'caughtobject') {
+        fail(node, 'converting a caught value to a string is unsupported in a program that throws or rejects with functions'
+          + ' (a function\'s text is its source text); narrow it with typeof or instanceof first');
+      }
       if (errorRoot && classList.some(info => extendsClass(info, errorRoot) && info.members.has('toString'))) {
         fail(node, 'converting a caught error to a string with an overridden toString is unsupported');
       }
@@ -15310,7 +15346,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const primitive = primitivePart(node);
     if (primitive) return { type: primitive.type, ir: { kind: 'errorpart', value, part: primitive.part } };
     const type = valueType(checker.getTypeAtLocation(node));
-    if (errorRoot && classOf(type) === errorRoot.name) {
+    if (classOf(type) && (classOf(type) === errorRoot?.name || classList.some(info => info.root.name === classOf(type)))) {
       return { type, ir: withReason(value, name => ({ kind: 'caughtobject', name, type })) };
     }
     if (reasonView(node, locals)) return { type: DYN, ir: { kind: 'errorpart', value, part: 'data' } };
@@ -15325,17 +15361,30 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: 'bind', name, value, then: read(name) };
   }
 
+  // A reason narrowed (by `instanceof`) to an object of a class not extending Error: its members
+  // are the object's own.
+  function narrowedInstance(node) {
+    const root = objectOf(safeValueType(typeAt(node)));
+    return Boolean(root && root !== errorRoot?.name);
+  }
+
   // Keep built-in Error operations and primitive narrowing on their typed paths.
   // A property, index or array guard projects the actual thrown data instead.
   function reasonView(node, locals) {
+    const view = reasonDataView(node, locals);
+    if (view && instanceReasons) fail(node, INSTANCE_READ);
+    return view;
+  }
+
+  function reasonDataView(node, locals) {
     if (!locals) return false;
     const bare = stripParens(node);
     if (ts.isAsExpression(bare) || ts.isTypeAssertionExpression(bare)) {
       const target = valueType(typeAt(bare));
-      if (target && (recordOf(target) || elementOf(target))) return reasonView(bare.expression, locals);
+      if (target && (recordOf(target) || elementOf(target))) return reasonDataView(bare.expression, locals);
     }
     if ((ts.isPropertyAccessExpression(bare) || ts.isElementAccessExpression(bare))
-        && reasonView(bare.expression, locals)) return !primitivePart(bare);
+        && reasonDataView(bare.expression, locals)) return !primitivePart(bare);
     const stored = reasonLocal(bare, locals) || host.isSignalReason(bare)
       || ts.isPropertyAccessExpression(bare) && bare.name.text === 'reason' && libraryResult(typeAt(bare.expression), 'PromiseRejectedResult');
     if (!stored && !caughtBase(bare, locals)) return false;
@@ -15378,7 +15427,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (primitive) return { type: primitive.type, ir: { kind: 'caught', name: local.name, part: primitive.part } };
     const type = valueType(checker.getTypeAtLocation(node));
     if (objectOf(type)) {
-      if (!errorRoot || classOf(type) !== errorRoot.name) fail(node, 'a caught error can only be an object of a class extending Error');
+      if (classOf(type) !== errorRoot?.name && !classList.some(info => info.root.name === classOf(type))) {
+        fail(node, 'a caught error can only be narrowed to an object of a compiled class');
+      }
       return { type, ir: { kind: 'caughtobject', name: local.name, type } };
     }
     let child = node;
@@ -17155,6 +17206,51 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function sharedMember(node) {
     const name = sharedRecordOf(safeValueType(checker.getNonNullableType(typeAt(node.expression))));
     return name && sharedRecords.get(name).members.get(node.name?.text ?? symbolAccess(node));
+  }
+
+  // `throw x` or a rejection with `x`, an object of a class not extending Error. The error holds
+  // the object itself: `===` compares it, `instanceof` tests its class, a catch clause narrowed by
+  // `instanceof` reads and changes the same object, and `String(error)` is `[object Object]`.
+  function instanceReason(node, value, operation) {
+    const subject = operation === 'throw' ? 'throwing' : operation === 'cause' ? 'an Error cause that is' : 'rejecting with';
+    const root = classOf(value.type);
+    const hierarchy = classList.filter(info => info.root.name === root && !info.template);
+    if (!hierarchy.length || hierarchy.some(info => info.root === errorRoot)) {
+      fail(node, `${subject} an object of this type is unsupported`);
+    }
+    if (interopPackages.length) {
+      fail(node, `${subject} an object of a class not extending Error is unsupported in a program that uses interop packages`
+        + ' (the package could not see its class or prototype)');
+    }
+    const custom = ['toString', 'valueOf', '@@toPrimitive', '@@toStringTag'].find(key => hierarchy.some(info => info.members.has(key)));
+    if (custom) {
+      const label = custom.startsWith('@@') ? `[Symbol.${custom.slice(2)}]` : custom + '()';
+      fail(node, `${subject} an object of a class that defines ${label} is unsupported (String(error) of the caught value would not call it)`);
+    }
+    // Rerun the lowering when this hierarchy adds member names: a catch clause lowered earlier may
+    // read a name the thrown object has.
+    const names = new Set(hierarchy.flatMap(info => [...info.members.keys()]));
+    if (!instanceReasons || [...names].some(name => !instanceReasons.has(name))) {
+      throw Object.assign(new Error('a thrown class instance'), { instanceReasons: names });
+    }
+    return { kind: 'errorobject', value: value.ir };
+  }
+
+  // `throw f` or a rejection with `f`, a function value. The error holds the function: `typeof`
+  // is "function". Its text would be its source text, and each use of a module function as a
+  // value makes a new function value, so converting a caught value to a string and comparing
+  // caught values fail at conversion in a program that throws functions.
+  function functionReason(node, locals, operation) {
+    const subject = operation === 'throw' ? 'throwing' : operation === 'cause' ? 'an Error cause that is' : 'rejecting with';
+    if (interopPackages.length) fail(node, `${subject} a function is unsupported in a program that uses interop packages`);
+    const value = expression(node, locals);
+    const target = funcOf(value.type) ? value.type : toFunc(value.type);
+    if (!funcOf(target)) fail(node, `${subject} a function of this type is unsupported`);
+    const names = ['name', 'length', FUNCTION_REASONS];
+    if (!instanceReasons || names.some(name => !instanceReasons.has(name))) {
+      throw Object.assign(new Error('a thrown function'), { instanceReasons: new Set(names) });
+    }
+    return { kind: 'errorobject', value: coerce(value, target, node) };
   }
 
   // The synthetic root of every class extending Error: `name` ("Error" unless a class changes
