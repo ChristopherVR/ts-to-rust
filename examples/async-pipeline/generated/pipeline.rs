@@ -245,6 +245,10 @@ pub mod __tsr_error {
         Boolean(bool),
         Null,
         Undefined,
+        /// An object of a class not extending `Error`, by its address (held in `instance`).
+        Object(usize),
+        /// A function value, by its identity (held in `instance`).
+        Function(usize),
     }
 
     // DOMException accepts arbitrary names, including the names of built-in errors.
@@ -263,6 +267,10 @@ pub mod __tsr_error {
         >,
         pub cause: ::core::option::Option<::std::sync::Arc<Error>>,
         pub errors: ::core::option::Option<::std::sync::Arc<::std::vec::Vec<Error>>>,
+        /// The thrown object of a class not extending `Error`.
+        pub instance: ::core::option::Option<
+            ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>,
+        >,
     }
 
     impl Error {
@@ -298,7 +306,8 @@ pub mod __tsr_error {
                 Some(Primitive::Number(_)) => "number",
                 Some(Primitive::Boolean(_)) => "boolean",
                 Some(Primitive::Undefined) => "undefined",
-                Some(Primitive::Null) | None => "object",
+                Some(Primitive::Function(_)) => "function",
+                Some(Primitive::Null | Primitive::Object(_)) | None => "object",
             }.encode_utf16().collect()
         }
 
@@ -335,6 +344,7 @@ pub mod __tsr_error {
                 value: ::core::option::Option::None,
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::None,
+                instance: ::core::option::Option::None,
             }
         }
 
@@ -357,6 +367,7 @@ pub mod __tsr_error {
                 value: ::core::option::Option::None,
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::Some(::std::sync::Arc::new(errors)),
+                instance: ::core::option::Option::None,
             }
         }
 
@@ -404,6 +415,32 @@ pub mod __tsr_error {
             Self::new("RangeError", message)
         }
 
+        /// A thrown object of a class not extending `Error` (`address` is its identity); its
+        /// text is `Object.prototype.toString`'s.
+        pub fn instance<T: ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>(
+            address: usize,
+            value: T,
+        ) -> Self {
+            let mut error = Self::primitive(Primitive::Object(address), "[object Object]".encode_utf16().collect());
+            error.instance = ::core::option::Option::Some(::std::sync::Arc::new(value));
+            error
+        }
+
+        /// A thrown function value (`identity` is its identity).
+        pub fn function<T: ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>(
+            identity: usize,
+            value: T,
+        ) -> Self {
+            let mut error = Self::primitive(Primitive::Function(identity), "[Function]".encode_utf16().collect());
+            error.instance = ::core::option::Option::Some(::std::sync::Arc::new(value));
+            error
+        }
+
+        /// The thrown object of a class not extending `Error`, if it has type `T`.
+        pub fn instance_object<T: ::core::any::Any>(&self) -> ::core::option::Option<&T> {
+            self.instance.as_deref()?.downcast_ref::<T>()
+        }
+
         /// A thrown object with the `name` and `message` it had when it was thrown.
         pub fn object<T: ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>(
             name: ::std::vec::Vec<u16>,
@@ -417,6 +454,7 @@ pub mod __tsr_error {
                 value: ::core::option::Option::Some(::std::sync::Arc::new(value)),
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::None,
+                instance: ::core::option::Option::None,
             }
         }
     }
