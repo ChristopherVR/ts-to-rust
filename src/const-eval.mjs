@@ -54,6 +54,51 @@ for (const typed of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint1
 }
 `;
 
+// Timers for top-level await (only a graph with async modules has them): `setTimeout` on a
+// virtual clock, each timer firing once the promise jobs run out, as Node fires timers after
+// the jobs of the task that set them. Node orders pending timers by expiry: the time on its loop
+// clock when they were set (the same for all the timers one task sets) plus their delay. Timers
+// set by different tasks are only ordered when the later one's delay is at least the earlier
+// one's: otherwise their order depends on how long the code between them took, and the
+// evaluation fails. None may be pending when loading ends (Node would fire it among the
+// program's calls).
+const TIMERS = `
+{
+  const pending = [];
+  let task = 0;
+  let tasks = 0;
+  let base = 0;
+  let order = 0;
+  globalThis.setTimeout = function setTimeout(callback, delay, ...args) {
+    if (typeof callback !== 'function') throw new TypeError('setTimeout needs a function');
+    delay = Number(delay);
+    if (!(delay >= 1 && delay <= 2147483647)) delay = 1;
+    if (pending.some(timer => timer.task !== task && timer.delay > delay)) {
+      throw new Error('a timer set while a longer timer of an earlier task is pending: Node orders them by how long the code between them took');
+    }
+    const handle = Object.freeze({ __proto__: null });
+    pending.push({ handle, callback, args, delay, task, expiry: base + delay, order: order++ });
+    return handle;
+  };
+  globalThis.clearTimeout = function clearTimeout(handle) {
+    const index = pending.findIndex(timer => timer.handle === handle);
+    if (index >= 0) pending.splice(index, 1);
+  };
+  Object.defineProperty(globalThis, '__tsr_timers', { value: {
+    fire() {
+      if (!pending.length) return false;
+      pending.sort((a, b) => a.expiry - b.expiry || a.order - b.order);
+      const timer = pending.shift();
+      task = ++tasks;
+      base = timer.expiry;
+      timer.callback(...timer.args);
+      return true;
+    },
+    get pending() { return pending.length; },
+  } });
+}
+`;
+
 const LOADER = `
 (function (sources, links, entry) {
   'use strict';
@@ -109,13 +154,20 @@ export function runModules(sources, links, entry, prelude = '', asyncFiles = [])
   const context = vm.createContext(globals, { codeGeneration: { strings: true, wasm: false },
     ...asyncFiles.length ? { microtaskMode: 'afterEvaluate' } : {} });
   // Only the async loader drains the realm's job queue under the VM timeout.
-  const setup = asyncFiles.length ? HARDEN : HARDEN + 'delete globalThis.Promise;\n';
+  const setup = asyncFiles.length ? HARDEN + TIMERS : HARDEN + 'delete globalThis.Promise;\n';
   vm.runInContext(setup + prelude, context, { timeout: TIME_BUDGET_MS });
   context.__tsr_args = [sources, links, entry, asyncFiles];
   if (asyncFiles.length) {
-    const { cache, state } = vm.runInContext(`${ASYNC_LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
+    const started = Date.now();
+    const timeout = () => Math.max(1, TIME_BUDGET_MS - (Date.now() - started));
+    const { cache, state } = vm.runInContext(`${ASYNC_LOADER}(...globalThis.__tsr_args)`, context, { timeout: timeout() });
+    // Each timer fires after the promise jobs run out (the context runs them after each call).
+    while (!Object.hasOwn(state, 'error') && !state.done && vm.runInContext('__tsr_timers.fire()', context, { timeout: timeout() }));
     if (Object.hasOwn(state, 'error')) throw state.error;
-    if (!state.done) throw new Error('top-level await waits for something other than promise jobs');
+    if (!state.done) throw new Error('top-level await waits for something other than promise jobs and timers');
+    if (vm.runInContext('__tsr_timers.pending', context)) {
+      throw new Error('a timer is still pending when the modules finish loading: Node fires it among the program\'s calls');
+    }
     return { cache, context };
   }
   const cache = vm.runInContext(`${LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });

@@ -10,7 +10,7 @@ title: Module resolution
 - Type-only declarations are erased. A module of types only compiles to an empty Rust module.
 - Checked package subpaths and private imports support exact keys, wildcards, conditions and ordered target arrays. Private imports can point to the package’s own exports or allowlisted dependencies. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
 - Default exports and imports, below.
-- Namespace imports and namespace re-exports in dependencies (`export * as ns from './lib.js'`) support nested member reads, including `ns['count']`. A local `const alias = ns` preserves identity and live reads. Destructuring takes a snapshot. You can compare namespaces for equality and read `typeof ns`, pass them to functions, read them with a runtime key and list their keys ([Namespaces as values](#namespaces-as-values)).
+- Namespace imports and namespace re-exports in dependencies (`export * as ns from './lib.js'`) support nested member reads, including `ns['count']`. A local `const alias = ns` preserves identity and live reads. Destructuring takes a snapshot. A namespace is also a runtime value: you can store it, return it, compare it, pass it to functions, read it with a runtime key, list its keys and serialize it ([Namespaces as values](#namespaces-as-values)).
 - `export *` re-exports every name of the module but `default`; a name the module declares or re-exports by name wins over a star, and one binding reached through several stars is one export. Where two stars export a name from different bindings, ECMAScript leaves the name out (importing it is an error), while TypeScript rejects the module (TS2308), so it fails at conversion.
 - `import type`, `export type` and inline `type` specifiers (`import { type T, value }`) are erased; a class imported as a type only still compiles its module (its instances' methods live there). A default-exported interface is a type like any other.
 
@@ -26,31 +26,37 @@ Every form of default export compiles, and `import x from`, `import x, { y } fro
 
 ### Namespaces as values
 
-A namespace (`import * as ns`, a namespace re-export, a constant alias, or a runtime choice of `import(path)`) can be passed to a function. The parameter keeps the namespace itself, not a copy: it reads live bindings, calls the exports of the module passed, and compares equal to that namespace.
+A namespace (`import * as ns`, a namespace re-export such as `root.nested`, or what `import()` gives) is a value like any other object. You can store it in a variable (`let` too), a field, an array, a `Set` or a class instance, return it, and pass it to functions, arrow functions, methods and generic functions. It is the namespace itself, not a copy: reads see live bindings (a later change of an exported `let`), calls run the exports of the module it holds, and `===` is true only for the same module's namespace.
 
 ```ts
 import * as metric from './metric.js';
 import * as imperial from './imperial.js';
 
-function describe(units: typeof metric, value: number): string {
+type Units = typeof metric;
+const systems: Units[] = [metric, imperial];
+
+function describe(units: Units, value: number): string {
   return units.format(value) + ' ' + units.label;
 }
 export function both(value: number): string {
-  return describe(metric, value) + ' / ' + describe(imperial, value);
+  return systems.map(units => describe(units, value)).join(' / ');
 }
 ```
 
-The compiler links each member read to every module that can reach the parameter, so it needs them all:
+The compiled program holds a namespace as its module's number. A member read selects, among the modules whose namespace the program uses as a value (anywhere but as the object of a member read, or as an `import()` target), those TypeScript lets the value be (whose namespace type is assignable to the value's type), and reads that module's export. Exports read this way must have the same compiled type in every such module.
 
-- The function is a function declaration, called directly wherever it is used, and not an export of the entry module (a Rust caller has no namespace to pass). It is not generic or overloaded.
-- Every call passes a namespace in that position: a namespace import, a constant alias of one, a namespace member such as `root.nested`, a selected `import(path)` namespace or another such parameter. The parameter may have a structural type (`m: { label: string }`), as long as every call passes a namespace.
-- The parameter is a plain required name that is never reassigned. Inside the function it supports what a selected namespace supports: member reads and calls, destructuring, `typeof`, equality and passing it on to another such function.
+- A namespace's type is `typeof ns` or a union of namespace types (optionally with `undefined` or `null`). A namespace in a union with other values (`typeof ns | number`) fails at conversion, and so does a plain object where a namespace is expected or a namespace where a plain object type is expected, except a function parameter with a structural type (`m: { label: string }`) when every call passes a namespace the compiler follows directly (a namespace import, a constant alias of one, a namespace member such as `root.nested`, a selected `import(path)` namespace or another such parameter), and the function is called directly and never reassigns it.
+- An entry-point function cannot take or return a namespace (or a value holding one): a Rust caller has no namespace to pass or receive.
+- A namespace supports what a selected namespace supports: member reads and calls, destructuring, `typeof` (`"object"`), equality, `Object.keys`, `in` and a runtime key typed as a finite union of export names (`ns[key]`, evaluated once).
+- `JSON.stringify(ns)` writes the value exports in property order (live values; functions and classes are skipped, a namespace export is written in turn). An export that may be `undefined`, a replacer and indentation fail at conversion.
+- `Object.values(ns)` and `Object.entries(ns)` list the value exports in property order, as the element type TypeScript gives them. A namespace with function, class or collection exports fails at conversion.
+- `Object.prototype.toString.call(ns)` is `"[object Module]"`. Converting a namespace to a string (`String(ns)`, a template, `'' + ns`) throws a `TypeError` in Node.js (a namespace has a null prototype and no `toString`), so it fails at conversion.
 
-A runtime key reads one export when its type is a finite union of export names: `ns[key]` and `ns[key](...)` evaluate `key` once and read (or call) that export, of the namespace or of each module a parameter or `import(path)` can hold. Exports of different types read as the union TypeScript gives the read; a selected `import(path)` namespace, which TypeScript types as `any`, needs exports of one type.
+A runtime key reads one export when its type is a finite union of export names: `ns[key]` and `ns[key](...)` evaluate `key` once and read (or call) that export, of each module the value can hold. Exports of different types read as the union TypeScript gives the read; a selected `import(path)` namespace, which TypeScript types as `any`, needs exports of one type.
 
-`Object.keys(ns)` lists the namespace's value exports (types are not exports at runtime), sorted by UTF-16 code units, as a module namespace object orders its keys, and `key in ns` tests whether `key` is one of them. Both work on a namespace parameter or a selected `import(path)` namespace too.
+`Object.keys(ns)` lists the namespace's value exports (types are not exports at runtime), sorted by UTF-16 code units, as a module namespace object orders its keys, and `key in ns` tests whether `key` is one of them.
 
-Storing a namespace in another value (an array, an object, a variable that is not a constant alias), returning it, converting it to a string, `Object.values`, `Object.entries` and `JSON.stringify` of it, and keys that are not finite unions of export names remain unsupported.
+A selected `import(path)` namespace is typed `any` by TypeScript, so it can only be used as a value where its members are read; storing or returning it fails at conversion.
 
 ### Dynamic import()
 
@@ -101,11 +107,15 @@ A namespace reads live bindings. These forms preserve the difference between rea
 - A fulfillment handler can destructure the group or use literal indices. Both `group.then(([a, n]) => a.total + n)` and `group.then(async values => values[0].total + values[1])` produce ordinary promises. A rejection handler passed as the second argument can recover with a matching ordinary value.
 - `await import('./module.js');` as a statement.
 
-Conversion fails for unbounded paths such as `path: string`, unresolved choices, escaping import promises, recovery callbacks that replace a namespace, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. Import groups require a fixed array literal passed to `Promise.all`. Each spread must also use an array literal. Mutation, runtime indices and passing the whole result to another function are unsupported. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
+An `import()` call of one ES module used any other way (returned, put in an array, or passed to a function or `Promise.all`) is an ordinary promise that fulfills with the namespace when the loader settles it, with the timing above; the namespace is the runtime value of [Namespaces as values](#namespaces-as-values).
+
+Conversion fails for unbounded paths such as `path: string`, unresolved choices, other uses of a stored import promise (`const pending = import(...)`) or of a runtime choice's promise, recovery callbacks that replace a namespace, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. Import groups require a fixed array literal passed to `Promise.all`. Each spread must also use an array literal. Mutation, runtime indices and passing the whole result to another function are unsupported. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
 
 ### Top-level await
 
-Top-level `await` in expressions and statements and top-level `for await` in the static graph can build deterministic module data, computed at compile time ([Module data](../language/module-data.md)): the compiler loads the modules as Node evaluates a graph with async modules (depth first, each module after the modules it imports, a module that waits for an async module it imports running once that one finishes) and takes the value. The program's exported functions run after loading, as they run in Node after the entry module's evaluation. The evaluator drains the realm’s promise jobs under its time limit. Native promises and combinators can compute data, including recoveries from rejection. An uncaught rejection or an await that cannot settle through promise jobs fails conversion. Timers, I/O and mutable module state remain unavailable. Top-level `await` in a module that only `import()` loads, or in the graph an `import()` loads first, fails at conversion: Node evaluates such a module asynchronously, which changes when the import settles.
+Top-level `await` in expressions and statements and top-level `for await` in the static graph can build deterministic module data, computed at compile time ([Module data](../language/module-data.md)): the compiler loads the modules as Node evaluates a graph with async modules (depth first, each module after the modules it imports, a module that waits for an async module it imports running once that one finishes) and takes the value. The program's exported functions run after loading, as they run in Node after the entry module's evaluation. The evaluator drains the realm’s promise jobs under its time limit. Native promises and combinators can compute data, including recoveries from rejection. An uncaught rejection or an await that cannot settle through promise jobs and timers fails conversion.
+
+A statement with top-level `await` can also wait for `setTimeout` (and cancel with `clearTimeout`): the evaluator runs timers on a virtual clock, each after the promise jobs run out, in the order Node.js fires them. Node orders pending timers by expiry, the time on its loop clock when a timer was set plus its delay; all timers one task sets share that time, so they fire by delay, then in the order they were set. A timer set by a later task (a timer callback, or what its promise jobs run) while a timer with a longer delay from an earlier task is pending fails conversion, since which fires first depends on how long the code between them took; so does a timer still pending when the modules finish loading (Node would fire it among the program's calls). Other host effects (I/O, `setInterval`, `setImmediate`) and mutable module state remain unavailable. Top-level `await` in a module that only `import()` loads, or in the graph an `import()` loads first, fails at conversion: Node evaluates such a module asynchronously, which changes when the import settles.
 
 ### Module loading
 

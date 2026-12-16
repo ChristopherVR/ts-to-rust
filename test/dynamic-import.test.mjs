@@ -889,8 +889,6 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /import\(\) is supported as `const m = await import\(\.\.\.\)`/u],
   ['a catch returning a substitute namespace', `${USE}const m = await import('./entry.js').catch(() => ({ N: 2 })); return m.N; }\nexport const N = 1;`,
     /an import catch callback must throw/u],
-  ['a namespace stored in a value', `${USE}const m = await import('./entry.js'); const box = { m: m }; return box.m.N; }\nexport const N = 1;`,
-    /module namespace object used as a value is unsupported/u],
   ['a namespace that is a thenable', `export function then(): void {}\n${USE}await import('./entry.js'); return 1; }`,
     /import\(\) of a module that exports then is unsupported/u],
 ]));

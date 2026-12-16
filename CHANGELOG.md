@@ -38,6 +38,15 @@ release workflow uses it as the GitHub release notes.
   stored in a local. `BigInt64Array` and `BigUint64Array` compile (construction, element reads
   and writes, iteration, `slice`, `getRandomValues`). On `wasm32`, `node:crypto`'s `randomBytes`
   and `randomUUID` use the host's `crypto.getRandomValues`.
+- Module namespace objects are runtime values: they can be stored in variables, fields, arrays,
+  Sets and class instances, returned, and passed to arrow functions, methods and generic
+  functions (namespace parameters may be reassigned, and their functions used as values). They
+  keep their identity and live bindings. `JSON.stringify(ns)`, `Object.values(ns)`,
+  `Object.entries(ns)` and `Object.prototype.toString.call(ns)` (`[object Module]`) match
+  Node.js. An `import()` promise can be used as any promise value (returned, stored in an
+  array, passed to `Promise.all` or a `.then` callback); it fulfills with the namespace.
+- Top-level `await` can wait for `setTimeout` timers (and `clearTimeout`) when Node.js's order
+  of the pending timers does not depend on timing.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.

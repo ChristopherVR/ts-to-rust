@@ -191,6 +191,149 @@ export const Z = plain() + 1;
 `,
 }, ['main']));
 
+// A namespace held in a variable, a field, an array, a Set or a class, returned or passed to an
+// arrow function, a method or a generic function, is its module: reads stay live, and it is the
+// same object each time (`===`).
+test('namespaces are runtime values: stored, returned, passed and compared', t => compareModules(t, {
+  'entry.ts': `import * as lib from './lib.js';
+import * as other from './other.js';
+import * as root from './root.js';
+import * as self from './entry.js';
+type NS = typeof lib;
+function pick(n: number): NS { return n > 0 ? lib : other; }
+class Holder {
+  constructor(public ns: NS) {}
+  read(): string { return this.ns.label + this.ns.count; }
+  swap(next: NS): void { this.ns = next; }
+}
+function generic<T extends { label: string }>(m: T): string { return m.label; }
+function reassigned(m: NS, flip: boolean): string { if (flip) m = other; return m.label; }
+function used(m: NS): string { return m.title; }
+export function main(): string {
+  let m: NS = lib;
+  const before = m.label;
+  m = other;
+  const list = [lib, other];
+  const box = { ns: lib };
+  const got = pick(0);
+  lib.bump();
+  return before + m.label + list[1]!.count + box.ns.count + got.label + (list[0] === lib) + (got === other) + (pick(1) === box.ns)
+    + (pick(1) !== pick(0));
+}
+export function more(): string {
+  const show = (m: NS): string => m.label + ':' + m.count;
+  const h = new Holder(lib);
+  const first = h.read();
+  h.swap(other);
+  const all: NS[] = [lib, other, root.nested];
+  const g = [used][0]!;
+  const { label, count } = all[1]!;
+  const maybe: NS | undefined = all.length > 5 ? lib : undefined;
+  return first + h.read() + all.map(show).join(',') + generic(lib) + generic(other) + reassigned(lib, true) + reassigned(lib, false)
+    + g(other) + label + count + typeof all[0] + (maybe?.label ?? 'none') + (all[2] === lib);
+}
+export function keyed(): string {
+  const set = new Set<NS>([lib, other, lib]);
+  const chosen: NS = set.size > 1 ? other : lib;
+  const key: 'label' | 'title' = set.size > 1 ? 'title' : 'label';
+  chosen.bump();
+  return set.size + ':' + set.has(other) + ':' + Object.keys(chosen).join() + ':' + ('bump' in chosen) + ':' + chosen[key] + ':'
+    + chosen.default(3) + ':' + other.count;
+}
+// The entry module's own namespace (module number 0) is an object, so truthy.
+export function truthy(): string {
+  let calls = 0;
+  const choose = (n: number): NS => { calls++; return n > 0 ? lib : other; };
+  const all = [self, lib];
+  const first = all[0];
+  const maybe: typeof self | undefined = all.length > 9 ? self : undefined;
+  return String(!!first) + [first, maybe].filter(Boolean).length + (first ? 'y' : 'n') + (!first) + (maybe ? 'y' : 'n') + (all[0]! === self) + typeof choose(1)
+    + (choose(0) ? 'y' : 'n') + calls;
+}
+`,
+  'lib.ts': LIB,
+  'other.ts': OTHER,
+  'root.ts': "export * as nested from './lib.js';\nexport const tag = 'root';\n",
+}, ['main', 'more', 'keyed', 'truthy']));
+
+// JSON.stringify writes the exports in property order (live values, without functions and
+// classes); Object.prototype.toString gives the Module tag.
+test('JSON.stringify, Object.values, Object.entries and the tag of a namespace', t => compareModules(t, {
+  'entry.ts': `import * as lib from './lib.js';
+import * as other from './other.js';
+import * as data from './data.js';
+import * as strs from './strs.js';
+export function main(): string {
+  const all = [lib, other];
+  const m = all[1]!;
+  const maybe = all.length > 3 ? lib : undefined;
+  return Object.prototype.toString.call(m) + Object.prototype.toString.call(lib) + Object.prototype.toString.call(maybe)
+    + Object.prototype.toString.call(maybe ?? m);
+}
+export function written(): string {
+  const before = JSON.stringify(data);
+  data.inc();
+  const both = [strs, strs];
+  const s = both[0]!;
+  return before + JSON.stringify(data) + JSON.stringify(lib) + JSON.stringify(s) + Object.values(s).join()
+    + Object.entries(strs).map(([k, v]) => k + '=' + v).join('&') + Object.values(data.sub).length;
+}
+`,
+  'lib.ts': LIB,
+  'other.ts': OTHER,
+  'data.ts': "export const b = 'bee';\nexport let a = 1;\nexport function inc(): void { a++; }\nexport const list: number[] = [1, 2];\nexport * as sub from './sub.js';\nexport const z: boolean = true;\n",
+  'sub.ts': "export const x = 'X';\nexport const n: number = 4;\n",
+  'strs.ts': "export const one: string = '1';\nexport const two: string = '2';\nexport const sub2: string = 's';\n",
+}, ['main', 'written']));
+
+// Any consumer of an import() promise: it fulfills with the namespace when Node's loader
+// settles it, and the namespace is the one static imports see.
+test('import() promises are ordinary values that fulfill with the namespace', t => compareModules(t, {
+  'entry.ts': `import * as lib from './lib.js';
+type Dyn = typeof import('./dyn.js');
+function show(m: Dyn): string { return m.label + m.hit(); }
+function later(): Promise<Dyn> { return import('./dyn.js'); }
+async function load(): Promise<typeof lib> { return import('./lib.js'); }
+export async function main(): Promise<string> {
+  const log: string[] = [];
+  const tick = (n: number): Promise<void> => n > 0 ? Promise.resolve().then(() => { log.push('t' + n); return tick(n - 1); }) : Promise.resolve();
+  const ticking = tick(14);
+  const loads = [import('./lib.js'), later()];
+  const chained = later().then(m => show(m)).then(text => { log.push('chain:' + text); return text; });
+  later().then(m => log.push('direct:' + m.hits));
+  const [a, d] = await Promise.all(loads);
+  log.push('all:' + a!.label + (a === lib));
+  const again = await later();
+  log.push('same:' + (again === d) + show(again));
+  const m = await load();
+  log.push('load:' + (m === lib) + [m, await import('./lib.js')].length);
+  await chained;
+  await ticking;
+  return log.join(' ');
+}
+`,
+  'lib.ts': LIB,
+  'dyn.ts': "import { label as l } from './lib.js';\nexport const label: string = 'dyn' + l.length;\nexport let hits = 0;\nexport function hit(): number { return ++hits; }\n",
+}, ['main']));
+
+// Top-level await on timers: sibling async modules run while one waits, and timers fire in
+// Node's order (b's promise job first, then c's 3 ms timer, a's 5 ms timer, c's second timer).
+test('top-level await can wait for timers whose order Node.js fixes', t => compareModules(t, {
+  'log.ts': 'export const order: string[] = [];\n',
+  'a.ts': "import { order } from './log.js';\norder.push('a1');\nawait new Promise<void>(resolve => setTimeout(resolve, 5));\norder.push('a2');\nexport const A: number = order.length;\n",
+  'b.ts': "import { order } from './log.js';\norder.push('b');\nawait Promise.resolve();\norder.push('b2');\nexport const B: number = order.length;\n",
+  'c.ts': "import { order } from './log.js';\nconst delay = (ms: number): Promise<number> => new Promise<number>(resolve => setTimeout(() => resolve(ms), ms));\n"
+    + "order.push('c' + await delay(3));\norder.push('c' + await delay(5));\nexport const C: string = order.join();\n",
+  'entry.ts': `import { A } from './a.js';
+import { B } from './b.js';
+import { C } from './c.js';
+import { order } from './log.js';
+await new Promise<void>(resolve => { const cleared = setTimeout(() => order.push('never'), 1); clearTimeout(cleared); resolve(); });
+export const V: number = await new Promise<number>(resolve => setTimeout(() => resolve(order.length), 2));
+export function main(): string { return A + ' | ' + B + ' | ' + C + ' | ' + V + ' | ' + order.join(); }
+`,
+}, ['main']));
+
 test('namespace values and cycles that cannot be compiled exactly fail at conversion', t => {
   const lib = { 'lib.ts': LIB };
   const cycle = line => ({
@@ -205,15 +348,41 @@ export function main(): string { return f(lib) + f({ label: 'x' }); }` }, /this 
     ['an exported entry function taking a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function f(m: typeof lib): string { return m.label; }
 export function main(): string { return f(lib); }` }, /an entry-point function cannot take a module namespace/u],
-    ['a namespace function used as a value', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-function f(m: typeof lib): string { return m.label; }
+    ['a namespace function used as a value with a structural parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+function f(m: { label: string }): string { return m.label; }
 export function main(): string { const g = [f][0]!; return f(lib) + g(lib); }` }, /must be called directly, not used as a value/u],
-    ['a reassigned namespace parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-function f(m: typeof lib): string { m = lib; return m.label; }
+    ['a reassigned structural namespace parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+function f(m: { label: string }): string { m = lib; return m.label; }
 export function main(): string { return f(lib); }` }, /cannot be reassigned/u],
-    ['a namespace parameter returned', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-function f(m: typeof lib): typeof lib { return m; }
-export function main(): string { return f(lib).label; }` }, /selected module namespace object used as a value/u],
+    ['a namespace converted to a string', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const all = [lib]; return 'is ' + all[0]!; }` }, /converting a module namespace object to a string throws a TypeError/u],
+    ['an entry function returning a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { return lib.label; }
+export function get(): typeof lib { return lib; }` }, /an entry-point function cannot take or return a module namespace/u],
+    ['a namespace or a number in one value', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+function count(all: Array<typeof lib | number>): number { return all.length; }
+export function main(): string { return count([lib, 1]) + ''; }` },
+    /a module namespace and other values in one union/u],
+    ['a plain object where a namespace is expected', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string {
+  const all = [lib];
+  const x: typeof lib = { label: 'x', count: 0, bump(): void {}, default: (n: number): number => n, title: 't' };
+  return x.label + all.length;
+}` }, /expected module, got record/u],
+    ['a namespace where a plain object is expected', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const objs: { label: string }[] = [lib, { label: 'x' }]; return objs[0]!.label; }` }, /got module/u],
+    ['Object.values of a namespace with functions', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { return String(Object.values(lib).length); }` }, /Object\.values of this module namespace|Object\.values of a module namespace with function/u],
+    ['JSON.stringify of a namespace with indentation', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { return JSON.stringify(lib, null, 2); }` }, /JSON\.stringify of a module namespace takes no replacer or indentation/u],
+    ['top-level timers of different tasks in an order that depends on timing', {
+      'a.ts': 'await new Promise<void>(resolve => setTimeout(resolve, 5));\nexport const A: number = 1;\n',
+      'c.ts': 'await new Promise<void>(resolve => setTimeout(resolve, 3));\nawait new Promise<void>(resolve => setTimeout(resolve, 1));\nexport const C: number = 2;\n',
+      'entry.ts': "import { A } from './a.js';\nimport { C } from './c.js';\nexport function main(): string { return String(A + C); }\n",
+    }, /a timer set while a longer timer of an earlier task is pending/u],
+    ['a top-level timer still pending when the modules load', {
+      'entry.ts': "await new Promise<void>(resolve => { setTimeout(() => {}, 5); resolve(); });\nexport function main(): string { return 'x'; }\n",
+    }, /a timer is still pending when the modules finish loading/u],
     ['a runtime key selecting exports of different types', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export async function main(path: './lib.js', key: 'label' | 'count'): Promise<string> { const m = await import(path); return String(m[key]); }` },
     /must have matching types/u],
