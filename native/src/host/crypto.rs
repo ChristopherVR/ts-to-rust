@@ -1,7 +1,8 @@
 /// Web Crypto (`crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle`), embedded in
 /// generated code that uses it (see docs/language/host-apis.md).
 ///
-/// Random bytes come from the operating system (`getrandom`); digests, HMAC and AES-CBC from
+/// Random bytes come from the operating system (`getrandom`), or on `wasm32` from the
+/// JavaScript host's `crypto.getRandomValues`; digests, HMAC and AES-CBC from
 /// the RustCrypto crates. Errors are the `DOMException`s Node.js rejects with, and promises
 /// settle when Node.js's do: argument errors at once or one job later, finished operations in
 /// a host task (a macrotask, as Node.js's thread pool completes them).
@@ -77,8 +78,31 @@ pub mod __tsr_host_crypto {
         }
     }
 
+    /// Random bytes from the operating system, or on `wasm32` from the JavaScript host's
+    /// `crypto.getRandomValues` (Node.js's, a browser's or a worker's).
     fn random_bytes(bytes: &mut [u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
         ::getrandom::fill(bytes).expect("the operating system provides random bytes");
+        #[cfg(target_arch = "wasm32")]
+        random_host::fill(bytes);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    mod random_host {
+        use ::wasm_bindgen::prelude::*;
+
+        #[wasm_bindgen]
+        unsafe extern "C" {
+            #[wasm_bindgen(js_namespace = crypto, js_name = getRandomValues)]
+            fn __tsr_get_random_values(bytes: &mut [u8]);
+        }
+
+        /// `crypto.getRandomValues` fills at most 65536 bytes a call.
+        pub(super) fn fill(bytes: &mut [u8]) {
+            for chunk in bytes.chunks_mut(65_536) {
+                __tsr_get_random_values(chunk);
+            }
+        }
     }
 
     /// `crypto.getRandomValues(values)`: fills an integer typed array of at most 65536 bytes
@@ -1248,6 +1272,31 @@ pub mod __tsr_host_crypto {
     // @end-helper
 
     // @helper host_subtle_gen
+    /// A new key's secret: random bytes from the operating system, or on `wasm32` from the
+    /// JavaScript host's `crypto.getRandomValues`.
+    fn secret_bytes(bytes: &mut [u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        ::getrandom::fill(bytes).expect("the operating system provides random bytes");
+        #[cfg(target_arch = "wasm32")]
+        secret_host::fill(bytes);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    mod secret_host {
+        use ::wasm_bindgen::prelude::*;
+
+        #[wasm_bindgen]
+        unsafe extern "C" {
+            #[wasm_bindgen(js_namespace = crypto, js_name = getRandomValues)]
+            fn __tsr_get_random_values(bytes: &mut [u8]);
+        }
+
+        /// A key is at most 128 bytes, within one call's limit.
+        pub(super) fn fill(bytes: &mut [u8]) {
+            __tsr_get_random_values(bytes);
+        }
+    }
+
     /// `crypto.subtle.generateKey({ name: 'AES-CBC' | 'AES-CTR' | 'AES-GCM' | 'AES-KW', length }, extractable, usages)`.
     pub fn generate_aes_key(
         _: Subtle,
@@ -1286,7 +1335,7 @@ pub mod __tsr_host_crypto {
             }
         };
         let mut secret = ::std::vec![0u8; byte_len];
-        ::getrandom::fill(&mut secret).expect("the operating system provides random bytes");
+        secret_bytes(&mut secret);
         host_ready(Ok(secret_key(alg, &secret, extractable, usages)))
     }
 
@@ -1327,7 +1376,7 @@ pub mod __tsr_host_crypto {
             ));
         };
         let mut secret = ::std::vec![0u8; byte_len];
-        ::getrandom::fill(&mut secret).expect("the operating system provides random bytes");
+        secret_bytes(&mut secret);
         host_ready(Ok(secret_key(Algorithm::Hmac(hash), &secret, extractable, usages)))
     }
     // @end-helper

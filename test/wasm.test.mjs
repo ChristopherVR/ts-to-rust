@@ -1,9 +1,10 @@
 // Programs compiled to wasm32 behave as Node.js runs them, in Node.js and in a browser: the event
 // loop yields to the host while it waits, timers and the clock come from the host, and console
 // output goes to the host console (see docs/generated-code.md#webassembly).
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { httpFixture } from './support/host.mjs';
+import { httpFixture, workspace } from './support/host.mjs';
 import { compareWasm } from './support/wasm.mjs';
 
 test('wasm32: generated integer, byte and UTF-16 loops match Node in both hosts', async t => {
@@ -163,4 +164,93 @@ export async function main(): Promise<string> {
   return 'done';
 }
 `, 'main');
+});
+
+// Web Crypto's random source on wasm32 is the host's `crypto.getRandomValues`.
+test('wasm32: getRandomValues, randomUUID and generated keys use the host random source', async t => {
+  await compareWasm(t, `
+export async function main(): Promise<string> {
+  const bytes = crypto.getRandomValues(new Uint8Array(65536));
+  const words = new Uint32Array(64);
+  crypto.getRandomValues(words);
+  const seen = new Uint8Array(256);
+  let distinct = 0;
+  for (const b of bytes) {
+    if (seen[b] === 0) distinct += 1;
+    seen[b] = 1;
+  }
+  console.log(String(bytes.length), distinct > 200 ? 'bytes vary' : 'bytes repeat', words.some(w => w !== 0) ? 'words set' : 'words zero');
+  try {
+    const large = new Uint8Array(65537);
+    crypto.getRandomValues(large);
+  } catch (error) {
+    console.log((error as Error).name);
+  }
+  const ids: string[] = [crypto.randomUUID(), crypto.randomUUID()];
+  const shape = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  console.log(String(ids.every(id => shape.test(id))), String(ids[0] !== ids[1]));
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+  const other = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', key));
+  const otherRaw = new Uint8Array(await crypto.subtle.exportKey('raw', other));
+  console.log(String(raw.length), String(raw.some((b, i) => b !== otherRaw[i])));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode('secret'));
+  const opened = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, sealed);
+  return new TextDecoder().decode(opened);
+}
+`, 'main');
+});
+
+// File I/O on wasm32 is Node.js's own node:fs (process.getBuiltinModule), so results and error
+// messages are Node.js's. A page has no file system: --target browser rejects node:fs.
+test('wasm32: node:fs and node:fs/promises use the Node.js host', async t => {
+  await compareWasm(t, `
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync, renameSync } from 'node:fs';
+import { readFile, writeFile, stat } from 'node:fs/promises';
+
+function failure(run: () => void): string {
+  try {
+    run();
+    return 'no error';
+  } catch (error) {
+    return (error as Error).name + ': ' + (error as Error).message;
+  }
+}
+
+export async function main(): Promise<string> {
+  rmSync('wasm-files', { recursive: true, force: true });
+  console.log(String(existsSync('wasm-files')));
+  mkdirSync('wasm-files/nested', { recursive: true });
+  writeFileSync('wasm-files/a.txt', 'h\\u00e9llo');
+  appendFileSync('wasm-files/a.txt', ' world');
+  writeFileSync('wasm-files/b.bin', new Uint8Array([0, 1, 255]));
+  console.log(readFileSync('wasm-files/a.txt', 'utf8'), readFileSync('wasm-files/b.bin').join(','));
+  console.log(readdirSync('wasm-files').sort().join(','));
+  const info = statSync('wasm-files/a.txt');
+  console.log(String(info.isFile()), String(info.isDirectory()), String(info.size));
+  renameSync('wasm-files/b.bin', 'wasm-files/c.bin');
+  console.log(String(existsSync('wasm-files/b.bin')), String(existsSync('wasm-files/c.bin')));
+  console.log(failure(() => { readFileSync('wasm-files/missing.txt'); }));
+  console.log(failure(() => mkdirSync('wasm-files/nested')));
+  await writeFile('wasm-files/p.txt', 'promised');
+  console.log(await readFile('wasm-files/p.txt', 'utf8'), String((await stat('wasm-files/nested')).isDirectory()));
+  try {
+    await readFile('wasm-files/none.txt');
+  } catch (error) {
+    console.log((error as Error).message);
+  }
+  rmSync('wasm-files', { recursive: true });
+  return String(existsSync('wasm-files'));
+}
+`, 'main', { browser: false });
+});
+
+test('wasm32: --target browser rejects node:fs, since a page has no file system', t => {
+  const space = workspace(t, ['--target', 'browser']);
+  space.write('entry.ts', `import { readFileSync } from 'node:fs';
+export function read(): string { return readFileSync('a.txt', 'utf8'); }`);
+  const result = space.compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /node:fs is not available with --target browser, which has no file system/u);
 });

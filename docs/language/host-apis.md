@@ -20,7 +20,7 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_encoding` | `TextDecoder` for labels computed at run time and the single-byte encodings | none (std) |
 | `__tsr_host_time` | `performance.now()` | none (std) |
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
-| `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std) |
+| `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std); `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32`, where Node.js's own `node:fs` does the I/O |
 | `__tsr_host_os` | `node:os` | none (std) |
 | `__tsr_host_console` | Console output, inspection of primitives, groups and assertions | none (std) |
 | `__tsr_host_path` | `node:path` | none (std) |
@@ -30,7 +30,7 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_buffer` | `new Uint8Array(buffer, offset, length)` of an `ArrayBuffer` result | none (std) |
 | `__tsr_host_node_buffer` | Node.js `Buffer` allocation, shared views, encoding and decoding | none (std) |
 | `__tsr_host_blob` | In-memory Blob construction, slicing and asynchronous reads | none (std) |
-| `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` |
+| `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` on targets other than `wasm32`; `wasm-bindgen = "=0.2.130"` on `wasm32`, where the host's `crypto.getRandomValues` is the source |
 | `__tsr_host_crypto`, subtle part | `crypto.subtle` | `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `hmac = "=0.12.1"`, `aes = "=0.8.4"`, `cbc = "=0.1.2"` (feature `alloc`) |
 | (inline) | `structuredClone` | none |
 | `__tsr_host_fetch` | `fetch`, `Response`, `Headers` (see [`fetch`](#fetch)) | `ureq = "=3.6.0"` (features `rustls`, `gzip`) on targets other than `wasm32`; `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32` |
@@ -376,7 +376,7 @@ Fails at conversion: the `options` argument (transfer lists), and values whose c
 
 ### `crypto.getRandomValues`
 
-`crypto.getRandomValues(array)` fills an `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array` or `Uint32Array` with random values from the operating system (`getrandom`):
+`crypto.getRandomValues(array)` fills an `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array` or `Uint32Array` with random values from the operating system (`getrandom`; on `wasm32`, the JavaScript host's `crypto.getRandomValues`):
 
 - as a statement on a local (or a parameter the function changes, which callers lend mutably, as for `bytes.fill`);
 - as a value of a fresh array: `crypto.getRandomValues(new Uint32Array(1))[0]`.
