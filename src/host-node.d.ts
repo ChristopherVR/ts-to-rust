@@ -424,6 +424,8 @@ interface ImportMeta {
   readonly dirname: string;
   /** The path of the module's source file. */
   readonly filename: string;
+  /** Whether Node.js started the program with this module (false in every module but the entry). */
+  readonly main: boolean;
 }
 
 /** CommonJS (`.cts`): the directory and the path of the module's source file. */

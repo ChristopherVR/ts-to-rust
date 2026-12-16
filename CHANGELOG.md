@@ -3,6 +3,14 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## Unreleased
+
+- Modules: a namespace can be passed to functions called directly (it stays a live view of the
+  module passed), read with a runtime key typed as a finite union of export names, and listed
+  with `Object.keys(ns)` and `key in ns`. `import.meta.main` compiles (as `false`) in modules the
+  entry imports. Import cycles may read, while loading, bindings of modules Node.js evaluates
+  first; reads Node would reject with a TDZ error still fail at conversion.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly

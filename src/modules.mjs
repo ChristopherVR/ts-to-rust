@@ -72,6 +72,7 @@ function metaBinding(statement, checker, isResolver) {
   }
   if (ts.isIdentifier(name)) {
     const direct = importMetaField(value);
+    if (direct === 'main') return;
     if (direct) return { aliases: [], text: location(name, direct, list.declarations[0].type?.getText()) };
     return;
   }
@@ -367,10 +368,71 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   }
 
   // Fails at the first load-time reference from `module` to a binding of another module of its
-  // cycle: in top-level code, variable initializers (a function or arrow initializer is not
-  // run), class heritage and static members, reached through the module's own functions and
-  // classes that load-time code mentions.
+  // cycle that Node.js may not have initialized yet: in top-level code, variable initializers (a
+  // function or arrow initializer is not run), class heritage and static members, reached through
+  // the functions and classes that load-time code mentions. Node evaluates a graph without
+  // top-level await depth first, each module after the modules it requests (in source order), so
+  // a binding of a module evaluated before this one is initialized, and so is every function
+  // declaration (hoisted); any other read would throw a TDZ ReferenceError as the module loads.
+  let evaluated;
+  function evaluationOrder() {
+    if (evaluated !== undefined) return evaluated;
+    evaluated = null;
+    // Top-level await changes the order, and the compile-time evaluator runs TypeScript's
+    // CommonJS, which requests a module where its import stands: imports must come first.
+    if (asyncModules.size) return evaluated;
+    const position = new Map();
+    const runtime = statement => !typeOnlyStatement(statement) && !ts.isFunctionDeclaration(statement)
+      && !(ts.isModuleDeclaration(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword))
+      && !(ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement) || ts.isExportDeclaration(statement));
+    const order = [];
+    const seen = new Set();
+    let ordered = true;
+    (function evaluate(module) {
+      if (seen.has(module)) return;
+      seen.add(module);
+      let code = false;
+      for (const statement of module.statements) {
+        if (runtime(statement)) code = true;
+        if (ts.isImportEqualsDeclaration(statement) && !statement.isTypeOnly) ordered = false;
+        const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) ? statement.moduleSpecifier : undefined;
+        const target = specifier && requested(statement) && dependencies.get(specifier);
+        if (!target) continue;
+        if (code) ordered = false;
+        evaluate(target);
+      }
+      position.set(module, order.length);
+      order.push(module);
+    })(source);
+    if (ordered) evaluated = position;
+    return evaluated;
+  }
+  // Whether TypeScript's JavaScript keeps a static import or re-export (it drops those naming
+  // only types or never used as values).
+  function requested(statement) {
+    if (ts.isImportDeclaration(statement)) {
+      const clause = statement.importClause;
+      if (clause?.isTypeOnly) return false;
+      const options = program.getCompilerOptions();
+      if (!clause || options.verbatimModuleSyntax || options.preserveValueImports) return true;
+      const bindings = clause.namedBindings;
+      const names = [...clause.name ? [clause.name] : [], ...bindings && ts.isNamespaceImport(bindings) ? [bindings.name] : [],
+        ...bindings && ts.isNamedImports(bindings) ? bindings.elements.filter(element => !element.isTypeOnly).map(element => element.name) : []];
+      const used = valueReferences(statement.getSourceFile());
+      return names.some(name => used.has(checker.getSymbolAtLocation(name)));
+    }
+    if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier || statement.isTypeOnly) return false;
+    if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+      return statement.exportClause.elements.some(element => !element.isTypeOnly && isValue(checker.getSymbolAtLocation(element.name)));
+    }
+    if (statement.exportClause) return true;
+    const exported = checker.getSymbolAtLocation(statement.moduleSpecifier);
+    return Boolean(exported && checker.getExportsOfModule(exported).some(isValue));
+  }
+
   function checkCycle(module, members) {
+    const position = evaluationOrder();
+    const before = target => position?.has(target) && position.has(module) && position.get(target) < position.get(module);
     const seen = new Set();
     const importedFrom = symbol => {
       const declaration = symbol?.declarations?.[0];
@@ -379,24 +441,56 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (!statement) return undefined;
       const specifier = ts.isImportDeclaration(statement) ? statement.moduleSpecifier : statement.moduleReference.expression;
       const target = dependencies.get(specifier);
-      return target && members.has(target) && target !== module ? specifier.text : undefined;
+      return target && members.has(target) && target !== module ? { specifier, target } : undefined;
     };
+    const resolved = symbol => {
+      for (let visited = 0; symbol && symbol.flags & ts.SymbolFlags.Alias && visited < 64; visited++) {
+        if (!symbol.declarations?.length) return undefined;
+        symbol = checker.getImmediateAliasedSymbol(symbol);
+      }
+      return symbol;
+    };
+    const tdz = (node, from) => fail(node, `module initialization reads ${node.text} from ${from}, which is part of an import cycle and may not be initialized yet (a TDZ ReferenceError in JavaScript: Node.js evaluates it after this module); cyclic imports are supported when only functions use them or the module read is evaluated first`);
+    const follow = declaration => {
+      if (seen.has(declaration)) return;
+      if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration)
+          || ts.isVariableDeclaration(declaration) && declaration.initializer && ts.isFunctionLike(declaration.initializer)) {
+        seen.add(declaration);
+        scan(declaration);
+      }
+    };
+    const name = file => file.fileName.split(/[\\/]/u).pop();
+    function read(node, declaration) {
+      const owner = declaration.getSourceFile();
+      if (owner === module || !numbers.has(owner)) {
+        if (owner === module) follow(declaration);
+        return;
+      }
+      if (ts.isFunctionDeclaration(declaration)) follow(declaration);
+      else if (ts.isSourceFile(declaration) ? before(declaration) : before(owner)) follow(declaration);
+      else tdz(node, name(owner));
+    }
     function scan(node) {
       if (ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
       if (ts.isIdentifier(node)) {
         const symbol = checker.getSymbolAtLocation(node);
-        const from = symbol && symbol.flags & ts.SymbolFlags.Alias && importedFrom(symbol);
-        if (from) {
-          fail(node, `module initialization reads ${node.text} from ${from}, which is part of an import cycle and may not be initialized yet (a TDZ error in JavaScript); cyclic imports are supported when only functions use them`);
-        }
-        // The module's own functions and classes run (or are defined) with this code.
-        for (const declaration of symbol?.declarations ?? []) {
-          if (declaration.getSourceFile() !== module || seen.has(declaration)) continue;
-          if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration)
-              || ts.isVariableDeclaration(declaration) && declaration.initializer && ts.isFunctionLike(declaration.initializer)) {
-            seen.add(declaration);
-            scan(declaration);
+        if (symbol && symbol.flags & ts.SymbolFlags.Alias) {
+          if (!position) {
+            const from = importedFrom(symbol);
+            if (from) tdz(node, from.specifier.text);
+            return;
           }
+          const target = resolved(symbol);
+          const declaration = target?.valueDeclaration ?? target?.declarations?.find(ts.isSourceFile);
+          if (declaration) read(node, declaration);
+          return;
+        }
+        for (const declaration of symbol?.declarations ?? []) {
+          const owner = declaration.getSourceFile();
+          // The module's own functions and classes run (or are defined) with this code; in
+          // another module's function this load runs, its module bindings must be initialized.
+          if (owner === module) follow(declaration);
+          else if (position && numbers.has(owner) && isModuleBinding(declaration)) read(node, declaration);
         }
         return;
       }
@@ -426,10 +520,19 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       scan(statement);
     }
   }
+  // A top-level declaration of a module (not a local of one of its functions).
+  function isModuleBinding(declaration) {
+    let statement = declaration;
+    while (statement.parent && !ts.isSourceFile(statement.parent)) {
+      if (ts.isFunctionLike(statement.parent) || ts.isBlock(statement.parent) || ts.isClassLike(statement.parent)) return false;
+      statement = statement.parent;
+    }
+    return Boolean(statement.parent);
+  }
 
   function visit(module) {
     if (numbers.has(module)) return;
-    checkModuleSyntax(module, fail, call => dynamicCalls.push(call), (module, node) => {
+    checkModuleSyntax(module, module === source, fail, call => dynamicCalls.push(call), (module, node) => {
       if (!asyncModules.has(module)) asyncModules.set(module, node);
       let statement = node;
       while (statement.parent !== module) statement = statement.parent;
@@ -1035,7 +1138,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 // Module-level constructs whose JavaScript behavior depends on the host's module loader, which
 // compiled code does not have: modules are linked at compile time, functions are items and
 // module data is computed at compile time or built on first use (see docs/modules/resolution.md).
-function checkModuleSyntax(module, fail, dynamicImport, asyncModule) {
+function checkModuleSyntax(module, entry, fail, dynamicImport, asyncModule) {
   (function scan(node, inFunction) {
     if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword) {
       if (!inFunction) fail(node, 'import() at the top level is unsupported; import the module statically');
@@ -1052,8 +1155,11 @@ function checkModuleSyntax(module, fail, dynamicImport, asyncModule) {
       while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
       const field = importMetaField(parent);
       if (field === 'resolve') fail(node, 'import.meta.resolve needs a direct call with a constant string or finite string union');
+      if (field === 'main' && entry) {
+        fail(node, 'import.meta.main in the entry module depends on how the program starts (true for `node entry.js`, false when another module imports it); it is compiled in the modules the entry imports, where it is false');
+      }
       if (!ts.isTypeOfExpression(parent) && !field) {
-        fail(node, 'import.meta is unsupported here: use url, dirname, filename or a direct resolve call');
+        fail(node, 'import.meta is unsupported here: use url, dirname, filename, main (outside the entry module) or a direct resolve call');
       }
     }
     if (!inFunction && (ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier)) {

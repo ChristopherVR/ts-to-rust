@@ -378,6 +378,8 @@ export function createPromiseLowering(ctx) {
   // or a local nothing changes (JavaScript would share it).
   function checkAsyncArguments(args, locals) {
     for (const arg of args) {
+      // A module namespace passes its module's number.
+      if (ctx.namespaceArgument(arg)) continue;
       const type = ctx.valueType(ctx.typeAt(arg));
       // An async function owns a copy of its Uint8Array arguments too.
       if (!type || !ctx.isComposite(type) && type !== 'bytes') continue;

@@ -197,8 +197,10 @@ const evaluationSyntax = fileName => context => {
   const f = context.factory;
   const visit = node => {
     if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
-      return f.createObjectLiteralExpression(['url', 'dirname', 'filename'].map(name =>
-        f.createPropertyAssignment(name, f.createStringLiteral(moduleLocationValue(fileName, name)))));
+      // `main` is false: the entry module rejects it (src/modules.mjs).
+      return f.createObjectLiteralExpression([...['url', 'dirname', 'filename'].map(name =>
+        f.createPropertyAssignment(name, f.createStringLiteral(moduleLocationValue(fileName, name)))),
+      f.createPropertyAssignment('main', f.createFalse())]);
     }
     node = ts.visitEachChild(node, visit, context);
     if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return node;
