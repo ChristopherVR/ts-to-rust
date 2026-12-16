@@ -653,7 +653,7 @@ impl Emitter<'_> {
             })?;
             if errors & ERROR != 0 {
                 self.output.borrow_mut().insert_str(start, &format!(
-                    "{pad}let __tsr_disposal_{id}: ::core::result::Result<(), {ERROR_TYPE}> = {cleanup}: {{\n"
+                    "{pad}#[allow(unreachable_code)] // a disposer may never return\n{pad}let __tsr_disposal_{id}: ::core::result::Result<(), {ERROR_TYPE}> = {cleanup}: {{\n"
                 ));
                 self.line(depth + 1, "::core::result::Result::Ok(())");
                 self.line(depth, "};");
@@ -661,7 +661,7 @@ impl Emitter<'_> {
                     depth,
                     &format!("let {outcome} = match ({outcome}, __tsr_disposal_{id}) {{"),
                 );
-                self.line(depth + 1, "(::core::result::Result::Err(_), ::core::result::Result::Err(_)) => ::core::result::Result::Err(self::__tsr_error::Error::new(\"SuppressedError\", \"An error was suppressed during disposal\".encode_utf16().collect())),");
+                self.line(depth + 1, "(::core::result::Result::Err(prior), ::core::result::Result::Err(error)) => ::core::result::Result::Err(self::__tsr_error::Error::disposal(error, prior)),");
                 self.line(depth + 1, "(_, ::core::result::Result::Err(error)) => ::core::result::Result::Err(error),");
                 self.line(
                     depth + 1,
@@ -824,6 +824,12 @@ impl Emitter<'_> {
         let text = match part {
             CaughtPart::DomCode => return Ok((Scalar::F64, format!("{caught}.dom_code()"))),
             CaughtPart::Cause => return Ok((Scalar::error(), format!("{caught}.cause()"))),
+            CaughtPart::Error => {
+                return Ok((Scalar::error(), format!("{caught}.suppressed_part(0)")));
+            }
+            CaughtPart::Suppressed => {
+                return Ok((Scalar::error(), format!("{caught}.suppressed_part(1)")));
+            }
             CaughtPart::Errors => {
                 let Some(array) = Scalar::array(Scalar::error()) else {
                     return invalid("error array type unavailable");
@@ -977,7 +983,7 @@ impl Emitter<'_> {
                         format!("{caught}.is_dom_exception()")
                     }
                     (None, Some(builtin)) => {
-                        const BUILTINS: [&str; 7] = [
+                        const BUILTINS: [&str; 8] = [
                             "TypeError",
                             "RangeError",
                             "SyntaxError",
@@ -985,6 +991,7 @@ impl Emitter<'_> {
                             "EvalError",
                             "URIError",
                             "AggregateError",
+                            "SuppressedError",
                         ];
                         if !BUILTINS.contains(&builtin.as_str()) {
                             return invalid(format!("unsupported error constructor {builtin}"));

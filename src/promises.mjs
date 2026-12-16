@@ -11,7 +11,7 @@ import ts from 'typescript';
 const K = ts.SyntaxKind;
 const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
 const ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
-const ALL_ERRORS = [...ERRORS, 'AggregateError'];
+const ALL_ERRORS = [...ERRORS, 'AggregateError', 'SuppressedError'];
 // Globals the host platform layer (src/host.mjs) does not provide yet.
 const HOST_GLOBALS = new Set(['Worker', 'SharedWorker', 'DecompressionStream', 'CompressionStream',
   'XMLHttpRequest', 'WebSocket', 'createImageBitmap', 'requestAnimationFrame', 'FileReader',
@@ -457,6 +457,19 @@ export function createPromiseLowering(ctx) {
       if (message.type !== 'text') fail(args[1], 'error message must be a string');
       const cause = args.length >= 3 ? errorOptionsCause(args[2], locals) : undefined;
       return { kind: 'newerror', name: 'AggregateError', message: message.ir, errors: errorsIr, ...(cause ? { cause } : {}) };
+    }
+    if (bare.expression.text === 'SuppressedError') {
+      // `new SuppressedError(error, suppressed, message?)`.
+      if (args.length < 2 || args.length > 3 || args.some(ts.isSpreadElement)) {
+        fail(bare, 'SuppressedError takes an error, a suppressed error and an optional message');
+      }
+      const items = [errorValue(args[0], locals, 'throw'), errorValue(args[1], locals, 'throw')];
+      const message = args.length === 3 && !ctx.isUndefined(args[2])
+        ? ctx.expression(args[2], locals)
+        : { type: 'text', ir: { kind: 'textliteral', units: [] } };
+      if (message.type !== 'text') fail(args[2], 'error message must be a string');
+      return { kind: 'newerror', name: 'SuppressedError', message: message.ir,
+        errors: { kind: 'arrayliteral', type: 'array<error>', items } };
     }
     if (args.length > 2) fail(bare, 'Error constructor takes at most a message and options');
     const message = args.length >= 1 && !ctx.isUndefined(args[0])
@@ -1306,6 +1319,10 @@ export function createPromiseLowering(ctx) {
       while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (!isAsync(fn)) fail(node, 'await is only supported directly inside an async function');
       const value = awaitOperand(node.expression, locals);
+      // `await null;` / `await undefined;` for its pause alone: one promise job.
+      if (!value.ir && ts.isExpressionStatement(node.parent)) {
+        return { type: 'void', ir: { kind: 'await', value: { kind: 'void' }, fresh: true } };
+      }
       const operand = ctx.stripParens(node.expression);
       const settled = settleUnion(value, node, true);
       if (settled) return settled;

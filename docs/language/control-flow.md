@@ -96,11 +96,13 @@ A non-null assertion (`xs[i]!`, `bytes[i]!`) unwraps; where JavaScript would con
 
 Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)` of an optional string, number or boolean gives `"undefined"` when the value is missing.
 
+A chain can change a collection: `weakMap.get(key)?.push(x)`, `map.get(key)?.set(a, b)`, `obj.list?.push(x)` and `owner?.items.push(x)` run the change only when the base is present, as statements (and `obj.list?.push(x)` as a value). The change reaches the collection JavaScript changes: a collection read out of a field, an element or a `Map` becomes a [shared handle](sharing.md), and a change after a deeper `?.` (`owner?.items.push(x)`) needs a base with identity, a class instance or a record whose fields change.
+
 ## Resource disposal
 
 With the TypeScript `ESNext.Disposable` library, use a local `using` declaration to run a class’s zero-argument `[Symbol.dispose]()` method when control leaves the enclosing block. In an async function, `await using` prefers `[Symbol.asyncDispose]()` and waits for its `Promise<void>`. You can also call either method directly.
 
-A record can be a resource too: an object literal or a value of the library’s `Disposable` type, such as `using lock = { [Symbol.dispose]() { held = false; } }` or a function returning `Disposable`. The disposer can be a method, a function expression that reads `this`, or an arrow function. `await using` calls a record’s `[Symbol.asyncDispose]` when it has one, and otherwise falls back to `[Symbol.dispose]` as it does for classes. A class instance passed where `Disposable` is expected disposes the instance itself. The record’s fields must not change anywhere in the program, because JavaScript reads the disposer once when the resource is acquired. The library’s `AsyncDisposable` type (whose method returns `PromiseLike`) and async function values are unsupported, so write an async disposer as a function that returns a `Promise<void>`.
+A record can be a resource too: an object literal or a value of the library’s `Disposable` or `AsyncDisposable` type, such as `using lock = { [Symbol.dispose]() { held = false; } }` or a function returning `Disposable`. The disposer can be a method, a function expression that reads `this`, or an arrow function. An `[Symbol.asyncDispose]` disposer can also be an `async` method or an async arrow or function expression (`{ async [Symbol.asyncDispose]() { await flush(); } }`); like an async callback, it owns copies of the locals it captures, which must not change. `AsyncDisposable`’s method returns `PromiseLike<void>`; every disposer a program writes returns a `Promise<void>`, which `await using` awaits. `await using` calls a record’s `[Symbol.asyncDispose]` when it has one, and otherwise falls back to `[Symbol.dispose]` as it does for classes. A class instance passed where `Disposable` or `AsyncDisposable` is expected disposes the instance itself. The record’s fields must not change anywhere in the program, because JavaScript reads the disposer once when the resource is acquired.
 
 ~~~ts
 class Log { text = ''; }
@@ -123,7 +125,7 @@ export function example(): string {
 
 Resources are acquired once, from left to right, and disposed in reverse order. Cleanup runs on normal completion, `return`, `break`, `continue` and exceptions. If an initializer throws, previously acquired resources still get disposed. A return expression runs before cleanup. Inherited methods and overrides dispatch on the acquired instance.
 
-A cleanup failure propagates to the enclosing handler. If cleanup fails while another exception is pending, the handler sees a `SuppressedError` with Node’s name and message. Access to its nested `error` and `suppressed` values is unsupported.
+A cleanup failure propagates to the enclosing handler. If cleanup fails while another exception is pending, the handler sees a `SuppressedError` with Node’s name and message, whose `error` is the cleanup failure and whose `suppressed` is the pending exception. A catch clause narrowed with `e instanceof SuppressedError` reads both, and `new SuppressedError(error, suppressed, message)` makes one.
 
 If an instance has only `[Symbol.dispose]()`, `await using` calls it synchronously, ignores its return value (even a promise), and resumes cleanup in a promise job. A synchronous throw from that fallback also reaches the handler after the pause. A subclass can add an async disposer to a synchronous base class. The actual instance determines which method runs.
 
@@ -131,7 +133,22 @@ Both forms skip the method call for `null` and `undefined`. An empty `await usin
 
 Prefer declaring `[Symbol.asyncDispose]()` as an `async` method so failures reject its promise. In Node 24.14, a method that throws synchronously before returning a promise can run twice when a synchronous resource was acquired before it and an empty `await using` followed it. The compiled program calls the method once, so that case can report a different error.
 
-Module-level declarations, loop-header declarations, `DisposableStack` and disposable values other than class instances and records are outside this subset.
+A loop head can declare resources. `for (using r of resources)` (and `for (await using r of resources)`, `for await (using r of ...)`) disposes each value at the end of its iteration, also on `break`, `continue` and exceptions. `for (using r = open(); test; update)` disposes its resources once, when the loop ends.
+
+At module level, `using r = ...` is disposed when the module finishes loading. As other top-level code does, it runs when the modules load [at compile time](module-data.md#module-data-computed-at-compile-time): the resource and its disposer can use module data, module functions and built-ins, and only top-level code can use the resource.
+
+### Disposable stacks
+
+`DisposableStack` and `AsyncDisposableStack` collect disposers and run them in reverse order:
+
+- `stack.use(resource)` adds a resource (a class instance, record or another stack; `null` and `undefined` add nothing) and returns it, `stack.adopt(value, onDispose)` adds `onDispose(value)` and returns the value, and `stack.defer(onDispose)` adds a callback. Callbacks are arrow functions, function expressions or module functions; one held in a parameter is borrowed and cannot be stored.
+- `stack.dispose()` (`stack.disposeAsync()`, `[Symbol.dispose]()`, `[Symbol.asyncDispose]()`) runs the disposers once and marks the stack `disposed`; a later call does nothing. A disposer that throws while an earlier failure is pending replaces it with a `SuppressedError` whose `suppressed` is the earlier failure, and the last failure is thrown after every disposer has run.
+- `stack.move()` returns a new stack holding the disposers and marks the old one disposed, so a function can acquire several resources under `using` and return them only once all are acquired.
+- `use`, `adopt`, `defer` and `move` throw Node’s `ReferenceError` on a disposed stack.
+- A stack is itself a resource: `using stack = new DisposableStack()`, `await using stack = new AsyncDisposableStack()`.
+- An `AsyncDisposableStack` awaits each disposer with Node’s job timing: the promise of a resource’s `[Symbol.asyncDispose]()` or of an async callback, and `undefined` after a resource with only `[Symbol.dispose]()` or a synchronous callback (a synchronous throw is not awaited).
+
+Disposable values other than class instances, records and stacks are outside this subset.
 
 ## Symbols
 
@@ -147,6 +164,7 @@ Module-level declarations, loop-header declarations, `DisposableStack` and dispo
 - To test whether a record has a symbol field, use `key in item`, `Object.hasOwn(item, key)`, or `Object.prototype.hasOwnProperty.call(item, key)`. The key can be any symbol computed at run time. These checks compare identity and distinguish an absent optional field from a field set to `undefined`.
 - `Object.getOwnPropertySymbols(item)` returns the actual symbols of a record or class instance, in creation order. It skips string keys and prototype members. Instance fields appear in base-to-derived order even through a base-typed reference. Enumerating class fields without initializers requires JavaScript class field semantics (`useDefineForClassFields`, the default for ES2022 and later).
 - To select a declared symbol field at run time, give the key a type such as `typeof LEFT | typeof RIGHT`. A record with named fields can also use `item[key]`, `item[pick()]`, and writes such as `item[key]++`. Writes require all possible fields to have the same type. The receiver and key each run once, in that order.
+- An entry of an [open symbol index](records.md#dictionaries) or a symbol dictionary takes compound assignments as statements: `row[key]! += 2`, `row[key]!++`, `row[key] ??= 0`, `row[key] ||= v`, `row[key] &&= v`, and `+=` on strings. The receiver and key run once, then the entry is read, then the value runs (only when a logical assignment assigns), and the entry is written back in its position. A missing entry reads as `undefined`, so arithmetic on it gives `NaN` (`"undefined"` for `+=` on a string), as in JavaScript. As values (`const old = row[key]!++`) these updates fail at conversion.
 - To share a fixed record field or class member, use `const EDGE = Symbol.for('edge')` with a string literal or a variable of that literal type. Constants registered with the same key refer to one property across modules and functions. A record declaring several such aliases needs the same required field type for all of them. Duplicate class fields fail at conversion.
 - For a key computed at run time, use a [symbol dictionary](records.md#dictionaries), such as `const items: Record<symbol, string> = {}; items[Symbol.for(name)] = value;`. The registry accepts computed strings and `Symbol.keyFor` retrieves the registered name. For named fields on the same object, use a type such as `{ title: string; [key: symbol]: number }`. Read and write the fields independently with `row.title` and `row[key]`.
 - A fresh function-local `Symbol()` can key a record created in that call. Declare both constants directly in the function body and access the literal through its own binding, as in `const key = Symbol(); const item = { [key]: 1 }; return item[key];`.

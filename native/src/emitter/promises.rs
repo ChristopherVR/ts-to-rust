@@ -655,7 +655,21 @@ impl Emitter<'_> {
                         "{{ let __tsr_msg = {message}; let __tsr_name = {dom_name}; {ERROR}::dom_exception_text(__tsr_name, __tsr_msg) }}"
                     ));
                 }
-                let mut built = if name == "AggregateError" {
+                let mut built = if name == "SuppressedError" {
+                    // `new SuppressedError(error, suppressed, message)`: `errors` holds both.
+                    let Some(array) = Scalar::array(Scalar::error()) else {
+                        return invalid("error array type unavailable");
+                    };
+                    let Some(errs) = errors else {
+                        return invalid("SuppressedError needs its error and suppressed values");
+                    };
+                    let errs = self
+                        .expression(errs, scope)?
+                        .expect(array, "SuppressedError errors")?;
+                    format!(
+                        "{{ let mut __tsr_errs = {errs}.into_iter(); let __tsr_msg = {message}; let __tsr_error = __tsr_errs.next().expect(\"SuppressedError error\"); let __tsr_suppressed = __tsr_errs.next().expect(\"SuppressedError suppressed\"); {ERROR}::suppressed(__tsr_error, __tsr_suppressed, __tsr_msg) }}"
+                    )
+                } else if name == "AggregateError" {
                     let errs = match errors {
                         Some(errs) => {
                             let Some(array) = Scalar::array(Scalar::error()) else {
