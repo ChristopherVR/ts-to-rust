@@ -16,6 +16,17 @@ release workflow uses it as the GitHub release notes.
   a changing `let` without an initializer whose type includes `undefined` is shared through a
   cell. `C.name` and `typeof C` of local class values work, and `return { Item }` of a class
   declared in the function no longer fails.
+- Shared collections a loop or callback changes are read live, as in JavaScript: `for...of`
+  over a shared `Map` or `Set` (entries, `keys()`, `values()`) and their `forEach` read through a
+  cursor that visits entries added during the loop and skips deleted ones; `entries()`, `keys()`
+  and `values()` of a shared array, and its `forEach`, `filter`, `some`, `every`, `reduce`,
+  `reduceRight` and `flatMap` callbacks, read the current elements. A `Map` loop whose body
+  changed the map through an alias was iterated as a stale copy; it is now read live. A built-in
+  RangeError in a program without a `try` statement or async code ends the program as Node's
+  uncaught error does (its first line on standard error, exit code 1) instead of panicking.
+  Inside `try`, a non-null assertion read with a numeric literal key (`x![0]`) throws the
+  `TypeError` JavaScript throws.
+
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.

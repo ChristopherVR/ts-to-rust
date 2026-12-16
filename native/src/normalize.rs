@@ -107,11 +107,11 @@ pub mod __tsr_normalize {
     const LIMIT: usize = 536_870_888;
 
     /// `text.normalize(form)`: NFC (`compose`), NFD, NFKC (`compose` and `compatibility`) or
-    /// NFKD. A result longer than JavaScript strings can be is a RangeError, which panics.
+    /// NFKD. A result longer than JavaScript strings can be is an uncaught RangeError.
     pub fn normalize(text: &[u16], compose_parts: bool, compatibility: bool) -> Vec<u16> {
         match checked(text, compose_parts, compatibility) {
             Ok(out) => out,
-            Err(()) => panic!("RangeError: Invalid string length"),
+            Err(()) => super::__tsr_uncaught::fail(format_args!("RangeError: Invalid string length")),
         }
     }
 

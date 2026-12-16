@@ -3166,6 +3166,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isPropertyAccessExpression(parent) && parent.expression === use && !parent.questionDotToken) return parent.name.text;
     if (ts.isElementAccessExpression(parent) && parent.expression === use && !parent.questionDotToken
         && ts.isStringLiteral(parent.argumentExpression)) return parent.argumentExpression.text;
+    // A numeric literal key reads its canonical text (`x![1.0]` reads '1'); it runs no code
+    // before the read, so the TypeError comes first.
+    if (ts.isElementAccessExpression(parent) && parent.expression === use && !parent.questionDotToken
+        && ts.isNumericLiteral(parent.argumentExpression)) return String(Number(parent.argumentExpression.text));
     return undefined;
   }
 
@@ -4581,6 +4585,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (selected) return selected;
     }
     let value = lowerExpression(node, locals);
+    if (ts.isCallExpression(node)) liveUnsupported(node);
     const removal = value?.ir?.kind === 'mutate' && ['pop', 'shift'].includes(value.ir.op);
     if ((ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) || ts.isCallExpression(node))
         && (removal || ['dictget', 'mapget', 'arrayat', 'arraypop'].includes(value?.ir?.kind)) && definedOf(value.type)) {
@@ -4686,13 +4691,66 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function readShared(value, node) {
     const info = sharedCollections.size ? sharedCollectionOf(value.type) : undefined;
     if (!info) return value;
+    const target = liveTarget(node, info.items);
     const confined = confinedHandle(node);
-    if (confined) confinedStaleCheck(node, confined);
-    else staleCheck(node, info.items);
+    let live = false;
+    try {
+      if (confined) confinedStaleCheck(node, confined);
+      else staleCheck(node, info.items);
+    } catch (error) {
+      // A loop or callback method that can read the collection live (see liveLoops) stays
+      // exact however the statement changes it.
+      if (!String(error?.message).includes('reading a shared collection copies it')) throw error;
+      const method = !target && elementOf(info.items.type) && ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node
+        && ['map', 'find', 'findIndex', 'findLast', 'findLastIndex'].includes(node.parent.name.text) ? node.parent.name.text : undefined;
+      if (method) {
+        fail(node, `${method} of a shared array its callback may change cannot read it live: JavaScript would `
+          + (method === 'map' ? 'leave holes in the result for elements removed meanwhile' : 'pass undefined for elements removed meanwhile')
+          + '; copy the array first (`[...items]`) or change it after the call');
+      }
+      if (!target) throw error;
+      live = true;
+    }
+    if (target && (live || liveLoops.has(target))) liveLoops.set(target, value);
+    return consumeShared(value, info);
+  }
+
+  // The `for...of` loop or callback method call that reads the shared collection at `node`
+  // and can read it live, as JavaScript does: a `for...of` over an array, its `entries()`,
+  // `keys()` or `values()`, a Map, its `keys()`, `values()` or `[key, value]` entries, or a
+  // Set; or `forEach`, `filter`, `some`, `every`, `reduce`, `reduceRight` or `flatMap` of
+  // an array.
+  function liveTarget(node, member) {
     let read = node;
     while (ts.isParenthesizedExpression(read.parent) || ts.isNonNullExpression(read.parent)) read = read.parent;
-    if (liveLoops.has(read.parent) && read.parent.expression === read) liveLoops.set(read.parent, value);
-    return consumeShared(value, info);
+    const parent = read.parent;
+    const array = Boolean(elementOf(member.type));
+    const keyed = Boolean(keyOf(member.type));
+    const loopOf = expr => {
+      let at = expr;
+      while (ts.isParenthesizedExpression(at.parent)) at = at.parent;
+      return ts.isForOfStatement(at.parent) && at.parent.expression === at && !at.parent.awaitModifier ? at.parent : undefined;
+    };
+    if (ts.isForOfStatement(parent) && parent.expression === read && !parent.awaitModifier && (array || keyed)) return parent;
+    if (!ts.isPropertyAccessExpression(parent) || parent.expression !== read || q(parent)
+        || !ts.isCallExpression(parent.parent) || parent.parent.expression !== parent || q(parent.parent)) return undefined;
+    const method = parent.name.text;
+    const call = parent.parent;
+    if (['keys', 'values', 'entries'].includes(method) && !call.arguments.length && (array || keyed && !setOf(member.type) || method !== 'entries')) {
+      return loopOf(call);
+    }
+    if (array && ['forEach', 'filter', 'some', 'every', 'reduce', 'reduceRight', 'flatMap'].includes(method)) return call;
+    if (keyed && method === 'forEach') return call;
+    return undefined;
+  }
+
+  // Fails when a loop or call marked to read a shared collection live was lowered by a path
+  // that cannot (the marks are removed by the paths that do).
+  function liveUnsupported(node) {
+    if (!liveLoops.get(node)) return;
+    liveLoops.delete(node);
+    fail(ts.isForOfStatement(node) ? node.expression : node, 'reading a shared collection copies it, but the surrounding statement may change it in place while the copy '
+      + 'is in use, and this form cannot read it live; read it in a separate statement, or copy it explicitly');
   }
 
   // A host operation that has bound the input handles and every subsequent
@@ -9028,6 +9086,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const ir = { kind: 'forofmap', input: input.ir, body };
       if (key) ir.key = key;
       if (value) ir.value = value;
+      const live = liveLoops.get(node);
+      if (live) {
+        // A shared Map or Set the body may change: each step reads the next entry through a
+        // cursor, as JavaScript's iterator does (entries added are visited, deleted ones skipped).
+        liveLoops.delete(node);
+        ir.live = true;
+        ir.input = consumeShared(live).ir;
+      }
       return [ir];
     } finally {
       if (iterated) iterating.delete(iterated);
@@ -9052,6 +9118,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const callback = lowerCallback(call.arguments[0], locals, { element: mapOf(type)?.[1] ?? keyOf(type),
         result: 'optionalnumber', void: true, index: keyOf(type),
         owner: setOf(type) ? 'Set' : 'Map', ownerType: type });
+      const live = liveLoops.get(call);
+      if (live) {
+        // A shared Map or Set the callback may change, read live as `for...of` reads it.
+        liveLoops.delete(call);
+        if (callback.other) fail(call.arguments[0], `a callback that changes the shared ${setOf(type) ? 'Set' : 'Map'} it iterates cannot take it as an argument`);
+        return [{ kind: 'foreach', input: consumeShared(live).ir, callback, live: true }];
+      }
       return [{ kind: 'foreach', input: input.ir, callback }];
     } finally {
       if (iterated) iterating.delete(iterated);
@@ -9397,6 +9470,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ownerType: isArrayish(receiverType) && !snapshot ? input.type : undefined,
       truthy: result === 'bool' && op !== 'map' && !reduce && op !== 'flatmap', void: op === 'foreach',
       spread: op === 'flatmap' });
+    const live = liveLoops.get(node);
+    if (live) {
+      // A shared array the callback may change: the length is read once and each element when
+      // its turn comes, skipping indices past the current end, as JavaScript's methods do.
+      liveLoops.delete(node);
+      if (callback.other) fail(node.arguments[0], 'a callback that changes the shared array it iterates cannot take the array as an argument');
+      const ir = { kind: op === 'foreach' ? 'foreach' : 'arraycallback', input: consumeShared(live).ir, callback, live: true };
+      if (op === 'foreach') return { type: 'void', ir };
+      ir.op = op;
+      if (reduce) ir.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
+      return { type: callType, ir };
+    }
     if (op === 'foreach') return { type: 'void', ir: { kind: 'foreach', input: input.ir, callback } };
     const ir = { kind: 'arraycallback', op, input: input.ir, callback };
     // A dynamic result can retain missing slots separately from explicit undefined.
@@ -16029,11 +16114,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
           && call.expression.name.text === 'forEach' && !q(call.expression) && !q(call)
           && collectionType(call.expression.expression, true)) {
-        return mapForEach(call, locals);
+        const lowered = mapForEach(call, locals);
+        liveUnsupported(call);
+        return lowered;
       }
       if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
           && call.expression.name.text === 'forEach') {
         const lowered = callbackCall(call, locals);
+        liveUnsupported(call);
         if (lowered) return [lowered.ir];
       }
       return updateIr(node.expression, locals, node);
@@ -16085,200 +16173,222 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: 'forof', name: local.name, mutable, input: { kind: 'dictkeys', input: input.ir }, body: [{ kind: 'if', test: present, yes: body }] }];
     }
     if (ts.isForOfStatement(node)) {
-      const overMap = !node.awaitModifier && mapLoop(node, locals, result);
-      if (overMap) return overMap;
-      const list = node.initializer;
-      const pattern = ts.isVariableDeclarationList(list) && list.declarations.length === 1
-        && ts.isArrayBindingPattern(list.declarations[0].name) ? list.declarations[0].name : undefined;
-      const fields = ts.isVariableDeclarationList(list) && list.declarations.length === 1
-        && ts.isObjectBindingPattern(list.declarations[0].name) ? list.declarations[0].name : undefined;
-      if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1
-          || !(ts.isIdentifier(list.declarations[0].name) || pattern || fields) || list.declarations[0].type) {
-        fail(list, 'for...of requires one const or let binding');
-      }
-      const scope = list.flags & ts.NodeFlags.BlockScoped;
-      if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'for...of requires const or let');
-      // `array.entries()`, `array.keys()`, `array.values()`: the array, with the index counted.
-      let iteratedNode = node.expression;
-      let arrayMethod;
-      if (!node.awaitModifier) {
-        const call = stripParens(node.expression);
-        if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && !q(call) && !q(call.expression)
-            && !call.arguments.length && ['entries', 'keys', 'values'].includes(call.expression.name.text)
-            && elementOf(unshared(valueType(typeAt(call.expression.expression))))) {
-          arrayMethod = call.expression.name.text;
-          iteratedNode = call.expression.expression;
+      const lowered = (() => {
+        const overMap = !node.awaitModifier && mapLoop(node, locals, result);
+        if (overMap) return overMap;
+        const list = node.initializer;
+        const pattern = ts.isVariableDeclarationList(list) && list.declarations.length === 1
+          && ts.isArrayBindingPattern(list.declarations[0].name) ? list.declarations[0].name : undefined;
+        const fields = ts.isVariableDeclarationList(list) && list.declarations.length === 1
+          && ts.isObjectBindingPattern(list.declarations[0].name) ? list.declarations[0].name : undefined;
+        if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1
+            || !(ts.isIdentifier(list.declarations[0].name) || pattern || fields) || list.declarations[0].type) {
+          fail(list, 'for...of requires one const or let binding');
         }
-      }
-      let input = expression(iteratedNode, locals);
-      if (input.type === 'host<urlsearchparams>') input = generators.paramsIterator(input);
-      // `for await` over an async iterator written by hand: its own next() and return().
-      const source = node.awaitModifier && asyncClassIterator(input, node.expression);
-      const methods = source?.methods;
-      input = source?.iterator ?? classIterator(input, node.expression) ?? input;
-      // `for await`: an async iterator (an array or sync iterator through an async-from-sync
-      // iterator), whose results the loop awaits.
-      if (node.awaitModifier && !methods) input = generators.asyncIterable(input, node.expression);
-      const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
-      if (input.type === DYN && !node.awaitModifier) {
-        if (fields || arrayMethod || pattern?.elements.some(item => !ts.isOmittedExpression(item)
-            && (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer))) {
-          fail(list, 'for...of over a dynamically typed array binds one name or [names]');
+        const scope = list.flags & ts.NodeFlags.BlockScoped;
+        if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'for...of requires const or let');
+        // `array.entries()`, `array.keys()`, `array.values()`: the array, with the index counted.
+        let iteratedNode = node.expression;
+        let arrayMethod;
+        if (!node.awaitModifier) {
+          const call = stripParens(node.expression);
+          if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && !q(call) && !q(call.expression)
+              && !call.arguments.length && ['entries', 'keys', 'values'].includes(call.expression.name.text)
+              && elementOf(unshared(valueType(typeAt(call.expression.expression))))) {
+            arrayMethod = call.expression.name.text;
+            iteratedNode = call.expression.expression;
+          }
+        }
+        let input = expression(iteratedNode, locals);
+        if (input.type === 'host<urlsearchparams>') input = generators.paramsIterator(input);
+        // `for await` over an async iterator written by hand: its own next() and return().
+        const source = node.awaitModifier && asyncClassIterator(input, node.expression);
+        const methods = source?.methods;
+        input = source?.iterator ?? classIterator(input, node.expression) ?? input;
+        // `for await`: an async iterator (an array or sync iterator through an async-from-sync
+        // iterator), whose results the loop awaits.
+        if (node.awaitModifier && !methods) input = generators.asyncIterable(input, node.expression);
+        const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+        if (input.type === DYN && !node.awaitModifier) {
+          if (fields || arrayMethod || pattern?.elements.some(item => !ts.isOmittedExpression(item)
+              && (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer))) {
+            fail(list, 'for...of over a dynamically typed array binds one name or [names]');
+          }
+          const bodyScope = new Map(locals);
+          const mutable = scope === ts.NodeFlags.Let;
+          const counter = { array: '__tsr_dyn_array' + forOfEntries++, index: '__tsr_dyn_index' + forOfEntries++ };
+          const name = pattern ? '__tsr_entry' + forOfEntries++
+            : bindLocal(list.declarations[0].name, { type: DYN, mutable }, bodyScope).name;
+          const parts = pattern?.elements.map(item => ts.isOmittedExpression(item) ? undefined
+            : bindLocal(item.name, { type: DYN, mutable }, bodyScope));
+          return dynamic.forOf(input, { name, mutable, parts }, lowerList(statements, bodyScope, result, true), counter);
+        }
+        if (yieldedOf(input.type) || node.awaitModifier) {
+          // An iterator: `next()` until it is done, `return()` when the body leaves early.
+          const element = methods ? methods.yields : generatorParts(input.type).yields;
+          const bodyScope = new Map(locals);
+          const mutable = scope === ts.NodeFlags.Let;
+          const unpacked = [];
+          let name;
+          if (pattern || fields) {
+            if (mutable) fail(list, 'destructuring for...of bindings must be const');
+            name = '__tsr_entry' + forOfEntries++;
+            bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
+            const entry = { type: element, ir: { kind: 'variable', name } };
+            if (fields && recordOf(element)) unpacked.push(...objectPattern(fields, entry, false, bodyScope));
+            else if (pattern && tupleOf(element)) unpacked.push(...tuplePattern(pattern, entry, false, bodyScope));
+            else if (pattern && elementOf(element)) {
+              unpacked.push(...arrayPattern({ name: pattern, initializer: ts.factory.createIdentifier(name) }, entry, false, bodyScope));
+            } else fail(pattern ?? fields, 'for...of destructuring requires record or tuple values');
+          } else {
+            name = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope).name;
+          }
+          const body = [...unpacked, ...lowerList(statements, bodyScope, result, true)];
+          if (methods) return generators.forAwaitMethods(input, methods, { name, mutable }, body);
+          return generators.forOf(input, { name, mutable }, body);
+        }
+        // A string iterates its code points, each a string (computed once: strings are values).
+        if (input.type === 'text') input = { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: input.ir, args: [] } };
+        input = numericUnionElements(input) ?? input;
+        const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : elementOf(input.type);
+        if (!element) fail(node.expression, 'for...of requires an array, a typed array or a string');
+        const iterated = ts.isIdentifier(iteratedNode) && checker.getSymbolAtLocation(iteratedNode);
+        if (arrayMethod === 'entries' || arrayMethod === 'keys') {
+          // Each step binds the index (a number) and, for entries(), the element.
+          if (scope !== ts.NodeFlags.Const) fail(list, `for...of over ${arrayMethod}() requires a const binding`);
+          const declared = list.declarations[0].name;
+          let indexName;
+          let elementName;
+          if (arrayMethod === 'keys') {
+            if (!ts.isIdentifier(declared)) fail(declared, 'for...of over keys() binds one name');
+            indexName = declared;
+          } else {
+            if (!pattern || pattern.elements.length > 2 || pattern.elements.some(item => !ts.isOmittedExpression(item)
+                && (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer))) {
+              fail(declared, 'for...of over entries() binds [index, element] names');
+            }
+            const [first, second] = pattern.elements;
+            if (first && !ts.isOmittedExpression(first)) indexName = first.name;
+            if (second && !ts.isOmittedExpression(second)) elementName = second.name;
+          }
+          const bodyScope = new Map(locals);
+          const counter = '__tsr_index' + forOfEntries++;
+          const prefix = [];
+          if (indexName) {
+            const index = bindLocal(indexName, { type: 'f64', mutable: false }, bodyScope);
+            prefix.push({ kind: 'let', name: index.name, type: 'f64', mutable: false, value: { kind: 'variable', name: counter } });
+          }
+          prefix.push({ kind: 'assign', name: counter, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } });
+          let name;
+          if (elementName) {
+            name = bindLocal(elementName, { type: element, mutable: false }, bodyScope).name;
+          } else {
+            name = '__tsr_entry' + forOfEntries++;
+            bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
+          }
+          if (iterated) iterating.add(iterated);
+          try {
+            const body = [...prefix, ...lowerList(statements, bodyScope, result, true)];
+            generators.checkSuspendedLoop(node, input.ir);
+            const start = { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } };
+            const live = liveLoops.get(node);
+            if (live) {
+              // A shared array the body may change, read live as for a plain `for...of` (below):
+              // each step compares the index with the current length and reads the current element.
+              liveLoops.delete(node);
+              const handle = '__tsr_live' + forOfEntries++;
+              const items = { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: handle }, field: 'items' } };
+              const index = { kind: 'variable', name: counter };
+              const read = elementName
+                ? [{ kind: 'let', name, type: element, mutable: false, value: { kind: 'unwrap', value: { kind: 'arrayat', input: items, index } } }]
+                : [];
+              return [
+                { kind: 'let', name: handle, type: live.type, mutable: false, value: live.ir },
+                start,
+                { kind: 'while', test: { kind: 'binary', op: '<', left: index, right: { kind: 'arraylength', input: items } }, body: [...read, ...body] },
+              ];
+            }
+            if (!elementName) {
+              // Only the indices: a counting loop (the body cannot change the array's length).
+              if (!isPure(iteratedNode)) fail(iteratedNode, `for...of over ${arrayMethod}() needs a variable or property read`);
+              body.splice(body.indexOf(prefix.at(-1)), 1);
+              return [{ kind: 'for', init: [start], update: [prefix.at(-1)], body,
+                test: { kind: 'binary', op: '<', left: { kind: 'variable', name: counter },
+                  right: { kind: 'arraylength', input: input.ir } } }];
+            }
+            return [start, { kind: 'forof', name, mutable: false, input: input.ir, body }];
+          } finally {
+            if (iterated) iterating.delete(iterated);
+          }
         }
         const bodyScope = new Map(locals);
         const mutable = scope === ts.NodeFlags.Let;
-        const counter = { array: '__tsr_dyn_array' + forOfEntries++, index: '__tsr_dyn_index' + forOfEntries++ };
-        const name = pattern ? '__tsr_entry' + forOfEntries++
-          : bindLocal(list.declarations[0].name, { type: DYN, mutable }, bodyScope).name;
-        const parts = pattern?.elements.map(item => ts.isOmittedExpression(item) ? undefined
-          : bindLocal(item.name, { type: DYN, mutable }, bodyScope));
-        return dynamic.forOf(input, { name, mutable, parts }, lowerList(statements, bodyScope, result, true), counter);
-      }
-      if (yieldedOf(input.type) || node.awaitModifier) {
-        // An iterator: `next()` until it is done, `return()` when the body leaves early.
-        const element = methods ? methods.yields : generatorParts(input.type).yields;
-        const bodyScope = new Map(locals);
-        const mutable = scope === ts.NodeFlags.Let;
+        let local;
         const unpacked = [];
-        let name;
-        if (pattern || fields) {
+        if (fields) {
+          // `for (const { a, b } of records)`: each element is destructured like a const declaration.
           if (mutable) fail(list, 'destructuring for...of bindings must be const');
-          name = '__tsr_entry' + forOfEntries++;
+          if (!recordOf(element)) fail(fields, 'for...of destructuring of fields requires record elements');
+          const name = '__tsr_entry' + forOfEntries++;
+          local = { name };
+          bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
+          unpacked.push(...objectPattern(fields, { type: element, ir: { kind: 'variable', name } }, false, bodyScope));
+        } else if (pattern) {
+          // `for (const [a, b] of pairs)`: each element is destructured like a const declaration.
+          if (mutable) fail(list, 'destructuring for...of bindings must be const');
+          const name = '__tsr_entry' + forOfEntries++;
+          local = { name };
           bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
           const entry = { type: element, ir: { kind: 'variable', name } };
-          if (fields && recordOf(element)) unpacked.push(...objectPattern(fields, entry, false, bodyScope));
-          else if (pattern && tupleOf(element)) unpacked.push(...tuplePattern(pattern, entry, false, bodyScope));
-          else if (pattern && elementOf(element)) {
-            unpacked.push(...arrayPattern({ name: pattern, initializer: ts.factory.createIdentifier(name) }, entry, false, bodyScope));
-          } else fail(pattern ?? fields, 'for...of destructuring requires record or tuple values');
-        } else {
-          name = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope).name;
-        }
-        const body = [...unpacked, ...lowerList(statements, bodyScope, result, true)];
-        if (methods) return generators.forAwaitMethods(input, methods, { name, mutable }, body);
-        return generators.forOf(input, { name, mutable }, body);
-      }
-      // A string iterates its code points, each a string (computed once: strings are values).
-      if (input.type === 'text') input = { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: input.ir, args: [] } };
-      input = numericUnionElements(input) ?? input;
-      const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : elementOf(input.type);
-      if (!element) fail(node.expression, 'for...of requires an array, a typed array or a string');
-      const iterated = ts.isIdentifier(iteratedNode) && checker.getSymbolAtLocation(iteratedNode);
-      if (arrayMethod === 'entries' || arrayMethod === 'keys') {
-        // Each step binds the index (a number) and, for entries(), the element.
-        if (scope !== ts.NodeFlags.Const) fail(list, `for...of over ${arrayMethod}() requires a const binding`);
-        const declared = list.declarations[0].name;
-        let indexName;
-        let elementName;
-        if (arrayMethod === 'keys') {
-          if (!ts.isIdentifier(declared)) fail(declared, 'for...of over keys() binds one name');
-          indexName = declared;
-        } else {
-          if (!pattern || pattern.elements.length > 2 || pattern.elements.some(item => !ts.isOmittedExpression(item)
-              && (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer))) {
-            fail(declared, 'for...of over entries() binds [index, element] names');
+          if (tupleOf(element)) unpacked.push(...tuplePattern(pattern, entry, false, bodyScope));
+          else if (element === 'match') unpacked.push(...matchPattern(pattern, entry, bodyScope));
+          else if (!elementOf(unshared(element))) fail(pattern, 'for...of destructuring requires array or tuple elements');
+          else {
+            const shared = sharedCollectionOf(element);
+            const purePattern = pattern.elements.every(item => ts.isOmittedExpression(item) || !item.initializer || isPure(item.initializer));
+            const source = shared ? (purePattern ? consumeShared(entry, shared) : readShared(entry, pattern)) : entry;
+            unpacked.push(...arrayPattern(shared ? { name: pattern }
+              : { name: pattern, initializer: ts.factory.createIdentifier(name) }, source, false, bodyScope));
           }
-          const [first, second] = pattern.elements;
-          if (first && !ts.isOmittedExpression(first)) indexName = first.name;
-          if (second && !ts.isOmittedExpression(second)) elementName = second.name;
-        }
-        const bodyScope = new Map(locals);
-        const counter = '__tsr_index' + forOfEntries++;
-        const prefix = [];
-        if (indexName) {
-          const index = bindLocal(indexName, { type: 'f64', mutable: false }, bodyScope);
-          prefix.push({ kind: 'let', name: index.name, type: 'f64', mutable: false, value: { kind: 'variable', name: counter } });
-        }
-        prefix.push({ kind: 'assign', name: counter, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } });
-        let name;
-        if (elementName) {
-          name = bindLocal(elementName, { type: element, mutable: false }, bodyScope).name;
         } else {
-          name = '__tsr_entry' + forOfEntries++;
-          bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
+          local = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope);
         }
         if (iterated) iterating.add(iterated);
         try {
-          const body = [...prefix, ...lowerList(statements, bodyScope, result, true)];
+          const body = [...unpacked,
+            ...lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true)];
           generators.checkSuspendedLoop(node, input.ir);
-          const start = { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } };
-          if (!elementName) {
-            // Only the indices: a counting loop (the body cannot change the array's length).
-            if (!isPure(iteratedNode)) fail(iteratedNode, `for...of over ${arrayMethod}() needs a variable or property read`);
-            body.splice(body.indexOf(prefix.at(-1)), 1);
-            return [{ kind: 'for', init: [start], update: [prefix.at(-1)], body,
-              test: { kind: 'binary', op: '<', left: { kind: 'variable', name: counter },
-                right: { kind: 'arraylength', input: input.ir } } }];
+          const live = liveLoops.get(node);
+          const marked = liveLoops.delete(node);
+          if (live) {
+            // `for (const x of shared)` whose body may change the array: each step compares the
+            // index with the current length and reads the current element, as JavaScript's array
+            // iterator does, from the handle evaluated once before the loop.
+            const handle = '__tsr_live' + forOfEntries++;
+            const counter = '__tsr_index' + forOfEntries++;
+            const items = { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: handle }, field: 'items' } };
+            const index = { kind: 'variable', name: counter };
+            return [
+              { kind: 'let', name: handle, type: live.type, mutable: false, value: live.ir },
+              { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
+              { kind: 'while', test: { kind: 'binary', op: '<', left: index, right: { kind: 'arraylength', input: items } }, body: [
+                { kind: 'let', name: local.name, type: element, mutable, value: { kind: 'unwrap', value: { kind: 'arrayat', input: items, index } } },
+                { kind: 'assign', name: counter, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } },
+                ...body,
+              ] },
+            ];
           }
-          return [start, { kind: 'forof', name, mutable: false, input: input.ir, body }];
+          if (marked) {
+            fail(node.expression, 'reading a shared collection copies it, but the surrounding statement may change it in place while the copy '
+              + 'is in use; read it in a separate statement, or copy it explicitly');
+          }
+          return [{ kind: 'forof', name: local.name, mutable, input: input.ir, body }];
         } finally {
           if (iterated) iterating.delete(iterated);
         }
-      }
-      const bodyScope = new Map(locals);
-      const mutable = scope === ts.NodeFlags.Let;
-      let local;
-      const unpacked = [];
-      if (fields) {
-        // `for (const { a, b } of records)`: each element is destructured like a const declaration.
-        if (mutable) fail(list, 'destructuring for...of bindings must be const');
-        if (!recordOf(element)) fail(fields, 'for...of destructuring of fields requires record elements');
-        const name = '__tsr_entry' + forOfEntries++;
-        local = { name };
-        bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
-        unpacked.push(...objectPattern(fields, { type: element, ir: { kind: 'variable', name } }, false, bodyScope));
-      } else if (pattern) {
-        // `for (const [a, b] of pairs)`: each element is destructured like a const declaration.
-        if (mutable) fail(list, 'destructuring for...of bindings must be const');
-        const name = '__tsr_entry' + forOfEntries++;
-        local = { name };
-        bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
-        const entry = { type: element, ir: { kind: 'variable', name } };
-        if (tupleOf(element)) unpacked.push(...tuplePattern(pattern, entry, false, bodyScope));
-        else if (element === 'match') unpacked.push(...matchPattern(pattern, entry, bodyScope));
-        else if (!elementOf(unshared(element))) fail(pattern, 'for...of destructuring requires array or tuple elements');
-        else {
-          const shared = sharedCollectionOf(element);
-          const purePattern = pattern.elements.every(item => ts.isOmittedExpression(item) || !item.initializer || isPure(item.initializer));
-          const source = shared ? (purePattern ? consumeShared(entry, shared) : readShared(entry, pattern)) : entry;
-          unpacked.push(...arrayPattern(shared ? { name: pattern }
-            : { name: pattern, initializer: ts.factory.createIdentifier(name) }, source, false, bodyScope));
-        }
-      } else {
-        local = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope);
-      }
-      if (iterated) iterating.add(iterated);
-      try {
-        const body = [...unpacked,
-          ...lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true)];
-        generators.checkSuspendedLoop(node, input.ir);
-        const live = liveLoops.get(node);
-        if (live) {
-          // `for (const x of shared)` whose body may change the array: each step compares the
-          // index with the current length and reads the current element, as JavaScript's array
-          // iterator does, from the handle evaluated once before the loop.
-          const handle = '__tsr_live' + forOfEntries++;
-          const counter = '__tsr_index' + forOfEntries++;
-          const items = { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: handle }, field: 'items' } };
-          const index = { kind: 'variable', name: counter };
-          return [
-            { kind: 'let', name: handle, type: live.type, mutable: false, value: live.ir },
-            { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
-            { kind: 'while', test: { kind: 'binary', op: '<', left: index, right: { kind: 'arraylength', input: items } }, body: [
-              { kind: 'let', name: local.name, type: element, mutable, value: { kind: 'unwrap', value: { kind: 'arrayat', input: items, index } } },
-              { kind: 'assign', name: counter, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } },
-              ...body,
-            ] },
-          ];
-        }
-        if (liveLoops.has(node)) {
-          fail(node.expression, 'reading a shared collection copies it, but the surrounding statement may change it in place while the copy '
-            + 'is in use; read it in a separate statement, or copy it explicitly');
-        }
-        return [{ kind: 'forof', name: local.name, mutable, input: input.ir, body }];
-      } finally {
-        if (iterated) iterating.delete(iterated);
-      }
+      })();
+      liveUnsupported(node);
+      return lowered;
     }
     if (ts.isReturnStatement(node)) {
       if (!node.expression && result === 'void') return [{ kind: 'return', value: { kind: 'void' } }];
@@ -19461,7 +19571,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isForInStatement(parent) && parent.expression === read && dictOf(member.type) && stableDictionaryField(read)) return;
     // Deleting the current entry of a Map or Set during `for...of` (`for (const [k, v] of m) m.delete(k)`)
     // does not affect any subsequent entry in JS, so iterating a snapshot is exact.
-    if (keyOf(member.type) && ts.isForOfStatement(parent) && parent.expression === read
+    // (A shared one is read live instead when the body may change it: other references can
+    // change it in ways this scan does not see.)
+    if (keyOf(member.type) && !member.class?.sharedCollection && ts.isForOfStatement(parent) && parent.expression === read
         && ts.isVariableDeclarationList(parent.initializer) && parent.initializer.declarations.length === 1) {
       const bindingName = parent.initializer.declarations[0].name;
       const keyIdent = ts.isIdentifier(bindingName) ? bindingName
@@ -19662,7 +19774,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let t = stripAssertions(target);
         while (ts.isNonNullExpression(t)) t = stripAssertions(t.expression);
         if (ts.isArrayLiteralExpression(t) || ts.isObjectLiteralExpression(t) || ts.isNewExpression(t)) return true;
-        if (ts.isIdentifier(t)) return isFreshLocal(referenced(t));
+        // A new collection no other value can reach (`const alias = list` would be the same one).
+        if (ts.isIdentifier(t)) return isFreshLocal(referenced(t)) && Boolean(confinedHandle(t));
         // `(result[level] ??= []).push(id)` where `result` is a fresh local array.
         if (ts.isBinaryExpression(t) && t.operatorToken.kind === K.QuestionQuestionEqualsToken
             && ts.isArrayLiteralExpression(stripAssertions(t.right))

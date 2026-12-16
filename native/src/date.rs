@@ -220,7 +220,9 @@ pub mod __tsr_date {
         /// Unchecked path for modules without handlers. When errors are
         /// catchable the emitter converts `to_json()`'s None to a RangeError.
         pub fn to_iso_string(&self) -> ::std::vec::Vec<u16> {
-            self.to_json().expect("RangeError: Invalid time value")
+            self.to_json().unwrap_or_else(|| {
+                super::__tsr_uncaught::fail(format_args!("RangeError: Invalid time value"))
+            })
         }
 
         /// `toJSON()` takes one snapshot, including when used by JSON.stringify.

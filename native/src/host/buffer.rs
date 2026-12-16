@@ -21,9 +21,9 @@ pub mod __tsr_host_buffer {
     pub fn slice_from(mut bytes: Vec<u8>, offset: f64) -> Vec<u8> {
         match index(offset).filter(|&start| start <= bytes.len()) {
             Some(start) => bytes.split_off(start),
-            None => ::std::panic!(
+            None => super::__tsr_uncaught::fail(format_args!(
                 "RangeError: Start offset {offset} is outside the bounds of the buffer"
-            ),
+            )),
         }
     }
 
@@ -32,7 +32,9 @@ pub mod __tsr_host_buffer {
         let rest = slice_from(bytes, offset);
         match index(length).filter(|&length| length <= rest.len()) {
             Some(length) => rest[..length].to_vec(),
-            None => ::std::panic!("RangeError: Invalid typed array length: {length}"),
+            None => super::__tsr_uncaught::fail(format_args!(
+                "RangeError: Invalid typed array length: {length}"
+            )),
         }
     }
 }

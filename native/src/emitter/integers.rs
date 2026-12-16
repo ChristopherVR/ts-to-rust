@@ -730,7 +730,9 @@ impl<'a> Collected<'a> {
                 }
             }
             Stmt::Return { value } | Stmt::Expr { value } => self.expression(value),
-            Stmt::ForEach { input, callback } => {
+            Stmt::ForEach {
+                input, callback, ..
+            } => {
                 self.expression(input);
                 self.changed(crate::effects::used_names(&callback.body));
                 let params: Vec<&str> = [

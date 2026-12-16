@@ -107,9 +107,15 @@ mod __tsr_typed_ops {
         value: f64, buffer: bool,
     ) -> ::std::vec::Vec<T> {
         zeroed(value).unwrap_or_else(|reason| match reason {
-            Some(_) if buffer => panic!("RangeError: Invalid array buffer length"),
-            Some(n) => panic!("RangeError: Invalid typed array length: {n}"),
-            None => panic!("RangeError: Array buffer allocation failed"),
+            Some(_) if buffer => super::__tsr_uncaught::fail(format_args!(
+                "RangeError: Invalid array buffer length"
+            )),
+            Some(n) => super::__tsr_uncaught::fail(format_args!(
+                "RangeError: Invalid typed array length: {n}"
+            )),
+            None => super::__tsr_uncaught::fail(format_args!(
+                "RangeError: Array buffer allocation failed"
+            )),
         })
     }
 

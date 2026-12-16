@@ -444,7 +444,9 @@ mod __tsr_text_ops {
             return text.to_vec();
         }
         // V8's maximum string length; JavaScript throws beyond it.
-        assert!(length <= 536_870_888.0, "RangeError: Invalid string length");
+        if length > 536_870_888.0 {
+            super::__tsr_uncaught::fail(format_args!("RangeError: Invalid string length"));
+        }
         let missing = length as usize - text.len();
         let padding: Vec<u16> = fill.iter().copied().cycle().take(missing).collect();
         if start {
@@ -456,13 +458,27 @@ mod __tsr_text_ops {
 
     // @end-helper
     // @helper repeat
+    /// `repeat` where no `catch` can observe its RangeErrors, which end the program.
     pub(super) fn repeat(text: &[u16], count: f64) -> Vec<u16> {
-        let count = integer(count);
-        assert!(
-            (0.0..=f64::from(u32::MAX)).contains(&count),
-            "RangeError: Invalid count value"
-        );
-        text.repeat(count as usize)
+        let times = integer(count);
+        if times < 0.0 || times == f64::INFINITY {
+            // The count as JavaScript writes it: a negative number or an infinity.
+            let shown = if count.is_infinite() {
+                ::std::string::String::from(if count > 0.0 { "Infinity" } else { "-Infinity" })
+            } else if count.abs() >= 1e21 {
+                ::std::format!("{count:e}").replacen('e', "e+", 1)
+            } else {
+                ::std::format!("{count}")
+            };
+            super::__tsr_uncaught::fail(format_args!("RangeError: Invalid count value: {shown}"));
+        }
+        if text.is_empty() || times == 0.0 {
+            return Vec::new();
+        }
+        if text.len() as f64 * times > 536_870_888.0 {
+            super::__tsr_uncaught::fail(format_args!("RangeError: Invalid string length"));
+        }
+        text.repeat(times as usize)
     }
 
     // @end-helper
@@ -858,7 +874,11 @@ mod __tsr_text_ops {
     /// to even.
     pub(super) fn radix_text(value: f64, radix: f64) -> Vec<u16> {
         let radix = integer(radix);
-        assert!((2.0..=36.0).contains(&radix), "RangeError: toString() radix must be between 2 and 36");
+        if !(2.0..=36.0).contains(&radix) {
+            super::__tsr_uncaught::fail(format_args!(
+                "RangeError: toString() radix argument must be between 2 and 36"
+            ));
+        }
         let radix = radix as u32;
         if value.is_nan() {
             return "NaN".encode_utf16().collect();

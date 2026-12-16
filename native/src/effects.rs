@@ -504,7 +504,9 @@ impl<'a> Effects<'a> {
                     self.expression(input);
                     self.statements(body);
                 }
-                Stmt::ForEach { input, callback } => {
+                Stmt::ForEach {
+                    input, callback, ..
+                } => {
                     self.expression(input);
                     self.callback(callback);
                 }
@@ -794,6 +796,7 @@ impl<'a> Effects<'a> {
                 callback,
                 initial,
                 op,
+                ..
             } => {
                 if *op == crate::ir::CallbackOp::FromIterator {
                     self.fatal = true;

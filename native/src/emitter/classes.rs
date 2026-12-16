@@ -800,6 +800,23 @@ impl<'m> Emitter<'m> {
         }
     }
 
+    /// The handle of a shared collection a loop reads live: the statements that evaluate its
+    /// operands, a copy of the handle (evaluated once, before the loop) and the field holding
+    /// the collection, read under the handle's lock at each step.
+    pub(super) fn live_source(
+        &self,
+        target: &Target,
+        scope: &Scopes,
+    ) -> Result<(Vec<String>, String, String)> {
+        let place = self.place_of(target, scope)?;
+        match place.accessor {
+            Some(field) if !self.holds(&place) => {
+                Ok((place.prelude, format!("{}.clone()", place.receiver), field))
+            }
+            _ => invalid("a live loop reads a shared collection held by an object"),
+        }
+    }
+
     /// A read of a field: `object.with(|o| o.ref_x().clone())`.
     pub(super) fn load(&self, target: &Target, scope: &Scopes) -> Result<(Scalar, String)> {
         let place = self.place_of(target, scope)?;
