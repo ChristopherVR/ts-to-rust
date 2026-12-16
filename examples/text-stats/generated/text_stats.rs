@@ -2775,11 +2775,42 @@ pub mod __tsr_map {
     ///
     /// Re-setting a key keeps its position; deleting a key and adding it again moves it to
     /// the end. Deleted entries leave holes that are compacted once they outnumber the live
-    /// entries. The compiler never changes a map while it is being iterated.
-    #[derive(Clone)]
+    /// entries, unless a live cursor is iterating the map.
+    ///
+    /// A shared map iterated by a loop that may change it is read through a `Cursor`, as
+    /// JavaScript's map iterator reads it: entries added during the iteration are visited,
+    /// deleted ones are skipped, and after `clear` the cursor continues with the entries added
+    /// next. Cursor positions are logical: `offset` counts the entries `clear` discarded.
     pub struct Map<K: Key, V> {
         entries: Vec<Option<(K, V)>>,
         index: Index<K::Slot>,
+        offset: usize,
+        /// How many cursors are iterating the map (no compaction while there are any).
+        live: Option<::std::sync::Arc<::std::sync::atomic::AtomicUsize>>,
+    }
+
+    /// A live position in a `Map` or `Set` (see `Map::cursor`).
+    pub struct Cursor {
+        position: usize,
+        live: ::std::sync::Arc<::std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for Cursor {
+        fn drop(&mut self) {
+            self.live
+                .fetch_sub(1, ::std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl<K: Key, V: Clone> Clone for Map<K, V> {
+        fn clone(&self) -> Self {
+            Self {
+                entries: self.entries.clone(),
+                index: self.index.clone(),
+                offset: self.offset,
+                live: None,
+            }
+        }
     }
 
     impl<K: Key, V> Default for Map<K, V> {
@@ -2787,6 +2818,8 @@ pub mod __tsr_map {
             Self {
                 entries: Vec::new(),
                 index: Index::default(),
+                offset: 0,
+                live: None,
             }
         }
     }
@@ -2887,7 +2920,11 @@ pub mod __tsr_map {
             };
             self.entries[position] = None;
             let holes = self.entries.len() - self.index.len();
-            if holes > 8 && holes > self.index.len() {
+            let iterated = self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.load(::std::sync::atomic::Ordering::Relaxed) > 0);
+            if holes > 8 && holes > self.index.len() && !iterated {
                 self.entries.retain(Option::is_some);
                 for (position, entry) in self.entries.iter().enumerate() {
                     if let Some((key, _)) = entry {
@@ -2899,8 +2936,32 @@ pub mod __tsr_map {
         }
 
         pub fn clear(&mut self) {
+            self.offset += self.entries.len();
             self.entries.clear();
             self.index.clear();
+        }
+
+        /// A cursor at the first entry, for a loop that reads the map live.
+        pub fn cursor(&mut self) -> Cursor {
+            let live = self.live.get_or_insert_with(Default::default).clone();
+            live.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
+            Cursor {
+                position: self.offset,
+                live,
+            }
+        }
+
+        /// The entry at the cursor (skipping deleted ones), copied, and the cursor moved past
+        /// it; `None` once the cursor has passed the last entry.
+        pub fn next_live(&self, cursor: &mut Cursor) -> Option<(K, V)> {
+            cursor.position = cursor.position.max(self.offset);
+            while let Some(entry) = self.entries.get(cursor.position - self.offset) {
+                cursor.position += 1;
+                if let Some((key, value)) = entry {
+                    return Some((key.clone(), value.clone()));
+                }
+            }
+            None
         }
 
         pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
@@ -3018,6 +3079,16 @@ pub mod __tsr_map {
 
         pub fn clear(&mut self) {
             self.map.clear();
+        }
+
+        /// A cursor at the first value, for a loop that reads the set live.
+        pub fn cursor(&mut self) -> Cursor {
+            self.map.cursor()
+        }
+
+        /// The value at the cursor (skipping deleted ones), copied (see `Map::next_live`).
+        pub fn next_live(&self, cursor: &mut Cursor) -> Option<K> {
+            self.map.next_live(cursor).map(|(value, ())| value)
         }
 
         pub fn iter(&self) -> impl Iterator<Item = &K> {
@@ -3198,7 +3269,9 @@ mod __tsr_text_ops {
             return text.to_vec();
         }
         // V8's maximum string length; JavaScript throws beyond it.
-        assert!(length <= 536_870_888.0, "RangeError: Invalid string length");
+        if length > 536_870_888.0 {
+            super::__tsr_uncaught::fail(format_args!("RangeError: Invalid string length"));
+        }
         let missing = length as usize - text.len();
         let padding: Vec<u16> = fill.iter().copied().cycle().take(missing).collect();
         if start {
@@ -3846,4 +3919,25 @@ mod __tsr_array_ops {
         }
     }
 
+}
+
+/// Uncaught built-in errors, embedded in generated code whose runtimes raise them.
+pub mod __tsr_uncaught {
+    /// A built-in error (such as the `RangeError` of `repeat` with a negative count) where no
+    /// `catch` can observe it: the program has no `try` statement and no async code. It ends
+    /// the program as Node.js reports an uncaught error: the error's `name: message` line on
+    /// standard error (ending with CRLF on Windows, as Node.js's does) and exit code 1. A test
+    /// build (`cfg(test)`) or a `wasm32` instance panics with that line instead.
+    #[cold]
+    #[inline(never)]
+    pub fn fail(line: ::core::fmt::Arguments<'_>) -> ! {
+        #[cfg(any(test, target_arch = "wasm32"))]
+        ::std::panic!("{line}");
+        #[cfg(not(any(test, target_arch = "wasm32")))]
+        {
+            let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
+            ::std::eprint!("{line}{end}");
+            ::std::process::exit(1)
+        }
+    }
 }

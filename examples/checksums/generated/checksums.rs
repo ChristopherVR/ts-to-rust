@@ -98,7 +98,9 @@ mod __tsr_text_ops {
             return text.to_vec();
         }
         // V8's maximum string length; JavaScript throws beyond it.
-        assert!(length <= 536_870_888.0, "RangeError: Invalid string length");
+        if length > 536_870_888.0 {
+            super::__tsr_uncaught::fail(format_args!("RangeError: Invalid string length"));
+        }
         let missing = length as usize - text.len();
         let padding: Vec<u16> = fill.iter().copied().cycle().take(missing).collect();
         if start {
@@ -113,7 +115,11 @@ mod __tsr_text_ops {
     /// to even.
     pub(super) fn radix_text(value: f64, radix: f64) -> Vec<u16> {
         let radix = integer(radix);
-        assert!((2.0..=36.0).contains(&radix), "RangeError: toString() radix must be between 2 and 36");
+        if !(2.0..=36.0).contains(&radix) {
+            super::__tsr_uncaught::fail(format_args!(
+                "RangeError: toString() radix argument must be between 2 and 36"
+            ));
+        }
         let radix = radix as u32;
         if value.is_nan() {
             return "NaN".encode_utf16().collect();
@@ -325,10 +331,37 @@ mod __tsr_typed_ops {
         value: f64, buffer: bool,
     ) -> ::std::vec::Vec<T> {
         zeroed(value).unwrap_or_else(|reason| match reason {
-            Some(_) if buffer => panic!("RangeError: Invalid array buffer length"),
-            Some(n) => panic!("RangeError: Invalid typed array length: {n}"),
-            None => panic!("RangeError: Array buffer allocation failed"),
+            Some(_) if buffer => super::__tsr_uncaught::fail(format_args!(
+                "RangeError: Invalid array buffer length"
+            )),
+            Some(n) => super::__tsr_uncaught::fail(format_args!(
+                "RangeError: Invalid typed array length: {n}"
+            )),
+            None => super::__tsr_uncaught::fail(format_args!(
+                "RangeError: Array buffer allocation failed"
+            )),
         })
     }
 
+}
+
+/// Uncaught built-in errors, embedded in generated code whose runtimes raise them.
+pub mod __tsr_uncaught {
+    /// A built-in error (such as the `RangeError` of `repeat` with a negative count) where no
+    /// `catch` can observe it: the program has no `try` statement and no async code. It ends
+    /// the program as Node.js reports an uncaught error: the error's `name: message` line on
+    /// standard error (ending with CRLF on Windows, as Node.js's does) and exit code 1. A test
+    /// build (`cfg(test)`) or a `wasm32` instance panics with that line instead.
+    #[cold]
+    #[inline(never)]
+    pub fn fail(line: ::core::fmt::Arguments<'_>) -> ! {
+        #[cfg(any(test, target_arch = "wasm32"))]
+        ::std::panic!("{line}");
+        #[cfg(not(any(test, target_arch = "wasm32")))]
+        {
+            let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
+            ::std::eprint!("{line}{end}");
+            ::std::process::exit(1)
+        }
+    }
 }

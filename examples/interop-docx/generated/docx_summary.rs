@@ -359,6 +359,11 @@ pub mod __tsr_js {
         }
     }
 
+    /// A value the package threw that is not plain data (an object with a custom prototype,
+    /// accessors or symbol keys, or an `Error`), held by the error the program sees so that
+    /// throwing or rejecting with that error gives the package the same value back.
+    pub struct JsReason(Object);
+
     impl Object {
         pub fn id(&self) -> u64 {
             (self.0).0
@@ -716,6 +721,8 @@ pub mod __tsr_js {
   const exportsOf = [];
   const entries = [];
   const builtins = new Map();
+  const programReasons = new Map();
+  const programKeys = new WeakMap();
   const unavailable = (name, what) => {
     throw new Error("Node.js built-in module '" + name + "' is not available in interop mode (" + what + ')');
   };
@@ -856,6 +863,28 @@ pub mod __tsr_js {
       return typeof constructor === 'function' && value instanceof constructor;
     },
     reasonText: value => String(value),
+    // A class instance or function of the program thrown or rejected into the package: an opaque
+    // object (a function for a function), the same one each time, that the package can hold,
+    // compare, throw and reject with. Looking inside it is a TypeError: its class, fields and
+    // prototype stay in Rust.
+    programReason(key, callable) {
+      let proxy = programReasons.get(key);
+      if (proxy) return proxy;
+      const what = callable ? 'a function of the program' : 'an object of a class of the program';
+      const opaque = action => () => {
+        throw new TypeError('interop boundary: ' + action + ' ' + what + ' thrown or rejected into the package is unsupported');
+      };
+      const read = (_, key) => opaque('reading ' + String(key) + ' of')();
+      proxy = new Proxy(callable ? function () {} : {}, {
+        get: read, set: read, has: read, deleteProperty: read, defineProperty: read,
+        getOwnPropertyDescriptor: read, ownKeys: opaque('listing the keys of'),
+        apply: opaque('calling'), construct: opaque('constructing'),
+      });
+      programReasons.set(key, proxy);
+      programKeys.set(proxy, key);
+      return proxy;
+    },
+    programReasonKey: value => programKeys.get(value),
     hasOwn: (object, key) => Object.prototype.hasOwnProperty.call(object, key),
     // Read descriptors, never getters. Each object gets one row even if it
     // occurs in several properties or points back to an ancestor.
@@ -12686,6 +12715,9 @@ module.exports = {
         messages: mpsc::Receiver<Msg>,
         tokens: Cell<u64>,
         reasons: RefCell<HashMap<q::Value<'js>, WeakData>>,
+        /// The class instances and functions of the program thrown into JavaScript, by the key of
+        /// their opaque JavaScript object (`programReason`): an error passed back is the same one.
+        program_reasons: RefCell<HashMap<String, Thrown>>,
         /// The threads waiting for the JavaScript thread, innermost last.
         waiting: RefCell<Vec<mpsc::Sender<Reply>>>,
         /// The JavaScript promises Rust waits for, by id: the type of their value and the
@@ -12726,6 +12758,7 @@ module.exports = {
                 messages,
                 tokens: Cell::new(0),
                 reasons: RefCell::new(HashMap::new()),
+                program_reasons: RefCell::new(HashMap::new()),
                 waiting: RefCell::new(Vec::new()),
                 promises: RefCell::new(HashMap::new()),
                 next_promise: Cell::new(1),
@@ -13240,6 +13273,9 @@ module.exports = {
         }
 
         fn thrown_value(&self, thrown: Thrown) -> q::Result<q::Value<'js>> {
+            if let Some(JsReason(object)) = thrown.instance_object::<JsReason>() {
+                return self.method("get", (object.id() as f64,));
+            }
             if let Some(value) = data::data(&thrown) {
                 return self.write_data(Some(value));
             }
@@ -13252,8 +13288,13 @@ module.exports = {
                 Some(Primitive::Boolean(b)) => Ok(q::Value::new_bool(ctx, *b)),
                 Some(Primitive::Null) => Ok(q::Value::new_null(ctx)),
                 Some(Primitive::Undefined) => Ok(q::Value::new_undefined(ctx)),
-                // The front end rejects class instance reasons in programs that use interop.
-                None | Some(Primitive::Object(_) | Primitive::Function(_)) => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
+                Some(Primitive::Object(identity) | Primitive::Function(identity)) => {
+                    let callable = matches!(thrown.reason(), Some(Primitive::Function(_)));
+                    let key = ::std::format!("{}{}", if callable { 'f' } else { 'o' }, *identity);
+                    self.program_reasons.borrow_mut().entry(key.clone()).or_insert_with(|| thrown.clone());
+                    self.method("programReason", (key, callable))
+                }
+                None => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
             }
         }
 
@@ -13419,15 +13460,34 @@ module.exports = {
                     Err(_) => new_error("Error", "could not stringify a primitive reason"),
                 };
             }
+            if value.is_object() || value.is_function() {
+                if let Ok(Some(key)) = self.method::<Option<String>>("programReasonKey", (value.clone(),))
+                    && let Some(thrown) = self.program_reasons.borrow().get(&key)
+                {
+                    return thrown.clone();
+                }
+            }
             if value.is_object() {
                 if let Some(reason) = self.read_data(vec![value.clone()]) {
                     return data::into_reason(reason);
                 }
             }
-            match self.method::<Vec<String>>("describe", (value,)) {
+            let held = if value.is_object() || value.is_function() {
+                match self.hold(value.clone()) {
+                    Ok(Value::Object(object)) => Some(JsReason(object)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let mut error = match self.method::<Vec<String>>("describe", (value,)) {
                 Ok(parts) if parts.len() == 2 => new_error(&parts[0], &parts[1]),
                 _ => new_error("Error", "an error was thrown across the interop boundary"),
+            };
+            if let Some(held) = held {
+                error.instance = Some(Arc::new(held));
             }
+            error
         }
 
         /// The JavaScript error being thrown, as a Rust error.
@@ -39787,7 +39847,8 @@ pub mod __tsr_dyn {
             match &value {
                 Value::Undefined | Value::Function(_) => return Ok(false),
                 Value::Reason(reason) => match reason.reason() {
-                    Some(super::__tsr_error::Primitive::Symbol(_)) => return Ok(false),
+                    // A function serializes as undefined, like a symbol.
+                    Some(super::__tsr_error::Primitive::Symbol(_) | super::__tsr_error::Primitive::Function(_)) => return Ok(false),
                     Some(super::__tsr_error::Primitive::BigInt) => return Err(type_error(units("Do not know how to serialize a BigInt"))),
                     _ => self.out.extend(units("{}")),
                 },
@@ -40403,6 +40464,147 @@ pub mod __tsr_error {
         pub instance: ::core::option::Option<
             ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>,
         >,
+        /// `util.inspect` of the thrown object (`instance`), which an uncaught error prints.
+        pub inspect: ::core::option::Option<Inspect>,
+    }
+
+    /// `util.inspect` of a thrown class instance.
+    pub type Inspect = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
+
+    /// A property value `util.inspect` shows: already formatted, or a string it quotes.
+    pub enum Inspected {
+        Formatted(::std::vec::Vec<u16>),
+        Text(::std::vec::Vec<u16>),
+    }
+
+    /// `util.inspect` of an object of the class `name` whose own properties are `entries`
+    /// (primitives), with Node.js's default options: on one line when it fits the break length
+    /// (80), else one property per line.
+    pub fn inspect_object(name: &str, entries: ::std::vec::Vec<(&str, Inspected)>) -> ::std::vec::Vec<u16> {
+        let units = |text: &str| text.encode_utf16().collect::<::std::vec::Vec<u16>>();
+        let open = units(&::std::format!("{name} {{"));
+        if entries.is_empty() {
+            let mut out = open;
+            out.push(125);
+            return out;
+        }
+        let output: ::std::vec::Vec<::std::vec::Vec<u16>> = entries
+            .into_iter()
+            .map(|(key, value)| {
+                let identifier = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let mut entry = if identifier { units(key) } else { inspect_quoted(&units(key)) };
+                entry.extend(units(": "));
+                match value {
+                    Inspected::Formatted(text) => entry.extend(text),
+                    Inspected::Text(text) => entry.extend(inspect_string(&text, 2)),
+                }
+                entry
+            })
+            .collect();
+        // `isBelowBreakLength` with `start = output.length + braces[0].length + 10`.
+        let mut total = 2 * output.len() + open.len() + 10;
+        let mut fits = total + output.len() <= 80;
+        for entry in &output {
+            total += entry.len();
+            fits &= total <= 80;
+        }
+        let mut out = open;
+        if fits && !output.iter().any(|entry| entry.contains(&10)) {
+            out.push(32);
+            for (index, entry) in output.iter().enumerate() {
+                if index > 0 {
+                    out.extend(units(", "));
+                }
+                out.extend_from_slice(entry);
+            }
+            out.extend(units(" }"));
+        } else {
+            for (index, entry) in output.iter().enumerate() {
+                out.extend(units(if index > 0 { ",
+  " } else { "
+  " }));
+                out.extend_from_slice(entry);
+            }
+            out.extend(units("
+}"));
+        }
+        out
+    }
+
+    /// `util.inspect` of a string property value at the indentation `indentation`: quoted and
+    /// escaped, split after its line breaks when it is long, and cut after 10000 characters.
+    fn inspect_string(text: &[u16], indentation: usize) -> ::std::vec::Vec<u16> {
+        const MAX: usize = 10_000;
+        let (text, more) = if text.len() > MAX { (&text[..MAX], text.len() - MAX) } else { (text, 0) };
+        let mut out = ::std::vec::Vec::new();
+        if text.len() > 16 && text.len() + indentation + 4 > 80 {
+            let joint: ::std::vec::Vec<u16> = ::std::format!(" +
+{}", " ".repeat(indentation + 2)).encode_utf16().collect();
+            let mut start = 0;
+            for (index, &unit) in text.iter().enumerate() {
+                if unit == 10 || index + 1 == text.len() {
+                    if start > 0 {
+                        out.extend_from_slice(&joint);
+                    }
+                    out.extend(inspect_quoted(&text[start..=index]));
+                    start = index + 1;
+                }
+            }
+        } else {
+            out = inspect_quoted(text);
+        }
+        if more > 0 {
+            out.extend(::std::format!("... {more} more character{}", if more > 1 { "s" } else { "" }).encode_utf16());
+        }
+        out
+    }
+
+    /// `strEscape`: single quotes unless the text has one (then double quotes, or backticks
+    /// when it also has a double quote), with control characters, the quote, backslashes and
+    /// lone surrogates escaped.
+    fn inspect_quoted(text: &[u16]) -> ::std::vec::Vec<u16> {
+        let has = |unit: u16| text.contains(&unit);
+        let quote = if !has(39) {
+            39
+        } else if !has(34) {
+            34
+        } else if !has(96) && !text.windows(2).any(|pair| pair == [36, 123]) {
+            96
+        } else {
+            39
+        };
+        let mut out = ::std::vec![quote];
+        for (index, &unit) in text.iter().enumerate() {
+            let lone = if (0xD800..0xDC00).contains(&unit) {
+                !text.get(index + 1).is_some_and(|next| (0xDC00..0xE000).contains(next))
+            } else if (0xDC00..0xE000).contains(&unit) {
+                index == 0 || !(0xD800..0xDC00).contains(&text[index - 1])
+            } else {
+                false
+            };
+            let escaped = match unit {
+                8 => ::std::string::String::from("\\b"),
+                9 => ::std::string::String::from("\\t"),
+                10 => ::std::string::String::from("\\n"),
+                12 => ::std::string::String::from("\\f"),
+                13 => ::std::string::String::from("\\r"),
+                92 => ::std::string::String::from("\\\\"),
+                _ if unit == quote => {
+                    out.extend([92, unit]);
+                    continue;
+                }
+                _ if unit < 32 || (127..160).contains(&unit) => ::std::format!("\\x{unit:02X}"),
+                _ if lone => ::std::format!("\\u{unit:x}"),
+                _ => {
+                    out.push(unit);
+                    continue;
+                }
+            };
+            out.extend(escaped.encode_utf16());
+        }
+        out.push(quote);
+        out
     }
 
     impl Error {
@@ -40477,6 +40679,7 @@ pub mod __tsr_error {
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::None,
                 instance: ::core::option::Option::None,
+                inspect: ::core::option::Option::None,
             }
         }
 
@@ -40500,6 +40703,7 @@ pub mod __tsr_error {
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::Some(::std::sync::Arc::new(errors)),
                 instance: ::core::option::Option::None,
+                inspect: ::core::option::Option::None,
             }
         }
 
@@ -40568,6 +40772,18 @@ pub mod __tsr_error {
             error
         }
 
+        /// The error with `inspect` as the `util.inspect` of its thrown object.
+        pub fn inspected(mut self, inspect: Inspect) -> Self {
+            self.inspect = ::core::option::Option::Some(inspect);
+            self
+        }
+
+        /// The error with `label` as its text (`[Function: name]` for a thrown function).
+        pub fn labelled(mut self, label: &str) -> Self {
+            self.message = label.encode_utf16().collect();
+            self
+        }
+
         /// The thrown object of a class not extending `Error`, if it has type `T`.
         pub fn instance_object<T: ::core::any::Any>(&self) -> ::core::option::Option<&T> {
             self.instance.as_deref()?.downcast_ref::<T>()
@@ -40587,6 +40803,7 @@ pub mod __tsr_error {
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::None,
                 instance: ::core::option::Option::None,
+                inspect: ::core::option::Option::None,
             }
         }
     }
@@ -40610,6 +40827,11 @@ pub mod __tsr_error {
 
     impl ::core::fmt::Display for Error {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            if let (::core::option::Option::Some(inspect), ::core::option::Option::Some(instance)) =
+                (self.inspect, self.instance.as_deref())
+            {
+                return write_units(f, &inspect(instance));
+            }
             if let Some(data) = super::__tsr_dyn::data(self) {
                 return match data.to_text() {
                     Ok(text) => write_units(f, &text),
@@ -41198,9 +41420,11 @@ pub mod __tsr_async {
         #[cfg(all(not(test), not(target_arch = "wasm32")))]
         {
             flush_warnings();
-            // Node.js ends the lines of a fatal error with CRLF on Windows.
+            // Node.js ends the lines of a fatal error with CRLF on Windows (an inspected object
+            // can have several).
             let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
-            ::std::eprint!("{error}{end}");
+            let text = ::std::format!("{error}").replace('\n', end);
+            ::std::eprint!("{text}{end}");
             ::std::process::exit(1)
         }
     }
