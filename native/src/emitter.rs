@@ -11711,6 +11711,31 @@ pub mod __tsr_error {
             self.errors.as_deref().cloned().unwrap_or_default()
         }
 
+        /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
+        pub fn suppressed(error: Self, suppressed: Self, message: ::std::vec::Vec<u16>) -> Self {
+            Self {
+                identity: ::std::sync::Arc::new(()),
+                name: "SuppressedError".encode_utf16().collect(),
+                message,
+                value: ::core::option::Option::None,
+                cause: ::core::option::Option::None,
+                errors: ::core::option::Option::Some(::std::sync::Arc::new(::std::vec![error, suppressed])),
+                instance: ::core::option::Option::None,
+            }
+        }
+
+        /// The disposal failure `suppressed` replaces with `error`: Node's message.
+        pub fn disposal(error: Self, suppressed: Self) -> Self {
+            Self::suppressed(error, suppressed, "An error was suppressed during disposal".encode_utf16().collect())
+        }
+
+        /// `error.error` (`part` 0) or `error.suppressed` (1) of a `SuppressedError`.
+        pub fn suppressed_part(&self, part: usize) -> Self {
+            let suppressed = self.name == "SuppressedError".encode_utf16().collect::<::std::vec::Vec<u16>>();
+            self.errors.as_deref().filter(|_| suppressed && self.value.is_none()).and_then(|errors| errors.get(part)).cloned()
+                .unwrap_or_else(|| Self::primitive(Primitive::Undefined, "undefined".encode_utf16().collect()))
+        }
+
         pub fn dom_exception(name: &str, message: ::std::vec::Vec<u16>) -> Self {
             Self::object(name.encode_utf16().collect(), message, DomException)
         }

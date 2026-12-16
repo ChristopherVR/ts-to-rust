@@ -2124,6 +2124,10 @@ pub(crate) enum CaughtPart {
     DomCode,
     Cause,
     Errors,
+    /// `error` of a `SuppressedError`.
+    Error,
+    /// `suppressed` of a `SuppressedError`.
+    Suppressed,
     Data,
     DataText,
     ImplicitText,

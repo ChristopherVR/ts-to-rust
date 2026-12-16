@@ -950,6 +950,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     info.items = field;
     sharedCollections.set(kind, info);
   }
+  // `DisposableStack` and `AsyncDisposableStack` classes by kind (see `disposableStack`).
+  const disposableStacks = new Map();
   const sharedCollectionByName = new Map([...sharedCollections.values()].map(info => [info.name, info]));
   // The synthetic class of a shared collection handle type (not optional), if it is one.
   const sharedCollectionOf = type => sharedCollectionByName.get(/^class<(.*)>$/u.exec(type ?? '')?.[1]);
@@ -1186,8 +1188,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || type.getCallSignatures().length || type.getConstructSignatures().length
         || !index && checker.getIndexInfosOfType(type).length) return undefined;
     const mapped = libraryMappedRecord(type);
-    // The library's `Disposable` is a record of its one disposal method.
-    const disposable = !type.aliasSymbol && type.symbol?.name === 'Disposable';
+    // The library's `Disposable` and `AsyncDisposable` are records of their one disposal method.
+    const disposable = !type.aliasSymbol && ['Disposable', 'AsyncDisposable'].includes(type.symbol?.name);
     const declarations = mapped ? [] : (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
     if (declarations.some(decl => isDefaultLibrary(decl.getSourceFile()) && !disposable
         || ts.isClassDeclaration(decl) || ts.isClassExpression(decl))) return undefined;
@@ -1224,6 +1226,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return undefined;
       }
       let field = ownedType(checker.getTypeOfSymbol(property));
+      // `AsyncDisposable`'s method returns `PromiseLike<void>`; every disposer the program can
+      // write is a function returning a promise, which `await using` awaits the same way.
+      if (!field && symbol === symbolFields.get(Symbol.asyncDispose) && type.symbol?.name === 'AsyncDisposable'
+          && property.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) field = 'fn<promise<void>>';
       if (field && property.flags & ts.SymbolFlags.Optional && !definedOf(field) && !nullishOf(field)) field = optionalOf(field);
       // A function-valued field (or a method member) holds an owned function value.
       if (field && !tableOfFunctions) field = toFunc(field);
@@ -1927,7 +1933,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (bytes === 'Date' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'date';
     // A RegExp is an object with identity and a mutable lastIndex: a shared handle.
     if (bytes === 'RegExp' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'regexp';
-    if (['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError'].includes(bytes)
+    if (['DisposableStack', 'AsyncDisposableStack'].includes(bytes)
+        && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return disposableStack(bytes).type;
+    if (['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError', 'SuppressedError'].includes(bytes)
         && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'error';
     // Always `undefined` (a parameter only ever given `undefined`): Rust's `()`.
     if (type.flags === F.Undefined) return 'unit';
@@ -2680,11 +2688,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       'isNaN', 'isFinite', 'parseInt', 'parseFloat', 'Map', 'Set', ...TYPED_ARRAYS.keys()]);
     // Top-level await can wait for a timer (on the evaluator's virtual clock, src/const-eval.mjs).
     if (asyncStatements.has(statement)) for (const name of ['Promise', 'setTimeout', 'clearTimeout']) pure.add(name);
+    // A module-level resource names its disposer with `Symbol.dispose`.
+    if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Using) pure.add('Symbol');
     const project = new Set(modules.keys());
     const moduleLevel = declaration => declaration && project.has(declaration.getSourceFile())
       && (ts.isFunctionDeclaration(declaration) && ts.isSourceFile(declaration.parent)
         || ts.isVariableDeclaration(declaration) && ts.isSourceFile(declaration.parent.parent?.parent)
-          && (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const);
+          && ((declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const
+            || declaration.parent.flags & ts.NodeFlags.Using));
     const kind = identifier => {
       let symbol = checker.getSymbolAtLocation(identifier);
       if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
@@ -3939,6 +3950,37 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && statement.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name))) continue;
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Using) {
+        // `using r = ...` at module level: JavaScript disposes it when the module finishes
+        // loading. Like other top-level code it runs at compile time (src/const-eval.mjs), so the
+        // resource and its disposer may only use module data, and only top-level code may use it.
+        for (const declaration of statement.declarationList.declarations) {
+          const symbol = ts.isIdentifier(declaration.name) && checker.getSymbolAtLocation(declaration.name);
+          if (!symbol) fail(declaration, 'using needs a named resource');
+          for (const other of modules.keys()) {
+            (function scan(node) {
+              if (ts.isIdentifier(node) && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol) {
+                let owner = node.parent;
+                while (owner && !ts.isFunctionLike(owner) && !ts.isClassLike(owner) && !ts.isSourceFile(owner)) owner = owner.parent;
+                if (!ts.isSourceFile(owner)) {
+                  fail(node, 'a module-level using resource is disposed when the modules load at compile time; only top-level code can use it');
+                }
+              }
+              ts.forEachChild(node, scan);
+            })(other);
+          }
+        }
+        if (!fillsModuleData(statement)) {
+          fail(statement, 'a module-level using declaration runs when the modules load at compile time; its resource and '
+            + 'disposer can only use module data, module functions and built-ins');
+        }
+        if (staticModules && !staticModules.has(module)) {
+          fail(statement, 'top-level code of a module that import() loads is unsupported: it runs when the import loads the '
+            + 'module, and compiled module data is computed at compile time');
+        }
+        topLevelCode.push(statement);
+        continue;
+      }
       if (ts.isVariableStatement(statement)) {
         const hasExport = ensureModifiers(statement, [K.ExportKeyword]);
         const exported = hasExport && root;
@@ -5439,6 +5481,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const reason = rejectionReason(node.expression, locals);
       if (reason) return readReason(node, locals, { kind: 'errorpart', value: reason, part: 'cause' });
     }
+    // `e.error` and `e.suppressed` of a `SuppressedError` (`undefined` for other errors).
+    if (ts.isPropertyAccessExpression(node) && !q(node) && ['error', 'suppressed'].includes(node.name.text)
+        && !primitivePart(node.expression) && builtinErrorMember(node)
+        && checker.getNonNullableType(checker.getTypeAtLocation(node.expression)).symbol?.name === 'SuppressedError') {
+      const reason = rejectionReason(node.expression, locals);
+      if (reason) return readReason(node, locals, { kind: 'errorpart', value: reason, part: node.name.text });
+    }
     if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'errors' && !primitivePart(node.expression)
         && builtinErrorMember(node)) {
       const reason = rejectionReason(node.expression, locals);
@@ -5545,6 +5594,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (regexp) return regexp;
     const weak = weakExpression(node, locals);
     if (weak) return weak;
+    const stack = disposableStackExpression(node, locals);
+    if (stack) return stack;
     const symbol = symbolExpression(node, locals);
     if (symbol) return symbol;
     if (ts.isCallExpression(node)) {
@@ -6003,7 +6054,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       };
       const plainValue = property => {
         if (ts.isMethodDeclaration(property)) {
-          if (property.asteriskToken || property.modifiers?.length || property.questionToken) {
+          if (property.asteriskToken || property.questionToken
+              || property.modifiers?.length && !(asyncDisposer(property) && property.modifiers.length === 1)) {
             fail(property, 'object literal methods must be plain (not async, generator or optional)');
           }
           const field = fieldOf(plainName(property));
@@ -9173,6 +9225,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const remove = ts.isDeleteExpression(node);
     if (!remove && !(ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken)) return undefined;
     const access = stripParens(remove ? node.expression : node.left);
+    const entry = symbolEntry(access, locals);
+    if (!entry) return undefined;
+    if (entry.fallback) return [{ kind: 'expr', value: mapChange(node, locals, remove ? 'delete' : 'set', entry.receiver,
+      remove ? [access.argumentExpression] : [access.argumentExpression, node.right]).ir }];
+    const args = [coerce(expression(access.argumentExpression, locals), 'symbol', access.argumentExpression)];
+    if (!remove) args.push(coerce(owned(expression(node.right, locals), node.right), entry.value, node.right));
+    return [entry.change(remove ? 'delete' : 'set', args)];
+  }
+
+  // Where an entry of a symbol index signature (`row[key]`, `dict[key]`) is written: the
+  // statement that changes it (`change(op, args)`) and the index value type, or `fallback` for a
+  // local symbol dictionary changed through `mapChange`.
+  function symbolEntry(access, locals) {
     if (!ts.isElementAccessExpression(access) || q(access)) return undefined;
     const source = checker.getNonNullableType(typeAt(access.expression));
     if (!symbolSignature(source)) return undefined;
@@ -9180,18 +9245,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (dynamic.isDynamicNode(receiver)) return undefined;
     const type = unshared(safeValueType(checker.getNonNullableType(typeAt(receiver))));
     const table = indexedRecords.get(recordOf(type));
+    const mutate = target => (op, args) => ({ kind: 'expr', value: { kind: 'mutate', target, op, args } });
     if (table) {
       if (safeValueType(typeAt(access.argumentExpression)) !== 'symbol') return undefined;
       const object = definedReceiver(expression(receiver, locals), receiver);
       if (object.type !== type) fail(receiver, 'test the indexed record before changing it');
-      const args = [coerce(expression(access.argumentExpression, locals), 'symbol', access.argumentExpression)];
-      if (!remove) args.push(coerce(owned(expression(node.right, locals), node.right), table.value, node.right));
-      return [{ kind: 'expr', value: { kind: 'mutate', target: symbolTarget(table, object), op: remove ? 'delete' : 'set', args } }];
+      return { value: table.value, change: mutate(symbolTarget(table, object)) };
     }
     if (!symbolIndex(source)) return undefined;
     if (mapOf(type)?.[0] !== 'symbol') fail(access, 'unsupported symbol dictionary value type');
-    const op = remove ? 'delete' : 'set';
-    const args = remove ? [access.argumentExpression] : [access.argumentExpression, node.right];
     const state = stateCollectionAt(receiver);
     let target;
     if (handleAt(receiver, locals)) {
@@ -9208,11 +9270,99 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       target = fieldTarget(receiver, member, locals);
     } else {
-      return [{ kind: 'expr', value: mapChange(node, locals, op, receiver, args).ir }];
+      return { fallback: true, receiver, value: mapOf(type)[1] };
     }
-    const lowered = [coerce(expression(args[0], locals), 'symbol', args[0])];
-    if (!remove) lowered.push(coerce(owned(expression(node.right, locals), node.right), mapOf(type)[1], node.right));
-    return [{ kind: 'expr', value: { kind: 'mutate', target, op, args: lowered } }];
+    return { value: mapOf(type)[1], change: mutate(target) };
+  }
+
+  // `row[key] op= v`, `row[key] ??= v` (`||=`, `&&=`) and `row[key]++` as statements, on an
+  // open symbol index or a symbol dictionary. As in JavaScript, the receiver and the key run once
+  // and in that order, the entry is read, then the value runs (only when a logical assignment
+  // assigns) and the entry is written. Writing back a present key keeps its position.
+  function symbolEntryCompound(update, locals, statement) {
+    if (!ts.isExpressionStatement(statement)) return undefined;
+    let left;
+    let op;
+    let right;
+    if (ts.isBinaryExpression(update)) {
+      const kind = update.operatorToken.kind;
+      op = kind === K.AsteriskAsteriskEqualsToken ? '**=' : kind === K.EqualsToken ? undefined : assignment.get(kind)
+        ?? (kind === K.QuestionQuestionEqualsToken || kind === K.BarBarEqualsToken || kind === K.AmpersandAmpersandEqualsToken ? kind : undefined);
+      left = update.left;
+      right = update.right;
+    } else if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+        && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
+      op = update.operator === K.PlusPlusToken ? '+=' : '-=';
+      left = update.operand;
+    }
+    if (!op) return undefined;
+    let access = stripParens(left);
+    while (ts.isNonNullExpression(access) || ts.isParenthesizedExpression(access)) access = access.expression;
+    if (!ts.isElementAccessExpression(access) || q(access)) return undefined;
+    if (!symbolSignature(checker.getNonNullableType(typeAt(access.expression)))) return undefined;
+    if (safeValueType(typeAt(access.argumentExpression)) !== 'symbol') return undefined;
+    const receiver = stripParens(access.expression);
+    if (dynamic.isDynamicNode(receiver)) return undefined;
+    const statements = [];
+    const bind = (node, value, prefix) => {
+      const name = prefix + (++assignedCount);
+      locals.set(Symbol(name), { name, type: value.type, mutable: false });
+      statements.push({ kind: 'let', name, type: value.type, mutable: false, value: value.ir });
+      chainValues.set(node, { type: value.type, ir: { kind: 'variable', name } });
+      bound.push(node);
+    };
+    const bound = [];
+    try {
+      const table = indexedRecords.get(recordOf(unshared(safeValueType(checker.getNonNullableType(typeAt(receiver))))));
+      if (!isPure(receiver)) {
+        // An indexed record keeps its entries in a handle, so a copy of it reaches the same entries.
+        if (!table) fail(receiver, 'changing an entry of a computed symbol dictionary needs a local or a field');
+        bind(receiver, definedReceiver(expression(receiver, locals), receiver), '__tsr_object_');
+      }
+      if (!isPure(access.argumentExpression)) {
+        bind(access.argumentExpression, expression(access.argumentExpression, locals), '__tsr_key_');
+      }
+      const entry = symbolEntry(access, locals);
+      if (!entry) return undefined;
+      let change;
+      if (entry.fallback) {
+        const local = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
+        if (!local || mapOf(local.type)?.[0] !== 'symbol') fail(receiver, 'changing this symbol dictionary needs a local or an initialized field');
+        if (local.parameter && !local.changes) fail(receiver, 'a borrowed symbol dictionary cannot change; copy it into a local first');
+        change = (kind, args) => ({ kind: 'expr', value: { kind: 'mapchange', op: kind, name: local.name, args } });
+      } else {
+        change = entry.change;
+      }
+      const key = coerce(expression(access.argumentExpression, locals), 'symbol', access.argumentExpression);
+      const valueNode = right ?? update;
+      // The entry as stored: a missing key reads as `undefined` whatever the checker narrowed.
+      let read = expression(access, locals);
+      if (read.ir?.kind === 'unwrap' && !definedOf(read.type) && optionalOf(read.type)) {
+        read = { type: optionalOf(read.type), ir: read.ir.value };
+      }
+      if (typeof op === 'number') {
+        const test = logicalCondition(op, read, access);
+        if (constantOf(test) === false) return statements;
+        const assign = [change('set', [key, coerce(owned(expression(right, locals), right), entry.value, right)])];
+        return [...statements, ...(constantOf(test) === true ? assign : [{ kind: 'if', test, yes: assign }])];
+      }
+      // A missing entry reads as `undefined`, which is NaN in arithmetic (also through `row[key]!`).
+      const operand = right ? expression(right, locals) : { type: 'f64', ir: { kind: 'literal', type: 'f64', value: '1' } };
+      let base = read;
+      if (definedOf(read.type) === 'f64' && operand.type === 'f64') {
+        base = { type: 'f64', ir: { kind: 'conditional', test: { kind: 'isundefined', value: read.ir, negate: false },
+          yes: numberIr('f64', 'NaN'), no: { kind: 'unwrap', value: read.ir } } };
+      } else if (definedOf(read.type) === 'text' && op === '+=') {
+        base = { type: 'text', ir: { kind: 'conditional', test: { kind: 'isundefined', value: read.ir, negate: false },
+          yes: { kind: 'textliteral', units: Array.from('undefined', c => c.charCodeAt(0)) }, no: { kind: 'unwrap', value: read.ir } } };
+      } else if (definedOf(read.type)) {
+        fail(left, 'arithmetic assignment to a symbol entry requires numbers (or += on a string)');
+      }
+      const combined = { type: base.type, ir: compoundValue(base.type, op, base.ir, operand, valueNode) };
+      return [...statements, change('set', [key, coerce(combined, entry.value, valueNode)])];
+    } finally {
+      for (const node of bound) chainValues.delete(node);
+    }
   }
 
   // `map.set(k, v)`, `set.add(v)`, `x.delete(k)`, `x.clear()`, and chains such as
@@ -10205,8 +10355,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fnOf(definedOf(local.type) ?? local.type)) {
         fail(node, `the function value captures the borrowed function value ${local.name}`);
       }
-      // A shared collection changed in place is the one the closure holds.
-      if (changedOutside(symbol, fnNode, sharedCollectionOf(local.type) ? id => isWriteSite(id, local) : isChange)) {
+      // A shared collection changed in place, or an object whose fields change, is the one the
+      // closure holds a handle of.
+      const handle = classOf(definedOf(local.type) ?? local.type) || sharedRecordOf(local.type);
+      const reassigned = id => {
+        let node = id;
+        while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
+        return ts.isBinaryExpression(node.parent) && ts.isAssignmentOperator(node.parent.operatorToken.kind) && node.parent.left === node;
+      };
+      if (changedOutside(symbol, fnNode, sharedCollectionOf(local.type) ? id => isWriteSite(id, local) : handle ? reassigned : isChange)) {
         fail(node, `${local.name} changes after the function value that captures it is made; this is unsupported`);
       }
       const declaration = symbol.valueDeclaration;
@@ -10773,6 +10930,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { reads, writes, locals };
   }
 
+  // An async method or async function value written as an object literal's
+  // `[Symbol.asyncDispose]` (`{ async [Symbol.asyncDispose]() { .. } }`): like an async callback,
+  // its body is a detached async block owning copies of what it captures.
+  function asyncDisposer(fnNode) {
+    if (!promises.isAsync(fnNode) || fnNode.asteriskToken) return false;
+    let property = fnNode;
+    if (!ts.isMethodDeclaration(property)) {
+      let child = fnNode;
+      while (ts.isParenthesizedExpression(child.parent)) child = child.parent;
+      property = ts.isPropertyAssignment(child.parent) && child.parent.initializer === child ? child.parent : undefined;
+    }
+    if (!property || !ts.isObjectLiteralExpression(property.parent) || !ts.isComputedPropertyName(property.name)) return false;
+    const key = property.name.expression;
+    return wellKnownSymbol(key) && key.name.text === 'asyncDispose';
+  }
+
   // An arrow function or function expression, lowered with the function type it is used as.
   function rejectThis(fnNode) {
     const thisParameter = fnNode.parameters.find(param => ts.isIdentifier(param.name) && param.name.text === 'this');
@@ -10792,7 +10965,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const signature = fnOf(type);
     if (!signature) fail(fnNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(fnNode)));
     const async = promises.isAsync(fnNode);
-    if (async && !fnNode.asteriskToken && !(allowAsync && promisedOf(signature.result))) {
+    if (async && !fnNode.asteriskToken && !((allowAsync || asyncDisposer(fnNode)) && promisedOf(signature.result))) {
       fail(fnNode, 'async function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
@@ -11762,6 +11935,264 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     fail(node, `unsupported ${name} type: ${typeName(type)}`);
   }
+  // `DisposableStack` and `AsyncDisposableStack` (ESNext.Disposable): a synthetic class holding
+  // the stack of disposers (owned function values, `func<void>` or `func<promise<void>>`) and
+  // the `disposed` flag. `use`, `adopt` and `defer` push a disposer, `move` hands the disposers
+  // to a new stack, and disposal runs them in reverse order. As in JavaScript, a disposer that
+  // throws while an earlier failure is pending replaces it with a `SuppressedError` whose
+  // `suppressed` is the earlier failure; the last one is thrown.
+  function disposableStack(kind) {
+    if (!disposableStacks.has(kind)) {
+      const async = kind === 'AsyncDisposableStack';
+      const name = recordName({ symbol: { name: kind } });
+      const disposer = async ? 'func<promise<void>>' : 'func<void>';
+      disposableStacks.set(kind, { kind, async, name, type: 'class<' + name + '>', disposer,
+        stack: 'array<' + disposer + '>', helpers: new Set() });
+    }
+    return disposableStacks.get(kind);
+  }
+  const disposableStackOf = type => [...disposableStacks.values()].find(info => info.type === (definedOf(type) ?? type));
+  function disposableStackClassIr() {
+    return [...disposableStacks.values()].map(info => ({ name: info.name, abstract: false, error: false,
+      fields: [{ name: 'stack', type: info.stack }, { name: 'disposed', type: 'bool' }] }));
+  }
+
+  // The helper function `op` of a stack kind, emitted on first use.
+  function stackHelper(info, op) {
+    const name = '__tsr_' + info.name.toLowerCase() + '_' + op;
+    if (info.helpers.has(op)) return name;
+    info.helpers.add(op);
+    const self = { kind: 'variable', name: 'stack' };
+    const field = key => ({ kind: 'field', object: self, field: key });
+    const load = key => ({ kind: 'load', target: field(key) });
+    const store = (key, value) => ({ kind: 'store', target: field(key), value });
+    const text = string => ({ kind: 'textliteral', units: Array.from(string, c => c.charCodeAt(0)) });
+    const empty = { kind: 'arrayliteral', type: info.stack, items: [] };
+    const params = [{ name: 'stack', type: info.type }];
+    const disposedError = method => ({ kind: 'if', test: load('disposed'), yes: [{ kind: 'throw', value: { kind: 'newerror',
+      name: 'ReferenceError', message: text(`Cannot call ${info.kind}.prototype.${method} on an already-disposed DisposableStack`) } }] });
+    if (op === 'use' || op === 'adopt' || op === 'defer') {
+      // Checks the stack, then pushes the disposer.
+      params.push({ name: 'disposer', type: info.disposer });
+      emitFunction(name, params, 'void', [disposedError(op), { kind: 'expr', value: { kind: 'mutate', target: field('stack'),
+        op: 'push', args: [{ kind: 'variable', name: 'disposer' }] } }]);
+    } else if (op === 'move') {
+      emitFunction(name, params, info.type, [disposedError('move'),
+        { kind: 'let', name: 'moved', type: info.type, mutable: false,
+          value: { kind: 'objnew', class: info.name, fields: [load('stack'), FALSE] } },
+        store('stack', empty), store('disposed', TRUE),
+        { kind: 'return', value: { kind: 'variable', name: 'moved' } }]);
+    } else {
+      const failure = optionalOf('error');
+      const pending = { kind: 'variable', name: 'failure' };
+      const next = { kind: 'variable', name: 'next' };
+      const called = { kind: 'callfunc', callee: { kind: 'unwrap', value: next }, args: [] };
+      const caught = { kind: 'caughterror', name: 'error' };
+      const body = [
+        { kind: 'if', test: load('disposed'), yes: [{ kind: 'return', value: info.async ? { kind: 'void' } : { kind: 'void' } }] },
+        store('disposed', TRUE),
+        { kind: 'let', name: 'disposers', type: info.stack, mutable: true, value: load('stack') },
+        store('stack', empty),
+        { kind: 'let', name: 'failure', type: failure, mutable: true, value: coerce({ type: 'undefined', ir: null }, failure, source) },
+        { kind: 'for', init: [], test: null, update: [], body: [
+          { kind: 'let', name: 'next', type: optionalOf(info.disposer), mutable: false, value: { kind: 'arraypop', name: 'disposers' } },
+          { kind: 'if', test: { kind: 'isundefined', value: next, negate: false }, yes: [{ kind: 'break' }] },
+          { kind: 'try', body: [{ kind: 'expr', value: info.async ? { kind: 'await', value: called, fresh: true } : called }],
+            catch: { name: 'error', body: [{ kind: 'assign', name: 'failure', op: '=', value: {
+              kind: 'conditional', test: { kind: 'isundefined', value: pending, negate: false },
+              yes: coerce({ type: 'error', ir: caught }, failure, source),
+              no: coerce({ type: 'error', ir: { kind: 'newerror', name: 'SuppressedError',
+                message: text('An error was suppressed during disposal'),
+                errors: { kind: 'arrayliteral', type: 'array<error>', items: [caught, { kind: 'unwrap', value: pending }] } } },
+              failure, source) } }] } },
+        ] },
+        { kind: 'if', test: { kind: 'isundefined', value: pending, negate: true },
+          yes: [{ kind: 'throw', value: { kind: 'unwrap', value: pending } }] },
+      ];
+      if (info.async) {
+        emitFunction(name, params, 'promise<void>', [{ kind: 'return',
+          value: { kind: 'async', result: 'void', body, adopt: false, owns: true } }]);
+      } else {
+        emitFunction(name, params, 'void', body);
+      }
+    }
+    return name;
+  }
+
+  // The cleanup statements of a stack resource (`using stack = new DisposableStack()`).
+  function stackDisposal(type, receiver, async) {
+    const info = disposableStackOf(type);
+    if (!info) return undefined;
+    const call = { kind: 'call', name: stackHelper(info, 'dispose'), args: [receiver] };
+    if (!info.async) {
+      if (!async) return [{ kind: 'expr', value: call }];
+      // `await using` of a synchronous stack: its dispose runs, then one pause.
+      return [{ kind: 'try', body: [{ kind: 'expr', value: call }], finally: [{ kind: 'expr',
+        value: { kind: 'await', value: { kind: 'void' }, fresh: true } }] }];
+    }
+    if (!async) return undefined;
+    return [{ kind: 'expr', value: { kind: 'await', value: call, fresh: true } }];
+  }
+
+  // `new DisposableStack()`, `stack.use(r)`, `stack.adopt(v, f)`, `stack.defer(f)`,
+  // `stack.move()`, `stack.dispose()` (`disposeAsync()`, `[Symbol.dispose]()`,
+  // `[Symbol.asyncDispose]()`) and `stack.disposed`.
+  function disposableStackExpression(node, locals) {
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)
+        && ['DisposableStack', 'AsyncDisposableStack'].includes(node.expression.text) && builtin(node.expression)) {
+      if (node.arguments?.length) fail(node, `new ${node.expression.text}() takes no arguments`);
+      const info = disposableStack(node.expression.text);
+      return { type: info.type, ir: { kind: 'objnew', class: info.name,
+        fields: [{ kind: 'arrayliteral', type: info.stack, items: [] }, FALSE] } };
+    }
+    const member = ts.isCallExpression(node) ? node.expression : node;
+    if (!(ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) || q(member)) return undefined;
+    const info = disposableStackOf(safeValueType(checker.getNonNullableType(typeAt(member.expression))));
+    if (!info) return undefined;
+    const name = ts.isPropertyAccessExpression(member) ? member.name.text
+      : wellKnownSymbol(member.argumentExpression) ? '@@' + member.argumentExpression.name.text : undefined;
+    const receiver = definedReceiver(expression(member.expression, locals), member.expression);
+    if (definedOf(receiver.type)) fail(member.expression, 'test the stack before using it');
+    if (!ts.isCallExpression(node)) {
+      if (name !== 'disposed') fail(node, `unsupported ${info.kind} member: ${name ?? 'computed'}`);
+      return { type: 'bool', ir: { kind: 'load', target: { kind: 'field', object: receiver.ir, field: 'disposed' } } };
+    }
+    if (q(node)) fail(node, `optional calls of ${info.kind} methods are unsupported`);
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    const arity = { use: 1, adopt: 2, defer: 1, move: 0, dispose: 0, disposeAsync: 0, '@@dispose': 0, '@@asyncDispose': 0 }[name];
+    const disposal = info.async ? ['disposeAsync', '@@asyncDispose'] : ['dispose', '@@dispose'];
+    if (arity === undefined || ['dispose', '@@dispose'].includes(name) && info.async
+        || ['disposeAsync', '@@asyncDispose'].includes(name) && !info.async) {
+      fail(node, `unsupported ${info.kind} method: ${name ?? 'computed'}`);
+    }
+    if (args.length !== arity) fail(node, `${info.kind}.${name} takes ${arity} argument${arity === 1 ? '' : 's'}`);
+    if (disposal.includes(name)) {
+      return { type: info.async ? 'promise<void>' : 'void',
+        ir: { kind: 'call', name: stackHelper(info, 'dispose'), args: [receiver.ir] } };
+    }
+    if (name === 'move') return { type: info.type, ir: { kind: 'call', name: stackHelper(info, 'move'), args: [receiver.ir] } };
+    // The stack and the arguments run first, in order; then the disposer is pushed.
+    const stackName = '__tsr_stack' + chainCount++;
+    const bindings = [{ name: stackName, value: receiver.ir }];
+    const push = disposer => ({ kind: 'call', name: stackHelper(info, name), args: [{ kind: 'variable', name: stackName }, disposer] });
+    const closure = (body, params = []) => ({ kind: 'func', type: info.disposer,
+      value: { kind: 'closure', type: 'fn<' + info.disposer.slice(5), params, body } });
+    // An async disposer's body runs as an async block, so a synchronous throw rejects it.
+    const asyncBody = body => info.async
+      ? [{ kind: 'return', value: { kind: 'async', result: 'void', body, adopt: false, owns: false } }] : body;
+    const nest = then => bindings.reduceRight((inner, binding) => ({ kind: 'bind', ...binding, effects: [], then: inner }), then);
+    if (name === 'defer') {
+      const fn = stackCallback(info, args[0], [], locals);
+      return { type: 'void', patternCall: true, ir: nest(push(fn)) };
+    }
+    const value = owned(expression(args[0], locals), args[0]);
+    if (!value.ir) {
+      // `use(null)`, `use(undefined)`: nothing to dispose, but the stack is still checked.
+      if (name !== 'use') fail(args[0], `${info.kind}.adopt needs a value`);
+      if (!ts.isExpressionStatement(node.parent)) fail(node, `use ${info.kind}.use(null) as a statement`);
+      return { type: 'void', patternCall: true, ir: nest(push(closure(asyncBody([])))) };
+    }
+    const valueName = '__tsr_resource' + chainCount++;
+    bindings.push({ name: valueName, value: value.ir });
+    const held = { kind: 'variable', name: valueName };
+    let disposer;
+    if (name === 'use') {
+      // An async stack awaits the promise of a resource's `[Symbol.asyncDispose]()`; a resource
+      // with only `[Symbol.dispose]()` is disposed synchronously and the stack awaits
+      // `undefined`, as JavaScript does.
+      const promised = info.async && asyncDisposerCall(args[0], value.type, held);
+      if (promised) {
+        disposer = closure([{ kind: 'return', value: promised }]);
+      } else {
+        const cleanup = disposerCall(args[0], typeAt(args[0]), value.type, held, false, undefined);
+        disposer = closure(asyncBody(cleanup?.cleanup ?? []));
+      }
+    } else {
+      const fn = stackCallback(info, args[1], [value.type], locals);
+      const fnName = '__tsr_on_dispose' + chainCount++;
+      bindings.push({ name: fnName, value: fn });
+      const called = { kind: 'callfunc', callee: { kind: 'variable', name: fnName }, args: [held] };
+      disposer = closure([{ kind: info.async ? 'return' : 'expr', value: called }]);
+    }
+    const last = bindings.at(-1);
+    bindings.pop();
+    // As a statement, the value is not read back.
+    const unused = ts.isExpressionStatement(node.parent);
+    if (unused) return { type: 'void', patternCall: true, ir: nest({ kind: 'bind', ...last, effects: [], then: push(disposer) }) };
+    return { type: value.type, patternCall: true,
+      ir: nest({ kind: 'bind', name: last.name, value: last.value, effects: [push(disposer)], then: held }) };
+  }
+
+  // The promise of a resource's own `[Symbol.asyncDispose]()` (for `AsyncDisposableStack.use`),
+  // or undefined for a resource with only `[Symbol.dispose]()`. A nullable resource checks
+  // for `null` and `undefined` first.
+  function asyncDisposerCall(node, valueType, raw) {
+    const inner = nullishOf(valueType) ?? definedOf(valueType) ?? valueType;
+    const value = nullishOf(valueType) ? { kind: 'nullish', op: 'flatten', value: raw } : raw;
+    const receiver = inner !== valueType ? { kind: 'unwrap', value } : value;
+    let promise;
+    const stack = disposableStackOf(inner);
+    if (stack) {
+      if (!stack.async) return undefined;
+      promise = { kind: 'call', name: stackHelper(stack, 'dispose'), args: [receiver] };
+    } else if (classOf(inner)) {
+      const info = classList.find(candidate => candidate.name === classOf(inner));
+      const lookup = owner => {
+        for (let current = owner; current; current = current.base) if (current.members.get('@@asyncDispose')) return current.members.get('@@asyncDispose');
+        return undefined;
+      };
+      const member = info && lookup(info);
+      if (!member) {
+        if (info && classList.some(child => child !== info && extendsClass(child, info) && lookup(child))) {
+          fail(node, 'AsyncDisposableStack.use of a class whose subclasses add [Symbol.asyncDispose]() is unsupported');
+        }
+        return undefined;
+      }
+      if (member.kind !== 'method' || member.binding.generic || member.binding.params.length) {
+        fail(node, 'AsyncDisposableStack.use needs a zero-argument [Symbol.asyncDispose]() method');
+      }
+      const fn = dispatch(member, 'method');
+      if (fn.result !== 'promise<void>') fail(node, 'an async disposer must return Promise<void>');
+      promise = { kind: 'call', name: callName(fn, 0), args: [receiver] };
+    } else if (recordOf(inner)) {
+      const hook = recordHook(inner, Symbol.asyncDispose);
+      if (!hook) return undefined;
+      if (!hook.signature || hook.signature.params.length || hook.signature.result !== 'promise<void>') {
+        fail(node, 'AsyncDisposableStack.use needs a [Symbol.asyncDispose]() method returning Promise<void>');
+      }
+      promise = hook.call(receiver, []);
+    } else {
+      return undefined;
+    }
+    if (inner === valueType) return promise;
+    // `use(null)`: the stack awaits `undefined`.
+    return { kind: 'conditional', test: { kind: 'isundefined', value, negate: false },
+      yes: { kind: 'async', result: 'void', body: [], adopt: false, owns: false }, no: promise };
+  }
+
+  // The callback of `defer` (`adopt`, with the value's type as its parameter) as an owned
+  // function value of the stack's disposer type. A synchronous callback given to an async stack
+  // is wrapped so that its result is awaited as JavaScript awaits `undefined`; a synchronous
+  // throw is not awaited.
+  function stackCallback(info, node, params, locals) {
+    const fn = stripParens(node);
+    const asyncFn = isFunctionValue(fn) && promises.isAsync(fn);
+    const result = info.async && (asyncFn || !isFunctionValue(fn)) ? 'promise<void>' : 'void';
+    const type = 'func<' + [result, ...params].join(';') + '>';
+    // An async arrow runs as an async callback does: a detached async block.
+    const value = isFunctionValue(fn) ? ownedFunction(closureExpression(fn, locals, fnFromFunc(type), asyncFn), type, node)
+      : coerce(expression(node, locals), type, node);
+    if (!info.async || result === 'promise<void>') return value;
+    const inner = '__tsr_sync_disposer' + chainCount++;
+    const args = params.map((_, index) => ({ kind: 'variable', name: '__tsr_arg' + index }));
+    return { kind: 'bind', name: inner, value, effects: [], then: { kind: 'func', type: 'func<' + ['promise<void>', ...params].join(';') + '>',
+      value: { kind: 'closure', type: 'fn<' + ['promise<void>', ...params].join(';') + '>',
+        params: params.map((_, index) => ({ name: '__tsr_arg' + index })),
+        body: [{ kind: 'expr', value: { kind: 'callfunc', callee: { kind: 'variable', name: inner }, args } },
+          { kind: 'return', value: { kind: 'promisevalue', value: { kind: 'void' } } }] } } };
+  }
+
   const WEAK_METHODS = {
     weakmap: { get: ['get', 1], has: ['has', 1], set: ['set', 2], delete: ['delete', 1] },
     weakset: { has: ['has', 1], add: ['add', 1], delete: ['delete', 1] },
@@ -15595,11 +16026,60 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return simpleTarget(target, locals) && (ts.isIdentifier(stripParens(target)) || memberAt(stripParens(target), true)?.kind === 'field');
   }
 
+  // A collection changed through an optional chain, as a statement (`map.get(k)?.set(a, b)`,
+  // `obj.list?.push(x)`, `owner?.items.push(x)`): the base is evaluated once and, when it is
+  // present, the rest runs as the statement it would be on the defined value. The change must
+  // reach the value JavaScript changes, so a collection copied out of its place becomes a shared
+  // handle, and a deeper chain needs a base with identity (a class instance or shared record).
+  function optionalChange(update, locals, statement) {
+    if (!ts.isCallExpression(update) || !ts.isPropertyAccessExpression(update.expression)) return undefined;
+    let link;
+    for (let current = update.expression; ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)
+        || ts.isCallExpression(current) || ts.isNonNullExpression(current); current = current.expression) {
+      if (q(current) && !host.pathReference(current.expression)) link = current;
+    }
+    if (!link || link === update) return undefined;
+    const receiver = update.expression.expression;
+    const changed = valueType(checker.getNonNullableType(checker.getTypeAtLocation(receiver)));
+    if (!changed || !(shareableKind(changed) || sharedCollectionOf(changed))) return undefined;
+    let base = expression(link.expression, locals);
+    if (!definedOf(base.type) && nullishOf(base.type)) {
+      base = { type: optionalOf(nullishOf(base.type)), ir: { kind: 'nullish', op: 'flatten', value: base.ir } };
+    }
+    const defined = definedOf(base.type);
+    if (!defined) return undefined;
+    if (link === update.expression) {
+      if (!sharedCollectionOf(defined) && shareableKind(defined)) {
+        failShared(link.expression, shareableKind(defined),
+          'changing a collection through an optional chain changes the stored collection; JavaScript would share it');
+      }
+    } else if (!classOf(defined) && !sharedRecordOf(defined) && !sharedCollectionOf(defined)) {
+      fail(link, 'changing a collection after an optional link needs a class instance or a record with identity before the ?.');
+    }
+    const name = '__tsr_chain' + chainCount++;
+    locals.set(Symbol(name), { name, type: base.type, mutable: false });
+    plainLinks.add(link);
+    chainValues.set(link.expression, { type: defined, ir: { kind: 'unwrap', value: { kind: 'variable', name } } });
+    let body;
+    try {
+      body = updateIr(update, locals, statement);
+    } finally {
+      chainValues.delete(link.expression);
+      plainLinks.delete(link);
+    }
+    return [{ kind: 'if', test: TRUE, yes: [
+      { kind: 'let', name, type: base.type, mutable: false, value: base.ir },
+      { kind: 'if', test: { kind: 'isundefined', value: { kind: 'variable', name }, negate: true }, yes: body },
+    ] }];
+  }
+
   function updateIr(update, locals, statement = update) {
     while (ts.isParenthesizedExpression(update)) update = update.expression;
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
     }
+    const chained = optionalChange(update, locals, statement);
+    if (chained) return chained;
     const promised = promises.statement(update, locals);
     if (promised) return promised;
     // A weak collection or registry changes through its handle, wherever it is held.
@@ -15671,6 +16151,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     const changed = interop.update(update, locals) ?? symbolDictionaryUpdate(update, locals)
+      ?? symbolEntryCompound(update, locals, statement)
       ?? sharedUpdate(update, locals) ?? classUpdate(update, locals)
       ?? stateUpdate(update, locals);
     if (changed) return changed;
@@ -16223,6 +16704,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const base = rejectionReason(node.expression, locals);
       if (base) return { kind: 'errorpart', value: base, part: 'cause' };
     }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && ['error', 'suppressed'].includes(node.name.text) && builtinErrorMember(node)
+        && checker.getNonNullableType(checker.getTypeAtLocation(node.expression)).symbol?.name === 'SuppressedError') {
+      const base = rejectionReason(node.expression, locals);
+      if (base) return { kind: 'errorpart', value: base, part: node.name.text };
+    }
     if (ts.isNewExpression(node)) {
       const dom = host.domException(node, locals);
       if (dom) return { kind: 'newerror', ...dom };
@@ -16585,7 +17071,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (stored && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken].includes(op)) return true;
     }
     if (ts.isPropertyAccessExpression(parent) && parent.expression === child
-        && ['cause', 'errors'].includes(parent.name.text)) return false;
+        && (['cause', 'errors'].includes(parent.name.text) || ['error', 'suppressed'].includes(parent.name.text)
+          && checker.getNonNullableType(typeAt(child)).symbol?.name === 'SuppressedError')) return false;
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === child) return true;
     if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InKeyword && parent.right === child) return true;
     return ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)
@@ -16660,8 +17147,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const find = list => {
       for (const item of list) {
         if (LOOP_KINDS.has(item.kind)) return item;
-        if (item.kind === 'try') {
-          const found = find(item.body);
+        // Or inside the block holding a loop head's resources (`for (using r = open(); ..)`).
+        if (item.kind === 'try' || item.kind === 'if' && item.test === TRUE) {
+          const found = find(item.kind === 'try' ? item.body : item.yes);
           if (found) return found;
         }
       }
@@ -16736,13 +17224,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Empty async resources defer a single await until the next synchronous
   // disposal or the end of this scope. Once an async disposal has awaited,
   // later empty resources in this same stack need no extra turn.
-  function disposalState(statements) {
-    const nullable = statements.some(statement => ts.isVariableStatement(statement)
+  function disposalState(statements, loopResource) {
+    const nullableDecl = decl => {
+      const type = typeAt(decl.name);
+      return checker.getNonNullableType(type) !== type;
+    };
+    const nullable = loopResource?.async && nullableDecl(loopResource.decl) || statements.some(statement => ts.isVariableStatement(statement)
       && (statement.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.AwaitUsing
-      && statement.declarationList.declarations.some(decl => {
-        const type = typeAt(decl.name);
-        return checker.getNonNullableType(type) !== type;
-      }));
+      && statement.declarationList.declarations.some(nullableDecl));
     if (!nullable) return undefined;
     const name = '__tsr_disposal_state' + chainCount++;
     const number = n => ({ kind: 'literal', type: 'f64', value: String(n) });
@@ -16838,10 +17327,62 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return cleanup;
   }
 
+  // Whether control cannot continue past a lowered statement: an exit, a call that never returns
+  // (Rust rejects code after either as unreachable), or an `if` whose branches both diverge.
+  function divergesIr(item) {
+    if (['return', 'throw', 'rethrow', 'break', 'continue', 'breakto', 'continueto'].includes(item.kind)) return true;
+    if (item.kind === 'expr') return item.value?.kind === 'diverge';
+    if (item.kind === 'if') return !!item.yes?.some(divergesIr) && !!item.no?.some(divergesIr);
+    return false;
+  }
+
+  // The cleanup of a resource `decl` of a `using` (`await using`) declaration whose name is
+  // already bound in `locals`: `{ cleanup }` to run when its scope ends, `{ empty: true }` for a
+  // resource that is always `null` or `undefined` under `await using` (one pause), or undefined.
+  function resourceFinally(decl, async, locals, state) {
+    if (!ts.isIdentifier(decl.name)) fail(decl, 'using needs a named resource');
+    const local = locals.get(checker.getSymbolAtLocation(decl.name));
+    if (!local && !(typeAt(decl.name).flags & ts.TypeFlags.Never)) fail(decl, 'using needs a class instance or record with a disposal method');
+    return disposerCall(decl, typeAt(decl.name), local?.type, { kind: 'variable', name: local?.name }, async, state);
+  }
+
+  // The disposal of a resource `raw` (of the checker's type `type` and compiled type
+  // `valueType`), as `resourceFinally` describes it. `state` (await using) may be undefined
+  // where the resource is not nullable.
+  function disposerCall(node, type, valueType, raw, async, state) {
+    if (type.flags & ts.TypeFlags.Never) return undefined;
+    if (checker.getNonNullableType(type).flags & ts.TypeFlags.Never) return async ? { empty: true } : undefined;
+    const value = nullishOf(valueType) ? { kind: 'nullish', op: 'flatten', value: raw } : raw;
+    const optional = definedOf(valueType) || nullishOf(valueType);
+    const receiver = optional ? { kind: 'unwrap', value } : value;
+    let cleanup = stackDisposal(valueType, receiver, async);
+    if (!cleanup) {
+      const info = classInstance(checker.getNonNullableType(type));
+      const record = !info ? nullishOf(valueType) ?? definedOf(valueType) ?? valueType : undefined;
+      if (!info && !recordOf(record)) fail(node, 'using needs a class instance or record with a disposal method');
+      cleanup = info ? resourceCleanup(node, info, receiver, async, state) : recordCleanup(node, record, receiver, async, state);
+    }
+    if (optional) cleanup = [{ kind: 'if', test: { kind: 'isundefined', value, negate: true },
+      yes: cleanup, no: async && state ? [state.empty()] : [] }];
+    return { cleanup };
+  }
+
+  // `body` (statements, changed in place) wrapped so that the resource is disposed when it ends.
+  function disposing(resource, body, state) {
+    if (!resource) return body;
+    return [{ kind: 'try', ...(resource.empty ? {} : { disposal: true }), body,
+      finally: resource.empty ? [state.empty()] : resource.cleanup }];
+  }
+
+  // The resources of a loop head (`for (using x of xs)`, `for (await using x of xs)`): the
+  // declaration of the loop whose body is these statements, disposed after each iteration.
+  const loopResources = new Map();
+
   function lowerList(statements, locals, result, inLoop) {
     const root = [];
     let lowered = root;
-    const state = disposalState(statements);
+    const loopResource = loopResources.get(statements) ?? (statements.length === 1 ? loopResources.get(statements[0]) : undefined);
+    const state = disposalState(statements, loopResource);
     if (currentFunction && statements.some(ts.isFunctionDeclaration)) statements = hoistDeclarations(statements);
     for (const statement of statements) {
       if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Using) {
@@ -16853,39 +17394,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           // Install cleanup only after acquisition succeeds. Each resource owns
           // the remaining statements, so the last one acquired is disposed first.
           lowered.push(...declarationsIr({ flags: ts.NodeFlags.Const, declarations: [decl] }, locals));
-          const local = locals.get(checker.getSymbolAtLocation(decl.name));
-          const type = typeAt(decl.name);
-          if (type.flags & ts.TypeFlags.Never) continue;
-          if (checker.getNonNullableType(type).flags & ts.TypeFlags.Never) {
-            if (async) {
-              const body = [];
-              lowered.push({ kind: 'try', body, finally: [state.empty()] });
-              lowered = body;
-            }
-            continue;
-          }
-          const info = classInstance(checker.getNonNullableType(type));
-          const record = local && !info ? nullishOf(local.type) ?? definedOf(local.type) ?? local.type : undefined;
-          if (!local || !info && !recordOf(record)) fail(decl, 'using needs a class instance or record with a disposal method');
-          const raw = { kind: 'variable', name: local.name };
-          const value = nullishOf(local.type) ? { kind: 'nullish', op: 'flatten', value: raw } : raw;
-          const optional = definedOf(local.type) || nullishOf(local.type);
-          const receiver = optional ? { kind: 'unwrap', value } : value;
-          let cleanup = info ? resourceCleanup(decl, info, receiver, async, state)
-            : recordCleanup(decl, record, receiver, async, state);
-          if (optional) cleanup = [{ kind: 'if', test: { kind: 'isundefined', value, negate: true },
-            yes: cleanup, no: async ? [state.empty()] : [] }];
+          const resource = resourceFinally(decl, async, locals, state);
+          if (!resource) continue;
           const body = [];
-          lowered.push({ kind: 'try', disposal: true, body, finally: cleanup });
+          lowered.push(...disposing(resource, body, state));
           lowered = body;
         }
         continue;
       }
       const ir = statementsIr(statement, locals, result, inLoop);
       lowered.push(...ir);
-      const exits = ir.some(item => ['return', 'throw', 'rethrow', 'break', 'continue', 'breakto', 'continueto']
-        .includes(item.kind));
-      if (exits) break;
+      if (ir.some(divergesIr)) break;
+    }
+    if (loopResource) {
+      const resource = resourceFinally(loopResource.decl, loopResource.async, locals, state);
+      const wrapped = disposing(resource, root, state);
+      return state ? state.wrap(wrapped) : wrapped;
     }
     return state ? state.wrap(root) : root;
   }
@@ -16933,6 +17457,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return 'escape';
   }
 
+  // `for (init; test; update) body`.
+  function loweredFor(node, locals, result) {
+    const scope = new Map(locals);
+    const init = !node.initializer ? []
+      : ts.isVariableDeclarationList(node.initializer) ? declarationsIr(node.initializer, scope)
+      : updateIr(node.initializer, scope);
+    let test;
+    if (node.condition && stripParens(node.condition).kind !== ts.SyntaxKind.TrueKeyword) {
+      test = condition(node.condition, scope);
+      if (test.type !== 'bool') fail(node.condition, 'for requires a boolean condition');
+    }
+    const update = node.incrementor ? updateIr(node.incrementor, scope) : [];
+    const bodyScope = new Map(scope);
+    const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
+    return [{ kind: 'for', init, test: test?.ir ?? null, update, body }];
+  }
+
   function statementsIr(node, locals, result, inLoop = false) {
     const block = (child, nestedInLoop = inLoop) => {
       const nested = new Map(locals);
@@ -16978,21 +17519,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return updateIr(node.expression, locals, node);
     }
-    if (ts.isForStatement(node)) {
+    if (ts.isForStatement(node) && node.initializer && ts.isVariableDeclarationList(node.initializer)
+        && node.initializer.flags & ts.NodeFlags.Using) {
+      // `for (using r = open(); ...; ...)`: the resources live for the whole loop, disposed in
+      // reverse order when it ends.
+      const list = node.initializer;
+      const async = (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.AwaitUsing;
       const scope = new Map(locals);
-      const init = !node.initializer ? []
-        : ts.isVariableDeclarationList(node.initializer) ? declarationsIr(node.initializer, scope)
-        : updateIr(node.initializer, scope);
-      let test;
-      if (node.condition && stripParens(node.condition).kind !== ts.SyntaxKind.TrueKeyword) {
-        test = condition(node.condition, scope);
-        if (test.type !== 'bool') fail(node.condition, 'for requires a boolean condition');
+      const decls = list.declarations;
+      const state = disposalState([], async && decls.find(decl => {
+        const type = typeAt(decl.name);
+        return checker.getNonNullableType(type) !== type;
+      }) ? { async, decl: decls[0] } : undefined);
+      const bare = ts.factory.updateForStatement(node, undefined, node.condition, node.incrementor, node.statement);
+      const root = [];
+      let lowered = root;
+      for (const decl of decls) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) fail(decl, 'using needs a named resource');
+        lowered.push(...declarationsIr({ flags: ts.NodeFlags.Const, declarations: [decl] }, scope));
+        const resource = resourceFinally(decl, async, scope, state);
+        if (!resource) continue;
+        const body = [];
+        lowered.push(...disposing(resource, body, state));
+        lowered = body;
       }
-      const update = node.incrementor ? updateIr(node.incrementor, scope) : [];
-      const bodyScope = new Map(scope);
-      const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
-      return [{ kind: 'for', init, test: test?.ir ?? null, update, body }];
+      lowered.push(...loweredFor(bare, scope, result));
+      return [{ kind: 'if', test: TRUE, yes: state ? state.wrap(root) : root }];
     }
+    if (ts.isForStatement(node)) return loweredFor(node, locals, result);
     if (ts.isForInStatement(node)) {
       // `for (const key in dict)`: the keys present when the loop starts, in JavaScript's order,
       // skipping a key deleted before the loop reaches it (dictionaries have no inherited
@@ -17037,7 +17591,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             || !(ts.isIdentifier(list.declarations[0].name) || pattern || fields) || list.declarations[0].type) {
           fail(list, 'for...of requires one const or let binding');
         }
-        const scope = list.flags & ts.NodeFlags.BlockScoped;
+        let scope = list.flags & ts.NodeFlags.BlockScoped;
+        if (scope === ts.NodeFlags.Using || scope === ts.NodeFlags.AwaitUsing) {
+          // `for (using x of xs)`: each value is a resource of its iteration, disposed after the body.
+          if (!ts.isIdentifier(list.declarations[0].name)) fail(list, 'using needs a named resource');
+          loopResources.set(ts.isBlock(node.statement) ? node.statement.statements : node.statement,
+            { decl: list.declarations[0], async: scope === ts.NodeFlags.AwaitUsing });
+          scope = ts.NodeFlags.Const;
+        }
         if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'for...of requires const or let');
         // `array.entries()`, `array.keys()`, `array.values()`: the array, with the index counted.
         let iteratedNode = node.expression;
@@ -19592,7 +20153,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'bool', ir: { kind: 'errorpart', value: reason, part: 'iserror' } };
     }
     if (reason) {
-      const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError', 'DOMException'];
+      const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
+        'SuppressedError', 'DOMException'];
       if (ts.isIdentifier(right) && errors.includes(right.text) && builtin(right)) {
         return { type: 'bool', ir: withReason(reason, name => ({ kind: 'caughtis', name, builtin: right.text })) };
       }
@@ -20548,10 +21110,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!member.state && receiver.expression) scanEffects(receiver.expression, into);
         top.arguments.forEach(arg => scanEffects(arg, into));
       } else {
-        const receiver = stripParens(top.left.expression);
+        const left = symbolEntryChanged(top) ?? top.left;
+        const receiver = stripParens(left.expression);
         if (!member.state && receiver.expression) scanEffects(receiver.expression, into);
-        if (ts.isElementAccessExpression(top.left)) scanEffects(top.left.argumentExpression, into);
-        scanEffects(top.right, into);
+        if (ts.isElementAccessExpression(left)) scanEffects(left.argumentExpression, into);
+        if (top.right) scanEffects(top.right, into);
       }
     } else {
       scanEffects(context, into);
@@ -20719,7 +21282,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && (ts.isElementAccessExpression(top.left) || ts.isPropertyAccessExpression(top.left))) {
       return changes(stripParens(top.left.expression));
     }
-    return false;
+    const entry = symbolEntryChanged(top);
+    return Boolean(entry) && changes(stripParens(entry.expression));
+  }
+
+  // The symbol index entry a compound assignment or update statement changes (`row[key] += 1`,
+  // `dict[key] ??= v`, `row[key]!++`; see `symbolEntryCompound`): its entry is read and then
+  // written, so the receiver's collection changes only after its operands run.
+  function symbolEntryChanged(top) {
+    let left;
+    if (ts.isBinaryExpression(top) && top.operatorToken.kind !== K.EqualsToken
+        && (assignment.has(top.operatorToken.kind) || [K.AsteriskAsteriskEqualsToken, K.QuestionQuestionEqualsToken,
+          K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(top.operatorToken.kind))) left = top.left;
+    else if ((ts.isPrefixUnaryExpression(top) || ts.isPostfixUnaryExpression(top))
+        && (top.operator === K.PlusPlusToken || top.operator === K.MinusMinusToken)) left = top.operand;
+    if (!left) return undefined;
+    let access = stripParens(left);
+    while (ts.isNonNullExpression(access) || ts.isParenthesizedExpression(access)) access = access.expression;
+    if (!ts.isElementAccessExpression(access) || q(access)) return undefined;
+    return symbolSignature(checker.getNonNullableType(typeAt(access.expression))) ? access : undefined;
   }
 
   // The part of the program evaluated while a value read at `node` is in use.
@@ -21704,7 +22285,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       value: binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
         : numberIr(binding.type, binding.value) });
   }
-  function emitFunction(name, params, result, body, exported) {
+  function emitFunction(name, params, result, body, exported = false) {
     if (exported) exposed.add(name);
     const item = { kind: 'function', name, params, result, body, exported };
     emitted.push(item);
@@ -22328,7 +22909,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     Object.assign(item, substituteCount(item));
   }
-  const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr()], items: emitted,
+  const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}),

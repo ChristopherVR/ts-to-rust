@@ -69,6 +69,16 @@ release workflow uses it as the GitHub release notes.
   instances passed as `Disposable`.
 - A declared symbol field of a record with an open symbol index can be one member of a union
   index value type (`{ [tag]: number; [key: symbol]: number | string }`).
+- Resource disposal: `DisposableStack` and `AsyncDisposableStack` (`use`, `adopt`, `defer`,
+  `move`, `dispose`, `disposeAsync`, `disposed`), `using` in loop heads
+  (`for (using r of xs)`, `for (using r = open(); ...)`) and at module level, the library's
+  `AsyncDisposable` type, and async methods and async function values as
+  `[Symbol.asyncDispose]` disposers. `SuppressedError` keeps its `error` and `suppressed`
+  values, and `new SuppressedError(...)` works.
+- Collections change through optional chains (`map.get(k)?.set(a, b)`, `obj.list?.push(x)`),
+  entries of an open symbol index take compound assignment statements (`row[key]! += 2`,
+  `row[key] ??= v`), and a call of a `() => never` function value followed by more statements
+  compiles. `await null;` pauses for one promise job.
 - `WeakMap` values can be changeable arrays, Maps, Sets, dictionaries and typed arrays. They are
   shared with the map, as in JavaScript.
 - Web Crypto: ECDSA and ECDH (P-256, P-384, P-521), Ed25519, X25519, RSA-OAEP, RSA-PSS and
