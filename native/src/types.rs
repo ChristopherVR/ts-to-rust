@@ -142,10 +142,12 @@ pub(crate) enum Host {
     ImageData,
     /// A `node:crypto` `Hash` or `Hmac`.
     Hash,
+    /// A `PerformanceMark` or `PerformanceMeasure`.
+    PerformanceEntry,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 27] = [
+    const ALL: [(Self, &'static str, &'static str); 28] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -241,6 +243,11 @@ impl Host {
             "self::__tsr_host_canvas::ImageData",
         ),
         (Self::Hash, "hash", "self::__tsr_host_node_crypto::Hash"),
+        (
+            Self::PerformanceEntry,
+            "perfentry",
+            "self::__tsr_host_time::PerformanceEntry",
+        ),
     ];
 
     fn named(name: &str) -> Option<Self> {

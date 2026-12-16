@@ -474,6 +474,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     jsonPayload,
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
+    // Whether the program's own sources call `fetch` (Node.js then records resource timing entries).
+    usesFetch: () => (program?.getSourceFiles?.() ?? [source])
+      .some(file => !file.isDeclarationFile && !isDefaultLibrary(file) && /\bfetch\s*\(/u.test(file.text)),
     closure: (node, locals, type) => closureExpression(node, locals, type),
     ownedFunction: (value, type, node) => ownedFunction(value, type, node),
     isUndefined: node => ts.isIdentifier(node) && isUndefined(node),
@@ -15578,6 +15581,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     node = stripParens(node);
     const local = reasonLocal(node, locals);
     if (local) return { kind: 'variable', name: local.name };
+    // An `Error | null` local (a node:zlib callback's error) where TypeScript proved it set.
+    const optional = ts.isIdentifier(node) && locals.get(checker.getSymbolAtLocation(node));
+    if (optional?.type === 'optional<error>' && !optional.cell && !mayBeEmpty(checker.getTypeAtLocation(node))) {
+      return { kind: 'unwrap', value: { kind: 'variable', name: optional.name } };
+    }
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
     if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && builtinErrorMember(node)) {
       const base = rejectionReason(node.expression, locals);

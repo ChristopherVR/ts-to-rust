@@ -5,6 +5,11 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `node:zlib`: `brotliDecompressSync` and the callback forms `inflate`, `inflateRaw`, `gunzip`,
+  `unzip` and `brotliDecompress`, with Node.js's errors; callbacks run in the turns of the event
+  loop Node.js's thread pool passes give them. Brotli compression still fails at conversion.
+- `performance.mark`, `performance.measure`, `getEntries`, `getEntriesByName`, `getEntriesByType`,
+  `clearMarks` and `clearMeasures`, with Node.js's entries, order and errors.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.

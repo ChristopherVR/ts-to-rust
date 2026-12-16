@@ -32,8 +32,13 @@ const HOST_TYPES = new Map([
   ['AbortController', { type: 'host<abortcontroller>', members: { signal: 'object', abort: 'function' } }],
   ['AbortSignal', { type: 'host<abortsignal>', members: { aborted: 'boolean', throwIfAborted: 'function',
     addEventListener: 'function', removeEventListener: 'function' } }],
-  // Only `performance.now()` (see `expression`); the object is not a value.
-  ['Performance', { members: { now: 'function', timeOrigin: 'number' } }],
+  // `performance.now()` and the user timing functions (see `performanceExpression`); the object
+  // is not a value.
+  ['Performance', { members: { now: 'function', timeOrigin: 'number', mark: 'function', measure: 'function',
+    getEntries: 'function', getEntriesByName: 'function', getEntriesByType: 'function', clearMarks: 'function',
+    clearMeasures: 'function' } }],
+  ...['PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure'].map(name => [name, { type: 'host<perfentry>',
+    members: { name: 'string', entryType: 'string', startTime: 'number', duration: 'number' } }]),
   // Node.js's `process`: its members are read where they are used (see `processExpression`).
   ['Process', { members: { argv: 'object', env: 'object', cwd: 'function', platform: 'string', arch: 'string', pid: 'number', version: 'string',
     versions: 'object', exit: 'function', getBuiltinModule: 'function' } }],
@@ -99,7 +104,7 @@ const HOST_GLOBALS = new Map([
 const FETCH_INTERFACES = new Set(['Response', 'Request', 'Headers', 'FormData', 'ReadableStream', 'ReadableStreamDefaultReader']);
 // Interfaces Node.js's declarations (`@types/node`, undici's types) declare beside the DOM's.
 const NODE_DECLARED = new Set(['Blob', 'Response', 'Headers', 'FormData', 'Request', 'RequestInit', 'ReadableStream',
-  'ReadableStreamDefaultReader', 'Stats', 'Hash', 'Hmac']);
+  'ReadableStreamDefaultReader', 'Stats', 'Hash', 'Hmac', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure']);
 // `process.versions` of the Node.js release the host layer is verified against.
 const NODE_VERSIONS = Object.freeze({ node: '24.14.1', acorn: '8.15.0', ada: '3.4.2', amaro: '1.1.7', ares: '1.34.6',
   brotli: '1.2.0', cldr: '48.0', icu: '78.2', llhttp: '9.3.0', merve: '1.0.0', modules: '137', napi: '10', nbytes: '0.1.1',
@@ -135,8 +140,12 @@ const FLOAT_TYPED = new Map([['Float16Array', 'typed<f16>'], ['Float32Array', 't
 const PATH_MODULES = new Set(['node:path', 'path', 'node:path/posix', 'path/posix', 'node:path/win32', 'path/win32']);
 const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', 'node:url', 'url',
   'node:os', 'os', 'buffer', 'node:buffer', 'node:crypto', 'crypto', 'node:zlib', 'zlib', ...PATH_MODULES]);
+// Node.js's milestones (`performance.nodeTiming`), which `performance.measure` reads by name.
+const MILESTONES = ['nodeStart', 'v8Start', 'environment', 'loopStart', 'loopExit', 'bootstrapComplete'];
 // The decompressions of node:zlib, by the mode the runtime (native/src/host/zlib.rs) takes.
 const ZLIB_DECOMPRESSIONS = new Map([['inflateSync', 0], ['inflateRawSync', 1], ['gunzipSync', 2], ['unzipSync', 3]]);
+// Their callback forms (`brotliDecompress` has a runtime of its own).
+const ZLIB_CALLBACKS = new Map([['inflate', 0], ['inflateRaw', 1], ['gunzip', 2], ['unzip', 3], ['brotliDecompress', undefined]]);
 // The digests of node:crypto, by the index the runtime (native/src/host/node_crypto.rs) takes,
 // and the names OpenSSL (so Node.js) knows each by, matched without regard to case.
 const NODE_DIGESTS = [
@@ -1198,6 +1207,18 @@ export function createHost(ctx) {
       if (args.length !== 1) fail(node, `${name} takes the data (options are unsupported)`);
       return host('zlib.decompress', [bits(ZLIB_DECOMPRESSIONS.get(name)), data(args[0])], 'host<buffer>');
     }
+    if (name === 'brotliDecompressSync') {
+      if (args.length !== 1) fail(node, 'brotliDecompressSync takes the data (options are unsupported)');
+      return host('zlib.brotliDecompress', [data(args[0])], 'host<buffer>');
+    }
+    if (ZLIB_CALLBACKS.has(name)) {
+      if (args.length !== 2) fail(node, `${name} takes the data and a callback (options are unsupported)`);
+      const input = data(args[0]);
+      const callback = zlibCallback(args[1], locals, name);
+      const op = (name === 'brotliDecompress' ? 'zlib.brotliCallback' : 'zlib.inflateCallback') + (callback.optional ? 'Optional' : '');
+      const mode = ZLIB_CALLBACKS.get(name);
+      return host(op, mode === undefined ? [input, callback.ir] : [bits(mode), input, callback.ir], 'void');
+    }
     if (name === 'crc32') {
       if (args.length !== 1 && args.length !== 2) fail(node, 'crc32 takes data and an optional starting value');
       const value = args[1] ? lower(args[1], locals, 'f64', 'the starting value') : bits(0);
@@ -1207,6 +1228,239 @@ export function createHost(ctx) {
       fail(node, `${name} of node:zlib is not supported: Node.js's compressed bytes come from its own zlib build and cannot be reproduced`);
     }
     fail(node, `${name} of node:zlib is not supported by the host layer`);
+  }
+
+  // `performance.mark(...)`, `measure`, `getEntries`, `getEntriesByName`, `getEntriesByType`,
+  // `clearMarks` and `clearMeasures`, and the properties of the entries they return
+  // (native/src/host/time.rs).
+  function performanceExpression(node, locals) {
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken
+        && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+      const owner = interfaceAt(node.expression);
+      if (!owner?.startsWith('Performance') || owner === 'Performance') return undefined;
+      const type = { name: 'text', entryType: 'text', startTime: 'f64', duration: 'f64', detail: 'dyn' }[node.name.text];
+      if (!type || node.name.text === 'detail' && owner === 'PerformanceEntry') {
+        fail(node, `${owner}.prototype.${node.name.text} is not supported by the host layer`);
+      }
+      return host(`performanceEntry.${node.name.text}`, [lower(node.expression, locals, 'host<perfentry>', 'the performance entry')], type);
+    }
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || node.expression.questionDotToken
+        || globalName(node.expression.expression) !== 'performance') return undefined;
+    const method = node.expression.name.text;
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    const expect = (counts, usage) => {
+      if (!counts.includes(args.length)) fail(node, `performance.${method} takes ${usage}`);
+    };
+    const absent = arg => !arg || ctx.isUndefined(strip(arg));
+    const optionalText = (arg, what) => absent(arg) ? none('optionaltext')
+      : ctx.coerce(ctx.expression(strip(arg), locals), 'optionaltext', arg);
+    const text = (arg, what) => lower(arg, locals, 'text', what);
+    // `resource` entries come from `fetch`, which compiled code does not record.
+    const noResources = what => {
+      if (ctx.usesFetch()) fail(node, `${what} in a program that calls fetch is unsupported: Node.js records a resource entry for each fetch, which compiled code does not`);
+    };
+    const resourceType = arg => {
+      const type = strip(arg);
+      if (!ts.isStringLiteralLike(type) || type.text === 'resource') noResources(`performance.${method} of ${ts.isStringLiteralLike(type) ? "'resource'" : 'a type computed at run time'}`);
+    };
+    switch (method) {
+      case 'mark': {
+        expect([1, 2], 'a name and optional options ({ startTime, detail })');
+        const name = text(args[0], 'the mark name');
+        const options = performanceOptions(args[1], ['startTime', 'detail'], locals);
+        return host('performance.mark', [name, options.number('startTime', 'the startTime'), options.detail()], 'host<perfentry>');
+      }
+      case 'measure': {
+        expect([1, 2, 3], 'a name, an optional start mark or options ({ start, end, duration, detail }) and an optional end mark');
+        const name = text(args[0], 'the measure name');
+        const second = args[1] && strip(args[1]);
+        const milestoneCheck = arg => {
+          const bare = arg && strip(arg);
+          if (bare && ts.isStringLiteralLike(bare) && MILESTONES.includes(bare.text)) {
+            fail(arg, `measuring from Node.js's ${bare.text} milestone is unsupported: its time depends on how Node.js started`);
+          }
+        };
+        milestoneCheck(second);
+        milestoneCheck(args[2]);
+        let kind = 0;
+        let points = [none('optionaltext'), none('optionalnumber'), none('optionaltext'), none('optionalnumber'), none('optionalnumber')];
+        let detail = performanceOptions(undefined, [], locals).detail();
+        if (!absent(second) && ts.isObjectLiteralExpression(second)) {
+          kind = 2;
+          const options = performanceOptions(second, ['start', 'end', 'duration', 'detail'], locals, milestoneCheck);
+          points = [...options.point('start'), ...options.point('end'), options.number('duration', 'the duration')];
+          detail = options.detail();
+        } else if (!absent(second)) {
+          const start = ctx.expression(second, locals);
+          if (start.type !== 'text' && start.type !== 'optionaltext') {
+            fail(second, 'the start of performance.measure must be a mark name or an object literal of options');
+          }
+          kind = 1;
+          points[0] = ctx.coerce(start, 'optionaltext', second);
+        }
+        const end = optionalText(args[2], 'the end mark');
+        if (args[2] && !absent(args[2]) && kind === 2 && !ctx.isPure(strip(args[2]))) {
+          fail(args[2], 'an end mark after measure options must be free of side effects (the host layer reads the options first)');
+        }
+        return host('performance.measure', [name, bits(kind), ...points, end, detail], 'host<perfentry>');
+      }
+      case 'getEntries':
+        expect([0], 'no arguments');
+        noResources('performance.getEntries()');
+        return host('performance.getEntries', [], 'array<host<perfentry>>');
+      case 'getEntriesByName':
+        expect([1, 2], 'a name and an optional entry type');
+        if (absent(args[1])) noResources('performance.getEntriesByName without an entry type');
+        else resourceType(args[1]);
+        return host('performance.getEntriesByName', [text(args[0], 'the entry name'), optionalText(args[1], 'the entry type')],
+          'array<host<perfentry>>');
+      case 'getEntriesByType':
+        expect([1], 'an entry type');
+        resourceType(args[0]);
+        return host('performance.getEntriesByType', [text(args[0], 'the entry type')], 'array<host<perfentry>>');
+      case 'clearMarks':
+      case 'clearMeasures':
+        expect([0, 1], 'an optional name');
+        return host(`performance.${method}`, [optionalText(args[0], 'the name')], 'void');
+      default:
+        return undefined;
+    }
+  }
+
+  // The options object literal of `performance.mark` or `performance.measure` (or none). Its
+  // values are evaluated in the order the runtime takes them, so values with side effects must
+  // come in that order (`order`).
+  function performanceOptions(arg, allowed, locals, check = () => {}) {
+    const bare = arg && strip(arg);
+    let properties = new Map();
+    if (bare && !ctx.isUndefined(bare)) {
+      properties = literalProperties(bare, 'performance options', allowed);
+      if (!properties) fail(arg, 'performance options must be an object literal');
+      const impure = [...properties].filter(([, value]) => !ctx.isPure(ts.isShorthandPropertyAssignment(value) ? value.name : strip(value)));
+      const order = impure.map(([key]) => allowed.indexOf(key));
+      if (order.some((index, at) => at > 0 && index < order[at - 1])) {
+        fail(arg, `performance options with side effects must list them in the order ${allowed.join(', ')}`);
+      }
+    }
+    const value = key => {
+      const node = properties.get(key);
+      if (!node || !ts.isShorthandPropertyAssignment(node) && ctx.isUndefined(strip(node))) return undefined;
+      check(node);
+      return { node, value: ts.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip(node), locals) };
+    };
+    return {
+      number(key, what) {
+        const got = value(key);
+        if (!got) return none('optionalnumber');
+        if (got.value.type !== 'f64' && got.value.type !== 'optionalnumber') fail(got.node, `${what} must be a number`);
+        return ctx.coerce(got.value, 'optionalnumber', got.node);
+      },
+      // A start or end: a mark name or a time.
+      point(key) {
+        const got = value(key);
+        if (!got) return [none('optionaltext'), none('optionalnumber')];
+        if (got.value.type === 'text' || got.value.type === 'optionaltext') return [ctx.coerce(got.value, 'optionaltext', got.node), none('optionalnumber')];
+        if (got.value.type === 'f64' || got.value.type === 'optionalnumber') return [none('optionaltext'), ctx.coerce(got.value, 'optionalnumber', got.node)];
+        fail(got.node, `the ${key} of performance.measure must be a mark name or a time, got ${got.value.type}`);
+      },
+      // `detail`, cloned as a dynamic value (null when absent, null or undefined).
+      detail() {
+        const got = value('detail');
+        if (!got || got.node.kind === ts.SyntaxKind.NullKeyword) return ctx.coerce({ type: 'undefined', ir: null, null: true }, 'dyn', arg ?? undefined);
+        return ctx.coerce(got.value, 'dyn', ts.isShorthandPropertyAssignment(got.node) ? got.node.name : strip(got.node));
+      },
+    };
+  }
+
+  // The callback of `inflate(data, callback)` and the other asynchronous decompressions:
+  // `(error: Error | null, result: Buffer) => void`, an inline function. Node.js passes no
+  // result (`undefined`) with an error, so a result parameter declared `Buffer` may only be
+  // read where the error is known to be null; one declared `result?: Buffer` gets `undefined`.
+  function zlibCallback(arg, locals, name) {
+    const bare = strip(arg);
+    const plain = 'fn<void;optional<error>;host<buffer>>';
+    const optional = 'fn<void;optional<error>;optional<host<buffer>>>';
+    const owned = (value, type) => ctx.ownedFunction(value, 'func<' + type.slice(3), arg);
+    if (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare)) {
+      const [error, result, ...more] = bare.parameters;
+      if (more.length || bare.parameters.some(param => param.dotDotDotToken)) {
+        fail(arg, `the ${name} callback takes the error and the result`);
+      }
+      const isOptional = Boolean(result) && ctx.valueType(checker.getTypeAtLocation(result.name)) === 'optional<host<buffer>>';
+      if (result && !isOptional) zlibResultReads(bare, error, result, name);
+      const type = isOptional ? optional : plain;
+      const value = ctx.closure(bare, locals, type);
+      if (value.type !== type) fail(arg, `the ${name} callback must take an Error | null and a Buffer and return nothing, got ${value.type}`);
+      return { optional: isOptional, ir: owned(value, type) };
+    }
+    fail(arg, `the ${name} callback must be an inline function (an arrow function or a function expression)`);
+  }
+
+  // Checks that every read of a zlib callback's `result` (declared `Buffer`) is where the error
+  // parameter is known to be null: in the branch of an `if`, `?:`, `&&` or `||` whose test says
+  // so, or after an `if` that leaves the function (returns or throws) when the error is set.
+  function zlibResultReads(fn, errorParam, resultParam, name) {
+    const resultSymbol = checker.getSymbolAtLocation(resultParam.name);
+    const errorSymbol = errorParam && ts.isIdentifier(errorParam.name) && checker.getSymbolAtLocation(errorParam.name);
+    const isError = node => errorSymbol && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === errorSymbol;
+    // Whether `test` being `outcome` (true or false) means the error is null.
+    const nullWhen = (test, outcome) => {
+      const bare = strip(test);
+      if (ts.isParenthesizedExpression(bare)) return nullWhen(bare.expression, outcome);
+      if (isError(bare)) return !outcome;
+      if (ts.isPrefixUnaryExpression(bare) && bare.operator === ts.SyntaxKind.ExclamationToken) return nullWhen(bare.operand, !outcome);
+      if (ts.isBinaryExpression(bare)) {
+        const op = bare.operatorToken.kind;
+        const K = ts.SyntaxKind;
+        if (op === K.AmpersandAmpersandToken) return outcome && (nullWhen(bare.left, true) || nullWhen(bare.right, true));
+        if (op === K.BarBarToken) return !outcome && (nullWhen(bare.left, false) || nullWhen(bare.right, false));
+        if (op === K.InstanceOfKeyword && isError(strip(bare.left))) return !outcome;
+        const isNull = side => strip(side).kind === K.NullKeyword;
+        const compared = (isError(strip(bare.left)) && isNull(bare.right)) || (isError(strip(bare.right)) && isNull(bare.left));
+        if (compared && (op === K.EqualsEqualsEqualsToken || op === K.EqualsEqualsToken)) return outcome;
+        if (compared && (op === K.ExclamationEqualsEqualsToken || op === K.ExclamationEqualsToken)) return !outcome;
+      }
+      return false;
+    };
+    const exits = statement => ts.isReturnStatement(statement) || ts.isThrowStatement(statement)
+      || (ts.isBlock(statement) && statement.statements.length > 0 && exits(statement.statements.at(-1)));
+    const guarded = reference => {
+      for (let child = reference, parent = reference.parent; child !== fn && parent; child = parent, parent = parent.parent) {
+        if (ts.isIfStatement(parent) && child !== parent.expression
+            && nullWhen(parent.expression, child === parent.thenStatement)) return true;
+        if (ts.isConditionalExpression(parent) && child !== parent.condition
+            && nullWhen(parent.condition, child === parent.whenTrue)) return true;
+        if (ts.isBinaryExpression(parent) && child === parent.right) {
+          const op = parent.operatorToken.kind;
+          if (op === ts.SyntaxKind.AmpersandAmpersandToken && nullWhen(parent.left, true)) return true;
+          if (op === ts.SyntaxKind.BarBarToken && nullWhen(parent.left, false)) return true;
+        }
+        if (ts.isBlock(parent) || ts.isSourceFile(parent)) {
+          const index = parent.statements.indexOf(child);
+          if (parent.statements.slice(0, index).some(before => ts.isIfStatement(before) && !before.elseStatement
+              && nullWhen(before.expression, false) && exits(before.thenStatement))) return true;
+        }
+      }
+      return false;
+    };
+    let assigned = false;
+    const references = [];
+    const visit = node => {
+      if (ts.isIdentifier(node)) {
+        const symbol = checker.getSymbolAtLocation(node);
+        if (symbol === resultSymbol && node !== resultParam.name) references.push(node);
+        if (errorSymbol && symbol === errorSymbol && node !== errorParam.name && ts.isBinaryExpression(node.parent)
+            && node.parent.left === node && node.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+            && node.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) assigned = true;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(fn.body);
+    const unguarded = references.find(reference => assigned || !guarded(reference));
+    if (unguarded) {
+      fail(unguarded, `the result of a ${name} callback is undefined in Node.js when the error is set: read it only where the error is known to be null (after \`if (error) throw error;\`, in the \`else\` branch of \`if (error)\`, ...), or declare it \`result?: Buffer\``);
+    }
   }
 
   // `createHash(...)` and the other functions of node:crypto.
@@ -2593,6 +2847,8 @@ export function createHost(ctx) {
       const op = { encoding: 'textDecoderEncoding', fatal: 'textDecoderFatal', ignoreBOM: 'textDecoderIgnoreBom' }[node.name.text];
       return host(op, [lower(node.expression, locals, 'host<textdecoder>', 'the decoder')], node.name.text === 'encoding' ? 'text' : 'bool');
     }
+    const timed = performanceExpression(node, locals);
+    if (timed) return timed;
     const name = globalName(node);
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'now'
         && globalName(node.expression.expression) === 'performance' && !node.arguments.length) {
