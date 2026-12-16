@@ -11462,6 +11462,147 @@ pub mod __tsr_error {
         pub instance: ::core::option::Option<
             ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>,
         >,
+        /// `util.inspect` of the thrown object (`instance`), which an uncaught error prints.
+        pub inspect: ::core::option::Option<Inspect>,
+    }
+
+    /// `util.inspect` of a thrown class instance.
+    pub type Inspect = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
+
+    /// A property value `util.inspect` shows: already formatted, or a string it quotes.
+    pub enum Inspected {
+        Formatted(::std::vec::Vec<u16>),
+        Text(::std::vec::Vec<u16>),
+    }
+
+    /// `util.inspect` of an object of the class `name` whose own properties are `entries`
+    /// (primitives), with Node.js's default options: on one line when it fits the break length
+    /// (80), else one property per line.
+    pub fn inspect_object(name: &str, entries: ::std::vec::Vec<(&str, Inspected)>) -> ::std::vec::Vec<u16> {
+        let units = |text: &str| text.encode_utf16().collect::<::std::vec::Vec<u16>>();
+        let open = units(&::std::format!("{name} {{"));
+        if entries.is_empty() {
+            let mut out = open;
+            out.push(125);
+            return out;
+        }
+        let output: ::std::vec::Vec<::std::vec::Vec<u16>> = entries
+            .into_iter()
+            .map(|(key, value)| {
+                let identifier = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let mut entry = if identifier { units(key) } else { inspect_quoted(&units(key)) };
+                entry.extend(units(": "));
+                match value {
+                    Inspected::Formatted(text) => entry.extend(text),
+                    Inspected::Text(text) => entry.extend(inspect_string(&text, 2)),
+                }
+                entry
+            })
+            .collect();
+        // `isBelowBreakLength` with `start = output.length + braces[0].length + 10`.
+        let mut total = 2 * output.len() + open.len() + 10;
+        let mut fits = total + output.len() <= 80;
+        for entry in &output {
+            total += entry.len();
+            fits &= total <= 80;
+        }
+        let mut out = open;
+        if fits && !output.iter().any(|entry| entry.contains(&10)) {
+            out.push(32);
+            for (index, entry) in output.iter().enumerate() {
+                if index > 0 {
+                    out.extend(units(", "));
+                }
+                out.extend_from_slice(entry);
+            }
+            out.extend(units(" }"));
+        } else {
+            for (index, entry) in output.iter().enumerate() {
+                out.extend(units(if index > 0 { ",
+  " } else { "
+  " }));
+                out.extend_from_slice(entry);
+            }
+            out.extend(units("
+}"));
+        }
+        out
+    }
+
+    /// `util.inspect` of a string property value at the indentation `indentation`: quoted and
+    /// escaped, split after its line breaks when it is long, and cut after 10000 characters.
+    fn inspect_string(text: &[u16], indentation: usize) -> ::std::vec::Vec<u16> {
+        const MAX: usize = 10_000;
+        let (text, more) = if text.len() > MAX { (&text[..MAX], text.len() - MAX) } else { (text, 0) };
+        let mut out = ::std::vec::Vec::new();
+        if text.len() > 16 && text.len() + indentation + 4 > 80 {
+            let joint: ::std::vec::Vec<u16> = ::std::format!(" +
+{}", " ".repeat(indentation + 2)).encode_utf16().collect();
+            let mut start = 0;
+            for (index, &unit) in text.iter().enumerate() {
+                if unit == 10 || index + 1 == text.len() {
+                    if start > 0 {
+                        out.extend_from_slice(&joint);
+                    }
+                    out.extend(inspect_quoted(&text[start..=index]));
+                    start = index + 1;
+                }
+            }
+        } else {
+            out = inspect_quoted(text);
+        }
+        if more > 0 {
+            out.extend(::std::format!("... {more} more character{}", if more > 1 { "s" } else { "" }).encode_utf16());
+        }
+        out
+    }
+
+    /// `strEscape`: single quotes unless the text has one (then double quotes, or backticks
+    /// when it also has a double quote), with control characters, the quote, backslashes and
+    /// lone surrogates escaped.
+    fn inspect_quoted(text: &[u16]) -> ::std::vec::Vec<u16> {
+        let has = |unit: u16| text.contains(&unit);
+        let quote = if !has(39) {
+            39
+        } else if !has(34) {
+            34
+        } else if !has(96) && !text.windows(2).any(|pair| pair == [36, 123]) {
+            96
+        } else {
+            39
+        };
+        let mut out = ::std::vec![quote];
+        for (index, &unit) in text.iter().enumerate() {
+            let lone = if (0xD800..0xDC00).contains(&unit) {
+                !text.get(index + 1).is_some_and(|next| (0xDC00..0xE000).contains(next))
+            } else if (0xDC00..0xE000).contains(&unit) {
+                index == 0 || !(0xD800..0xDC00).contains(&text[index - 1])
+            } else {
+                false
+            };
+            let escaped = match unit {
+                8 => ::std::string::String::from("\\b"),
+                9 => ::std::string::String::from("\\t"),
+                10 => ::std::string::String::from("\\n"),
+                12 => ::std::string::String::from("\\f"),
+                13 => ::std::string::String::from("\\r"),
+                92 => ::std::string::String::from("\\\\"),
+                _ if unit == quote => {
+                    out.extend([92, unit]);
+                    continue;
+                }
+                _ if unit < 32 || (127..160).contains(&unit) => ::std::format!("\\x{unit:02X}"),
+                _ if lone => ::std::format!("\\u{unit:x}"),
+                _ => {
+                    out.push(unit);
+                    continue;
+                }
+            };
+            out.extend(escaped.encode_utf16());
+        }
+        out.push(quote);
+        out
     }
 
     impl Error {
@@ -11536,6 +11677,7 @@ pub mod __tsr_error {
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::None,
                 instance: ::core::option::Option::None,
+                inspect: ::core::option::Option::None,
             }
         }
 
@@ -11559,6 +11701,7 @@ pub mod __tsr_error {
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::Some(::std::sync::Arc::new(errors)),
                 instance: ::core::option::Option::None,
+                inspect: ::core::option::Option::None,
             }
         }
 
@@ -11627,6 +11770,18 @@ pub mod __tsr_error {
             error
         }
 
+        /// The error with `inspect` as the `util.inspect` of its thrown object.
+        pub fn inspected(mut self, inspect: Inspect) -> Self {
+            self.inspect = ::core::option::Option::Some(inspect);
+            self
+        }
+
+        /// The error with `label` as its text (`[Function: name]` for a thrown function).
+        pub fn labelled(mut self, label: &str) -> Self {
+            self.message = label.encode_utf16().collect();
+            self
+        }
+
         /// The thrown object of a class not extending `Error`, if it has type `T`.
         pub fn instance_object<T: ::core::any::Any>(&self) -> ::core::option::Option<&T> {
             self.instance.as_deref()?.downcast_ref::<T>()
@@ -11646,6 +11801,7 @@ pub mod __tsr_error {
                 cause: ::core::option::Option::None,
                 errors: ::core::option::Option::None,
                 instance: ::core::option::Option::None,
+                inspect: ::core::option::Option::None,
             }
         }
     }
@@ -11669,6 +11825,11 @@ pub mod __tsr_error {
 
     impl ::core::fmt::Display for Error {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            if let (::core::option::Option::Some(inspect), ::core::option::Option::Some(instance)) =
+                (self.inspect, self.instance.as_deref())
+            {
+                return write_units(f, &inspect(instance));
+            }
 __TSR_DATA_DISPLAY__
             // `Error.prototype.toString`: the name and the message, joined by `: ` when both
             // are non-empty.

@@ -229,6 +229,11 @@ pub mod __tsr_js {
         }
     }
 
+    /// A value the package threw that is not plain data (an object with a custom prototype,
+    /// accessors or symbol keys, or an `Error`), held by the error the program sees so that
+    /// throwing or rejecting with that error gives the package the same value back.
+    pub struct JsReason(Object);
+
     impl Object {
         pub fn id(&self) -> u64 {
             (self.0).0
@@ -586,6 +591,8 @@ pub mod __tsr_js {
   const exportsOf = [];
   const entries = [];
   const builtins = new Map();
+  const programReasons = new Map();
+  const programKeys = new WeakMap();
   const unavailable = (name, what) => {
     throw new Error("Node.js built-in module '" + name + "' is not available in interop mode (" + what + ')');
   };
@@ -726,6 +733,28 @@ pub mod __tsr_js {
       return typeof constructor === 'function' && value instanceof constructor;
     },
     reasonText: value => String(value),
+    // A class instance or function of the program thrown or rejected into the package: an opaque
+    // object (a function for a function), the same one each time, that the package can hold,
+    // compare, throw and reject with. Looking inside it is a TypeError: its class, fields and
+    // prototype stay in Rust.
+    programReason(key, callable) {
+      let proxy = programReasons.get(key);
+      if (proxy) return proxy;
+      const what = callable ? 'a function of the program' : 'an object of a class of the program';
+      const opaque = action => () => {
+        throw new TypeError('interop boundary: ' + action + ' ' + what + ' thrown or rejected into the package is unsupported');
+      };
+      const read = (_, key) => opaque('reading ' + String(key) + ' of')();
+      proxy = new Proxy(callable ? function () {} : {}, {
+        get: read, set: read, has: read, deleteProperty: read, defineProperty: read,
+        getOwnPropertyDescriptor: read, ownKeys: opaque('listing the keys of'),
+        apply: opaque('calling'), construct: opaque('constructing'),
+      });
+      programReasons.set(key, proxy);
+      programKeys.set(proxy, key);
+      return proxy;
+    },
+    programReasonKey: value => programKeys.get(value),
     hasOwn: (object, key) => Object.prototype.hasOwnProperty.call(object, key),
     // Read descriptors, never getters. Each object gets one row even if it
     // occurs in several properties or points back to an ancestor.
@@ -926,6 +955,9 @@ pub mod __tsr_js {
         messages: mpsc::Receiver<Msg>,
         tokens: Cell<u64>,
         reasons: RefCell<HashMap<q::Value<'js>, WeakData>>,
+        /// The class instances and functions of the program thrown into JavaScript, by the key of
+        /// their opaque JavaScript object (`programReason`): an error passed back is the same one.
+        program_reasons: RefCell<HashMap<String, Thrown>>,
         /// The threads waiting for the JavaScript thread, innermost last.
         waiting: RefCell<Vec<mpsc::Sender<Reply>>>,
         /// The JavaScript promises Rust waits for, by id: the type of their value and the
@@ -966,6 +998,7 @@ pub mod __tsr_js {
                 messages,
                 tokens: Cell::new(0),
                 reasons: RefCell::new(HashMap::new()),
+                program_reasons: RefCell::new(HashMap::new()),
                 waiting: RefCell::new(Vec::new()),
                 promises: RefCell::new(HashMap::new()),
                 next_promise: Cell::new(1),
@@ -1480,6 +1513,9 @@ pub mod __tsr_js {
         }
 
         fn thrown_value(&self, thrown: Thrown) -> q::Result<q::Value<'js>> {
+            if let Some(JsReason(object)) = thrown.instance_object::<JsReason>() {
+                return self.method("get", (object.id() as f64,));
+            }
             if let Some(value) = data::data(&thrown) {
                 return self.write_data(Some(value));
             }
@@ -1492,8 +1528,13 @@ pub mod __tsr_js {
                 Some(Primitive::Boolean(b)) => Ok(q::Value::new_bool(ctx, *b)),
                 Some(Primitive::Null) => Ok(q::Value::new_null(ctx)),
                 Some(Primitive::Undefined) => Ok(q::Value::new_undefined(ctx)),
-                // The front end rejects class instance reasons in programs that use interop.
-                None | Some(Primitive::Object(_) | Primitive::Function(_)) => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
+                Some(Primitive::Object(identity) | Primitive::Function(identity)) => {
+                    let callable = matches!(thrown.reason(), Some(Primitive::Function(_)));
+                    let key = ::std::format!("{}{}", if callable { 'f' } else { 'o' }, *identity);
+                    self.program_reasons.borrow_mut().entry(key.clone()).or_insert_with(|| thrown.clone());
+                    self.method("programReason", (key, callable))
+                }
+                None => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
             }
         }
 
@@ -1659,15 +1700,34 @@ pub mod __tsr_js {
                     Err(_) => new_error("Error", "could not stringify a primitive reason"),
                 };
             }
+            if value.is_object() || value.is_function() {
+                if let Ok(Some(key)) = self.method::<Option<String>>("programReasonKey", (value.clone(),))
+                    && let Some(thrown) = self.program_reasons.borrow().get(&key)
+                {
+                    return thrown.clone();
+                }
+            }
             if value.is_object() {
                 if let Some(reason) = self.read_data(vec![value.clone()]) {
                     return data::into_reason(reason);
                 }
             }
-            match self.method::<Vec<String>>("describe", (value,)) {
+            let held = if value.is_object() || value.is_function() {
+                match self.hold(value.clone()) {
+                    Ok(Value::Object(object)) => Some(JsReason(object)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let mut error = match self.method::<Vec<String>>("describe", (value,)) {
                 Ok(parts) if parts.len() == 2 => new_error(&parts[0], &parts[1]),
                 _ => new_error("Error", "an error was thrown across the interop boundary"),
+            };
+            if let Some(held) = held {
+                error.instance = Some(Arc::new(held));
             }
+            error
         }
 
         /// The JavaScript error being thrown, as a Rust error.

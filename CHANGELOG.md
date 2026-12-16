@@ -53,6 +53,14 @@ release workflow uses it as the GitHub release notes.
   display, resolved with the compiler's ICU and checked against it. Properties of
   `resolvedOptions()` read directly are constants. `TextDecoder` decodes Shift_JIS, EUC-JP, Big5
   and EUC-KR as Node.js's ICU does, with tables derived from the compiler's Node.js.
+- A caught value that is not narrowed can be read as a thrown class instance: `e.code`, `e?.code`,
+  `(e as Error).message` and `(e as { code: number }).code` read its field or getter (or
+  `undefined`), and `JSON.stringify(e)` and `Object.keys(e)` see its own fields, as in Node.
+  Classes defining `toString`, `valueOf`, `[Symbol.toPrimitive]` or `[Symbol.toStringTag]` can
+  be thrown, and `String(e)` calls them. Programs using interop packages can throw class
+  instances and functions (they cross as opaque objects), and an object a package throws keeps
+  its prototype, accessors and symbol keys when the program passes the error back. An uncaught
+  class instance or named function prints as Node's `util.inspect` shows it.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.

@@ -1417,7 +1417,7 @@ impl<'a> Effects<'a> {
             Expr::PromiseValue { value }
             | Expr::ResolverOf { value }
             | Expr::PromiseOf { value }
-            | Expr::ErrorObject { value }
+            | Expr::ErrorObject { value, .. }
             | Expr::PrimitiveReason { value, .. }
             | Expr::PromiseReject { error: value, .. }
             | Expr::PromiseCombine { input: value, .. } => self.expression(value),

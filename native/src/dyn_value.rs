@@ -1506,7 +1506,8 @@ pub mod __tsr_dyn {
             match &value {
                 Value::Undefined | Value::Function(_) => return Ok(false),
                 Value::Reason(reason) => match reason.reason() {
-                    Some(super::__tsr_error::Primitive::Symbol(_)) => return Ok(false),
+                    // A function serializes as undefined, like a symbol.
+                    Some(super::__tsr_error::Primitive::Symbol(_) | super::__tsr_error::Primitive::Function(_)) => return Ok(false),
                     Some(super::__tsr_error::Primitive::BigInt) => return Err(type_error(units("Do not know how to serialize a BigInt"))),
                     _ => self.out.extend(units("{}")),
                 },

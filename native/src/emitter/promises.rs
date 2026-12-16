@@ -692,7 +692,11 @@ impl Emitter<'_> {
                 }
                 _ => invalid(format!("{name:?} is not a caught error")),
             },
-            Expr::ErrorObject { value } => self.error_object(value, scope),
+            Expr::ErrorObject {
+                value,
+                inspect,
+                label,
+            } => self.error_object(value, inspect.as_deref(), label.as_deref(), scope),
             _ => self
                 .expression(expr, scope)?
                 .expect(Scalar::error(), "rejection reason"),
