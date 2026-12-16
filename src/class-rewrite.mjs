@@ -58,8 +58,35 @@ function receiverProperties(node, checker) {
   });
 }
 
-// Reuse method bodies only within the same block, where references to
-// captured locals resolve to the original bindings. Snapshot data separately
+// A copied method body moves to the spread site. Every name it uses from
+// outside itself must resolve there to the same binding: an inner block,
+// loop or nested function may spread a source from an enclosing block, but
+// not where a nearer declaration shadows a captured name (returned).
+function shadowedName(methods, site, checker) {
+  const members = ts.SymbolFlags.Property | ts.SymbolFlags.Method | ts.SymbolFlags.Accessor | ts.SymbolFlags.EnumMember;
+  const visit = (node, method) => {
+    const member = (ts.isPropertyAccessExpression(node.parent) || ts.isQualifiedName(node.parent)) && node.parent.name === node
+      || ts.isQualifiedName(node.parent) && node.parent.right === node;
+    if (ts.isIdentifier(node) && !member) {
+      const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+      if (symbol && !(symbol.flags & members) && symbol.declarations?.length
+          && !symbol.declarations.every(decl => decl.pos >= method.pos && decl.end <= method.end)) {
+        const meaning = symbol.flags & ts.SymbolFlags.Value ? ts.SymbolFlags.Value
+          : symbol.flags & ts.SymbolFlags.Type ? ts.SymbolFlags.Type : ts.SymbolFlags.Namespace;
+        if (checker.resolveName(node.text, site, meaning, false) !== symbol) return node;
+      }
+    }
+    return ts.forEachChild(node, child => visit(child, method));
+  };
+  for (const method of methods) {
+    const shadowed = visit(method, method);
+    if (shadowed) return shadowed;
+  }
+}
+
+// Reuse method bodies only where references to captured locals resolve to
+// the original bindings. Snapshot data separately
 // at each spread, without rerunning the source's initializers.
 function receiverSource(spread, checker, fail) {
   const name = ts.skipParentheses(spread.expression);
@@ -106,8 +133,8 @@ function receiverSource(spread, checker, fail) {
       fields.set(key, { type, setterOnly: ts.isSetAccessorDeclaration(prop) });
     }
   }
-  if (methods.length && literal !== name && ts.findAncestor(spread, n => ts.isBlock(n) || ts.isFunctionLike(n))
-      !== ts.findAncestor(literal, ts.isBlock)) return;
+  const shadowed = methods.length && literal !== name && shadowedName(methods, spread, checker);
+  if (shadowed) fail(spread, `a spread method uses ${shadowed.text}, which a nearer declaration shadows at the spread`);
   if (!methods.length && !accessors) return;
   return { literal, methods, name, fields };
 }
@@ -135,8 +162,11 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
   if (method && !getter && (!(ts.isMethodDeclaration(method) || ts.isFunctionExpression(method) || ts.isArrowFunction(method))
       || !method.parameters.length || method.asteriskToken || method.typeParameters || ts.isFunctionExpression(method) && method.name)) return;
   const usesReceiver = child => child.kind === K.ThisKeyword || ts.forEachChild(child, usesReceiver);
-  // An arrow's lexical this cannot become the new class's receiver.
-  if (method && ts.isArrowFunction(method) && usesReceiver(method)) return;
+  // An arrow's lexical this is not the new class's receiver: the class reads
+  // it from a local saved where the literal is evaluated. A literal with only
+  // that arrow stays a plain function.
+  const lexical = method && ts.isArrowFunction(method) && usesReceiver(method);
+  if (lexical && node.properties.length === 1 && !asSource) return;
   if (then && !asSource && !getter && node.properties.length === 1 && node.properties[0] === then && ts.isIdentifier(then.name) && !usesReceiver(method)
       && !method.modifiers?.some(mod => mod.kind === K.AsyncKeyword)) return;
   const type = checker.getTypeAtLocation(node);
@@ -144,9 +174,14 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
   if (!asSource && (!awaited || awaited === type)) return;
   let statement = node;
   while (!ts.isBlock(statement.parent)) {
+    // A concise arrow body becomes a block declaring the class and returning
+    // the expression, which still evaluates once per call.
+    if (ts.isArrowFunction(statement.parent) && statement.parent.body === statement) break;
     if (ts.isSourceFile(statement.parent) || ts.isFunctionLike(statement.parent)) return;
     statement = statement.parent;
   }
+  const concise = ts.isBlock(statement.parent) ? undefined : statement;
+  let outer, outerType;
   const fields = new Map();
   const spreadTypes = new Map();
   const snapshots = [];
@@ -232,7 +267,24 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
       else {
         const prefix = method.modifiers?.some(mod => mod.kind === K.AsyncKeyword) ? 'async ' : '';
         const result = method.type ? ': ' + method.type.getText() : '';
-        const body = ts.isBlock(method.body) ? method.body.getText() : `{ return ${method.body.getText()}; }`;
+        let text = method.body.getText();
+        if (lexical) {
+          outer = fresh('outerThis');
+          const start = method.body.getStart();
+          const uses = [];
+          (function scan(child) {
+            if (child.kind === K.ThisKeyword) {
+              uses.push(child.getStart() - start);
+              const type = checker.getTypeAtLocation(child);
+              outerType ??= render(type.isTypeParameter() ? checker.getBaseConstraintOfType(type) ?? type : type);
+            }
+            else if (!ts.isFunctionLike(child) || ts.isArrowFunction(child)) {
+              if (!ts.isClassLike(child)) ts.forEachChild(child, scan);
+            }
+          })(method.body);
+          for (const at of uses.reverse()) text = text.slice(0, at) + outer + text.slice(at + 4);
+        }
+        const body = ts.isBlock(method.body) ? text : `{ return ${text}; }`;
         methods.push(`${prefix}then(${method.parameters.map(p => p.getText()).join(', ')})${result} ${body}`);
       }
       continue;
@@ -261,7 +313,7 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
   const name = fresh('ThenReceiver');
   const start = statement.getStart();
   const constructor = `constructor(${params.join(', ')}) { ${assignments.join(' ')} }`;
-  return { name, start, declaration: `${snapshots.join('\n')}class ${name} { ${declarations.join(' ')} ${constructor} ${methods.join('\n')} }\n`,
+  return { name, start, concise, declaration: `${outer ? `const ${outer}: ${outerType} = this;\n` : ''}${snapshots.join('\n')}class ${name} { ${declarations.join(' ')} ${constructor} ${methods.join('\n')} }\n`,
     expression: `new ${name}(${args.join(', ')})` };
 }
 
@@ -319,11 +371,18 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     return name;
   };
   const replaced = new Set();
+  const wrapped = new Set();
   for (const literal of receivers) {
     if (ts.findAncestor(literal.parent, parent => replaced.has(parent))) continue;
     const result = receiverLiteral(literal, checker, fresh, spreadSources, methodSources.has(literal));
     if (!result) continue;
     const list = edits.get(literal.getSourceFile());
+    if (result.concise && !wrapped.has(result.concise)) {
+      wrapped.add(result.concise);
+      list.push({ start: result.start, end: result.start, text: '{ ', order: -1 });
+      list.push({ start: result.start, end: result.start, text: 'return ', order: 1 });
+      list.push({ start: result.concise.end, end: result.concise.end, text: '; }', order: 1 });
+    }
     list.push({ start: result.start, end: result.start, text: result.declaration });
     list.push({ start: literal.getStart(), end: literal.end, text: result.expression });
     replaced.add(literal);

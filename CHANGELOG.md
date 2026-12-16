@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## Unreleased
+
+- Stateful thenable literals can spread a source `const` from an enclosing block or function
+  (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
+  reads the enclosing method's `this`.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
