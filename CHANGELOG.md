@@ -3,6 +3,13 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.98
+
+- Regenerate the front-end bundle (e87c643)
+- Support generic and weak Map and Set subclasses and more local class captures (a2ee350)
+
+Built from main commit e87c64306fbf03f5fb2e5c5a4b5f8cbb302f503e.
+
 ## Unreleased
 
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
