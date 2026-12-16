@@ -747,6 +747,7 @@ pub mod __tsr_host_crypto {
     fn aes_cbc(
         key: CryptoKey,
         usage: u32,
+        encrypt: bool,
         iv: &[u8],
         data: &[u8],
     ) -> Result<impl FnOnce() -> Result<Vec<u8>, Error>, Promise<Vec<u8>>> {
@@ -770,7 +771,7 @@ pub mod __tsr_host_crypto {
             use ::cbc::cipher::block_padding::Pkcs7;
             macro_rules! run {
                 ($cipher:ty) => {
-                    if usage == ENCRYPT {
+                    if encrypt {
                         Ok(::cbc::Encryptor::<$cipher>::new_from_slices(&key.secret, &iv)
                             .expect("checked key and IV lengths")
                             .encrypt_padded_vec_mut::<Pkcs7>(&data))
@@ -797,7 +798,7 @@ pub mod __tsr_host_crypto {
         key: CryptoKey,
         data: &[u8],
     ) -> Promise<Vec<u8>> {
-        match aes_cbc(key, ENCRYPT, iv, data) {
+        match aes_cbc(key, ENCRYPT, true, iv, data) {
             Ok(run) => host_ready(run()),
             Err(rejected) => rejected,
         }
@@ -811,7 +812,7 @@ pub mod __tsr_host_crypto {
         key: CryptoKey,
         data: &[u8],
     ) -> Promise<Vec<u8>> {
-        match aes_cbc(key, DECRYPT, iv, data) {
+        match aes_cbc(key, DECRYPT, false, iv, data) {
             Ok(run) => host_ready(run()),
             Err(rejected) => rejected,
         }
@@ -1079,28 +1080,7 @@ pub mod __tsr_host_crypto {
         key: CryptoKey,
         data: &[u8],
     ) -> Promise<Vec<u8>> {
-        let tag_bytes = match check_gcm_tag_len(tag_length) {
-            Ok(n) => n,
-            Err(e) => return Promise::rejected(e),
-        };
-        if iv.is_empty() {
-            return Promise::rejected(operation_failed());
-        }
-        if key.0.algorithm != Algorithm::AesGcm || !key.0.allows(ENCRYPT) {
-            return rejected_later(dom_exception(
-                "InvalidAccessError",
-                "The requested operation is not valid for the provided key",
-            ));
-        }
-        let h = u128::from_be_bytes(aes_encrypt_block(&key.0.secret, [0u8; 16]));
-        let j0 = gcm_j0(h, iv);
-        let mut cb = j0;
-        inc32(&mut cb);
-        let mut ct = gctr(&key.0.secret, cb, data);
-        let s = ghash(h, aad, &ct);
-        let full_tag = gctr(&key.0.secret, j0, &s);
-        ct.extend_from_slice(&full_tag[..tag_bytes]);
-        host_ready(Ok(ct))
+        aes_gcm(key, ENCRYPT, true, iv, aad, tag_length, data)
     }
 
     /// `crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData?, tagLength? }, key, data)`.
@@ -1113,6 +1093,19 @@ pub mod __tsr_host_crypto {
         key: CryptoKey,
         data: &[u8],
     ) -> Promise<Vec<u8>> {
+        aes_gcm(key, DECRYPT, false, iv, aad, tag_length, data)
+    }
+
+    /// AES-GCM for a key that allows `usage` (`encrypt`/`decrypt`, or `wrapKey`/`unwrapKey`).
+    fn aes_gcm(
+        key: CryptoKey,
+        usage: u32,
+        encrypt: bool,
+        iv: &[u8],
+        aad: &[u8],
+        tag_length: f64,
+        data: &[u8],
+    ) -> Promise<Vec<u8>> {
         let tag_bytes = match check_gcm_tag_len(tag_length) {
             Ok(n) => n,
             Err(e) => return Promise::rejected(e),
@@ -1120,18 +1113,27 @@ pub mod __tsr_host_crypto {
         if iv.is_empty() {
             return Promise::rejected(operation_failed());
         }
-        if key.0.algorithm != Algorithm::AesGcm || !key.0.allows(DECRYPT) {
+        if key.0.algorithm != Algorithm::AesGcm || !key.0.allows(usage) {
             return rejected_later(dom_exception(
                 "InvalidAccessError",
                 "The requested operation is not valid for the provided key",
             ));
         }
+        let h = u128::from_be_bytes(aes_encrypt_block(&key.0.secret, [0u8; 16]));
+        let j0 = gcm_j0(h, iv);
+        if encrypt {
+            let mut cb = j0;
+            inc32(&mut cb);
+            let mut ct = gctr(&key.0.secret, cb, data);
+            let s = ghash(h, aad, &ct);
+            let full_tag = gctr(&key.0.secret, j0, &s);
+            ct.extend_from_slice(&full_tag[..tag_bytes]);
+            return host_ready(Ok(ct));
+        }
         if data.len() < tag_bytes {
             return host_ready(Err(operation_failed()));
         }
         let (ct, tag) = data.split_at(data.len() - tag_bytes);
-        let h = u128::from_be_bytes(aes_encrypt_block(&key.0.secret, [0u8; 16]));
-        let j0 = gcm_j0(h, iv);
         let s = ghash(h, aad, ct);
         let full_tag = gctr(&key.0.secret, j0, &s);
         let diff = full_tag[..tag_bytes]
@@ -1204,22 +1206,19 @@ pub mod __tsr_host_crypto {
         Ok(out)
     }
 
-    /// `crypto.subtle.wrapKey('raw', key, wrappingKey, 'AES-KW')`.
-    pub fn wrap_key_aes_kw(_: Subtle, key: CryptoKey, wrapping_key: CryptoKey) -> Promise<Vec<u8>> {
-        if let Err(error) = exportable(&key.0, "") {
-            return Promise::rejected(error);
-        }
-        let raw = match raw_export(&key.0) {
-            Ok(raw) => raw,
-            Err(error) => return Promise::rejected(error),
-        };
-        if wrapping_key.0.algorithm != Algorithm::AesKw || !wrapping_key.0.allows(WRAP_KEY) {
+    /// AES-KW (RFC 3394) for a key that allows `usage` (`wrapKey` or `unwrapKey`).
+    fn aes_kw(key: CryptoKey, usage: u32, wrap: bool, data: &[u8]) -> Promise<Vec<u8>> {
+        if key.0.algorithm != Algorithm::AesKw || !key.0.allows(usage) {
             return rejected_later(dom_exception(
                 "InvalidAccessError",
                 "The requested operation is not valid for the provided key",
             ));
         }
-        host_ready(aes_kw_wrap_bytes(&wrapping_key.0.secret, &raw))
+        host_ready(if wrap {
+            aes_kw_wrap_bytes(&key.0.secret, data)
+        } else {
+            aes_kw_unwrap_bytes(&key.0.secret, data)
+        })
     }
 
     fn aes_alg_from_kind(kind: f64) -> Algorithm {
@@ -1231,48 +1230,107 @@ pub mod __tsr_host_crypto {
         }
     }
 
-    /// `crypto.subtle.unwrapKey('raw', wrapped, unwrappingKey, 'AES-KW', targetAlg, extractable, usages)`.
+    /// The symmetric ciphers of `wrapKey` and `unwrapKey`: `kind` is AES-CBC (0), AES-CTR (1),
+    /// AES-GCM (2) or AES-KW (3); `iv` is the IV or counter, `number` the counter length or
+    /// tag length and `extra` the additional data.
     #[allow(clippy::too_many_arguments)]
-    pub fn unwrap_key_aes_kw_aes(
-        _: Subtle,
-        wrapped: &[u8],
-        unwrapping_key: CryptoKey,
-        alg_kind: f64,
-        extractable: bool,
-        usages: &[u8],
-    ) -> Promise<CryptoKey> {
-        if unwrapping_key.0.algorithm != Algorithm::AesKw || !unwrapping_key.0.allows(UNWRAP_KEY) {
-            return rejected_later(dom_exception(
-                "InvalidAccessError",
-                "The requested operation is not valid for the provided key",
-            ));
-        }
-        match aes_kw_unwrap_bytes(&unwrapping_key.0.secret, wrapped) {
-            Ok(raw) => import_aes(aes_alg_from_kind(alg_kind), &raw, extractable, usages),
-            Err(e) => host_ready(Err(e)),
+    fn wrap_cipher(
+        kind: f64,
+        wrap: bool,
+        key: CryptoKey,
+        iv: &[u8],
+        number: f64,
+        extra: &[u8],
+        data: &[u8],
+    ) -> Promise<Vec<u8>> {
+        let usage = if wrap { WRAP_KEY } else { UNWRAP_KEY };
+        match kind as u32 {
+            0 => match aes_cbc(key, usage, wrap, iv, data) {
+                Ok(run) => host_ready(run()),
+                Err(rejected) => rejected,
+            },
+            1 => aes_ctr_run(key, usage, iv, number, data),
+            2 => aes_gcm(key, usage, wrap, iv, extra, number, data),
+            _ => aes_kw(key, usage, wrap, data),
         }
     }
 
-    /// `crypto.subtle.unwrapKey('raw', wrapped, unwrappingKey, 'AES-KW', { name: 'HMAC', hash }, extractable, usages)`.
+    /// The bytes `exportKey('raw', key)` gives, as `wrapKey` exports them first.
+    fn raw_export_checked(key: &KeyData) -> Result<Vec<u8>, Error> {
+        exportable(key, "")?;
+        raw_export(key)
+    }
+
+    /// `crypto.subtle.wrapKey('raw', key, wrappingKey, algorithm)` with an AES algorithm (see
+    /// `wrap_cipher`).
     #[allow(clippy::too_many_arguments)]
-    pub fn unwrap_key_aes_kw_hmac(
+    pub fn wrap_key_raw(
+        _: Subtle,
+        key: CryptoKey,
+        wrapping_key: CryptoKey,
+        kind: f64,
+        iv: &[u8],
+        number: f64,
+        extra: &[u8],
+    ) -> Promise<Vec<u8>> {
+        match raw_export_checked(&key.0) {
+            Ok(raw) => {
+                let (iv, extra) = (iv.to_vec(), extra.to_vec());
+                after_export(move || wrap_cipher(kind, true, wrapping_key, &iv, number, &extra, &raw))
+            }
+            Err(error) => rejected_later(error),
+        }
+    }
+
+    /// The encryption `wrapKey` starts once its export has finished: one job later, and its
+    /// promise adopted as an async function's result is (errors reject three jobs after the
+    /// call, as Node.js's do).
+    fn after_export(cipher: impl FnOnce() -> Promise<Vec<u8>> + Send + 'static) -> Promise<Vec<u8>> {
+        Promise::resolved(()).then_promise(move |()| Ok(cipher()), Err)
+    }
+
+    /// Imports the raw bytes of a secret key as `importKey('raw', bytes, algorithm, ...)` does:
+    /// `target` numbers the algorithm as `import_key_jwk` does (AES-CBC 7, AES-CTR 8, AES-GCM
+    /// 9, AES-KW 10, HMAC 11, PBKDF2 12, HKDF 13); `param` is HMAC's hash.
+    fn import_secret_raw(
         subtle: Subtle,
-        wrapped: &[u8],
-        unwrapping_key: CryptoKey,
-        hash: &[u16],
+        target: f64,
+        raw: &[u8],
+        param: &[u16],
         extractable: bool,
         usages: &[u8],
     ) -> Promise<CryptoKey> {
-        if unwrapping_key.0.algorithm != Algorithm::AesKw || !unwrapping_key.0.allows(UNWRAP_KEY) {
-            return rejected_later(dom_exception(
-                "InvalidAccessError",
-                "The requested operation is not valid for the provided key",
-            ));
+        match target as u32 {
+            11 => import_hmac(subtle, raw, param, extractable, usages),
+            12 => import_pbkdf2(subtle, raw, extractable, usages),
+            13 => import_hkdf(subtle, raw, extractable, usages),
+            _ => import_aes(aes_alg_from_kind(target - 7.0), raw, extractable, usages),
         }
-        match aes_kw_unwrap_bytes(&unwrapping_key.0.secret, wrapped) {
-            Ok(raw) => import_hmac(subtle, &raw, hash, extractable, usages),
-            Err(e) => host_ready(Err(e)),
-        }
+    }
+
+    /// `crypto.subtle.unwrapKey('raw', wrapped, unwrappingKey, algorithm, target, extractable,
+    /// usages)` with an AES algorithm (see `wrap_cipher`) and a secret key's algorithm (see
+    /// `import_secret_raw`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn unwrap_key_raw(
+        subtle: Subtle,
+        wrapped: &[u8],
+        unwrapping_key: CryptoKey,
+        kind: f64,
+        iv: &[u8],
+        number: f64,
+        extra: &[u8],
+        target: f64,
+        param: &[u16],
+        extractable: bool,
+        usages: &[u8],
+    ) -> Promise<CryptoKey> {
+        let param = param.to_vec();
+        let usages = usages.to_vec();
+        wrap_cipher(kind, false, unwrapping_key, iv, number, extra, wrapped).then_promise(
+            move |raw| Ok(import_secret_raw(subtle, target, &raw, &param, extractable, &usages)),
+            Err,
+        )
     }
 
     fn hash_len(hash: Hash) -> usize {
@@ -2555,9 +2613,14 @@ pub mod __tsr_host_crypto {
     /// `crypto.subtle.encrypt({ name: 'RSA-OAEP', label? }, key, data)`: RSAES-OAEP (RFC 8017
     /// 7.1.1) with the key's hash for the label and MGF1.
     pub fn encrypt_rsa_oaep(_: Subtle, label: &[u8], key: CryptoKey, data: &[u8]) -> Promise<Vec<u8>> {
+        rsa_oaep_encrypt(ENCRYPT, label, key, data)
+    }
+
+    /// RSA-OAEP encryption with a public key that allows `usage` (`encrypt` or `wrapKey`).
+    fn rsa_oaep_encrypt(usage: u32, label: &[u8], key: CryptoKey, data: &[u8]) -> Promise<Vec<u8>> {
         let key = key.0;
         match key.algorithm {
-            Algorithm::RsaOaep(hash) if key.kind == Kind::Public && key.allows(ENCRYPT) => {
+            Algorithm::RsaOaep(hash) if key.kind == Kind::Public && key.allows(usage) => {
                 host_ready(oaep_encrypt(&key.rsa, hash, label, data))
             }
             _ => rejected_later(invalid_for_key()),
@@ -2591,9 +2654,14 @@ pub mod __tsr_host_crypto {
     /// `crypto.subtle.decrypt({ name: 'RSA-OAEP', label? }, key, data)`: any invalid
     /// ciphertext rejects with the same error, found without branching on the padding.
     pub fn decrypt_rsa_oaep(_: Subtle, label: &[u8], key: CryptoKey, data: &[u8]) -> Promise<Vec<u8>> {
+        rsa_oaep_decrypt(DECRYPT, label, key, data)
+    }
+
+    /// RSA-OAEP decryption with a private key that allows `usage` (`decrypt` or `unwrapKey`).
+    fn rsa_oaep_decrypt(usage: u32, label: &[u8], key: CryptoKey, data: &[u8]) -> Promise<Vec<u8>> {
         let key = key.0;
         match key.algorithm {
-            Algorithm::RsaOaep(hash) if key.kind == Kind::Private && key.allows(DECRYPT) => {
+            Algorithm::RsaOaep(hash) if key.kind == Kind::Private && key.allows(usage) => {
                 host_ready(oaep_decrypt(&key.rsa, hash, label, data))
             }
             _ => rejected_later(invalid_for_key()),
@@ -2833,7 +2901,11 @@ pub mod __tsr_host_crypto {
         if let Err(error) = exportable(&key.0, "jwk") {
             return Promise::rejected(error);
         }
-        let key = &key.0;
+        host_ready(Ok(jwk_value(&key.0)))
+    }
+
+    /// The JSON Web Key of a key.
+    fn jwk_value(key: &KeyData) -> Json {
         let ops = key
             .usages
             .iter()
@@ -2888,7 +2960,7 @@ pub mod __tsr_host_crypto {
                 }
             }
         }
-        host_ready(Ok(Json::object(entries)))
+        Json::object(entries)
     }
 
     /// The JWK `alg` of an AES or HMAC key.
@@ -3022,6 +3094,18 @@ pub mod __tsr_host_crypto {
                 units("Failed to execute 'importKey' on 'SubtleCrypto': 2nd argument can not be converted to a dictionary"),
             ));
         }
+        import_jwk_value(subtle, jwk, kind, param, extractable, usages)
+    }
+
+    /// `importKey('jwk', ...)` of a value WebIDL has converted (or `unwrapKey` parsed).
+    fn import_jwk_value(
+        subtle: Subtle,
+        jwk: Json,
+        kind: f64,
+        param: &[u16],
+        extractable: bool,
+        usages: &[u8],
+    ) -> Promise<CryptoKey> {
         let jwk = Jwk { value: jwk };
         match kind as u32 {
             7..=10 => match import_aes_jwk(&jwk, aes_alg_from_kind(kind - 7.0), extractable, usages) {
@@ -3193,6 +3277,135 @@ pub mod __tsr_host_crypto {
             }
         }
         Ok(key)
+    }
+    // @end-helper
+
+    // @helper host_subtle_wrap
+    /// The bytes `exportKey(format, key)` gives, as `wrapKey` exports them first: `format` is
+    /// `raw` (0), `spki` (1), `pkcs8` (2) or `jwk` (3, the JSON text as UTF-8, padded with spaces
+    /// to whole 8-byte blocks for AES-KW, as Node.js pads it).
+    fn wrap_export(format: f64, key: &KeyData, aes_kw: bool) -> Result<Vec<u8>, Error> {
+        match format as u32 {
+            0 => raw_export_checked(key),
+            1 => {
+                exportable(key, "spki")?;
+                if key.kind != Kind::Public {
+                    return Err(unexportable(key, "spki"));
+                }
+                Ok(spki_der(key))
+            }
+            2 => {
+                exportable(key, "pkcs8")?;
+                if key.kind != Kind::Private {
+                    return Err(unexportable(key, "pkcs8"));
+                }
+                Ok(pkcs8_der(key))
+            }
+            _ => {
+                exportable(key, "jwk")?;
+                let mut text = Vec::new();
+                // A JSON Web Key holds only strings, booleans and an array of strings.
+                let _ = jwk_value(key).json_write(&mut text);
+                while aes_kw && !text.len().is_multiple_of(8) {
+                    text.push(u16::from(b' '));
+                }
+                Ok(::std::string::String::from_utf16_lossy(&text).into_bytes())
+            }
+        }
+    }
+
+    /// The ciphers of `wrapKey` and `unwrapKey`: the AES ones of `wrap_cipher`, or RSA-OAEP (4,
+    /// `extra` its label).
+    #[allow(clippy::too_many_arguments)]
+    fn any_wrap_cipher(
+        kind: f64,
+        wrap: bool,
+        key: CryptoKey,
+        iv: &[u8],
+        number: f64,
+        extra: &[u8],
+        data: &[u8],
+    ) -> Promise<Vec<u8>> {
+        match (kind as u32, wrap) {
+            (4, true) => rsa_oaep_encrypt(WRAP_KEY, extra, key, data),
+            (4, false) => rsa_oaep_decrypt(UNWRAP_KEY, extra, key, data),
+            _ => wrap_cipher(kind, wrap, key, iv, number, extra, data),
+        }
+    }
+
+    /// `crypto.subtle.wrapKey(format, key, wrappingKey, algorithm)`: the key exported in
+    /// `format` (see `wrap_export`), then encrypted (see `any_wrap_cipher`) with a wrapping key
+    /// that allows `wrapKey`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_key(
+        _: Subtle,
+        format: f64,
+        key: CryptoKey,
+        wrapping_key: CryptoKey,
+        kind: f64,
+        iv: &[u8],
+        number: f64,
+        extra: &[u8],
+    ) -> Promise<Vec<u8>> {
+        match wrap_export(format, &key.0, kind == 3.0) {
+            Ok(bytes) => {
+                let (iv, extra) = (iv.to_vec(), extra.to_vec());
+                after_export(move || any_wrap_cipher(kind, true, wrapping_key, &iv, number, &extra, &bytes))
+            }
+            Err(error) => rejected_later(error),
+        }
+    }
+
+    /// Imports unwrapped bytes in `format` (see `wrap_export`): `target` numbers the algorithm
+    /// as `import_key_jwk` does and `param` is its named curve or hash. A JSON Web Key that is
+    /// not JSON rejects with Node.js's `DataError`.
+    #[allow(clippy::too_many_arguments)]
+    fn import_unwrapped(
+        subtle: Subtle,
+        format: f64,
+        bytes: &[u8],
+        target: f64,
+        param: &[u16],
+        extractable: bool,
+        usages: &[u8],
+    ) -> Promise<CryptoKey> {
+        match format as u32 {
+            3 => {
+                let text: Vec<u16> = ::std::string::String::from_utf8_lossy(bytes).encode_utf16().collect();
+                match super::__tsr_dyn::json_parse(&text) {
+                    Ok(jwk) => import_jwk_value(subtle, jwk, target, param, extractable, usages),
+                    Err(_) => Promise::rejected(data_error("Invalid wrapped JWK key")),
+                }
+            }
+            _ if target < 7.0 => import_asymmetric(subtle, format, bytes, target, param, extractable, usages),
+            _ => import_secret_raw(subtle, target, bytes, param, extractable, usages),
+        }
+    }
+
+    /// `crypto.subtle.unwrapKey(format, wrapped, unwrappingKey, algorithm, target,
+    /// extractable, usages)`: the bytes decrypted (see `any_wrap_cipher`) with a key that
+    /// allows `unwrapKey`, then imported (see `import_unwrapped`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn unwrap_key(
+        subtle: Subtle,
+        format: f64,
+        wrapped: &[u8],
+        unwrapping_key: CryptoKey,
+        kind: f64,
+        iv: &[u8],
+        number: f64,
+        extra: &[u8],
+        target: f64,
+        param: &[u16],
+        extractable: bool,
+        usages: &[u8],
+    ) -> Promise<CryptoKey> {
+        let param = param.to_vec();
+        let usages = usages.to_vec();
+        any_wrap_cipher(kind, false, unwrapping_key, iv, number, extra, wrapped).then_promise(
+            move |bytes| Ok(import_unwrapped(subtle, format, &bytes, target, &param, extractable, &usages)),
+            Err,
+        )
     }
     // @end-helper
 }

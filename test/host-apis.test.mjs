@@ -637,12 +637,12 @@ test('unsupported host API forms fail closed', async t => {
       /console spread requires/u],
     ['console mixed collection', 'export function f(value: string | number[]): void { console.log(value); }',
       /console output supports strings/u],
-    ['RSA-OAEP key wrapping', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
-  return (await crypto.subtle.wrapKey('raw', k, w, { name: 'RSA-OAEP' })).byteLength;
-}`, /RSA-OAEP algorithm is not supported by the host layer/u],
-    ['wrapping in the jwk format', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
-  return (await crypto.subtle.wrapKey('jwk', k, w, 'AES-KW')).byteLength;
-}`, /the format must be 'raw'/u],
+    ['HMAC key wrapping', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
+  return (await crypto.subtle.wrapKey('raw', k, w, 'HMAC')).byteLength;
+}`, /HMAC algorithm is not supported by the host layer/u],
+    ['a runtime wrapping format', `export async function f(format: 'raw' | 'jwk', k: CryptoKey, w: CryptoKey): Promise<number> {
+  return (await crypto.subtle.wrapKey(format, k, w, 'AES-KW')).byteLength;
+}`, /the format must be 'raw', 'spki', 'pkcs8', 'jwk'/u],
     ['a runtime format', `export async function f(format: 'raw' | 'spki', k: CryptoKey): Promise<number> {
   return (await crypto.subtle.exportKey(format, k)).byteLength;
 }`, /the format must be/u],

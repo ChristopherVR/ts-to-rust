@@ -1,5 +1,6 @@
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchesNode } from './support/host.mjs';
+import { dependencies, matchesNode, runRust, success, workspace } from './support/host.mjs';
 
 // Keys, signatures and ciphertexts below were made by Node.js 24 (`crypto.subtle`), so the
 // compiled program cross-checks against Node.js's own output: randomized ECDSA and RSA-PSS
@@ -188,4 +189,52 @@ export async function runtimeParameters(): Promise<string> {
   return out.join(',');
 }
 `);
+});
+
+// The other direction: randomized signatures and ciphertexts the compiled program makes (with
+// keys it generates) verify and decrypt in Node.js.
+test('ECDSA and RSA-PSS signatures and RSA-OAEP ciphertexts made by the compiled program verify and decrypt in Node.js', async t => {
+  const space = workspace(t);
+  space.write('entry.ts', `
+function hex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!;
+    out += (b < 16 ? '0' : '') + b.toString(16);
+  }
+  return out;
+}
+
+export async function made(): Promise<string> {
+  const subtle = crypto.subtle;
+  const message = new TextEncoder().encode('signed by Rust, checked by Node.js');
+  const out: string[] = [];
+  for (const namedCurve of ['P-256', 'P-384', 'P-521']) {
+    const ec = await subtle.generateKey({ name: 'ECDSA', namedCurve }, true, ['sign', 'verify']);
+    out.push(hex(new Uint8Array(await subtle.exportKey('spki', ec.publicKey))));
+    out.push(hex(new Uint8Array(await subtle.sign({ name: 'ECDSA', hash: 'SHA-384' }, ec.privateKey, message))));
+  }
+  const pss = await subtle.generateKey({ name: 'RSA-PSS', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+  out.push(hex(new Uint8Array(await subtle.exportKey('spki', pss.publicKey))));
+  out.push(hex(new Uint8Array(await subtle.sign({ name: 'RSA-PSS', saltLength: 32 }, pss.privateKey, message))));
+  const oaep = await subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['encrypt', 'decrypt']);
+  out.push(hex(new Uint8Array(await subtle.exportKey('pkcs8', oaep.privateKey))));
+  out.push(hex(new Uint8Array(await subtle.encrypt({ name: 'RSA-OAEP', label: new Uint8Array([1, 2, 3]) }, oaep.publicKey, message))));
+  return out.join(' ');
+}
+`);
+  success(space.compile());
+  const output = success(runRust(space.read('generated.rs'), dependencies(space), ['made'], space.root));
+  const parts = output.trim().replace(/^made: /u, '').split(' ').map(text => Buffer.from(text, 'hex'));
+  const message = new TextEncoder().encode('signed by Rust, checked by Node.js');
+  const subtle = globalThis.crypto.subtle;
+  for (const [index, namedCurve] of ['P-256', 'P-384', 'P-521'].entries()) {
+    const key = await subtle.importKey('spki', parts[index * 2], { name: 'ECDSA', namedCurve }, false, ['verify']);
+    assert.equal(await subtle.verify({ name: 'ECDSA', hash: 'SHA-384' }, key, parts[index * 2 + 1], message), true, namedCurve);
+  }
+  const pss = await subtle.importKey('spki', parts[6], { name: 'RSA-PSS', hash: 'SHA-256' }, false, ['verify']);
+  assert.equal(await subtle.verify({ name: 'RSA-PSS', saltLength: 32 }, pss, parts[7], message), true, 'RSA-PSS');
+  const oaep = await subtle.importKey('pkcs8', parts[8], { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt']);
+  const opened = await subtle.decrypt({ name: 'RSA-OAEP', label: new Uint8Array([1, 2, 3]) }, oaep, parts[9]);
+  assert.equal(new TextDecoder().decode(opened), 'signed by Rust, checked by Node.js');
 });
