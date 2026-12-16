@@ -358,15 +358,81 @@ export function invalidMixed(): string {
 }`, ['mixed', 'invalidMixed']);
 });
 
+// A changeable collection stored in a WeakMap is a shared handle, so changes through the map
+// and through other references to the collection are seen by both, as in JavaScript.
+test('WeakMap values that are changeable arrays, Maps and Sets share them with the map', async t => {
+  await compareStrings(t, `
+class Node { constructor(public name: string) {} }
+interface Para { text: string; }
+const children = new WeakMap<Node, Node[]>();
+function childrenOf(n: Node): Node[] {
+  let list = children.get(n);
+  if (!list) { list = []; children.set(n, list); }
+  return list;
+}
+export function arrays(): string {
+  const a = new Node('a');
+  childrenOf(a).push(new Node('b'));
+  childrenOf(a).push(new Node('c'));
+  const kept = childrenOf(a);
+  kept.push(new Node('d'));
+  const direct = children.get(a);
+  direct?.pop();
+  return [String(children.get(a)?.length), kept.map(n => n.name).join(''), String(children.get(a) === kept)].join('|');
+}
+export function maps(): string {
+  const tags = new WeakMap<Para, Map<string, number>>();
+  const sets = new WeakMap<Node, Set<string>>();
+  const p: Para = { text: 'x' };
+  const n = new Node('n');
+  const m = new Map<string, number>();
+  tags.set(p, m);
+  m.set('one', 1);
+  const tm = tags.get(p); if (tm) tm.set('two', 2);
+  sets.set(n, new Set(['a']));
+  const sm = sets.get(n); if (sm) { sm.add('b');
+  sm.add('a'); }
+  const counts = new WeakMap<Node, number[]>();
+  counts.set(n, [1, 2]);
+  const c = counts.get(n);
+  if (c) c[0] = 9;
+  const tk = tags.get(p), sk = sets.get(n);
+  return [String(m.size), tk ? [...tk.keys()].join() : '', sk ? [...sk].join() : '', String(counts.get(n)?.join())].join('|');
+}
+`, ['arrays', 'maps']);
+});
+
+test('WeakMap values that are dictionaries, typed arrays and nested arrays share them with the map', async t => {
+  await compareStrings(t, `
+class Node { name = ''; }
+const totals = new WeakMap<Node, number[]>();
+export function more(): string {
+  const n = new Node();
+  const dicts = new WeakMap<Node, Record<string, number>>();
+  const bytes = new WeakMap<Node, Uint8Array>();
+  const grid = new WeakMap<Node, readonly number[][]>();
+  const d: Record<string, number> = {};
+  dicts.set(n, d);
+  d['a'] = 1;
+  const b = new Uint8Array(2);
+  bytes.set(n, b);
+  b[1] = 7;
+  const g = [[1], [2]];
+  grid.set(n, g);
+  g[0]?.push(5);
+  totals.set(n, []);
+  totals.get(n)?.push(3);
+  const dd = dicts.get(n);
+  return [dd ? String(dd['a']) : '', String(bytes.get(n)?.join()), String(grid.get(n)?.[0]?.join()), String(totals.get(n)?.length)].join('|');
+}
+`, ['more']);
+});
+
 test('weak collections outside the exact subset fail at conversion', async t => {
   const NODE = 'class Node { name = ""; }\n';
   await rejects(t, [
-    ['a changeable collection value', 'export function f(n: Node): number { const m = new WeakMap<Node, string[]>(); return m.get(n)?.length ?? 0; }',
-      /WeakMap values that are arrays, Maps, Sets, dictionaries or typed arrays must be readonly all the way down/u],
-    ['a changeable collection inside a value', 'export function f(n: Node): number { const m = new WeakMap<Node, readonly number[][]>(); return m.get(n)?.length ?? 0; }',
-      /must be readonly all the way down/u],
-    ['a module constant with a changeable value', 'const m = new WeakMap<Node, number[]>();\nexport function f(n: Node): number { return m.get(n)?.length ?? 0; }',
-      /must be readonly all the way down/u],
+    ['a collection held value', 'export function f(n: Node): void { const r = new FinalizationRegistry<number[]>(() => {}); r.register(n, [1]); }',
+      /FinalizationRegistry held values cannot be arrays, Maps, Sets, dictionaries or typed arrays/u],
     ['a WeakRef to object', 'export function f(n: Node): boolean { const r = new WeakRef<object>(n); return r.deref() !== undefined; }',
       /a WeakRef target must be a class instance or an object type, not object/u],
     ['entries that are not a literal', 'export function f(n: Node): boolean { const pairs: [Node, number][] = [[n, 1]]; const m = new WeakMap<Node, number>(pairs); return m.has(n); }',

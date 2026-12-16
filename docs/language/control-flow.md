@@ -100,6 +100,8 @@ Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)`
 
 With the TypeScript `ESNext.Disposable` library, use a local `using` declaration to run a class’s zero-argument `[Symbol.dispose]()` method when control leaves the enclosing block. In an async function, `await using` prefers `[Symbol.asyncDispose]()` and waits for its `Promise<void>`. You can also call either method directly.
 
+A record can be a resource too: an object literal or a value of the library’s `Disposable` type, such as `using lock = { [Symbol.dispose]() { held = false; } }` or a function returning `Disposable`. The disposer can be a method, a function expression that reads `this`, or an arrow function. `await using` calls a record’s `[Symbol.asyncDispose]` when it has one, and otherwise falls back to `[Symbol.dispose]` as it does for classes. A class instance passed where `Disposable` is expected disposes the instance itself. The record’s fields must not change anywhere in the program, because JavaScript reads the disposer once when the resource is acquired. The library’s `AsyncDisposable` type (whose method returns `PromiseLike`) and async function values are unsupported, so write an async disposer as a function that returns a `Promise<void>`.
+
 ~~~ts
 class Log { text = ''; }
 class Entry {
@@ -129,7 +131,7 @@ Both forms skip the method call for `null` and `undefined`. An empty `await usin
 
 Prefer declaring `[Symbol.asyncDispose]()` as an `async` method so failures reject its promise. In Node 24.14, a method that throws synchronously before returning a promise can run twice when a synchronous resource was acquired before it and an empty `await using` followed it. The compiled program calls the method once, so that case can report a different error.
 
-Module-level declarations, loop-header declarations and arbitrary structural disposable objects are outside this subset.
+Module-level declarations, loop-header declarations, `DisposableStack` and disposable values other than class instances and records are outside this subset.
 
 ## Symbols
 
@@ -149,7 +151,7 @@ Module-level declarations, loop-header declarations and arbitrary structural dis
 - For a key computed at run time, use a [symbol dictionary](records.md#dictionaries), such as `const items: Record<symbol, string> = {}; items[Symbol.for(name)] = value;`. The registry accepts computed strings and `Symbol.keyFor` retrieves the registered name. For named fields on the same object, use a type such as `{ title: string; [key: symbol]: number }`. Read and write the fields independently with `row.title` and `row[key]`.
 - A fresh function-local `Symbol()` can key a record created in that call. Declare both constants directly in the function body and access the literal through its own binding, as in `const key = Symbol(); const item = { [key]: 1 }; return item[key];`.
 - `[Symbol.iterator]()` and `[Symbol.asyncIterator]()` methods of classes make them iterable (see [Generators and iteration](generators.md)).
-- `[Symbol.dispose]()` and `[Symbol.asyncDispose]()` let classes participate in [resource disposal](#resource-disposal) through `using` and `await using`.
+- `[Symbol.dispose]()` and `[Symbol.asyncDispose]()` let classes and records participate in [resource disposal](#resource-disposal) through `using` and `await using`.
 - `[Symbol.match]`, `[Symbol.search]`, `[Symbol.replace]` and `[Symbol.split]` methods let an instance or a class with static hooks [act as a string pattern](strings.md#custom-string-patterns).
 - JavaScript uses these class members to convert an instance to a primitive.
   - `[Symbol.toPrimitive](hint: string)` receives `"string"` from `String(x)` and template literals, `"number"` from `Number(x)`, and `"default"` from `+` with a string. A zero-argument method can ignore the hint.
@@ -164,7 +166,7 @@ Module-level declarations, loop-header declarations and arbitrary structural dis
 - An [Array subclass](classes.md) can declare `static get [Symbol.species]() { return Array; }` to produce plain arrays.
 - `static [Symbol.hasInstance](value)` on a class or base class decides `x instanceof Class`. For `x instanceof matcher`, a record can supply the same hook. TypeScript requires one accepted argument and a boolean result for `instanceof`. Direct calls such as `Class[Symbol.hasInstance](x)` use the declared method signature.
 
-A record type can combine declared symbol fields with one [open symbol index](records.md#dictionaries) when their value types match. A dynamic key and a declared key that refer to the same symbol access the same property. Class member declarations need fixed keys. Other unsupported uses include additional well-known symbols as member names such as `Symbol.isConcatSpreadable` and custom species constructors, symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`), and conversions of `Error` subclasses through these members. The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
+A record type can combine declared symbol fields with one [open symbol index](records.md#dictionaries) when their value types match or a declared type is one member of a union index value type. A dynamic key and a declared key that refer to the same symbol access the same property. Class member declarations need fixed keys. Other unsupported uses include additional well-known symbols as member names such as `Symbol.isConcatSpreadable` and custom species constructors (`Symbol.unscopables` only affects `with`, which modules cannot use), symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`), and conversions of `Error` subclasses through these members. The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
 
 ## Host feature detection
 

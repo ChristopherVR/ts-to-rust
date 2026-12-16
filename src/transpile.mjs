@@ -937,7 +937,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function symbolField(key) {
-    if (wellKnownSymbol(key) && ['toStringTag', 'toPrimitive', 'hasInstance'].includes(key.name.text)) {
+    if (wellKnownSymbol(key) && ['toStringTag', 'toPrimitive', 'hasInstance', 'dispose', 'asyncDispose'].includes(key.name.text)) {
       return internSymbolField(Symbol[key.name.text]);
     }
     if (!ts.isIdentifier(key)) return undefined;
@@ -983,9 +983,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function symbolAccess(node) {
     if (!ts.isElementAccessExpression(node)) return undefined;
     const key = stripParens(node.argumentExpression);
-    const classHook = wellKnownSymbol(key) && ['toPrimitive', 'hasInstance'].includes(key.name.text)
+    const classHook = wellKnownSymbol(key) && ['toPrimitive', 'hasInstance', 'dispose', 'asyncDispose'].includes(key.name.text)
       && checker.getNonNullableType(checker.getTypeAtLocation(node.expression)).symbol?.flags & ts.SymbolFlags.Class;
-    const name = wellKnownSymbol(key) && (classHook || STRING_PROTOCOLS.has(key.name.text) || ['dispose', 'asyncDispose'].includes(key.name.text))
+    const name = wellKnownSymbol(key) && (classHook || STRING_PROTOCOLS.has(key.name.text))
       ? WELL_KNOWN_KEYS.get(key.name.text) : symbolField(key);
     return name && !symbolSignature(checker.getNonNullableType(typeAt(node.expression))) ? name : undefined;
   }
@@ -1107,8 +1107,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && type.aliasSymbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))
       && type.aliasTypeArguments?.[0] && !(type.aliasTypeArguments[0].aliasSymbol ?? type.aliasTypeArguments[0].symbol)
         ?.declarations?.some(decl => isDefaultLibrary(decl.getSourceFile()));
+    // The library's `Disposable` is a record of its one disposal method.
+    const disposable = !type.aliasSymbol && type.symbol?.name === 'Disposable';
     const declarations = mapped ? [] : (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
-    if (declarations.some(decl => isDefaultLibrary(decl.getSourceFile())
+    if (declarations.some(decl => isDefaultLibrary(decl.getSourceFile()) && !disposable
         || ts.isClassDeclaration(decl) || ts.isClassExpression(decl))) return undefined;
     const properties = checker.getPropertiesOfType(type);
     if (!properties.length) return undefined;
@@ -1154,7 +1156,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // just one map entry, including when a dynamic alias deletes the key.
       if (index && symbol) {
         const present = property.flags & ts.SymbolFlags.Optional ? definedOf(field) ?? field : field;
-        if (present !== indexValue && present !== definedOf(indexValue)) {
+        // A narrower declared type (`[tag]: number` under `[k: symbol]: number | string`) is
+        // stored as the index value and read back as the member TypeScript proved.
+        if (present !== indexValue && present !== definedOf(indexValue)
+            && !unionAt(definedOf(indexValue) ?? indexValue)?.members.includes(present)) {
           fail(key, 'a declared symbol field must match the value type of its open symbol index');
         }
         continue;
@@ -4890,7 +4895,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (callee.name.text === 'set') {
         const recvType = safeValueType(typeAt(callee.expression));
         const recvInner = sharedCollectionOf(definedOf(recvType) ?? recvType)?.sharedCollection ?? recvType;
-        if (mapOf(recvInner)) return false;
+        if (mapOf(recvInner) || weakOf(recvInner)?.[0] === 'weakmap') return false;
       }
       return true;
     }
@@ -9808,7 +9813,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function methodRecordOf(info, value, target, node) {
     const fields = recordFields(target).map(field => {
       const owned = funcOf(field.type);
-      const member = info.members.get(field.name) ?? inheritedMember(info, field.name);
+      // A well-known symbol field (`[Symbol.dispose]`) is the class member of that symbol.
+      const identity = symbolNames.get(field.name);
+      const key = typeof identity === 'symbol' && [...WELL_KNOWN_KEYS].find(([name]) => Symbol[name] === identity)?.[1] || field.name;
+      const member = info.members.get(key) ?? inheritedMember(info, key);
       if (owned && member && !member.static) {
         if (member.kind === 'accessor' && member.get && member.getBinding.result === field.type) {
           liveProperties.add(field);
@@ -11271,8 +11279,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const value = name === 'WeakMap' ? second : name === 'FinalizationRegistry' ? first : undefined;
     if (value && name === 'WeakMap') {
-      fail(node, 'WeakMap values that are arrays, Maps, Sets, dictionaries or typed arrays must be readonly all the way down '
-        + `(readonly T[], ReadonlyMap, ReadonlySet; JavaScript would share them): ${typeName(value)}`);
+      // A changeable collection value is shared with the map, as in JavaScript: retry with
+      // shared handles of its kind.
+      const plain = ownedType(value);
+      failShared(node, plain && !hasFn(plain) ? shareableKind(plain) : undefined,
+        `unsupported WeakMap value type: ${typeName(value)} (a collection value must be readonly all the way down or one the map can share)`);
     }
     if (value) {
       fail(node, `FinalizationRegistry held values cannot be arrays, Maps, Sets, dictionaries or typed arrays `
@@ -12698,7 +12709,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function registerReceiverHook(property) {
     if (!ts.isObjectLiteralExpression(property.parent) || !ts.isComputedPropertyName(property.name)) return;
     const key = property.name.expression;
-    if (!wellKnownSymbol(key) || !['toPrimitive', 'hasInstance'].includes(key.name.text)) return;
+    if (!wellKnownSymbol(key) || !['toPrimitive', 'hasInstance', 'dispose', 'asyncDispose'].includes(key.name.text)) return;
     function usesThis(node) {
       if (node.kind === K.ThisKeyword) return true;
       if (ts.isFunctionLike(node) && !ts.isArrowFunction(node) || ts.isClassLike(node)) return false;
@@ -15567,6 +15578,39 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return cleanup;
   }
 
+  // A record resource (`using r = { [Symbol.dispose]() { ... } }`) calls its required disposal
+  // function field. JavaScript reads that method once at acquisition, so a record whose fields
+  // can change after it is acquired is refused.
+  function recordCleanup(decl, type, receiver, async, state) {
+    if (sharedRecords.has(recordOf(type))) fail(decl, 'using needs a record whose fields do not change');
+    const hookOf = (identity, method) => {
+      const hook = recordHook(type, identity);
+      if (!hook) return undefined;
+      if (!hook.signature || hook.signature.params.length || definedOf(recordFields(type)
+        .find(field => field.name === symbolFields.get(identity)).type)) {
+        fail(decl, `using needs a record with a required zero-argument [Symbol.${method}]() method`);
+      }
+      return hook;
+    };
+    const wait = value => ({ kind: 'expr', value: { kind: 'await', value, fresh: true } });
+    const asyncHook = async && hookOf(Symbol.asyncDispose, 'asyncDispose');
+    if (asyncHook) {
+      if (asyncHook.signature.result !== 'promise<void>') fail(decl, 'an async disposer must return Promise<void>');
+      const promise = asyncHook.call(receiver, []);
+      if (!state) return [wait(promise)];
+      const name = '__tsr_disposal_promise' + chainCount++;
+      return [{ kind: 'let', name, type: 'promise<void>', mutable: false, value: promise },
+        state.async(), wait({ kind: 'variable', name })];
+    }
+    const hook = hookOf(Symbol.dispose, 'dispose');
+    if (!hook) fail(decl, `using needs a record with a [Symbol.${async ? 'asyncDispose' : 'dispose'}]() method`);
+    const call = { kind: 'expr', value: hook.call(receiver, []) };
+    if (!async) return state ? [state.sync(), call] : [call];
+    const cleanup = [{ kind: 'try', body: [call], finally: [wait({ kind: 'void' })] }];
+    if (state) cleanup.unshift(state.async());
+    return cleanup;
+  }
+
   function lowerList(statements, locals, result, inLoop) {
     const root = [];
     let lowered = root;
@@ -15594,12 +15638,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             continue;
           }
           const info = classInstance(checker.getNonNullableType(type));
-          if (!local || !info) fail(decl, 'using needs a class instance with a disposal method');
+          const record = local && !info ? nullishOf(local.type) ?? definedOf(local.type) ?? local.type : undefined;
+          if (!local || !info && !recordOf(record)) fail(decl, 'using needs a class instance or record with a disposal method');
           const raw = { kind: 'variable', name: local.name };
           const value = nullishOf(local.type) ? { kind: 'nullish', op: 'flatten', value: raw } : raw;
           const optional = definedOf(local.type) || nullishOf(local.type);
           const receiver = optional ? { kind: 'unwrap', value } : value;
-          let cleanup = resourceCleanup(decl, info, receiver, async, state);
+          let cleanup = info ? resourceCleanup(decl, info, receiver, async, state)
+            : recordCleanup(decl, record, receiver, async, state);
           if (optional) cleanup = [{ kind: 'if', test: { kind: 'isundefined', value, negate: true },
             yes: cleanup, no: async ? [state.empty()] : [] }];
           const body = [];

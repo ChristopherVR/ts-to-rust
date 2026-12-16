@@ -3,6 +3,16 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## Unreleased
+
+- Records and the library's `Disposable` type work with `using` and `await using`: an object
+  literal with a `[Symbol.dispose]` or `[Symbol.asyncDispose]` method or function, and class
+  instances passed as `Disposable`.
+- A declared symbol field of a record with an open symbol index can be one member of a union
+  index value type (`{ [tag]: number; [key: symbol]: number | string }`).
+- `WeakMap` values can be changeable arrays, Maps, Sets, dictionaries and typed arrays. They are
+  shared with the map, as in JavaScript.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
