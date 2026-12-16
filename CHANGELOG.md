@@ -5,6 +5,11 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Query builders: a class implementing `PromiseLike` with a generic `then` that forwards its
+  callbacks to a promise can be awaited, resolved, combined, returned and called directly.
+  Stateful thenable literals also work at module level and in instance field initializers.
+  A `then` can name its own `const`. A spread can copy methods from a module-level source or
+  from the literal a function returns.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.

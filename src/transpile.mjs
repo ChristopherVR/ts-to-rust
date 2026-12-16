@@ -12,7 +12,7 @@ import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './ho
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
-import { rewriteClasses } from './class-rewrite.mjs';
+import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -610,6 +610,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return;
       }
       const member = owner?.members.get('then');
+      // A query builder's generic then forwards to a promise (see src/class-rewrite.mjs).
+      const forwarded = owner?.members.get(THEN_PROMISE);
+      if (member?.kind === 'method' && member.binding.generic && forwarded?.kind === 'method' && !forwarded.static) {
+        return { params: [], result: 'void', promise: dispatch(forwarded, 'method') };
+      }
       if (member?.kind === 'method' && !member.static && !member.binding.generic) return dispatch(member, 'method');
       if (member?.kind === 'accessor' && member.get && !member.static) {
         const getter = dispatch(member, 'get');

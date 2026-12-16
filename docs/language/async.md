@@ -23,7 +23,7 @@ A value of type `Item | Promise<Item>` can hold a compiled class instance or a p
 
 ### Custom thenables
 
-`await`, async returns, resolving functions, promise chains and combinators recognize a compiled class with a `then` method or an object literal with a `then` method or function. A literal can appear inline or in a local `const`. In a function block or the concise body of an arrow function (`n => ({ n, then(ok) { ok(this.n); } })`) it can also have plain data fields, shorthand properties and helper methods. An arrow body evaluates the literal once per call, and each call gets its own receiver. You can spread records with required or optional data fields and use computed keys whose types are single string literals naming valid identifiers, including `then`. A spread copies the fields before the next initializer runs. If evaluating a key throws, the remaining initializers are skipped. Initializers run once in source order when the literal is evaluated. A method or anonymous function sees the same receiver on every call, including writes made after `Promise.resolve` returns and before its queued job runs.
+`await`, async returns, resolving functions, promise chains and combinators recognize a compiled class with a `then` method or an object literal with a `then` method or function. A literal can appear inline, in a local or module-level `const`, or as an instance field initializer. A module-level literal is created once as the module loads, and its methods share one receiver. In a field initializer, a `then` arrow reads the instance being built through `this`. That instance cannot call it directly while it is still being constructed. A `then` function or method that names the `const` it initializes refers to the receiver. In a function block or the concise body of an arrow function (`n => ({ n, then(ok) { ok(this.n); } })`) it can also have plain data fields, shorthand properties and helper methods. An arrow body evaluates the literal once per call, and each call gets its own receiver. You can spread records with required or optional data fields and use computed keys whose types are single string literals naming valid identifiers, including `then`. A spread copies the fields before the next initializer runs. If evaluating a key throws, the remaining initializers are skipped. Initializers run once in source order when the literal is evaluated. A method or anonymous function sees the same receiver on every call, including writes made after `Promise.resolve` returns and before its queued job runs.
 
 ```ts
 class Counter {
@@ -42,7 +42,7 @@ export async function twice(): Promise<number> {
 
 A structural interface such as `interface Task<T> { then(ok: (value: T) => void): void }` can describe a class instance or a local object literal. A class method sees the original instance, even after the value passes through a parameter or an alias. A callback can resolve with another thenable. Its getter runs only if the resolution is accepted.
 
-An inline object literal spread can supply `then` or helper methods. You can also spread a local `const` initialized with an object literal in the same block or in an enclosing block of the function, such as from a loop body or a nested callback. Each name a copied method uses must refer to the same binding at the spread. A nearer declaration that shadows it fails at conversion. For a named source, let TypeScript infer its type. The spread reads the current fields once. Copied methods keep their captured locals and use the destination as their receiver. A later method can replace a copied method. A `then` arrow in a literal with other properties uses the enclosing method's `this` when it runs, while the literal's helper methods use the literal. A spread can also supply a non-callable `then` field before a later method replaces it.
+An inline object literal spread can supply `then` or helper methods. You can also spread a `const` initialized with an object literal at module level, in the same block or in an enclosing block of the function, such as from a loop body or a nested callback. A spread can also call a function whose only statement or concise body returns an object literal, such as `{ ...make(2), n: 4 }`. The call runs once and its fields are copied in property order. The copied methods cannot use that function's parameters or locals, and its literal cannot have accessors. Each name a copied method uses must refer to the same binding at the spread. A nearer declaration that shadows it fails at conversion. For a named source, let TypeScript infer its type. The spread reads the current fields once. Copied methods keep their captured locals and use the destination as their receiver. A later method can replace a copied method. A `then` arrow in a literal with other properties uses the enclosing method's `this` when it runs, while the literal's helper methods use the literal. A spread can also supply a non-callable `then` field before a later method replaces it.
 
 ```ts
 const source = {
@@ -137,6 +137,26 @@ Use `Promise.resolve<Source | number | string>(source)` to include the receiver 
 If the function supplies a number, string, boolean, bigint or symbol, `Promise.resolve(source)` can infer both outcomes when the promise is discarded or followed directly by a zero-argument handler such as `.then(() => log.put("done"))`.
 
 Each resolution queues a fresh call. Class methods see the receiver's current fields and dispatch to overrides. A method may suspend or schedule its callback. The first resolve or reject wins, even when resolving to another thenable. A synchronous throw before settlement rejects the promise. The method's own return value is ignored. A record with a non-callable `then` field passes through as data.
+
+#### Promise-forwarding classes
+
+A query builder can implement `PromiseLike<T>` with a generic `then` that ends by forwarding both callbacks to a promise:
+
+```ts
+class Query implements PromiseLike<Row[]> {
+  where(test: string): this { this.tests.push(test); return this; }
+  then<R1 = Row[], R2 = never>(
+    onfulfilled?: ((rows: Row[]) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+  ): PromiseLike<R1 | R2> {
+    return this.execute().then(onfulfilled, onrejected);
+  }
+}
+const rows = await db.from('users').where('active');
+const count = await db.from('users').then(rows => rows.length);
+```
+
+The body can run other statements first. The parameters may appear only in that final call. `await`, `Promise.resolve`, async returns and combinators then call `then` in a promise job, as Node.js does. The body runs in that job, and the value settles one reaction after the forwarded promise. A rejection passes on the original reason. Each direct call `query.then(a, b)` runs the body and returns the forwarded promise. Its arguments must be functions, names or `null`, because the body runs before they are read. The class must be declared at module level. It can be generic, and subclasses inherit its `then`, but cannot override it.
 
 Combinators evaluate the complete array before reading the getters in input order and scheduling calls. They accept literal inputs and homogeneous arrays of class instances or interface values. A package's thenables cross the [interop boundary](../modules/interop.md) as promises.
 
@@ -338,6 +358,6 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 ## Not supported
 
 - Passing a class instance as a general `AsyncIterable` value outside `for await` and async `yield*`, and iterator literals with additional properties. A delegated class `throw` method with a narrower parameter type such as `string` cannot receive every possible reason. Annotate defaulted parameters with `unknown` or `any`.
-- Recursive thenable definitions and ambient declarations with no implementation or interop binding. To combine several callable signatures in a class getter, use functions with a void result and one or two callbacks. Each callback takes one number, string, boolean, bigint, symbol or union of these and returns void. A stored handler can use a subset of these callback inputs. For combinations that cannot be stored, such as a handler mixed with a `WeakSet` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names, appear at module level or in a class field initializer, or copy methods from a source in another function, at module level or returned by a call. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
+- Recursive thenable definitions and ambient declarations with no implementation or interop binding. To combine several callable signatures in a class getter, use functions with a void result and one or two callbacks. Each callback takes one number, string, boolean, bigint, symbol or union of these and returns void. A stored handler can use a subset of these callback inputs. For combinations that cannot be stored, such as a handler mixed with a `WeakSet` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods or use runtime-dependent field names. They cannot copy methods from a source in another function, or from a call result whose methods use the function's own names. A field initializer whose `then` arrow uses `this` cannot belong to a generic class or a derived class without a constructor. Promise-forwarding `then` methods must take the parameters only in the final call and cannot be overridden. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Unsupported host APIs such as workers and streams other than `response.body`. See the [host platform layer](host-apis.md) (including [`fetch`](host-apis.md#fetch)).
