@@ -47,7 +47,9 @@ test('import cycles between functions match JavaScript', async t => {
 test('a cycle read while a module loads fails closed', async t => {
   for (const [label, line] of [
     ['a constant', 'export const NEXT = BASE + 1;'],
-    ['a call at load time', 'export const FLAG = helper();\nfunction helper(): boolean { return even(2); }'],
+    // even() is hoisted, but helper() reads BASE, which entry.ts (evaluated after this module)
+    // has not initialized yet.
+    ['a call at load time', 'export const FLAG = helper();\nfunction helper(): number { return even(2) ? BASE : 0; }'],
     ['a class heritage', 'export class Sub extends Base {}'],
   ]) await t.test(label, child => {
     const { write, read, compile } = workspace(child, 'ts-rust-cycle-');

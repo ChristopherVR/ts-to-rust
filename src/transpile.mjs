@@ -6,7 +6,8 @@ import vm from 'node:vm';
 import { originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
-import { discoverModules, linkConstantImports, namespaceAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
+import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
+import { findNamespaceParameters } from './namespace-values.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
@@ -515,7 +516,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     importGroupReads, staticModules, asyncStatements } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   const namespaceAliases = new Map();
-  const hasImportChoices = [...dynamicImports.values()].some(entry => entry.choices);
+  // Namespaces passed to functions (src/namespace-values.mjs): parameters holding a module number.
+  const namespaceValues = findNamespaceParameters({ checker, modules, source, namespaceImports, dynamicExportUses, canonical, fail });
+  const hasImportChoices = [...dynamicImports.values()].some(entry => entry.choices) || namespaceValues.parameters.size > 0;
+  // The key a runtime namespace key selects while that read is lowered (see namespaceKeyRead).
+  const runtimeKeys = new Map();
+  const namespaceAccessKey = (checker, member) => runtimeKeys.has(member) ? runtimeKeys.get(member) : constantAccessKey(checker, member);
   let aliasAnalysis;
   const deadNonEntryFunctions = new Set();
   const aliasesOf = () => aliasAnalysis ??= createAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity, skipped: deadNonEntryFunctions });
@@ -657,7 +663,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!dataReasons) throw DATA_REASONS;
       return dynamic.dataReason(node, locals);
     },
-    namespaceImports, storedImports, importGroups, tuplePattern,
+    namespaceImports, storedImports, importGroups, tuplePattern, namespaceArgument: node => namespaceValues.arguments.has(node),
     tupleOf: type => tupleOf(type), arrayElements, definedOf, scheduler: node => host.isGlobalFunction(node),
     settledType: type => settledTypes.get(type),
     checker, fail, isDefaultLibrary, hasFn, elementOf, domException: (node, locals) => host.domException(node, locals),
@@ -3230,6 +3236,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function signatureOf(implementation, unknownTypes = [], propertyModifiers = false) {
     const defaults = [];
     const params = implementation.parameters.map((parameter, index) => {
+      if (namespaceValues.parameters.has(parameter)) {
+        defaults.push(false);
+        return 'f64';
+      }
       const allowed = [K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword, K.ReadonlyKeyword];
       if (parameter.modifiers?.length && !(propertyModifiers && parameter.modifiers.every(modifier => allowed.includes(modifier.kind)))
           || parameter.dotDotDotToken && (index !== implementation.parameters.length - 1 || parameter.questionToken)
@@ -4482,10 +4492,88 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return statements;
   }
 
+  // A CommonJS module's namespace is its `module.exports` object, not a list of exports.
+  const commonJsNamespace = module => (module.choices?.map(choice => choice.symbol) ?? [module])
+    .some(symbol => symbol.exports?.has('export=') || symbol.declarations?.some(decl => ts.isSourceFile(decl) && decl.fileName.endsWith('.cts')));
+
+  // `ns[key]` with a runtime key of a finite union of export names: the key runs once and
+  // selects the read (or call) of that export, as a constant key would.
+  function namespaceKeyRead(node, member, locals) {
+    if (!ts.isElementAccessExpression(member) || q(member) || namespaceAccessKey(checker, member) !== undefined) return undefined;
+    const module = namespaceOf(member.expression);
+    if (!module || commonJsNamespace(module)) return undefined;
+    const keyType = checker.getTypeAtLocation(member.argumentExpression);
+    const names = (keyType.isUnion() ? keyType.types : [keyType]).map(type => type.isStringLiteral() ? type.value : undefined);
+    if (names.includes(undefined)) fail(member, 'a namespace read with a runtime key needs a key typed as a finite union of export names');
+    for (const symbol of module.choices ? module.choices.map(choice => choice.symbol) : [module]) {
+      const exported = new Set(checker.getExportsOfModule(symbol).map(item => item.name));
+      const missing = names.find(name => !exported.has(name));
+      if (missing !== undefined) fail(member, 'a runtime namespace key may name a missing export: ' + missing);
+    }
+    const key = expression(member.argumentExpression, locals);
+    if (key.type !== 'text') fail(member.argumentExpression, 'a namespace key must be a string');
+    const values = new Map(names.map(name => {
+      runtimeKeys.set(member, name);
+      try {
+        const value = expression(node, locals);
+        if (!value.ir) fail(member, 'unsupported export read through a runtime namespace key');
+        return [name, value];
+      } finally {
+        runtimeKeys.delete(member);
+      }
+    }));
+    // Exports of different types read as the union TypeScript gives the read.
+    let type = values.get(names[0]).type;
+    if ([...values.values()].some(value => value.type !== type)) {
+      type = valueType(checker.getTypeAtLocation(node));
+      if (!type || type === DYN) fail(member, 'the exports a runtime namespace key selects must have matching types, or a union type TypeScript knows');
+      for (const [name, value] of values) values.set(name, { type, ir: coerce(value, type, member) });
+    }
+    const ir = selectImport(names, key.ir, name => ({ kind: 'textliteral', units: Array.from({ length: name.length }, (_, i) => name.charCodeAt(i)) }),
+      name => values.get(name).ir);
+    return { type, ir };
+  }
+
+  // `Object.keys(ns)` and `key in ns`: a namespace's own keys are its value exports, sorted by
+  // code units, fixed when the module is linked.
+  function namespaceKeys(node, locals) {
+    const objectKeys = ts.isCallExpression(node) && node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0])
+      && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'keys'
+      && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Object' && builtin(node.expression.expression);
+    const membership = ts.isBinaryExpression(node) && node.operatorToken.kind === K.InKeyword;
+    const subject = objectKeys ? node.arguments[0] : membership ? node.right : undefined;
+    const module = subject && namespaceOf(subject);
+    if (!module || commonJsNamespace(module)) return undefined;
+    const exportNames = symbol => checker.getExportsOfModule(symbol)
+      .filter(item => canonical(item)?.flags & ts.SymbolFlags.Value).map(item => item.name).sort();
+    const text = name => ({ kind: 'textliteral', units: Array.from({ length: name.length }, (_, i) => name.charCodeAt(i)) });
+    let read;
+    let type;
+    if (objectKeys) {
+      type = 'array<text>';
+      read = names => ({ kind: 'arrayliteral', type, items: names.map(text) });
+    } else {
+      const key = expression(node.left, locals);
+      if (key.type !== 'text') fail(node.left, 'a key tested in a module namespace must be a string');
+      const name = '__tsr_key' + chainCount++;
+      type = 'bool';
+      const tests = names => names.map(item => ({ kind: 'binary', op: '===', left: { kind: 'variable', name }, right: text(item) }))
+        .reduce((left, right) => ({ kind: 'binary', op: '||', left, right }), FALSE);
+      read = names => ({ kind: 'bind', name, value: key.ir, then: tests(names) });
+    }
+    if (!module.choices) return { type, ir: read(exportNames(module)) };
+    return { type, ir: selectImport(module.choices, namespaceId(subject, locals), item => moduleId(item.target),
+      item => read(exportNames(item.symbol))) };
+  }
+
   // A dynamically typed value is read as the static type TypeScript narrowed it to here.
   function expression(node, locals) {
+    const listed = namespaceKeys(node, locals);
+    if (listed) return listed;
     if (ts.isCallExpression(node)) awaitedResult(node);
     const member = ts.isCallExpression(node) || ts.isNewExpression(node) ? stripParens(node.expression) : node;
+    const keyed = namespaceKeyRead(node, member, locals);
+    if (keyed) return keyed;
     if (hasImportChoices && namespaceAccessKey(checker, member) !== undefined
         && !q(member) && !selectedMembers.has(member)) {
       const selected = selectedImport(node, member, locals);
@@ -4955,6 +5043,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let superArgumentCount;
   function lowerExpression(node, locals) {
     if (indexedViews.has(node)) return dynamic.dataReason(node, locals);
+    if (namespaceValues.arguments.has(node)) return { type: 'f64', ir: namespaceId(node, locals) };
     const formatted = dateTimeFormatExpression(node, locals);
     if (formatted) return formatted;
     const position = argumentParameter(node);

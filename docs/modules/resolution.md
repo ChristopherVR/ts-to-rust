@@ -10,7 +10,7 @@ title: Module resolution
 - Type-only declarations are erased. A module of types only compiles to an empty Rust module.
 - Checked package subpaths and private imports support exact keys, wildcards, conditions and ordered target arrays. Private imports can point to the package’s own exports or allowlisted dependencies. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
 - Default exports and imports, below.
-- Namespace imports and namespace re-exports in dependencies (`export * as ns from './lib.js'`) support nested member reads, including `ns['count']`. A local `const alias = ns` preserves identity and live reads. Destructuring takes a snapshot. You can compare namespaces for equality and read `typeof ns`. Passing a namespace as an ordinary object, indexing it with a runtime key and exposing it as an entry-point Rust value remain unsupported.
+- Namespace imports and namespace re-exports in dependencies (`export * as ns from './lib.js'`) support nested member reads, including `ns['count']`. A local `const alias = ns` preserves identity and live reads. Destructuring takes a snapshot. You can compare namespaces for equality and read `typeof ns`, pass them to functions, read them with a runtime key and list their keys ([Namespaces as values](#namespaces-as-values)).
 - `export *` re-exports every name of the module but `default`; a name the module declares or re-exports by name wins over a star, and one binding reached through several stars is one export. Where two stars export a name from different bindings, ECMAScript leaves the name out (importing it is an error), while TypeScript rejects the module (TS2308), so it fails at conversion.
 - `import type`, `export type` and inline `type` specifiers (`import { type T, value }`) are erased; a class imported as a type only still compiles its module (its instances' methods live there). A default-exported interface is a type like any other.
 
@@ -23,6 +23,34 @@ Every form of default export compiles, and `import x from`, `import x, { y } fro
 - `export default name` exports that binding.
 - `export default <expression>` is a module constant named `default`, computed as any other module data (literally, or at compile time).
 - An anonymous `export default class {}` can be imported and constructed through its default binding.
+
+### Namespaces as values
+
+A namespace (`import * as ns`, a namespace re-export, a constant alias, or a runtime choice of `import(path)`) can be passed to a function. The parameter keeps the namespace itself, not a copy: it reads live bindings, calls the exports of the module passed, and compares equal to that namespace.
+
+```ts
+import * as metric from './metric.js';
+import * as imperial from './imperial.js';
+
+function describe(units: typeof metric, value: number): string {
+  return units.format(value) + ' ' + units.label;
+}
+export function both(value: number): string {
+  return describe(metric, value) + ' / ' + describe(imperial, value);
+}
+```
+
+The compiler links each member read to every module that can reach the parameter, so it needs them all:
+
+- The function is a function declaration, called directly wherever it is used, and not an export of the entry module (a Rust caller has no namespace to pass). It is not generic or overloaded.
+- Every call passes a namespace in that position: a namespace import, a constant alias of one, a namespace member such as `root.nested`, a selected `import(path)` namespace or another such parameter. The parameter may have a structural type (`m: { label: string }`), as long as every call passes a namespace.
+- The parameter is a plain required name that is never reassigned. Inside the function it supports what a selected namespace supports: member reads and calls, destructuring, `typeof`, equality and passing it on to another such function.
+
+A runtime key reads one export when its type is a finite union of export names: `ns[key]` and `ns[key](...)` evaluate `key` once and read (or call) that export, of the namespace or of each module a parameter or `import(path)` can hold. Exports of different types read as the union TypeScript gives the read; a selected `import(path)` namespace, which TypeScript types as `any`, needs exports of one type.
+
+`Object.keys(ns)` lists the namespace's value exports (types are not exports at runtime), sorted by UTF-16 code units, as a module namespace object orders its keys, and `key in ns` tests whether `key` is one of them. Both work on a namespace parameter or a selected `import(path)` namespace too.
+
+Storing a namespace in another value (an array, an object, a variable that is not a constant alias), returning it, converting it to a string, `Object.values`, `Object.entries` and `JSON.stringify` of it, and keys that are not finite unions of export names remain unsupported.
 
 ### Dynamic import()
 
@@ -83,7 +111,7 @@ Top-level `await` in expressions and statements and top-level `for await` in the
 
 Bare imports such as `import './setup.js'` visit and validate the dependency and count toward loader timing. The compiler rejects observable initialization effects that cannot run as deterministic module data. Import attributes remain unsupported.
 
-`import.meta.url`, `import.meta.dirname` and `import.meta.filename` describe the source file at conversion time. String-literal indexing and `typeof import.meta` also compile.
+`import.meta.url`, `import.meta.dirname` and `import.meta.filename` describe the source file at conversion time. String-literal indexing and `typeof import.meta` also compile. `import.meta.main` is `false` in every module the entry module imports: only the module Node.js starts with is its main module, and that is never one the entry imports. In the entry module itself it depends on how the program starts (`true` for `node entry.js`, `false` when another module imports the entry), so it fails at conversion there.
 
 `import.meta.resolve(specifier)` accepts constant strings and finite unions of string literals, including package names, subpaths, self-references, private `#` imports, relative paths, URLs and Node builtins. You can bind location fields and the resolver together at module scope or inside a function.
 
@@ -95,11 +123,15 @@ const asset = find('./data.json');
 
 Use a separate `const` declaration for each alias and keep resolver aliases local. Both `typeof find` and `typeof import.meta.resolve` yield `"function"`. Destructuring accepts constant property names. Rest bindings, defaults and runtime keys remain unsupported.
 
-At conversion time the compiler asks Node’s ESM resolver to resolve each specifier against its source file URL. This respects the nearest installation, the package’s `imports` and `exports` maps, and the `import` condition. Resolution does not load the target or grant permission to import it. A URL can name a file that does not exist. If Node throws for any candidate, conversion fails with its error code. At runtime, `import.meta.resolve(choose())` evaluates `choose()` once and selects the corresponding URL, even when its return type has only one possible value. Unbounded strings, escaping resolver functions, the full metadata object and `main` remain unsupported.
+At conversion time the compiler asks Node’s ESM resolver to resolve each specifier against its source file URL. This respects the nearest installation, the package’s `imports` and `exports` maps, and the `import` condition. Resolution does not load the target or grant permission to import it. A URL can name a file that does not exist. If Node throws for any candidate, conversion fails with its error code. At runtime, `import.meta.resolve(choose())` evaluates `choose()` once and selects the corresponding URL, even when its return type has only one possible value. Unbounded strings, escaping resolver functions, the full metadata object and `main` in the entry module remain unsupported.
 
 ### Import cycles
 
-Modules may import each other in a cycle: compiled modules have no load order (functions are items and module data is built on first use), so a cycle compiles when no module of it reads a binding of another module of the cycle while it loads, that is, from top-level code, a variable initializer (a function or arrow initializer is not run), a class's `extends` clause or static members, or the module's own functions and classes those mention. Such a read could throw a TDZ `ReferenceError` in JavaScript, depending on which module loads first, and fails at conversion.
+Modules may import each other in a cycle. Compiled modules have no load order (functions are items and module data is built on first use), so the compiler checks what each module of a cycle reads while it loads: from top-level code, a variable initializer (a function or arrow initializer is not run), a class's `extends` clause or static members, and the functions and classes those mention, in its own module or another.
+
+Node.js evaluates a graph without top-level await depth first from the entry module, each module after the modules it requests in source order, skipping modules already being evaluated. A load-time read compiles when Node has initialized the binding by then: a function declaration (hoisted, so always initialized), or a binding of a module Node evaluates earlier. For example, when the entry imports `a.js` and `a.js` and `b.js` import each other, Node evaluates `b.js` first, so `a.js` may read `b.js`'s constants and classes as it loads (`export const A = B + 1`, `class Sub extends Base`), and either module may call the other's functions at load time as long as those functions read only initialized bindings.
+
+A read of a binding Node has not initialized yet throws a TDZ `ReferenceError` as the module loads, so no export of the program could ever run; it fails at conversion, naming the binding and its module. Cycles in a graph with top-level await, through `import = require`, or where a module of the graph has code before one of its imports, keep the stricter rule: no load-time reads of the cycle's other modules at all.
 
 ## Module-resolution parity
 

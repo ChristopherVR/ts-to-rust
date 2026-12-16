@@ -173,7 +173,7 @@ export function importMetaField(node) {
   if (!ts.isMetaProperty(target) || target.keywordToken !== K.ImportKeyword) return undefined;
   const key = ts.isPropertyAccessExpression(node) ? node.name : ts.skipParentheses(node.argumentExpression);
   if (ts.isElementAccessExpression(node) && !ts.isStringLiteralLike(key)) return undefined;
-  return ['url', 'dirname', 'filename', 'resolve'].includes(key.text) ? key.text : undefined;
+  return ['url', 'dirname', 'filename', 'resolve', 'main'].includes(key.text) ? key.text : undefined;
 }
 
 export function moduleLocationValue(fileName, name) {
@@ -1788,6 +1788,9 @@ export function createHost(ctx) {
       }
       name = node.text.slice(2);
     } else if (!name) return undefined;
+    // Only the module Node.js starts with is `main`, and that is never a module the entry
+    // module imports (src/modules.mjs rejects it in the entry module itself).
+    if (name === 'main') return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
     const value = moduleLocationValue(node.getSourceFile().fileName, name);
     return { type: 'text', ir: textLiteral(value) };
   }

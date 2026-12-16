@@ -44,6 +44,11 @@ Host APIs:
   functions. A catch clause narrows the object with `instanceof`, and the object keeps its
   identity. Reads of caught values that are not narrowed fail at conversion when they could
   differ from Node.js. See [Errors](https://christophervr.github.io/ts-to-rust/language/errors#class-instances-and-functions).
+- Modules: a namespace can be passed to functions called directly (it stays a live view of the
+  module passed), read with a runtime key typed as a finite union of export names, and listed
+  with `Object.keys(ns)` and `key in ns`. `import.meta.main` compiles (as `false`) in modules the
+  entry imports. Import cycles may read, while loading, bindings of modules Node.js evaluates
+  first; reads Node would reject with a TDZ error still fail at conversion.
 
 ## 0.1.0
 
