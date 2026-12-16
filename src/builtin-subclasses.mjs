@@ -1,0 +1,598 @@
+// Classes extending the built-in `Map` or `Set` (`class Registry extends Map<string, number>`).
+//
+// The class extends a generated class instead, written in TypeScript next to it, that behaves as
+// the built-in does: insertion order, SameValueZero keys (through a compiled Map from each key to
+// its position), and live iteration. JavaScript's Map and Set iterators and `forEach` see entries
+// added while they run and skip entries deleted before they reach them, so the generated class
+// keeps its entries in arrays where a deletion leaves a hole; the holes are compacted only while
+// no iteration is running. Since the generated class is an ordinary class, overriding, `super`
+// calls, fields, accessors and `instanceof` of the subclass work as for any hierarchy.
+//
+// What the generated class cannot be is a `Map` or `Set` itself, so the uses that need one fail
+// at conversion: passing an instance where a `Map` or `Set` type is expected, built-in members
+// other than the ones written here (`union`, `forEach`'s thisArg, `Map.groupBy` through the
+// subclass), generic subclasses, and `instanceof Map` of a value whose type does not tell whether
+// it is an instance of such a class.
+import ts from 'typescript';
+import { emitNode } from './source-edits.mjs';
+
+const K = ts.SyntaxKind;
+
+const MEMBERS = {
+  Map: new Set(['size', 'get', 'set', 'has', 'delete', 'clear', 'forEach', 'keys', 'values', 'entries', 'toString']),
+  Set: new Set(['size', 'add', 'has', 'delete', 'clear', 'forEach', 'keys', 'values', 'entries', 'toString']),
+};
+const COLLECTION_TYPES = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet']);
+
+// The values of a generated class's private fields for an instance the modules made while they
+// loaded (from the source as written, where it is a real Map or Set), or undefined for another
+// class.
+export function builtinFieldValues(className, value) {
+  // The modules load in another realm: test the tag, not `instanceof`.
+  const tag = Object.prototype.toString.call(value);
+  const map = /^__TsrMap_\d+$/u.test(className) && tag === '[object Map]';
+  if (!map && !(/^__TsrSet_\d+$/u.test(className) && tag === '[object Set]')) return undefined;
+  const keys = [...value.keys()];
+  const fields = { '#live': keys.map(() => true), '#index': new Map(keys.map((key, at) => [key, at])), '#active': 0 };
+  if (map) return { ...fields, '#keys': keys, '#data': new Map(value) };
+  return { ...fields, '#values': keys };
+}
+
+export function hasBuiltinSubclasses(text) {
+  return /\bextends\s+(?:Map|Set)\b/u.test(text);
+}
+
+export function lowerBuiltinSubclasses({ program, checker, files, fail, edits, fresh }) {
+  const isLibrary = node => program.isSourceFileDefaultLibrary(node.getSourceFile());
+  const libraryOnly = symbol => Boolean(symbol?.declarations?.length) && symbol.declarations.every(isLibrary);
+  // The built-in Map or Set an `extends` clause names.
+  const builtinOf = heritage => {
+    const target = heritage.expression;
+    if (!ts.isIdentifier(target) || !(target.text === 'Map' || target.text === 'Set')) return undefined;
+    return libraryOnly(checker.getSymbolAtLocation(target)) ? target.text : undefined;
+  };
+  const extendsClause = node => node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
+
+  // Roots (classes extending Map or Set directly) and every class below them.
+  const roots = [];
+  const classes = [];
+  for (const file of files) {
+    (function visit(node) {
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        classes.push(node);
+        const heritage = extendsClause(node);
+        const kind = heritage && builtinOf(heritage);
+        if (kind) roots.push({ node, heritage, kind });
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  if (!roots.length) return false;
+  const classSymbol = node => node.name ? checker.getSymbolAtLocation(node.name)
+    : ts.isVariableDeclaration(node.parent) ? checker.getSymbolAtLocation(node.parent.name) : undefined;
+  const rootOfClass = new Map(roots.map(root => [root.node, root]));
+  const declarationOf = new Map();
+  for (const node of classes) {
+    const symbol = node.symbol ?? (node.name && checker.getSymbolAtLocation(node.name));
+    if (symbol) declarationOf.set(symbol, node);
+    const binding = classSymbol(node);
+    if (binding) declarationOf.set(binding, node);
+  }
+  // The root a class descends from, if any.
+  const familyOf = new Map();
+  const baseOfClass = new Map();
+  const rootOf = node => {
+    if (familyOf.has(node)) return familyOf.get(node);
+    familyOf.set(node, undefined);
+    let root = rootOfClass.get(node);
+    const heritage = !root && extendsClause(node);
+    if (heritage) {
+      let symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(heritage.expression) ? heritage.expression.name : heritage.expression);
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const base = symbol && (declarationOf.get(symbol) ?? symbol.declarations?.find(decl => ts.isClassLike(decl)));
+      if (base && ts.isClassLike(base)) {
+        root = rootOf(base);
+        baseOfClass.set(node, base);
+      }
+    }
+    familyOf.set(node, root);
+    return root;
+  };
+  for (const node of classes) rootOf(node);
+  const familyNodes = new Set(classes.filter(node => familyOf.get(node)));
+
+  for (const root of roots) {
+    const { node, heritage, kind } = root;
+    const label = node.name?.text ?? 'class';
+    if (heritage.typeArguments?.length !== (kind === 'Map' ? 2 : 1)) {
+      fail(heritage, `a class extending ${kind} needs its type arguments: ${kind === 'Map' ? 'Map<K, V>' : 'Set<T>'}`);
+    }
+    const generic = arg => {
+      let found = false;
+      (function visit(child) {
+        if (found) return;
+        if (ts.isTypeReferenceNode(child) && checker.getTypeAtLocation(child).flags & ts.TypeFlags.TypeParameter) found = true;
+        else ts.forEachChild(child, visit);
+      })(arg);
+      return found;
+    };
+    if (node.typeParameters?.length || heritage.typeArguments.some(generic)) {
+      fail(node.typeParameters?.[0] ?? heritage, `a generic class extending ${kind} is unsupported (write its type arguments concretely)`);
+    }
+    root.label = label;
+    root.helper = fresh(kind === 'Map' ? '__TsrMap' : '__TsrSet');
+    root.fill = fresh('__tsr_addAll');
+  }
+
+  // The roots a type's values may belong to; `unknown: true` when the type does not tell.
+  const rootsOfType = (type, seen = new Set()) => {
+    const out = { roots: new Set(), unknown: false, collection: false };
+    const add = t => {
+      if (seen.has(t)) return;
+      seen.add(t);
+      if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.NonPrimitive)) { out.unknown = true; return; }
+      if (t.isUnion() || t.isIntersection()) { for (const member of t.types) add(member); return; }
+      if (t.flags & ts.TypeFlags.TypeParameter) {
+        const constraint = checker.getBaseConstraintOfType(t);
+        if (!constraint || constraint === t) { out.unknown = true; return; }
+        add(constraint);
+        return;
+      }
+      const symbol = t.symbol;
+      const declaration = symbol && (declarationOf.get(symbol) ?? symbol.declarations?.find(decl => ts.isClassLike(decl)));
+      const family = declaration && familyOf.get(declaration);
+      if (family) { out.roots.add(family); return; }
+      if (symbol && COLLECTION_TYPES.has(symbol.name) && libraryOnly(symbol)) { out.collection = true; return; }
+      // An object type that is not a class may be satisfied by any object.
+      if (t.flags & ts.TypeFlags.Object && !(symbol && declaration) && !(symbol && libraryOnly(symbol))
+          && !checker.isArrayType(t) && !checker.isTupleType(t) && !t.getCallSignatures().length) {
+        if (t.getProperties().length === 0) out.unknown = true;
+      }
+    };
+    add(type);
+    return out;
+  };
+  const familyType = type => rootsOfType(type).roots.size > 0;
+
+  const replacements = new Map();
+  const stable = node => node.kind === K.ThisKeyword || ts.isIdentifier(node)
+    || ts.isPropertyAccessExpression(node) && !ts.isPrivateIdentifier(node.name) && stable(node.expression)
+    || ts.isParenthesizedExpression(node) && stable(node.expression);
+  const entriesText = (arg, root) => {
+    // The generated constructor takes an array of entries (or nothing): another iterable is
+    // spread into one first, which JavaScript's constructor would iterate as it adds them.
+    const type = checker.getTypeAtLocation(arg);
+    const nonNull = checker.getNonNullableType(type);
+    const nullish = nonNull !== type;
+    const parts = nonNull.isUnion() ? nonNull.types : [nonNull];
+    const arrays = parts.every(part => checker.isArrayType(part) || checker.isTupleType(part));
+    // `null` is no entries, as `undefined` is.
+    const withNull = (type.isUnion() ? type.types : [type]).some(part => part.flags & ts.TypeFlags.Null);
+    if (nonNull.flags & ts.TypeFlags.Never) return withNull ? 'undefined' : undefined;
+    if (arrays) return withNull ? `(${inner(arg)}) ?? undefined` : undefined;
+    if (nullish) fail(arg, `a possibly null iterable for a class extending ${root.kind} is unsupported; pass an array`);
+    return `[...${inner(arg)}]`;
+  };
+  // The text of `node` with the replacements below it (not its own).
+  const inner = node => emitNode(node, child => child === node ? undefined : override(child));
+  function override(node) {
+    const replace = replacements.get(node);
+    return replace ? replace() : undefined;
+  }
+  // JavaScript's constructor adds the entries with `this.set` (`this.add`): an override of it
+  // would run before the object's fields are initialized.
+  const adderOf = root => root.kind === 'Map' ? 'set' : 'add';
+  const ownAdder = (node, root) => node.members.some(m => ts.isMethodDeclaration(m) && m.name && !ts.isComputedPropertyName(m.name)
+    && m.name.text === adderOf(root) && !m.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
+  const chain = node => {
+    const list = [];
+    for (let current = node; current; current = baseOfClass.get(current)) list.push(current);
+    return list;
+  };
+  const constructs = (node, root, args, constructed) => {
+    if (!args?.length) return;
+    if (args.some(ts.isSpreadElement)) fail(node, `spread arguments to the constructor of a class extending ${root.kind} are unsupported`);
+    const [arg] = args;
+    const empty = arg.kind === K.NullKeyword || ts.isIdentifier(arg) && arg.text === 'undefined';
+    const overriding = constructed ? chain(constructed).find(cls => ownAdder(cls, root))
+      : [...familyNodes].find(cls => familyOf.get(cls) === root && ownAdder(cls, root));
+    // With no constructor or instance field in the way, nothing runs between making the object
+    // and adding the entries, so they can be added through the override right after.
+    const plain = constructed && chain(constructed).every(cls => !cls.members.some(m => ts.isConstructorDeclaration(m)
+      || (ts.isPropertyDeclaration(m) || ts.isAutoAccessorPropertyDeclaration?.(m)) && !m.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)));
+    if (overriding && !empty && plain && ts.isNewExpression(node)) {
+      replacements.set(node, () => {
+        const typeArguments = node.typeArguments ? `<${node.typeArguments.map(type => type.getText()).join(', ')}>` : '';
+        const values = entriesText(arg, root) ?? emitNode(arg, override);
+        return `new ${emitNode(node.expression, override)}${typeArguments}().${root.fill}(${values})`;
+      });
+      return;
+    }
+    if (overriding && !empty) {
+      fail(node, `the ${root.kind} constructor would add these entries through the overridden ${adderOf(root)} of ${overriding.name?.text ?? 'a subclass'}; add them after construction`);
+    }
+    if (entriesText(arg, root) !== undefined) replacements.set(arg, () => entriesText(arg, root));
+  };
+
+  for (const file of files) {
+    (function visit(node) {
+      // Built-in members used on instances (also through `super`).
+      if (ts.isPropertyAccessExpression(node) && !ts.isPrivateIdentifier(node.name)) {
+        const symbol = checker.getSymbolAtLocation(node.name);
+        const receiver = node.expression;
+        if (symbol && libraryOnly(symbol)) {
+          const type = receiver.kind === K.SuperKeyword ? undefined : checker.getTypeAtLocation(receiver);
+          const enclosing = receiver.kind === K.SuperKeyword ? ts.findAncestor(node, ts.isClassLike) : undefined;
+          const root = enclosing ? rootOfClass.get(enclosing) : type && [...rootsOfType(checker.getNonNullableType(type)).roots][0];
+          if (root && !MEMBERS[root.kind].has(node.name.text)) {
+            fail(node.name, `${node.name.text} of a class extending ${root.kind} is unsupported`);
+          }
+          if (root && node.name.text === 'forEach' && ts.isCallExpression(node.parent) && node.parent.expression === node
+              && node.parent.arguments.length > 1) {
+            fail(node.parent, `forEach of a class extending ${root.kind} takes no thisArg`);
+          }
+          // Static members inherited from MapConstructor or SetConstructor.
+          const staticOf = ts.isIdentifier(receiver) || ts.isPropertyAccessExpression(receiver) ? checker.getSymbolAtLocation(receiver) : undefined;
+          const declared = staticOf && (declarationOf.get(staticOf.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(staticOf) : staticOf));
+          if (declared && familyOf.get(declared) && !root && node.name.text !== 'prototype') {
+            fail(node.name, `the static ${node.name.text} of a class extending ${familyOf.get(declared).kind} is unsupported`);
+          }
+        }
+      }
+      // `x instanceof Map`: true for instances of the classes extending it.
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword && ts.isIdentifier(node.right)
+          && (node.right.text === 'Map' || node.right.text === 'Set') && libraryOnly(checker.getSymbolAtLocation(node.right))) {
+        const kind = node.right.text;
+        const kindRoots = roots.filter(root => root.kind === kind);
+        const found = rootsOfType(checker.getTypeAtLocation(node.left));
+        const matching = [...found.roots].filter(root => root.kind === kind);
+        if (kindRoots.length && found.unknown) {
+          fail(node, `instanceof ${kind} of a value that may be an instance of a class extending ${kind} is unsupported`);
+        }
+        if (matching.length) {
+          const elsewhere = matching.find(root => root.node.getSourceFile() !== node.getSourceFile());
+          if (elsewhere) {
+            fail(node, `instanceof ${kind} of an instance of ${elsewhere.label}, declared in another module, is unsupported; test instanceof ${elsewhere.label}`);
+          }
+          if (!stable(node.left)) fail(node.left, `test a variable, \`this\` or a property of them with instanceof ${kind}`);
+          replacements.set(node, () => {
+            const left = emitNode(node.left, override);
+            const tests = matching.map(root => `${left} instanceof ${root.helper}`);
+            if (found.collection) tests.unshift(`${left} instanceof ${kind}`);
+            return `(${tests.join(' || ')})`;
+          });
+        }
+      }
+      if (ts.isExpression(node) && !ts.isTypeNode(node.parent) && node.kind !== K.SuperKeyword && !ts.isHeritageClause(node.parent?.parent)) {
+        const type = ts.isIdentifier(node) || node.kind === K.ThisKeyword || ts.isNewExpression(node) || ts.isCallExpression(node)
+          || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isConditionalExpression(node)
+          || ts.isBinaryExpression(node) || ts.isParenthesizedExpression(node) ? checker.getTypeAtLocation(node) : undefined;
+        if (type && familyType(type) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+          checkFlow(node, type);
+        }
+      }
+      // Construction through the generated constructor: `new Registry(entries)`, `super(entries)`.
+      if (ts.isNewExpression(node) || ts.isCallExpression(node) && node.expression.kind === K.SuperKeyword) {
+        const signature = checker.getResolvedSignature(node);
+        const declaration = signature?.declaration;
+        if (declaration && isLibrary(declaration)) {
+          const type = ts.isNewExpression(node) ? checker.getTypeAtLocation(node) : undefined;
+          const enclosing = !type && ts.findAncestor(node, ts.isClassLike);
+          const root = type ? [...rootsOfType(type).roots][0] : enclosing && rootOfClass.get(enclosing);
+          const symbol = type?.symbol;
+          const constructed = symbol && (declarationOf.get(symbol) ?? symbol.declarations?.find(decl => ts.isClassLike(decl)));
+          if (root) constructs(node, root, node.arguments, constructed);
+          // `new Map(registry)`: the built-in constructor takes the entries as an array.
+          const [arg] = node.arguments ?? [];
+          if (!root && arg && !ts.isSpreadElement(arg) && familyType(checker.getTypeAtLocation(arg))) {
+            replacements.set(arg, () => `[...${inner(arg)}]`);
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+
+  // An instance where a Map or Set (not one of these classes) is expected.
+  function checkFlow(node, type) {
+    let contextual = checker.getContextualType(node);
+    if (ts.isAsExpression(node.parent) || ts.isTypeAssertionExpression(node.parent) || ts.isSatisfiesExpression(node.parent)) {
+      contextual = checker.getTypeFromTypeNode(node.parent.type);
+    }
+    if (!contextual) return;
+    const expected = rootsOfType(contextual);
+    if (!expected.collection) return;
+    const root = [...rootsOfType(type).roots].find(own => !expected.roots.has(own));
+    if (!root) return;
+    fail(node, `an instance of a class extending ${root.kind} cannot be used as a built-in ${root.kind} (copy it: new ${root.kind}(x))`);
+  }
+
+  for (const root of roots) {
+    const { node, heritage, kind } = root;
+    const file = node.getSourceFile();
+    replacements.set(heritage, () => root.helper);
+    // The generated class goes at module level, right before the statement holding the class
+    // (which may be a function declaring it), so its type arguments must be module-level types.
+    let statement = node;
+    while (statement.parent && !ts.isSourceFile(statement.parent)) statement = statement.parent;
+    for (const arg of heritage.typeArguments) {
+      (function visit(child) {
+        if (ts.isIdentifier(child)) {
+          const declaration = checker.getSymbolAtLocation(child)?.declarations?.[0];
+          if (declaration && declaration.getSourceFile() === file && ts.findAncestor(declaration.parent, parent => ts.isFunctionLike(parent) || ts.isBlock(parent))) {
+            fail(child, `the type arguments of a class extending ${kind} must name module-level types`);
+          }
+        }
+        ts.forEachChild(child, visit);
+      })(arg);
+    }
+    const at = statement.getStart(file);
+    const [first, second] = heritage.typeArguments.map(arg => arg.getText(file));
+    const keyType = checker.getTypeFromTypeNode(heritage.typeArguments[0]);
+    const numeric = (keyType.isUnion() ? keyType.types : [keyType]).some(t => t.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+    const valueType = kind === 'Map' && checker.getTypeFromTypeNode(heritage.typeArguments[1]);
+    const optionalValue = valueType && (valueType.isUnion() ? valueType.types : [valueType])
+      .some(t => t.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+    const optionalKey = (keyType.isUnion() ? keyType.types : [keyType]).some(t => t.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+    const text = kind === 'Map' ? mapClass(root.helper, first, second, numeric, root.fill, optionalValue, optionalKey)
+      : setClass(root.helper, first, numeric, root.fill, optionalKey);
+    edits.get(file).push({ start: at, end: at, text: text + '\n', order: -1 });
+  }
+
+  for (const file of files) {
+    (function visit(node) {
+      if (replacements.has(node)) {
+        const text = replacements.get(node)();
+        edits.get(file).push({ start: node.getStart(file), end: node.end, text });
+        return;
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  return true;
+}
+
+// The keys are in `keys` in insertion order, at the positions `index` maps them to; `live[i]` is
+// false for a deleted entry. The values are in the compiled Map `data`. Iterations (`active`)
+// keep positions stable: compaction waits for them.
+function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey) {
+  const key_at = optionalKey ? `(this.#keys[i] as ${key})` : 'this.#keys[i]!';
+  const stored = numeric ? `(key === 0 ? 0 : key)` : 'key';
+  const read = k => optionalValue ? `this.#data.get(${k}) as ${value}` : `this.#data.get(${k})!`;
+  return `class ${name} {
+  #keys: (${key})[];
+  #live: boolean[];
+  #index: Map<${key}, number>;
+  #data: Map<${key}, ${value}>;
+  #active = 0;
+  constructor(entries?: readonly (readonly [${key}, ${value}])[]) {
+    const keys: (${key})[] = [];
+    const live: boolean[] = [];
+    const index = new Map<${key}, number>();
+    const data = new Map<${key}, ${value}>();
+    if (entries !== undefined) {
+      for (const [key, value] of entries) {
+        if (!index.has(key)) {
+          index.set(key, keys.length);
+          keys.push(${stored});
+          live.push(true);
+        }
+        data.set(key, value);
+      }
+    }
+    this.#keys = keys;
+    this.#live = live;
+    this.#index = index;
+    this.#data = data;
+  }
+  get size(): number { return this.#data.size; }
+  get(key: ${key}): (${value}) | undefined { return this.#data.get(key); }
+  has(key: ${key}): boolean { return this.#data.has(key); }
+  set(key: ${key}, value: ${value}): this {
+    if (!this.#index.has(key)) {
+      this.#index.set(key, this.#keys.length);
+      this.#keys.push(${stored});
+      this.#live.push(true);
+    }
+    this.#data.set(key, value);
+    return this;
+  }
+  delete(key: ${key}): boolean {
+    const at = this.#index.get(key);
+    if (at === undefined) return false;
+    this.#index.delete(key);
+    this.#data.delete(key);
+    this.#live[at] = false;
+    this.#compact();
+    return true;
+  }
+  clear(): void {
+    this.#index.clear();
+    this.#data.clear();
+    if (this.#active === 0) {
+      this.#keys = [];
+      this.#live = [];
+    } else for (let i = 0; i < this.#live.length; i++) this.#live[i] = false;
+  }
+  #compact(): void {
+    const total = this.#live.length;
+    if (this.#active !== 0 || total < 16 || this.#data.size * 2 > total) return;
+    const keys: (${key})[] = [];
+    const live: boolean[] = [];
+    for (let i = 0; i < total; i++) {
+      if (!this.#live[i]) continue;
+      this.#index.set(${key_at}, keys.length);
+      keys.push(${key_at});
+      live.push(true);
+    }
+    this.#keys = keys;
+    this.#live = live;
+  }
+  forEach(callbackfn: (value: ${value}, key: ${key}, map: this) => void): void {
+    this.#active++;
+    try {
+      for (let i = 0; i < this.#live.length; i++) {
+        if (!this.#live[i]) continue;
+        const key = ${key_at};
+        callbackfn(${read('key')}, key, this);
+      }
+    } finally {
+      this.#active--;
+    }
+  }
+  *#entries(): Generator<[${key}, ${value}], undefined, unknown> {
+    this.#active++;
+    try {
+      for (let i = 0; i < this.#live.length; i++) {
+        if (!this.#live[i]) continue;
+        const key = ${key_at};
+        yield [key, ${read('key')}];
+      }
+    } finally {
+      this.#active--;
+    }
+    return undefined;
+  }
+  entries(): Generator<[${key}, ${value}], undefined, unknown> { return this.#entries(); }
+  *keys(): Generator<${key}, undefined, unknown> {
+    this.#active++;
+    try {
+      for (let i = 0; i < this.#live.length; i++) {
+        if (this.#live[i]) yield ${key_at};
+      }
+    } finally {
+      this.#active--;
+    }
+    return undefined;
+  }
+  *values(): Generator<${value}, undefined, unknown> {
+    this.#active++;
+    try {
+      for (let i = 0; i < this.#live.length; i++) {
+        if (!this.#live[i]) continue;
+        const key = ${key_at};
+        yield ${read('key')};
+      }
+    } finally {
+      this.#active--;
+    }
+    return undefined;
+  }
+  [Symbol.iterator](): Generator<[${key}, ${value}], undefined, unknown> { return this.#entries(); }
+  toString(): string { return '[object Map]'; }
+  ${fill}(entries: readonly (readonly [${key}, ${value}])[] | undefined): this {
+    if (entries !== undefined) {
+      for (let i = 0; i < entries.length; i++) {
+        const [key, value] = entries[i]!;
+        this.set(key, value);
+      }
+    }
+    return this;
+  }
+}`;
+}
+
+function setClass(name, element, numeric, fill, optionalElement) {
+  const value_at = optionalElement ? `(this.#values[i] as ${element})` : 'this.#values[i]!';
+  const stored = numeric ? `(value === 0 ? 0 : value)` : 'value';
+  return `class ${name} {
+  #values: (${element})[];
+  #live: boolean[];
+  #index: Map<${element}, number>;
+  #size: number;
+  #active = 0;
+  constructor(values?: readonly (${element})[]) {
+    const items: (${element})[] = [];
+    const live: boolean[] = [];
+    const index = new Map<${element}, number>();
+    if (values !== undefined) {
+      for (const value of values) {
+        if (!index.has(value)) {
+          index.set(value, items.length);
+          items.push(${stored});
+          live.push(true);
+        }
+      }
+    }
+    this.#size = index.size;
+    this.#values = items;
+    this.#live = live;
+    this.#index = index;
+  }
+  get size(): number { return this.#size; }
+  has(value: ${element}): boolean { return this.#index.has(value); }
+  add(value: ${element}): this {
+    if (!this.#index.has(value)) {
+      this.#index.set(value, this.#values.length);
+      this.#values.push(${stored});
+      this.#live.push(true);
+      this.#size++;
+    }
+    return this;
+  }
+  delete(value: ${element}): boolean {
+    const at = this.#index.get(value);
+    if (at === undefined) return false;
+    this.#index.delete(value);
+    this.#live[at] = false;
+    this.#size--;
+    this.#compact();
+    return true;
+  }
+  clear(): void {
+    this.#index.clear();
+    this.#size = 0;
+    if (this.#active === 0) {
+      this.#values = [];
+      this.#live = [];
+    } else for (let i = 0; i < this.#live.length; i++) this.#live[i] = false;
+  }
+  #compact(): void {
+    const total = this.#live.length;
+    if (this.#active !== 0 || total < 16 || this.#size * 2 > total) return;
+    const items: (${element})[] = [];
+    const live: boolean[] = [];
+    for (let i = 0; i < total; i++) {
+      if (!this.#live[i]) continue;
+      this.#index.set(${value_at}, items.length);
+      items.push(${value_at});
+      live.push(true);
+    }
+    this.#values = items;
+    this.#live = live;
+  }
+  forEach(callbackfn: (value: ${element}, value2: ${element}, set: this) => void): void {
+    this.#active++;
+    try {
+      for (let i = 0; i < this.#live.length; i++) {
+        if (this.#live[i]) callbackfn(${value_at}, ${value_at}, this);
+      }
+    } finally {
+      this.#active--;
+    }
+  }
+  *#items(): Generator<${element}, undefined, unknown> {
+    this.#active++;
+    try {
+      for (let i = 0; i < this.#live.length; i++) {
+        if (this.#live[i]) yield ${value_at};
+      }
+    } finally {
+      this.#active--;
+    }
+    return undefined;
+  }
+  values(): Generator<${element}, undefined, unknown> { return this.#items(); }
+  keys(): Generator<${element}, undefined, unknown> { return this.#items(); }
+  *entries(): Generator<[${element}, ${element}], undefined, unknown> {
+    for (const value of this.#items()) yield [value, value];
+    return undefined;
+  }
+  [Symbol.iterator](): Generator<${element}, undefined, unknown> { return this.#items(); }
+  toString(): string { return '[object Set]'; }
+  ${fill}(values: readonly (${element})[] | undefined): this {
+    if (values !== undefined) for (let i = 0; i < values.length; i++) this.add(values[i] as ${element});
+    return this;
+  }
+}`;
+}

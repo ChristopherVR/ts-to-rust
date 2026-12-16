@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## Unreleased
+
+- Classes can extend `Map` and `Set`: overriding, `super` calls, live iteration while entries
+  change, construction through an overridden `set`/`add`, `instanceof Map` and module constants
+  holding instances behave as in Node.js.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly

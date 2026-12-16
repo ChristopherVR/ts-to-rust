@@ -308,7 +308,7 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     [`export function f(): number { ${map} m.forEach((v, k, all) => { all.delete(k); }); return m.size; }`, /cannot change|borrowed/u],
     ['export function f(): number { const s = new Set<string>(["a"]); s.forEach((v, again, all) => { all.add(again); }); return s.size; }',
       /cannot change|borrowed/u],
-    ['export class M extends Map<string, number> {}\nexport function f(): number { return 1; }', /subclassing the built-in Map is unsupported/u],
+    ['export class M extends WeakMap<object, number> {}\nexport function f(): number { return 1; }', /subclassing the built-in WeakMap is unsupported/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

@@ -598,7 +598,7 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     ['export function f(k: number): number { let j = k; const C = class { x(): number { return j; } }; j += 1; return new C().x(); }', /class expressions are unsupported/u],
     ['class B { x = 2; }\nfunction dec(t: typeof A, c: ClassDecoratorContext) { return B; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /a class decorator replacing the class is unsupported/u],
     ['function make() { return class { x = 1; }; }\nclass A extends make() {}\nexport function f(): number { return new A().x; }', /extends must name a class declared in the compiled modules/u],
-    ['class Bag extends Map<string, number> {}\nexport function f(): number { return new Bag().size; }', /subclassing the built-in Map is unsupported/u],
+    ['class Bag extends WeakSet<object> {}\nexport function f(): number { return 1; }', /subclassing the built-in WeakSet is unsupported/u],
     ['class D { [key: string]: number; }\nexport function f(): number { return 1; }', /only numeric index signatures are supported on classes/u],
     ['class D { [i: number]: number; }\nexport function f(): number { return 1; }', /an index signature type must include undefined/u],
     ['class E { ["x"] = 1; }\nexport function f(): number { return new E().x; }', /computed member names are unsupported/u],

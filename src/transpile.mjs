@@ -12,6 +12,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { rewriteClasses } from './class-rewrite.mjs';
+import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
@@ -16401,7 +16402,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isIdentifier(target) && builtin(target)) {
       if (target.text !== 'Error') {
-        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error can be extended)`);
+        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map and Set can be extended)`);
       }
       info.base = errorClass();
       return;
@@ -20650,7 +20651,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fields = [];
     for (const owner of chain) {
       if (owner.index) return undefined;
+      // The class a class extending Map or Set extends instead (src/builtin-subclasses.mjs).
+      const builtin = builtinFieldValues(owner.tsName, value);
       for (const field of owner.fields) {
+        if (builtin && Object.hasOwn(builtin, field.key)) {
+          // Its private Maps are rebuilt from their entries, as a static field's are.
+          const saved = staticCollections;
+          staticCollections = true;
+          let item;
+          try {
+            item = materialize(builtin[field.key], field.type, node, depth + 1);
+          } finally {
+            staticCollections = saved;
+          }
+          if (!item) return undefined;
+          fields.push(item);
+          continue;
+        }
         if (field.key.startsWith('#') || symbolNames.has(field.key)) return undefined;
         const item = field === owner.items
           ? materialize(Array.from(value), field.type, node, depth + 1)
