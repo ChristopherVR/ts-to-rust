@@ -279,10 +279,19 @@ pub(crate) enum Typed {
     F64,
     /// The bytes a `DataView` covers (all of its own buffer).
     View,
+    /// `BigInt64Array`: bigints stored as their low 64 bits, read back signed.
+    I64,
+    /// `BigUint64Array`: bigints stored as their low 64 bits, read back unsigned.
+    U64,
 }
 
 impl Typed {
     pub(crate) const NUMERIC_COUNT: usize = Self::View as usize;
+
+    /// `BigInt64Array` or `BigUint64Array`: elements are bigints, not numbers.
+    pub(crate) fn is_bigint(self) -> bool {
+        matches!(self, Self::I64 | Self::U64)
+    }
 
     /// The Rust element type.
     pub(crate) fn rust(self) -> &'static str {
@@ -295,6 +304,8 @@ impl Typed {
             Self::I32 => "i32",
             Self::F16 | Self::F32 => "f32",
             Self::F64 => "f64",
+            Self::I64 => "i64",
+            Self::U64 => "u64",
         }
     }
 }
@@ -1201,6 +1212,8 @@ impl Scalar {
             "typed<f32>" => Self::typed_of(Typed::F32),
             "typed<f64>" => Self::typed_of(Typed::F64),
             "typed<view>" => Self::typed_of(Typed::View),
+            "typed<i64>" => Self::typed_of(Typed::I64),
+            "typed<u64>" => Self::typed_of(Typed::U64),
             "void" => Self::Void,
             "never" => Self::intern(Def::Never),
             "unit" | "nullunit" => Self::unit(),

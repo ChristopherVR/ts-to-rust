@@ -126,6 +126,8 @@ const TYPED = new Map([
   ['Uint16Array', 'typed<u16>'],
   ['Int32Array', 'typed<i32>'],
   ['Uint32Array', 'typed<u32>'],
+  ['BigInt64Array', 'typed<i64>'],
+  ['BigUint64Array', 'typed<u64>'],
 ]);
 // The float arrays `getRandomValues` takes, to throw Node.js's TypeMismatchError.
 const FLOAT_TYPED = new Map([['Float16Array', 'typed<f16>'], ['Float32Array', 'typed<f32>'], ['Float64Array', 'typed<f64>']]);

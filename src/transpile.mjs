@@ -143,9 +143,14 @@ const WELL_KNOWN_KEYS = new Map([['iterator', ITERATOR_KEY], ['asyncIterator', A
   ...Array.from(STRING_PROTOCOLS, name => [name, '@@' + name])]);
 // `typed<u8>`, `typed<i8>`, `typed<u16>`, `typed<i16>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
 // owned bytes of a DataView over its own whole buffer. A borrowed Uint8Array is `bytes`.
-const typedOf = type => /^typed<(u8|u8c|i8|u16|i16|u32|i32|f16|f32|f64|view)>$/u.exec(type ?? '')?.[1];
+const typedOf = type => /^typed<(u8|u8c|i8|u16|i16|u32|i32|f16|f32|f64|view|i64|u64)>$/u.exec(type ?? '')?.[1];
 const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Uint8ClampedArray', 'u8c'], ['Int8Array', 'i8'], ['Uint16Array', 'u16'], ['Int16Array', 'i16'],
-  ['Uint32Array', 'u32'], ['Int32Array', 'i32'], ['Float16Array', 'f16'], ['Float32Array', 'f32'], ['Float64Array', 'f64']]);
+  ['Uint32Array', 'u32'], ['Int32Array', 'i32'], ['Float16Array', 'f16'], ['Float32Array', 'f32'], ['Float64Array', 'f64'],
+  ['BigInt64Array', 'i64'], ['BigUint64Array', 'u64']]);
+// `typed<i64>`, `typed<u64>`: a BigInt64Array or BigUint64Array (a Rust `Vec<i64>`/`Vec<u64>`), whose
+// elements are bigints. They are made, indexed, iterated and copied; the methods of the
+// numeric typed arrays (all gated by `numericTyped`) fail at conversion for them.
+const bigTyped = type => ['i64', 'u64'].includes(typedOf(type));
 const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
 // An owned typed array with numeric elements (not a DataView's bytes).
 const numericTyped = type => ['u8', 'u8c', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].includes(typedOf(type));
@@ -1972,7 +1977,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const kind = typedOf(type);
     if (!kind) return undefined;
     const length = { kind: 'arraylength', input: ir };
-    const size = { u8: 1, u8c: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8 }[kind];
+    const size = { u8: 1, u8c: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8, i64: 8, u64: 8 }[kind];
     return size === 1 ? length : { kind: 'binary', op: '*', left: length, right: numberIr('f64', String(size)) };
   }
 
@@ -5410,6 +5415,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (index.type === 'f64' && numericTyped(input.type)) {
         return { type: 'optionalnumber', ir: { kind: 'typedat', input: input.ir, index: index.ir, float: floatTyped(input.type) } };
       }
+      if (index.type === 'f64' && bigTyped(input.type)) {
+        // A bigint element (its elements are never integer reads of a range: `float`).
+        return { type: optionalOf('bigint'), ir: { kind: 'typedat', input: input.ir, index: index.ir, float: true } };
+      }
       const members = unionOf(input.type);
       if (index.type === 'f64' && members?.every(member => member === 'host<buffer>' || numericSequence(member))) {
         const read = ({ type: member, ir: array }) => {
@@ -5949,7 +5958,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (input.type === 'bytes' || input.type === 'text') {
         return { type: 'f64', ir: { kind: input.type === 'bytes' ? 'bytelength' : 'textlength', input: input.ir } };
       }
-      if (elementOf(input.type) || numericTyped(input.type)) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
+      if (elementOf(input.type) || numericTyped(input.type) || bigTyped(input.type)) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
       if (unionOf(input.type)?.every(member => member === 'text' || member === 'host<buffer>'
           || elementOf(member) || numericTyped(member))) {
         return { type: 'f64', ir: { kind: 'union', op: 'length', value: input.ir, type: 'f64' } };
@@ -8586,6 +8595,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (TYPED_ARRAYS.has(target.expression.text)) {
         const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
+        if (bigTyped(type)) fail(node, `${target.expression.text}.of is unsupported (use new ${target.expression.text}([...]))`);
         const source = arrayElements(node.arguments, arrayOf('f64'), locals);
         return { type, ir: { kind: 'typednew', type, source } };
       }
@@ -8594,6 +8604,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && target.name.text === 'from') {
       // TypedArray.from exhausts an iterable before calling the mapper.
       const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
+      if (bigTyped(type)) fail(node, `${target.expression.text}.from is unsupported (use new ${target.expression.text}([...]))`);
       if (node.arguments.length < 1 || node.arguments.length > 2 || node.arguments.some(ts.isSpreadElement)) {
         fail(node, `${target.expression.text}.from takes a source and an optional mapping function (no thisArg)`);
       }
@@ -11086,14 +11097,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // The receiver is read (a shared handle's collection under its lock, or a copy).
     const readType = unshared(receiverType);
-    if (name === 'slice' && node.arguments.length <= 2 && (readType === 'bytes' || numericTyped(readType))) {
+    if (name === 'slice' && node.arguments.length <= 2 && (readType === 'bytes' || numericTyped(readType) || bigTyped(readType))) {
       // A copy: a borrowed Uint8Array's window copied out, or an owned typed array's slice.
       const input = expression(target.expression, locals);
       const bounds = expectTypes(args(), ['f64', 'f64']);
       if (input.type === 'bytes') {
         return { type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', source: { kind: 'bytesubarray', input: input.ir, args: bounds } } };
       }
-      if (numericTyped(input.type)) {
+      if (numericTyped(input.type) || bigTyped(input.type)) {
         const ir = { kind: 'arrayslice', input: input.ir, start: bounds[0] ?? { kind: 'literal', type: 'f64', value: '0' } };
         if (bounds[1]) ir.end = bounds[1];
         return { type: input.type, ir };
@@ -13609,6 +13620,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function newTyped(node, locals) {
     const type = `typed<${TYPED_ARRAYS.get(node.expression.text)}>`;
     const args = node.arguments ?? [];
+    if (bigTyped(type)) {
+      // A length, an array of bigints or a typed array of the same kind (copied).
+      if (args.length > 1) fail(node, 'typed arrays over a shared buffer (offset and length arguments) are unsupported');
+      if (!args.length) return { type, ir: { kind: 'typednew', type, length: { kind: 'literal', type: 'f64', value: '0' } } };
+      if (ts.isSpreadElement(args[0])) fail(args[0], 'spread arguments are unsupported');
+      if (checker.getTypeAtLocation(args[0]).flags & ts.TypeFlags.NumberLike) {
+        const length = expression(args[0], locals);
+        if (length.type !== 'f64') fail(args[0], 'a typed array length must be a number');
+        return { type, ir: { kind: 'typednew', type, length: length.ir } };
+      }
+      const source = readShared(expression(args[0], locals), args[0]);
+      if (source.type !== arrayOf('bigint') && source.type !== type) {
+        fail(args[0], `a ${node.expression.text} is built from a length, an array of bigints or another ${node.expression.text}`);
+      }
+      return { type, ir: { kind: 'typednew', type, source: source.ir } };
+    }
     if (args.length === 3 && (type === 'typed<u8>' || type === 'typed<u32>')) {
       const props = ['buffer', 'byteOffset', 'byteLength'];
       const receivers = args.slice(0, type === 'typed<u8>' ? 3 : 2).map((arg, i) => {
@@ -15240,13 +15267,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const kind = shareableKind(valueType(typeAt(receiver)));
       if (kind) failShared(receiver, kind, 'an element write through a narrowed union needs shared storage');
     }
-    if (!local || !(elementOf(local.type) || numericTyped(local.type))) return undefined;
+    if (!local || !(elementOf(local.type) || numericTyped(local.type) || bigTyped(local.type))) return undefined;
+    if (bigTyped(local.type) && op !== '=') fail(left, 'compound assignment of a BigInt64Array or BigUint64Array element is unsupported');
     changeableLocal(left.expression, 'element write', locals);
     if (tupleOf(local.type)) fail(left, 'tuples cannot change');
     const index = expression(left.argumentExpression, locals);
     if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');
-    const typed = numericTyped(local.type);
-    const element = typed ? 'f64' : elementOf(local.type);
+    const typed = numericTyped(local.type) || bigTyped(local.type);
+    const element = bigTyped(local.type) ? 'bigint' : typed ? 'f64' : elementOf(local.type);
     if (op !== '=' && element !== 'f64') fail(left, 'compound element assignment requires numbers');
     if (!typed && insideCaughtBlock(left)) {
       // An index that is neither inside the array nor at its end panics, which a catch clause
@@ -16162,7 +16190,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A string iterates its code points, each a string (computed once: strings are values).
       if (input.type === 'text') input = { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: input.ir, args: [] } };
       input = numericUnionElements(input) ?? input;
-      const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : elementOf(input.type);
+      const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : bigTyped(input.type) ? 'bigint' : elementOf(input.type);
       if (!element) fail(node.expression, 'for...of requires an array, a typed array or a string');
       const iterated = ts.isIdentifier(iteratedNode) && checker.getSymbolAtLocation(iteratedNode);
       if (arrayMethod === 'entries' || arrayMethod === 'keys') {

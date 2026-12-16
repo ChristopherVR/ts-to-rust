@@ -5094,6 +5094,8 @@ impl Emitter<'_> {
                                 | Typed::U16
                                 | Typed::I32
                                 | Typed::U32
+                                | Typed::I64
+                                | Typed::U64
                                 | Typed::F16
                                 | Typed::F32
                                 | Typed::F64
@@ -5330,6 +5332,8 @@ impl Emitter<'_> {
                         | Typed::U16
                         | Typed::I32
                         | Typed::U32
+                        | Typed::I64
+                        | Typed::U64
                 )
             )
         {

@@ -2573,13 +2573,14 @@ impl<'m> Emitter<'m> {
                         .is_some_and(|kind| kind != crate::types::Typed::View) =>
                     {
                         (
-                            Scalar::F64,
+                            typed_element(ty),
                             format!(
                                 "{}.iter().copied(){}",
                                 self.array_view(input, scope)?,
                                 number_map(ty)
                             ),
-                            false,
+                            // A bigint element is made for the step: the body owns it.
+                            ty.typed().is_some_and(crate::types::Typed::is_bigint),
                         )
                     }
                     ty if !*mutable
@@ -2761,7 +2762,7 @@ impl<'m> Emitter<'m> {
                 if typed != kind.is_some() || kind == Some(crate::types::Typed::View) {
                     return invalid(format!("{what} does not match {ty}"));
                 }
-                let element = ty.element().unwrap_or(Scalar::F64);
+                let element = ty.element().unwrap_or_else(|| typed_element(ty));
                 if op.binary().is_some() && element != Scalar::F64 {
                     return invalid("compound element assignment requires numbers");
                 }
@@ -6188,6 +6189,11 @@ impl<'m> Emitter<'m> {
             // NaN and -0 kept), which `as f32` does; a Float64Array stores it as it is.
             crate::types::Typed::F32 => return format!("({value}) as f32"),
             crate::types::Typed::F64 => return value.to_owned(),
+            // A bigint stored in a BigInt64Array or BigUint64Array keeps its low 64 bits.
+            crate::types::Typed::U64 => return format!("self::__tsr_bigint::to_u64(&{value})"),
+            crate::types::Typed::I64 => {
+                return format!("self::__tsr_bigint::to_u64(&{value}) as i64");
+            }
         };
         self.require_helpers(&[fragment]);
         format!("self::{}::{method}({value})", self.typed_module())
@@ -8779,7 +8785,10 @@ impl<'m> Emitter<'m> {
                     return invalid("typed array construction requires a typed array type");
                 };
                 if fill.is_some()
-                    && (length.is_none() || *buffer || kind == crate::types::Typed::View)
+                    && (length.is_none()
+                        || *buffer
+                        || kind == crate::types::Typed::View
+                        || kind.is_bigint())
                 {
                     return invalid("fill of a new typed array requires a length");
                 }
@@ -8850,8 +8859,25 @@ impl<'m> Emitter<'m> {
                             || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8)
                             || (source_ty == Scalar::NumberArray
                                 && kind == crate::types::Typed::F64);
+                        let bigint_source = source_ty
+                            == Scalar::array(Scalar::bigint()).expect("an array of bigints");
                         let rust = if same {
                             format!("{view}.to_vec()")
+                        } else if kind.is_bigint() || bigint_source {
+                            // Bigints convert only into a BigInt64Array or BigUint64Array (as
+                            // their low 64 bits), and only bigints do.
+                            if !(kind.is_bigint() && bigint_source) {
+                                return invalid(format!("a {ty} cannot be built from {source_ty}"));
+                            }
+                            // The low 64 bits of each (borrowed) bigint.
+                            let convert = if kind == crate::types::Typed::I64 {
+                                "|value| self::__tsr_bigint::to_u64(value) as i64"
+                            } else {
+                                "self::__tsr_bigint::to_u64"
+                            };
+                            format!(
+                                "{view}.iter().map({convert}).collect::<::std::vec::Vec<{element}>>()"
+                            )
                         } else if source_ty == Scalar::NumberArray {
                             let convert = self.typed_conversion(kind, "value");
                             format!(
@@ -8889,7 +8915,7 @@ impl<'m> Emitter<'m> {
                 let module = self.array_module().to_owned();
                 let widen = number_map(ty);
                 (
-                    Scalar::OptionalNumber,
+                    typed_read(ty),
                     self.load_at(target, index, &module, "at", widen, scope)?,
                 )
             }
@@ -8909,7 +8935,7 @@ impl<'m> Emitter<'m> {
                 let module = self.array_module();
                 let widen = number_map(ty);
                 (
-                    Scalar::OptionalNumber,
+                    typed_read(ty),
                     format!("self::{module}::at({input}, {index}){widen}"),
                 )
             }
@@ -11457,10 +11483,32 @@ __TSR_DATA_DISPLAY__
 /// The conversion that widens an element of the typed array type `ty` to a number in an
 /// iterator or `Option` map: none for a Float64Array, whose elements are numbers already.
 fn number_map(ty: Scalar) -> &'static str {
-    if ty.typed() == Some(crate::types::Typed::F64) {
-        ""
+    match ty.typed() {
+        Some(crate::types::Typed::F64) => "",
+        // The elements of a BigInt64Array or BigUint64Array are bigints.
+        Some(crate::types::Typed::I64) => ".map(self::__tsr_bigint::BigInt::from_i64)",
+        Some(crate::types::Typed::U64) => ".map(self::__tsr_bigint::BigInt::from_u64)",
+        _ => ".map(::core::primitive::f64::from)",
+    }
+}
+
+/// An element read of a typed array type: a number or `undefined`, or for a BigInt64Array or
+/// BigUint64Array a bigint or `undefined`.
+fn typed_read(ty: Scalar) -> Scalar {
+    if ty.typed().is_some_and(crate::types::Typed::is_bigint) {
+        Scalar::optional(Scalar::bigint()).expect("an optional bigint")
     } else {
-        ".map(::core::primitive::f64::from)"
+        Scalar::OptionalNumber
+    }
+}
+
+/// The element type of a typed array type: a number, or for a BigInt64Array or
+/// BigUint64Array a bigint.
+fn typed_element(ty: Scalar) -> Scalar {
+    if ty.typed().is_some_and(crate::types::Typed::is_bigint) {
+        Scalar::bigint()
+    } else {
+        Scalar::F64
     }
 }
 

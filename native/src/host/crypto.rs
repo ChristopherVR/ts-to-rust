@@ -78,6 +78,20 @@ pub mod __tsr_host_crypto {
         }
     }
 
+    impl RandomElement for u64 {
+        const SIZE: usize = 8;
+        fn from_bytes(bytes: &[u8]) -> Self {
+            Self::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"))
+        }
+    }
+
+    impl RandomElement for i64 {
+        const SIZE: usize = 8;
+        fn from_bytes(bytes: &[u8]) -> Self {
+            Self::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"))
+        }
+    }
+
     /// Random bytes from the operating system, or on `wasm32` from the JavaScript host's
     /// `crypto.getRandomValues` (Node.js's, a browser's or a worker's).
     fn random_bytes(bytes: &mut [u8]) {
