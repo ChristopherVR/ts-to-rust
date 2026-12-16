@@ -658,6 +658,7 @@ impl Emitter<'_> {
         }
         let mut arms = Vec::new();
         let mut objects = Vec::new();
+        let mut instances = Vec::new();
         if nullable {
             arms.push("Some(self::__tsr_error::Primitive::Null) => Some(None)".to_owned());
         }
@@ -681,13 +682,19 @@ impl Emitter<'_> {
                     let mut object = format!(
                         "__tsr_reason.value.as_deref().and_then(|v| v.downcast_ref::<{member}>()).cloned()"
                     );
+                    // A class not extending Error: the object an instance reason holds.
+                    let mut instance =
+                        format!("__tsr_reason.instance_object::<{member}>().cloned()");
                     if let Some(variant) = ty.union_variant(member) {
                         object.push_str(&format!(".map(<{ty}>::{variant})"));
+                        instance.push_str(&format!(".map(<{ty}>::{variant})"));
                     }
                     if nullable {
                         object.push_str(".map(Some)");
+                        instance.push_str(".map(Some)");
                     }
                     objects.push(object);
+                    instances.push(instance);
                     continue;
                 }
                 _ => continue,
@@ -702,6 +709,14 @@ impl Emitter<'_> {
             .reduce(|left, right| format!("{left}.or_else(|| {right})"))
         {
             arms.push(format!("None => {object}"));
+        }
+        if let Some(instance) = instances
+            .into_iter()
+            .reduce(|left, right| format!("{left}.or_else(|| {right})"))
+        {
+            arms.push(format!(
+                "Some(self::__tsr_error::Primitive::Object(_)) => {instance}"
+            ));
         }
         if arms.is_empty() {
             return undefined(sent);

@@ -485,12 +485,10 @@ export function createPromiseLowering(ctx) {
       const value = ctx.dataReason(bare, locals);
       return primitiveReason(value.type, value.ir);
     }
+    if (ctx.fnOf(type) || ctx.funcOf(type)) return ctx.functionReason(bare, locals, operation);
     if (type?.startsWith('class<')) {
       const value = ctx.expression(bare, locals);
-      if (!ctx.errorRoot() || value.type !== `class<${ctx.errorRoot().name}>`) {
-        fail(node, operation === 'throw' ? 'only objects of classes extending Error can be thrown'
-          : 'only objects of classes extending Error can be rejection reasons');
-      }
+      if (!ctx.errorRoot() || value.type !== `class<${ctx.errorRoot().name}>`) return ctx.instanceReason(node, value, operation);
       return { kind: 'errorobject', value: value.ir };
     }
     const subject = operation === 'throw' ? 'a thrown value' : 'a rejection reason';

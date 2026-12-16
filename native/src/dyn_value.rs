@@ -409,7 +409,7 @@ pub mod __tsr_dyn {
             Some(Primitive::Boolean(b)) => Value::Bool(*b),
             Some(Primitive::Number(n)) => Value::Number(*n),
             Some(Primitive::String) => Value::Text(reason.message.clone()),
-            Some(Primitive::BigInt | Primitive::Symbol(_)) | None => Value::Reason(Arc::new(reason.clone())),
+            Some(Primitive::BigInt | Primitive::Symbol(_) | Primitive::Object(_) | Primitive::Function(_)) | None => Value::Reason(Arc::new(reason.clone())),
         }
     }
 
@@ -600,6 +600,7 @@ pub mod __tsr_dyn {
                 Self::Reason(reason) => match reason.reason() {
                     Some(super::__tsr_error::Primitive::BigInt) => "bigint",
                     Some(super::__tsr_error::Primitive::Symbol(_)) => "symbol",
+                    Some(super::__tsr_error::Primitive::Function(_)) => "function",
                     _ => "object",
                 },
             }

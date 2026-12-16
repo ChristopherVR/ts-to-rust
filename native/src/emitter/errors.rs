@@ -954,14 +954,25 @@ impl Emitter<'_> {
             } => {
                 let caught = self.caught_binding(name, scope)?;
                 let test = match (class, builtin) {
-                    (Some(class), None) => match self.error_root() {
-                        Some(root) => format!(
-                            "{}.is_some_and(|object| object.with({}))",
-                            Self::caught_object(caught, &root),
+                    (Some(class), None) => {
+                        let Some(info) = self.classes.get(class.as_str()) else {
+                            return invalid(format!("unknown class {class}"));
+                        };
+                        let root = info.root.clone();
+                        let error = self
+                            .classes
+                            .get(root.as_str())
+                            .is_some_and(|root| root.error);
+                        let object = if error {
+                            Self::caught_object(caught, &root)
+                        } else {
+                            format!("{caught}.instance_object::<{root}>()")
+                        };
+                        format!(
+                            "{object}.is_some_and(|object| object.with({}))",
                             self.instance_test(&root, class)?
-                        ),
-                        None => return invalid(format!("{class} does not extend Error")),
-                    },
+                        )
+                    }
                     (None, Some(builtin)) if builtin == "DOMException" => {
                         format!("{caught}.is_dom_exception()")
                     }
@@ -987,16 +998,18 @@ impl Emitter<'_> {
             }
             Expr::CaughtObject { name, ty } => {
                 let caught = self.caught_binding(name, scope)?;
-                let root = self.error_root();
-                if ty.class_name() != root {
-                    return invalid("a caught object must be of a class extending Error");
-                }
-                let root = root.unwrap_or_default();
+                let Some(root) = ty.class_name() else {
+                    return invalid("a caught object must be a class instance");
+                };
+                let object = match self.classes.get(root.as_str()) {
+                    Some(info) if info.error => Self::caught_object(caught, &root),
+                    Some(_) => format!("{caught}.instance_object::<{root}>()"),
+                    None => return invalid(format!("unknown class {root}")),
+                };
                 Ok((
                     *ty,
                     format!(
-                        "{}.cloned().expect(\"the caught error is an instance of the narrowed class\")",
-                        Self::caught_object(caught, &root)
+                        "{object}.cloned().expect(\"the caught error is an instance of the narrowed class\")"
                     ),
                 ))
             }

@@ -40,6 +40,10 @@ Host APIs:
   default locale, compiled for `en-US` and stopping on another default.
   `Intl.DateTimeFormat(...).format(date)` formats as the locale methods do, bound to a `const`
   or written in one expression.
+- `throw` and promise rejections accept objects of classes that do not extend `Error`, and
+  functions. A catch clause narrows the object with `instanceof`, and the object keeps its
+  identity. Reads of caught values that are not narrowed fail at conversion when they could
+  differ from Node.js. See [Errors](https://christophervr.github.io/ts-to-rust/language/errors#class-instances-and-functions).
 
 ## 0.1.0
 

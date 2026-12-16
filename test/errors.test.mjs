@@ -158,7 +158,7 @@ export function conversion(): string {
 test('unsupported thrown values and error options fail closed', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['export function f(): number { throw () => 1; }', /thrown value must be/u],
+    ['export function f(): string { try { throw () => 1; } catch (e) { return String(e); } }', /converting a caught value to a string is unsupported/u],
     ['export function f(): number { const o = { cause: 1 }; throw new Error("a", o); }', /Error options must be an object literal/u],
   ]) {
     write('entry.ts', source);
