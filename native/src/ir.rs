@@ -1530,6 +1530,10 @@ pub(crate) enum Expr {
         callback: Box<Callback>,
         #[serde(default)]
         initial: Option<Box<Expr>>,
+        /// `input` is the array of a shared handle the callback may change: the length is
+        /// read once and each element when its turn comes, skipping indices past the end.
+        #[serde(default)]
+        live: bool,
     },
     /// `items.sort(compare?)` (or `items.reverse()` when `reverse`) of an array the
     /// expression owns: a stable sort, returning it.
@@ -2144,6 +2148,9 @@ pub(crate) enum Stmt {
     ForEach {
         input: Expr,
         callback: Callback,
+        /// As `ArrayCallback`'s `live`.
+        #[serde(default)]
+        live: bool,
     },
     Let {
         name: String,
@@ -2214,6 +2221,10 @@ pub(crate) enum Stmt {
         body: Vec<Stmt>,
         #[serde(default)]
         labels: Vec<String>,
+        /// `input` is the collection of a shared handle the body may change: each step reads
+        /// the next entry through a cursor under the lock, as JavaScript's iterator does.
+        #[serde(default)]
+        live: bool,
     },
     /// `for (const name of input)` over an array or byte view. The body cannot change `input`.
     ForOf {

@@ -895,3 +895,163 @@ export function labelled(): string {
 test('for...of over a shared array the loop changes reads it live', async t => {
   await compareStrings(t, LIVE, ['grows', 'shrinks', 'labelled']);
 });
+
+// A shared Map, Set or array that a loop or callback may change is read live, as JavaScript
+// reads it: Map and Set entries through a cursor (entries added are visited, deleted ones
+// skipped, `clear` restarts with the entries added next), array iterators and callback
+// methods at the current length and element (callback methods read the length once).
+const LIVE_COLLECTIONS = `
+function addTo(s: Set<number>, x: number): void { s.add(x); }
+export function mapLive(): string {
+  const m = new Map<string, number[]>([['a', [1]], ['b', [2]]]);
+  const alias = m;
+  const log: string[] = [];
+  for (const [k, v] of m) {
+    log.push(k + v.join());
+    if (k === 'a') { alias.set('c', [3]); alias.delete('b'); }
+  }
+  return log.join(',');
+}
+export function setLive(): string {
+  const s = new Set<number>([1, 2, 3]);
+  const t = s;
+  const log: number[] = [];
+  for (const x of s) { log.push(x); if (x < 3) addTo(t, x + 10); if (x === 1) t.delete(2); }
+  return log.join(',');
+}
+export function keysLive(): string {
+  const m = new Map<string, number>([['a', 1]]);
+  const n = m;
+  const log: string[] = [];
+  for (const k of m.keys()) { log.push(k); if (log.length < 4) n.set(k + 'x', 1); }
+  return log.join(',');
+}
+export function arrEntries(): string {
+  const a = [1, 2];
+  const b = a;
+  const log: string[] = [];
+  for (const [i, x] of a.entries()) { log.push(i + ':' + x); if (i < 2) b.push(x * 10); }
+  return log.join(',');
+}
+export function arrFE(): string {
+  const a = [1, 2, 3];
+  const b = a;
+  const log: string[] = [];
+  a.forEach((x, i) => { log.push(i + ':' + x); if (i === 0) { b.push(9); b[2] = 7; } });
+  return log.join(',') + ' ' + a.join();
+}
+function grow(m: Map<number, string>, k: number): void { m.set(k, 'n' + k); }
+export function clears(): string {
+  const m = new Map<number, string>([[1, 'a'], [2, 'b'], [3, 'c']]);
+  const alias = m;
+  const log: string[] = [];
+  for (const [k, v] of m) {
+    log.push(k + v);
+    if (k === 2) { alias.clear(); grow(alias, 10); grow(alias, 11); }
+    if (k === 10) alias.set(11, 'changed');
+  }
+  return log.join(',') + ' ' + [...m.keys()].join(',');
+}
+export function compacts(): string {
+  const m = new Map<number, number>();
+  for (let i = 0; i < 40; i++) m.set(i, i * 2);
+  const alias = m;
+  const log: number[] = [];
+  for (const [k, v] of m) {
+    if (k === 0) for (let i = 1; i < 35; i++) alias.delete(i);
+    if (k === 36) { alias.delete(37); alias.set(1, 100); }
+    log.push(k + v);
+  }
+  let early = 0;
+  for (const k of m.keys()) { early += k; alias.delete(k); if (early > 30) break; }
+  for (let i = 0; i < 20; i++) alias.delete(200 + i);
+  const parts: string[] = [];
+  for (const [a, b] of m) parts.push(a + ':' + b);
+  return log.join(',') + ' ' + early + ' ' + m.size + ' ' + parts.join(',');
+}
+export function nested(): string {
+  const s = new Set<string>(['x', 'y']);
+  const t = s;
+  const log: string[] = [];
+  outer: for (const a of s) {
+    for (const b of t.values()) {
+      if (b.length > 3) continue outer;
+      log.push(a + b);
+      if (log.length < 6) t.add(b + a);
+      if (log.length > 12) break outer;
+    }
+  }
+  return log.join(',') + ' ' + s.size;
+}
+export function reduces(): string {
+  const a = [1, 2, 3, 4];
+  const b = a;
+  const total = a.reduce((acc, x, i) => { if (i === 0) { b.pop(); b.push(10, 20); } return acc + x; }, 0);
+  const kept = a.filter((x) => { if (x === 2) b.splice(0, 1); return x > 1; });
+  const some = a.some((x) => { b.push(x); return x > 100; });
+  const right = a.reduceRight((acc, x) => { if (b.length > 3) b.shift(); return acc + ',' + x; }, '');
+  const flat = a.flatMap((x) => { if (x === 2) b.length = 1; return [x, x]; });
+  return [String(total), kept.join(), String(some), right, flat.join(), a.join()].join(" ");
+}
+export function stringsLive(): string {
+  const a = ['p', 'q'];
+  const b = a;
+  const out: string[] = [];
+  a.forEach((x) => { out.push(x); if (x.length < 3) b.push(x + x); });
+  for (const [i, x] of a.entries()) { out.push(i + x); if (i === 0) b.splice(1, 2); }
+  for (const i of a.keys()) { out.push(String(i)); if (i === 0) b.pop(); }
+  return out.join(',') + ' ' + a.join();
+}
+export function mapEach(): string {
+  const m = new Map<string, number>([['a', 1], ['b', 2]]);
+  const alias = m;
+  const log: string[] = [];
+  m.forEach((v, k) => {
+    if (k === 'b') return;
+    log.push(k + v);
+    if (k.length < 3) alias.set(k + k, v + 1);
+    alias.delete('b');
+  });
+  return log.join(',') + ' ' + m.size;
+}
+export function setEach(): string {
+  const s = new Set<number>([1, 2]);
+  const t = s;
+  const log: string[] = [];
+  s.forEach((v, k) => { log.push(v + '/' + k); if (v < 5) t.add(v * 3); });
+  s.forEach((v) => { if (v === 3) t.clear(); log.push(String(v)); });
+  return log.join(',') + ' ' + s.size;
+}
+const REG = new Map<string, number[]>();
+function other(): Map<string, number[]> { return REG; }
+export function moduleLive(): string {
+  REG.set('a', [1]);
+  const log: string[] = [];
+  for (const [k, v] of REG) { log.push(k + v.length); if (k.length < 3) other().set(k + 'z', [2, 3]); }
+  return log.join(',');
+}
+class Bag { items: number[] = [1, 2]; }
+export function fieldLive(): string {
+  const b = new Bag();
+  const alias = b.items;
+  const out: number[] = [];
+  for (const x of b.items) { out.push(x); if (x < 3) alias.push(x + 2); }
+  b.items.forEach((x) => { if (x === 1) alias.push(9); out.push(x); });
+  return out.join(',');
+}
+`;
+
+test('shared Maps, Sets and arrays a loop or callback changes are read live', async t => {
+  await compareStrings(t, LIVE_COLLECTIONS, ['mapLive', 'setLive', 'keysLive', 'arrEntries', 'arrFE', 'clears', 'compacts', 'nested', 'reduces', 'stringsLive', 'mapEach', 'setEach', 'moduleLive', 'fieldLive']);
+});
+
+test('callback methods that cannot read a changing shared array live fail closed', async t => {
+  await rejects(t, [
+    ['map', 'export function f(): string { const a = [1, 2]; const b = a; return a.map((x) => { b.pop(); return x; }).join(); }',
+      /map of a shared array its callback may change cannot read it live/u],
+    ['find', 'export function f(): string { const a = [1, 2]; const b = a; return String(a.find((x) => { b.pop(); return x > 5; })); }',
+      /find of a shared array its callback may change cannot read it live/u],
+    ['whole Map entries', 'export function f(): string { const m = new Map<string, number>([["a", 1]]); const n = m; const log: string[] = []; for (const e of m) { log.push(e[0]); n.set(e[0] + "x", 1); } return log.join(); }',
+      /this form cannot read it live/u],
+  ]);
+});

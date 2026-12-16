@@ -838,6 +838,7 @@ impl<'m> Emitter<'m> {
                 );
             }
         }
+        let uncaught_conflict = emitter.uses_global_name("__tsr_uncaught");
         let dict_helper = emitter.dict_helper;
         let enabled = emitter.helper_fragments.into_inner();
         if dict_helper {
@@ -897,6 +898,14 @@ impl<'m> Emitter<'m> {
             }
         }
         let mut output = emitter.output.into_inner();
+        // Built-in errors no `catch` can observe end the program as uncaught errors.
+        if output.contains("__tsr_uncaught::") {
+            if uncaught_conflict {
+                return invalid("module binding conflicts with the uncaught error helper");
+            }
+            output.push('\n');
+            output.push_str(include_str!("uncaught.rs"));
+        }
         // The JavaScript host of a `wasm32` build (clock, console, timers), for the runtimes
         // that use it; empty on other targets.
         let mut crates = host_crates;
@@ -2379,14 +2388,37 @@ impl<'m> Emitter<'m> {
                 let rust = self.expression(value, scope)?.rust;
                 self.line(depth, &format!("{rust};"));
             }
-            Stmt::ForEach { input, callback }
-                if {
-                    let ty = self.expression_type(input, scope)?;
-                    ty.map_key().is_some()
-                        || ty == Scalar::host(crate::types::Host::UrlSearchParams)
-                        || ty == Scalar::host(crate::types::Host::Headers)
-                        || ty == Scalar::host(crate::types::Host::FormData)
-                } =>
+            Stmt::ForEach {
+                input,
+                callback,
+                live: true,
+            } if self.expression_type(input, scope)?.map_key().is_some() => {
+                if callback.accumulator.is_some() {
+                    return invalid("forEach takes no accumulator");
+                }
+                let label = self.loop_labels.get();
+                self.loop_labels.set(label + 1);
+                self.live_map_loop(
+                    input,
+                    callback.index.as_ref(),
+                    callback.element.as_ref(),
+                    &callback.body,
+                    scope,
+                    callback.result,
+                    depth,
+                    &[],
+                    Some(label),
+                )?;
+            }
+            Stmt::ForEach {
+                input, callback, ..
+            } if {
+                let ty = self.expression_type(input, scope)?;
+                ty.map_key().is_some()
+                    || ty == Scalar::host(crate::types::Host::UrlSearchParams)
+                    || ty == Scalar::host(crate::types::Host::Headers)
+                    || ty == Scalar::host(crate::types::Host::FormData)
+            } =>
             {
                 if callback.accumulator.is_some() {
                     return invalid("forEach takes no accumulator");
@@ -2405,7 +2437,11 @@ impl<'m> Emitter<'m> {
                     &[],
                 )?;
             }
-            Stmt::ForEach { input, callback } => {
+            Stmt::ForEach {
+                input,
+                callback,
+                live,
+            } => {
                 let label = self.loop_labels.get();
                 self.loop_labels.set(label + 1);
                 let (receiver, each) = self.callback_loop(
@@ -2416,6 +2452,7 @@ impl<'m> Emitter<'m> {
                     depth,
                     label,
                     true,
+                    *live,
                     |_, _| String::new(),
                 )?;
                 if !receiver.is_empty() {
@@ -2686,6 +2723,25 @@ impl<'m> Emitter<'m> {
                 input,
                 body,
                 labels,
+                live: true,
+            } => self.live_map_loop(
+                input,
+                key.as_ref(),
+                value.as_ref(),
+                body,
+                scope,
+                result,
+                depth,
+                labels,
+                None,
+            )?,
+            Stmt::ForOfMap {
+                key,
+                value,
+                input,
+                body,
+                labels,
+                live: false,
             } => self.map_loop(
                 input,
                 key.as_ref(),
@@ -3290,6 +3346,129 @@ impl<'m> Emitter<'m> {
         outcome
     }
 
+    /// `for...of` over a shared `Map` or `Set` the body may change, or its `forEach` with a
+    /// callback that may change it (`callback` is the callback's label): each step reads the
+    /// next entry through a cursor, copied out under the lock, as JavaScript's iterator does
+    /// (entries added during the loop are visited, deleted ones skipped).
+    #[allow(clippy::too_many_arguments)]
+    fn live_map_loop(
+        &self,
+        input: &Expr,
+        key: Option<&String>,
+        value: Option<&String>,
+        body: &[Stmt],
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        labels: &[String],
+        callback: Option<usize>,
+    ) -> Result<()> {
+        let Expr::Load { target } = input else {
+            return invalid("a live Map or Set loop reads the collection of a shared handle");
+        };
+        let ty = self.expression_type(input, scope)?;
+        let Some(key_ty) = ty.map_key() else {
+            return invalid("expected a Map or Set to iterate");
+        };
+        let value_ty = if ty.is_set() { None } else { ty.map_value() };
+        if value.is_some() && value_ty.is_none() && callback.is_none() {
+            return invalid("a Set has no separate values");
+        }
+        let (prelude, handle, field) = self.live_source(target, scope)?;
+        let live = self.fresh_local_name("__tsr_live", scope);
+        let cursor = self.fresh_local_name("__tsr_cursor", scope);
+        for line in &prelude {
+            self.line(depth, line);
+        }
+        self.line(depth, &format!("let {live} = {handle};"));
+        self.line(
+            depth,
+            &format!("let mut {cursor} = {live}.with_mut(|o| o.mut_{field}().cursor());"),
+        );
+        let used = crate::effects::used_names(body);
+        scope.enter();
+        let outcome = (|| {
+            let mut pattern = |name: Option<&String>, ty: Scalar| -> Result<String> {
+                let Some(name) = name.filter(|name| used.contains(name.as_str())) else {
+                    return Ok("_".to_owned());
+                };
+                self.bind_local(
+                    scope,
+                    name,
+                    Local {
+                        ty,
+                        mutable: false,
+                        borrowed: false,
+                    },
+                )?;
+                Ok(self.emitted_name(name, scope).to_owned())
+            };
+            let mut copy = None;
+            let bound = match value_ty {
+                // `set.forEach((value, key) => ..)` passes the value twice.
+                None if callback.is_some() => {
+                    let element = pattern(value, key_ty)?;
+                    let again = pattern(key, key_ty)?;
+                    match (element.as_str(), again.as_str()) {
+                        (_, "_") => element,
+                        ("_", _) => again,
+                        _ => {
+                            let clone = if key_ty.is_owned() { ".clone()" } else { "" };
+                            copy = Some(format!("let {again} = {element}{clone};"));
+                            element
+                        }
+                    }
+                }
+                None => pattern(key, key_ty)?,
+                Some(value_ty) => {
+                    let key = pattern(key, key_ty)?;
+                    let value = pattern(value, value_ty)?;
+                    format!("({key}, {value})")
+                }
+            };
+            let start = self.output.borrow().len();
+            self.line(
+                depth,
+                &format!(
+                    "while let ::core::option::Option::Some({bound}) = {live}.with(|o| o.ref_{field}().next_live(&mut {cursor})) {{"
+                ),
+            );
+            if let Some(copy) = &copy {
+                self.line(depth + 1, copy);
+            }
+            match callback {
+                None => self.loop_body(start, depth, Loop::Plain, labels, || {
+                    self.statements(body, scope, result, depth + 1, Loop::Plain)
+                })?,
+                Some(label) => {
+                    let saved = self.output.replace(String::new());
+                    self.callbacks
+                        .borrow_mut()
+                        .push(CallbackFrame { label, void: true });
+                    let outcome = self.callback_frame(|| {
+                        self.statements(body, scope, result, depth + 2, Loop::Outside)
+                    });
+                    self.callbacks.borrow_mut().pop();
+                    let text = self.output.replace(saved);
+                    outcome?;
+                    if text.contains(&format!("'__tsr_cb_{label}")) {
+                        self.line(depth + 1, &format!("'__tsr_cb_{label}: {{"));
+                        self.output.borrow_mut().push_str(&text);
+                        self.line(depth + 1, "}");
+                    } else {
+                        for line in text.lines() {
+                            self.line(0, line.strip_prefix("    ").unwrap_or(line));
+                        }
+                    }
+                }
+            }
+            self.line(depth, "}");
+            Ok(())
+        })();
+        scope.exit();
+        outcome
+    }
+
     /// A key for a lookup: a borrowed slice of a string's code units, or a reference to a
     /// number or boolean.
     fn map_query(&self, key_ty: Scalar, key: &Expr, scope: &Scopes) -> Result<String> {
@@ -3334,6 +3513,7 @@ impl<'m> Emitter<'m> {
         input: &Expr,
         callback: &Callback,
         initial: Option<&Expr>,
+        live: bool,
         scope: &Scopes,
     ) -> Result<(Scalar, String)> {
         let op = &op;
@@ -3536,8 +3716,17 @@ impl<'m> Emitter<'m> {
         } else {
             format!("__tsr_out_{label}")
         };
-        let (receiver, body) =
-            self.callback_loop(input, Some(*op), callback, scope, 1, label, false, each)?;
+        let (receiver, body) = self.callback_loop(
+            input,
+            Some(*op),
+            callback,
+            scope,
+            1,
+            label,
+            false,
+            live,
+            each,
+        )?;
         let mut text = String::from("{\n");
         // Resolve the callback's array before evaluating a reducer's seed.
         if !receiver.is_empty() {
@@ -4854,6 +5043,7 @@ impl<'m> Emitter<'m> {
         depth: usize,
         label: usize,
         void: bool,
+        live_handle: bool,
         each: impl FnOnce(&str, &str) -> String,
     ) -> Result<(String, String)> {
         let ty = self.expression_type(input, scope)?;
@@ -4869,13 +5059,23 @@ impl<'m> Emitter<'m> {
         let used = crate::effects::used_names(&callback.body);
         let mut inner = scope.clone();
         inner.enter();
-        let live = matches!(
-            input,
-            Expr::Dyn {
-                op: DynOp::Snapshot,
-                ..
-            }
-        );
+        // A shared array the callback may change: its handle, evaluated once before the loop.
+        let live_source = if live_handle {
+            let Expr::Load { target } = input else {
+                return invalid("a live array callback reads the array of a shared handle");
+            };
+            Some(self.live_source(target, scope)?)
+        } else {
+            None
+        };
+        let live = live_handle
+            || matches!(
+                input,
+                Expr::Dyn {
+                    op: DynOp::Snapshot,
+                    ..
+                }
+            );
         let owner = if let Some(name) = &callback.other
             && used.contains(name.as_str())
         {
@@ -4901,7 +5101,11 @@ impl<'m> Emitter<'m> {
         } else {
             None
         };
-        let receiver = if let Some(name) = &owner
+        let receiver = if let Some((prelude, handle, _)) = &live_source {
+            let mut lines = prelude.clone();
+            lines.push(format!("let __tsr_live_{label} = {handle};"));
+            lines.join(" ")
+        } else if let Some(name) = &owner
             && is_fresh(input)
         {
             let source = self.expression(input, scope)?.rust;
@@ -4998,7 +5202,9 @@ impl<'m> Emitter<'m> {
         outcome?;
         let pad = "    ".repeat(depth + 1);
         let pad2 = "    ".repeat(depth + 2);
-        let (pattern, iterator) = if mapping {
+        let (pattern, iterator) = if live_source.is_some() {
+            (item.clone(), String::new())
+        } else if mapping {
             let source = self.expression(input, scope)?.rust;
             let step = format!("__tsr_step_{label}");
             let value = self.must_propagate(&step)?;
@@ -5099,6 +5305,27 @@ impl<'m> Emitter<'m> {
             };
             text = format!(
                 "let {live} = {array};\n{pad}for {position} in {range} {{\n{pad2}{read}\n{pad2}let {item} = &{slot};\n"
+            );
+        }
+        // The elements of a shared array the callback may change, read in place: the length
+        // once, then each element when its turn comes, skipping indices the array no longer
+        // has, as JavaScript's array methods do.
+        if let Some((_, _, field)) = &live_source {
+            let live = format!("__tsr_live_{label}");
+            let slot = format!("__tsr_slot_{label}");
+            let length = format!("__tsr_length_{label}");
+            let range = if reverse {
+                format!("(0..{length}).rev()")
+            } else {
+                format!("0..{length}")
+            };
+            let element_ref = if element.is_owned() {
+                format!("&{slot}")
+            } else {
+                slot.clone()
+            };
+            text = format!(
+                "let {length} = {live}.with(|o| o.ref_{field}().len());\n{pad}for {position} in {range} {{\n{pad2}let ::core::option::Option::Some({slot}) = {live}.with(|o| o.ref_{field}().get({position}).cloned()) else {{ continue; }};\n{pad2}let {item} = {element_ref};\n"
             );
         }
         for line in &prologue {
@@ -6452,7 +6679,7 @@ impl<'m> Emitter<'m> {
             self.must_propagate(&format!("{call}.map_err(|()| self::__tsr_error::Error::new(\"RangeError\", \"offset is out of bounds\".encode_utf16().collect()))"))
         } else {
             Ok(format!(
-                "{call}.expect(\"RangeError: offset is out of bounds\")"
+                "{call}.unwrap_or_else(|()| self::__tsr_uncaught::fail(format_args!(\"RangeError: offset is out of bounds\")))"
             ))
         }
     }
@@ -6471,7 +6698,7 @@ impl<'m> Emitter<'m> {
             self.must_propagate(&format!("{call}.map_err(|()| self::__tsr_error::Error::new(\"RangeError\", \"Invalid array length\".encode_utf16().collect()))"))
         } else {
             Ok(format!(
-                "{call}.expect(\"RangeError: Invalid array length\")"
+                "{call}.unwrap_or_else(|()| self::__tsr_uncaught::fail(format_args!(\"RangeError: Invalid array length\")))"
             ))
         }
     }
@@ -7176,7 +7403,9 @@ impl<'m> Emitter<'m> {
                 }
                 (
                     Scalar::Text,
-                    format!("self::{int}::{call}.expect(\"RangeError: {message}\")"),
+                    format!(
+                        "self::{int}::{call}.unwrap_or_else(|| self::__tsr_uncaught::fail(format_args!(\"RangeError: {message}\")))"
+                    ),
                 )
             }
             Expr::NumberTest { op, value } => {
@@ -8131,7 +8360,8 @@ impl<'m> Emitter<'m> {
                 input,
                 callback,
                 initial,
-            } => self.array_callback(*op, input, callback, initial.as_deref(), scope)?,
+                live,
+            } => self.array_callback(*op, input, callback, initial.as_deref(), *live, scope)?,
             Expr::ArraySort {
                 input,
                 callback,
@@ -9966,7 +10196,7 @@ impl<'m> Emitter<'m> {
                     }
                 } else if *points {
                     format!(
-                        "{call}.unwrap_or_else(|point| panic!(\"RangeError: Invalid code point {{point}}\"))"
+                        "{call}.unwrap_or_else(|point| self::__tsr_uncaught::fail(format_args!(\"RangeError: Invalid code point {{point}}\")))"
                     )
                 } else {
                     call
@@ -10157,7 +10387,7 @@ impl<'m> Emitter<'m> {
                     }})", self.int_module()))?
                 } else {
                     format!(
-                        "{call}.unwrap_or_else(|(offset, n)| if offset {{ panic!(\"RangeError: Start offset {{n}} is outside the bounds of the buffer\") }} else {{ panic!(\"RangeError: Invalid DataView length {{n}}\") }})"
+                        "{call}.unwrap_or_else(|(offset, n)| if offset {{ self::__tsr_uncaught::fail(format_args!(\"RangeError: Start offset {{n}} is outside the bounds of the buffer\")) }} else {{ self::__tsr_uncaught::fail(format_args!(\"RangeError: Invalid DataView length {{n}}\")) }})"
                     )
                 };
                 (Scalar::Bytes, rust)

@@ -36,9 +36,9 @@ These are known, documented differences. Each is either unobservable to a well-t
 | Area | Node.js | Compiled code | Details |
 |---|---|---|---|
 | Host globals | `process`, `window`, `crypto`, ... exist | `globalThis` holds the ECMAScript built-ins and the [host APIs](language/host-apis.md) (`process`, `crypto`, `fetch`, ...); feature detection for others (`window`, `document`) takes the fallback path | [Host feature detection](language/control-flow.md#host-feature-detection) |
-| Failed non-null assertion | Continues with `undefined` (or throws `TypeError` on a property read) | Panics | Rejected inside `try` with `catch`. [Non-null assertions](language/control-flow.md#non-null-assertions) |
+| Failed non-null assertion | Continues with `undefined` (or throws `TypeError` on a property read) | Panics; inside `try` with `catch`, a property read of it throws the same `TypeError` | Other uses rejected inside `try` with `catch`. [Non-null assertions](language/control-flow.md#non-null-assertions) |
 | Trusted field narrowing | A call may reset a narrowed field and the read continues with `undefined` | The read panics | [Classes](language/classes.md#narrowing-of-fields) |
-| Built-in RangeErrors | Throw | Panic, unless the program has a `try` statement or async code | [Errors](language/errors.md#built-in-rangeerrors) |
+| Built-in RangeErrors uncaught in a synchronous program | Print the throw site, the stack and the Node.js version; exit code 1 | Print the error's first line; exit code 1 | [Errors](language/errors.md#built-in-rangeerrors) |
 | `Math.random` | V8's xorshift128+ with a random seed | The same generator with its own random seed; sequences differ, as between Node runs | [Numbers](language/numbers.md#math) |
 | `**`, `Math.pow` | The C library's `pow` that Node.js was built with (statically linked on Windows) | The C library's `pow` the program is linked with; on Windows about 2 in 10,000 random operand pairs differ from Node.js in the last bit | [Exponentiation](language/numbers.md#exponentiation) |
 | Reference cycles through pending promise reactions or suspended generators | Collected by the GC | Leak until the reaction runs or the generator finishes (cycles through fields, arrays, records, dictionaries, `Map` values, function values and fulfilled promises are collected) | [Classes](language/classes.md#reference-cycles) |

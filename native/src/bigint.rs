@@ -32,7 +32,9 @@ pub mod __tsr_bigint {
     fn must<T>(result: Result<T, Failure>) -> T {
         match result {
             Ok(value) => value,
-            Err(failure) => ::core::panic!("{}: {}", failure.name, failure.message),
+            Err(failure) => {
+                super::__tsr_uncaught::fail(format_args!("{}: {}", failure.name, failure.message))
+            }
         }
     }
 

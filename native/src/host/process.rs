@@ -238,7 +238,9 @@ pub mod __tsr_host_process {
         if let Some(code) = code {
             match exit_code_of(code) {
                 Ok(code) => *stored() = Some(code),
-                Err(message) => ::std::panic!("RangeError [ERR_OUT_OF_RANGE]: {message}"),
+                Err(message) => super::__tsr_uncaught::fail(format_args!(
+                    "RangeError [ERR_OUT_OF_RANGE]: {message}"
+                )),
             }
         }
         // A `wasm32` program has no process to end: the instance stops.

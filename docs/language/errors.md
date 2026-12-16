@@ -85,7 +85,7 @@ Some reads of a caught value that is not narrowed fail at conversion once the pr
 
 ## Built-in RangeErrors
 
-A `RangeError` from a built-in operation (such as `repeat` with a negative count) panics, unless the program has a `try` statement or async code (an async function, a promise executor or a callback run from a job). In such a program, built-in RangeErrors are errors instead of panics, so a `catch`, a rejection handler (`.catch`, `.then(_, onRejected)`, `Promise.allSettled`) or the event loop's report of an uncaught error observes them as in Node:
+In a program without a `try` statement or async code, nothing can catch a `RangeError` from a built-in operation (such as `repeat` with a negative count). It ends the program as Node reports an uncaught error: its `name: message` line (`RangeError: Invalid count value: -1`) goes to standard error, ending with CRLF on Windows, and the process exits with code 1. Output written before it stays, and exported functions keep their infallible signatures. A test build (`cfg(test)`) or a `wasm32` instance panics with that line instead. A program with a `try` statement or async code (an async function, a promise executor or a callback run from a job) makes built-in RangeErrors errors, so a `catch`, a rejection handler (`.catch`, `.then(_, onRejected)`, `Promise.allSettled`) or the event loop's report of an uncaught error observes them as in Node:
 
 - `repeat` with a negative or infinite count or a result longer than JavaScript strings can be;
 - `padStart`/`padEnd` beyond that length (a literal count or length proved to be in range stays infallible);
@@ -102,7 +102,7 @@ Invalid code points in `String.fromCodePoint` and invalid lengths in `new Array(
 
 ## Panics versus errors
 
-A few JavaScript failures are panics in the compiled code: a failed non-null assertion (where JavaScript would have continued with `undefined`, or thrown a `TypeError`) and the built-in RangeErrors listed above in a module without a `try` statement. A non-null assertion, or an operation that panics on a RangeError, inside a `try` block with a `catch` clause fails at conversion, so a `catch` can never observe the difference. Other panics (for example an array write that would leave a hole) end the program, like an uncaught error.
+A failed non-null assertion is a panic in the compiled code, where JavaScript would have continued with `undefined`, or thrown a `TypeError`. Inside a `try` block with a `catch` clause, an assertion whose value is read at once by a property read (`x!.name`, `x!.f()`, `x!['key']`, `x![0]`) throws JavaScript's `TypeError` (`Cannot read properties of undefined (reading 'name')`). Other non-null assertions there fail at conversion, so a `catch` can never observe the difference. The built-in RangeErrors listed above end a program without a `try` statement as uncaught errors. Other panics (for example an array write that would leave a hole) end the program, like an uncaught error.
 
 ## Not supported
 
