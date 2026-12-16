@@ -23,7 +23,10 @@ pub mod __tsr_host_intl {
 
     impl Decimal {
         fn zero() -> Self {
-            Decimal { digits: Vec::new(), exponent: 0 }
+            Decimal {
+                digits: Vec::new(),
+                exponent: 0,
+            }
         }
 
         fn from_digits(mut digits: Vec<u8>, exponent: i32) -> Self {
@@ -51,7 +54,9 @@ pub mod __tsr_host_intl {
             }
             let fraction = (-self.exponent) as usize;
             fraction <= self.digits.len()
-                && self.digits[self.digits.len() - fraction..].iter().all(|d| *d == 0)
+                && self.digits[self.digits.len() - fraction..]
+                    .iter()
+                    .all(|d| *d == 0)
                 || self.is_zero()
         }
     }
@@ -63,15 +68,19 @@ pub mod __tsr_host_intl {
         }
         let text = ::std::format!("{:e}", x.abs());
         let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-        let digits: Vec<u8> = mantissa.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
+        let digits: Vec<u8> = mantissa
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|b| b - b'0')
+            .collect();
         let exponent: i32 = exponent.parse().unwrap_or(0);
         let count = digits.len() as i32;
         Decimal::from_digits(digits, exponent - (count - 1))
     }
 
     const POWERS: [f64; 22] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
-        1e19, 1e20, 1e21,
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21,
     ];
 
     /// ICU's `DecimalQuantity::_setToDoubleFast`: the approximate digits ICU keeps for a double.
@@ -138,7 +147,10 @@ pub mod __tsr_host_intl {
                 (Vec::new(), rest)
             } else {
                 let split = value.digits.len() - dropped;
-                (value.digits[..split].to_vec(), value.digits[split..].to_vec())
+                (
+                    value.digits[..split].to_vec(),
+                    value.digits[split..].to_vec(),
+                )
             }
         };
         // Divide the units by the increment.
@@ -233,12 +245,21 @@ pub mod __tsr_host_intl {
     fn apply_rounding(value: &Decimal, r: &Rounding, negative: bool) -> (Decimal, i32) {
         let zero = value.is_zero();
         let (result, min_fraction) = match r.kind {
-            b'f' => (round_at(value, -r.max_frac, r.increment, r.mode, negative), r.min_frac),
+            b'f' => (
+                round_at(value, -r.max_frac, r.increment, r.mode, negative),
+                r.min_frac,
+            ),
             b's' => {
                 let result = if zero {
                     value.clone()
                 } else {
-                    round_at(value, value.magnitude() - r.max_sig + 1, 1, r.mode, negative)
+                    round_at(
+                        value,
+                        value.magnitude() - r.max_sig + 1,
+                        1,
+                        r.mode,
+                        negative,
+                    )
                 };
                 let shown = (-(result.magnitude() - r.min_sig + 1)).max(0);
                 (result, shown)
@@ -256,7 +277,10 @@ pub mod __tsr_host_intl {
                 if !zero {
                     let upper = value.magnitude();
                     result = round_at(value, rounding_mag, 1, r.mode, negative);
-                    if !result.is_zero() && result.magnitude() != upper && fraction_mag == significant_mag {
+                    if !result.is_zero()
+                        && result.magnitude() != upper
+                        && fraction_mag == significant_mag
+                    {
                         significant_mag += 1;
                     }
                 }
@@ -270,7 +294,11 @@ pub mod __tsr_host_intl {
                 (result, (-display).max(0))
             }
         };
-        let min_fraction = if r.strip && result.is_integer() { 0 } else { min_fraction };
+        let min_fraction = if r.strip && result.is_integer() {
+            0
+        } else {
+            min_fraction
+        };
         (result, min_fraction)
     }
 
@@ -296,7 +324,11 @@ pub mod __tsr_host_intl {
             let split = padded.len() - fraction;
             (padded[..split].to_vec(), padded[split..].to_vec())
         };
-        let leading = int.iter().take_while(|d| **d == 0).count().min(int.len() - 1);
+        let leading = int
+            .iter()
+            .take_while(|d| **d == 0)
+            .count()
+            .min(int.len() - 1);
         int.drain(..leading);
         while frac.len() < min_fraction.max(0) as usize {
             frac.push(0);
@@ -334,15 +366,27 @@ pub mod __tsr_host_intl {
             }
             int.push_str(&moved[..e as usize]);
             let trimmed = int.trim_start_matches('0');
-            int = if trimmed.is_empty() { String::from("0") } else { String::from(trimmed) };
+            int = if trimmed.is_empty() {
+                String::from("0")
+            } else {
+                String::from(trimmed)
+            };
             frac = String::from(&moved[e as usize..]);
         }
         let trimmed = frac.trim_end_matches('0');
         let fraction = |digits: &str| {
             let head = &digits[..digits.len().min(19)];
-            if head.is_empty() { 0.0 } else { parse_number(head) }
+            if head.is_empty() {
+                0.0
+            } else {
+                parse_number(head)
+            }
         };
-        let whole = if frac.is_empty() { ::std::format!("{int}.0") } else { ::std::format!("{int}.{frac}") };
+        let whole = if frac.is_empty() {
+            ::std::format!("{int}.0")
+        } else {
+            ::std::format!("{int}.{frac}")
+        };
         Operands {
             n: parse_number(&whole),
             i: parse_number(&int[int.len().saturating_sub(18)..]),
@@ -363,15 +407,18 @@ pub mod __tsr_host_intl {
             let satisfied = condition.split(" or ").any(|and| {
                 and.split(" and ").all(|relation| {
                     let relation = relation.trim();
-                    let (left, negate, ranges) = if let Some((left, right)) = relation.split_once("!=") {
-                        (left, true, right)
-                    } else if let Some((left, right)) = relation.split_once('=') {
-                        (left, false, right)
-                    } else {
-                        return false;
-                    };
+                    let (left, negate, ranges) =
+                        if let Some((left, right)) = relation.split_once("!=") {
+                            (left, true, right)
+                        } else if let Some((left, right)) = relation.split_once('=') {
+                            (left, false, right)
+                        } else {
+                            return false;
+                        };
                     let (operand, modulus) = match left.split_once('%') {
-                        Some((operand, modulus)) => (operand.trim(), Some(parse_number(modulus.trim()))),
+                        Some((operand, modulus)) => {
+                            (operand.trim(), Some(parse_number(modulus.trim())))
+                        }
                         None => (left.trim(), None),
                     };
                     let mut value = match operand {
@@ -412,23 +459,34 @@ pub mod __tsr_host_intl {
             return "other".encode_utf16().collect();
         }
         let negative = value < 0.0;
-        let source = if rounding.kind == b'f' && rounding.increment != 1 && rounding.increment != 5 {
+        let source = if rounding.kind == b'f' && rounding.increment != 1 && rounding.increment != 5
+        {
             approximate(value)
         } else {
             shortest(value)
         };
         let (rounded, min_fraction) = apply_rounding(&source, &rounding, negative);
         let (int, frac) = displayed(&rounded, min_fraction, rounding.min_int);
-        select(rules, &operands(&int, &frac, 0)).encode_utf16().collect()
+        select(rules, &operands(&int, &frac, 0))
+            .encode_utf16()
+            .collect()
     }
 
     // --- Formatting ---------------------------------------------------------------------------
 
     fn parse_rounding(field: &str) -> Rounding {
         let items: Vec<&str> = field.split('\u{2}').collect();
-        let number = |index: usize| items.get(index).and_then(|item| item.parse::<i32>().ok()).unwrap_or(0);
+        let number = |index: usize| {
+            items
+                .get(index)
+                .and_then(|item| item.parse::<i32>().ok())
+                .unwrap_or(0)
+        };
         Rounding {
-            kind: items.first().and_then(|item| item.bytes().next()).unwrap_or(b'f'),
+            kind: items
+                .first()
+                .and_then(|item| item.bytes().next())
+                .unwrap_or(b'f'),
             min_int: number(1).max(1) as usize,
             min_frac: number(2),
             max_frac: number(3),
@@ -454,12 +512,17 @@ pub mod __tsr_host_intl {
             return field(7).encode_utf16().collect();
         }
         if value.is_infinite() {
-            return field(if value > 0.0 { 8 } else { 9 }).encode_utf16().collect();
+            return field(if value > 0.0 { 8 } else { 9 })
+                .encode_utf16()
+                .collect();
         }
         let digits: Vec<&str> = field(1).split('\u{2}').collect();
         let decimal = field(2);
         let group = field(3);
-        let grouping: Vec<usize> = field(4).split('\u{2}').map(|item| item.parse().unwrap_or(0)).collect();
+        let grouping: Vec<usize> = field(4)
+            .split('\u{2}')
+            .map(|item| item.parse().unwrap_or(0))
+            .collect();
         let (primary, secondary, min_grouping) = (
             grouping.first().copied().unwrap_or(3).max(1),
             grouping.get(1).copied().unwrap_or(3).max(1),
@@ -495,19 +558,30 @@ pub mod __tsr_host_intl {
         };
 
         let negative = value.is_sign_negative();
-        let approximate_input = rounding.kind == b'f' && rounding.increment != 1 && rounding.increment != 5;
-        let mut source = if approximate_input { approximate(value) } else { shortest(value) };
+        let approximate_input =
+            rounding.kind == b'f' && rounding.increment != 1 && rounding.increment != 5;
+        let mut source = if approximate_input {
+            approximate(value)
+        } else {
+            shortest(value)
+        };
         source.exponent += shift;
         let mut divisor = 0;
         let (rounded, min_fraction) = if compact && !source.is_zero() {
             let mag = source.magnitude();
             divisor = divisor_for(mag);
-            let scaled = Decimal { digits: source.digits.clone(), exponent: source.exponent - divisor };
+            let scaled = Decimal {
+                digits: source.digits.clone(),
+                exponent: source.exponent - divisor,
+            };
             let mut result = apply_rounding(&scaled, &rounding, negative);
             if !result.0.is_zero() && result.0.magnitude() != mag - divisor {
                 let next = divisor_for(mag + 1);
                 if next != divisor {
-                    let rescaled = Decimal { digits: result.0.digits.clone(), exponent: result.0.exponent - (next - divisor) };
+                    let rescaled = Decimal {
+                        digits: result.0.digits.clone(),
+                        exponent: result.0.exponent - (next - divisor),
+                    };
                     result = apply_rounding(&rescaled, &rounding, negative);
                     divisor = next;
                 }
@@ -517,18 +591,31 @@ pub mod __tsr_host_intl {
             apply_rounding(&source, &rounding, negative)
         };
         let zero = rounded.is_zero();
-        let pattern = if zero { 0 } else { (rounded.magnitude() + divisor).max(0) };
+        let pattern = if zero {
+            0
+        } else {
+            (rounded.magnitude() + divisor).max(0)
+        };
         let (int, frac) = displayed(&rounded, min_fraction, rounding.min_int);
 
         // The digits, grouped, in the numbering system.
         let mut number: Vec<u16> = Vec::new();
         let glyph = |out: &mut Vec<u16>, digit: u8| {
-            out.extend(digits.get(usize::from(digit - b'0')).copied().unwrap_or_default().encode_utf16());
+            out.extend(
+                digits
+                    .get(usize::from(digit - b'0'))
+                    .copied()
+                    .unwrap_or_default()
+                    .encode_utf16(),
+            );
         };
         let grouped = min_grouping > 0 && int.len() >= primary + min_grouping;
         for (index, digit) in int.iter().enumerate() {
             let left = int.len() - index;
-            if grouped && index > 0 && (left == primary || left > primary && (left - primary) % secondary == 0) {
+            if grouped
+                && index > 0
+                && (left == primary || left > primary && (left - primary) % secondary == 0)
+            {
                 number.extend(group.encode_utf16());
             }
             glyph(&mut number, *digit);
@@ -557,9 +644,14 @@ pub mod __tsr_host_intl {
                 key.push_str(select(rules, &operands(&int, &frac, divisor)));
             }
             let index = (pattern as usize).min(magnitudes.len().saturating_sub(1));
-            match magnitudes.get(index).and_then(|m| m.affixes.iter().find(|(k, _, _)| *k == key)) {
+            match magnitudes
+                .get(index)
+                .and_then(|m| m.affixes.iter().find(|(k, _, _)| *k == key))
+            {
                 Some((_, prefix, suffix)) => (*prefix, *suffix),
-                None => ::std::panic!("Intl.NumberFormat has no compiled text for the plural form {key}"),
+                None => ::std::panic!(
+                    "Intl.NumberFormat has no compiled text for the plural form {key}"
+                ),
             }
         };
         let mut out: Vec<u16> = prefix.encode_utf16().collect();

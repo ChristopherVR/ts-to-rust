@@ -104,7 +104,9 @@ pub mod __tsr_host_encoding {
             ));
         }
         let legacy = legacy.filter(|_| legacy_names.contains(&name));
-        if usize::from(encoding) < FIRST_SINGLE_BYTE && !name.starts_with("utf-") && legacy.is_none()
+        if usize::from(encoding) < FIRST_SINGLE_BYTE
+            && !name.starts_with("utf-")
+            && legacy.is_none()
         {
             ::std::panic!("TextDecoder: the {name} encoding is not supported by compiled code");
         }
@@ -350,7 +352,13 @@ pub mod __tsr_host_encoding {
         fatal: bool,
         ignore_bom: bool,
     ) -> Result<TextDecoder, Error> {
-        make_decoder(label, fatal, ignore_bom, Some(gb18030_chunk), &["gbk", "gb18030"])
+        make_decoder(
+            label,
+            fatal,
+            ignore_bom,
+            Some(gb18030_chunk),
+            &["gbk", "gb18030"],
+        )
     }
 
     /// A gb18030 stream: `encoding_rs`'s decoder, and the bytes of the unfinished sequence
@@ -455,9 +463,9 @@ pub mod __tsr_host_encoding {
             let start = out.len();
             out.resize(start + room, 0);
             if decoder.fatal {
-                let (result, read, written) = gb
-                    .decoder
-                    .decode_to_utf16_without_replacement(input, &mut out[start..], last);
+                let (result, read, written) =
+                    gb.decoder
+                        .decode_to_utf16_without_replacement(input, &mut out[start..], last);
                 out.truncate(start + written);
                 input = &input[read..];
                 match result {
@@ -571,7 +579,12 @@ pub mod __tsr_host_encoding {
                 continue;
             };
             let entry = row(r, usize::from(second));
-            if i == 0 && held == 1 && three_byte_lead(lead) && entry != READ_MORE && entry != AGAIN_ONE {
+            if i == 0
+                && held == 1
+                && three_byte_lead(lead)
+                && entry != READ_MORE
+                && entry != AGAIN_ONE
+            {
                 split();
             }
             if entry == AGAIN_ONE {

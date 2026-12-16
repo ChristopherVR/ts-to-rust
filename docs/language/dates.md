@@ -140,11 +140,12 @@ export function label(d: Date): string {
 }
 ```
 
-A formatter has no run-time value: the compiler resolves its format at conversion and inlines it where `format` is called.
+A formatter has no run-time value: the compiler resolves its format at conversion and inlines it where `format` is called. [`Intl.NumberFormat` and `Intl.PluralRules`](numbers.md#locale-formatting) follow the same rules.
 
 - A formatter bound to a `const` (in a module or a function) needs literal locales and an object literal of literal options, since each `format` call is converted with them. It must be bound alone and cannot be exported.
 - `new Intl.DateTimeFormat(locales, options).format(date)` written in one expression can also use the finite choices the locale methods accept. Its `format` argument must then be a variable or a literal, so the constructor's arguments still run first, and every choice must be valid, since the constructor would throw before `format` checks the time.
-- Any other use of a formatter fails at conversion, including `formatToParts`, `formatRange`, `resolvedOptions`, passing it as a value and `format` as a callback.
+- A property of `resolvedOptions()` read directly (`format.resolvedOptions().calendar`) of a formatter with literal arguments is a constant from the compiler's ICU. Properties that depend on the host fail at conversion: `locale` without locales (the default locale) and `timeZone` without a `timeZone` option (the host zone). The whole object (`const options = format.resolvedOptions()`) is unsupported.
+- Any other use of a formatter fails at conversion, including `formatToParts`, `formatRange`, passing it as a value and `format` as a callback.
 
 ### Calendars
 
@@ -228,6 +229,6 @@ The compile-time evaluator used for top-level statements and [JavaScript package
 
 ## Not supported yet
 
-Locale methods reject unrestricted `string` inputs, lists without a guaranteed available locale and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). A broad `Intl.DateTimeFormatOptions` annotation permits arbitrary zone names, so use a record with finite choices instead. Option values known only at run time (an arbitrary `string` time zone or field width) stay unsupported: the compiler checks each possible pattern against ICU at conversion, and an exact match for any string would need ICU's data in the program. Without a locale, the program formats only for an `en-US` default locale. `Intl.DateTimeFormat` supports `format` only; `formatToParts`, `formatRange` and `resolvedOptions`, and the other `Intl` constructors (`NumberFormat`, `RelativeTimeFormat`, `PluralRules`, `Collator`, ...), fail at conversion. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject unrestricted `string` inputs, lists without a guaranteed available locale and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). A broad `Intl.DateTimeFormatOptions` annotation permits arbitrary zone names, so use a record with finite choices instead. Option values known only at run time (an arbitrary `string` time zone or field width) stay unsupported: the compiler checks each possible pattern against ICU at conversion, and an exact match for any string would need ICU's data in the program. Without a locale, the program formats only for an `en-US` default locale. `Intl.DateTimeFormat` supports `format` and `resolvedOptions()` properties; `formatToParts` and `formatRange`, and the `Intl` constructors other than `NumberFormat` and `PluralRules` (`RelativeTimeFormat`, `ListFormat`, `Collator`, ...), fail at conversion. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()`, `Date()` or `Date.now()` remain unsupported. In the compile-time evaluator for top-level statements and JavaScript packages, local-timezone constructors (`new Date(year, month, ...)`), unzoned or legacy date strings, local-time methods (`getFullYear`, `getHours`, `getTimezoneOffset`, `toString`, `toLocaleString`, etc.), and materializing a `Date` object directly also fail closed.

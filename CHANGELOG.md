@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `Number.prototype.toLocaleString`, `Intl.NumberFormat`'s `format` and `Intl.PluralRules`' `select`
+  with literal or finite-union locales and options: decimal, percent, currency, unit and compact
+  formats, significant and fraction digits, rounding modes and increments, grouping and sign
+  display, resolved with the compiler's ICU and checked against it. Properties of
+  `resolvedOptions()` read directly are constants. `TextDecoder` decodes Shift_JIS, EUC-JP, Big5
+  and EUC-KR as Node.js's ICU does, with tables derived from the compiler's Node.js.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.
