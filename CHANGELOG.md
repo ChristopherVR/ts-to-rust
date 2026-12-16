@@ -8,6 +8,13 @@ release workflow uses it as the GitHub release notes.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.
+- Records and the library's `Disposable` type work with `using` and `await using`: an object
+  literal with a `[Symbol.dispose]` or `[Symbol.asyncDispose]` method or function, and class
+  instances passed as `Disposable`.
+- A declared symbol field of a record with an open symbol index can be one member of a union
+  index value type (`{ [tag]: number; [key: symbol]: number | string }`).
+- `WeakMap` values can be changeable arrays, Maps, Sets, dictionaries and typed arrays. They are
+  shared with the map, as in JavaScript.
 
 ## 0.1.0
 

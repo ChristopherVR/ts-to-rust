@@ -225,12 +225,102 @@ export async function failures(): Promise<string> {
 }`, ['nullable', 'empty', 'grouped', 'dynamicCleanup', 'ignoredReturn', 'failures']);
 });
 
+const DISPOSABLE = '/// <reference lib="esnext.disposable" />\n';
+
+// Records and the library's Disposable interface can be resources: `using` calls their
+// [Symbol.dispose] (or, for `await using`, [Symbol.asyncDispose]) function field.
+test('a record disposer can be called directly', async t => {
+  await compareStrings(t, DISPOSABLE + `
+class Log { text = ''; }
+function open(log: Log, label: string): Disposable {
+  return { [Symbol.dispose]() { log.text += label; } };
+}
+export function direct(): string {
+  const log = new Log();
+  const r = open(log, 'a');
+  r[Symbol.dispose]();
+  return log.text;
+}
+`, ['direct']);
+});
+
+test('using disposes records in reverse order', async t => {
+  await compareStrings(t, DISPOSABLE + `
+class Log { text = ''; }
+function open(log: Log, label: string): Disposable {
+  return { [Symbol.dispose]: () => { log.text += label; } };
+}
+export function scoped(): string {
+  const log = new Log();
+  {
+    using a = open(log, 'a');
+    using b = { [Symbol.dispose]() { log.text += 'b'; } };
+    log.text += '-';
+  }
+  return log.text;
+}
+`, ['scoped']);
+});
+
+test('record disposers read this, skip null resources and propagate failures', async t => {
+  await compareStrings(t, DISPOSABLE + `
+class Log { text = ''; }
+export function hooks(): string {
+  const log = new Log();
+  try {
+    using a = { label: 'a', [Symbol.dispose]() { log.text += this.label; } };
+    using n = log.text.length > 10 ? { [Symbol.dispose]() { log.text += 'n'; } } : null;
+    using b = { [Symbol.dispose]: () => { log.text += 'b'; if (log.text.length > 1) throw new Error('boom'); } };
+    log.text += '-';
+    return 'early';
+  } catch (e) {
+    log.text += '!' + (e instanceof Error ? e.message : '?');
+  }
+  return log.text;
+}
+`, ['hooks']);
+});
+
+test('await using waits for record async disposers and pauses after synchronous ones', async t => {
+  await compareAwaited(t, DISPOSABLE + `
+class Log { text = ''; }
+function tick(log: Log, s: string): Promise<void> { return Promise.resolve().then(() => { log.text += s; }); }
+export async function asyncHooks(): Promise<string> {
+  const log = new Log();
+  {
+    await using a = { [Symbol.asyncDispose]: () => tick(log, 'a') };
+    await using b = { [Symbol.dispose]() { log.text += 'b'; } };
+    void Promise.resolve().then(() => { log.text += 'j'; });
+    log.text += '-';
+  }
+  return log.text;
+}
+`, ['asyncHooks']);
+});
+
+test('a class instance passed as Disposable disposes the instance', async t => {
+  await compareStrings(t, DISPOSABLE + `
+class Log { text = ''; }
+class Res { constructor(public log: Log, public id: string) {} [Symbol.dispose](): void { const log = this.log; log.text += this.id; this.id += '+'; } }
+function scope(d: Disposable, log: Log): void { using x = d; log.text += '-'; }
+export function cls(): string {
+  const log = new Log();
+  const r = new Res(log, 'r');
+  scope(r, log);
+  scope(r, log);
+  return log.text + r.id;
+}
+`, ['cls']);
+});
+
 test('unsupported resource declarations fail before replacing generated output', async t => {
   await rejects(t, [
     ['static disposer', 'class File { static [Symbol.dispose](): void {} } export function f(): number { return 1; }',
       /\[Symbol.dispose\] must be an instance method/],
     ['static async disposer', 'class File { static async [Symbol.asyncDispose](): Promise<void> {} } export function f(): number { return 1; }',
       /\[Symbol.asyncDispose\] must be an instance method/],
+    ['a record whose fields change', 'export function f(): number { const r = { n: 0, [Symbol.dispose]() {} }; r.n++; { using x = r; } return r.n; }',
+      /using needs a record whose fields do not change/],
   ], '/// <reference lib="esnext.disposable" />\n');
 });
 
@@ -928,6 +1018,49 @@ export function main(): string {
 `, ['main']);
 });
 
+// A declared symbol field may narrow the open index value type. It is stored in the index and
+// read back as the declared member.
+test('declared symbol fields narrower than the open symbol index', async t => {
+  await compareStrings(t, `
+const key = Symbol('key');
+type Other = { title: string; [key]: number; [s: symbol]: number | string };
+export function f(): string {
+  const row: Other = { title: 'one', [key]: 1 };
+  const other = Symbol('o');
+  row[other] = 'x';
+  const n: number = row[key] + 1;
+  row[key] = 5;
+  return [row.title, String(n), String(row[key]), String(row[other]), String(Object.getOwnPropertySymbols(row).length)].join('|');
+}
+`, ['f']);
+});
+
+test('narrower declared symbol fields through optional fields, copies, rest and dynamic keys', async t => {
+  await compareStrings(t, `
+const key = Symbol('key');
+const opt = Symbol('opt');
+const label = Symbol.for('label');
+type Other = { title: string; [key]: number; [opt]?: string; [label]: boolean; [s: symbol]: number | string | boolean };
+function bump(row: Other): number { row[key] = row[key] + 2; return row[key]; }
+function describe(row: Other): string {
+  const o = row[opt];
+  return o === undefined ? 'none' : o.toUpperCase();
+}
+export function f(): string {
+  const row: Other = { title: 'one', [key]: 1, [label]: true };
+  const before = describe(row);
+  row[opt] = 'yes';
+  const dyn: symbol = opt;
+  const copy: Other = { ...row, [key]: 10 };
+  const { [key]: k, ...rest } = row;
+  const viaDyn = row[dyn];
+  delete row[opt];
+  return [before, describe(row), describe(copy), String(bump(row)), String(k), String(rest[label]), String(viaDyn),
+    String(opt in row), String(opt in copy), String(row[label] && !copy[label]), String(Object.getOwnPropertySymbols(copy).length)].join('|');
+}
+`, ['f']);
+});
+
 test('open symbol index rejects copies that would share or lose symbol entries', async t => {
   await rejects(t, [
     ['named properties cannot disappear into a dictionary', `export function f(): number {
@@ -941,7 +1074,7 @@ test('open symbol index rejects copies that would share or lose symbol entries',
       return other.title;
     }`, /preserve its index signature/u],
     ['incompatible value types', `const key = Symbol('key');
-      type Other = { title: string; [key]: number; [s: symbol]: number | string };
+      type Other = { title: string; [key]: number | boolean; [s: symbol]: number | string | boolean };
       export function f(): string {
         const row: Other = { title: 'one', [key]: 1 };
         return row.title;
