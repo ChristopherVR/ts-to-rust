@@ -79,7 +79,7 @@ Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (i
 - class fields and record fields of function type (`assign: (a: A) => R`, `onError?: (m: string) => void`);
 - interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values; a method written in an object literal (`{ get(name) { ... } }`) that does not use `this` is such a function value, like an arrow property; an instance's members calling its methods on the shared object;
 - function parameters the body stores, returns, captures in a value or forwards to another parameter that escapes, including through recursive calls;
-- functions returning a closure that captures their parameters or locals;
+- functions returning a closure that captures their parameters or locals (a captured array, `Uint8Array` or `DataView` parameter is copied into the function value, which reads the bytes as they were at the call);
 - local closures used as values, including an `abort` listener a signal keeps;
 - a `let` holding a function (`let abort: () => void = () => {}`), which later assignments replace with other owned values;
 - a local closure that refers to itself (`const f = (n: number): number => n < 2 ? 1 : n * f(n - 1)`, or a listener that removes itself). It reads itself through a weak reference, so it does not keep itself alive.

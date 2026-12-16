@@ -47,9 +47,27 @@ function libraryObject(program, type) {
     decl => name === 'Buffer' ? nodeBufferDeclaration(decl) : program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return name;
 }
 
-// The consumer and the JavaScript package have different checkers. Match a
-// declaration by source position, never by spelling or by checker-private ids.
-const signatureKey = decl => decl.getSourceFile().fileName + ':' + decl.pos;
+// The consumer and the JavaScript package have different checkers: never match a declaration
+// by checker-private ids. Outside packages, a declaration is its file position; in a package, a
+// declared signature is keyed by its package, the names of its enclosing declarations and its place
+// among same-named overloads, not its file position: a TypeScript caller may resolve another of
+// the package's declaration files (`esm/browser.d.ts` under bundler conditions) than the one the
+// package is typed from (`lib/node.d.cts`).
+const signatureKey = decl => {
+  const file = decl.getSourceFile().fileName.replaceAll('\\', '/');
+  const pkg = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//u.exec(file)?.[1];
+  if (!pkg) return file + ':' + decl.pos;
+  const names = [];
+  for (let node = decl; node && !ts.isSourceFile(node); node = node.parent) {
+    const name = ts.isConstructorDeclaration(node) || ts.isConstructSignatureDeclaration(node) ? 'new'
+      : ts.isCallSignatureDeclaration(node) ? 'call' : node.name && ts.isIdentifier(node.name) ? node.name.text
+      : node.name && ts.isStringLiteral(node.name) ? JSON.stringify(node.name.text) : undefined;
+    if (name !== undefined) names.unshift(name);
+  }
+  const siblings = decl.parent?.members ?? decl.parent?.statements ?? [];
+  const same = siblings.filter(other => other.kind === decl.kind && (other.name?.getText?.() ?? '') === (decl.name?.getText?.() ?? ''));
+  return pkg + ':' + names.join('.') + '#' + Math.max(0, same.indexOf(decl)) + '/' + (decl.parameters?.length ?? 0);
+};
 
 export function callerArguments(program, sources) {
   const checker = program.getTypeChecker();
@@ -77,8 +95,8 @@ export function callerArguments(program, sources) {
       const decl = checker.getResolvedSignature(node)?.declaration;
       if (decl?.getSourceFile().isDeclarationFile && !program.isSourceFileDefaultLibrary(decl.getSourceFile())) {
         const key = signatureKey(decl);
-        if (!calls.has(key)) calls.set(key, { params: new Map(), sites: [], props: new Map() });
-        const { params, sites, props } = calls.get(key);
+        if (!calls.has(key)) calls.set(key, { params: new Map(), sites: [], props: new Map(), fns: new Set() });
+        const { params, sites, props, fns } = calls.get(key);
         const args = node.arguments ?? [];
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
             && !args.some(ts.isSpreadElement)) sites.push({ name: node.expression.name, count: args.length });
@@ -96,6 +114,8 @@ export function callerArguments(program, sources) {
               }
             }
           }
+          // A function passed for a parameter: its declared callback type seeds the parameter.
+          if (arg && !spread && !param.dotDotDotToken && checker.getTypeAtLocation(arg).getCallSignatures().length) fns.add(index);
           const fact = arg && !spread && !param.dotDotDotToken ? argumentKind(param, arg) : undefined;
           if (!params.has(index)) params.set(index, fact);
           else if (params.get(index) !== fact) params.set(index, undefined);
@@ -1091,7 +1111,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           sig.getParameters().forEach((param, index) => {
             const pNode = decl.parameters[index];
             if (!pNode) return;
-            const pFacts = fromType(checker.getTypeOfSymbol(param), thisClass);
+            let pFacts = fromType(checker.getTypeOfSymbol(param), thisClass);
+            // A callback the program passes as an argument is called by the package with the
+            // package's own values: a declared interface there (`item: Entry`) may describe one of
+            // its classes, so only primitive kinds are seeded and its code decides the rest.
+            if (allowFn === 'argument' && !pFacts.every(fact => PRIMITIVES.includes(fact) || fact === 'null' || fact === 'undefined')) pFacts = [];
             if (pFacts.length) add(paramSlot(pNode), pFacts);
             if (pNode.questionToken) add(paramSlot(pNode), ['undefined']);
           });
@@ -1267,7 +1291,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (!js || index >= count) return;
         const declared = checker.getTypeOfSymbol(parameter);
         const passedProps = signature.declaration && seeds.argumentsAt?.get(signatureKey(signature.declaration))?.props?.get(index);
-        let facts = declaredPromise(declared, paramSlot(js, suffix), info) ?? fromType(declared, info, passedProps);
+        const passedFn = signature.declaration && seeds.argumentsAt?.get(signatureKey(signature.declaration))?.fns?.has(index) ? 'argument' : false;
+        let facts = declaredPromise(declared, paramSlot(js, suffix), info) ?? fromType(declared, info, passedProps, passedFn);
         // A constrained generic such as T extends 'text' | 'bytes' still
         // identifies one runtime primitive kind.
         if (!facts.length && declared.flags & F.TypeParameter) {
@@ -1397,6 +1422,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // A shorter signature supplies undefined for trailing parameters.
     const seedOverloads = (signatures, fn, info, constructor = false) => {
       unsplittable.add(fn);
+      // The program's calls resolve to particular overloads: when they resolve to some only, the
+      // others are no evidence (the package's own calls still contribute through its code).
+      const called = signatures.filter(signature => signature.declaration && seeds.argumentsAt?.has(signatureKey(signature.declaration)));
+      if (called.length) signatures = called;
       for (const signature of signatures) {
         seedSignature(signature, fn, info);
         for (const parameter of fn.parameters.slice(signature.getParameters().length)) add(paramSlot(parameter), ['undefined']);

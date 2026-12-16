@@ -44,6 +44,8 @@ Package names must be exact names (`name` or `@scope/name`), not import subpaths
 ```text
 node bin/ts-to-rust.mjs project --project tsconfig.json [--project ...] --report report.json
   [--root dir --inventory sources.json] [--emitter path] [--allow-package name]... [--target node|browser]
+  [--entry file.ts]... [--entries-only] [--compile-package name]... [--package-source name=dir]...
+  [--interop-package name]... [--builtin-package builtin=package]...
 ```
 
 | Flag | Value | Repeatable | Meaning |
@@ -55,6 +57,9 @@ node bin/ts-to-rust.mjs project --project tsconfig.json [--project ...] --report
 | `--emitter` | path | no | Prebuilt `ts-to-rust-emit`. |
 | `--allow-package` | exact package name | yes | As for conversion. |
 | `--target` | `node` or `browser` | no | As for conversion. |
+| `--entry` | `.ts`, `.mts` or `.cts` file | yes | A package entry point to convert as `--input` would, with the first `--project`'s configuration. See [Package entry points](project-audit.md#package-entry-points). |
+| `--entries-only` | | no | Convert only the entries, skipping the per-source sweep. Requires `--entry`. |
+| `--compile-package`, `--package-source`, `--interop-package`, `--builtin-package` | as for conversion | yes | Used for the entries only. |
 | `--help` | | | Print usage. |
 
 Exit status 0 means the audit passed; 1 means it was blocked or an operational error occurred. See [Project audit](project-audit.md).
@@ -160,6 +165,7 @@ Options that change what the compiled code accepts:
 |---|---|---|
 | `TSR_TRACE` | `--compile-package`, `infer` | A regular expression of inference slot labels; prints to standard error where facts enter matching slots (debugging). |
 | `TSR_STACK` | with `TSR_TRACE` | Also print a short stack for each traced fact. |
+| `TS_TO_RUST_DUMP_PACKAGE` | `--compile-package` | Any value prints the typed TypeScript modules lowered from each JavaScript package to standard error (debugging). |
 | `TS_TO_RUST_TEST_EMITTER` | the test suite | Path to a prebuilt emitter, passed as `--emitter` by the tests. |
 
 The compiler reads no other environment variables. The Rust toolchain itself is selected by `rust-toolchain.toml`.

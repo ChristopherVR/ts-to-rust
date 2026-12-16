@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import ts from 'typescript';
-import { analyzeSource } from './transpile.mjs';
+import { analyzeFile, analyzeSource } from './transpile.mjs';
 
 const sourceExtensions = ['.ts', '.mts', '.cts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'];
 const defaultExcludes = ['**/node_modules/**', '**/bower_components/**', '**/jspm_packages/**', '**/.git/**'];
@@ -53,7 +53,8 @@ function importEdges(program, source) {
   return edges;
 }
 
-export function auditProjects(configPaths, emit, { allowPackages = [], root, inventory, target = 'node' } = {}) {
+export function auditProjects(configPaths, emit, { allowPackages = [], root, inventory, target = 'node', entries = [],
+  entriesOnly = false, packages = {} } = {}) {
   if (target !== 'node' && target !== 'browser') throw new Error(`--target ${target}: the target is node or browser`);
   const roots = [...new Set(configPaths.map(path => resolve(path)))].sort(compare);
   const base = physicalPath(root ?? dirname(roots[0]));
@@ -178,7 +179,31 @@ export function auditProjects(configPaths, emit, { allowPackages = [], root, inv
     }
     for (const child of refs.sort(compare)) walk(child);
   }
-  for (const config of roots) walk(config);
+  if (entriesOnly && !entries.length) throw new Error('--entries-only requires at least one --entry.');
+  if (!entriesOnly) for (const config of roots) walk(config);
+  // Package entry points: each converts as `ts-to-rust --input` would, with the first project's
+  // configuration and the selected packages (compiled from source, TypeScript sources, interop),
+  // into one module of its own, as a separately deployed crate would hold it.
+  const entryRecords = [];
+  for (const entry of [...new Set(entries.map(path => resolve(path)))].sort(compare)) {
+    const record = { path: pathName(entry), status: 'converted' };
+    let ir;
+    try {
+      ir = analyzeFile(entry, roots[0], { allowPackages, ...packages, target });
+    } catch (error) {
+      Object.assign(record, { status: 'unsupported', diagnostic: tidy(error.message) });
+    }
+    if (ir) {
+      try {
+        const output = emit(ir);
+        if (typeof output !== 'string' || !output.trim()) throw new Error('Native emitter produced no source.');
+      } catch (error) {
+        Object.assign(record, { status: 'emit-error', diagnostic: tidy(error.message) });
+      }
+    }
+    if (record.status !== 'converted') blocked = true;
+    entryRecords.push(record);
+  }
   if (inventory) {
     if (!Array.isArray(inventory)) throw new Error('Expected inventory to be a JSON array of repository-relative source paths.');
     for (const entry of inventory) {
@@ -217,5 +242,7 @@ export function auditProjects(configPaths, emit, { allowPackages = [], root, inv
   sources.sort(byFields('project', 'path'));
   dependencies.sort(byFields('project', 'from', 'specifier', 'kind', 'to'));
   diagnostics.sort(byFields('project', 'path', 'line', 'column', 'code', 'message'));
-  return { schemaVersion: 1, mode: 'audit', status: blocked ? 'blocked' : 'passed', projects, sources, dependencies, diagnostics };
+  const report = { schemaVersion: 1, mode: 'audit', status: blocked ? 'blocked' : 'passed', projects, sources, dependencies, diagnostics };
+  if (entries.length) report.entries = entryRecords;
+  return report;
 }

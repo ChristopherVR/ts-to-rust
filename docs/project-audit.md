@@ -19,6 +19,17 @@ Use normal TypeScript configurations and project references. For repo-wide cover
 
 The versioned report contains project roots and references, all audited sources with their outcomes, resolved and unresolved dependency edges, and TypeScript diagnostics. A source can have separate records for multiple configurations; a failure in any configuration blocks. Fallback records use a null project. Declaration-only files are recorded without Rust output; runtime edges that only resolve to declarations, non-static edges, unresolved dependencies, conversion errors, and emitter errors block the audit.
 
+## Package entry points
+
+The sweep checks each source with the project's own settings, so a source that imports a JavaScript package compiled from source (`--compile-package`) or a TypeScript package (`--package-source`) is blocked there. To check what a separately deployed library exports, name its entry points:
+
+```sh
+node bin/ts-to-rust.mjs project --project tsconfig.json --report audit.json --entries-only \
+  --entry src/xml/index.ts --entry src/units/index.ts --compile-package @xmldom/xmldom
+```
+
+Each `--entry` converts as `ts-to-rust --input` would, with the first project's configuration and the package flags, into a module of its own, and goes through the emitter. The report then has an `entries` array of `{ path, status, diagnostic }` records, where `status` is `converted`, `unsupported` or `emit-error`; any entry that does not convert blocks the audit. `--entries-only` skips the per-source sweep, so `sources`, `dependencies` and `diagnostics` stay empty.
+
 ## Exit status
 
 Exit status 0 means the audit passed for the supplied graph. Exit status 1 means the audit was blocked or an operational error occurred. Require a fresh report with `mode: "audit"` and `status: "passed"`; neither status claims the emitted modules form a Cargo crate.
