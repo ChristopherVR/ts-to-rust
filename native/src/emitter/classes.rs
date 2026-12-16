@@ -451,7 +451,11 @@ impl<'m> Emitter<'m> {
             out.insert(root);
         } else if ty.func_signature().is_some() {
             out.insert(FUNCTIONS.to_owned());
-        } else if let Some(inner) = ty.cell_value() {
+        } else if let Some(inner) = ty
+            .cell_value()
+            .or_else(|| ty.promised())
+            .or_else(|| ty.resolved_by())
+        {
             self.handle_roots(inner, out, records);
         } else if let Some(members) = ty.union_members() {
             for member in members {
@@ -507,6 +511,17 @@ impl<'m> Emitter<'m> {
             return ty
                 .traced()
                 .then(|| vec![format!("{value}.trace(__tsr_tracer);")]);
+        }
+        if let Some(inner) = ty.promised().or_else(|| ty.resolved_by()) {
+            // A promise is a node of the collection, which traces its fulfilled value with this
+            // function (see `promise_cycles.rs`).
+            let body = self.trace_value(inner, &binding, group, records, depth + 1)?;
+            let mut lines = vec![format!(
+                "{value}.trace(__tsr_tracer, |{binding}, __tsr_tracer| {{"
+            )];
+            lines.extend(body.into_iter().map(|line| format!("    {line}")));
+            lines.push("});".to_owned());
+            return Some(lines);
         }
         if let Some(mut inner) = ty.defined() {
             // `T | null | undefined` is matched in one pattern.

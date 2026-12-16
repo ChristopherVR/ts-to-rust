@@ -741,6 +741,23 @@ impl<'m> Emitter<'m> {
             } else {
                 runtime.replace("        // @weak-checkpoint\n", "")
             };
+            // Promises a traced value holds are nodes of the cycle collector when the program
+            // has one (see `promise_cycles.rs`).
+            runtime = if emitter.output.borrow().contains("pub mod __tsr_object {") {
+                runtime
+                    .replacen(
+                        "    type Hook<T> = ::core::marker::PhantomData<fn(&T)>;\n",
+                        "    type Hook<T> = Option<fn(&T, &mut super::__tsr_object::Tracer)>;\n",
+                        1,
+                    )
+                    .replacen(
+                        "    // @object-cycles\n",
+                        include_str!("promise_cycles.rs"),
+                        1,
+                    )
+            } else {
+                runtime.replacen("    // @object-cycles\n", "", 1)
+            };
             emitter.output.borrow_mut().push_str(&runtime);
         }
         if weak {

@@ -49,6 +49,14 @@ Host APIs:
   with `Object.keys(ns)` and `key in ns`. `import.meta.main` compiles (as `false`) in modules the
   entry imports. Import cycles may read, while loading, bindings of modules Node.js evaluates
   first; reads Node would reject with a TDZ error still fail at conversion.
+- Reference cycles through promises' fulfilled values (a cache of promises whose values point
+  back to their owner, a promise of the object holding it) are reclaimed by the cycle collector,
+  which now traces promises held by traced values.
+- `for...of` over a shared array whose body changes arrays of its kind reads the array live, as
+  JavaScript's array iterator does, instead of failing at conversion.
+- Built-in RangeErrors are catchable errors in programs with async code (rejections that
+  `.catch`, `.then` and `Promise.allSettled` observe), not only in programs with a `try`
+  statement.
 
 ## 0.1.0
 
