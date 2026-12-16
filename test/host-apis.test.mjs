@@ -637,15 +637,18 @@ test('unsupported host API forms fail closed', async t => {
       /console spread requires/u],
     ['console mixed collection', 'export function f(value: string | number[]): void { console.log(value); }',
       /console output supports strings/u],
-    ['RSA-OAEP key wrapping', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
-  return (await crypto.subtle.wrapKey('raw', k, w, { name: 'RSA-OAEP' })).byteLength;
-}`, /RSA-OAEP algorithm is not supported by the host layer/u],
-    ['wrapping in the jwk format', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
-  return (await crypto.subtle.wrapKey('jwk', k, w, 'AES-KW')).byteLength;
-}`, /the format must be 'raw'/u],
-    ['a runtime format', `export async function f(format: 'raw' | 'spki', k: CryptoKey): Promise<number> {
-  return (await crypto.subtle.exportKey(format, k)).byteLength;
+    ['HMAC key wrapping', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
+  return (await crypto.subtle.wrapKey('raw', k, w, 'HMAC')).byteLength;
+}`, /HMAC algorithm is not supported by the host layer/u],
+    ['a runtime wrapping format', `export async function f(format: string, k: CryptoKey, w: CryptoKey): Promise<number> {
+  return (await crypto.subtle.wrapKey(format as KeyFormat, k, w, 'AES-KW')).byteLength;
+}`, /the format must be 'raw', 'spki', 'pkcs8', 'jwk'/u],
+    ['a runtime format', `export async function f(format: string, k: CryptoKey): Promise<number> {
+  return (await crypto.subtle.exportKey(format as 'raw', k)).byteLength;
 }`, /the format must be/u],
+    ['runtime formats with results of different types', `export async function f(format: 'raw' | 'jwk', k: CryptoKey): Promise<void> {
+  await crypto.subtle.exportKey(format, k);
+}`, /give results of different types/u],
     ['a changeable algorithm object', `export async function f(k: CryptoKey): Promise<number> {
   const params = { name: 'ECDSA', hash: 'SHA-256' };
   params.hash = 'SHA-1';
@@ -670,7 +673,8 @@ export function f(): number { return structuredClone(new Box()).value; }`, /stru
   a[0] = 1;
   return b[0] ?? 0;
 }`, /cannot change/u],
-    ['an unsupported crypto key property', `export async function f(k: CryptoKey): Promise<KeyAlgorithm> { return k.algorithm; }`, /./u],
+    ['the hash of a key algorithm as a value', `export function f(k: CryptoKey): KeyAlgorithm { return (k.algorithm as HmacKeyAlgorithm).hash; }`,
+      /a key's algorithm supports name, length, namedCurve, modulusLength, publicExponent and hash.name, not hash/u],
     ['bytes an async function shares with its caller', `async function first(data: Uint8Array): Promise<number> {
   await null;
   return data[0] ?? -1;

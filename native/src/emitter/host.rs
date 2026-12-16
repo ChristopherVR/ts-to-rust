@@ -446,7 +446,13 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"sha3 = "=0.10.8""#,
                 ],
             ),
-            (Some("host_node_random"), &[r#"getrandom = "=0.3.4""#]),
+            (
+                Some("host_node_random"),
+                &[
+                    r#"native:getrandom = "=0.3.4""#,
+                    r#"wasm32:wasm-bindgen = "=0.2.130""#,
+                ],
+            ),
         ],
     ),
     // ureq natively; on `wasm32` the JavaScript host's own `fetch`.
@@ -3475,29 +3481,80 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
-        "wrapKeyAesKw",
+        "wrapKeyRaw",
         CRYPTO,
-        "wrap_key_aes_kw",
+        "wrap_key_raw",
         Some("host_subtle"),
-        [Value(subtle), Value(key), Value(key)],
+        [
+            Value(subtle),
+            Value(key),
+            Value(key),
+            Number,
+            Bytes,
+            Number,
+            Bytes
+        ],
         Returns::Type(promised_bytes),
         false
     ),
     op!(
-        "unwrapKeyAesKwAes",
+        "unwrapKeyRaw",
         CRYPTO,
-        "unwrap_key_aes_kw_aes",
+        "unwrap_key_raw",
         Some("host_subtle"),
-        [Value(subtle), Bytes, Value(key), Number, Bool, Usages],
+        [
+            Value(subtle),
+            Bytes,
+            Value(key),
+            Number,
+            Bytes,
+            Number,
+            Bytes,
+            Number,
+            Text,
+            Bool,
+            Usages
+        ],
         Returns::Type(promised_key),
         false
     ),
     op!(
-        "unwrapKeyAesKwHmac",
+        "wrapKey",
         CRYPTO,
-        "unwrap_key_aes_kw_hmac",
-        Some("host_subtle"),
-        [Value(subtle), Bytes, Value(key), Text, Bool, Usages],
+        "wrap_key",
+        Some("host_subtle_wrap"),
+        [
+            Value(subtle),
+            Number,
+            Value(key),
+            Value(key),
+            Number,
+            Bytes,
+            Number,
+            Bytes
+        ],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "unwrapKey",
+        CRYPTO,
+        "unwrap_key",
+        Some("host_subtle_wrap"),
+        [
+            Value(subtle),
+            Number,
+            Bytes,
+            Value(key),
+            Number,
+            Bytes,
+            Number,
+            Bytes,
+            Number,
+            Text,
+            Bool,
+            Usages
+        ],
         Returns::Type(promised_key),
         false
     ),
@@ -5015,6 +5072,10 @@ impl Emitter<'_> {
                 "host_subtle_gen" | "host_subtle_asym" => self.require_helpers(&["host_subtle"]),
                 // A JSON Web Key of an EC, Ed25519, X25519 or RSA key uses their runtime.
                 "host_subtle_jwk" => self.require_helpers(&["host_subtle", "host_subtle_asym"]),
+                // Wrapping exports and imports in any format, and RSA-OAEP wraps.
+                "host_subtle_wrap" => {
+                    self.require_helpers(&["host_subtle", "host_subtle_asym", "host_subtle_jwk"])
+                }
                 _ => {}
             }
         }
@@ -5033,6 +5094,8 @@ impl Emitter<'_> {
                                 | Typed::U16
                                 | Typed::I32
                                 | Typed::U32
+                                | Typed::I64
+                                | Typed::U64
                                 | Typed::F16
                                 | Typed::F32
                                 | Typed::F64
@@ -5269,6 +5332,8 @@ impl Emitter<'_> {
                         | Typed::U16
                         | Typed::I32
                         | Typed::U32
+                        | Typed::I64
+                        | Typed::U64
                 )
             )
         {

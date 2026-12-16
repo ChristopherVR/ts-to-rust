@@ -126,6 +126,8 @@ const TYPED = new Map([
   ['Uint16Array', 'typed<u16>'],
   ['Int32Array', 'typed<i32>'],
   ['Uint32Array', 'typed<u32>'],
+  ['BigInt64Array', 'typed<i64>'],
+  ['BigUint64Array', 'typed<u64>'],
 ]);
 // The float arrays `getRandomValues` takes, to throw Node.js's TypeMismatchError.
 const FLOAT_TYPED = new Map([['Float16Array', 'typed<f16>'], ['Float32Array', 'typed<f32>'], ['Float64Array', 'typed<f64>']]);
@@ -338,6 +340,7 @@ export function createHost(ctx) {
   function valueType(type) {
     const name = hostInterface(type);
     if (name) return HOST_TYPES.get(name).type;
+    if (keyAlgorithmType(type)) return 'host<cryptokey>';
     if (readResult(type)) return 'host<readresult>';
     // A JSON Web Key is a plain object: a dynamic value (see docs/language/dynamic-values.md).
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
@@ -394,8 +397,23 @@ export function createHost(ctx) {
     } else if (!['name', 'length', 'namedCurve', 'modulusLength', 'publicExponent'].includes(node.name.text)) {
       return undefined;
     }
-    if (!ts.isPropertyAccessExpression(owner) || owner.questionDotToken || owner.name.text !== 'algorithm') return undefined;
-    return interfaceAt(owner.expression) === 'CryptoKey' ? owner.expression : undefined;
+    if (ts.isPropertyAccessExpression(owner) && !owner.questionDotToken && owner.name.text === 'algorithm'
+        && interfaceAt(owner.expression) === 'CryptoKey') return owner.expression;
+    // A key's algorithm held as a value (`const a = key.algorithm as EcKeyAlgorithm`) is its key.
+    return keyAlgorithmType(checker.getTypeAtLocation(owner)) ? owner : undefined;
+  }
+
+  // A key's algorithm (`key.algorithm`, of a `KeyAlgorithm` interface or a union of them) as a
+  // value: the key itself, whose algorithm never changes, so reads of its members and identity
+  // (one object per key, as Node.js caches it) are the key's.
+  const KEY_ALGORITHMS = new Set(['KeyAlgorithm', 'EcKeyAlgorithm', 'AesKeyAlgorithm', 'HmacKeyAlgorithm', 'RsaKeyAlgorithm',
+    'RsaHashedKeyAlgorithm']);
+  function keyAlgorithmType(type) {
+    const parts = type?.isUnion?.() ? type.types : [type];
+    return parts.every(part => {
+      const symbol = part?.aliasSymbol ?? part?.getSymbol?.() ?? part?.symbol;
+      return KEY_ALGORITHMS.has(symbol?.name) && libraryDeclared(symbol);
+    });
   }
 
   // A Web Crypto algorithm (or hash) argument: a literal, or a const local initialized with one
@@ -429,7 +447,10 @@ export function createHost(ctx) {
     node = strip(node);
     if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) return true;
     if (ts.isIdentifier(node)) {
-      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      const symbol = checker.getSymbolAtLocation(node);
+      const declaration = symbol?.valueDeclaration;
+      // A parameter nothing assigns is as stable as a const binding.
+      if (declaration && ts.isParameter(declaration) && ts.isIdentifier(declaration.name)) return !ctx.assignedIn(symbol, declaration.parent);
       return Boolean(declaration && ts.isVariableDeclaration(declaration) && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const);
     }
     if (ts.isObjectLiteralExpression(node)) {
@@ -443,14 +464,88 @@ export function createHost(ctx) {
   // Crypto's case-insensitive matching does), with the object's other properties.
   function literalAlgorithm(node, what, allowed) {
     const literal = strip(algorithmNode(node));
-    let nameNode = literal;
     let properties = new Map();
-    if (ts.isObjectLiteralExpression(literal)) {
-      properties = literalProperties(literal, what, ['name', ...allowed]);
-      nameNode = properties.get('name') && !ts.isShorthandPropertyAssignment(properties.get('name')) && strip(properties.get('name'));
+    if (ts.isObjectLiteralExpression(literal)) properties = literalProperties(literal, what, ['name', ...allowed]);
+    const nameNode = algorithmNameNode(node);
+    if (nameNode && choiceOverrides.has(nameNode)) return { name: choiceOverrides.get(nameNode).toUpperCase(), properties };
+    if (!nameNode || !ts.isStringLiteralLike(nameNode)) {
+      fail(node, `${what}: the algorithm name must be a string literal, or a const local or unchanged parameter of string literal types`);
     }
-    if (!nameNode || !ts.isStringLiteralLike(nameNode)) fail(node, `${what}: the algorithm name must be a string literal`);
     return { name: nameNode.text.toUpperCase(), properties };
+  }
+
+  // The node naming an algorithm argument's algorithm: the string itself, or the `name`
+  // member of an object literal (the shorthand property of `{ name }`).
+  function algorithmNameNode(node) {
+    const literal = strip(algorithmNode(node));
+    if (!ts.isObjectLiteralExpression(literal)) return literal;
+    const property = literal.properties.find(item => item.name && ts.isIdentifier(item.name) && item.name.text === 'name');
+    if (!property) return undefined;
+    if (ts.isShorthandPropertyAssignment(property)) return property;
+    return ts.isPropertyAssignment(property) ? strip(property.initializer) : undefined;
+  }
+
+  // Algorithm names and key formats chosen at run time: a name (a const local, or a parameter
+  // nothing assigns) whose type is a union of string literals. The call lowers once for each
+  // literal (`choiceOverrides` gives the name while it does) and a test of the name picks the
+  // call, as Web Crypto's own name matching would; TypeScript's type limits the value to these.
+  const choiceOverrides = new Map();
+  let choiceCount = 0;
+  function runtimeChoices(node) {
+    if (!node || choiceOverrides.has(node) || ts.isStringLiteralLike(node)) return undefined;
+    const shorthand = ts.isShorthandPropertyAssignment(node);
+    if (!shorthand && !ts.isIdentifier(node)) return undefined;
+    const symbol = shorthand ? checker.getShorthandAssignmentValueSymbol(node) : checker.getSymbolAtLocation(node);
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration) return undefined;
+    const constant = ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+      && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const;
+    const parameter = ts.isParameter(declaration) && ts.isIdentifier(declaration.name) && !ctx.assignedIn(symbol, declaration.parent);
+    if (!constant && !parameter) return undefined;
+    const type = checker.getTypeOfSymbolAtLocation(symbol, node);
+    const parts = type.isUnion() ? type.types : [type];
+    if (!parts.every(part => part.isStringLiteral())) return undefined;
+    return parts.map(part => part.value);
+  }
+
+  // The argument positions of a method's key formats and algorithms.
+  const CHOICE_POSITIONS = {
+    importKey: { formats: [0], algorithms: [2] }, exportKey: { formats: [0], algorithms: [] },
+    generateKey: { formats: [], algorithms: [0] }, deriveBits: { formats: [], algorithms: [0] },
+    deriveKey: { formats: [], algorithms: [0, 2] }, wrapKey: { formats: [0], algorithms: [3] },
+    unwrapKey: { formats: [0], algorithms: [3, 4] }, encrypt: { formats: [], algorithms: [0] },
+    decrypt: { formats: [], algorithms: [0] }, sign: { formats: [], algorithms: [0] }, verify: { formats: [], algorithms: [0] },
+  };
+
+  function subtleCall(node, method, receiver, locals) {
+    const positions = CHOICE_POSITIONS[method];
+    const args = node.arguments;
+    const candidates = positions ? [...positions.formats.map(index => args[index] && strip(args[index])),
+      ...positions.algorithms.map(index => args[index] && algorithmNameNode(args[index]))] : [];
+    for (const candidate of candidates) {
+      const values = runtimeChoices(candidate);
+      if (!values) continue;
+      const name = '__tsr_choice' + choiceCount++;
+      const branches = values.map(value => {
+        choiceOverrides.set(candidate, value);
+        try {
+          return subtleCall(node, method, receiver, locals);
+        } finally {
+          choiceOverrides.delete(candidate);
+        }
+      });
+      if (branches.some(branch => branch.type !== branches[0].type)) {
+        fail(candidate, `crypto.subtle.${method}: the ${values.map(value => `'${value}'`).join(', ')} choices give results of different types; choose the result with a literal`);
+      }
+      const read = ts.isShorthandPropertyAssignment(candidate) ? ctx.shorthandValue(candidate, locals) : ctx.expression(candidate, locals);
+      if (read.type !== 'text') fail(candidate, `crypto.subtle.${method}: a chosen name must be a string`);
+      const text = value => ({ kind: 'textliteral', units: Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)) });
+      const chosen = branches.slice(0, -1).reduceRight((no, branch, index) => ({ kind: 'conditional',
+        test: { kind: 'binary', op: '===', left: { kind: 'variable', name }, right: text(values[index]) }, yes: branch.ir, no }),
+      branches.at(-1).ir);
+      return { type: branches[0].type, ir: { kind: 'bind', name, value: read.ir, then: chosen } };
+    }
+    return literalSubtleCall(node, method, receiver, locals);
   }
 
   // A hash (or curve) parameter: a string computed at run time, or `{ name }` of one.
@@ -486,10 +581,11 @@ export function createHost(ctx) {
   const noText = { kind: 'textliteral', units: [] };
   const literalFormat = (node, method, formats) => {
     const format = strip(node);
-    if (!ts.isStringLiteralLike(format) || !formats.includes(format.text)) {
+    const text = choiceOverrides.get(format) ?? (ts.isStringLiteralLike(format) ? format.text : undefined);
+    if (!formats.includes(text)) {
       fail(node, `${method}: the format must be ${formats.map(name => `'${name}'`).join(', ')}`);
     }
-    return format.text;
+    return text;
   };
   const emptyBytes = node => ctx.coerce({ type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', length: number(0) } }, 'bytes', node);
 
@@ -512,8 +608,9 @@ export function createHost(ctx) {
     return lower(properties.get('public'), locals, 'host<cryptokey>', 'the public key');
   }
 
-  // `crypto.subtle.method(...)` on a lowered `subtle` receiver.
-  function subtleCall(node, method, receiver, locals) {
+  // `crypto.subtle.method(...)` on a lowered `subtle` receiver, its algorithm names and formats
+  // known.
+  function literalSubtleCall(node, method, receiver, locals) {
     const args = node.arguments;
     if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
     const promise = inner => `promise<${inner}>`;
@@ -684,36 +781,57 @@ export function createHost(ctx) {
       return host(`deriveKey${kind}Aes`, [receiver, ...params, baseKey, aesKindIr(derived.name), lenIr, extractable, usages],
         promise('host<cryptokey>'));
     }
+    // The cipher of wrapKey and unwrapKey: AES-CBC (0), AES-CTR (1), AES-GCM (2), AES-KW (3) or
+    // RSA-OAEP (4), with its IV or counter, its counter or tag length and its additional data
+    // or label.
+    const wrapAlgorithm = (algNode, what) => {
+      const { name, properties } = literalAlgorithm(algNode, what, ['iv', 'counter', 'length', 'additionalData', 'tagLength', 'label']);
+      const kind = { 'AES-CBC': 0, 'AES-CTR': 1, 'AES-GCM': 2, 'AES-KW': 3, 'RSA-OAEP': 4 }[name];
+      if (kind === undefined) fail(algNode, `${what}: the ${name} algorithm is not supported by the host layer`);
+      const allowed = [['iv'], ['counter', 'length'], ['iv', 'additionalData', 'tagLength'], [], ['label']][kind];
+      for (const key of properties.keys()) if (key !== 'name' && !allowed.includes(key)) fail(algNode, `${what}: ${name} takes no ${key}`);
+      if (kind === 0 && !properties.has('iv')) fail(algNode, `${what}: AES-CBC needs an iv`);
+      if (kind === 1 && (!properties.has('counter') || !properties.has('length'))) fail(algNode, `${what}: AES-CTR needs counter and length`);
+      if (kind === 2 && !properties.has('iv')) fail(algNode, `${what}: AES-GCM needs an iv`);
+      const ivNode = properties.get('iv') ?? properties.get('counter');
+      const iv = ivNode ? lower(ivNode, locals, 'bytes', kind === 1 ? 'the counter' : 'the iv') : emptyBytes(algNode);
+      const numberNode = properties.get('length') ?? properties.get('tagLength');
+      const size = numberNode ? lower(numberNode, locals, 'f64', kind === 1 ? 'counter length' : 'tagLength') : number(kind === 2 ? 128 : 0);
+      const extraNode = properties.get('additionalData') ?? properties.get('label');
+      const extra = extraNode ? lower(extraNode, locals, 'bytes', kind === 4 ? 'the label' : 'additionalData') : emptyBytes(algNode);
+      return { kind, args: [number(kind), iv, size, extra] };
+    };
+    const FORMATS = ['raw', 'spki', 'pkcs8', 'jwk'];
     if (method === 'wrapKey') {
       if (args.length !== 4) fail(node, 'wrapKey takes a format, a key, a wrapping key and a wrap algorithm');
-      literalFormat(args[0], 'wrapKey', ['raw']);
+      const format = literalFormat(args[0], 'wrapKey', FORMATS);
       const key = lower(args[1], locals, 'host<cryptokey>', 'the key');
       const wrappingKey = lower(args[2], locals, 'host<cryptokey>', 'the wrapping key');
-      const { name } = literalAlgorithm(args[3], 'wrapKey', []);
-      if (name === 'AES-KW') {
-        return host('wrapKeyAesKw', [receiver, key, wrappingKey], promise('typed<u8>'));
-      }
-      fail(args[3], `wrapKey: the ${name} algorithm is not supported by the host layer`);
+      const wrap = wrapAlgorithm(args[3], 'wrapKey');
+      // Raw keys wrapped with AES need only the symmetric runtime.
+      if (format === 'raw' && wrap.kind !== 4) return host('wrapKeyRaw', [receiver, key, wrappingKey, ...wrap.args], promise('typed<u8>'));
+      return host('wrapKey', [receiver, number(FORMATS.indexOf(format)), key, wrappingKey, ...wrap.args], promise('typed<u8>'));
     }
     if (method === 'unwrapKey') {
       if (args.length !== 7) fail(node, 'unwrapKey takes a format, wrapped key, unwrapping key, unwrap algorithm, unwrapped key algorithm, extractable and usages');
-      literalFormat(args[0], 'unwrapKey', ['raw']);
+      const format = literalFormat(args[0], 'unwrapKey', FORMATS);
       const wrapped = lower(args[1], locals, 'bytes', 'the wrapped key');
       const unwrappingKey = lower(args[2], locals, 'host<cryptokey>', 'the unwrapping key');
-      const wrapAlg = literalAlgorithm(args[3], 'unwrapKey', []);
-      if (wrapAlg.name !== 'AES-KW') fail(args[3], `unwrapKey: the ${wrapAlg.name} algorithm is not supported by the host layer`);
-      const target = literalAlgorithm(args[4], 'unwrapKey target', ['hash']);
-      const extractable = lower(args[5], locals, 'bool', 'extractable');
-      const usages = usageBits(args[6]);
-      if (AES_NAMES.includes(target.name)) {
-        if (target.properties.has('hash')) fail(args[4], `unwrapKey: ${target.name} takes no hash`);
-        return host('unwrapKeyAesKwAes', [receiver, wrapped, unwrappingKey, aesKindIr(target.name), extractable, usages], promise('host<cryptokey>'));
+      const wrap = wrapAlgorithm(args[3], 'unwrapKey');
+      const target = literalAlgorithm(args[4], 'unwrapKey unwrappedKeyAlgorithm', ['hash', 'namedCurve', 'length']);
+      if (target.properties.has('length')) fail(args[4], 'unwrapKey: the length parameter is unsupported');
+      if (!(target.name in JWK_KINDS)) fail(args[4], `unwrapKey: target algorithm ${target.name} is not supported by the host layer`);
+      const asymmetric = target.name in ASYMMETRIC;
+      if (format === 'raw' && RSA_NAMES.includes(target.name)) fail(args[0], `unwrapKey: ${target.name} keys have no 'raw' format`);
+      if (!asymmetric && (format === 'spki' || format === 'pkcs8')) fail(args[0], `unwrapKey: ${target.name} keys have no '${format}' format`);
+      if (format === 'jwk' && (target.name === 'PBKDF2' || target.name === 'HKDF')) fail(args[0], `unwrapKey: ${target.name} keys have no 'jwk' format`);
+      if (['PBKDF2', 'HKDF', ...AES_NAMES].includes(target.name) && target.properties.has('hash')) fail(args[4], `unwrapKey: ${target.name} takes no hash`);
+      const param = algorithmParam(target.name, target.properties, args[4], locals, 'unwrapKey');
+      const rest = [number(JWK_KINDS[target.name]), param, lower(args[5], locals, 'bool', 'extractable'), usageBits(args[6])];
+      if (format === 'raw' && wrap.kind !== 4 && !asymmetric) {
+        return host('unwrapKeyRaw', [receiver, wrapped, unwrappingKey, ...wrap.args, ...rest], promise('host<cryptokey>'));
       }
-      if (target.name === 'HMAC') {
-        return host('unwrapKeyAesKwHmac', [receiver, wrapped, unwrappingKey, algorithmParam('HMAC', target.properties, args[4], locals, 'unwrapKey'),
-          extractable, usages], promise('host<cryptokey>'));
-      }
-      fail(args[4], `unwrapKey: target algorithm ${target.name} is not supported by the host layer`);
+      return host('unwrapKey', [receiver, number(FORMATS.indexOf(format)), wrapped, unwrappingKey, ...wrap.args, ...rest], promise('host<cryptokey>'));
     }
     if (method === 'encrypt' || method === 'decrypt') {
       if (args.length !== 3) fail(node, `${method} takes an algorithm, a key and data`);
@@ -2649,6 +2767,12 @@ export function createHost(ctx) {
       if (prop === 'type') return host('key.type', [lower(node.expression, locals, 'host<cryptokey>', 'the key')], 'text');
       if (prop === 'extractable') return host('key.extractable', [lower(node.expression, locals, 'host<cryptokey>', 'the key')], 'bool');
       if (prop === 'usages') return host('key.usages', [lower(node.expression, locals, 'host<cryptokey>', 'the key')], 'array<text>');
+      if (prop === 'algorithm') return { type: 'host<cryptokey>', ir: lower(node.expression, locals, 'host<cryptokey>', 'the key') };
+    }
+    if (ts.isPropertyAccessExpression(node) && keyAlgorithmType(checker.getTypeAtLocation(node.expression))) {
+      // `algorithm.hash` is read only as `algorithm.hash.name` (above): as a value it would be
+      // another object.
+      fail(node, `a key's algorithm supports name, length, namedCurve, modulusLength, publicExponent and hash.name, not ${node.name.text}`);
     }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Uint8Array'
         && libraryDeclared(checker.getSymbolAtLocation(node.expression)) && node.arguments?.length > 1

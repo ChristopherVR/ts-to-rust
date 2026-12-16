@@ -201,3 +201,73 @@ export async function aesKwAndDeriveHmac(): Promise<string> {
 }
 `);
 });
+
+// Algorithm names and key formats chosen at run time (a const local or an unchanged parameter
+// of string literal types), and a key's algorithm held as a value.
+test('Web Crypto algorithm names and formats chosen at run time, and key.algorithm as a value, match Node.js', async t => {
+  await matchesNode(t, `
+function hex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!;
+    out += (b < 16 ? '0' : '') + b.toString(16);
+  }
+  return out;
+}
+
+type AesName = 'AES-GCM' | 'AES-CBC' | 'AES-CTR' | 'AES-KW';
+
+async function aesKey(name: AesName, raw: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  return crypto.subtle.importKey('raw', raw, { name }, true, ['wrapKey']);
+}
+
+async function seal(name: 'AES-GCM' | 'AES-CBC', key: CryptoKey, data: Uint8Array<ArrayBuffer>): Promise<string> {
+  const iv = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) iv[i] = i;
+  return hex(new Uint8Array(await crypto.subtle.encrypt({ name, iv }, key, data)));
+}
+
+async function exported(format: 'spki' | 'pkcs8' | 'raw', key: CryptoKey): Promise<string> {
+  try {
+    return String((await crypto.subtle.exportKey(format, key)).byteLength);
+  } catch (error) {
+    return (error as Error).name + ': ' + (error as Error).message;
+  }
+}
+
+function describe(key: CryptoKey): string {
+  const algorithm = key.algorithm as AesKeyAlgorithm;
+  return algorithm.name + '/' + String(algorithm.length);
+}
+
+function curveOf(algorithm: EcKeyAlgorithm): string {
+  return algorithm.namedCurve;
+}
+
+export async function runtime(): Promise<string> {
+  const subtle = crypto.subtle;
+  const out: string[] = [];
+  const raw = new Uint8Array([1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46]);
+  for (const name of ['AES-GCM', 'AES-CBC', 'AES-CTR', 'AES-KW'] as const) {
+    out.push(describe(await aesKey(name, raw)));
+  }
+  const data = new TextEncoder().encode('chosen at run time');
+  for (const name of ['AES-GCM', 'AES-CBC'] as const) {
+    const key = await subtle.importKey('raw', raw, name, false, ['encrypt']);
+    out.push(await seal(name, key, data));
+  }
+  const pair = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-384' }, true, ['sign', 'verify']);
+  for (const format of ['spki', 'pkcs8', 'raw'] as const) {
+    out.push(format + ' ' + await exported(format, pair.publicKey) + ' ' + await exported(format, pair.privateKey));
+  }
+  const algorithm = pair.publicKey.algorithm as EcKeyAlgorithm;
+  out.push(algorithm.name, algorithm.namedCurve, curveOf(algorithm), curveOf(pair.privateKey.algorithm as EcKeyAlgorithm));
+  out.push(String(algorithm === pair.publicKey.algorithm), String(algorithm === pair.privateKey.algorithm));
+  const hmac = await subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-384' }, true, ['sign']);
+  const hmacAlgorithm: KeyAlgorithm = hmac.algorithm;
+  const detailed = hmacAlgorithm as HmacKeyAlgorithm;
+  out.push(hmacAlgorithm.name, detailed.hash.name, String(detailed.length));
+  return out.join('\\n');
+}
+`);
+});

@@ -32,6 +32,12 @@ release workflow uses it as the GitHub release notes.
   Stateful thenable literals also work at module level and in instance field initializers.
   A `then` can name its own `const`. A spread can copy methods from a module-level source or
   from the literal a function returns.
+- Web Crypto `wrapKey`/`unwrapKey` take `'raw'`, `'spki'`, `'pkcs8'` and `'jwk'` keys and wrap
+  with AES-KW, AES-GCM, AES-CBC, AES-CTR or RSA-OAEP. Algorithm names and key formats can come
+  from a union of string literals chosen at run time, and `key.algorithm` is a value that can be
+  stored in a local. `BigInt64Array` and `BigUint64Array` compile (construction, element reads
+  and writes, iteration, `slice`, `getRandomValues`). On `wasm32`, `node:crypto`'s `randomBytes`
+  and `randomUUID` use the host's `crypto.getRandomValues`.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.

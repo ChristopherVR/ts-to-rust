@@ -3,15 +3,14 @@
 /// docs/language/host-apis.md).
 ///
 /// Digests come from the RustCrypto crates (byte-exact: they are defined by their input), random
-/// bytes from the operating system (`getrandom`). A hash is an object with identity: `update`
+/// bytes from the operating system (`getrandom`), or on `wasm32` the JavaScript host's
+/// `crypto.getRandomValues`. A hash is an object with identity: `update`
 /// returns the same object, and after `digest` it throws Node.js's `Digest already called`.
 pub mod __tsr_host_node_crypto {
     #![allow(dead_code)]
 
     use super::__tsr_error::Error;
     use super::__tsr_host_node_buffer::{self as buffer, Buffer};
-    use ::std::boxed::Box;
-    use ::std::sync::{Arc, Mutex, MutexGuard};
     use ::std::vec::Vec;
 
     fn units(text: &str) -> Vec<u16> {
@@ -31,6 +30,9 @@ pub mod __tsr_host_node_crypto {
     }
 
     // @helper host_node_hash
+    use ::std::boxed::Box;
+    use ::std::sync::{Arc, Mutex, MutexGuard};
+
     /// A running digest (a hash or an HMAC).
     trait Digester: Send {
         fn update(&mut self, data: &[u8]);
@@ -249,8 +251,31 @@ pub mod __tsr_host_node_crypto {
     // @end-helper
 
     // @helper host_node_random
+    /// Random bytes from the operating system, or on `wasm32` from the JavaScript host's
+    /// `crypto.getRandomValues` (Node.js's, a browser's or a worker's).
     fn fill_random(bytes: &mut [u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
         ::getrandom::fill(bytes).expect("the operating system's random source");
+        #[cfg(target_arch = "wasm32")]
+        node_random_host::fill(bytes);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    mod node_random_host {
+        use ::wasm_bindgen::prelude::*;
+
+        #[wasm_bindgen]
+        unsafe extern "C" {
+            #[wasm_bindgen(js_namespace = crypto, js_name = getRandomValues)]
+            fn __tsr_get_random_values(bytes: &mut [u8]);
+        }
+
+        /// `crypto.getRandomValues` fills at most 65536 bytes a call.
+        pub(super) fn fill(bytes: &mut [u8]) {
+            for chunk in bytes.chunks_mut(65_536) {
+                __tsr_get_random_values(chunk);
+            }
+        }
     }
 
     // Node formats large, integral sizes with underscores and spells nonfinite numbers and
