@@ -870,7 +870,7 @@ export function createPromiseLowering(ctx) {
     if (actual !== node && isThenable(ctx.typeAt(actual))) node = actual;
     const method = thenMethod(node);
     const binding = !method && ctx.thenBinding(node);
-    if (!method && !binding) return;
+    if (!method && !binding) return likeValue(node, locals, defer);
     const awaited = checker.getAwaitedType(ctx.typeAt(node));
     let inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node))
       : awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
@@ -1161,7 +1161,16 @@ export function createPromiseLowering(ctx) {
         const value = ctx.expression(arg, locals);
         const items = ctx.elementOf(value.type);
         const item = ctx.typeAt(arg).getNumberIndexType?.();
-        if (isThenable(item)) {
+        const like = isThenable(item) && items && ctx.unionAt(items)?.members.some(promisedOf);
+        if (like) {
+          // PromiseLike elements: each a promise or an instance of the program's thenable
+          // classes, adopted as the combinator reaches it.
+          const local = ctx.receiverName();
+          const job = promiseOrThenable(arg, { type: items, ir: { kind: 'variable', name: local } }, true, item);
+          if (!job || job.type !== `promise<${element}>`) fail(arg, 'unsupported thenable array');
+          input = { kind: 'arraycallback', op: 'map', input: value.ir,
+            callback: { element: local, type: job.type, body: [{ kind: 'return', value: job.ir }] } };
+        } else if (isThenable(item)) {
           const binding = ctx.thenBinding(arg, item);
           if (!items || !binding) fail(arg, 'unsupported thenable array');
           const local = ctx.receiverName();
@@ -1331,7 +1340,8 @@ export function createPromiseLowering(ctx) {
   function awaitOperand(node, locals, expected) {
     const adopted = assimilate(node, locals, false, expected);
     if (adopted) {
-      assimilated.add(adopted);
+      // A PromiseLike value that is a promise is awaited itself, so it is not fresh.
+      if (!likeResults.has(adopted)) assimilated.add(adopted);
       return adopted;
     }
     if (!isThenable(ctx.typeAt(node))) return ctx.expression(node, locals);
@@ -1348,28 +1358,53 @@ export function createPromiseLowering(ctx) {
     return value;
   }
 
+  // A `PromiseLike<T>` expression (or a union naming the promise and a thenable class) as
+  // PromiseResolve makes it: see `promiseOrThenable`. Undefined for any other expression.
+  const likeResults = new WeakSet();
+  function likeValue(node, locals, defer) {
+    const type = ctx.typeAt(node);
+    const parts = type.isUnion() ? type.types : [type];
+    if (!parts.some(part => ctx.promiseLikeRoots?.(part)) && !(parts.some(isPromiseType) && parts.length === 2)) return;
+    const value = ctx.expression(node, locals);
+    const either = value && promiseOrThenable(node, value, defer);
+    if (either) likeResults.add(either);
+    return either;
+  }
+
   // A value that is a promise or an instance of one of the program's thenable classes (a
   // `PromiseLike<T>`, held as a union of the promise and the classes' root): the promise
-  // itself, or a new promise that calls the instance's then in a job, as await does.
-  function promiseOrThenable(node, value) {
+  // itself, or a new promise that calls the instance's then in a job, as PromiseResolve does.
+  // `defer` leaves the lookup of then to whoever adopts the new promise (a combinator, the
+  // resolving function or an async function's return), as Node reads it there.
+  function promiseOrThenable(node, value, defer = false, source = ctx.typeAt(node)) {
     const union = ctx.unionAt(value.type);
     const pending = union?.members.find(promisedOf);
-    const object = union?.members.find(member => member.startsWith('class<'));
-    if (!pending || !object || union.members.length !== 2 || union.type !== value.type) return;
-    const parts = ctx.typeAt(node).isUnion() ? ctx.typeAt(node).types : [ctx.typeAt(node)];
-    const instance = parts.find(part => !isPromiseType(part) && isThenable(part)) ?? ctx.typeAt(node);
-    const binding = ctx.thenBinding(node, ctx.promiseLikeClass?.(instance) ?? instance);
-    if (!binding) return;
-    const awaited = checker.getAwaitedType(ctx.typeAt(node));
+    const objects = union?.members.filter(member => member.startsWith('class<'));
+    if (!pending || !objects.length || union.members.length !== objects.length + 1 || union.type !== value.type) return;
+    const parts = source.isUnion() ? source.types : [source];
+    const thenable = parts.find(part => !isPromiseType(part) && isThenable(part)) ?? source;
+    // A PromiseLike value: the roots of the classes it may hold. Otherwise (`Promise<T> | C`)
+    // the one class named.
+    const roots = ctx.promiseLikeRoots?.(thenable) ?? [{ type: objects[0], instance: thenable }];
+    if (roots.length !== objects.length || roots.some(root => !objects.includes(root.type))) return;
+    const awaited = checker.getAwaitedType(source);
     const inner = awaited && ctx.valueType(awaited);
     if (!inner || promisedOf(pending) !== inner) fail(node, 'unsupported thenable result');
     const type = `promise<${inner}>`;
     const name = ctx.receiverName();
     const input = { kind: 'variable', name };
-    const adopted = boundThenable(node, { kind: 'union', op: 'get', value: input, type: object }, binding, type, inner, false, instance);
-    return { type, ir: { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
-      test: { kind: 'union', op: 'is', value: input, type: pending },
-      yes: { kind: 'union', op: 'get', value: input, type: pending }, no: adopted.ir } } };
+    const adopted = [];
+    for (const root of roots) {
+      const binding = ctx.thenBinding(node, root.instance);
+      if (!binding) return;
+      adopted.push(boundThenable(node, { kind: 'union', op: 'get', value: input, type: root.type }, binding, type, inner, defer, root.instance).ir);
+    }
+    // Is it the promise, else each root's instance in turn (the last needs no test).
+    const tests = [pending, ...roots.slice(0, -1).map(root => root.type)];
+    const branches = [{ kind: 'union', op: 'get', value: input, type: pending }, ...adopted];
+    const then = tests.reduceRight((no, test, index) => ({ kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: input, type: test }, yes: branches[index], no }), branches.at(-1));
+    return { type, ir: { kind: 'bind', name, value: value.ir, then } };
   }
 
   // Promise expressions; undefined for anything else.

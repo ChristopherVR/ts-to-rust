@@ -574,6 +574,33 @@ function forwardingThens(program, files, checker, edits, fail) {
     }
   }
   if (!classes.size) return false;
+  // Every class of the program with a then, for PromiseLike receivers.
+  const thenClasses = [];
+  for (const file of files) {
+    (function visit(node) {
+      if (ts.isClassLike(node)) {
+        const instance = checker.getTypeAtLocation(node);
+        if (checker.getPropertyOfType(instance, 'then')) thenClasses.push(instance);
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  // The root of the classes a `PromiseLike<T>` receiver may hold, when they all forward and
+  // descend from it (as src/transpile.mjs requires to hold the value at all).
+  const likeRoot = type => {
+    const symbol = type.getSymbol();
+    if (symbol?.name !== 'PromiseLike' || !symbol.declarations?.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return;
+    const candidates = thenClasses.filter(instance => checker.isTypeAssignableTo(instance, type));
+    if (!candidates.length || !candidates.every(instance => forwarding(instance))) return;
+    const descends = (instance, ancestor) => {
+      for (let current = instance; current; current = checker.getBaseTypes(current)[0]) {
+        if (current.getSymbol() === ancestor.getSymbol()) return true;
+        if (!(current.objectFlags & ts.ObjectFlags.ClassOrInterface)) return false;
+      }
+      return false;
+    };
+    return candidates.filter(top => !candidates.some(other => other !== top && descends(top, other)));
+  };
   for (const file of files) {
     (function visit(node) {
       // A subclass replacing then would need its own forwarding body.
@@ -590,6 +617,26 @@ function forwardingThens(program, files, checker, edits, fail) {
         let type = checker.getNonNullableType(receiver);
         if (type.isTypeParameter()) type = checker.getBaseConstraintOfType(type) ?? type;
         const info = !type.isUnion() && forwarding(checker.getApparentType(type));
+        const roots = !info && !receiver.isUnion() && likeRoot(receiver);
+        if (roots) {
+          // A PromiseLike receiver holds a promise or an instance of the root's family: an
+          // instance runs its body up to the promise now, as the call would; a promise is
+          // called itself. Both give the promise the method returns.
+          const target = ts.skipParentheses(node.expression.expression);
+          if (!ts.isIdentifier(target)) fail(node.expression.expression, 'name the PromiseLike receiver of a then call first');
+          if (!node.arguments.every(effectFree)) fail(node, 'a promise-forwarding then call needs function, name or null arguments');
+          const name = target.text;
+          const call = `.then(${node.arguments.map(arg => arg.getText()).join(', ')})`;
+          const awaited = checker.typeToString(checker.getAwaitedType(receiver) ?? checker.getAnyType());
+          if (roots.some(root => !root.getSymbol()?.valueDeclaration || root.getSymbol().valueDeclaration.getSourceFile() !== file
+              || !ts.isSourceFile(root.getSymbol().valueDeclaration.parent))) {
+            fail(node, 'a then call on a PromiseLike value needs the classes it may hold declared at the top level of its module');
+          }
+          const forwarded = `.${THEN_PROMISE}(${callbackTag(node.arguments[0])}, ${callbackTag(node.arguments[1])})${call}`;
+          const branches = roots.map(root => `${name} instanceof ${root.getSymbol().name} ? ${name}${forwarded} : `).join('');
+          edits.get(file).push({ start: node.getStart(), end: node.end, text: `(${branches}(${name} as Promise<${awaited}>)${call})` });
+          return;
+        }
         if (info) {
           if (!node.arguments.every(effectFree)) fail(node, 'a promise-forwarding then call needs function, name or null arguments');
           if (receiver.isUnion()) fail(node.expression.expression, 'narrow the receiver of a promise-forwarding then call first');

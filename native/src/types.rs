@@ -596,9 +596,15 @@ impl Scalar {
     /// Primitives can be combined with a Date, a typed array, or any combination of
     /// Buffer, numeric typed arrays and one ordinary array or class. Keep the traceable member last.
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
-        if let [promise, object] = members
+        // A PromiseLike value: a promise or an instance of one of the thenable classes' roots.
+        if let [promise, objects @ ..] = members
             && promise.promised().is_some()
-            && object.is_class()
+            && !objects.is_empty()
+            && objects.iter().all(|object| object.is_class())
+            && objects
+                .iter()
+                .enumerate()
+                .all(|(index, object)| !objects[..index].contains(object))
         {
             return Some(Self::intern(Def::Union(members.to_vec())));
         }

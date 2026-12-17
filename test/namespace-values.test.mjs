@@ -442,6 +442,35 @@ export function main(): string { return A + ' | ' + B + ' | ' + order.join(); }
 `,
 }, ['main']));
 
+// An immediate and a timer pending at once, where Node's loop fixes their order: set in a timer
+// callback (or the jobs after it), the immediate runs in the check phase that follows, after
+// the timers due in that phase and before the new timer; the immediates a check phase began
+// with run before a timer set in that phase.
+test('top-level await can wait for immediates and timers in an order Node.js fixes', t => compareModules(t, {
+  'log.ts': 'export const order: string[] = [];\n',
+  'entry.ts': `import { order } from './log.js';
+await new Promise<void>(resolve => setTimeout(() => { setTimeout(() => order.push('t'), 0); setImmediate(() => order.push('i')); resolve(); }, 2));
+await new Promise<void>(resolve => setTimeout(resolve, 2));
+setTimeout(() => order.push('t2'), 0);
+setImmediate(() => order.push('i2'));
+await new Promise<void>(resolve => setTimeout(resolve, 5));
+await new Promise<void>(resolve => {
+  setTimeout(() => order.push('p1'), 3);
+  setTimeout(() => { order.push('p2'); setImmediate(() => order.push('i3')); setTimeout(() => order.push('t3'), 1); resolve(); }, 3);
+});
+await new Promise<void>(resolve => setTimeout(resolve, 5));
+await new Promise<void>(resolve => setImmediate(() => {
+  setImmediate(() => order.push('i4'));
+  resolve();
+}));
+await new Promise<void>(resolve => {
+  setImmediate(() => { order.push('i5'); setTimeout(() => { order.push('t5'); resolve(); }, 1); });
+  setImmediate(() => order.push('i6'));
+});
+export function main(): string { return order.join(); }
+`,
+}, ['main']));
+
 test('namespace values and cycles that cannot be compiled exactly fail at conversion', t => {
   const lib = { 'lib.ts': LIB };
   const cycle = line => ({
@@ -497,6 +526,12 @@ export function main(): string { return JSON.stringify(lib, null, gap()); }` }, 
       'c.ts': 'await new Promise<void>(resolve => setTimeout(resolve, 3));\nawait new Promise<void>(resolve => setTimeout(resolve, 1));\nexport const C: number = 2;\n',
       'entry.ts': "import { A } from './a.js';\nimport { C } from './c.js';\nexport function main(): string { return String(A + C); }\n",
     }, /a timer set while a longer timer of an earlier task is pending/u],
+    ['a top-level immediate set in a timer callback while a later timer of an earlier task is pending', {
+      'entry.ts': "await new Promise<void>(resolve => { setTimeout(() => setImmediate(resolve), 1); setTimeout(() => {}, 3); });\nexport function main(): string { return 'x'; }\n",
+    }, /a timer and a setImmediate callback pending at once/u],
+    ['a top-level timer and an immediate both set in an immediate callback', {
+      'entry.ts': "await new Promise<void>(resolve => setImmediate(() => { setTimeout(() => {}, 1); setImmediate(resolve); }));\nexport function main(): string { return 'x'; }\n",
+    }, /a timer and a setImmediate callback pending at once/u],
     ['a top-level timer still pending when the modules load', {
       'entry.ts': "await new Promise<void>(resolve => { setTimeout(() => {}, 5); resolve(); });\nexport function main(): string { return 'x'; }\n",
     }, /a timer is still pending when the modules finish loading/u],
