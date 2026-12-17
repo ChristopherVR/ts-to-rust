@@ -692,6 +692,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const genericDecls = keyed();
   const pendingClasses = [];
   let membersReady = false;
+  // While roots are first placed, a class whose generic base takes a class argument not yet
+  // placed waits (`extends Factory<Animal>`); it is placed once the other classes are.
+  let deferBases = false;
   let classesLowering = false;
   const takenFnNames = new Set();
   const pendingDispatch = [];
@@ -4348,6 +4351,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               declare(declaration.name, decoder, decoders);
               continue;
             }
+          }
+          // `const fallback = shared`, where `shared` holds an object: the same object.
+          const named = declaration.initializer && stripAssertions(declaration.initializer);
+          const namedBinding = named && ts.isIdentifier(named) && symbols.get(checker.getSymbolAtLocation(named));
+          if (namedBinding?.state && handleOf(namedBinding.type ?? '') && namedBinding.declaration.parent.flags & ts.NodeFlags.Const) {
+            const binding = stateBinding(declaration, module, index, publicBinding, hasExport);
+            declare(declaration.name, binding, symbols);
+            constants.set(declaration, binding);
+            continue;
           }
           const name = moduleBindingName(declaration.name);
           const binding = { declaration, name, module, exported: publicBinding };
@@ -20317,6 +20329,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let base = named && classBySymbol.get(canonical(checker.getSymbolAtLocation(named)));
     if (base?.generic) {
       base = classOfType(checker.getTypeAtLocation(heritage), heritage);
+      if (!base && deferBases && !info.template) {
+        info.based = false;
+        info.deferredBase = true;
+        return;
+      }
       if (!base) fail(heritage, 'unsupported type arguments of a generic base class');
     } else if (heritage.typeArguments?.length) {
       fail(heritage, 'extending a generic class is unsupported');
@@ -20730,11 +20747,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // The depth and root of a class, from its bases.
   function placeClass(info) {
-    if (info.root) return;
+    if (info.root) return true;
     resolveBase(info);
-    if (info.base) placeClass(info.base);
+    if (info.deferredBase) return false;
+    if (info.base && !placeClass(info.base)) return false;
     info.depth = info.base ? info.base.depth + 1 : 0;
     info.root = info.base ? info.base.root : info.unionBase ?? info;
+    return true;
   }
 
   // Members (`collectMembers`) and signatures (`bindMembers`) of a class, under the type
@@ -21158,8 +21177,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (info.generic) info.baseUnit = base;
       }
     }
+    deferBases = true;
     for (const info of [...classList]) resolveBase(info);
     mergeClassUnions();
+    for (const info of [...classList]) placeClass(info);
+    deferBases = false;
+    for (const info of classList) info.deferredBase = false;
     for (const info of [...classList]) placeClass(info);
     // Members of every class before any signature; classes instantiated meanwhile join in.
     for (const [flag, work] of [['collected', collectMembers], ['bound', bindMembers]]) {
@@ -21386,6 +21409,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function classIterator(value, node, asIterator = false) {
     let type = checker.getNonNullableType(typeAt(node));
     if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
+    // A type parameter of generic code stands for the class it is instantiated with.
+    else if (type.flags & ts.TypeFlags.TypeParameter) type = typeSources.get(typeSubst)?.get(type) ?? type;
     const info = classInstance(type);
     if (!info || !classOf(value.type)) return undefined;
     const find = (start, key) => {
@@ -24588,6 +24613,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           + constantName(binding) + ' could not be computed from them' + (result.error ? ': ' + result.error : ''));
       }
       return literal;
+    }
+    // A constant naming another one that holds an object (`const fallback = shared`) holds that
+    // object: its value is found by evaluating the modules, which keeps the object shared.
+    if (initializer && ts.isIdentifier(stripAssertions(initializer)) && containsClassConstructor(stripAssertions(initializer))) {
+      evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+      const result = evaluateModules(binding.module, constantName(binding), binding.declaration.defaultExport);
+      const literal = !result.error && materialize(result.value, binding.type, initializer);
+      if (literal) return literal;
     }
     const before = new Set(usedData);
     try {

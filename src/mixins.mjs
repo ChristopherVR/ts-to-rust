@@ -153,8 +153,29 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       if (!heritage || !ts.isIdentifier(heritage.expression)) continue;
       const baseIndex = fn.parameters.findIndex(parameter => ts.isIdentifier(parameter.name)
         && parameter.name.text === heritage.expression.text);
-      if (baseIndex < 0) continue;
       const symbol = checker.getSymbolAtLocation(nameNode);
+      if (baseIndex < 0) {
+        // A factory returning a class that extends a module-level class (`function make(s) {
+        // return class extends Animal { ... }; }`), used only as the base of module-level classes
+        // (`class Loud extends make('!')`): each application is a class of its own, as for mixins.
+        const base = checker.getSymbolAtLocation(heritage.expression)?.valueDeclaration;
+        if (!base || !ts.isClassDeclaration(base) || !ts.isSourceFile(base.parent) || base.getSourceFile() !== file) continue;
+        let onlyBases = true;
+        let applications = 0;
+        (function visit(node) {
+          if (ts.isIdentifier(node) && node !== nameNode && checker.getSymbolAtLocation(node) === symbol) {
+            const call = node.parent;
+            const clause = call.parent;
+            if (ts.isCallExpression(call) && call.expression === node && ts.isExpressionWithTypeArguments(clause)
+                && ts.isHeritageClause(clause.parent) && ts.isClassDeclaration(clause.parent.parent) && ts.isSourceFile(clause.parent.parent.parent)) applications++;
+            else onlyBases = false;
+          }
+          ts.forEachChild(node, visit);
+        })(file);
+        if (!onlyBases || !applications) continue;
+        mixins.set(symbol, { fn, statement, name: nameNode.text, classNode, baseIndex: -1, fixedBase: heritage.expression.text, file });
+        continue;
+      }
       mixins.set(symbol, { fn, statement, name: nameNode.text, classNode, baseIndex, file });
     }
   }
@@ -248,7 +269,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
   for (const application of applied.values()) {
     const { call, mixin } = application;
     const parent = call.parent;
-    const base = call.arguments[mixin.baseIndex];
+    const base = mixin.baseIndex < 0 || call.arguments[mixin.baseIndex];
     if (!base) fail(call, `pass the base class to mixin ${mixin.name}`);
     const outer = ts.isCallExpression(parent) && applied.get(parent);
     if (outer && parent.arguments[outer.mixin.baseIndex] === call) continue;
@@ -308,9 +329,11 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       const { mixin } = applied.get(application);
       if (place.kind === 'construct') checkConstruction(mixin);
       const baseArgument = application.arguments[mixin.baseIndex];
-      const innerBase = stripParens(baseArgument);
+      const innerBase = baseArgument && stripParens(baseArgument);
       let baseText;
-      if (ts.isCallExpression(innerBase) && applied.has(innerBase)) {
+      if (mixin.baseIndex < 0) {
+        baseText = mixin.fixedBase;
+      } else if (ts.isCallExpression(innerBase) && applied.has(innerBase)) {
         baseText = generate(innerBase);
       } else if (ts.isIdentifier(innerBase) || ts.isPropertyAccessExpression(innerBase)) {
         if (place.kind === 'construct') {
@@ -550,7 +573,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
     if (classNode.typeParameters?.length) fail(classNode, 'generic mixin classes are unsupported');
     if (ts.canHaveDecorators(classNode) && ts.getDecorators(classNode)?.length) fail(classNode, 'decorators on mixin classes are unsupported');
     const baseParameter = mixin.fn.parameters[mixin.baseIndex];
-    const baseSymbol = checker.getSymbolAtLocation(baseParameter.name);
+    const baseSymbol = baseParameter && checker.getSymbolAtLocation(baseParameter.name);
     const typeParameters = new Set((mixin.fn.typeParameters ?? []).map(parameter => checker.getSymbolAtLocation(parameter.name)));
     const innerName = ts.isClassDeclaration(classNode) || classNode.name ? classNode.name : undefined;
     const innerSymbol = innerName && checker.getSymbolAtLocation(innerName);
@@ -565,7 +588,8 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
         fail(ctor, 'a mixin class constructor must take `...args: any[]` and pass them to super(...args)');
       }
       restSymbol = checker.getSymbolAtLocation(rest.name);
-      baseType ??= checker.getTypeAtLocation(stripParens(application.arguments[mixin.baseIndex]));
+      baseType ??= checker.getTypeAtLocation(mixin.baseIndex < 0 ? classNode.heritageClauses[0].types[0].expression
+        : stripParens(application.arguments[mixin.baseIndex]));
       const signatures = baseType.getConstructSignatures();
       if (signatures.length !== 1) fail(application, 'the base of a mixin with a constructor must have exactly one constructor signature');
       const signature = signatures[0];

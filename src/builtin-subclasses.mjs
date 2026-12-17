@@ -12,8 +12,10 @@
 // A generic class extends a generic generated class. `WeakMap` and `WeakSet` are written the same
 // way, without iteration.
 //
-// What the generated class cannot be is a `Map` or `Set` itself, so the uses that need one fail
-// at conversion: passing an instance where a `Map` or `Set` type is expected, built-in members
+// What the generated class cannot be is a `Map` or `Set` itself. An instance given for a `Map` or
+// `Set` parameter of a module function is passed to a copy of the function typed with its class
+// (see `passedOn`); other uses that need a built-in fail at conversion: storing an instance
+// where a `Map` or `Set` type is expected, built-in members
 // other than the ones written here (`Map.groupBy` through the subclass), and `instanceof Map` of
 // a value whose type does not tell whether it is an instance of such a class.
 import ts from 'typescript';
@@ -172,6 +174,8 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
   const familyType = type => rootsOfType(type).roots.size > 0;
 
   const replacements = new Map();
+  // Copies of functions given instances for a Map or Set parameter (see `passedOn`).
+  const copies = new Map();
   let importer;
   const statementOf = node => {
     let statement = node;
@@ -355,10 +359,68 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
     if (!expected.collection) return;
     const root = [...rootsOfType(type).roots].find(own => !expected.roots.has(own));
     if (!root) return;
+    if (passedOn(node, type, root)) return;
     const hint = root.kind.startsWith('Weak') ? '' : ` (copy it: new ${root.kind}(x))`;
     fail(node, `an instance of a class extending ${root.kind} cannot be used as a built-in ${root.kind}${hint}`);
   }
 
+  // A function taking the instance for a `Map`, `ReadonlyMap`, `Set` or `ReadonlySet` parameter
+  // (`fill(registry)` for `function fill(m: Map<string, number>)`) is called in a copy of the
+  // function whose parameter has the instance's class: its member calls are then the class's
+  // (overrides included) on the same object, which the caller keeps seeing, as in JavaScript.
+  function passedOn(node, type, root) {
+    if (root.kind.startsWith('Weak')) return false;
+    let outer = node;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const call = outer.parent;
+    if (!(ts.isCallExpression(call) && call.arguments.includes(outer) && ts.isIdentifier(call.expression))) return false;
+    const declaration = checker.getResolvedSignature(call)?.getDeclaration();
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body || !declaration.name
+        || declaration.getSourceFile() !== node.getSourceFile() || !ts.isSourceFile(declaration.parent)) return false;
+    const index = call.arguments.indexOf(outer);
+    const parameter = declaration.parameters[index];
+    if (!parameter || parameter.dotDotDotToken || !ts.isIdentifier(parameter.name)) return false;
+    const reference = parameter.type && ts.isTypeReferenceNode(parameter.type) ? parameter.type : undefined;
+    const symbol = reference && checker.getSymbolAtLocation(reference.typeName);
+    const kinds = root.kind === 'Map' ? ['Map', 'ReadonlyMap'] : ['Set', 'ReadonlySet'];
+    if (!symbol || !kinds.includes(symbol.name) || !libraryOnly(symbol)) return false;
+    const builtinParameter = other => {
+      const type = declaration.parameters[other]?.type;
+      const named = type && ts.isTypeReferenceNode(type) && checker.getSymbolAtLocation(type.typeName);
+      return Boolean(named && COLLECTION_TYPES.has(named.name) && libraryOnly(named));
+    };
+    if (call.arguments.some((argument, other) => other !== index && builtinParameter(other) && familyType(checker.getTypeAtLocation(argument)))) {
+      fail(call, `passing instances of classes extending ${root.kind} for two parameters of ${declaration.name.text} is unsupported`);
+    }
+    // The function may use the parameter only as the instance can be used: its members, its
+    // entries and comparisons.
+    const parameterSymbol = checker.getSymbolAtLocation(parameter.name);
+    (function visit(child) {
+      if (ts.isIdentifier(child) && child !== parameter.name && checker.getSymbolAtLocation(child) === parameterSymbol) {
+        let use = child;
+        while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+        const parent = use.parent;
+        const ok = ts.isPropertyAccessExpression(parent) && parent.expression === use
+            && !(ts.isBinaryExpression(parent.parent) && parent.parent.left === parent && ts.isAssignmentOperator(parent.parent.operatorToken.kind))
+          || ts.isForOfStatement(parent) && parent.expression === use
+          || ts.isSpreadElement(parent);
+        if (!ok) {
+          fail(child, `${declaration.name.text} is given an instance of ${root.label} for ${parameter.name.text}, which it may only use for its members, iteration and spreading (not compare, keep, return, pass on or assign)`);
+        }
+      }
+      ts.forEachChild(child, visit);
+    })(declaration.body);
+    const classText = checker.typeToString(type, declaration, ts.TypeFormatFlags.NoTruncation);
+    const key = `${index}\0${classText}`;
+    if (!copies.has(declaration)) copies.set(declaration, new Map());
+    let copy = copies.get(declaration).get(key);
+    if (!copy) {
+      copy = { name: fresh(`${declaration.name.text}_${classText.replace(/[^A-Za-z0-9]+/gu, '')}`), parameter, classText };
+      copies.get(declaration).set(key, copy);
+    }
+    replacements.set(call.expression, () => copy.name);
+    return true;
+  }
   for (const root of roots) {
     const { node, heritage, kind } = root;
     const file = node.getSourceFile();
@@ -401,6 +463,17 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
     edits.get(file).push({ start: at, end: at, text: text + '\n', order: -1 });
   }
 
+  for (const [declaration, list] of copies) {
+    const file = declaration.getSourceFile();
+    for (const copy of list.values()) {
+      const text = emitNode(declaration, child => child === declaration ? undefined
+        : child === declaration.name ? copy.name
+          : child === copy.parameter.type ? copy.classText
+            : ts.isModifier(child) && (child.kind === K.ExportKeyword || child.kind === K.DefaultKeyword) ? ''
+              : override(child));
+      edits.get(file).push({ start: declaration.end, end: declaration.end, text: '\n' + text, order: 2 });
+    }
+  }
   if (importer) {
     for (const file of importer.files()) {
       const at = afterImports(file);

@@ -112,6 +112,17 @@ release workflow uses it as the GitHub release notes.
   object as `this`), the pipe `signal` option and the writable controller's `signal`,
   `ReadableStream.from` of an async generator, a `DecompressionStream` format of a union, and
   chunk types of `any` the callbacks show.
+- Classes are constructor values: a class (also one declared in a function, or returned as
+  `return class { ... }` from a function declared to return a constructor type) can be passed,
+  stored in arrays, records, `Map`s and fields, and returned where `new (...) => T` or
+  `typeof C` is expected, also across modules; `new ctor(...)`, `x instanceof ctor`,
+  `ctor.name`, `===` and static members read, assigned and called through a `typeof C` value
+  match JavaScript. A module-level class can extend a call of a function returning a class
+  (`class Loud extends make('!')`). Instances of classes extending `Map` or `Set` can be passed for `Map`,
+  `ReadonlyMap`, `Set` and `ReadonlySet` parameters of module functions, which change the same
+  object and call its overrides. A module constant naming another constant that holds an object
+  (`const fallback = shared`) no longer produces invalid compiler output, and a class can extend
+  an instantiation of a generic class with class type arguments (`extends Factory<Animal>`).
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend
