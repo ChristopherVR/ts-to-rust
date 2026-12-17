@@ -21922,6 +21922,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (constantOf(ir) !== undefined) return constantOf(ir) ? updateIr(call.right, locals) : [];
         return [{ kind: 'if', test: ir, yes: updateIr(call.right, locals) }];
       }
+      // `a ? f() : g();` as a statement: `if (a) f(); else g();`.
+      if (ts.isConditionalExpression(call)) {
+        const test = condition(call.condition, locals);
+        // A branch that is a name or a literal (`a ? f() : undefined;`) does nothing.
+        const branch = part => {
+          const bare = stripParens(part);
+          return ts.isIdentifier(bare) || ts.isLiteralExpression(bare) || [K.NullKeyword, K.TrueKeyword, K.FalseKeyword].includes(bare.kind)
+            ? [] : updateIr(part, locals);
+        };
+        if (constantOf(test.ir) !== undefined) return branch(constantOf(test.ir) ? call.whenTrue : call.whenFalse);
+        return [{ kind: 'if', test: test.ir, yes: branch(call.whenTrue), no: branch(call.whenFalse) }];
+      }
       const fallback = fallbackCall(call, locals, true);
       if (fallback) return [fallback.statement];
       if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)

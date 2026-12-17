@@ -552,6 +552,24 @@ export function fromTuple(): string {
 `, ['withDefault', 'withRest', 'nested', 'fromObject', 'fromTuple']);
 });
 
+test('destructuring assignments of an existing array whose value is not read, and conditional expression statements', async t => {
+  await compareStrings(t, `const log: string[] = [];
+function f(s: string): number { log.push(s); return s.length; }
+export function main(): string {
+  let a = 0, b = 0; const xs: [number, number] = [1, 2]; const ys: [number, number] = [5, 6]; const flag = xs.length > 1;
+  flag && ([a, b] = xs);
+  const out: string[] = [a + ',' + b];
+  xs.length > 5 ? ([a, b] = xs) : ([b, a] = ys);
+  out.push(a + ',' + b);
+  void (flag || ([a] = xs));
+  flag ? (a += 1, f('x')) : f('yy');
+  a > 0 ? log.push('p') : undefined;
+  (b === 5) ? (b++, f('z')) : f('w');
+  return out.join(' ') + ' ' + a + ',' + b + ' ' + log.join('');
+}
+`, ['main']);
+});
+
 test('a var a closure reads only after an assignment', async t => {
   await compareStrings(t, `
 function make(flag: boolean): () => number {
