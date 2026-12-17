@@ -1239,6 +1239,8 @@ impl<'a> Effects<'a> {
                             | D::HasOwnProperty
                             | D::CallToString
                             | D::ConstructorIs
+                            | D::ConstructorName
+                            | D::CallMissing
                             | D::Keys
                             | D::Values
                             | D::Entries

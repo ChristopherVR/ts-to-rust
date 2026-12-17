@@ -15,6 +15,11 @@ mod __tsr_error {
                 message,
             }
         }
+
+        /// Every rejection here has an Error as its reason.
+        pub fn rejection_line(&self) -> Option<String> {
+            None
+        }
     }
 
     impl std::fmt::Display for Error {

@@ -5,6 +5,20 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
+  `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
+  for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal
+  errors such as streams' `ERR_INVALID_STATE` their `code`; `JSON.stringify` and `Object.keys`
+  see them. `e.code` of these errors read `undefined` before. `renameSync` and `copyFileSync`
+  errors name both paths, `rmSync` of a directory throws Node.js's `SystemError
+  [ERR_FS_EISDIR]`, and `crc32`'s range errors have the code `ERR_OUT_OF_RANGE`, as in Node.js.
+- A caught object of a class extending `Error` enumerates its own properties as in Node.js
+  (`JSON.stringify(e)` gave `{}`), its fields and a `name` its constructor assigns among them,
+  also in programs that throw objects of other classes. A caught value that is not narrowed
+  supports `e.method(...)`, `'key' in e`, `e.constructor.name` and `e.constructor === C`,
+  dispatched over the thrown classes. An unhandled rejection whose reason is not an `Error`
+  prints the first line of Node.js's `UnhandledPromiseRejection` error.
+
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

@@ -68,3 +68,119 @@ export async function asyncFsExtended(): Promise<string> {
 }
 `);
 });
+
+test('errors of node:fs have the code, errno, syscall and path of Node.js', async t => {
+  await matchesNode(t, `
+import { readFileSync, mkdirSync, rmSync, rmdirSync, renameSync, copyFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+
+export function sync(): string {
+  try {
+    readFileSync('does-not-exist.txt', 'utf8');
+    return 'no';
+  } catch (e: any) {
+    return [String(e.code), String(e.errno), String(e.syscall), String(e.code === 'ENOENT'), String(e.message).slice(0, 6), JSON.stringify(Object.keys(e)), String('code' in e), String(Object.hasOwn(e, 'errno')), JSON.stringify(e)].join('|');
+  }
+}
+
+export function typed(): string {
+  try {
+    readFileSync('does-not-exist.txt', 'utf8');
+    return 'no';
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return 'missing ' + (e as NodeJS.ErrnoException).syscall;
+    return 'other';
+  }
+}
+
+export function stored(): string {
+  try {
+    readFileSync('does-not-exist.txt', 'utf8');
+    return 'no';
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException;
+    return String(err.code) + ' ' + String(err.errno);
+  }
+}
+
+export function guarded(): string {
+  try {
+    readFileSync('does-not-exist.txt', 'utf8');
+    return 'no';
+  } catch (e) {
+    if (e instanceof Error && 'code' in e && e.code === 'ENOENT') return 'enoent';
+    return 'other';
+  }
+}
+
+export function rmDir(): string {
+  mkdirSync('tsr-rm-directory', { recursive: true });
+  try {
+    rmSync('tsr-rm-directory');
+    return 'no';
+  } catch (e: any) {
+    return String(e) + ' ' + JSON.stringify(e) + ' ' + String(e.name);
+  } finally {
+    rmdirSync('tsr-rm-directory');
+  }
+}
+
+export function renamed(): string {
+  try {
+    renameSync('nope-a', 'nope-b');
+    return 'no';
+  } catch (e: any) {
+    return String(e.message).includes("' -> '") + ' ' + JSON.stringify(Object.keys(e));
+  }
+}
+
+export function copied(): string {
+  try {
+    copyFileSync('nope-a', 'nope-b');
+    return 'no';
+  } catch (e: any) {
+    return String(e) + ' ' + JSON.stringify(e);
+  }
+}
+
+export async function asyncRead(): Promise<string> {
+  try {
+    await readFile('does-not-exist.txt', 'utf8');
+    return 'no';
+  } catch (e: any) {
+    return String(e.code) + String(e.errno);
+  }
+}
+`);
+});
+
+test('errors of node:zlib and streams have the code of Node.js', async t => {
+  await matchesNode(t, `
+import { inflateSync, brotliDecompressSync, crc32, inflate } from 'node:zlib';
+
+export function zlibCodes(): string {
+  const out: string[] = [];
+  try { inflateSync('nope nope'); } catch (e: any) { out.push(String(e.code), String(e.errno), JSON.stringify(e), String(e)); }
+  try { brotliDecompressSync('nope nope nope'); } catch (e: any) { out.push(String(e.code), String(e.errno), JSON.stringify(Object.keys(e))); }
+  try { crc32('a', -1); } catch (e: any) { out.push(String(e.code), String(e), JSON.stringify(e)); }
+  return out.join('|');
+}
+
+export async function callback(): Promise<string> {
+  return new Promise<string>(resolve => {
+    inflate('nope', (error) => { if (error) resolve(String((error as NodeJS.ErrnoException).code)); else resolve('none'); });
+  });
+}
+
+export async function streamCode(): Promise<string> {
+  const stream = new ReadableStream<number>();
+  stream.getReader();
+  try {
+    stream.getReader();
+    return 'no';
+  } catch (e: any) {
+    return String(e.code) + ' ' + JSON.stringify(e) + ' ' + String('code' in e);
+  }
+}
+`);
+});

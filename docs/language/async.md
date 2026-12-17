@@ -216,7 +216,7 @@ These end the process as Node.js's default (`--unhandled-rejections=throw`) does
 
 Node.js prints the throw site (file, line and a caret), a blank line, the error's `stack`, a blank line and its version (`Node.js v24.14.1`). Compiled code has no stack and no source positions, so it prints only the stack's first line, the error's `name: message` (`Error: negative -1`), to stderr. Pending timer warnings are written first, and stdout is flushed. In a test build of the generated code (`cfg(test)`, as under `cargo test`) it panics with that line instead, so a test harness reports it rather than exiting.
 
-For an unhandled primitive rejection, compiled code prints the reason as text. Node.js also prints an unhandled rejection diagnostic.
+For an unhandled rejection whose reason is not an `Error`, Node.js's stack is that of its `UnhandledPromiseRejection` error, whose first line names the reason, and compiled code prints that line: `UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "<reason>".`, where the reason is a primitive's text (a bigint without its `n`), `#<Object>` for a data object, `[object Array]` for an array and `#<Name>` for an object of the class `Name` that an uncaught error would print with `util.inspect` (another object of a class prints `[object Object]`, and a function its label).
 
 A panic in async code (a failed non-null assertion and the like) also ends the program rather than rejecting.
 

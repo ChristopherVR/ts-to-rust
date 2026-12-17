@@ -166,6 +166,16 @@ declare function clearImmediate(id: number | undefined): void;
 declare function setTimeout<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): NodeTimeoutHandle;
 declare function setInterval<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): NodeTimeoutHandle;
 
+declare namespace NodeJS {
+  /** Node.js's error of a failed system call (`node:fs`): see docs/language/host-apis.md. */
+  interface ErrnoException extends Error {
+    errno?: number | undefined;
+    code?: string | undefined;
+    path?: string | undefined;
+    syscall?: string | undefined;
+  }
+}
+
 declare module 'node:fs' {
   export interface Stats {
     isFile(): boolean;

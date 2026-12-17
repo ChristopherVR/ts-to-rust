@@ -56,17 +56,88 @@ pub mod __tsr_host_fs {
         }
     }
 
-    fn failure(code: (&str, &str), syscall: &str, path: Option<&str>) -> Error {
-        let (code, description) = code;
-        let message = match path {
-            Some(path) => ::std::format!("{code}: {description}, {syscall} '{}'", shown(path)),
-            None => ::std::format!("{code}: {description}, {syscall}"),
+    /// libuv's (negative) error number of a code, as Node.js's `error.errno` gives it.
+    fn errno(code: &str) -> f64 {
+        // Windows, macOS and other systems (Linux's numbers).
+        let (windows, mac, other) = match code {
+            "ENOENT" => (-4058, -2, -2),
+            "EEXIST" => (-4075, -17, -17),
+            "ENOTDIR" => (-4052, -20, -20),
+            "EISDIR" => (-4068, -21, -21),
+            "ENOTEMPTY" => (-4051, -66, -39),
+            "EBUSY" => (-4082, -16, -16),
+            "ENAMETOOLONG" => (-4064, -63, -36),
+            "EPERM" => (-4048, -1, -1),
+            "EACCES" => (-4092, -13, -13),
+            _ => ::std::unreachable!("an error code without a libuv number: {code}"),
         };
-        Error::new("Error", message.encode_utf16().collect())
+        f64::from(if cfg!(windows) {
+            windows
+        } else if cfg!(target_vendor = "apple") {
+            mac
+        } else {
+            other
+        })
     }
 
-    fn io_failure(error: &::std::io::Error, syscall: &str, path: &str) -> Error {
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// Node.js's error for a failed system call on `path` (and `dest`): `errno`, `code`,
+    /// `syscall`, `path` and `dest` are its own properties.
+    fn system_failure(code: (&str, &str), syscall: &'static str, path: Option<&str>, dest: Option<&str>) -> Error {
+        use super::__tsr_error::Property;
+        let (code, description) = code;
+        let path = path.map(shown);
+        let dest = dest.map(shown);
+        let message = match (&path, &dest) {
+            (Some(path), Some(dest)) => ::std::format!("{code}: {description}, {syscall} '{path}' -> '{dest}'"),
+            (Some(path), None) => ::std::format!("{code}: {description}, {syscall} '{path}'"),
+            _ => ::std::format!("{code}: {description}, {syscall}"),
+        };
+        let mut properties = ::std::vec![
+            ("errno", Property::Number(errno(code))),
+            ("code", Property::Text(units(code))),
+            ("syscall", Property::Text(units(syscall))),
+        ];
+        if let Some(path) = path {
+            properties.push(("path", Property::Text(units(&path))));
+        }
+        if let Some(dest) = dest {
+            properties.push(("dest", Property::Text(units(&dest))));
+        }
+        Error::system("Error", units(&message), code, false, properties)
+    }
+
+    fn failure(code: (&str, &str), syscall: &'static str, path: Option<&str>) -> Error {
+        system_failure(code, syscall, path, None)
+    }
+
+    fn io_failure(error: &::std::io::Error, syscall: &'static str, path: &str) -> Error {
         failure(code(error), syscall, Some(path))
+    }
+
+    /// Node.js's `SystemError` of `rm` on a directory without `recursive`.
+    fn rm_directory(path: &str) -> Error {
+        use super::__tsr_error::Property;
+        // POSIX's EISDIR on every system, and the path as given.
+        let message = ::std::format!("Path is a directory: rm returned EISDIR (is a directory) {path}");
+        let info = ::std::vec![
+            ("code", Property::Text(units("EISDIR"))),
+            ("message", Property::Text(units("is a directory"))),
+            ("path", Property::Text(units(path))),
+            ("syscall", Property::Text(units("rm"))),
+            ("errno", Property::Number(21.0)),
+        ];
+        let properties = ::std::vec![
+            ("code", Property::Text(units("ERR_FS_EISDIR"))),
+            ("info", Property::Object(info)),
+            ("errno", Property::Number(21.0)),
+            ("syscall", Property::Text(units("rm"))),
+            ("path", Property::Text(units(path))),
+        ];
+        Error::system("SystemError", units(&message), "ERR_FS_EISDIR", true, properties)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -188,7 +259,20 @@ pub mod __tsr_host_fs {
             };
             let name = field("name").unwrap_or_else(|| String::from("Error"));
             let message = field("message").unwrap_or_else(|| error.as_string().unwrap_or_default());
-            Error::new(&name, message.encode_utf16().collect())
+            let Some(code) = field("code") else {
+                return Error::new(&name, message.encode_utf16().collect());
+            };
+            // A system error's own properties, in Node.js's order.
+            let mut properties = Vec::new();
+            for key in ["errno", "code", "syscall", "path", "dest"] {
+                let value = Reflect::get(&error, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED);
+                if let Some(number) = value.as_f64() {
+                    properties.push((key, super::super::__tsr_error::Property::Number(number)));
+                } else if let Some(text) = value.as_string() {
+                    properties.push((key, super::super::__tsr_error::Property::Text(text.encode_utf16().collect())));
+                }
+            }
+            Error::system(&name, message.encode_utf16().collect(), &code, name != "Error", properties)
         }
 
         /// `fs[name](...args)`.
@@ -375,11 +459,7 @@ pub mod __tsr_host_fs {
             Ok(meta) => {
                 if meta.is_dir() {
                     if !recursive {
-                        return Err(failure(
-                            ("ERR_FS_EISDIR", "Path is a directory"),
-                            "rm",
-                            Some(path),
-                        ));
+                        return Err(rm_directory(path));
                     }
                     ::std::fs::remove_dir_all(path).map_err(|error| io_failure(&error, "rm", path))
                 } else {
@@ -393,14 +473,16 @@ pub mod __tsr_host_fs {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn rename_entry(old_path: &str, new_path: &str) -> Result<(), Error> {
-        ::std::fs::rename(old_path, new_path).map_err(|error| io_failure(&error, "rename", old_path))
+        ::std::fs::rename(old_path, new_path).map_err(|error| {
+            system_failure(code(&error), "rename", Some(old_path), Some(new_path))
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn copy_entry(src: &str, dest: &str) -> Result<(), Error> {
         ::std::fs::copy(src, dest)
             .map(|_| ())
-            .map_err(|error| io_failure(&error, "copyfile", src))
+            .map_err(|error| system_failure(code(&error), "copyfile", Some(src), Some(dest)))
     }
 
     /// `appendFileSync(path, text)`.

@@ -472,6 +472,11 @@ pub(crate) enum DynOp {
     HasOwnProperty,
     CallToString,
     ConstructorIs,
+    /// `value.constructor.name` (a caught value's: Node.js's name of its built-in constructor).
+    ConstructorName,
+    /// `value[key]()` where the property is not a function (`[value, key]`, `name`: the
+    /// callee as V8 prints it): the `TypeError` JavaScript throws.
+    CallMissing,
     /// The elements of a `dyn` array as an array of `dyn` values, for the array methods that
     /// read it.
     Snapshot,
