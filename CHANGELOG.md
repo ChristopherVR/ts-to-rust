@@ -5,6 +5,13 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Reference cycles through a suspended body's locals and through promise combinators are
+  reclaimed. An async function or generator moves the locals it keeps across an `await` or a
+  `yield` (an array copied to iterate, the loop's element, a new object) into its frame while it
+  waits, and the reactions of `Promise.all`, `allSettled`, `race` and `any` are traced. A promise
+  found alive through a handle the collector does not trace becomes a candidate again when that
+  handle goes away, so a cycle through a `then` or combinator result no longer survives a
+  collection that ran while a job held it.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`

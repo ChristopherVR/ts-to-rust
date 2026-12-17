@@ -71,10 +71,35 @@ impl Emitter<'_> {
                 bind,
             } => {
                 let (_, returns, _, is_async) = any_parts(*ty)?;
+                // A bound value the collector traces goes in the frame with the captured ones.
+                let traced_bind = bind
+                    .as_ref()
+                    .filter(|bound| self.frame_trace(bound.ty, "_").is_some());
+                let mut bound_scope = scope.clone();
+                let mut bound_line = None;
+                if let Some(bound) = traced_bind {
+                    let value = self
+                        .owned_value(&bound.value, scope)?
+                        .expect(bound.ty, "bound value")?;
+                    bound_scope.enter();
+                    bound_scope.bind(
+                        &bound.name,
+                        Local {
+                            ty: bound.ty,
+                            mutable: false,
+                            borrowed: false,
+                        },
+                        bound.name.clone(),
+                    )?;
+                    bound_line = Some(format!("let {} = {value};", bound.name));
+                }
                 // A generator object traces its frame while its body is suspended.
-                let (mut prelude, mut inner, opening, framed) =
-                    self.framed_captures(body, scope, *owns, true, true)?;
-                if let Some(bound) = bind {
+                let (mut prelude, mut inner, opening, mut framed) =
+                    self.framed_captures(body, &bound_scope, *owns, true, true)?;
+                if let Some(line) = bound_line {
+                    prelude.insert(0, line);
+                }
+                if let Some(bound) = bind.as_ref().filter(|_| traced_bind.is_none()) {
                     let value = self
                         .owned_value(&bound.value, scope)?
                         .expect(bound.ty, "bound value")?;
@@ -91,7 +116,13 @@ impl Emitter<'_> {
                     )?;
                 }
                 self.generators.bodies.borrow_mut().push(*ty);
+                let suspending = self.enter_suspending(body, &inner);
                 let text = self.body_text(body, &mut inner, returns, is_async, &opening);
+                if self.leave_suspending(suspending) && !framed {
+                    // A frame for the locals the body moves into it while it is suspended.
+                    prelude.push(super::spills::EMPTY_FRAME.to_owned());
+                    framed = true;
+                }
                 self.generators.bodies.borrow_mut().pop();
                 let text = text?;
                 let made = if framed {
@@ -358,7 +389,8 @@ impl Emitter<'_> {
                 let value = self
                     .owned_value(value, scope)?
                     .expect(yields, "yielded value")?;
-                (sent, self.resumed(&value, returns, true)?)
+                let at = expr as *const Expr as usize;
+                (sent, self.resumed(&value, returns, true, (at, scope))?)
             }
             Expr::YieldFrom { input } => {
                 let (returned, text) = self.delegation(input, scope)?;
@@ -606,7 +638,13 @@ impl Emitter<'_> {
     /// Suspends the body at a `yield` of the rendered value: a block evaluating to the value
     /// `next(value)` sends (with `used`; otherwise a statement), or returning or throwing from
     /// the body when it is resumed by `return()` or `throw()`.
-    fn resumed(&self, value: &str, returns: Scalar, used: bool) -> Result<String> {
+    fn resumed(
+        &self,
+        value: &str,
+        returns: Scalar,
+        used: bool,
+        (at, scope): (usize, &Scopes),
+    ) -> Result<String> {
         let (returned, leave) = if returns == Scalar::Void {
             ("()", self.generator_return(None))
         } else {
@@ -621,9 +659,24 @@ impl Emitter<'_> {
         } else {
             format!("{GEN}::Resume::Next(_) => {{}}")
         };
-        Ok(format!(
-            "match {CO}.suspend({value}).await {{ {next} {GEN}::Resume::Return({returned}) => {{ {leave} }} {GEN}::Resume::Throw(__tsr_thrown) => {{ {thrown} }} }}"
-        ))
+        let arms = format!(
+            "{{ {next} {GEN}::Resume::Return({returned}) => {{ {leave} }} {GEN}::Resume::Throw(__tsr_thrown) => {{ {thrown} }} }}"
+        );
+        // The body's locals move into its frame while it is suspended (see `spills`).
+        let resumed = format!("match __tsr_r {arms}");
+        let spilled = if value == "()" {
+            self.spilling(
+                at,
+                scope,
+                None,
+                &format!("{CO}.suspend(()).await"),
+                &resumed,
+            )
+        } else {
+            let suspend = format!("{CO}.suspend(__tsr_p).await");
+            self.spilling(at, scope, Some(value), &suspend, &resumed)
+        };
+        Ok(spilled.unwrap_or_else(|| format!("match {CO}.suspend({value}).await {arms}")))
     }
 
     /// A value sent to the body being emitted, as the sent value of an inner iterator of type
@@ -941,7 +994,10 @@ impl Emitter<'_> {
                     self.owned_value(value, scope)?
                         .expect(ty, "yielded value")?
                 };
-                self.line(depth, &self.resumed(&value, returns, false)?);
+                self.line(
+                    depth,
+                    &self.resumed(&value, returns, false, (usize::MAX, scope))?,
+                );
             }
             Stmt::YieldFrom { input } => {
                 let (_, text) = self.delegation(input, scope)?;
@@ -961,10 +1017,11 @@ impl Emitter<'_> {
                 let next = if is_async {
                     // `for await`: awaits each result.
                     let promise = self.must_propagate(&format!("{iter}.next()"))?;
-                    format!(
-                        "{}.into_option()",
-                        self.must_propagate(&format!("{ASYNC}::wait({promise}).await"))?
-                    )
+                    let suspend = format!("{ASYNC}::wait(__tsr_p).await");
+                    let wait = self
+                        .spilling(usize::MAX - 1, scope, Some(&promise), &suspend, "__tsr_r")
+                        .unwrap_or_else(|| format!("{ASYNC}::wait({promise}).await"));
+                    format!("{}.into_option()", self.must_propagate(&wait)?)
                 } else {
                     self.must_propagate(&format!("{iter}.next()"))?
                 };

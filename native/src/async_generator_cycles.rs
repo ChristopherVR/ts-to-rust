@@ -4,8 +4,9 @@
     // its state like an object's, counts the handles to it, and, while its body is suspended,
     // follows the values the body captured (in a frame the body reads through a borrow). An
     // `await` in the body holds the generator through its waker, so the awaited promise traces
-    // it (see `enter_waiting`). The body's own locals and the requests' promises stay untraced,
-    // so the objects they reach count as held from outside.
+    // it (see `enter_waiting`). The locals the body moved into its frame while it waits are
+    // traced with it; locals it could not move and the requests' promises stay untraced, so the
+    // objects they reach count as held from outside.
 
     /// The node of an async generator object (`None` for other async iterators).
     type GenNode = Option<Weak<dyn super::__tsr_object::Erased + Send + Sync>>;

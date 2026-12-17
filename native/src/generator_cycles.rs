@@ -3,8 +3,9 @@
     // traced value holding a generator passes it to the collection, which locks its state like
     // an object's, counts the handles to it, and, while its body is suspended, follows the
     // values the body captured: they are in a frame the generator shares with its body, which
-    // reads them through a borrow. The body's own locals stay untraced, so the objects they
-    // reach count as held from outside.
+    // reads them through a borrow, and the locals the body moved into the frame at its `yield`.
+    // Locals it could not move stay untraced, so the objects they reach count as held from
+    // outside.
 
     /// What a suspended body holds that the collector traces: its frame.
     #[derive(Default)]

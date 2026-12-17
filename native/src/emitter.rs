@@ -14,6 +14,7 @@ mod locks;
 mod moves;
 mod promises;
 mod regexp;
+mod spills;
 mod strings;
 mod views;
 mod weak;
@@ -90,17 +91,21 @@ struct Scopes {
     text_slices: Vec<String>,
     /// Number locals held as Rust integers, per frame (see `integers`).
     ints: Vec<HashMap<String, integers::IntLocal>>,
+    /// Locals a suspending body may move into its frame, per frame (see `spills`).
+    spills: Vec<HashSet<String>>,
 }
 
 impl Scopes {
     fn enter(&mut self) {
         self.frames.push(HashMap::new());
         self.ints.push(HashMap::new());
+        self.spills.push(HashSet::new());
     }
 
     fn exit(&mut self) {
         self.frames.pop();
         self.ints.pop();
+        self.spills.truncate(self.frames.len());
     }
 
     /// Marks the innermost binding of `name` as held as an integer.
@@ -248,6 +253,10 @@ pub(crate) struct Emitter<'m> {
     held: RefCell<Option<String>>,
     /// A loop element given away by one statement (by address): `(statement, emitted name)`.
     moving: RefCell<Vec<(usize, String)>>,
+    /// The suspending bodies being emitted, innermost last (see `spills`).
+    suspending: RefCell<Vec<spills::Suspending>>,
+    /// The statements of suspending bodies enclosing the code being emitted.
+    enclosing: RefCell<Vec<spills::Enclosing>>,
     /// The emitted local the statement being emitted moves instead of cloning.
     move_now: RefCell<Vec<String>>,
     /// A field read (`Load`, by address) rendered in place under its object's held lock, and
@@ -512,6 +521,8 @@ impl<'m> Emitter<'m> {
             interop: module.interop.as_ref(),
             held: RefCell::new(None),
             moving: RefCell::default(),
+            suspending: RefCell::default(),
+            enclosing: RefCell::default(),
             move_now: RefCell::new(Vec::new()),
             in_place: RefCell::new(None),
             aliases: RefCell::new(Vec::new()),
@@ -1832,12 +1843,21 @@ impl<'m> Emitter<'m> {
                             borrowed: false,
                         },
                     )?;
-                    let qualifier = if mutable { "mut " } else { "" };
+                    // A local a suspending body may move into its frame is reassigned then.
+                    let spills = self.spills_locals_of(*ty);
+                    if spills {
+                        scope.mark_spill(name);
+                    }
+                    let qualifier = match (mutable, spills) {
+                        (_, true) => "#[allow(unused_mut)] let mut ",
+                        (true, false) => "let mut ",
+                        (false, false) => "let ",
+                    };
                     let emitted = self.emitted_name(name, scope).to_owned();
                     self.line(
                         depth,
                         &format!(
-                            "let {qualifier}{emitted}: {ty} = ::std::vec![{}];",
+                            "{qualifier}{emitted}: {ty} = ::std::vec![{}];",
                             rendered.join(", ")
                         ),
                     );
@@ -2040,6 +2060,21 @@ impl<'m> Emitter<'m> {
     }
 
     fn statement(
+        &self,
+        node: &Stmt,
+        next: Option<&Stmt>,
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        in_loop: Loop,
+    ) -> Result<()> {
+        let entered = self.enter_statement(node);
+        let outcome = self.statement_moving(node, next, scope, result, depth, in_loop);
+        self.leave_statement(entered);
+        outcome
+    }
+
+    fn statement_moving(
         &self,
         node: &Stmt,
         next: Option<&Stmt>,
@@ -2268,7 +2303,12 @@ impl<'m> Emitter<'m> {
                     self.line(depth, &format!("let _: {ty} = {expr};"));
                     return Ok(());
                 }
-                let qualifier = if *mutable { "mut " } else { "" };
+                // A local a suspending body may move into its frame is reassigned then.
+                let spills = self.spills_locals_of(*ty);
+                if spills {
+                    scope.mark_spill(name);
+                }
+                let qualifier = if *mutable || spills { "mut " } else { "" };
                 let value_assigned = self.storage.value_assigned.contains(name.as_str());
                 // Keep the initializer's effects even when the next statement discards its value.
                 let overwritten = matches!(next, Some(Stmt::Assign { name: target, op: Assign::Set, value })
@@ -2277,7 +2317,9 @@ impl<'m> Emitter<'m> {
                 // A JavaScript binding starts as `undefined`, which an assignment may replace
                 // before anything reads it (a hoisted `var`, or a placeholder); so may an
                 // assignment used as a value.
-                let allow = if *mutable
+                let allow = if spills {
+                    "#[allow(unused_mut, unused_assignments)] "
+                } else if *mutable
                     && (matches!(value, Expr::Undefined { .. })
                         || value_assigned
                         || *placeholder
@@ -2713,6 +2755,14 @@ impl<'m> Emitter<'m> {
                 let name = self.emitted_name(name, scope);
                 self.line(depth, &format!("{name}.push({value});"));
             }
+            Stmt::ForOf {
+                name,
+                mutable,
+                input,
+                body,
+                labels,
+            } if self
+                .spilled_loop(name, *mutable, input, body, labels, scope, result, depth)? => {}
             Stmt::ForOf {
                 name,
                 mutable,
