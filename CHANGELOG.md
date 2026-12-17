@@ -3,6 +3,14 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.107
+
+- Regenerate the front-end bundle (dd8f2d6)
+- Link the playground from the README; document the graph feature (dd6df34)
+- Add a playground to the documentation site (df5d323)
+
+Built from main commit dd8f2d67adf0d30ed6f81e728cd020e3222bc0e3.
+
 ## Unreleased
 
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
