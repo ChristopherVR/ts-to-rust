@@ -28,6 +28,15 @@ release workflow uses it as the GitHub release notes.
   that admit `undefined` with `noUncheckedIndexedAccess` off. Throwing a module record itself, and
   destructuring a possibly missing element into a target that excludes `undefined`, fail at
   conversion with a message that says why.
+- Arrays with holes can be passed to functions of the program, which read them, and returned
+  from them: the parameter or result holds the holes too. `reverse` of such an array works, and
+  `sort` or `reverse` can be used as a value read at once (`a.sort().join()`).
+- A module namespace can share a union with numbers, strings and booleans (`typeof ns | number`):
+  the union holds it as a member of its own, told apart by `typeof`, `===`, truthiness and
+  narrowing. `Object.entries` of a namespace now lists function exports as `[name, function]`
+  pairs, and `Object.values` of functions of one signature beside other values gives a union of
+  them. Tuples can hold functions, and a narrowed union converted to a string only converts the
+  members it can hold.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`

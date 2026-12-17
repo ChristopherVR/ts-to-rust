@@ -96,7 +96,8 @@ export function findNamespaceParameters({ checker, modules, source, namespaceImp
     .every(parameter => {
       const type = checker.getTypeAtLocation(parameter);
       // A generic function is compiled for each type argument: a namespace one holds its number.
-      return type.flags & ts.TypeFlags.TypeParameter || namespaceTypeModules(checker, modules, type)?.modules;
+      // So does a union of namespaces and other values (`typeof lib | number`).
+      return type.flags & ts.TypeFlags.TypeParameter || namespaceTypeModules(checker, modules, type);
     });
   const runtime = new Set();
   const refuse = (fn, node, message) => {

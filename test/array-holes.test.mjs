@@ -235,18 +235,91 @@ test('map and find over a shared array their callback changes, and callbacks tak
   await compareStrings(t, LIVE, ['liveMap', 'liveFind', 'third', 'thirdMap', 'bumped']);
 });
 
+// Holes passed to and returned from functions of the program (a parameter only reads them),
+// and sort or reverse used as a value that is read at once.
+const ACROSS = `
+function show(a: number[]): string {
+  const parts: string[] = [];
+  a.forEach((x, i) => { parts.push(i + ':' + x); });
+  return [String(a.length), a.join(), parts.join(' '), String(1 in a), JSON.stringify(a), String(a.indexOf(3)), a.map(x => x * 2).join('/'), relay(a)].join('|');
+}
+function relay(b: number[]): string { return String(b.filter(x => x > 1).length) + String(Object.hasOwn(b, 1)); }
+function make(n: number): number[] {
+  const a: number[] = new Array(n);
+  a[1] = 7;
+  return a;
+}
+function pass(n: number): number[] { return n > 2 ? make(n) : [1, 2]; }
+function view(a: string[]): string {
+  let s = '';
+  for (const x of a) s += x ?? '-';
+  a.forEach((x, i, all) => { s += i + (all.length + x); });
+  return s + Array.from(a).join('.') + a.at(-1) + a.findIndex((x: string | undefined) => x === undefined) + a.slice(1).length;
+}
+function sparse(): string[] {
+  const out: string[] = [];
+  out[3] = 'd';
+  out[1] = 'b';
+  delete out[3];
+  out.length = 5;
+  return out;
+}
+export function passed(): string {
+  const a: number[] = [1];
+  a[2] = 3;
+  const b = make(4);
+  const c = pass(1);
+  const d = pass(3);
+  const r = sparse();
+  r.push('e');
+  r[7] = 'h';
+  return [show(a), show(b), show([5, 6]), show(c), show(d), show(make(2)), view(r), view(sparse()), view(['x', 'y'])].join(' ; ');
+}
+export function sortedValues(): string {
+  const a = [5, , 1, , 3];
+  const s1 = a.sort().join();
+  const r1 = a.reverse().join('-');
+  a.reverse();
+  const b: string[] = ['b'];
+  b[4] = 'a';
+  const j = JSON.stringify(b.sort());
+  const n = b.reverse().indexOf('a') + ',' + b.sort((x, y) => (x! < y! ? 1 : -1)).includes('b') + ',' + b.reverse().length + ',' + b.sort().at(-1);
+  b.reverse();
+  return [s1, r1, a.join(), j, n, b.join(), String(3 in a), String(0 in b)].join('|');
+}
+`;
+
+test('arrays with holes pass to and return from functions, and sort or reverse as values read at once', async t => {
+  await compareStrings(t, ACROSS, ['passed', 'sortedValues']);
+});
+
 test('arrays with holes outside the exact forms fail at conversion', async t => {
   const holey = 'const a: number[] = []; a[a.length + 1] = 2;';
   await rejects(t, [
-    ['passed to a function', `function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} return f(a); }`,
-      /an array that may have holes \(a write past the end\) can only be indexed/u],
-    ['returned', `export function g(): number[] { ${holey} return a; }`, /cannot be passed, stored, returned/u],
+    ['passed to an entry-point function', `export function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} return f(a); }`,
+      /an array that may have holes \(a write past the end\) cannot be passed here: an entry-point function cannot take or return an array with holes/u],
+    ['returned by an entry-point function', `export function g(): number[] { ${holey} return a; }`, /cannot be returned here: an entry-point function/u],
+    ['changed by the function it is passed to', `function f(x: number[]): void { x[0] = 1; }\nexport function g(): string { ${holey} f(a); return a.join(); }`,
+      /\(a parameter given an array with holes\) cannot be changed by a function it is passed to/u],
+    ['returned by the function it is passed to', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} return f(a).join(); }`,
+      /cannot be returned by the function it was passed to/u],
+    ['passed to a function used as a value', `function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} const h = f; return f(a) + h([1]); }`,
+      /f takes or returns an array that may have holes, so it must be called directly/u],
+    ['passed to a generic function', `function f<T>(x: T[]): number { return x.length; }\nexport function g(): string { ${holey} return String(f(a)); }`,
+      /a generic, async or generator function cannot take or return an array with holes/u],
+    ['stored in a field', `class K { xs: number[] = []; }\nexport function g(): string { ${holey} const k = new K(); k.xs = a; return k.xs.join(); }`,
+      /it cannot be stored or captured by value/u],
+    ['a function result read directly', `function f(): number[] { ${holey} return a; }\nexport function g(): string { return f().join(); }`,
+      /the result of f may have holes: it can only initialize a const or let local of a function/u],
+    ['a function result held in module data', `function f(): number[] { ${holey} return a; }\nconst top = f();\nexport function g(): string { return top.join(); }`,
+      /the result of f may have holes: it can only initialize/u],
     ['compound exponentiation', `export function g(): string { ${holey} a[1]! **= 2; return a.join(); }`, /other than \*\*=/u],
     ['element increment as a value', `export function g(): string { ${holey} const x = a[1]!++; return a.join() + x; }`, /element increments only as statements/u],
     ['stored undefined', 'export function g(): string { const a = [1, , 2]; a.push(undefined); return a.join(); }', /cannot store undefined/u],
     ['find over defined elements', `export function g(): string { ${holey} return String(a.find((x) => x > 1)); }`,
       /find visits the holes of an array as undefined/u],
-    ['sorted as a value', 'export function g(): string { const a = [3, , 1]; return a.sort().join(); }', /can be sorted only as a statement/u],
+    ['sorted as a value kept', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); return b.join(); }', /can be sorted as a value only to read the result at once/u],
+    ['reversed as a value iterated', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (const x of a.reverse()) s += x; return s; }', /can be reversed as a value only to read the result at once/u],
     ['assigned again', 'export function g(): string { let a = [3, , 1]; a = [1]; return a.join(); }', /cannot be assigned again/u],
     ['spread into a dense array', `export function g(): string { ${holey} const b: number[] = [...a]; return b.join(); }`, /unsupported/u],
   ]);
