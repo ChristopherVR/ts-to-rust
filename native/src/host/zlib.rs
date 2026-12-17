@@ -149,9 +149,9 @@ pub mod __tsr_host_zlib {
         let (result, count) = outcome;
         schedule(
             count,
-            Box::new(move || match result {
-                Ok(bytes) => (callback.0)(None, buffer::from_bytes(bytes)),
-                Err(error) => (callback.0)(Some(error), buffer::from_bytes(Vec::new())),
+            Box::new(move || match (result, &callback) {
+                (Ok(bytes), callback) => (callback.0)(None, buffer::from_bytes(bytes)),
+                (Err(error), callback) => (callback.0)(Some(error), buffer::from_bytes(Vec::new())),
             }),
         );
     }
@@ -160,9 +160,9 @@ pub mod __tsr_host_zlib {
         let (result, count) = outcome;
         schedule(
             count,
-            Box::new(move || match result {
-                Ok(bytes) => (callback.0)(None, Some(buffer::from_bytes(bytes))),
-                Err(error) => (callback.0)(Some(error), None),
+            Box::new(move || match (result, &callback) {
+                (Ok(bytes), callback) => (callback.0)(None, Some(buffer::from_bytes(bytes))),
+                (Err(error), callback) => (callback.0)(Some(error), None),
             }),
         );
     }

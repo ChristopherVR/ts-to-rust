@@ -5,6 +5,15 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Fixes for programs that compiled and then behaved differently from Node.js: a constructor's
+  `p.then(v => { this.x = v; })` wrote a copy of the field, so the object never changed; an abort
+  listener on a `WritableStream` controller's `signal` that captured the controller panicked
+  (function values held by host listeners, canvas and `node:zlib` callbacks, borrowed callbacks
+  and `FinalizationRegistry` cleanups dropped their captures' environment); and
+  `(e as Error).message` of a thrown primitive gave its text instead of `undefined` (now exact
+  where the value converts, and a conversion error where it is used as a string). `Promise.all`
+  of promises of nothing (`Promise.all(items.map(async i => { ... }))`), the comma operator as a
+  value, and array callbacks over arrays of function values (`fns.map(f => f())`) are supported.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

@@ -290,6 +290,8 @@ pub mod __tsr_host_abort {
         };
         let identity = listener.identity();
         let call = move || {
+            // The whole listener, not only its function: its environment must stay alive.
+            let listener = &listener;
             if let Err(error) = (listener.0)() {
                 super::__tsr_async::queue_microtask(move || Err(error));
             }
@@ -305,6 +307,7 @@ pub mod __tsr_host_abort {
     ) {
         let call: Arc<dyn Fn() + Send + Sync> = match listener {
             Some(listener) => Arc::new(move || {
+                let listener = &listener;
                 if let Err(error) = (listener.0)() {
                     super::__tsr_async::queue_microtask(move || Err(error));
                 }

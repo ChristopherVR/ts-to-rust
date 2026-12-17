@@ -5057,13 +5057,13 @@ impl<'m> Emitter<'m> {
         if optional {
             let call = inner.callable(Some(&self.error_type())).expect("function");
             return Ok(format!(
-                "({}).map(|{held}| move |{signature}| ({held}.0)({})).as_mut().map(|f| f as &mut dyn FnMut{call})",
+                "({}).map(|{held}| move |{signature}| {{ let {held} = &{held}; ({held}.0)({}) }}).as_mut().map(|f| f as &mut dyn FnMut{call})",
                 rendered.rust,
                 names.join(", ")
             ));
         }
         Ok(format!(
-            "&mut {{ let {held} = {}; move |{signature}| ({held}.0)({}) }}",
+            "&mut {{ let {held} = {}; move |{signature}| {{ let {held} = &{held}; ({held}.0)({}) }} }}",
             rendered.rust,
             names.join(", ")
         ))

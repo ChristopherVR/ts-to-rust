@@ -71,7 +71,7 @@ A parameter of a function type `(a: A) => R` takes `&mut dyn FnMut(A') -> R`, wh
 
 ### Owned function values
 
-Arrays and maps can store capturing closures as values. Returning the collection keeps the captures alive. Copying the array with a spread shares the captured cells, and replacing a map entry leaves previously retrieved callbacks usable.
+Arrays and maps can store capturing closures as values. Returning the collection keeps the captures alive. Array callbacks take their elements (`fns.map(f => f())`, `fns.forEach((f, i) => f(i))`, `reduce`, `some`, `filter`). Copying the array with a spread shares the captured cells, and replacing a map entry leaves previously retrieved callbacks usable.
 
 Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (in a `Func` newtype, behind a `__TsrFnN` type alias per signature; calling one may fail, so its callers return `Result`). They are used where a borrowed closure cannot be:
 

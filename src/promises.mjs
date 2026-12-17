@@ -410,6 +410,7 @@ export function createPromiseLowering(ctx) {
   let symbolReason = false;
   function primitiveReason(type, value) {
     if (type === 'symbol') symbolReason = true;
+    ctx.notePrimitiveReason();
     return { kind: 'primitivereason', value };
   }
 
@@ -493,6 +494,7 @@ export function createPromiseLowering(ctx) {
 
   function errorValue(node, locals, operation = 'reject') {
     if (!node || ctx.isUndefined(node)) {
+      ctx.notePrimitiveReason();
       return { kind: 'primitivereason', value: { kind: 'void' }, null: Boolean(node && ctx.stripParens(node).kind === K.NullKeyword) };
     }
     const bare = ctx.stripParens(node);
@@ -1141,22 +1143,27 @@ export function createPromiseLowering(ctx) {
       const element = settled ? ctx.settledType(ctx.elementOf(result))
         : name === 'all' ? ctx.elementOf(result) : result;
       if (!element) fail(node, `unsupported Promise.${name} result`);
+      // `Promise.all` of promises of nothing fulfills with an array of `undefined`s (`unit`).
+      const promiseOf = name === 'all' && element === 'unit' ? 'promise<void>' : `promise<${element}>`;
       let input;
       if (ts.isArrayLiteralExpression(literal) && !literal.elements.some(ts.isSpreadElement)) {
         const items = literal.elements.map(item => {
           // A `new Promise<never>(...)` only rejects: it is a promise of the element type.
           const never = neverPromise(item);
-          if (never) return newPromise(never, locals, `promise<${element}>`).ir;
+          if (never) return newPromise(never, locals, promiseOf).ir;
           const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true, element) : ctx.expression(item, locals);
           if (!value) fail(item, 'unsupported thenable');
-          if (value.type === `promise<${element}>`) return value.ir;
-          if (value.ir?.kind === 'promisereject') return { ...value.ir, type: `promise<${element}>` };
+          if (value.type === promiseOf) return value.ir;
+          if (value.ir?.kind === 'promisereject') return { ...value.ir, type: promiseOf };
           if (settled && element === 'void' && value.type === 'undefined' && !value.null) {
+            return { kind: 'promiseof', value: { kind: 'void' } };
+          }
+          if (promiseOf === 'promise<void>' && value.type === 'undefined' && !value.null) {
             return { kind: 'promiseof', value: { kind: 'void' } };
           }
           return { kind: 'promiseof', value: ctx.coerce(ctx.owned(value, item), element, item) };
         });
-        input = { kind: 'arrayliteral', type: `array<promise<${element}>>`, items };
+        input = { kind: 'arrayliteral', type: `array<${promiseOf}>`, items };
       } else {
         const value = ctx.expression(arg, locals);
         const items = ctx.elementOf(value.type);
@@ -1165,11 +1172,11 @@ export function createPromiseLowering(ctx) {
           const binding = ctx.thenBinding(arg, item);
           if (!items || !binding) fail(arg, 'unsupported thenable array');
           const local = ctx.receiverName();
-          const job = boundThenable(arg, { kind: 'variable', name: local }, binding, `promise<${element}>`, element, true, item);
+          const job = boundThenable(arg, { kind: 'variable', name: local }, binding, promiseOf, element, true, item);
           input = { kind: 'arraycallback', op: 'map', input: value.ir,
             callback: { element: local, type: job.type, body: [{ kind: 'return', value: job.ir }] } };
         } else {
-          if (items !== `promise<${element}>` && items !== element) fail(arg, `Promise.${name} needs an array of promises of ${element}`);
+          if (items !== promiseOf && items !== element) fail(arg, `Promise.${name} needs an array of promises of ${element}`);
           input = value.ir;
         }
       }

@@ -513,7 +513,10 @@ pub mod __tsr_host_canvas {
             let encoded = blob(&canvas);
             super::super::__tsr_async::host_ready(Ok(encoded)).observe(move |outcome| {
                 if let Ok(encoded) = outcome {
-                    super::super::__tsr_async::queue_microtask(move || (callback.0)(encoded));
+                    super::super::__tsr_async::queue_microtask(move || {
+                        let callback = &callback;
+                        (callback.0)(encoded)
+                    });
                 }
             });
         }
@@ -1727,7 +1730,10 @@ pub mod __tsr_host_canvas {
             });
             blob_of(promise).observe(move |outcome| {
                 let blob = outcome.ok();
-                super::super::__tsr_async::queue_microtask(move || (callback.0)(blob));
+                super::super::__tsr_async::queue_microtask(move || {
+                    let callback = &callback;
+                    (callback.0)(blob)
+                });
             });
         }
 

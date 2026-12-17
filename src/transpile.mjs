@@ -477,11 +477,18 @@ export function analyzeSource(source, program, project, options = {}) {
   // The member names of the classes not extending Error whose objects are thrown or rejected
   // (null while none are): catch clauses lowered before such a throw depend on them.
   let instanceReasons = null;
+  // Whether the program throws or rejects with primitives, known once a claimed Error read
+  // (`(e as Error).message`) was lowered before the first such throw.
+  let primitiveReasons = false;
   for (;;) {
     try {
       return analyzeSharing(source, program, project, options, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews,
-        instanceReasons);
+        instanceReasons, primitiveReasons);
     } catch (error) {
+      if (error === PRIMITIVE_REASONS && !primitiveReasons) {
+        primitiveReasons = true;
+        continue;
+      }
       if (error?.instanceReasons) {
         instanceReasons = new Set([...instanceReasons ?? [], ...error.instanceReasons]);
         continue;
@@ -527,6 +534,8 @@ const INSTANCE_READ = 'reading properties of a caught value that may be an objec
   + ' is unsupported; narrow it with instanceof first';
 // A catch binding can precede the throw that determines its representation.
 const DATA_REASONS = Symbol('data reasons');
+// A primitive reason after a claimed Error read that assumed there were none.
+const PRIMITIVE_REASONS = Symbol('primitive reasons');
 
 // An ownership failure that sharing values of `kind` (a collection type) would resolve.
 function failShared(node, kind, message) {
@@ -539,7 +548,15 @@ function failShared(node, kind, message) {
 }
 
 function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {},
-  sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons) {
+  sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons) {
+  // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
+  // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
+  let primitiveSeen = primitiveReasons;
+  let claimedTextRead = false;
+  const notePrimitiveReason = () => {
+    primitiveSeen = true;
+    if (claimedTextRead && !primitiveReasons) throw PRIMITIVE_REASONS;
+  };
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = file => isDateDeclarationFile(file)
     || isNodeTypesDeclaration(file)
@@ -715,7 +732,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Async functions and promises (see src/promises.mjs).
   const implicitReasons = [];
   const promises = createPromiseLowering({
-    ownedType,
+    ownedType, notePrimitiveReason,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
     promiseLikeClass: type => promiseLikeClass(type)?.instance,
@@ -1585,7 +1602,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (hasRestElement || elementFlags.some(flag => !(flag & ts.ElementFlags.Required))) return undefined;
     const fields = [];
     for (const [index, element] of checker.getTypeArguments(type).entries()) {
-      const field = ownedType(element);
+      // A `void` element (`Promise.all([f(), g()])` of promises of nothing) holds `undefined`.
+      const field = element.flags === ts.TypeFlags.Void ? 'unit' : ownedType(element);
       if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) return undefined;
       fields.push({ name: '_' + index, type: field });
     }
@@ -1960,7 +1978,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (checker.isArrayType(type) || type.symbol?.name === 'ArrayLike' && type.symbol.declarations?.every(
       decl => isDefaultLibrary(decl.getSourceFile()))) {
-      const element = toFunc(ownedType(checker.getTypeArguments(type)[0]));
+      const argument = checker.getTypeArguments(type)[0];
+      // `void[]` (what `Promise.all` of promises of nothing fulfills with): `undefined`s.
+      const element = argument && argument.flags === F.Void ? 'unit' : toFunc(ownedType(argument));
       return element && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
     if (WEAK_TYPES.has(type.symbol?.name) && type.symbol.declarations?.every(
@@ -2350,7 +2370,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === DYN && value.instanceRead) {
       // `(e as Error).message` of a thrown object without one is undefined, not a string (and
       // TypeScript narrows an optional local it is assigned to by the claimed type).
-      fail(node, 'a property of a caught value that may be an object of a class not extending Error can be undefined'
+      fail(node, typeof value.instanceRead === 'string' ? value.instanceRead
+        : 'a property of a caught value that may be an object of a class not extending Error can be undefined'
         + ' whatever its asserted type; keep it unknown where it is stored or passed, or narrow the value with instanceof first');
     }
     if (value.type === DYN) return dynamic.unbox(value, target, node).ir;
@@ -5206,6 +5227,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (special) return special;
     const instanceRead = caughtInstanceRead(node, locals);
     if (instanceRead) return instanceRead;
+    const claimed = claimedErrorRead(node, locals);
+    if (claimed) return claimed;
     let value = lowerExpression(node, locals);
     if (ts.isCallExpression(node)) liveUnsupported(node);
     const removal = value?.ir?.kind === 'mutate' && ['pop', 'shift'].includes(value.ir.op);
@@ -7130,6 +7153,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || node.operatorToken.kind === K.ExclamationEqualsToken;
       return { type: 'bool', ir: { kind: 'isundefined', value: value.ir, negate } };
     }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.CommaToken) {
+      // `a, b, c` as a value: each operand in order, the last one's value the result. The
+      // others run as effects of a binding of nothing (a statement `a, b;` is split instead).
+      const parts = [];
+      for (let part = node; ; part = stripParens(part.left)) {
+        parts.unshift(part.right);
+        if (!(ts.isBinaryExpression(stripParens(part.left)) && stripParens(part.left).operatorToken.kind === K.CommaToken)) {
+          parts.unshift(part.left);
+          break;
+        }
+      }
+      const effects = parts.slice(0, -1).map(part => expression(part, locals).ir);
+      const last = expression(parts.at(-1), locals);
+      return { type: last.type, ir: { kind: 'bind', name: '__tsr_sequence' + chainCount++,
+        value: { kind: 'literal', type: 'bool', value: 'true' }, effects, then: last.ir } };
+    }
     if (ts.isBinaryExpression(node)) {
       const typeofIr = typeofTest(node, locals);
       if (typeofIr) return typeofIr;
@@ -7541,6 +7580,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: yes.type, ir: { kind: 'conditional', test: test.ir, yes: yes.ir, no: no.ir } };
       }
       if ((yes.type === 'error' && no.type === 'undefined') || (yes.type === 'undefined' && no.type === 'error')) {
+        notePrimitiveReason();
         const undef = { kind: 'primitivereason', value: { kind: 'void' }, null: Boolean((yes.type === 'undefined' ? yes : no).null) };
         return { type: 'error', ir: { kind: 'conditional', test: test.ir,
           yes: yes.type === 'error' ? yes.ir : undef, no: no.type === 'error' ? no.ir : undef } };
@@ -10639,7 +10679,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ? DYN : paramStatic;
       // A Uint8Array parameter spells a borrowed view; the element of an array of owned bytes is one.
       const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>'
-        || owner === 'FormData' && role === 'element' && type === 'text';
+        || owner === 'FormData' && role === 'element' && type === 'text'
+        // An element of an array of owned function values (`fns.map(f => f())`): TypeScript's
+        // function type, which as a parameter would be a borrowed one, is the element itself.
+        || funcOf(type) && fnFromFunc(type) === declared;
       if (declared !== type && !borrows) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true, loopBorrow: role === 'other' && isCollection(type) }, scope);
@@ -18765,6 +18808,73 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: 'textliteral', units: Array.from(text, c => c.charCodeAt(0)) };
   }
 
+  // `(e as Error).message` or `.name` of a catch binding, or `err.message` of a parameter
+  // typed `Error` (a rejection handler's `(err: Error) => ...`, which may be given any reason),
+  // where TypeScript claims a string. In a
+  // program that throws or rejects with primitives or data, the reason need not be an Error:
+  // JavaScript reads `undefined` from a primitive (and throws for `null` and `undefined`) and
+  // the property itself from data. The read is then a dynamic value that may be `undefined`,
+  // used where it converts (`String(...)`, a template, `+`, `===`, `??`); storing or passing it
+  // as a string fails at conversion. Without such reasons every reason is an Error and the read
+  // is the string, as before; a primitive reason lowered later restarts the lowering.
+  function claimedErrorRead(node, locals) {
+    if (!ts.isPropertyAccessExpression(node) || q(node) || !['name', 'message'].includes(node.name.text)
+        || checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return undefined;
+    let base = node.expression;
+    while (ts.isParenthesizedExpression(base) || ts.isNonNullExpression(base)) base = base.expression;
+    let reason;
+    if (ts.isAsExpression(base) || ts.isTypeAssertionExpression(base)) {
+      const caught = caughtBase(base, locals);
+      if (caught) reason = { kind: 'caughterror', name: caught.name };
+    } else if (ts.isIdentifier(base)) {
+      // A handler's parameter declared `Error`, not a binding narrowed by `instanceof Error`.
+      const caught = caughtBase(base, locals);
+      const declaration = checker.getSymbolAtLocation(base)?.valueDeclaration;
+      const declared = declaration && ts.isParameter(declaration) && declaration.type
+        && checker.getTypeFromTypeNode(declaration.type);
+      if (caught && declared && !(declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))) {
+        reason = { kind: 'caughterror', name: caught.name };
+      }
+    }
+    if (!reason) return undefined;
+    if (!primitiveSeen && !dataReasons) {
+      claimedTextRead = true;
+      return undefined;
+    }
+    const key = node.name.text;
+    let site = node;
+    while (ts.isParenthesizedExpression(site.parent)) site = site.parent;
+    const parent = site.parent;
+    const empty = other => isUndefined(other) || stripParens(other).kind === K.NullKeyword;
+    // Where the value converts or is compared as JavaScript does. Elsewhere the lowering reads
+    // the claimed string type (`=== undefined` would be false, `??` would keep it).
+    const converts = ts.isTemplateSpan(parent)
+      || ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) && parent.expression.text === 'String'
+        && builtin(parent.expression) && parent.arguments.length === 1 && parent.arguments[0] === site
+      || ts.isBinaryExpression(parent) && (parent.operatorToken.kind === K.PlusToken
+        || parent.operatorToken.kind === K.PlusEqualsToken && parent.right === site
+        || [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind)
+          && !empty(parent.left === site ? parent.right : parent.left))
+      || (() => {
+        const contextual = checker.getContextualType(site);
+        return Boolean(contextual && contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+      })();
+    if (!converts) {
+      fail(node, `${key} of a caught value or rejection reason typed Error is undefined when the program throws a primitive`
+        + ' (or the property of thrown data), which its string type cannot hold; read it in String(...), a template'
+        + ' or a string comparison, keep it unknown, or narrow the value with instanceof Error first');
+    }
+    const ir = dataReasons
+      ? { kind: 'dyn', op: 'get', args: [
+        { kind: 'errorpart', value: reason, part: 'data' },
+        { kind: 'textliteral', units: Array.from(key, c => c.charCodeAt(0)) },
+      ] }
+      : dynamic.box({ type: 'optionaltext', ir: { kind: 'errorpart', value: reason, part: 'maybe' + key } }, node).ir;
+    return { type: DYN, ir, instanceRead: `${key} of a caught value is undefined when the program throws a primitive`
+      + ` (or the property of thrown data), whatever its asserted type; convert it where it is read`
+      + ` (String(...), a template) or narrow the value with instanceof Error first` };
+  }
+
   // `e.key`, `e?.key`, `(e as T).key` or `e['key']` of a caught value that is not narrowed, in a
   // program that throws class instances: the thrown object's own field or getter result,
   // undefined when it has neither, and the reason's property otherwise.
@@ -23891,15 +24001,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // Whether a statement uses `this` (or `super`) other than to read or assign a plain field.
+  // A nested arrow function that uses `this` at all escapes it: it may run after the
+  // constructor returns (`p.then(v => { this.x = v; })`), so it needs the object, not the
+  // field locals.
   function escapesThis(statement) {
     let escapes = false;
-    (function scan(node) {
+    (function scan(node, nested) {
       if (escapes) return;
       if (node.kind === K.SuperKeyword) {
-        if (!(ts.isCallExpression(node.parent) && node.parent.expression === node)) escapes = true;
+        if (nested || !(ts.isCallExpression(node.parent) && node.parent.expression === node)) escapes = true;
         return;
       }
       if (node.kind === K.ThisKeyword) {
+        if (nested) {
+          escapes = true;
+          return;
+        }
         let use = node;
         while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
         const access = use.parent;
@@ -23907,9 +24024,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!member || member.kind !== 'field') escapes = true;
         return;
       }
-      ts.forEachChild(node, scan);
-    })(statement);
+      // Other nested functions and classes have a `this` of their own.
+      if (ts.isFunctionLike(node) && !ts.isArrowFunction(node) || ts.isClassLike(node)) return;
+      const inner = nested || ts.isArrowFunction(node) && !synchronousCallback(node);
+      ts.forEachChild(node, child => scan(child, inner));
+    })(statement, false);
     return escapes;
+  }
+
+  // An arrow passed straight to an array, Map or Set method that calls it before returning
+  // (`items.forEach(i => { this.total += i; })`): it runs within the statement, so it can
+  // read and assign the fields' locals.
+  function synchronousCallback(arrow) {
+    let site = arrow;
+    while (ts.isParenthesizedExpression(site.parent)) site = site.parent;
+    const call = site.parent;
+    if (!ts.isCallExpression(call) || !call.arguments.includes(site) || !ts.isPropertyAccessExpression(call.expression)
+        || q(call.expression) || q(call)) return false;
+    const receiver = checker.getNonNullableType(typeAt(call.expression.expression));
+    const name = call.expression.name.text;
+    if (checker.isArrayType(receiver) || checker.isTupleType(receiver)) {
+      return ['forEach', 'map', 'filter', 'reduce', 'reduceRight', 'some', 'every', 'find', 'findIndex', 'findLast',
+        'findLastIndex', 'flatMap', 'sort', 'toSorted'].includes(name);
+    }
+    const library = receiver.symbol?.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
+    return Boolean(library && ['Map', 'Set'].includes(receiver.symbol.name) && name === 'forEach');
   }
 
   function constructorStatements(statements, scope, body, leaf) {

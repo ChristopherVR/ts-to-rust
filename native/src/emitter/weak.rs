@@ -214,7 +214,7 @@ impl Emitter<'_> {
                 (
                     ty,
                     format!(
-                        "{{ let {cleanup} = {}; {module}::Registry::new(move |held| if let ::core::result::Result::Err(error) = ({cleanup}.0)(held) {{ ::std::panic!(\"Uncaught {{error}}\") }}) }}",
+                        "{{ let {cleanup} = {}; {module}::Registry::new(move |held| {{ let {cleanup} = &{cleanup}; if let ::core::result::Result::Err(error) = ({cleanup}.0)(held) {{ ::std::panic!(\"Uncaught {{error}}\") }} }}) }}",
                         callback.rust
                     ),
                 )
