@@ -29,6 +29,13 @@ import { streamViewKinds } from './streams.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
+// Node.js prints an Error with its stack trace: the absolute path of the `.ts` file where it runs,
+// and frames inside Node.js whose names and line numbers change between versions. A compiled
+// program cannot know either, so it cannot print the same text.
+const ERROR_PRINT = 'cannot be printed: Node.js prints an Error with its stack trace, which holds the path'
+  + ' of the file where the program runs and line numbers inside Node.js that differ between Node.js versions;'
+  + ' print error.message or String(error) instead';
+
 const K = ts.SyntaxKind;
 const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
@@ -4234,9 +4241,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // An overload signature (a declaration without a body, of a function, method or static method
-  // that has an implementation). Calls compile against the implementation, so each overload must
-  // return the compiled type the implementation returns: a call the checker types by a narrower
-  // overload would otherwise hold the implementation's wider value. Generic ones are unsupported.
+  // that has an implementation). Calls compile against the implementation. An overload returning
+  // a member (or a smaller union of members) of the union its implementation returns is kept in
+  // `narrowedOverloads`: a call the checker types by it narrows the implementation's result, as
+  // `as` does (see overloadResult). Generic ones are unsupported.
+  const narrowedOverloads = new Set();
   function overloadSignature(declaration) {
     const symbol = declaration.name && checker.getSymbolAtLocation(declaration.name);
     const implementation = symbol?.declarations?.find(other => other !== declaration && other.kind === declaration.kind && other.body);
@@ -4246,11 +4255,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(declaration, 'overloads of a generic function or method are unsupported');
     }
     const expected = result(implementation);
-    if (!expected || result(declaration) !== expected) {
-      fail(declaration, 'an overload must return the type its implementation returns: calls run the implementation, and its '
-        + 'result would not be narrowed to the overload\'s return type');
+    const own = result(declaration);
+    if (expected && own === expected) return true;
+    // The members of a compiled type: those of a union, or the type itself; `T | undefined`
+    // (an Option) is `undefined` and the members of `T`.
+    const members = type => {
+      if (!type || nullishOf(type)) return undefined;
+      const defined = definedOf(type);
+      const inner = defined ?? type;
+      const parts = unionOf(inner) ? unionAt(inner)?.members : [inner];
+      return parts && (defined ? [...parts, 'undefined'] : parts);
+    };
+    const wide = members(expected);
+    const narrow = members(own);
+    if (wide && narrow && wide.length > narrow.length && narrow.every(member => wide.includes(member))) {
+      narrowedOverloads.add(declaration);
+      return true;
     }
-    return true;
+    fail(declaration, 'an overload must return the type its implementation returns, or a member of the union it returns:'
+      + ' calls run the implementation, and its result could not be narrowed to the overload\'s return type');
+  }
+
+  // A call the checker types by an overload returning a narrower type than its implementation:
+  // the implementation's result narrowed to it, as `result as T` narrows (a value of another
+  // member, which only an implementation contradicting its overloads returns, ends the program).
+  function overloadResult(node, value) {
+    const signature = checker.getResolvedSignature(node);
+    if (!signature?.declaration || !narrowedOverloads.has(signature.declaration)) return value;
+    const target = valueType(checker.getReturnTypeOfSignature(signature));
+    if (!target || value.type === target) return value;
+    if (definedOf(value.type) === target) {
+      // As `x!`: a panic no catch clause could see.
+      if (insideCaughtBlock(node)) fail(node, 'a call of an overload removing undefined from its implementation\'s result inside a try block with a catch clause is unsupported');
+      return { type: target, ir: { kind: 'unwrap', value: value.ir } };
+    }
+    return { type: target, ir: unionNarrowed(value, target, node) };
   }
 
   // `defaultSymbol`: the module's `default` export, for an anonymous default-exported function
@@ -5748,6 +5787,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (claimed) return claimed;
     let value = lowerExpression(node, locals);
     if (ts.isCallExpression(node)) liveUnsupported(node);
+    if (ts.isCallExpression(node) && value?.type) value = overloadResult(node, value);
     // An array with holes that also stores `undefined` (src/holes.mjs): an element read flattens
     // its two layers, and the reads where the two agree read it as an array of `T | undefined`.
     if (isHoleSlot(value?.type) && (['arrayat', 'arraypop'].includes(value.ir.kind)
@@ -9593,7 +9633,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (root && !sharedCollectionOf(irType)) {
       if (inspectClasses.has(root)) return { t: 'ref', id: inspectClasses.get(root).id };
       const hierarchy = classList.filter(info => info.root.name === root && !info.template);
-      if (!hierarchy.length || hierarchy.some(info => info.root === errorRoot || info.synthetic)) unsupported('this object');
+      if (hierarchy.some(info => info.root === errorRoot)) fail(node, `an Error ${ERROR_PRINT}`);
+      if (!hierarchy.length || hierarchy.some(info => info.synthetic)) unsupported('this object');
       const entry = { id: inspectTable.length, shape: { t: 'class', root, classes: [] }, conversions: new Set() };
       // The objects standing for classes (src/constructor-values.mjs) show as Node.js shows the
       // class itself: `[class Dog extends Animal]`.
@@ -9652,6 +9693,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { t: 'ref', id: entry.id };
     }
     if (irType === DYN) unsupported('a dynamically typed value');
+    if (irType === 'error') fail(node, `an Error ${ERROR_PRINT}`);
     unsupported(sharedRecordOf(irType) ? 'a record whose fields change' : 'this value');
   }
 
@@ -21439,6 +21481,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return only;
   }
 
+  // `console.log(error)` (or error, warn, info, debug, trace) with `child` among its arguments.
+  function consoleArgument(parent, child) {
+    return ts.isCallExpression(parent) && parent.arguments.includes(child) && ts.isPropertyAccessExpression(parent.expression)
+      && ts.isIdentifier(parent.expression.expression) && parent.expression.expression.text === 'console'
+      && builtin(parent.expression.expression);
+  }
+
   // Prefer narrowed types, then project data reads or defer conversion to toText.
   function caughtValue(node, locals) {
     const local = locals.get(checker.getSymbolAtLocation(node));
@@ -21491,6 +21540,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (contextual && contextual.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any) && streamsRuntimeNode(child)) {
         return { type: DYN, ir: { kind: 'caught', name: local.name, part: 'data' } };
       }
+      if (consoleArgument(parent, child)) fail(node, `a caught error ${ERROR_PRINT}`);
       fail(node, 'a caught error can only be used through message, name, String(error), instanceof or throw');
     }
     return { type: 'caught', ir: { kind: 'caughtvalue', name: local.name }, caught: local };
