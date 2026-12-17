@@ -638,7 +638,8 @@ impl Emitter<'_> {
     }
 
     fn after_void(&self, value: &Expr, scope: &Scopes, call: String) -> Result<String> {
-        if matches!(value, Expr::Void) {
+        // A read of a void local (`resolve(value)` of a `Promise<void>`) has no effect.
+        if matches!(value, Expr::Void | Expr::Variable { .. }) {
             return Ok(call);
         }
         let effect = self.expression(value, scope)?.rust;
@@ -946,9 +947,11 @@ impl Emitter<'_> {
         }
         let has_frame = !frame_values.is_empty();
         if has_frame {
-            let body: String = frame_trace.iter().map(|line| format!(" {line}")).collect();
+            // Each trace on its own line: `} if let` on one line reads to Clippy as a missing
+            // `else` (`possible_missing_else`).
+            let body: String = frame_trace.iter().map(|line| format!("\n{line}")).collect();
             prelude.push(format!(
-                "let __tsr_frame = self::__tsr_object::Frame::new(({},), |__tsr_frame, __tsr_tracer| {{{body} }});",
+                "let __tsr_frame = self::__tsr_object::Frame::new(({},), |__tsr_frame, __tsr_tracer| {{{body}\n}});",
                 frame_values.join(", ")
             ));
         }

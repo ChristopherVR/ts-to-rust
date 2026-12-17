@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareAwaited } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -4341,4 +4342,63 @@ export async function miscPromises(): Promise<string> {
   await clock;
   return log.text;
 }`, ['miscPromises']);
+});
+
+// `catch` (or `then(undefined, h)`) whose handler returns another type makes a promise of the union:
+// the fulfillment passes on, in the same reaction, as the wider value.
+test('catch and then with a handler of another result type pass the value on', async t => {
+  await compareAwaited(t, `
+async function load(n: number): Promise<string> { if (n === 0) throw new Error('boom'); return 'ok' + n; }
+const log: string[] = [];
+export async function caught(): Promise<string> {
+  const a = await load(0).catch((err: Error) => err.message.length);
+  const b = await load(0).then(undefined, (err: Error) => err.message.length);
+  const c = await load(1).then(s => s.length);
+  const d = await load(2).catch((err: Error) => err.message.length);
+  const e = await load(3).then(undefined, (err: Error) => err.message.length);
+  const f = await load(0).then(s => s.length, (err: Error) => err.message);
+  queueMicrotask(() => log.push('m1'));
+  const p = load(5).catch(() => 0).then(v => { log.push('then ' + typeof v); return v; });
+  queueMicrotask(() => log.push('m2'));
+  await p;
+  return [a, b, c, d, e, f].map(x => typeof x + ':' + String(x)).join(',') + ' ' + log.join(',');
+}
+`, ['caught']);
+});
+
+// `await p` of a `Promise<T> | undefined` (or `| null`) awaits the promise when it is set, so a
+// rejection throws into the catch clause; otherwise it gives the empty value. Either takes one job.
+test('awaiting an optional promise awaits it when it is set', async t => {
+  await compareAwaited(t, `
+const log: string[] = [];
+class Kept {
+  static failed?: Promise<void>;
+  static value?: Promise<number>;
+}
+function tick(name: string): void { queueMicrotask(() => log.push(name)); }
+async function step(label: string, p: Promise<number> | undefined): Promise<void> {
+  tick(label + ' t1');
+  Promise.resolve().then(() => log.push(label + ' a')).then(() => log.push(label + ' b')).then(() => log.push(label + ' c'));
+  const v = await p;
+  log.push(label + ' got ' + String(v));
+}
+export async function optional(): Promise<string> {
+  try { await Kept.failed; log.push('undefined passes'); } catch (e) { log.push('caught ' + String(e)); }
+  Kept.failed = Promise.reject(new Error('bad'));
+  try { await Kept.failed; log.push('not caught'); } catch (e) { log.push('caught ' + (e as Error).message); }
+  Kept.value = Promise.resolve(7);
+  const v = await Kept.value;
+  log.push('value ' + String(v));
+  await step('def', Promise.resolve(3));
+  await step('undef', undefined);
+  return log.join(',');
+}
+class K { static p: Promise<number> | null = null; }
+export async function nulls(): Promise<string> {
+  const a = await K.p;
+  K.p = Promise.resolve(2);
+  const b = await K.p;
+  return String(a) + ' ' + String(b);
+}
+`, ['optional', 'nulls']);
 });

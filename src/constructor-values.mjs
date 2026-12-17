@@ -845,9 +845,10 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   // first as the modules load, so the others can extend them (also when the modules import each
   // other).
   const placed = new Map();
-  const put = (file, text, at, order = 0) => {
+  // `source`: the class the text is made for, where its diagnostics point (in its own module).
+  const put = (file, text, at, order = 0, source = undefined) => {
     if (!placed.has(file)) placed.set(file, []);
-    placed.get(file).push({ text, at, order });
+    placed.get(file).push({ text, at, order, origin: source?.getSourceFile() === file ? source.getStart(file) : undefined });
   };
   const hosts = new Set([...objects.values()].filter(object => !object.info.local).map(object => object.info.file));
   for (const object of objects.values()) if (object.info.local) hosts.add(object.info.file);
@@ -880,13 +881,14 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         if (member.write) members.push(`abstract __set_${member.key}(value: ${member.type}): ${member.type};`);
       }
     }
-    put(family.home, `${exported(family)}abstract class ${family.name} extends ${family.base.name}<${family.instance}> { ${members.join(' ')} }`);
+    put(family.home, `${exported(family)}abstract class ${family.name} extends ${family.base.name}<${family.instance}> { ${members.join(' ')} }`,
+      undefined, 0, family.info?.node);
   }
   for (const object of objects.values()) {
     if (object.inline) continue;
     const text = objectText(object, object.info.local ? '' : exported(object));
-    if (object.info.local) put(object.info.file, '\n' + text, object.info.statement.end);
-    else put(object.home, text);
+    if (object.info.local) put(object.info.file, '\n' + text, object.info.statement.end, 0, object.info.node);
+    else put(object.home, text, undefined, 0, object.info.node);
   }
   // Imports of the generated names other modules use.
   for (const [file, set] of uses) {
@@ -904,14 +906,16 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   }
   for (const [file, list] of placed) {
     // Imports first: code before an import leaves the order the modules load in unknown.
-    const top = list.filter(item => item.at === undefined).sort((a, b) => a.order - b.order).map(item => item.text);
+    const top = list.filter(item => item.at === undefined).sort((a, b) => a.order - b.order)
+      .map(item => ({ text: item.text + '\n', origin: item.origin }));
     if (top.length) {
       moduleTexts?.set(file, top);
       const at = afterImports(file);
-      edits.get(file).push({ start: at, end: at, text: top.join('\n') + '\n', order: -1 });
+      // Module-level declarations, which the modules loading at compile time define too.
+      edits.get(file).push({ start: at, end: at, text: top.map(part => part.text).join(''), parts: top, order: -1, declarations: true });
     }
     for (const item of list.filter(entry => entry.at !== undefined)) {
-      edits.get(file).push({ start: item.at, end: item.at, text: item.text, order: 1 });
+      edits.get(file).push({ start: item.at, end: item.at, text: item.text, origin: item.origin, order: 1 });
     }
   }
   return true;

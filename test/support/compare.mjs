@@ -43,8 +43,14 @@ export function success({ status, stdout, stderr }) {
 // Each name is an exported `(): string` function. Results must match Node's exactly, and the
 // generated Rust must build warning-free under strict Clippy.
 // `modules` maps further file names to their source, for programs of several modules.
-export async function compareStrings(t, source, names, modules = {}, awaited = false) {
+// `compilerOptions` override the strict defaults in tsconfig.json (`{ noUncheckedIndexedAccess: false }`).
+export async function compareStrings(t, source, names, modules = {}, awaited = false, compilerOptions = {}) {
   const { root, run, write, read, compile } = workspace(t);
+  if (Object.keys(compilerOptions).length) {
+    const config = JSON.parse(read('tsconfig.json'));
+    Object.assign(config.compilerOptions, compilerOptions);
+    write('tsconfig.json', JSON.stringify(config));
+  }
   write('entry.ts', source);
   for (const [path, text] of Object.entries(modules)) write(path, text);
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',

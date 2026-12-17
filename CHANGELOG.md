@@ -53,6 +53,18 @@ release workflow uses it as the GitHub release notes.
   class). A class extending Promise may name one value type (`extends Promise<number>`), call
   `finally` in its own methods, and use `race` and `any` through the class. `name` and `typeof` of a
   class a call returns from a function work. A module using `node:util` can now hold classes as values.
+- Fixes where compiled code differed from Node.js or the compiler stopped with an internal error.
+  With `noUncheckedIndexedAccess` off, a local or field assigned an element read past the end
+  stays `undefined` instead of panicking. `p.catch(h)` and `p.then(undefined, h)` whose handler
+  returns another type compile. `find` and `filter` with an inferred type predicate over a union
+  array (`x => typeof x === 'string'`, `x => x instanceof Box`) give the narrowed member. A
+  promise callback capturing several union values builds warning-free under Clippy. node:zlib
+  takes a `DataView`. `class X<T> extends Promise<T>` works as `X<undefined>` and `X<void>`.
+  `instanceof` of a generic class with static members, and class values beside node:util calls,
+  compile. A conversion error in a member of a class extending Promise, or in code generated
+  for a class value, points at that member or class instead of the start of the file. `await p` of a
+  `Promise<T> | undefined` awaits the promise when it is set (a rejection throws into the catch
+  clause) instead of passing the promise on as a value.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`

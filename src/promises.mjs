@@ -225,6 +225,8 @@ export function createPromiseLowering(ctx) {
     if (argument.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return 'promise<void>';
     // A promise keeps its fulfillment after the resolving call has returned.
     const inner = ctx.ownedType(argument);
+    // A type parameter instantiated with `undefined` or `void` (`X<undefined>` of a generic class).
+    if (inner === 'unit' || inner === 'void') return 'promise<void>';
     if (!inner || ['bytes', 'dataview', 'unit'].includes(inner) || ctx.hasFn(inner) || inner.startsWith('mut<')
         || inner.includes('promise<') || inner.includes('resolver<')) return '';
     return `promise<${inner}>`;
@@ -1037,6 +1039,14 @@ export function createPromiseLowering(ctx) {
     const ir = { kind: 'promisethen', type, input: source };
     if (present(callbacks[0])) ir.fulfilled = detached(callbacks[0], locals, [value], result, `a ${method} callback`, adopt ? type : undefined);
     if (present(callbacks[1])) ir.rejected = detached(callbacks[1], locals, ['error'], result, `a ${method} callback`, adopt ? type : undefined);
+    // `load().catch(e => e.message.length)` of a `Promise<string>` is a `Promise<string | number>`:
+    // the fulfillment JavaScript passes on (in the same reaction) becomes the wider value.
+    if (!ir.fulfilled && value !== result && source === input.ir) {
+      const passed = { kind: 'variable', name: '__tsr_passed' };
+      const wider = ctx.coerce({ type: value, ir: passed }, result, node);
+      ir.fulfilled = { kind: 'detached', params: [{ name: '__tsr_passed', type: value }], result: adopt ? type : result,
+        body: [{ kind: 'return', value: adopt ? { kind: 'promiseof', value: wider } : wider }] };
+    }
     return { type, ir };
   }
 
@@ -1444,6 +1454,20 @@ export function createPromiseLowering(ctx) {
       const operand = ctx.stripParens(node.expression);
       const settled = settleUnion(value, node, true);
       if (settled) return settled;
+      // `await p` of a `Promise<T> | undefined`: the promise when it is set, else `undefined` (one
+      // job either way, as for a promise or a plain value).
+      const held = promisedOf(ctx.definedOf(value.type) ?? '');
+      if (held) {
+        const name = ctx.receiverName();
+        const input = { kind: 'variable', name };
+        const awaited = { kind: 'await', value: { kind: 'unwrap', value: input }, fresh: false };
+        const type = held === 'void' ? 'void' : ctx.optionalOf(held);
+        const empty = held === 'void' ? { kind: 'await', value: { kind: 'void' }, fresh: true }
+          : { kind: 'await', value: { kind: 'undefined', type }, fresh: true };
+        return { type, ir: { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
+          test: { kind: 'isundefined', value: input, negate: false }, yes: empty,
+          no: held === 'void' ? awaited : { kind: 'some', value: awaited } } } };
+      }
       const inner = promisedOf(value.type);
       const fresh = assimilated.has(value)
         || !(ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand));

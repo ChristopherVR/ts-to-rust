@@ -11506,7 +11506,7 @@ pub mod __tsr_host_zlib {
     }
 
     /// A new encoder for `'brotli'` (format 3, the only one): quality 11 and a 22-bit window.
-    pub fn brotli_encoder_open(_format: f64) -> f64 {
+    pub fn brotli_encoder_open() -> f64 {
         let id = NEXT_BROTLI_STREAM.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
         let stream = BrotliStream {
             encoder: brotli_encoder_for(11 | (22 << 4), 0),

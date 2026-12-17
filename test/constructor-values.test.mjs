@@ -499,3 +499,30 @@ test('constructor values fail closed where they would differ', async t => {
       /keep is given an instance of R for m, which it may only use for its members, iteration and spreading/u],
   ]);
 });
+
+// `instanceof` of a generic class with static members (the test of a class value) reads its
+// statics' hooks; node:util calls rewritten first leave the generated class values compiling.
+test('class values of generic classes with statics, and beside node:util calls, match Node', async t => {
+  await compareStrings(t, `
+class Box<T> {
+  constructor(readonly v: T) {}
+  static of<U>(v: U): Box<U> { return new Box<U>(v); }
+}
+type Maker = new (v: number) => Box<number>;
+const M: Maker = Box;
+export function generic(): string { return String(new M(3).v + Box.of(2).v); }
+`, ['generic']);
+  await compareStrings(t, `
+import { inspect } from 'node:util';
+// comment line
+
+class Box {
+  constructor(readonly v: number) {}
+}
+function make(C: typeof Box): Box { return new C(1); }
+export function a(): string {
+  const xs: number[] = [];
+  return inspect(make(Box).v) + xs[0];
+}
+`, ['a']);
+});

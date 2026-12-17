@@ -1420,7 +1420,7 @@ export function createHost(ctx) {
     ['__tsrDeflaterClose', ['zlib.deflaterClose', ['f64'], 'void']],
     // The fetch part's key for a response (its `response.body` stream).
     ['__tsrResponseId', ['response.id', ['host<response>'], 'f64']],
-    ['__tsrBrotliEncoderOpen', ['zlib.brotliEncoderOpen', ['f64'], 'f64']],
+    ['__tsrBrotliEncoderOpen', ['zlib.brotliEncoderOpen', [], 'f64']],
     ['__tsrBrotliEncoderWrite', ['zlib.brotliEncoderWrite', ['f64', 'bytes'], 'f64']],
     ['__tsrBrotliEncoderFinish', ['zlib.brotliEncoderFinish', ['f64'], 'f64']],
     ['__tsrBrotliEncoderChunk', ['zlib.brotliEncoderChunk', ['f64'], 'typed<u8>']],
@@ -1444,6 +1444,8 @@ export function createHost(ctx) {
     const data = arg => {
       const value = ctx.expression(strip(arg), locals);
       if (value.type === 'text') return ctx.coerce(host('zlib.utf8', [value.ir], 'typed<u8>'), 'bytes', arg);
+      // A DataView: Node.js compresses the bytes it views.
+      if (value.type === 'dataview') return value.ir;
       return lower(arg, locals, 'bytes', 'the data');
     };
     if (ZLIB_DECOMPRESSIONS.has(name)) {

@@ -428,3 +428,27 @@ test('compression forms that are not supported fail at conversion', async t => {
       /CompressionStream takes a format/u],
   ]);
 });
+
+// zlib's input may be a DataView (src/host-node.d.ts): Node.js compresses the bytes it views.
+test('node:zlib takes a DataView as its data', async t => {
+  await matchesNode(t, `
+import { brotliCompressSync, brotliDecompressSync, crc32, deflate, deflateSync, gunzipSync, gzipSync, inflate, inflateSync } from 'node:zlib';
+export function views(): string {
+  const bytes = new Uint8Array([104, 101, 108, 108, 111, 32, 104, 101, 108, 108, 111, 33]);
+  const view = new DataView(bytes.buffer, 2, 8);
+  const packed = deflateSync(view);
+  const copy = new Uint8Array(packed);
+  const back = inflateSync(new DataView(copy.buffer));
+  const g = gunzipSync(gzipSync(view));
+  const b = brotliDecompressSync(brotliCompressSync(view));
+  return [packed.toString('base64'), back.toString(), g.toString(), b.toString(), String(crc32(view)), String(crc32(new DataView(bytes.buffer)))].join(' ');
+}
+export async function callbacks(): Promise<string> {
+  const bytes = new Uint8Array([104, 101, 108, 108, 111, 32, 104, 101, 108, 108, 111, 33]);
+  const view = new DataView(bytes.buffer, 2, 8);
+  const packed = await new Promise<Uint8Array>((resolve, reject) => deflate(view, (error, result) => { if (error) reject(error); else resolve(new Uint8Array(result)); }));
+  const back = await new Promise<string>((resolve, reject) => inflate(new DataView(packed.buffer), (error, result) => { if (error) reject(error); else resolve(result.toString()); }));
+  return back;
+}
+`);
+});

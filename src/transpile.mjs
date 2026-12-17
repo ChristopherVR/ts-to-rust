@@ -790,7 +790,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Async functions and promises (see src/promises.mjs).
   const implicitReasons = [];
   const promises = createPromiseLowering({
-    ownedType, notePrimitiveReason,
+    ownedType, notePrimitiveReason, optionalOf,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
     // The roots of the program classes a PromiseLike value may hold, as `{ type, instance }`.
@@ -2887,6 +2887,117 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return optionalOfExpected && !optionsAt(node).noUncheckedIndexedAccess
       ? ' (an element or key read may be undefined at run time; noUncheckedIndexedAccess is off, so its checked type excludes undefined: check it, or use ?? or !)'
       : '';
+  }
+
+  // An element or key read that the checker types without `undefined` only because
+  // noUncheckedIndexedAccess is off (`v[5]` of a `number[]`), so it may be `undefined` at run time.
+  function uncheckedElementRead(node) {
+    node = stripParens(node);
+    if (ts.isConditionalExpression(node)) return uncheckedElementRead(node.whenTrue) || uncheckedElementRead(node.whenFalse);
+    if (ts.isBinaryExpression(node) && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken].includes(node.operatorToken.kind)) {
+      return uncheckedElementRead(node.right);
+    }
+    if (!ts.isElementAccessExpression(node) || optionsAt(node).noUncheckedIndexedAccess) return false;
+    if (mayBeEmpty(checker.getTypeAtLocation(node))) return false;
+    const receiver = checker.getNonNullableType(typeAt(node.expression));
+    const index = stripParens(node.argumentExpression);
+    if (checker.isTupleType(receiver)) {
+      const fixed = receiver.target?.fixedLength ?? 0;
+      const literal = ts.isNumericLiteral(index) ? Number(index.text) : NaN;
+      if (Number.isInteger(literal) && literal < fixed) return false;
+      return true;
+    }
+    if (ts.isStringLiteral(index) || ts.isNoSubstitutionTemplateLiteral(index)) {
+      if (receiver.getProperty(index.text)) return false;
+    }
+    return checker.isArrayType(receiver) || checker.getIndexInfosOfType(receiver).length > 0;
+  }
+
+  // Whether TypeScript's narrowing of `reference` (an optional local or property read the checker
+  // types as defined) may come from an assignment of an unchecked element read: `u = v[5]` narrows
+  // a `number | undefined` to `number`, though the read can be `undefined`. Walks the control flow
+  // graph back from the reference to each assignment of the same reference; a condition that
+  // mentions it ends the walk (it may be the guard that proves it defined).
+  function narrowedByUncheckedRead(reference) {
+    if (!ts.isIdentifier(reference) && !ts.isPropertyAccessExpression(reference)) return false;
+    // `flowNode` is TypeScript's internal link from a reference to its control flow graph.
+    const start = reference.flowNode;
+    if (!start || optionsAt(reference).noUncheckedIndexedAccess) return false;
+    const same = (a, b) => {
+      a = stripParens(a);
+      b = stripParens(b);
+      if (ts.isIdentifier(a) && ts.isIdentifier(b)) return referenced(a) === referenced(b);
+      if (a.kind === K.ThisKeyword && b.kind === K.ThisKeyword) return true;
+      if (ts.isPropertyAccessExpression(a) && ts.isPropertyAccessExpression(b)) {
+        return a.name.text === b.name.text && same(a.expression, b.expression);
+      }
+      return false;
+    };
+    const mentions = node => {
+      let found = false;
+      (function scan(n) {
+        if (found) return;
+        if (same(n, reference)) { found = true; return; }
+        ts.forEachChild(n, scan);
+      })(node);
+      return found;
+    };
+    const empty = node => isUndefined(node) || stripParens(node).kind === K.NullKeyword;
+    // Whether the condition, taken as `holds`, proves the reference defined: the false branch of
+    // `x === undefined` does, its true branch does not. Another test of it (a type guard call)
+    // counts as a guard.
+    const guards = (node, holds) => {
+      node = stripParens(node);
+      if (same(node, reference)) return holds;
+      if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) return guards(node.operand, !holds);
+      if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind;
+        const equal = op === K.EqualsEqualsEqualsToken || op === K.EqualsEqualsToken;
+        if (equal || op === K.ExclamationEqualsEqualsToken || op === K.ExclamationEqualsToken) {
+          const positive = equal ? holds : !holds;
+          const [left, right] = [stripParens(node.left), stripParens(node.right)];
+          const typeOf = side => ts.isTypeOfExpression(side) && same(side.expression, reference);
+          if (same(left, reference) && empty(right) || same(right, reference) && empty(left)) return !positive;
+          if (typeOf(left) || typeOf(right)) {
+            const other = typeOf(left) ? right : left;
+            return ts.isStringLiteral(other) && other.text === 'undefined' ? !positive : positive;
+          }
+          if (same(left, reference) || same(right, reference)) return positive;
+        }
+      }
+      return mentions(node);
+    };
+    const F = ts.FlowFlags;
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length) {
+      const flow = stack.pop();
+      if (!flow || seen.has(flow)) continue;
+      seen.add(flow);
+      if (seen.size > 2000) return false;
+      if (flow.flags & F.Assignment) {
+        // The node is the assigned reference, or the declaration (`const x = v[i]`).
+        const declaration = ts.isVariableDeclaration(flow.node) || ts.isBindingElement(flow.node) ? flow.node : undefined;
+        const target = declaration ? declaration.name : flow.node;
+        if (same(target, reference)) {
+          const parent = target.parent;
+          const source = declaration ? (ts.isVariableDeclaration(declaration) ? declaration.initializer : undefined)
+            : ts.isBinaryExpression(parent) && parent.left === target && parent.operatorToken.kind === K.EqualsToken ? parent.right
+              : undefined;
+          if (source && uncheckedElementRead(source)) return true;
+          continue;
+        }
+      } else if (flow.flags & (F.TrueCondition | F.FalseCondition)) {
+        if (flow.node && guards(flow.node, Boolean(flow.flags & F.TrueCondition))) continue;
+      } else if (flow.flags & F.SwitchClause) {
+        if (flow.node?.switchStatement && mentions(flow.node.switchStatement.expression)) continue;
+      } else if (flow.flags & F.Start) {
+        continue;
+      }
+      // A label's antecedents are a list (`antecedents` before TypeScript 5.5).
+      for (const next of [flow.antecedent, flow.antecedents].flat()) if (next) stack.push(next);
+    }
+    return false;
   }
 
   const UNIT = { kind: 'literal', type: 'unit', value: 'undefined' };
@@ -7075,6 +7186,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (local.cell && (!definedOf(local.type) || !symbol.valueDeclaration
             || (reboundByClosure.has(symbol) || ts.getContainingFunction(node) !== ts.getContainingFunction(symbol.valueDeclaration))
               && assignedEmpty())) return read;
+        // `u = v[5]` narrows `u` to defined, but the unchecked read may be undefined.
+        if ((definedOf(local.type) || nullishOf(local.type)) && ts.isIdentifier(node) && narrowedByUncheckedRead(node)) return read;
         if (nullishOf(local.type) && ts.isIdentifier(node)) return narrowNullish(read, node);
         if (unionAt(local.type) && ts.isIdentifier(node)) {
           const narrowed = narrowUnion(read, node);
@@ -9427,10 +9540,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Optional parameters a call leaves out are `undefined` (the checker allows leaving out
     // only optional ones).
     const fill = params => {
-      if (args.length > params.length || params.slice(args.length).some(param => !definedOf(param))) {
+      // (A `void` parameter, held as `unit`, may be left out too: `resolve()` of a `Promise<void>`.)
+      if (args.length > params.length || params.slice(args.length).some(param => !definedOf(param) && param !== 'unit')) {
         fail(node, 'a function value must be called with exactly its declared parameters');
       }
-      return params.slice(args.length).map(type => ({ kind: 'undefined', type }));
+      return params.slice(args.length).map(type => type === 'unit' ? UNIT : { kind: 'undefined', type });
     };
     // An optional function value TypeScript narrowed to a function (`if (o.f) o.f(x)`): if it
     // has become undefined since, the call throws a TypeError, as in JavaScript.
@@ -10994,6 +11108,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: guarded, ir: { kind: 'arraycallback', op: 'map', input: ir,
         callback: { element: name, type: narrowed, body: [{ kind: 'return', value: read.ir }] } } };
     }
+    // A type predicate (written, or inferred from `x => typeof x === 'string'`) narrows what
+    // find and filter return of a union array: each element found, read as the member it proved.
+    if (unionOf(element) && (op === 'find' || op === 'findlast') && ir.op === op && callType !== optionalOf(element)) {
+      return { type: callType, ir: unionNarrowed({ type: optionalOf(element), ir }, callType, node) };
+    }
+    if (unionOf(element) && op === 'filter' && !typedMap && callType !== arrayOf(element)) {
+      const name = '__tsr_guarded' + forOfEntries++;
+      const narrowed = elementOf(callType);
+      return { type: callType, ir: { kind: 'arraycallback', op: 'map', input: ir,
+        callback: { element: name, type: narrowed, body: [{ kind: 'return', value: unionNarrowed({ type: element, ir: { kind: 'variable', name } }, narrowed, node) }] } } };
+    }
     const mapped = typedMap ? { kind: 'typednew', type: typedMap, source: ir } : ir;
     return { type: typedMap ?? callType, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), mapped) };
   }
@@ -11327,6 +11452,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const optional = declaration && ts.isParameter(declaration) && (declaration.questionToken || declaration.initializer);
       // A parameter borrows its value, also of a function type a value owns (a record field).
       let value = borrowedType(checker.getTypeOfSymbol(param));
+      // A `void` parameter (`(value: void) => void`, the resolve function of a `Promise<void>`)
+      // takes `undefined`, whether a call passes it or leaves it out.
+      if (checker.getTypeOfSymbol(param).flags & ts.TypeFlags.Void) value = 'unit';
       // A callback passed into a function value may escape the call. Give it
       // the same owned representation as a callback stored in a field.
       if (hasFn(value)) value = toFunc(value);
@@ -15884,7 +16012,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right };
     }
     // A value that is always `undefined` or always `null` (nothing is stored).
-    if (value.type === 'unit' || value.type === 'nullunit' || value.type === 'undefined' && value.ir === null
+    if (value.type === 'unit' || value.type === 'void' && value.ir || value.type === 'nullunit' || value.type === 'undefined' && value.ir === null
         || definedOf(value.type) === 'unit') {
       const word = value.type === 'nullunit' || value.null ? 'null' : 'undefined';
       const literal = { kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) };
@@ -21733,7 +21861,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!info?.generic) return info;
     const references = type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
     if (references.length < info.typeParams.length) return undefined;
-    const args = references.slice(0, info.typeParams.length).map(argument => valueType(argument));
+    // A `void` argument (`X<void>`) holds `undefined`, as an `undefined` one does.
+    const args = references.slice(0, info.typeParams.length)
+      .map(argument => valueType(argument) ?? (argument.flags & ts.TypeFlags.Void ? valueType(checker.getUndefinedType()) : undefined));
     if (args.some(argument => !argument)) return undefined;
     return genericInstance(info, args, node);
   }
@@ -23409,6 +23539,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function narrowRead(value, node) {
+    if ((definedOf(value.type) || nullishOf(value.type)) && narrowedByUncheckedRead(node)) return value;
     if (nullishOf(value.type)) return narrowNullish(value, node);
     if (unionAt(value.type)) return narrowUnion(value, node);
     // A dynamic value holds `undefined` itself.
@@ -23689,7 +23820,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function staticHook(info, key) {
     for (let current = info; current; current = current.base) {
-      const hook = current.statics?.get(key);
+      // A generic class keeps its static members in a class of statics (`template.statics`).
+      const statics = current.generic ? current.statics?.statics : current.statics;
+      const hook = statics?.get(key);
       if (hook) return hook;
     }
     return undefined;

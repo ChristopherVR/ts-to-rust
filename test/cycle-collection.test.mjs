@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareAwaited } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -1181,4 +1182,23 @@ test('reference cycles through captured locals, delegates, gathered values and e
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);
   assert.deepEqual(run(executable, []).split(/\r?\n/u), expected);
+});
+
+// A promise callback capturing two union values that can hold objects traces each in its frame:
+// the traces are separate statements (Clippy reads `} if let` on one line as a missing else).
+test('a frame tracing several captured union values builds warning-free', async t => {
+  await compareAwaited(t, `
+class Item {
+  task: Promise<string> | undefined;
+  constructor(readonly label: string) {}
+}
+function describe(x: Item | string): string { return typeof x === 'string' ? x : x.label; }
+export async function frames(): Promise<string> {
+  const item = new Item('one');
+  const a: Item | string = Math.random() < 2 ? item : 'a';
+  const b: Item | number = Math.random() < 2 ? new Item('two') : 2;
+  item.task = Promise.resolve(1).then(n => describe(a) + ' ' + (typeof b === 'number' ? b : b.label) + ' ' + n);
+  return await item.task;
+}
+`, ['frames']);
 });
