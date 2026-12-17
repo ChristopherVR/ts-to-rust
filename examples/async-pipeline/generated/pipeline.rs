@@ -2905,6 +2905,49 @@ pub mod __tsr_async {
             }
         }
 
+        /// `promise` seen as a promise of another type, for a promise a `then` or `catch`
+        /// handler returns where the derived promise holds a wider value
+        /// (`load().catch(async (e: Error) => e.message.length)` of a `Promise<string>`).
+        /// Resolving with the result adopts `promise` itself, with the same jobs, and converts
+        /// its value with `map` as it passes on. The result can only be adopted: it settles
+        /// nothing itself.
+        pub fn adopting<V: Clone + Send + 'static>(
+            promise: Promise<V>,
+            map: impl FnOnce(V) -> Result<T, Error> + Send + 'static,
+        ) -> Self {
+            let view = Self::pending();
+            let init: ThenInit<T> = Box::new(move |resolver: Resolver<T>| {
+                let complete = move |outcome: Result<V, Error>| match outcome.and_then(map) {
+                    Ok(value) => resolver.resolve(value),
+                    Err(error) => resolver.reject(error),
+                };
+                // `adopt_claimed` of `promise`, its value converted.
+                let (direct, init) = {
+                    let mut inner = lock(&promise.0);
+                    let direct = match &inner.state {
+                        State::Fulfilled(value) if inner.direct => Some(value.clone()),
+                        _ => None,
+                    };
+                    (direct, inner.then_init.take())
+                };
+                if let Some(init) = init {
+                    // A thenable: its `then` settles a stand-in that passes the outcome on at
+                    // once.
+                    let stand_in = Promise::<V>::pending();
+                    stand_in.observe(complete);
+                    init(Resolver(stand_in, Some(promise)));
+                } else if let Some(value) = direct {
+                    complete(Ok(value));
+                } else {
+                    enqueue(Box::new(move || {
+                        promise.subscribe(Box::new(complete));
+                    }));
+                }
+            });
+            lock(&view.0).then_init = Some(init);
+            view
+        }
+
         /// Promise.try invokes the callback synchronously. Only a returned
         /// promise or thenable needs the extra resolution step.
         pub fn attempt(outcome: Result<T, Error>) -> Self {
@@ -3335,6 +3378,19 @@ pub mod __tsr_async {
         }));
         promise
     }
+
+    /// `import(specifier)` of a path that names no file: Node's loader rejects it with
+    /// `error` (its `ERR_MODULE_NOT_FOUND`) after its resolution's jobs, each time.
+    pub fn import_missing<T: Clone + Send + 'static>(error: Error) -> Promise<T> {
+        let mut hops = Promise::resolved(());
+        for _ in 0..HOPS_MISSING {
+            hops = hops.then(Ok, Err);
+        }
+        let (promise, resolver) = Promise::with_resolvers();
+        hops.subscribe(Box::new(move |_| resolver.reject(error)));
+        promise
+    }
+    const HOPS_MISSING: usize = 3;
 
     /// `queueMicrotask(callback)`.
     pub fn queue_microtask(callback: impl FnOnce() -> Result<(), Error> + Send + 'static) {
