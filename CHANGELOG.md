@@ -3,6 +3,21 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.104
+
+- Take node:util's TextEncoder, TextDecoder and CryptoKey from the program's globals (2bab388)
+- Format, regenerate the examples and the front-end bundle (ed43b94)
+- Merge branch 'worktree-agent-a974214939e739170' into integrate-unsupported (dc7da41)
+- Merge branch 'worktree-agent-a22865e6dbb683a60' into integrate-unsupported (ea30fd1)
+- Merge branch 'worktree-agent-a9e0a4c3732f3f2d9' into integrate-unsupported (46a0643)
+- Support Intl parts, ranges, formatter values, ListFormat and DisplayNames (3543ace)
+- Support classes as constructor values and Map/Set subclass instances as arguments (03346b7)
+- Document node:util and the streams forms now supported (749462e)
+- Support streams across modules, sources built elsewhere, ReadableStream.from of async generators, pipe and controller signals, computed decompression formats and inferred chunk types (9e967d3)
+- Support node:util: promisify, format, inspect, types checks, isDeepStrictEqual and the encoder re-exports (be736df)
+
+Built from main commit 2bab3889c839588a6c4c05e5bd10e72a03248e04.
+
 ## Unreleased
 
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
