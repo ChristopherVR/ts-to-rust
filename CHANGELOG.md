@@ -22,6 +22,12 @@ release workflow uses it as the GitHub release notes.
   `a[i] = x`, and `grid[y][x] = v` tested against `grid[y].length`. A literal index counted from
   earlier `push` statements no longer ignores a `pop` in the test around the write (it panicked),
   and an early exit such as `if (i >= a.length) return;` no longer lets a NaN index through.
+- The `chinese`, `dangi`, `islamic` and `islamic-rgsa` calendars format dates. The runtime has a
+  port of ICU's astronomy code, which matched Node.js on every day from 1000 BC to 3000 AD
+  (`node scripts/calendar-check.mjs`), including the far dates where ICU fails to compute a
+  Chinese date: there `format` gives ICU's partial text and `formatToParts` throws, as in Node.js.
+  A formatter value's `format` now gives that text for failing Hebrew dates too, where it gave
+  an empty string.
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).

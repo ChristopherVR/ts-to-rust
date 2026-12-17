@@ -315,9 +315,10 @@ pub mod __tsr_host_intl {
         (format.0)(time)
     }
 
-    /// The parts of a date, or none on the days ICU cannot format (where V8 throws).
+    /// The parts of a date, or none on the days ICU cannot format (where V8 throws): a single
+    /// part with no type (see `__tsr_date::format_locale_parts`).
     pub fn some_parts(parts: Vec<Vec<u16>>) -> Option<Vec<Vec<u16>>> {
-        (!parts.is_empty()).then_some(parts)
+        (parts.first().is_some_and(|part| part.first() != Some(&1))).then_some(parts)
     }
 
     /// A decimal `digits * 10^exponent`, its digits (0 to 9) without leading zeros (none for zero).
