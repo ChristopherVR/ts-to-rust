@@ -14,9 +14,12 @@
 // - `isDeepStrictEqual(a, b)` of primitives (`Object.is`, `===`) and arrays of them (a generated
 //   function comparing lengths and elements).
 // - `TextEncoder` and `TextDecoder` are the globals.
+// - `deprecate(f, message, code?)` of a function the program declares: a wrapper with `f`'s
+//   parameters that calls the ambient `__tsrDeprecationWarning` (Node.js's warning emitter, in
+//   the event loop's runtime) and then `f`. Without a code each wrapper warns once, so the call
+//   must run once: it initializes a top-level const.
 //
-// Everything else fails at conversion (`deprecate`, whose warning names the process id, and
-// `inherits`, which rewires prototypes, among them).
+// Everything else fails at conversion (`inherits`, which rewires prototypes, among them).
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
 import { emitNode } from './source-edits.mjs';
@@ -64,7 +67,6 @@ const CONCRETE = new Set([...Object.values(TYPE_CHECKS).flatMap(([names]) => nam
   'ReadableStream', 'WritableStream', 'TransformStream', 'Headers', 'Request', 'Response', 'FormData', 'WeakRef',
   'FinalizationRegistry', 'Iterator', 'BigInt', 'Symbol']);
 const UNSUPPORTED = {
-  deprecate: 'util.deprecate is unsupported: Node.js\'s warning names the process id, which compiled code cannot reproduce',
   inherits: 'util.inherits is unsupported: it rewires prototypes, which compiled classes do not have; use class extends',
   callbackify: 'util.callbackify is unsupported; call the async function and pass its result to the callback',
 };
@@ -75,6 +77,8 @@ const TYPE_FLAGS = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFully
 
 export function lowerNodeUtil({ program, checker, files, fail, edits }) {
   let changed = false;
+  // The `deprecate` calls of the whole program, numbered for the runtime.
+  let deprecations = 0;
   for (const file of files) {
     if (!hasNodeUtil(file.text) || program.isSourceFileDefaultLibrary(file) || file.isDeclarationFile) continue;
     if (lowerFile(file)) changed = true;
@@ -160,6 +164,9 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     const head = [...fsImports].map(name => `import { ${name} as __tsr_promisified_${name} } from 'node:fs/promises';`);
     if (ambient.has('format')) head.push('declare function __tsrUtilFormat(...args: unknown[]): string;');
     if (ambient.has('inspect')) head.push('declare function __tsrUtilInspect(value: unknown): string;');
+    if (ambient.has('deprecate')) {
+      head.push('declare function __tsrDeprecationWarning(id: number, hasCode: boolean, message: string, code: string): void;');
+    }
     if (head.length) list.push({ start: at, end: at, text: head.join('\n') + '\n', order: -1 });
     if (helpers.length) list.push({ start: file.end, end: file.end, text: '\n' + helpers.join('\n') + '\n' });
     return true;
@@ -182,7 +189,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
         return;
       }
       const call = calledAt(ref);
-      const known = name === 'promisify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual'
+      const known = name === 'promisify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual' || name === 'deprecate'
         || path[0] === 'types' && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
       if (!known) fail(ref, `util.${name} is not supported by the host layer`);
       if (!call) fail(ref, `util.${name} must be called directly`);
@@ -200,6 +207,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
         return;
       }
       if (name === 'isDeepStrictEqual') return deepEqual(call);
+      if (name === 'deprecate') return deprecated(call);
       return typeCheck(call, path[1]);
     }
 
@@ -297,6 +305,61 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
         ? '(__tsr_error, __tsr_value) => { if (__tsr_error) { __tsr_reject(__tsr_error); return; } __tsr_resolve(__tsr_value); }'
         : '(__tsr_error) => { if (__tsr_error) { __tsr_reject(__tsr_error); return; } __tsr_resolve(); }';
       return `new Promise<${result}>((__tsr_resolve, __tsr_reject) => { ${target.text}(${[...args, callback].join(', ')}); })`;
+    }
+
+    // `deprecate(f, message, code?)`: a wrapper that warns, then calls `f` with its arguments.
+    function deprecated(call) {
+      const [target, message, code, options] = call.arguments.map(arg => arg && ts.skipParentheses(arg));
+      if (!target || !message || options) fail(call, 'util.deprecate takes a function, a message and an optional code');
+      const literal = node => ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node);
+      if (!literal(message)) fail(message, 'the message of util.deprecate must be a string literal');
+      const hasCode = Boolean(code) && !(ts.isIdentifier(code) && code.text === 'undefined');
+      if (hasCode && !literal(code)) fail(code, 'the code of util.deprecate must be a string literal');
+      if (!hasCode) {
+        // Each wrapper warns once: it must be made once, by a top-level const.
+        const declaration = call.parent;
+        if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== call
+            || !(declaration.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(declaration.parent.parent)
+            || !ts.isSourceFile(declaration.parent.parent.parent)) {
+          fail(call, 'util.deprecate without a code must initialize a top-level const (each wrapper Node.js makes warns once)');
+        }
+      }
+      const fail_ = () => fail(target, 'util.deprecate takes a function the program declares, by its name');
+      if (!ts.isIdentifier(target)) fail_();
+      let symbol = checker.getSymbolAtLocation(target);
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const declarations = symbol?.declarations ?? [];
+      const [declaration] = declarations;
+      if (declarations.length !== 1 || declaration.getSourceFile().isDeclarationFile) fail_();
+      const fn = ts.isVariableDeclaration(declaration) ? declaration.initializer && ts.skipParentheses(declaration.initializer) : declaration;
+      if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) fail_();
+      if (ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.Const)) fail_();
+      if (fn.typeParameters?.length) fail(target, 'util.deprecate of a generic function is unsupported');
+      const signatures = checker.getTypeAtLocation(target).getCallSignatures();
+      if (signatures.length !== 1) fail(target, 'util.deprecate takes a function with one signature');
+      const typeText = type => checker.typeToString(type, call, TYPE_FLAGS);
+      const params = [];
+      const args = [];
+      for (const [index, parameter] of fn.parameters.entries()) {
+        if (!ts.isIdentifier(parameter.name)) fail(parameter, 'util.deprecate takes a function whose parameters are plain names');
+        if (parameter.name.text === 'this') fail(parameter, 'util.deprecate of a function with a this parameter is unsupported');
+        const name = `__tsr_arg${index}`;
+        const type = typeText(checker.getTypeAtLocation(parameter.name));
+        if (parameter.dotDotDotToken) {
+          params.push(`...${name}: ${type}`);
+          args.push(`...${name}`);
+        } else {
+          params.push(`${name}${parameter.questionToken || parameter.initializer ? '?' : ''}: ${type}`);
+          args.push(name);
+        }
+      }
+      const result = typeText(signatures[0].getReturnType());
+      const id = deprecations++;
+      ambient.add('deprecate');
+      const warn = `__tsrDeprecationWarning(${id}, ${hasCode}, ${message.getText(file)}, ${hasCode ? code.getText(file) : "''"})`;
+      const wrapper = `(${params.join(', ')}): ${result} => { ${warn}; return ${target.text}(${args.join(', ')}); }`;
+      const bare = ts.isVariableDeclaration(call.parent) && call.parent.initializer === call;
+      overrides.set(call, () => bare ? wrapper : `(${wrapper})`);
     }
 
     // `isDeepStrictEqual(a, b)` of primitives and arrays of them.

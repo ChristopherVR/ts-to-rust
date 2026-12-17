@@ -1,8 +1,8 @@
 // node:zlib decompression (native/src/host/zlib.rs, flate2 on zlib-rs, brotli-decompressor): zlib,
 // raw deflate, gzip (several members, header fields, padding), unzip and Brotli streams, and
 // corrupted and truncated copies of them, whose errors must be Node.js's, synchronously and through
-// the callback forms (whose callbacks must run when Node.js runs them); `crc32`; and compression,
-// which still fails closed.
+// the callback forms (whose callbacks must run when Node.js runs them); and `crc32`. Compression
+// is test/zlib-compress.test.mjs.
 import { test } from 'node:test';
 import zlib from 'node:zlib';
 import { matchesNode } from './support/host.mjs';
@@ -274,8 +274,6 @@ export async function order(): Promise<string> {
 
 test('node:zlib forms that are not supported fail at conversion', async t => {
   await rejects(t, [
-    ['deflateSync', "import { deflateSync } from 'node:zlib'; export function f(): number { return deflateSync('x').length; }",
-      /deflateSync/u],
     ['namespace import', "import * as zlib from 'node:zlib'; export function f(): number { return zlib.crc32('x'); }",
       /import named functions of node:zlib/u],
     ['brotli compression', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x').length; }",

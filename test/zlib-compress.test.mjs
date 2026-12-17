@@ -1,0 +1,240 @@
+// node:zlib compression and CompressionStream (native/src/host/zlib.rs, a port of the deflate of
+// Node.js's bundled zlib, Chromium's fork): the compressed bytes must be Node.js's for every level,
+// strategy, window and memory level, through the synchronous functions, the callback forms (whose
+// callbacks must run when Node.js runs them) and CompressionStream (whose chunks must be Node.js's).
+// Brotli compression and zlib's stream classes still fail at conversion.
+import { test } from 'node:test';
+import { matchesNode } from './support/host.mjs';
+import { rejects } from './support/compare.mjs';
+
+// Inputs the program generates itself (so neither side reads data files): random bytes, text from
+// a small alphabet with runs, and repeated source text, sized from empty to past the window.
+const INPUTS = `
+let seed = 7;
+function next(): number {
+  seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+  return seed / 4294967296;
+}
+
+function input(kind: number, size: number): Buffer {
+  const bytes = Buffer.alloc(size);
+  if (kind === 0) {
+    for (let i = 0; i < size; i++) bytes[i] = Math.floor(next() * 256);
+  } else if (kind === 1) {
+    const alphabet = 1 + Math.floor(next() * 20);
+    let run = 0;
+    let c = 0;
+    for (let i = 0; i < size; i++) {
+      if (run-- <= 0) {
+        c = 97 + Math.floor(next() * alphabet);
+        run = Math.floor(next() * 10);
+      }
+      bytes[i] = c;
+    }
+  } else {
+    const words = ['export function ', 'const ', ' = ', 'return ', '(value: number)', ' {\\n', '}\\n', 'alpha', 'beta', '\\u00e9t\\u00e9 ', '; '];
+    let at = 0;
+    while (at < size) {
+      const word = Buffer.from(words[Math.floor(next() * words.length)] ?? '', 'utf8');
+      word.copy(bytes, at, 0, Math.min(word.length, size - at));
+      at += word.length;
+    }
+  }
+  return bytes;
+}
+
+const SIZES: number[] = [0, 1, 2, 3, 5, 100, 1000, 16383, 16384, 16385, 40000, 70000, 140000];
+`;
+
+// Option sets, each written as a literal in the program.
+const OPTIONS = [
+  '', '{ level: 0 }', '{ level: 1 }', '{ level: 2 }', '{ level: 3 }', '{ level: 4 }', '{ level: 5 }', '{ level: 7 }',
+  '{ level: 8 }', '{ level: 9 }', '{ level: -1, memLevel: 9 }', '{ strategy: 1 }', '{ strategy: 2 }', '{ strategy: 3 }',
+  '{ strategy: 4 }', '{ level: 0, memLevel: 1 }', '{ level: 9, windowBits: 9, memLevel: 1 }', '{ windowBits: 10, memLevel: 3 }',
+  '{ level: 3, windowBits: 12 }', '{ level: 6, windowBits: 8 }', '{ level: constants.Z_BEST_COMPRESSION, strategy: constants.Z_FILTERED }',
+];
+
+test('node:zlib synchronous compression matches Node.js byte for byte', async t => {
+  const calls = [];
+  for (const [index, options] of OPTIONS.entries()) {
+    const arg = options ? `, ${options}` : '';
+    const fn = index % 3 === 0 ? 'deflateSync' : index % 3 === 1 ? 'deflateRawSync' : 'gzipSync';
+    // gzip's smallest window is 9 bits.
+    const safe = fn === 'gzipSync' && options.includes('windowBits: 8') ? 'deflateSync' : fn;
+    calls.push(`    case ${index}: return ${safe}(data${arg});`);
+    calls.push(`    case ${index + 100}: return ${safe === 'deflateSync' ? 'gzipSync' : 'deflateSync'}(data${arg.replace('windowBits: 8', 'windowBits: 9')});`);
+  }
+  await matchesNode(t, `
+import { constants, crc32, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
+${INPUTS}
+function compress(index: number, data: Buffer): Buffer {
+  switch (index) {
+${calls.join('\n')}
+    default: return data;
+  }
+}
+
+export function compressions(): string {
+  const out: string[] = [];
+  for (let option = 0; option < ${OPTIONS.length}; option++) {
+    for (const extra of [0, 100]) {
+      for (let kind = 0; kind < 3; kind++) {
+        for (const size of SIZES) {
+          const result = compress(option + extra, input(kind, size));
+          out.push(result.length + ':' + crc32(result));
+        }
+      }
+    }
+  }
+  return out.join(' ');
+}
+
+export function small(): string {
+  return [deflateSync('hello hello hello').toString('base64'), gzipSync('').toString('base64'),
+    deflateRawSync(new Uint8Array([1, 2, 3])).toString('base64'), gzipSync('x', { level: 9 }).toString('hex')].join(' ');
+}
+`);
+});
+
+test('node:zlib compression callbacks give Node.js bytes when Node.js runs them', async t => {
+  await matchesNode(t, `
+import { crc32, deflate, deflateRaw, gzip } from 'node:zlib';
+${INPUTS}
+class Log {
+  text = '';
+  put(entry: string): void { this.text += entry + ' '; }
+}
+
+export async function order(): Promise<string> {
+  await Promise.resolve();
+  const log = new Log();
+  setImmediate(() => log.put('immediate'));
+  deflate(Buffer.from('hello hello hello'), (error, result) => {
+    if (error) throw error;
+    log.put('deflate:' + result.toString('base64'));
+    process.nextTick(() => log.put('tick-in'));
+    Promise.resolve().then(() => log.put('micro-in'));
+    gzip('nested', { level: 1 }, (error, result) => {
+      if (error) throw error;
+      log.put('nested:' + result.toString('hex'));
+    });
+  });
+  deflateRaw(input(0, 70000), { level: 0 }, (error, result) => {
+    if (error === null) log.put('stored:' + result.length + ':' + crc32(result));
+  });
+  Promise.resolve().then(() => log.put('micro'));
+  process.nextTick(() => log.put('tick'));
+  log.put('sync');
+  await new Promise<void>(resolve => setTimeout(resolve, 200));
+  return log.text;
+}
+
+export async function bytes(): Promise<string> {
+  const out: string[] = [];
+  for (let kind = 0; kind < 3; kind++) {
+    for (const size of SIZES) {
+      const data = input(kind, size);
+      for (let level = 0; level < 3; level++) {
+        const result = await new Promise<Buffer>((resolve, reject) => {
+          if (level === 0) deflate(data, { level: 0 }, (error, result) => { if (error) reject(error); else resolve(result); });
+          else if (level === 1) gzip(data, (error, result) => { if (error) reject(error); else resolve(result); });
+          else deflateRaw(data, { level: 9, strategy: 3 }, (error, result) => { if (error) reject(error); else resolve(result); });
+        });
+        out.push(result.length + ':' + crc32(result));
+      }
+    }
+  }
+  return out.join(' ');
+}
+`);
+});
+
+test('CompressionStream gives Node.js chunks', async t => {
+  await matchesNode(t, `
+import { crc32 } from 'node:zlib';
+${INPUTS}
+type Format = 'gzip' | 'deflate' | 'deflate-raw';
+
+async function drain(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader();
+  const sizes: string[] = [];
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    const value = result.value;
+    const check = crc32(value);
+    sizes.push(value.length + ':' + check);
+  }
+  return sizes.join(',');
+}
+
+function bytes(kind: number, size: number): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(input(kind, size));
+}
+
+async function compressed(format: Format, chunks: Uint8Array<ArrayBuffer>[], wait: boolean): Promise<string> {
+  const stream = new CompressionStream(format);
+  const writer = stream.writable.getWriter();
+  const reading = drain(stream.readable);
+  for (const chunk of chunks) {
+    if (wait) await writer.write(chunk.slice());
+    else writer.write(chunk.slice()).catch(() => {});
+  }
+  if (wait) await writer.close();
+  else writer.close().catch(() => {});
+  return await reading;
+}
+
+export async function streams(): Promise<string> {
+  const out: string[] = [];
+  const formats: Format[] = ['gzip', 'deflate', 'deflate-raw'];
+  for (const format of formats) {
+    for (let kind = 0; kind < 3; kind++) {
+      out.push(await compressed(format, [bytes(kind, 5)], true));
+      out.push(await compressed(format, [bytes(kind, 1000), bytes(kind, 20000), bytes(kind, 3)], true));
+      out.push(await compressed(format, [bytes(kind, 1000), bytes(kind, 20000), bytes(kind, 3)], false));
+      out.push(await compressed(format, [bytes(kind, 100000)], kind === 1));
+      out.push(await compressed(format, [], true));
+    }
+  }
+  return out.join(' | ');
+}
+
+export async function piped(): Promise<string> {
+  const source = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('hello '.repeat(1000)));
+      controller.enqueue(new TextEncoder().encode('world'));
+      controller.close();
+    },
+  });
+  const reader = source.pipeThrough(new CompressionStream('deflate')).pipeThrough(new DecompressionStream('deflate')).getReader();
+  let text = '';
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    text += new TextDecoder().decode(result.value);
+  }
+  return text.length + ':' + text.slice(-11);
+}
+`);
+});
+
+test('compression forms that are not supported fail at conversion', async t => {
+  await rejects(t, [
+    ['brotli compression', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x').length; }",
+      /brotliCompressSync/u],
+    ['a level out of range', "import { deflateSync } from 'node:zlib'; export function f(): number { return deflateSync('x', { level: 10 }).length; }",
+      /level option of deflateSync must be an integer from -1 to 9/u],
+    ['a gzip window of 8 bits', "import { gzipSync } from 'node:zlib'; export function f(): number { return gzipSync('x', { windowBits: 8 }).length; }",
+      /from 9 to 15/u],
+    ['a level known at run time', "import { deflateSync } from 'node:zlib'; export function f(level: number): number { return deflateSync('x', { level }).length; }",
+      /level, windowBits, memLevel and strategy|number literal/u],
+    ['a dictionary', "import { deflateSync } from 'node:zlib'; export function f(): number { return deflateSync('x', { dictionary: Buffer.from('x') } as {}).length; }",
+      /object literal|supports the options/u],
+    ['a zlib stream', "import { createDeflate } from 'node:zlib'; export function f(): void { createDeflate(); }",
+      /createDeflate/u],
+    ['Brotli CompressionStream', "export function f(): void { new CompressionStream('brotli'); }",
+      /CompressionStream takes a format|TS2345/u],
+  ]);
+});

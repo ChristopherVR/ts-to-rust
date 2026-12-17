@@ -1,9 +1,10 @@
 // node:util (src/node-util.mjs): promisify of node:zlib and node:fs callback functions, timers
 // and the program's own callback functions, format and inspect of primitives, the util.types
 // checks, isDeepStrictEqual of primitives and arrays, and the TextEncoder and TextDecoder
-// re-exports, each compared with Node.js.
+// re-exports, and deprecate's warnings on stderr, each compared with Node.js.
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchesNode } from './support/host.mjs';
+import { matchesNode, matchesNodeIn } from './support/host.mjs';
 import { rejects } from './support/compare.mjs';
 
 test('util.format and util.inspect format primitives as Node.js does', async t => {
@@ -129,9 +130,73 @@ export function encoders(): string {
 `);
 });
 
+test('util.deprecate warns as Node.js does: once per wrapper or code, on the next tick', async t => {
+  const { lines, stderr, nodeStderr } = await matchesNode(t, `import { deprecate } from 'node:util';
+import * as util from 'node:util';
+
+function add(a: number, b = 1): number { return a + b; }
+const join = (parts: string[], ...more: string[]): string => [...parts, ...more].join('-');
+function nothing(): void {}
+
+const oldAdd = deprecate(add, 'add() is deprecated. Use sum() instead.', 'DEP0001');
+const sameCode = util.deprecate(add, 'another message with the same code', 'DEP0001');
+const oldJoin = deprecate(join, 'join() is going away');
+const quiet = deprecate(nothing, '');
+const coded = deprecate(nothing, 'coded', 'X_CODE');
+
+export async function calls(): Promise<string> {
+  await Promise.resolve();
+  console.error('before');
+  const a = oldAdd(1, 2) + oldAdd(5);
+  process.nextTick(() => console.error('tick queued after the first warning'));
+  console.error('between');
+  const b = sameCode(10, 20);
+  const c = oldJoin(['x'], 'y', 'z') + oldJoin([]);
+  Promise.resolve().then(() => console.error('microtask'));
+  quiet();
+  console.error('after');
+  return a + ' ' + b + ' ' + c;
+}
+
+export function later(): string {
+  coded();
+  coded();
+  return 'done';
+}
+`);
+  assert.deepEqual(lines, ['calls: 9 30 x-y-z', 'later: done']);
+  const normal = text => text.replace(/\(node:\d+\)/gu, '(node:PID)').replace(/\r\n/gu, '\n');
+  assert.equal(normal(stderr), normal(nodeStderr));
+  assert.match(normal(stderr), /\(node:PID\) \[DEP0001\] DeprecationWarning: add\(\) is deprecated\. Use sum\(\) instead\.\n\(Use `node --trace-deprecation \.\.\.` to show where the warning was created\)/u);
+});
+
+test('util.deprecate follows the Node.js options that silence warnings', async t => {
+  const { stderrs } = await matchesNodeIn(t, `import { deprecate } from 'node:util';
+function add(a: number, b: number): number { return a + b; }
+function twice(a: number): number { return a * 2; }
+const oldAdd = deprecate(add, 'add() is deprecated', 'DEP0001');
+const oldTwice = deprecate(twice, 'twice() is deprecated', 'DEP0002');
+export async function calls(): Promise<number> {
+  await Promise.resolve();
+  return oldAdd(1, 2) + oldTwice(3);
+}
+`, [{}, { NODE_OPTIONS: '--no-deprecation' }, { NODE_NO_WARNINGS: '1' }, { NODE_OPTIONS: '--no-warnings' },
+    { NODE_OPTIONS: '--disable-warning=DEP0001' }, { NODE_OPTIONS: '--disable-warning=DeprecationWarning' }]);
+  const normal = text => text.replace(/\(node:\d+\)/gu, '(node:PID)').replace(/\r\n/gu, '\n');
+  for (const { env, stderr, nodeStderr } of stderrs) assert.equal(normal(stderr), normal(nodeStderr), JSON.stringify(env));
+  assert.match(normal(stderrs[4].stderr), /^\(node:PID\) \[DEP0002\] DeprecationWarning: twice\(\) is deprecated\n\(Use `node/u);
+});
+
 test('node:util forms compiled code cannot reproduce fail at conversion', async t => {
   await rejects(t, [
-    ['deprecate', "import { deprecate } from 'node:util';\nexport const f = deprecate(() => 1, 'old');", /util\.deprecate is unsupported/u],
+    ['deprecate of an inline function', "import { deprecate } from 'node:util';\nexport const f = deprecate(() => 1, 'old');",
+      /util\.deprecate takes a function the program declares/u],
+    ['deprecate without a code in a function', "import { deprecate } from 'node:util';\nfunction g(): number { return 1; }\nexport function f(): number { return deprecate(g, 'old')(); }",
+      /must initialize a top-level const/u],
+    ['deprecate with a computed message', "import { deprecate } from 'node:util';\nfunction g(): number { return 1; }\nconst m = 'old';\nexport const f = deprecate(g, m, 'DEP1');",
+      /message of util\.deprecate must be a string literal/u],
+    ['deprecate of a generic function', "import { deprecate } from 'node:util';\nfunction g<T>(x: T): T { return x; }\nexport const f = deprecate(g, 'old', 'DEP1');",
+      /generic function/u],
     ['inherits', "import util from 'node:util';\nfunction A() {}\nfunction B() {}\nutil.inherits(A, B);", /util\.inherits is unsupported/u],
     ['inspect options', "import { inspect } from 'node:util';\nexport function f(): string { return inspect('x', { depth: 0 } as never); }",
       /inspect takes a single primitive/u],
