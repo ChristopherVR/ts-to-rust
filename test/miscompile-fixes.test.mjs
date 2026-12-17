@@ -177,7 +177,7 @@ export async function all(): Promise<string> {
   ticker(log, 8);
   const results = await Promise.all(items.map(async i => { log.push('start ' + i); await null; log.push('end ' + i); }));
   log.push('len ' + results.length);
-  await Promise.all(items.map(async i => { await new Promise<void>(r => setTimeout(r, 4 - i)); log.push('timer ' + i); }));
+  await Promise.all(items.map(async i => { await new Promise<void>(r => setTimeout(r, (4 - i) * 25)); log.push('timer ' + i); }));
   const step = async (s: string): Promise<void> => { log.push(s); };
   await Promise.all([step('a'), step('b')]);
   const list: Promise<void>[] = [step('c'), Promise.resolve(), step('d')];

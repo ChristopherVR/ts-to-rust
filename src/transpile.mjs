@@ -18390,8 +18390,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isIdentifier(bare)) {
       // A binding that cannot change in place (a `for...of` element of an array of typed
       // arrays) is the outer array's element in JavaScript.
-      const local = locals.get(checker.getSymbolAtLocation(bare));
-      if (local && !local.mutable && !local.parameter && numericTyped(local.type)) {
+      const symbol = checker.getSymbolAtLocation(bare);
+      const local = locals.get(symbol);
+      const loopElement = symbol?.valueDeclaration && ts.isVariableDeclaration(symbol.valueDeclaration)
+        && ts.isVariableDeclarationList(symbol.valueDeclaration.parent)
+        && ts.isForOfStatement(symbol.valueDeclaration.parent.parent);
+      if (local && loopElement && !local.mutable && !local.parameter && numericTyped(local.type)) {
         failShared(bare, shareableKind(local.type), 'getRandomValues fills the typed array a value holds; JavaScript shares it');
       }
       return undefined;
