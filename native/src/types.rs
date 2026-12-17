@@ -144,10 +144,15 @@ pub(crate) enum Host {
     Hash,
     /// A `PerformanceMark` or `PerformanceMeasure`.
     PerformanceEntry,
+    /// Intl formatters held as values (formats resolved at conversion).
+    NumberFormat,
+    PluralRules,
+    DateTimeFormat,
+    ListFormat,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 28] = [
+    const ALL: [(Self, &'static str, &'static str); 32] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -247,6 +252,26 @@ impl Host {
             Self::PerformanceEntry,
             "perfentry",
             "self::__tsr_host_time::PerformanceEntry",
+        ),
+        (
+            Self::NumberFormat,
+            "numberformat",
+            "self::__tsr_host_intl::NumberFormat",
+        ),
+        (
+            Self::PluralRules,
+            "pluralrules",
+            "self::__tsr_host_intl::PluralRules",
+        ),
+        (
+            Self::DateTimeFormat,
+            "datetimeformat",
+            "self::__tsr_host_intl::DateTimeFormat",
+        ),
+        (
+            Self::ListFormat,
+            "listformat",
+            "self::__tsr_host_intl::ListFormat",
         ),
     ];
 

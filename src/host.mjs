@@ -43,6 +43,13 @@ const HOST_TYPES = new Map([
   // Node.js's `process`: its members are read where they are used (see `processExpression`).
   ['Process', { members: { argv: 'object', env: 'object', cwd: 'function', platform: 'string', arch: 'string', pid: 'number', version: 'string',
     versions: 'object', exit: 'function', getBuiltinModule: 'function' } }],
+  // Intl formatters held as values (src/transpile.mjs, `formatterValue`).
+  ['NumberFormat', { type: 'host<numberformat>', members: { format: 'function', formatToParts: 'function',
+    formatRange: 'function', formatRangeToParts: 'function', resolvedOptions: 'function' } }],
+  ['PluralRules', { type: 'host<pluralrules>', members: { select: 'function', selectRange: 'function', resolvedOptions: 'function' } }],
+  ['ListFormat', { type: 'host<listformat>', members: { format: 'function', formatToParts: 'function', resolvedOptions: 'function' } }],
+  ['DateTimeFormat', { type: 'host<datetimeformat>', members: { format: 'function', formatToParts: 'function',
+    formatRange: 'function', formatRangeToParts: 'function', resolvedOptions: 'function' } }],
   ['TextDecoder', { type: 'host<textdecoder>', members: { decode: 'function', encoding: 'string', fatal: 'boolean', ignoreBOM: 'boolean' } }],
   ['URL', { type: 'host<url>', members: { href: 'string', origin: 'string', protocol: 'string', username: 'string',
     password: 'string', host: 'string', hostname: 'string', port: 'string', pathname: 'string', search: 'string',

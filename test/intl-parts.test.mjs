@@ -1,0 +1,335 @@
+// Intl formatters' formatToParts, formatRange and formatRangeToParts, formatters held as values,
+// and whole resolvedOptions() records (src/intl.mjs and the date formats in src/transpile.mjs
+// resolve each with the compiler's ICU), compared with Node.
+import { test } from 'node:test';
+import { compareStrings, rejects } from './support/compare.mjs';
+
+const ASCII = `/// <reference lib="es2023.intl" />
+// Non-ASCII characters as \\u escapes, so both sides print them alike.
+function ascii(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    out += code < 0x7f ? text.charAt(i) : '\\\\u' + code.toString(16).padStart(4, '0');
+  }
+  return out;
+}
+const NUMBERS = [0, -0, 1, -1, 0.5, 1.005, -1234.5678, 1e21, 999999.5, 12345678.9, NaN, Infinity, -Infinity, 0.001, 1500, 2e6];
+`;
+
+test('Intl.NumberFormat formatToParts gives Node.js parts', async t => {
+  await compareStrings(t, ASCII + `
+const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', currencySign: 'accounting' });
+
+function show(parts: Intl.NumberFormatPart[]): string {
+  return parts.map(p => p.type + '=' + p.value).join(',');
+}
+
+export function parts(): string {
+  return ascii(NUMBERS.map(x => show(money.formatToParts(x))
+    + ' ' + show(new Intl.NumberFormat('de-DE', { style: 'percent', maximumFractionDigits: 1, signDisplay: 'always' }).formatToParts(x))
+    + ' ' + show(new Intl.NumberFormat('en', { notation: 'compact' }).formatToParts(x))
+    + ' ' + show(Intl.NumberFormat('ru', { style: 'unit', unit: 'kilometer', unitDisplay: 'long' }).formatToParts(x))
+    + ' ' + show(new Intl.NumberFormat('ar-EG').formatToParts(x))
+    + ' ' + show(new Intl.NumberFormat('en-IN').formatToParts(x))).join('|'));
+}
+
+export function chosen(): string {
+  const out: string[] = [];
+  for (const locale of ['en', 'fr', 'de-CH'] as const) {
+    for (const style of ['decimal', 'percent'] as const) {
+      out.push(show(new Intl.NumberFormat(locale, { style }).formatToParts(-12345.678)));
+    }
+  }
+  return ascii(out.join('|'));
+}
+`, ['parts', 'chosen']);
+});
+
+test('Intl.DateTimeFormat formatToParts gives Node.js parts', async t => {
+  await compareStrings(t, ASCII + `
+const TIMES = [0, -1, 951782400000, 1709251199999, -62198755200000, 8.64e15, -8.64e15, 1719000000123];
+const long = new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long', timeZone: 'UTC' });
+
+function show(parts: Intl.DateTimeFormatPart[]): string {
+  return parts.map(p => p.type + '=' + p.value).join(',');
+}
+
+export function parts(): string {
+  return ascii(TIMES.map(t => show(long.formatToParts(t))
+    + ' ' + show(new Intl.DateTimeFormat('en-US', { timeStyle: 'short', timeZone: '-05:00' }).formatToParts(new Date(t)))
+    + ' ' + show(new Intl.DateTimeFormat('ja-JP-u-ca-japanese', { dateStyle: 'long', timeZone: 'UTC' }).formatToParts(t))
+    + ' ' + show(new Intl.DateTimeFormat('de', { weekday: 'short', hour: 'numeric', minute: '2-digit', fractionalSecondDigits: 2, timeZone: '+05:30', timeZoneName: 'shortOffset' }).formatToParts(t))
+    + ' ' + show(new Intl.DateTimeFormat('ar-EG', { timeZone: 'UTC' }).formatToParts(t))).join('|'));
+}
+
+export function invalid(): string {
+  try {
+    return show(long.formatToParts(NaN));
+  } catch (error) {
+    return String(error);
+  }
+}
+
+export function chosen(): string {
+  const out: string[] = [];
+  for (const locale of ['en-GB', 'fr', 'ko'] as const) {
+    for (const hour12 of [true, false]) {
+      out.push(show(new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: 'numeric', hour12, timeZone: 'UTC' }).formatToParts(45296789)));
+    }
+  }
+  return ascii(out.join('|'));
+}
+`, ['parts', 'invalid', 'chosen']);
+});
+
+test('resolvedOptions() as a whole is a record of Node.js values', async t => {
+  await compareStrings(t, ASCII + `
+const money = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+const date = new Intl.DateTimeFormat('ja-JP-u-ca-japanese', { dateStyle: 'long', timeZone: 'UTC' });
+
+export function number(): string {
+  const options = money.resolvedOptions();
+  return options.locale + ' ' + options.style + ' ' + (options.currency ?? '-') + ' ' + (options.minimumFractionDigits ?? -1) + ' ' + (options.maximumFractionDigits ?? -1)
+    + ' ' + String(options.useGrouping) + ' ' + options.notation + ' ' + options.signDisplay + ' ' + options.numberingSystem;
+}
+
+export function dates(): string {
+  const options = date.resolvedOptions();
+  const plural = new Intl.PluralRules('cy', { type: 'ordinal' }).resolvedOptions();
+  return options.locale + ' ' + options.calendar + ' ' + options.timeZone + ' ' + (options.dateStyle ?? '-') + ' ' + options.numberingSystem
+    + ' ' + plural.locale + ' ' + plural.type + ' ' + plural.pluralCategories.join('/') + ' ' + plural.minimumIntegerDigits;
+}
+`, ['number', 'dates']);
+});
+
+test('Intl formatters are values', async t => {
+  await compareStrings(t, ASCII + `
+type Locale = 'en-US' | 'de-DE' | 'fr';
+
+class Price {
+  private readonly format: Intl.NumberFormat;
+  constructor(locale: Locale, currency: 'USD' | 'EUR') {
+    this.format = new Intl.NumberFormat(locale, { style: 'currency', currency });
+  }
+  label(amount: number): string {
+    return this.format.format(amount);
+  }
+}
+
+function formatter(compact: boolean): Intl.NumberFormat {
+  return compact ? new Intl.NumberFormat('en', { notation: 'compact' }) : new Intl.NumberFormat('en', { maximumFractionDigits: 1 });
+}
+
+function apply(format: Intl.NumberFormat, values: number[]): string {
+  return values.map(x => format.format(x)).join(' ');
+}
+
+export function numbers(): string {
+  const fmt = new Intl.NumberFormat('de-DE', { maximumFractionDigits: 2 });
+  const byLocale = new Map<string, Intl.NumberFormat>();
+  for (const locale of ['en-US', 'de-DE', 'fr'] as const) byLocale.set(locale, new Intl.NumberFormat(locale));
+  const out: string[] = [apply(fmt, NUMBERS), apply(formatter(true), NUMBERS), apply(formatter(false), NUMBERS)];
+  for (const [locale, format] of byLocale) out.push(locale + ': ' + format.format(-1234567.891));
+  out.push(new Price('de-DE', 'EUR').label(1234.5), new Price('en-US', 'USD').label(-0.5));
+  out.push(fmt.formatToParts(-1234.5).map(p => p.type).join('/'));
+  return ascii(out.join('|'));
+}
+
+export function plurals(): string {
+  const rules = [new Intl.PluralRules('en'), new Intl.PluralRules('cy', { type: 'ordinal' })];
+  return rules.map(r => [0, 1, 2, 3, 6, 11].map(n => r.select(n)).join(',')).join('|');
+}
+
+export function dates(): string {
+  const formats: Intl.DateTimeFormat[] = [];
+  for (const locale of ['en-US', 'ja-JP', 'de-DE'] as const) {
+    formats.push(new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }));
+  }
+  const out = formats.map(f => f.format(1719000000123) + ' ' + f.formatToParts(0).map(p => p.value).join(''));
+  try {
+    out.push(formats[0]!.format(NaN));
+  } catch (error) {
+    out.push(String(error));
+  }
+  return ascii(out.join('|'));
+}
+`, ['numbers', 'plurals', 'dates']);
+});
+
+test('Intl.NumberFormat formatRange and formatRangeToParts give Node.js ranges', async t => {
+  await compareStrings(t, ASCII + `
+const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const euro = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+
+function show(parts: Intl.NumberRangeFormatPart[]): string {
+  return parts.map(p => p.type + ':' + p.source + '=' + p.value).join(',');
+}
+
+export function ranges(): string {
+  const out: string[] = [];
+  for (let i = 0; i < NUMBERS.length; i++) {
+    const a = NUMBERS[i]!;
+    const b = NUMBERS[(i * 5 + 3) % NUMBERS.length]!;
+    if (Number.isNaN(a) || Number.isNaN(b)) continue;
+    out.push(money.formatRange(a, b) + ' ' + euro.formatRange(a, a) + ' '
+      + new Intl.NumberFormat('de', { notation: 'compact', compactDisplay: 'long' }).formatRange(a, b * 3) + ' '
+      + new Intl.NumberFormat('en', { style: 'unit', unit: 'kilometer', unitDisplay: 'long' }).formatRange(a, b) + ' '
+      + show(new Intl.NumberFormat('ja', { style: 'percent' }).formatRangeToParts(a, b)));
+  }
+  return ascii(out.join('|'));
+}
+
+export function values(): string {
+  const formats = [money, euro, new Intl.NumberFormat('fr', { maximumFractionDigits: 0 })];
+  const out = formats.map(f => f.formatRange(3, 5) + ' ' + f.formatRange(2.9, 3.1) + ' ' + show(f.formatRangeToParts(-1, 1)));
+  try {
+    out.push(money.formatRange(1, NaN));
+  } catch (error) {
+    out.push(String(error));
+  }
+  return ascii(out.join('|'));
+}
+`, ['ranges', 'values']);
+});
+
+test('Intl.DateTimeFormat formatRange and formatRangeToParts give Node.js ranges', async t => {
+  await compareStrings(t, ASCII + `
+const BASE = [Date.UTC(2024, 8, 3, 3, 4, 5, 678), 0, Date.UTC(-5, 0, 1), Date.UTC(2001, 11, 31, 23, 59, 59, 999)];
+const STEPS = [0, 1, 999, 1000, 61000, 3600000, 43200000, 86400000, 2678400000, 31622400000, 1e14];
+const medium = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+
+function show(parts: Intl.DateTimeRangeFormatPart[]): string {
+  return parts.map(p => p.type + ':' + p.source + '=' + p.value).join(',');
+}
+
+export function ranges(): string {
+  const out: string[] = [];
+  for (const a of BASE) {
+    for (const step of STEPS) {
+      const b = a + step;
+      out.push(medium.formatRange(a, b) + ' '
+        + new Intl.DateTimeFormat('de-DE', { dateStyle: 'full', timeStyle: 'short', timeZone: '+05:30' }).formatRange(new Date(a), new Date(b)) + ' '
+        + new Intl.DateTimeFormat('en-GB', { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).formatRange(a, b) + ' '
+        + show(new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' }).formatRangeToParts(a, b)));
+    }
+  }
+  return ascii(out.join('|'));
+}
+
+export function values(): string {
+  const formats = [medium, new Intl.DateTimeFormat('en-US', { timeStyle: 'short', timeZone: 'UTC' })];
+  const out = formats.map(f => f.formatRange(0, 3600000) + ' ' + show(f.formatRangeToParts(0, 86400000 * 3)));
+  try {
+    out.push(medium.formatRange(NaN, 0));
+  } catch (error) {
+    out.push(String(error));
+  }
+  return ascii(out.join('|'));
+}
+`, ['ranges', 'values']);
+});
+
+test('Intl.ListFormat gives Node.js lists', async t => {
+  await compareStrings(t, ASCII + `
+const WORDS = ['', 'i', 'Ignacio', 'hielo', 'hia', 'o', 'Hola', '8', '11', '110', 'apple', '\\u05e9\\u05dc\\u05d5\\u05dd', '1', 'b'];
+type Kind = 'conjunction' | 'disjunction' | 'unit';
+const KINDS: Kind[] = ['conjunction', 'disjunction', 'unit'];
+
+function lists(): string[][] {
+  const out: string[][] = [[], ['a']];
+  for (const word of WORDS) out.push(['A', word], ['A', 'b', word], ['A', word, 'c', 'd', word]);
+  return out;
+}
+
+export function inline(): string {
+  const out: string[] = [];
+  for (const items of lists()) {
+    for (const type of KINDS) {
+      out.push(new Intl.ListFormat('en', { type }).format(items) + '|' + new Intl.ListFormat('es', { type, style: 'short' }).format(items)
+        + '|' + new Intl.ListFormat('he', { type }).formatToParts(items).map(p => p.type + '=' + p.value).join(','));
+    }
+  }
+  return ascii(out.join(';'));
+}
+
+
+function joined(format: Intl.ListFormat, items: string[]): string {
+  return format.format(items) + '/' + format.formatToParts(items).length;
+}
+
+export function values(): string {
+  const formats = new Map<string, Intl.ListFormat>();
+  formats.set('de', new Intl.ListFormat('de-DE'));
+  formats.set('ja', new Intl.ListFormat('ja', { type: 'disjunction' }));
+  const out: string[] = [];
+  for (const [name, format] of formats) for (const items of lists()) out.push(name + ':' + joined(format, items));
+  const zh = new Intl.ListFormat('zh', { type: 'unit', style: 'narrow' });
+  out.push(lists().map(items => zh.format(items)).join(','));
+  return ascii(out.join(';'));
+}
+`, ['inline', 'values']);
+});
+
+test('Intl.DisplayNames gives Node.js names', async t => {
+  await compareStrings(t, ASCII + `
+type Region = 'US' | 'DE' | 'JP' | 'ZZ' | '419';
+const REGIONS: Region[] = ['US', 'DE', 'JP', 'ZZ', '419'];
+type Locale = 'en' | 'fr' | 'ja';
+const LOCALES: Locale[] = ['en', 'fr', 'ja'];
+
+export function names(): string {
+  const out: string[] = [];
+  for (const locale of LOCALES) {
+    for (const region of REGIONS) out.push(new Intl.DisplayNames(locale, { type: 'region' }).of(region) ?? '-');
+    out.push(new Intl.DisplayNames([locale, 'en'], { type: 'language' }).of('en-US') ?? '-');
+    out.push(new Intl.DisplayNames(locale, { type: 'language', languageDisplay: 'standard' }).of('en-US') ?? '-');
+    out.push(new Intl.DisplayNames(locale, { type: 'currency', style: 'short' }).of('EUR') ?? '-');
+    out.push(new Intl.DisplayNames(locale, { type: 'script' }).of('Latn') ?? '-');
+    out.push(new Intl.DisplayNames(locale, { type: 'dateTimeField' }).of('weekOfYear') ?? '-');
+  }
+  const regions = new Intl.DisplayNames('de', { type: 'region', fallback: 'none' });
+  for (const region of REGIONS) out.push(regions.of(region) ?? '-');
+  out.push(regions.resolvedOptions().fallback);
+  return ascii(out.join('|'));
+}
+`, ['names']);
+});
+
+test('Intl formats that cannot match ICU fail at conversion', async t => {
+  await rejects(t, [
+    ['collator', "export function f(a: string, b: string): number { return new Intl.Collator('en').compare(a, b); }\n", /Intl.Collator is not supported: the runtime has no ICU collation data/u],
+    ['sort by collator', "export function f(a: string[]): string[] { return a.sort(new Intl.Collator('de').compare); }\n", /Intl.Collator is not supported/u],
+    ['segmenter', "export function f(a: string): number { return [...new Intl.Segmenter('en').segment(a)].length; }\n", /Intl.Segmenter is not supported: the runtime has no ICU segmentation data/u],
+    ['display code', "export function f(a: string): string { return new Intl.DisplayNames('en', { type: 'region' }).of(a) ?? ''; }\n",
+      /the code of Intl.DisplayNames of must be a literal or a finite union of literals/u],
+    ['display value', "export function f(): Intl.DisplayNames { return new Intl.DisplayNames('en', { type: 'region' }); }\n", /unsupported result type: Intl\.DisplayNames: a formatter has no run-time value/u],
+    ['date range time zone name', "export function f(a: number, b: number): string { return new Intl.DateTimeFormat('en', { timeZoneName: 'short', timeZone: 'UTC' }).formatRange(a, b); }\n", /ranges with a time zone name/u],
+    ['date range calendar', "export function f(a: number, b: number): string { return new Intl.DateTimeFormat('en-u-ca-japanese', { timeZone: 'UTC' }).formatRange(a, b); }\n", /ranges need the Gregorian calendar/u],
+  ]);
+});
+
+test('Intl formatters cached in module collections', async t => {
+  await compareStrings(t, ASCII + `
+const cache = new Map<string, Intl.NumberFormat>();
+const dates: Intl.DateTimeFormat[] = [];
+type Currency = 'USD' | 'EUR' | 'JPY';
+
+function money(currency: Currency): Intl.NumberFormat {
+  let format = cache.get(currency);
+  if (!format) {
+    format = new Intl.NumberFormat('en-US', { style: 'currency', currency });
+    cache.set(currency, format);
+  }
+  return format;
+}
+
+export function cached(): string {
+  const out: string[] = [];
+  for (const currency of ['USD', 'EUR', 'JPY', 'USD'] as Currency[]) out.push(money(currency).format(1234.5));
+  if (!dates.length) dates.push(new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' }));
+  out.push(dates[0]!.format(0), String(cache.size));
+  return ascii(out.join('|'));
+}
+`, ['cached']);
+});

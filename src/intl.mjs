@@ -340,41 +340,57 @@ function pluralKey(spec, { negative, int, frac, divisor }) {
   return sign + selectPlural(spec.rules, pluralOperands(int, frac)) + '/' + own;
 }
 
-function numberText(spec, { int, frac }) {
-  const map = text => text.replace(/\d/gu, d => spec.digits[Number(d)]);
-  let text = group(int, spec.grouping).map(map).join(spec.group);
-  if (frac) text += spec.decimal + map(frac);
-  return text;
+function numberText(spec, q) {
+  return affixText(numberParts(spec, q));
 }
 
-export function formatModel(spec, x) {
+// The number's own parts, as ICU's formatToParts gives them: integer runs between group
+// separators, then the decimal separator and the fraction.
+function numberParts(spec, { int, frac }) {
+  const map = text => text.replace(/\d/gu, d => spec.digits[Number(d)]);
+  const parts = [];
+  for (const [index, run] of group(int, spec.grouping).entries()) {
+    if (index) parts.push({ type: 'group', value: spec.group });
+    parts.push({ type: 'integer', value: map(run) });
+  }
+  if (frac) parts.push({ type: 'decimal', value: spec.decimal }, { type: 'fraction', value: map(frac) });
+  return parts;
+}
+
+// The parts of `x` formatted with `spec` (undefined when the spec has no text for its plural form).
+export function formatPartsModel(spec, x) {
   if (Number.isNaN(x)) return spec.nan;
   if (x === Infinity) return spec.infinity;
   if (x === -Infinity) return spec.negativeInfinity;
   const q = quantity(spec, x);
-  const text = numberText(spec, q);
-  if (q.zero) {
-    const [prefix, suffix] = q.negative ? spec.negativeZero : spec.zero;
-    return prefix + text + suffix;
-  }
-  const affixes = spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
-  return affixes && affixes[0] + text + affixes[1];
+  const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero
+    : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
+  return affixes && [...affixes[0], ...numberParts(spec, q), ...affixes[1]];
 }
+
+export function formatModel(spec, x) {
+  const parts = formatPartsModel(spec, x);
+  return parts && affixText(parts);
+}
+
+const affixText = list => list.map(p => p.value).join('');
 
 // --- Deriving a spec ----------------------------------------------------------------------------
 
 const NUMERIC_PARTS = new Set(['integer', 'group', 'decimal', 'fraction']);
 
-// The text before and after the number in ICU's parts.
+// The parts before and after the number in ICU's parts, and the number's text between them.
 function split(parts) {
   const first = parts.findIndex(p => NUMERIC_PARTS.has(p.type));
   let last = -1;
   parts.forEach((p, i) => { if (NUMERIC_PARTS.has(p.type)) last = i; });
   if (first < 0) return undefined;
   if (parts.slice(first, last + 1).some(p => !NUMERIC_PARTS.has(p.type))) return undefined;
-  const join = list => list.map(p => p.value).join('');
-  return [join(parts.slice(0, first)), join(parts.slice(first, last + 1)), join(parts.slice(last + 1))];
+  return [plainParts(parts.slice(0, first)), affixText(parts.slice(first, last + 1)), plainParts(parts.slice(last + 1))];
 }
+
+// Parts with only their type and value (Intl.RelativeTimeFormat's also name the unit).
+const plainParts = list => list.map(({ type, value }) => ({ type, value }));
 
 const SAMPLES = (() => {
   const values = [0, -0, 1, -1, 2, 0.5, -0.5, 1.5, 2.5, -2.5, 0.125, 1.005, 999.995, 9.995, 0.045, 1e-7, 1e-10, 123.456,
@@ -412,8 +428,109 @@ const DIGIT_OPTIONS = ['minimumIntegerDigits', 'minimumFractionDigits', 'maximum
   'minimumSignificantDigits', 'maximumSignificantDigits', 'roundingIncrement', 'roundingMode', 'roundingPriority',
   'trailingZeroDisplay'];
 
-export function numberFormatSpec(locales, options) {
-  return formatSpec(new Intl.NumberFormat(locales, options), options);
+// A `typed` spec also keeps the type of each part (for formatToParts); `ranges` adds the text
+// of formatRange (see rangeSpec).
+export function numberFormatSpec(locales, options, typed = false, ranges = false) {
+  const format = new Intl.NumberFormat(locales, options);
+  const result = formatSpec(format, options, () => false, typed || ranges);
+  return ranges ? { ...result, text: result.text + '\u0005' + rangeSpec(format, result.spec) } : result;
+}
+
+// --- Ranges -------------------------------------------------------------------------------------
+//
+// ICU formats a range from the two numbers' digits and their affixes: when the two format alike
+// it gives the first with an approximately sign (`~$3.00`); otherwise both, with the locale's
+// range separator, and with affixes they share collapsed or repeated (and spacing around the
+// separator) by heuristics that depend only on the two affixes (numrange_impl.cpp). The spec
+// keeps, for every affix set (`entry`) a number can take, its approximately form, and for every
+// two of them the text before, between and after the two numbers.
+
+const RANGE_NUMERIC = new Set([...NUMERIC_PARTS, 'infinity']);
+
+// The affix set and number parts of `x`: the entry's key is its serialized affixes.
+function rangeEntry(spec, x) {
+  const text = list => list.flatMap(p => [p.type, p.value]).join('\u0004');
+  if (x === Infinity || x === -Infinity) {
+    const parts = x > 0 ? spec.infinity : spec.negativeInfinity;
+    return { key: '\u0008' + text(parts), number: parts.filter(p => RANGE_NUMERIC.has(p.type)) };
+  }
+  const q = quantity(spec, x);
+  const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero
+    : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
+  return { key: text(affixes[0]) + '\u0003' + text(affixes[1]), number: numberParts(spec, q) };
+}
+
+// The parts of ICU's formatRangeToParts around the numbers: before the first, between them and
+// after the second (one number for the approximately form).
+function rangeTemplate(parts, count) {
+  const sections = [[]];
+  let inside = false;
+  for (const part of parts) {
+    const numeric = RANGE_NUMERIC.has(part.type);
+    if (numeric && !inside) sections.push([]);
+    if (!numeric && inside) sections.push([]);
+    inside = numeric;
+    sections.at(-1).push({ type: part.type, value: part.value, source: part.source });
+  }
+  if (sections.length === 2 * count) sections.push([]);
+  if (sections.length !== 2 * count + 1) return undefined;
+  return sections.filter((_, index) => index % 2 === 0);
+}
+
+export function rangePartsModel(range, spec, a, b) {
+  const first = rangeEntry(spec, a);
+  const second = rangeEntry(spec, b);
+  const join = parts => parts.map(p => p.value).join('');
+  const sourced = (list, source) => list.map(({ type, value }) => ({ type, value, source }));
+  if (first.key === second.key && join(first.number) === join(second.number)) {
+    const approximate = range.approximate.get(first.key);
+    return approximate && [...approximate[0], ...sourced(first.number, 'shared'), ...approximate[1]];
+  }
+  const template = range.templates.get(first.key + '\u0000' + second.key);
+  return template && [...template[0], ...sourced(first.number, 'startRange'), ...template[1],
+    ...sourced(second.number, 'endRange'), ...template[2]];
+}
+
+function rangeSpec(format, spec) {
+  const samples = new Map();
+  const pool = [...affixPool(spec.compact), ...SAMPLES.slice(0, 120)].flatMap(x => [x, -x]);
+  for (const x of [...pool, Infinity, -Infinity]) {
+    if (Number.isNaN(x)) continue;
+    const { key } = rangeEntry(spec, x);
+    if (!samples.has(key)) samples.set(key, []);
+    if (samples.get(key).length < 6) samples.get(key).push(x);
+  }
+  const range = { approximate: new Map(), templates: new Map() };
+  const parts = (a, b) => format.formatRangeToParts(a, b);
+  for (const [key, [x]] of samples) {
+    const template = rangeTemplate(parts(x, x), 1);
+    if (!template) unsupported(`the range of ${x} and ${x} is ${JSON.stringify(format.formatRange(x, x))}, which is not one run of digits`);
+    range.approximate.set(key, template);
+  }
+  const text = x => formatModel(spec, x);
+  for (const [first, xs] of samples) {
+    for (const [second, ys] of samples) {
+      const pair = xs.flatMap(x => ys.map(y => [x, y])).find(([x, y]) => text(x) !== text(y));
+      if (!pair) continue;
+      const template = rangeTemplate(parts(...pair), 2);
+      if (!template) unsupported(`the range of ${pair.join(' and ')} is ${JSON.stringify(format.formatRange(...pair))}, which is not two runs of digits`);
+      range.templates.set(first + '\u0000' + second, template);
+    }
+  }
+  // Check the model against ICU on pairs of every two entries and on a spread of values.
+  const check = (a, b) => {
+    const got = JSON.stringify(rangePartsModel(range, spec, a, b));
+    const want = JSON.stringify(parts(a, b).map(({ type, value, source }) => ({ type, value, source })));
+    if (got !== want) unsupported(`the range of ${a} and ${b} is ${want}, but the model gives ${got}`);
+  };
+  for (const xs of samples.values()) for (const ys of samples.values()) for (const x of xs.slice(0, 3)) for (const y of ys.slice(0, 3)) check(x, y);
+  const spread = SAMPLES.filter(Number.isFinite);
+  for (let i = 0; i < spread.length; i += 3) check(spread[i], spread[(i * 7 + 1) % spread.length]);
+  const encode = list => list.flatMap(p => [p.type, p.value, p.source]).join('\u0004');
+  return [
+    ...[...range.approximate].map(([key, [before, after]]) => ['E', key, encode(before), encode(after)].join('\u0007')),
+    ...[...range.templates].map(([key, sections]) => ['T', ...key.split('\u0000'), ...sections.map(encode)].join('\u0007')),
+  ].join('\u0006');
 }
 
 // Intl.RelativeTimeFormat's `format(value, unit)` for one unit: the number formatted as the
@@ -458,7 +575,7 @@ export function autoOffset(x) {
 
 // The spec of a formatter (an Intl.NumberFormat, or an adapter with its methods), whose style
 // options are `options`; values for which `skip` holds are not checked.
-function formatSpec(format, options, skip = () => false) {
+function formatSpec(format, options, skip = () => false, typed = false) {
   const resolved = format.resolvedOptions();
   if (resolved.notation === 'scientific' || resolved.notation === 'engineering') {
     unsupported(`notation '${resolved.notation}' is not supported`);
@@ -488,11 +605,11 @@ function formatSpec(format, options, skip = () => false) {
     }
   }
   const rounding = roundingOf(resolved);
+  // Intl.RelativeTimeFormat throws for values that are not finite (the caller checks).
+  const special = x => format.relative ? [] : plainParts(format.formatToParts(x));
   const spec = {
-    digits, decimal, group: groupSymbol, grouping, rounding, shift: resolved.style === 'percent' ? 2 : 0, compact,
-    // Intl.RelativeTimeFormat throws for these (the caller checks).
-    nan: format.relative ? '' : format.format(NaN), infinity: format.relative ? '' : format.format(Infinity),
-    negativeInfinity: format.relative ? '' : format.format(-Infinity),
+    digits, decimal, group: groupSymbol, grouping, rounding, shift: resolved.style === 'percent' ? 2 : 0, compact, typed,
+    nan: special(NaN), infinity: special(Infinity), negativeInfinity: special(-Infinity),
     rules: undefined, ruleText: '', magnitudes: [],
   };
   const affixesOf = x => {
@@ -529,7 +646,8 @@ function formatSpec(format, options, skip = () => false) {
       const key = keyed ? pluralKey(spec, q) : q.negative ? '-' : '+';
       const target = spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes;
       const seen = target.get(key);
-      if (seen && seen.join('\u0000') !== entry.join('\u0000')) return false;
+      const text = affixes => affixes.map(typed ? JSON.stringify : affixText).join('\u0000');
+      if (seen && text(seen) !== text(entry)) return false;
       target.set(key, entry);
     }
     return true;
@@ -549,6 +667,11 @@ function formatSpec(format, options, skip = () => false) {
     const got = formatModel(spec, x);
     const want = format.format(x);
     if (got !== want) unsupported(`${x} formats as ${JSON.stringify(want)}, but the model gives ${JSON.stringify(got)}`);
+    if (typed) {
+      const parts = JSON.stringify(formatPartsModel(spec, x));
+      const expected = JSON.stringify(plainParts(format.formatToParts(x)));
+      if (parts !== expected) unsupported(`the parts of ${x} are ${expected}, but the model gives ${parts}`);
+    }
   }
   return { spec, text: serialize(spec), resolved };
 }
@@ -590,14 +713,105 @@ export function pluralRulesSpec(locales, options) {
   return { spec, text: ['P1', text, serializeRounding(spec.rounding)].join('\u0001'), resolved };
 }
 
-// Fields separated by U+0001, their items by U+0002, and an affix set's strings by U+0003.
+// Fields separated by U+0001, their items by U+0002, and an affix set's strings by U+0003. A
+// typed spec (`N2`) writes each run of parts as its types and values separated by U+0004.
 export function serialize(spec) {
   const { rounding: r, grouping: g } = spec;
-  const magnitudes = spec.magnitudes.map(m => [m.divisor, ...[...m.affixes].map(([key, affixes]) => [key, ...affixes].join('\u0003'))].join('\u0002'));
+  const text = list => spec.typed ? list.flatMap(p => [p.type, p.value]).join('\u0004') : affixText(list);
+  const magnitudes = spec.magnitudes.map(m => [m.divisor, ...[...m.affixes].map(([key, [prefix, suffix]]) =>
+    [key, text(prefix), text(suffix)].join('\u0003'))].join('\u0002'));
   return [
-    'N1', spec.digits.join('\u0002'), spec.decimal, spec.group, [g.primary, g.secondary, g.minGrouping].join('\u0002'),
-    serializeRounding(r),
-    spec.shift, spec.nan, spec.infinity, spec.negativeInfinity, [...spec.zero, ...spec.negativeZero].join('\u0002'),
+    spec.typed ? 'N2' : 'N1', spec.digits.join('\u0002'), spec.decimal, spec.group,
+    [g.primary, g.secondary, g.minGrouping].join('\u0002'), serializeRounding(r), spec.shift,
+    text(spec.nan), text(spec.infinity), text(spec.negativeInfinity), [...spec.zero, ...spec.negativeZero].map(text).join('\u0002'),
     spec.ruleText, spec.compact ? 1 : 0, ...magnitudes,
   ].join('\u0001');
+}
+
+// --- Lists --------------------------------------------------------------------------------------
+//
+// Intl.ListFormat joins two items with one pattern, and more with a start pattern for the first
+// two, a middle pattern for each next one and an end pattern for the last. A pattern's text
+// between the items can depend on the next item: Spanish `e` before an `i` sound and `u` before
+// an `o` sound, Hebrew `ו-` before a word not in Hebrew script (ICU's listformatter.cpp).
+
+const LIST_RULES = {
+  e: item => /^(i.*|hi|hi[^ae].*)$/isu.test(item),
+  u: item => /^((o|ho|8).*|11)$/isu.test(item),
+  he: item => item.length > 0 && !/^\p{Script=Hebrew}/u.test(item),
+};
+
+// The text between two items: the pattern's text, or its alternative when the rule holds.
+const listMiddle = ([text, alternative, rule], next) => rule && LIST_RULES[rule](next) ? alternative : text;
+
+export function listPartsModel(spec, items) {
+  const parts = [];
+  const literal = value => {
+    if (!value) return;
+    if (parts.at(-1)?.type === 'literal') parts.at(-1).value += value;
+    else parts.push({ type: 'literal', value });
+  };
+  const element = value => { if (value) parts.push({ type: 'element', value }); };
+  if (items.length === 2) {
+    literal(spec.two.before);
+    element(items[0]);
+    literal(listMiddle(spec.two.middle, items[1]));
+    element(items[1]);
+    literal(spec.two.after);
+    return parts;
+  }
+  items.forEach((item, index) => {
+    if (index) literal(listMiddle(index === 1 ? spec.start : index === items.length - 1 ? spec.end : spec.middle, item));
+    element(item);
+  });
+  return parts;
+}
+
+export function listFormatSpec(locales, options) {
+  const format = new Intl.ListFormat(locales, options);
+  const resolved = format.resolvedOptions();
+  const between = (items, index) => {
+    const text = format.format(items);
+    let at = 0;
+    const segments = [];
+    for (const item of items) {
+      const found = text.indexOf(item, at);
+      if (found < 0) unsupported(`the list ${JSON.stringify(items)} formats as ${JSON.stringify(text)}`);
+      segments.push(text.slice(at, found));
+      at = found + item.length;
+    }
+    segments.push(text.slice(at));
+    return index === undefined ? segments : segments[index];
+  };
+  // A pattern's text before the next item, by the rules that change it.
+  const pattern = (items, index) => {
+    const at = (next, list = items.with(index, next)) => between(list, index);
+    const latin = at('Bq');
+    const hebrew = at('\u05e9q');
+    if (latin !== hebrew) return [hebrew, latin, 'he'];
+    for (const [rule, trigger] of [['e', 'iq'], ['u', 'oq']]) if (at(trigger) !== latin) return [latin, at(trigger), rule];
+    return [latin, latin, ''];
+  };
+  const [before, , , after] = between(['Aq', 'Bq']);
+  const spec = { two: { before, after, middle: pattern(['Aq', 'Bq'], 1) }, start: pattern(['Aq', 'Bq', 'Cq', 'Dq'], 1),
+    middle: pattern(['Aq', 'Bq', 'Cq', 'Dq'], 2), end: pattern(['Aq', 'Bq', 'Cq', 'Dq'], 3) };
+  for (const items of [['Aq', 'Bq', 'Cq'], ['Aq', 'Bq', 'Cq', 'Dq']]) {
+    const segments = between(items);
+    if (segments[0] || segments.at(-1)) unsupported(`the list ${JSON.stringify(items)} formats as ${JSON.stringify(format.format(items))}`);
+  }
+  const words = ['', 'i', 'Ignacio', 'hi', 'Hi', 'hielo', 'hia', 'HIx', 'o', 'Oscar', 'hola', 'Ho', '8', '80', '11', '110', 'un',
+    '\u05e9\u05dc\u05d5\u05dd', '1', ' x', 'é', 'Íñigo', 'ı', 'İ', 'apple', 'Ñ', '中文', '😀'];
+  let seed = 424242;
+  const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const lists = [[], ['a'], [''], ...words.map(word => ['A', word]), ...words.map(word => ['A', 'b', word]),
+    ...words.map(word => ['A', word, 'c', 'd'])];
+  for (let i = 0; i < 80; i++) lists.push(Array.from({ length: Math.floor(random() * 7) }, () => words[Math.floor(random() * words.length)]));
+  for (const items of lists) {
+    const got = JSON.stringify(listPartsModel(spec, items));
+    const want = JSON.stringify(format.formatToParts(items));
+    if (got !== want) unsupported(`the list ${JSON.stringify(items)} is ${want}, but the model gives ${got}`);
+  }
+  const middle = ([text, alternative, rule]) => [text, alternative, rule].join('\u0002');
+  return { spec, resolved,
+    text: ['L1', spec.two.before, middle(spec.two.middle), spec.two.after, middle(spec.start), middle(spec.middle), middle(spec.end)].join('\u0001') };
 }

@@ -25,9 +25,8 @@ release workflow uses it as the GitHub release notes.
   `new Inflate(cb)` and `new Inflate()` compile instead of failing with `conflicting types:
   fn | record`. Calls that pass both a callback and an options object for the same parameter
   still fail closed, with a diagnostic naming the prologue's test.
-- A type that holds an `Intl` formatter (`Map<string, Intl.DateTimeFormat>` as a formatter cache,
-  `Intl.NumberFormat[]`, a function returning `Intl.DateTimeFormat`) fails at conversion with an
-  error that names the formatter as the value without a run-time representation, instead of
+- A type that holds an `Intl` formatter without a run-time value (`Intl.RelativeTimeFormat`,
+  `Intl.DisplayNames`) fails at conversion with an error that names the formatter, instead of
   listing its `resolvedOptions` method. A `Map` or `Set` with an unsupported value names it.
 - Compiled JavaScript packages: an element read of an array that may be `undefined` at an index
   that may be `undefined` (xpath's `nodeAt(this.nodes, this.iteratorIndex)`, fields a
@@ -100,6 +99,11 @@ release workflow uses it as the GitHub release notes.
   JSON. `map` and the find family over a shared array their callback changes follow the
   specification (holes in `map`'s result, `undefined` for removed elements), and a callback that
   changes the array can take it as its third argument.
+- `Intl` formatting covers more of Node.js: `formatToParts`, `formatRange` and
+  `formatRangeToParts` of `Intl.NumberFormat` and `Intl.DateTimeFormat`; formatters as values
+  (variables, fields, maps, parameters, returns, callbacks); the whole `resolvedOptions()`
+  record; `Intl.ListFormat`; and `Intl.DisplayNames`' `of` with literal codes. `Intl.Collator`
+  and `Intl.Segmenter` fail at conversion with a clear message.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

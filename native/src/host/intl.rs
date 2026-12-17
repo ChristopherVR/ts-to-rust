@@ -12,7 +12,226 @@ pub mod __tsr_host_intl {
     #![allow(dead_code)]
 
     use ::std::string::String;
+    use ::std::sync::Arc;
     use ::std::vec::Vec;
+
+    /// An `Intl.NumberFormat` held as a value: its typed spec.
+    #[derive(Clone)]
+    pub struct NumberFormat(Arc<[u16]>);
+
+    impl NumberFormat {
+        pub fn new(spec: &[u16]) -> Self {
+            NumberFormat(Arc::from(spec))
+        }
+    }
+
+    pub fn number_format_with(value: f64, format: NumberFormat) -> Vec<u16> {
+        number_format(value, &format.0)
+    }
+
+    pub fn number_format_parts_with(value: f64, format: NumberFormat) -> Vec<Vec<u16>> {
+        number_format_parts(value, &format.0)
+    }
+
+    pub fn number_range_with(start: f64, end: f64, format: NumberFormat) -> Vec<u16> {
+        number_range(start, end, &format.0)
+    }
+
+    pub fn number_range_parts_with(start: f64, end: f64, format: NumberFormat) -> Vec<Vec<u16>> {
+        number_range_parts(start, end, &format.0)
+    }
+
+    /// An `Intl.ListFormat` held as a value: its spec.
+    #[derive(Clone)]
+    pub struct ListFormat(Arc<[u16]>);
+
+    impl ListFormat {
+        pub fn new(spec: &[u16]) -> Self {
+            ListFormat(Arc::from(spec))
+        }
+    }
+
+    pub fn list_format_with(items: Vec<Vec<u16>>, format: ListFormat) -> Vec<u16> {
+        list_format(items, &format.0)
+    }
+
+    pub fn list_format_parts_with(items: Vec<Vec<u16>>, format: ListFormat) -> Vec<Vec<u16>> {
+        list_format_parts(items, &format.0)
+    }
+
+    /// `Intl.ListFormat.prototype.format` with a spec from src/intl.mjs's `listFormatSpec`.
+    pub fn list_format(items: Vec<Vec<u16>>, spec: &[u16]) -> Vec<u16> {
+        list_parts(&items, spec)
+            .into_iter()
+            .flat_map(|(_, value)| value)
+            .collect()
+    }
+
+    /// `formatToParts`: each part's type and value separated by U+0001.
+    pub fn list_format_parts(items: Vec<Vec<u16>>, spec: &[u16]) -> Vec<Vec<u16>> {
+        list_parts(&items, spec)
+            .into_iter()
+            .map(|(kind, value)| {
+                let mut out: Vec<u16> = kind.encode_utf16().collect();
+                out.push(1);
+                out.extend(value);
+                out
+            })
+            .collect()
+    }
+
+    /// Whether a list pattern's alternative text applies before `next` (ICU's listformatter.cpp):
+    /// Spanish `e` before `(i.*|hi|hi[^ae].*)`, `u` before `((o|ho|8).*|11)` (ignoring case),
+    /// Hebrew `ו-` before a word whose first character is not in Hebrew script.
+    fn list_rule(rule: &str, next: &[u16]) -> bool {
+        let lower = |index: usize| {
+            next.get(index)
+                .and_then(|unit| u8::try_from(*unit).ok())
+                .map(|byte| byte.to_ascii_lowercase())
+        };
+        match rule {
+            "e" => {
+                lower(0) == Some(b'i')
+                    || lower(0) == Some(b'h')
+                        && lower(1) == Some(b'i')
+                        && (next.len() == 2 || !matches!(lower(2), Some(b'a' | b'e')))
+            }
+            "u" => {
+                matches!(lower(0), Some(b'o' | b'8'))
+                    || lower(0) == Some(b'h') && lower(1) == Some(b'o')
+                    || next == [u16::from(b'1'), u16::from(b'1')]
+            }
+            "he" => next.first().is_some_and(|unit| {
+                !(0x0591..=0x05f4).contains(unit) && !(0xfb1d..=0xfb4f).contains(unit)
+            }),
+            _ => false,
+        }
+    }
+
+    fn list_parts(items: &[Vec<u16>], spec: &[u16]) -> Vec<(&'static str, Vec<u16>)> {
+        let text = String::from_utf16_lossy(spec);
+        let fields: Vec<&str> = text.split('\u{1}').collect();
+        let field = |index: usize| fields.get(index).copied().unwrap_or_default();
+        let middle = |index: usize, next: &[u16]| -> Vec<u16> {
+            let mut items = field(index).split('\u{2}');
+            let text = items.next().unwrap_or_default();
+            let alternative = items.next().unwrap_or_default();
+            let rule = items.next().unwrap_or_default();
+            if list_rule(rule, next) { alternative } else { text }
+                .encode_utf16()
+                .collect()
+        };
+        let mut parts: Vec<(&'static str, Vec<u16>)> = Vec::new();
+        // Empty literals and elements are left out, and adjacent literals joined (as V8 does).
+        let literal = |parts: &mut Vec<(&'static str, Vec<u16>)>, value: Vec<u16>| {
+            if value.is_empty() {
+                return;
+            }
+            match parts.last_mut() {
+                Some(("literal", last)) => last.extend(value),
+                _ => parts.push(("literal", value)),
+            }
+        };
+        let element = |parts: &mut Vec<(&'static str, Vec<u16>)>, value: &[u16]| {
+            if !value.is_empty() {
+                parts.push(("element", value.to_vec()));
+            }
+        };
+        if let [first, second] = items {
+            literal(&mut parts, field(1).encode_utf16().collect());
+            element(&mut parts, first);
+            literal(&mut parts, middle(2, second));
+            element(&mut parts, second);
+            literal(&mut parts, field(3).encode_utf16().collect());
+            return parts;
+        }
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                let pattern = if index == 1 {
+                    4
+                } else if index == items.len() - 1 {
+                    6
+                } else {
+                    5
+                };
+                literal(&mut parts, middle(pattern, item));
+            }
+            element(&mut parts, item);
+        }
+        parts
+    }
+
+    /// An `Intl.PluralRules` held as a value: its spec.
+    #[derive(Clone)]
+    pub struct PluralRules(Arc<[u16]>);
+
+    impl PluralRules {
+        pub fn new(spec: &[u16]) -> Self {
+            PluralRules(Arc::from(spec))
+        }
+    }
+
+    pub fn plural_select_with(value: f64, rules: PluralRules) -> Vec<u16> {
+        plural_select(value, &rules.0)
+    }
+
+    /// An `Intl.DateTimeFormat` held as a value: the parts of a valid time, as `formatToParts`
+    /// gives them (each part's type and text separated by U+0001).
+    #[derive(Clone)]
+    pub struct DateTimeFormat(fn(f64) -> Vec<Vec<u16>>, Option<RangeParts>);
+
+    /// The parts of the range of two valid times.
+    type RangeParts = fn(f64, f64) -> Vec<Vec<u16>>;
+
+    impl DateTimeFormat {
+        pub fn new(parts: fn(f64) -> Vec<Vec<u16>>) -> Self {
+            DateTimeFormat(parts, None)
+        }
+
+        /// A formatter that also formats ranges (each part's type, value and source).
+        pub fn ranged(parts: fn(f64) -> Vec<Vec<u16>>, ranges: RangeParts) -> Self {
+            DateTimeFormat(parts, Some(ranges))
+        }
+    }
+
+    /// `formatRangeToParts` of two valid times.
+    pub fn date_range_parts_with(start: f64, end: f64, format: DateTimeFormat) -> Vec<Vec<u16>> {
+        match format.1 {
+            Some(ranges) => ranges(start, end),
+            None => ::std::panic!("this Intl.DateTimeFormat was compiled without ranges"),
+        }
+    }
+
+    /// `formatRange` of two valid times: the parts' text, unnormalized as in V8.
+    pub fn date_range_with(start: f64, end: f64, format: DateTimeFormat) -> Vec<u16> {
+        date_range_parts_with(start, end, format)
+            .iter()
+            .flat_map(|part| part_field(1, part))
+            .collect()
+    }
+
+    /// `format` of a valid time: the parts' text, with ICU's narrow no-break spaces as spaces
+    /// (as V8's `format` gives them, unlike `formatToParts`).
+    pub fn date_format_with(time: f64, format: DateTimeFormat) -> Vec<u16> {
+        (format.0)(time)
+            .iter()
+            .flat_map(|part| part_field(1, part))
+            .map(|unit| if unit == 0x202f { 0x20 } else { unit })
+            .collect()
+    }
+
+    /// The host's default locale is not one the program was compiled for (as
+    /// native/src/host/locale.rs's `unsupported`, for a formatter value).
+    pub fn unsupported_date_format(tag: &[u16]) -> DateTimeFormat {
+        ::std::panic!(
+            "Locale formatting without a locale was compiled for the en-US default locale, but the host's default locale is {:?}; pass a locale",
+            String::from_utf16_lossy(tag)
+        )
+    }
+
+    pub fn date_parts_with(time: f64, format: DateTimeFormat) -> Vec<Vec<u16>> {
+        (format.0)(time)
+    }
 
     /// A decimal `digits * 10^exponent`, its digits (0 to 9) without leading zeros (none for zero).
     #[derive(Clone)]
@@ -529,15 +748,73 @@ pub mod __tsr_host_intl {
     /// Format `value` with a spec from src/intl.mjs's `serialize`.
     pub fn number_format(value: f64, spec: &[u16]) -> Vec<u16> {
         let text = String::from_utf16_lossy(spec);
+        number_parts(value, &text)
+            .into_iter()
+            .flat_map(|(_, value)| value)
+            .collect()
+    }
+
+    /// `Intl.NumberFormat.prototype.formatToParts` with a typed spec: each part as its type and
+    /// value separated by U+0001 (src/transpile.mjs reads them into records).
+    pub fn number_format_parts(value: f64, spec: &[u16]) -> Vec<Vec<u16>> {
+        let text = String::from_utf16_lossy(spec);
+        number_parts(value, &text)
+            .into_iter()
+            .map(|(kind, value)| {
+                let mut out: Vec<u16> = kind.encode_utf16().collect();
+                out.push(1);
+                out.extend(value);
+                out
+            })
+            .collect()
+    }
+
+    /// Field `index` (0 for the type, 1 for the value, 2 for the source) of a part from
+    /// `number_format_parts` or a range's parts.
+    pub fn part_field(index: u32, part: &[u16]) -> Vec<u16> {
+        part.split(|unit| *unit == 1)
+            .nth(index as usize)
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    /// A run of parts in a spec field: in a typed spec (`N2`) types and values separated by
+    /// U+0004, otherwise its text alone.
+    fn affix(text: &str, typed: bool) -> Vec<(&str, Vec<u16>)> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if !typed {
+            return ::std::vec![("literal", text.encode_utf16().collect())];
+        }
+        let items: Vec<&str> = text.split('\u{4}').collect();
+        items
+            .chunks(2)
+            .map(|pair| {
+                let value = pair.get(1).copied().unwrap_or_default();
+                (pair[0], value.encode_utf16().collect())
+            })
+            .collect()
+    }
+
+    /// The parts of `value` formatted with a spec: the affixes' parts around the number's.
+    fn number_parts(value: f64, text: &str) -> Vec<(&str, Vec<u16>)> {
+        number_entry(value, text).1
+    }
+
+    /// The parts of `value` and the key of its affix set (as src/intl.mjs's `rangeEntry`).
+    fn number_entry(value: f64, text: &str) -> (String, Vec<(&str, Vec<u16>)>) {
+        // A spec with ranges has them after U+0005.
+        let text = text.split('\u{5}').next().unwrap_or_default();
         let fields: Vec<&str> = text.split('\u{1}').collect();
         let field = |index: usize| fields.get(index).copied().unwrap_or_default();
+        let typed = field(0) == "N2";
         if value.is_nan() {
-            return field(7).encode_utf16().collect();
+            return (String::new(), affix(field(7), typed));
         }
         if value.is_infinite() {
-            return field(if value > 0.0 { 8 } else { 9 })
-                .encode_utf16()
-                .collect();
+            let infinity = field(if value > 0.0 { 8 } else { 9 });
+            return (::std::format!("\u{8}{infinity}"), affix(infinity, typed));
         }
         let digits: Vec<&str> = field(1).split('\u{2}').collect();
         let decimal = field(2);
@@ -622,7 +899,7 @@ pub mod __tsr_host_intl {
         let (int, frac) = displayed(&rounded, min_fraction, rounding.min_int);
 
         // The digits, grouped, in the numbering system.
-        let mut number: Vec<u16> = Vec::new();
+        let mut number: Vec<(&str, Vec<u16>)> = Vec::new();
         let glyph = |out: &mut Vec<u16>, digit: u8| {
             out.extend(
                 digits
@@ -633,21 +910,26 @@ pub mod __tsr_host_intl {
             );
         };
         let grouped = min_grouping > 0 && int.len() >= primary + min_grouping;
+        let mut run: Vec<u16> = Vec::new();
         for (index, digit) in int.iter().enumerate() {
             let left = int.len() - index;
             if grouped
                 && index > 0
                 && (left == primary || left > primary && (left - primary) % secondary == 0)
             {
-                number.extend(group.encode_utf16());
+                number.push(("integer", ::core::mem::take(&mut run)));
+                number.push(("group", group.encode_utf16().collect()));
             }
-            glyph(&mut number, *digit);
+            glyph(&mut run, *digit);
         }
+        number.push(("integer", run));
         if !frac.is_empty() {
-            number.extend(decimal.encode_utf16());
+            number.push(("decimal", decimal.encode_utf16().collect()));
+            let mut digits = Vec::new();
             for digit in &frac {
-                glyph(&mut number, *digit);
+                glyph(&mut digits, *digit);
             }
+            number.push(("fraction", digits));
         }
 
         let (prefix, suffix) = if zero {
@@ -677,9 +959,90 @@ pub mod __tsr_host_intl {
                 ),
             }
         };
-        let mut out: Vec<u16> = prefix.encode_utf16().collect();
+        let mut out = affix(prefix, typed);
         out.extend(number);
-        out.extend(suffix.encode_utf16());
-        out
+        out.extend(affix(suffix, typed));
+        (::std::format!("{prefix}\u{3}{suffix}"), out)
+    }
+
+    /// `Intl.NumberFormat.prototype.formatRange` with a spec with ranges.
+    pub fn number_range(start: f64, end: f64, spec: &[u16]) -> Vec<u16> {
+        number_range_parts(start, end, spec)
+            .iter()
+            .flat_map(|part| part_field(1, part))
+            .collect()
+    }
+
+    /// `formatRangeToParts`: each part's type, value and source separated by U+0001. Two numbers
+    /// that format alike give the first's approximately form; others the text the spec has for
+    /// their two affix sets around them.
+    pub fn number_range_parts(start: f64, end: f64, spec: &[u16]) -> Vec<Vec<u16>> {
+        let text = String::from_utf16_lossy(spec);
+        let ranges = text.split_once('\u{5}').map_or("", |(_, ranges)| ranges);
+        let (first_key, first) = number_entry(start, &text);
+        let (second_key, second) = number_entry(end, &text);
+        let numeric = |parts: Vec<(&str, Vec<u16>)>| -> Vec<(String, Vec<u16>)> {
+            parts
+                .into_iter()
+                .filter(|(kind, _)| {
+                    matches!(
+                        *kind,
+                        "integer" | "group" | "decimal" | "fraction" | "infinity"
+                    )
+                })
+                .map(|(kind, value)| (String::from(kind), value))
+                .collect()
+        };
+        let first = numeric(first);
+        let second = numeric(second);
+        let encode = |kind: &str, value: &[u16], source: &str| {
+            let mut out: Vec<u16> = kind.encode_utf16().collect();
+            out.push(1);
+            out.extend_from_slice(value);
+            out.push(1);
+            out.extend(source.encode_utf16());
+            out
+        };
+        let section = |out: &mut Vec<Vec<u16>>, text: &str| {
+            if text.is_empty() {
+                return;
+            }
+            let items: Vec<&str> = text.split('\u{4}').collect();
+            for triple in items.chunks(3) {
+                let value: Vec<u16> = triple.get(1).copied().unwrap_or_default().encode_utf16().collect();
+                out.push(encode(triple[0], &value, triple.get(2).copied().unwrap_or_default()));
+            }
+        };
+        let numbers = |out: &mut Vec<Vec<u16>>, parts: &[(String, Vec<u16>)], source: &str| {
+            for (kind, value) in parts {
+                out.push(encode(kind, value, source));
+            }
+        };
+        let mut out = Vec::new();
+        let same = first_key == second_key
+            && first.iter().map(|(_, v)| v).eq(second.iter().map(|(_, v)| v));
+        for record in ranges.split('\u{6}') {
+            let fields: Vec<&str> = record.split('\u{7}').collect();
+            match fields.as_slice() {
+                ["E", key, before, after] if same && *key == first_key => {
+                    section(&mut out, before);
+                    numbers(&mut out, &first, "shared");
+                    section(&mut out, after);
+                    return out;
+                }
+                ["T", one, two, before, between, after]
+                    if !same && *one == first_key && *two == second_key =>
+                {
+                    section(&mut out, before);
+                    numbers(&mut out, &first, "startRange");
+                    section(&mut out, between);
+                    numbers(&mut out, &second, "endRange");
+                    section(&mut out, after);
+                    return out;
+                }
+                _ => {}
+            }
+        }
+        ::std::panic!("Intl.NumberFormat has no compiled range text for these numbers")
     }
 }

@@ -23,7 +23,7 @@ import { createHoles } from './holes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
-import { IntlUnsupported, numberFormatSpec, pluralRulesSpec, relativeTimeSpec } from './intl.mjs';
+import { IntlUnsupported, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec } from './intl.mjs';
 
 const K = ts.SyntaxKind;
 const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
@@ -54,8 +54,26 @@ const ECMASCRIPT_GLOBALS = new Set(Object.getOwnPropertyNames(vm.runInNewContext
 const MATH_CONSTANTS = ['PI', 'E', 'LN2', 'LN10', 'LOG2E', 'LOG10E', 'SQRT2', 'SQRT1_2'];
 const NUMBER_CONSTANTS = ['EPSILON', 'MAX_SAFE_INTEGER', 'MIN_SAFE_INTEGER', 'MAX_VALUE', 'MIN_VALUE',
   'NaN', 'NEGATIVE_INFINITY', 'POSITIVE_INFINITY'];
+// The library's Intl interfaces that are plain records: formatToParts' parts and resolvedOptions().
+// The library's Intl.ListFormat formatToParts element type (`{ type: ...; value: string }`) is a record.
+function intlPartLiteral(declaration) {
+  if (!ts.isTypeLiteralNode(declaration)) return false;
+  let node = declaration.parent;
+  while (node && !ts.isInterfaceDeclaration(node)) node = node.parent;
+  return node?.name.text === 'ListFormat' && ts.isModuleBlock(node.parent) && node.parent.parent.name.text === 'Intl';
+}
+const INTL_RECORDS = ['NumberFormatPart', 'NumberRangeFormatPart', 'DateTimeFormatPart', 'DateTimeRangeFormatPart',
+  'ResolvedNumberFormatOptions', 'ResolvedDateTimeFormatOptions', 'ResolvedPluralRulesOptions',
+  'ResolvedRelativeTimeFormatOptions', 'ResolvedCollatorOptions', 'ResolvedListFormatOptions',
+  'ResolvedDisplayNamesOptions', 'ResolvedSegmenterOptions', 'RelativeTimeFormatPart'];
+// The methods of a formatter without a run-time value (src/transpile.mjs, `inlinedBinding`), and
+// whether each declaration binds one (by declaration node).
+const INLINED_METHODS = { NumberFormat: ['format', 'formatToParts', 'formatRange', 'formatRangeToParts', 'resolvedOptions'], PluralRules: ['select', 'resolvedOptions'],
+  DateTimeFormat: ['format', 'formatToParts', 'formatRange', 'formatRangeToParts', 'resolvedOptions'], RelativeTimeFormat: ['format', 'formatToParts', 'resolvedOptions'], ListFormat: ['format', 'formatToParts', 'resolvedOptions'],
+  DisplayNames: ['of', 'resolvedOptions'] };
+const inlinedBindings = new WeakMap();
 // The Intl constructors whose objects the compiler resolves at conversion (no run-time value).
-const INTL_CONSTRUCTORS = ['DateTimeFormat', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat'];
+const INTL_CONSTRUCTORS = ['DateTimeFormat', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'DisplayNames'];
 // The options each kind of locale formatting accepts, and the types of their values.
 const DATE_OPTIONS = { label: 'Date locale', keys: ['year', 'month', 'day', 'hour', 'minute', 'second', 'weekday', 'era',
   'fractionalSecondDigits', 'dayPeriod', 'hour12', 'hourCycle', 'dateStyle', 'timeStyle', 'timeZone', 'timeZoneName',
@@ -68,6 +86,9 @@ const NUMBER_OPTIONS = { label: 'Number locale', keys: ['localeMatcher', 'style'
   text: ['useGrouping'] };
 const RELATIVE_OPTIONS = { label: 'Intl.RelativeTimeFormat', keys: ['localeMatcher', 'numeric', 'style', 'numberingSystem'],
   bool: [], number: [] };
+const DISPLAY_OPTIONS = { label: 'Intl.DisplayNames', keys: ['localeMatcher', 'style', 'type', 'fallback', 'languageDisplay'],
+  bool: [], number: [] };
+const LIST_OPTIONS = { label: 'Intl.ListFormat', keys: ['localeMatcher', 'type', 'style'], bool: [], number: [] };
 const PLURAL_OPTIONS = { label: 'Intl.PluralRules', keys: ['localeMatcher', 'type', 'roundingMode', 'roundingPriority',
   'trailingZeroDisplay', ...DIGIT_OPTIONS], bool: [], number: DIGIT_OPTIONS };
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
@@ -1254,7 +1275,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || !index && checker.getIndexInfosOfType(type).length) return undefined;
     const mapped = libraryMappedRecord(type);
     // The library's `Disposable` and `AsyncDisposable` are records of their one disposal method.
-    const disposable = !type.aliasSymbol && ['Disposable', 'AsyncDisposable'].includes(type.symbol?.name);
+    const disposable = !type.aliasSymbol && (['Disposable', 'AsyncDisposable'].includes(type.symbol?.name)
+      || INTL_RECORDS.includes(type.symbol?.name) && type.symbol.parent?.name === 'Intl'
+      || type.symbol?.declarations?.length === 1 && intlPartLiteral(type.symbol.declarations[0]));
     const declarations = mapped ? [] : (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
     if (declarations.some(decl => isDefaultLibrary(decl.getSourceFile()) && !disposable
         || ts.isClassDeclaration(decl) || ts.isClassExpression(decl))) return undefined;
@@ -7950,6 +7973,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const fallback = fallbackCall(node, locals);
       if (fallback) return fallback;
+      unavailableIntl(node.expression);
       fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed: ' + node.expression.getText().slice(0, 60));
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
@@ -10531,6 +10555,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return callback;
     }
     if (!ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !fnNode.name)) {
+      unavailableIntl(fnNode);
       fail(fnNode, 'a callback must be an arrow function, an anonymous function expression or a function name');
     }
     if (fnNode.asteriskToken || fnNode.modifiers?.some(modifier => modifier.kind !== K.AsyncKeyword) || fnNode.typeParameters) {
@@ -12981,13 +13006,72 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && ts.isIdentifier(callee.expression) && callee.expression.text === 'Intl' && builtin(callee.expression)
       ? node : undefined;
   }
-  function boundDateTimeFormat(node) {
+  // A formatter bound by a const with literal arguments: its resolved options are constants.
+  function constDateTimeFormat(node) {
     node = stripAssertions(node);
     if (!ts.isIdentifier(node)) return undefined;
     const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
         || !(declaration.parent.flags & ts.NodeFlags.Const)) return undefined;
-    return dateTimeFormatConstruction(declaration.initializer);
+    const construction = dateTimeFormatConstruction(declaration.initializer);
+    return construction && literalDateTimeFormat(construction) ? construction : undefined;
+  }
+  // Such a formatter that has no run-time value: every use calls one of its methods, so each is
+  // inlined (see inlinedBinding).
+  function boundDateTimeFormat(node) {
+    const construction = constDateTimeFormat(node);
+    const declaration = construction && checker.getSymbolAtLocation(stripAssertions(node)).valueDeclaration;
+    return construction && (inlinedBinding(declaration) || moduleFormatter(declaration)) ? construction : undefined;
+  }
+  // A module's `const f = new Intl.X(literals)` that is a value somewhere: it has no binding
+  // either (a module initializer holds scalars); each use other than a method call makes the
+  // formatter anew (see formatterValue), which is pure.
+  function moduleFormatter(declaration) {
+    const construction = ts.isVariableDeclaration(declaration) && declaration.initializer
+      && dateTimeFormatConstruction(declaration.initializer);
+    const statement = construction && declaration.parent.parent;
+    return Boolean(construction && ts.isIdentifier(declaration.name) && declaration.parent.flags & ts.NodeFlags.Const
+      && ts.isVariableStatement(statement) && ts.isSourceFile(statement.parent) && declaration.parent.declarations.length === 1
+      && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword) && literalDateTimeFormat(construction)
+      && intlKind(construction) !== 'RelativeTimeFormat');
+  }
+  // Whether a declaration `const f = new Intl.X(literals)` (alone in its statement, not exported)
+  // is only ever the receiver of the methods above: it then has no run-time value. Otherwise
+  // the formatter is a value (see formatterValue).
+  function inlinedBinding(declaration) {
+    if (inlinedBindings.has(declaration)) return inlinedBindings.get(declaration);
+    let result = false;
+    const construction = ts.isVariableDeclaration(declaration) && declaration.initializer
+      && dateTimeFormatConstruction(declaration.initializer);
+    const statement = construction && declaration.parent.parent;
+    if (construction && ts.isIdentifier(declaration.name) && declaration.parent.flags & ts.NodeFlags.Const
+        && ts.isVariableStatement(statement) && declaration.parent.declarations.length === 1
+        && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword) && literalDateTimeFormat(construction)) {
+      const symbol = checker.getSymbolAtLocation(declaration.name);
+      const methods = INLINED_METHODS[intlKind(construction)];
+      result = true;
+      const visit = node => {
+        if (!result) return;
+        if (ts.isIdentifier(node) && node !== declaration.name) {
+          const shorthand = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node;
+          const referenced = shorthand ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+          if (referenced === symbol) {
+            let at = node;
+            while (ts.isParenthesizedExpression(at.parent)) at = at.parent;
+            let callee = at.parent;
+            while (callee && ts.isParenthesizedExpression(callee.parent)) callee = callee.parent;
+            if (shorthand || !ts.isPropertyAccessExpression(at.parent) || at.parent.expression !== at || at.parent.questionDotToken
+                || !methods.includes(at.parent.name.text) || !ts.isCallExpression(callee.parent) || callee.parent.expression !== callee) {
+              result = false;
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(declaration.getSourceFile());
+    }
+    inlinedBindings.set(declaration, result);
+    return result;
   }
   // Locales and options written as literals: a locale, `undefined`, or a list of locales, and
   // an object literal of literal values.
@@ -13005,45 +13089,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return !object || isUndefined(object) && object.kind !== K.NullKeyword || ts.isObjectLiteralExpression(object)
       && object.properties.every(p => ts.isPropertyAssignment(p) && literal(p.initializer));
   }
-  // Whether a variable statement binds formats (it has no run-time value: each use is inlined).
+  // Whether a variable statement binds formats without run-time values (each use is inlined).
   function dateTimeFormatBinding(statement) {
     const declarations = statement.declarationList.declarations;
-    const bound = declarations.map(declaration => declaration.initializer
-      && dateTimeFormatConstruction(declaration.initializer));
-    if (!bound.some(Boolean)) return false;
-    if (!bound.every(Boolean) || !(statement.declarationList.flags & ts.NodeFlags.Const)
-        || declarations.some(declaration => !ts.isIdentifier(declaration.name))) {
-      fail(statement, `an Intl.${intlKind(bound.find(Boolean))} must be bound alone, by a const of a plain name`);
+    if (declarations.length === 1 && (inlinedBinding(declarations[0]) || moduleFormatter(declarations[0]))) return true;
+    const formatter = declarations.map(d => d.initializer && dateTimeFormatConstruction(d.initializer)).find(Boolean);
+    if (formatter && ts.isSourceFile(statement.parent) && statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
+      fail(statement, `an Intl.${intlKind(formatter)} cannot be exported from a module; export a function that makes one`);
     }
-    if (statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
-      fail(statement, `an Intl.${intlKind(bound[0])} cannot be exported`);
+    // An Intl.RelativeTimeFormat has no value: it must be inlined.
+    const relative = declarations.map(d => d.initializer && dateTimeFormatConstruction(d.initializer))
+      .find(construction => construction && intlKind(construction) === 'RelativeTimeFormat');
+    if (relative) {
+      fail(relative, 'an Intl.RelativeTimeFormat is supported only as the receiver of format(value, unit) or resolvedOptions().property, bound alone by a const with literal locales and options');
     }
-    for (const construction of bound) {
-      if (!literalDateTimeFormat(construction)) {
-        fail(construction, `an Intl.${intlKind(construction)} bound to a const needs literal locales and an object literal of literal options`);
-      }
-    }
-    return true;
+    return false;
   }
   function dateTimeFormatExpression(node, locals) {
     const options = resolvedOptionRead(node);
     if (options) return options;
-    const escaped = construction => fail(node, {
-      DateTimeFormat: 'an Intl.DateTimeFormat is supported only as the receiver of format(date)',
-      NumberFormat: 'an Intl.NumberFormat is supported only as the receiver of format(number) or resolvedOptions().property',
-      PluralRules: 'an Intl.PluralRules is supported only as the receiver of select(number) or resolvedOptions().property',
-      RelativeTimeFormat: 'an Intl.RelativeTimeFormat is supported only as the receiver of format(value, unit) or resolvedOptions().property',
-    }[intlKind(construction)]);
-    if (ts.isIdentifier(node) && boundDateTimeFormat(node)) escaped(boundDateTimeFormat(node));
-    if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && dateTimeFormatConstruction(node)) escaped(node);
+    if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && dateTimeFormatConstruction(node)) return formatterValue(node, locals);
+    if (ts.isIdentifier(node) && boundDateTimeFormat(node)) return formatterValue(boundDateTimeFormat(node), locals);
     if (!ts.isCallExpression(node) || q(node)) return undefined;
     const callee = stripParens(node.expression);
     if (!ts.isPropertyAccessExpression(callee) || q(callee)) return undefined;
     const target = stripParens(callee.expression);
     const construction = dateTimeFormatConstruction(target) ?? boundDateTimeFormat(target);
-    if (!construction) return undefined;
+    if (!construction) return formatterValueCall(node, callee.name.text, target, locals);
     if (intlKind(construction) !== 'DateTimeFormat') return intlFormatterCall(node, callee.name.text, construction, locals);
-    if (callee.name.text !== 'format') fail(node, `Intl.DateTimeFormat.prototype.${callee.name.text} is not supported; use format(date)`);
+    if (callee.name.text === 'resolvedOptions') return resolvedOptionsObject(node, construction);
+    if (['formatRange', 'formatRangeToParts'].includes(callee.name.text)) return dateRangeCall(node, callee.name.text, construction, locals);
+    const parts = callee.name.text === 'formatToParts';
+    if (callee.name.text !== 'format' && !parts) fail(node, `Intl.DateTimeFormat.prototype.${callee.name.text} is not supported; use format(date)`);
     const [arg, ...more] = node.arguments;
     if (more.length || arg && ts.isSpreadElement(arg)) fail(node, 'format takes one Date or number');
     // The constructor's arguments run before format's own; a format argument with effects
@@ -13051,19 +13128,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (arg && !isPure(arg) && !literalDateTimeFormat(construction)) {
       fail(arg, 'format of an Intl.DateTimeFormat with computed arguments takes a variable or literal');
     }
-    let receiver;
-    if (!arg || isUndefined(arg) && stripParens(arg).kind !== K.NullKeyword) {
-      receiver = { kind: 'datecall', op: 'new', args: [] };
-    } else {
-      const value = expression(arg, locals);
-      if (value.type === 'date') receiver = value.ir;
-      else if (value.type === 'f64') receiver = { kind: 'datecall', op: 'newtime', args: [value.ir] };
-      else fail(arg, 'format takes a Date or a number');
-    }
+    const receiver = formattedDate(arg, locals);
     const name = '__tsr_format_date' + chainCount++;
     const date = { kind: 'variable', name };
     const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
-    const formatted = dateLocaleCall(args, 'format', { type: 'date', ir: date }, locals);
+    const formatted = dateLocaleCall(args, 'format', { type: 'date', ir: date }, locals, parts);
     // The constructor throws for an invalid choice before format checks the time, which the
     // Date methods' order (time first) would not reproduce.
     if (JSON.stringify(formatted).includes('"kind":"newerror"')) {
@@ -13074,9 +13143,101 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       message: { kind: 'textliteral', units: [...'Invalid time value'].map(c => c.charCodeAt(0)) } };
     const ir = { kind: 'conditional',
       test: { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [date] } },
-      yes: { kind: 'expect', value: { kind: 'undefined', type: 'optionaltext', annotated: true }, error },
+      yes: { kind: 'expect', value: { kind: 'undefined', type: parts ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true }, error },
       no: formatted };
-    return { type: 'text', ir: { kind: 'bind', name, value: receiver, then: ir } };
+    const bound = { kind: 'bind', name, value: receiver, then: ir };
+    return parts ? partRecords(node, bound) : { type: 'text', ir: bound };
+  }
+  // The Date an Intl.DateTimeFormat method formats: its argument (a Date or a time), or now.
+  function formattedDate(arg, locals) {
+    if (!arg || isUndefined(arg) && stripParens(arg).kind !== K.NullKeyword) return { kind: 'datecall', op: 'new', args: [] };
+    const value = expression(arg, locals);
+    if (value.type === 'date') return value.ir;
+    if (value.type === 'f64') return { kind: 'datecall', op: 'newtime', args: [value.ir] };
+    fail(arg, 'format takes a Date or a number');
+  }
+  // `new Intl.X(locales, options)` as a value: an Intl.NumberFormat or Intl.PluralRules holds the
+  // spec of the chosen format, an Intl.DateTimeFormat a function of the chosen format's parts.
+  // The constructor's arguments are evaluated and checked here, as in JavaScript.
+  function formatterValue(construction, locals) {
+    const kind = intlKind(construction);
+    const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
+    if (kind === 'NumberFormat' || kind === 'PluralRules' || kind === 'ListFormat') {
+      const spec = intlLocaleCall(args, kind, undefined, locals, undefined, 'spec');
+      const [type, op] = { NumberFormat: ['host<numberformat>', 'intl.numberFormatNew'], PluralRules: ['host<pluralrules>', 'intl.pluralRulesNew'],
+        ListFormat: ['host<listformat>', 'intl.listFormatNew'] }[kind];
+      return { type, ir: { kind: 'host', op, args: [spec] } };
+    }
+    if (kind === 'DateTimeFormat') return { type: 'host<datetimeformat>', ir: dateLocaleCall(args, 'format', undefined, locals, 'value') };
+    fail(construction, `an Intl.${kind} is supported only as the receiver of ${kind === 'DisplayNames' ? 'of(code)' : 'format(value, unit)'} or resolvedOptions()`);
+  }
+  // Intl.Collator and Intl.Segmenter need ICU's collation and segmentation data, which the runtime
+  // does not carry: a use of one fails with this message.
+  function unavailableIntl(node) {
+    const receiver = ts.isPropertyAccessExpression(node) ? stripParens(node.expression) : node;
+    const symbol = checker.getTypeAtLocation(receiver)?.symbol;
+    const name = symbol?.name;
+    if (!['Collator', 'Segmenter'].includes(name) || symbol.parent?.name !== 'Intl') return;
+    fail(node, name === 'Collator'
+      ? 'Intl.Collator is not supported: the runtime has no ICU collation data (use localeCompare without locales or options for ASCII text)'
+      : 'Intl.Segmenter is not supported: the runtime has no ICU segmentation data');
+  }
+  // A method call on a formatter value.
+  function formatterValueCall(node, method, target, locals) {
+    const kind = { 'host<numberformat>': 'NumberFormat', 'host<pluralrules>': 'PluralRules',
+      'host<datetimeformat>': 'DateTimeFormat', 'host<listformat>': 'ListFormat' }[valueType(typeAt(target))];
+    if (!kind) return undefined;
+    if (method === 'resolvedOptions') {
+      const construction = constDateTimeFormat(target);
+      if (!construction) fail(node, `resolvedOptions() of an Intl.${kind} needs a const formatter with literal locales and options`);
+      return resolvedOptionsObject(node, construction);
+    }
+    const name = '__tsr_formatter' + chainCount++;
+    const formatter = { kind: 'variable', name };
+    const receiver = expression(target, locals);
+    const bind = then => ({ kind: 'bind', name, value: receiver.ir, then });
+    const [arg, ...more] = node.arguments;
+    if (kind === 'ListFormat') {
+      const list = listFormatCall(node, method, undefined, locals, formatter);
+      return { type: list.type, ir: bind(list.ir) };
+    }
+    if (kind !== 'DateTimeFormat') {
+      const expected = kind === 'PluralRules' ? 'select' : 'format';
+      const parts = kind === 'NumberFormat' && method === 'formatToParts';
+      if (kind === 'NumberFormat' && ['formatRange', 'formatRangeToParts'].includes(method)) {
+        const values = numberRangeArguments(node, method, locals, false);
+        const ranged = method === 'formatRangeToParts';
+        const names = values.map(() => '__tsr_range_number' + chainCount++);
+        const inputs = names.map(name => ({ kind: 'variable', name }));
+        const op = ranged ? 'intl.numberRangePartsWith' : 'intl.numberRangeWith';
+        const checked = checkedRange(inputs, { kind: 'host', op, args: [...inputs, formatter] }, ranged);
+        const ir = bind(names.reduceRight((then, name, index) => ({ kind: 'bind', name, value: values[index], then }), checked));
+        return ranged ? partRecords(node, ir) : { type: 'text', ir };
+      }
+      if (method !== expected && !parts) fail(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}()`);
+      if (!arg || more.length || ts.isSpreadElement(arg)) fail(node, `${method} takes one number`);
+      const value = expression(arg, locals);
+      if (value.type !== 'f64') fail(arg, `${method} takes a number`);
+      const op = kind === 'PluralRules' ? 'intl.pluralSelectWith' : parts ? 'intl.numberFormatPartsWith' : 'intl.numberFormatWith';
+      const ir = bind({ kind: 'host', op, args: [value.ir, formatter] });
+      return parts ? partRecords(node, ir) : { type: 'text', ir };
+    }
+    if (['formatRange', 'formatRangeToParts'].includes(method)) {
+      const range = dateRangeCall(node, method, undefined, locals, formatter);
+      return { type: range.type, ir: bind(range.ir) };
+    }
+    const parts = method === 'formatToParts';
+    if (method !== 'format' && !parts) fail(node, `Intl.DateTimeFormat.prototype.${method} is not supported; use format(date)`);
+    if (more.length || arg && ts.isSpreadElement(arg)) fail(node, 'format takes one Date or number');
+    const dateName = '__tsr_format_date' + chainCount++;
+    const time = { kind: 'datecall', op: 'gettime', args: [{ kind: 'variable', name: dateName }] };
+    const error = { kind: 'newerror', name: 'RangeError',
+      message: { kind: 'textliteral', units: [...'Invalid time value'].map(c => c.charCodeAt(0)) } };
+    const ir = bind({ kind: 'bind', name: dateName, value: formattedDate(arg, locals), then: { kind: 'conditional',
+      test: { kind: 'numbertest', op: 'nan', value: time },
+      yes: { kind: 'expect', value: { kind: 'undefined', type: parts ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true }, error },
+      no: { kind: 'host', op: parts ? 'intl.datePartsWith' : 'intl.dateFormatWith', args: [time, formatter] } } });
+    return parts ? partRecords(node, ir) : { type: 'text', ir };
   }
 
   // What Node.js formats `t` as: a Date method, or Intl.DateTimeFormat's format.
@@ -13088,21 +13249,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const DEFAULT_LOCALES = ['en-US'];
   // Resolve a literal format once with the compiler's ICU. The runtime supplies
   // calendar fields in the requested zone, so always probe component widths in UTC.
-  function dateLocaleCall(node, method, receiver, locals) {
+  // With `parts` (Intl.DateTimeFormat's formatToParts of a valid time), the result is a list of
+  // parts (see partRecords); with `parts` 'value' and no receiver, an Intl.DateTimeFormat value.
+  // With `parts` 'range' or 'rangeParts', the format of the range from `receiver` to `end` (valid times).
+  function dateLocaleCall(node, method, receiver, locals, parts = false, end = undefined) {
+    const value = parts === 'value';
+    const range = parts === 'range' || parts === 'rangeParts';
+    const list = parts && parts !== 'range' && !value;
+    const resultType = value ? 'host<datetimeformat>' : list ? arrayOf('text') : 'text';
+    // A formatter value can format ranges when the program formats ranges of values.
+    const ranges = range || value && dateTimeRanges();
     const [locales] = node.arguments;
     const arg = locales && stripAssertions(locales);
     const requested = arg && ts.isArrayLiteralExpression(arg) ? arg.elements.map(e => stripAssertions(e)) : [arg];
     // Intl.DateTimeFormat's format is toLocaleString with the date-only defaults.
-    const op = method === 'format' ? 'tolocalestring' : method.toLowerCase();
+    const op = value ? 'newformatter' : range ? (list ? 'formatrangetoparts' : 'formatrange') : parts ? 'formattoparts'
+      : method === 'format' ? 'tolocalestring' : method.toLowerCase();
     // Resolve a finite set of possible tags at conversion, then choose the first
     // supported one at run time. Bind every argument before testing any tag:
     // a later expression may mutate the Date, even after an earlier match.
     const date = '__tsr_locale_date' + chainCount++;
     const input = { kind: 'variable', name: date };
-    const bindings = [{ name: date, value: receiver.ir }];
+    const endName = date + '_end';
+    const bindings = value ? [] : range ? [{ name: date, value: receiver.ir }, { name: endName, value: end }] : [{ name: date, value: receiver.ir }];
+    const args = value ? [] : range ? [input, { kind: 'variable', name: endName }] : [input];
     const candidates = [];
     const errors = [];
     const literal = text => ({ kind: 'textliteral', units: text.split('').map(c => c.charCodeAt(0)) });
+    // An invalid time never reaches the parts (the caller throws first).
+    const invalidDate = () => list ? { kind: 'arrayliteral', type: arrayOf('text'), items: [] } : literal('Invalid Date');
     const invalid = () => fail(node, 'Date locale formatting requires a literal locale or a finite union of literal locales, alone or in a nonempty list');
     // No locale (omitted, `undefined` or `[]`) is the host's default locale, read when the
     // program runs. The program carries the formats of DEFAULT_LOCALES and stops with a
@@ -13115,7 +13290,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const tag of DEFAULT_LOCALES) {
         candidates.push({ test: { kind: 'binary', op: '===', left: { kind: 'variable', name }, right: literal(tag) }, tag });
       }
-      candidates.unsupported = { kind: 'host', op: 'locale.unsupported', args: [{ kind: 'variable', name }] };
+      const op = value ? 'intl.unsupportedDateFormat' : list ? 'locale.unsupportedList' : 'locale.unsupported';
+      candidates.unsupported = { kind: 'host', op, args: [{ kind: 'variable', name }] };
     }
     if (!defaultLocale && !requested.length) invalid();
     let fallback = defaultLocale;
@@ -13128,9 +13304,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const tags = fixed ? [item.text] : members.map(t => t.value);
       const name = '__tsr_locale_tag' + chainCount++;
       if (!fixed) {
-        const value = expression(item, locals);
-        if (value.type !== 'text') invalid();
-        bindings.push({ name, value: value.ir });
+        const tag = expression(item, locals);
+        if (tag.type !== 'text') invalid();
+        bindings.push({ name, value: tag.ir });
       }
       let available = true;
       for (const tag of tags) {
@@ -13147,15 +13323,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!fallback) fail(node, 'Unsupported Date locale: include an available fallback after the locale choices');
     const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings);
-    if (bindings.length === 1) {
-      const format = dateLocale(node, method, requested.map(e => e.text), config);
-      return { kind: 'datecall', op, args: [receiver.ir], format };
+    if (bindings.length === (value ? 0 : range ? 2 : 1)) {
+      const format = dateLocale(node, method, requested.map(e => e.text), config, Boolean(parts), ranges);
+      return { kind: 'datecall', op, args: value ? [] : range ? [receiver.ir, end] : [receiver.ir], format };
     }
     const failure = (name, message) => {
       const error = { kind: 'newerror', name, message: literal(message) };
+      const thrown = { kind: 'expect', value: { kind: 'undefined', type: optionalOf(resultType), annotated: true }, error };
+      if (value) return thrown;
       const test = { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [input] } };
-      return { kind: 'conditional', test, yes: literal('Invalid Date'),
-        no: { kind: 'expect', value: { kind: 'undefined', type: 'optionaltext', annotated: true }, error } };
+      return { kind: 'conditional', test, yes: invalidDate(), no: thrown };
     };
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes
       : { kind: 'conditional', test, yes, no };
@@ -13170,7 +13347,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             return failure(error.name, error.message);
           }
         }
-        return { kind: 'datecall', op, args: [input], format: dateLocale(node, method, [tag], options) };
+        return { kind: 'datecall', op, args, format: dateLocale(node, method, [tag], options, Boolean(parts), ranges) };
       }
       const { key, choices, name, optional } = fields[index];
       const variable = { kind: 'variable', name };
@@ -13196,10 +13373,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const present = optionalRecord.reads.reduceRight((then, binding) => ({ kind: 'bind', ...binding, then }), supplied);
       return choose(optionalRecord.absent, format(candidate, {}, fields.length), present);
     };
-    let result = candidates.unsupported ? { kind: 'conditional',
+    let result = candidates.unsupported ? value ? candidates.unsupported : { kind: 'conditional',
       test: { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [input] } },
-      yes: literal('Invalid Date'), no: candidates.unsupported }
-      : candidates.length ? selected(candidates.pop()) : literal('Invalid Date');
+      yes: invalidDate(), no: candidates.unsupported }
+      : candidates.length ? selected(candidates.pop()) : value ? failure('RangeError', 'Incorrect locale information provided') : invalidDate();
     for (const candidate of candidates.reverse()) {
       result = choose(candidate.test, selected(candidate), result);
     }
@@ -13220,24 +13397,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const callee = stripParens(call.expression);
     if (!ts.isPropertyAccessExpression(callee) || q(callee) || callee.name.text !== 'resolvedOptions') return undefined;
     const target = stripParens(callee.expression);
-    const construction = dateTimeFormatConstruction(target) ?? boundDateTimeFormat(target);
+    const construction = dateTimeFormatConstruction(target) ?? constDateTimeFormat(target);
     if (!construction) return undefined;
     const kind = intlKind(construction);
     const name = node.name.text;
-    if (!literalDateTimeFormat(construction)) fail(node, `resolvedOptions of an Intl.${kind} needs literal locales and options`);
-    const [locales, options] = (construction.arguments ?? []).map(arg => isUndefined(arg) ? undefined : constantValue(arg));
-    const empty = locales === undefined || Array.isArray(locales) && !locales.length;
-    if (empty && name === 'locale') fail(node, `the locale of an Intl.${kind} without locales is the host's default locale; pass a locale`);
-    if (kind === 'DateTimeFormat' && name === 'timeZone' && options?.timeZone === undefined) {
-      fail(node, 'the time zone of an Intl.DateTimeFormat without a timeZone option is the host\'s; pass a timeZone');
-    }
-    let resolved;
-    try {
-      resolved = kind === 'DateTimeFormat' ? new Intl.DateTimeFormat(locales ?? DEFAULT_LOCALES, options).resolvedOptions()
-        : intlSpec(kind, locales ?? DEFAULT_LOCALES, options).resolved;
-    } catch (error) {
-      fail(node, `Invalid Intl.${kind}: ` + error.message);
-    }
+    const resolved = resolvedOptionsOf(node, construction, [name]);
     // A present optional property is its value (an absent one stays undefined).
     const declared = valueType(typeAt(node));
     const type = resolved[name] !== undefined && definedOf(declared) || declared;
@@ -13246,14 +13410,58 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type, ir };
   }
 
+  // The resolved options of a formatter with literal arguments, from the compiler's ICU, of which
+  // the program reads the properties `names`: properties that depend on the host fail.
+  function resolvedOptionsOf(node, construction, names) {
+    const kind = intlKind(construction);
+    if (!literalDateTimeFormat(construction)) fail(node, `resolvedOptions of an Intl.${kind} needs literal locales and options`);
+    const [locales, options] = (construction.arguments ?? []).map(arg => isUndefined(arg) ? undefined : constantValue(arg));
+    const empty = locales === undefined || Array.isArray(locales) && !locales.length;
+    if (empty && names.includes('locale')) fail(node, `the locale of an Intl.${kind} without locales is the host's default locale; pass a locale`);
+    if (kind === 'DateTimeFormat' && names.includes('timeZone') && options?.timeZone === undefined) {
+      fail(node, 'the time zone of an Intl.DateTimeFormat without a timeZone option is the host\'s; pass a timeZone');
+    }
+    try {
+      return kind === 'DateTimeFormat' ? new Intl.DateTimeFormat(locales ?? DEFAULT_LOCALES, options).resolvedOptions()
+        : intlSpec(kind, locales ?? DEFAULT_LOCALES, options).resolved;
+    } catch (error) {
+      fail(node, `Invalid Intl.${kind}: ` + error.message);
+    }
+  }
+  // `formatter.resolvedOptions()` as a whole: a record of the constants.
+  function resolvedOptionsObject(node, construction) {
+    const kind = intlKind(construction);
+    if (node.arguments.length) fail(node, 'resolvedOptions takes no arguments');
+    const resolved = resolvedOptionsOf(node, construction, ['locale', 'timeZone']);
+    const type = valueType(typeAt(node));
+    const ir = type && materialize(resolved, type, node);
+    if (!ir) fail(node, `resolvedOptions() of an Intl.${kind} needs a record type for its properties (${Object.keys(resolved).join(', ')})`);
+    return { type, ir };
+  }
+
   // `format(n)`, `select(n)` and `resolvedOptions()` of an Intl.NumberFormat or Intl.PluralRules
   // construction (or a const bound to one): resolved at conversion as toLocaleString is.
   function intlFormatterCall(node, method, construction, locals) {
     const kind = intlKind(construction);
     const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
-    if (method === 'resolvedOptions') fail(node, `resolvedOptions() of an Intl.${kind} is supported only to read one of its properties`);
+    if (method === 'resolvedOptions') return resolvedOptionsObject(node, construction);
     const expected = kind === 'PluralRules' ? 'select' : 'format';
-    if (method !== expected) fail(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}()`);
+    const parts = kind === 'NumberFormat' && method === 'formatToParts';
+    if (kind === 'NumberFormat' && ['formatRange', 'formatRangeToParts'].includes(method)) {
+      const [start, end] = numberRangeArguments(node, method, locals, !literalDateTimeFormat(construction));
+      const ranged = method === 'formatRange' ? 'range' : 'rangeParts';
+      const ir = intlLocaleCall(args, kind, [start, end], locals, undefined, ranged);
+      return ranged === 'range' ? { type: 'text', ir } : partRecords(node, ir);
+    }
+    if (kind === 'ListFormat') return listFormatCall(node, method, construction, locals);
+    if (kind === 'DisplayNames') {
+      if (method !== 'of') fail(node, `Intl.DisplayNames.prototype.${method} is not supported; use of(code)`);
+      const [code, ...rest] = node.arguments;
+      if (!code || rest.length || ts.isSpreadElement(code)) fail(node, 'of takes one code');
+      if (!isPure(code) && !literalDateTimeFormat(construction)) fail(code, 'of of an Intl.DisplayNames with computed arguments takes a variable or literal code');
+      return { type: 'optionaltext', ir: intlLocaleCall(args, kind, undefined, locals, code, 'display') };
+    }
+    if (method !== expected && !parts) fail(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}()`);
     const relative = kind === 'RelativeTimeFormat';
     const [arg, unit, ...more] = node.arguments;
     if (!arg || (relative ? !unit : unit) || more.length || node.arguments.some(ts.isSpreadElement)) {
@@ -13266,7 +13474,119 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const value = expression(arg, locals);
     if (value.type !== 'f64') fail(arg, `${method} takes a number`);
+    if (parts) return partRecords(node, intlLocaleCall(args, kind, value.ir, locals, unit, true));
     return { type: 'text', ir: intlLocaleCall(args, kind, value.ir, locals, unit) };
+  }
+  // `format(list)` and `formatToParts(list)` of an Intl.ListFormat construction (or a const bound to
+  // one), or of a formatter value (`formatter`, a variable holding it): the list is an array of strings.
+  function listFormatCall(node, method, construction, locals, formatter) {
+    const parts = method === 'formatToParts';
+    if (method !== 'format' && !parts) fail(node, `Intl.ListFormat.prototype.${method} is not supported; use format(list)`);
+    const [arg, ...more] = node.arguments;
+    if (!arg || more.length || ts.isSpreadElement(arg)) fail(node, `${method} takes one array of strings`);
+    if (construction && !isPure(arg) && !literalDateTimeFormat(construction)) {
+      fail(arg, `${method} of an Intl.ListFormat with computed arguments takes a variable or literal`);
+    }
+    const list = expression(arg, locals);
+    if (list.type !== arrayOf('text')) fail(arg, `${method} takes an array of strings`);
+    // The spec (chosen by computed locales and options, which a pure list need not precede).
+    const spec = construction && intlLocaleCall(Object.create(construction, { arguments: { value: construction.arguments ?? [] } }),
+      'ListFormat', undefined, locals, undefined, 'spec');
+    const ir = construction
+      ? { kind: 'host', op: parts ? 'intl.listFormatParts' : 'intl.listFormat', args: [list.ir, spec] }
+      : { kind: 'host', op: parts ? 'intl.listFormatPartsWith' : 'intl.listFormatWith', args: [list.ir, formatter] };
+    return parts ? partRecords(node, ir) : { type: 'text', ir };
+  }
+  // The two numbers of formatRange: evaluated in order, before the constructor's arguments when
+  // those are computed (so they must be pure then).
+  function numberRangeArguments(node, method, locals, pure) {
+    const args = node.arguments;
+    if (args.length !== 2 || args.some(ts.isSpreadElement)) fail(node, `${method} takes two numbers`);
+    return args.map(arg => {
+      if (pure && !isPure(arg)) fail(arg, `${method} of an Intl.NumberFormat with computed arguments takes variables or literals`);
+      const value = expression(arg, locals);
+      if (value.type !== 'f64') fail(arg, `${method} takes numbers (bigint and string arguments are unsupported)`);
+      return value.ir;
+    });
+  }
+  // Whether the program formats ranges with formatter values (by the formatter's interface):
+  // values of that kind then carry the range text.
+  let rangeKindsFound;
+  function rangeKinds() {
+    if (rangeKindsFound) return rangeKindsFound;
+    rangeKindsFound = new Set();
+    const visit = node => {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && ['formatRange', 'formatRangeToParts'].includes(node.expression.name.text)) {
+        const receiver = stripParens(node.expression.expression);
+        const name = checker.getTypeAtLocation(receiver)?.symbol?.name;
+        if (name && !dateTimeFormatConstruction(receiver) && !boundDateTimeFormat(receiver)) rangeKindsFound.add(name);
+      }
+      ts.forEachChild(node, visit);
+    };
+    for (const file of program.getSourceFiles()) if (!file.isDeclarationFile && !isDefaultLibrary(file)) visit(file);
+    return rangeKindsFound;
+  }
+  const numberRanges = () => rangeKinds().has('NumberFormat');
+  const dateTimeRanges = () => rangeKinds().has('DateTimeFormat');
+  // `formatRange(start, end)` and `formatRangeToParts` of an Intl.DateTimeFormat construction (or a
+  // const bound to one), or of a formatter value (`formatter`, a variable holding it).
+  function dateRangeCall(node, method, construction, locals, formatter) {
+    const args = node.arguments;
+    if (args.length !== 2 || args.some(ts.isSpreadElement)) fail(node, `${method} takes two Dates or numbers`);
+    if (construction && !literalDateTimeFormat(construction) && args.some(arg => !isPure(arg))) {
+      fail(node, `${method} of an Intl.DateTimeFormat with computed arguments takes variables or literals`);
+    }
+    const names = args.map(() => '__tsr_range_date' + chainCount++);
+    const dates = args.map(arg => {
+      if (isUndefined(arg)) fail(arg, `${method} takes two Dates or numbers`);
+      return formattedDate(arg, locals);
+    });
+    const [start, end] = names.map(name => ({ kind: 'variable', name }));
+    const parts = method === 'formatRangeToParts';
+    const time = date => ({ kind: 'datecall', op: 'gettime', args: [date] });
+    let formatted;
+    if (construction) {
+      const ctor = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
+      formatted = dateLocaleCall(ctor, 'format', { type: 'date', ir: start }, locals, parts ? 'rangeParts' : 'range', end);
+      if (JSON.stringify(formatted).includes('"kind":"newerror"')) {
+        fail(construction, 'an Intl.DateTimeFormat with computed locales or options must be valid for every choice');
+      }
+    } else {
+      formatted = { kind: 'host', op: parts ? 'intl.dateRangePartsWith' : 'intl.dateRangeWith', args: [time(start), time(end), formatter] };
+    }
+    const error = { kind: 'newerror', name: 'RangeError',
+      message: { kind: 'textliteral', units: [...'Invalid time value'].map(c => c.charCodeAt(0)) } };
+    const thrown = { kind: 'expect', value: { kind: 'undefined', type: parts ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true }, error };
+    const nan = date => ({ kind: 'numbertest', op: 'nan', value: time(date) });
+    const checked = { kind: 'conditional', test: nan(start), yes: thrown, no: { kind: 'conditional', test: nan(end), yes: thrown, no: formatted } };
+    const ir = names.reduceRight((then, name, index) => ({ kind: 'bind', name, value: dates[index], then }), checked);
+    return parts ? partRecords(node, ir) : { type: 'text', ir };
+  }
+  // A formatRange or formatRangeToParts of numbers that are not NaN (which throw, as in Node.js).
+  function checkedRange([start, end], ir, parts) {
+    const thrown = message => ({ kind: 'expect',
+      value: { kind: 'undefined', type: parts ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true },
+      error: { kind: 'newerror', name: 'RangeError', message: { kind: 'textliteral', units: [...message].map(c => c.charCodeAt(0)) } } });
+    return { kind: 'conditional', test: { kind: 'numbertest', op: 'nan', value: start }, yes: thrown('Invalid start : NaN'),
+      no: { kind: 'conditional', test: { kind: 'numbertest', op: 'nan', value: end }, yes: thrown('Invalid end : NaN'), no: ir } };
+  }
+  // The records of `formatToParts` (and of range parts, with their source) from a runtime list
+  // whose items are a part's fields separated by U+0001 (native/src/host/intl.rs).
+  function partRecords(node, ir) {
+    const type = valueType(typeAt(node));
+    const element = type && elementOf(type);
+    const fields = element && recordFields(element);
+    const names = ['type', 'value', 'source'];
+    if (!fields || fields.some(field => !names.includes(field.name) || field.type !== 'text')) {
+      fail(node, 'the parts of an Intl format must be typed as records of strings (type, value, source)');
+    }
+    const name = '__tsr_part' + chainCount++;
+    const read = field => ({ kind: 'host', op: 'intl.partField',
+      args: [{ kind: 'literal', type: 'f64', value: String(names.indexOf(field.name)) }, { kind: 'variable', name }] });
+    const record = recordLiteral(element, fields.map(read));
+    return { type, ir: { kind: 'arraycallback', op: 'map', input: ir,
+      callback: { type: element, element: name, body: [{ kind: 'return', value: record }] } } };
   }
   // A literal's value (string, number, boolean, or an array or object literal of them).
   function constantValue(node) {
@@ -13281,26 +13601,42 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return undefined;
   }
-  function intlSpec(kind, locales, options) {
+  function intlSpec(kind, locales, options, typed = false, ranges = false) {
     if (kind === 'RelativeTimeFormat') {
       if (!options?.__unit) return { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
       return relativeTimeSpec(locales, options);
     }
-    return kind === 'PluralRules' ? pluralRulesSpec(locales, options) : numberFormatSpec(locales, options);
+    if (kind === 'ListFormat') return listFormatSpec(locales, options);
+    if (kind === 'DisplayNames') {
+      const { __unit: code, ...rest } = options ?? {};
+      const names = new Intl.DisplayNames(locales, rest);
+      return { resolved: names.resolvedOptions(), text: code === undefined ? undefined : names.of(code) };
+    }
+    return kind === 'PluralRules' ? pluralRulesSpec(locales, options) : numberFormatSpec(locales, options, typed, ranges);
   }
   // `n.toLocaleString(locales, options)`, `Intl.NumberFormat(locales, options).format(n)` and
   // `Intl.PluralRules(locales, options).select(n)` (`node.arguments` are the locales and options,
   // `value` the number, evaluated first). As for dates, locales and option values are literals or
   // finite unions of literals; every combination is resolved with ICU (src/intl.mjs) into a spec
   // the run-time formatter reads (native/src/host/intl.rs).
-  function intlLocaleCall(node, kind, value, locals, unit) {
+  // With `parts`, the result is formatToParts' list of parts (see partRecords); with `parts`
+  // 'spec' and no value, the (typed) spec a formatter value holds.
+  // With `parts` 'range' or 'rangeParts', `value` is formatRange's two numbers.
+  function intlLocaleCall(node, kind, value, locals, unit, parts = false) {
+    // 'display': Intl.DisplayNames `of(code)` (the code given as `unit`), an optional string.
+    const display = parts === 'display';
+    const spec = parts === 'spec' || display;
+    const range = parts === 'range' || parts === 'rangeParts';
+    const listed = parts && !spec && parts !== 'range';
     const [locales] = node.arguments;
-    const label = kind === 'PluralRules' || kind === 'RelativeTimeFormat' ? 'Intl.' + kind : 'Number locale formatting';
+    const label = kind !== 'NumberFormat' ? 'Intl.' + kind : 'Number locale formatting';
     const arg = locales && stripAssertions(locales);
     const requested = arg && ts.isArrayLiteralExpression(arg) ? arg.elements.map(e => stripAssertions(e)) : [arg];
     const number = '__tsr_locale_number' + chainCount++;
     const input = { kind: 'variable', name: number };
-    const bindings = [{ name: number, value }];
+    const bindings = spec ? [] : range ? [{ name: number, value: value[0] }, { name: number + '_end', value: value[1] }]
+      : [{ name: number, value }];
+    const end = { kind: 'variable', name: number + '_end' };
     const candidates = [];
     const errors = [];
     const literal = text => ({ kind: 'textliteral', units: text.split('').map(c => c.charCodeAt(0)) });
@@ -13313,7 +13649,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const tag of DEFAULT_LOCALES) {
         candidates.push({ test: { kind: 'binary', op: '===', left: { kind: 'variable', name }, right: literal(tag) }, tag });
       }
-      candidates.unsupported = { kind: 'host', op: 'locale.unsupported', args: [{ kind: 'variable', name }] };
+      candidates.unsupported = { kind: 'host', op: listed ? 'locale.unsupportedList' : 'locale.unsupported',
+        args: [{ kind: 'variable', name }] };
     }
     if (!defaultLocale && !requested.length) invalid();
     let fallback = defaultLocale;
@@ -13344,7 +13681,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fallback ||= available;
     }
     if (!fallback) fail(node, `Unsupported ${label} locale: include an available fallback after the locale choices`);
-    const schema = { PluralRules: PLURAL_OPTIONS, RelativeTimeFormat: RELATIVE_OPTIONS }[kind] ?? NUMBER_OPTIONS;
+    const schema = { PluralRules: PLURAL_OPTIONS, RelativeTimeFormat: RELATIVE_OPTIONS, ListFormat: LIST_OPTIONS,
+      DisplayNames: DISPLAY_OPTIONS }[kind] ?? NUMBER_OPTIONS;
     const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings, schema);
     // Intl.RelativeTimeFormat's unit: a literal or a finite union of literals, chosen like an option.
     if (unit) {
@@ -13354,34 +13692,45 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const type = checker.getTypeAtLocation(plain);
         const members = type.isUnion() ? type.types : [type];
         const lowered = expression(plain, locals);
-        if (!members.every(t => t.isStringLiteral()) || lowered.type !== 'text') fail(unit, 'the unit of Intl.RelativeTimeFormat format must be a literal or a finite union of literals');
+        if (!members.every(t => t.isStringLiteral()) || lowered.type !== 'text') {
+          fail(unit, `the ${display ? 'code of Intl.DisplayNames of' : 'unit of Intl.RelativeTimeFormat format'} must be a literal or a finite union of literals`);
+        }
         const name = '__tsr_locale_unit' + chainCount++;
         bindings.push({ name, value: lowered.ir });
         fields.push({ key: '__unit', choices: members.map(t => t.value), name, optional: false });
       }
     }
-    const computed = bindings.length > 1;
-    const failure = (name, message) => ({ kind: 'expect', value: { kind: 'undefined', type: 'optionaltext', annotated: true },
+    const computed = bindings.length > (spec ? 0 : range ? 2 : 1);
+    const failure = (name, message) => ({ kind: 'expect',
+      value: { kind: 'undefined', type: listed ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true },
       error: { kind: 'newerror', name, message: literal(message) } });
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes
       : { kind: 'conditional', test, yes, no };
     function format({ tag }, options = config, index = 0) {
       if (index === fields.length) {
-        let spec;
+        let text;
         try {
-          spec = intlSpec(kind, tag, options).text;
+          text = intlSpec(kind, tag, options, Boolean(parts), range || spec && kind === 'NumberFormat' && numberRanges()).text;
         } catch (error) {
           if (error instanceof IntlUnsupported) fail(node, `Unsupported ${label} for ${tag}: ${error.message}`);
           if (!computed) fail(node, `Invalid ${label} options: ` + error.message);
           return failure(error.name, error.message);
         }
+        if (display) return text === undefined ? { kind: 'undefined', type: 'optionaltext', annotated: true } : { kind: 'some', value: literal(text) };
+        if (spec) return literal(text);
+        if (range) {
+          const op = parts === 'range' ? 'intl.numberRange' : 'intl.numberRangeParts';
+          return checkedRange([input, end], { kind: 'host', op, args: [input, end, literal(text)] }, parts === 'rangeParts');
+        }
         if (kind === 'RelativeTimeFormat') {
           // A value that is not finite throws, as in Node.js.
           return { kind: 'conditional', test: { kind: 'numbertest', op: 'finite', value: input },
-            yes: { kind: 'host', op: 'intl.relativeFormat', args: [input, literal(spec)] },
+            yes: { kind: 'host', op: 'intl.relativeFormat', args: [input, literal(text)] },
             no: failure('RangeError', 'Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()') };
         }
-        return { kind: 'host', op: kind === 'PluralRules' ? 'intl.pluralSelect' : 'intl.numberFormat', args: [input, literal(spec)] };
+        const op = kind === 'PluralRules' ? 'intl.pluralSelect' : kind === 'ListFormat' ? (parts ? 'intl.listFormatParts' : 'intl.listFormat')
+          : parts ? 'intl.numberFormatParts' : 'intl.numberFormat';
+        return { kind: 'host', op, args: [input, literal(text)] };
       }
       const { key, choices, name, optional } = fields[index];
       const variable = { kind: 'variable', name };
@@ -13490,7 +13839,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { config, fields };
   }
 
-  function dateLocale(node, method, tags, values) {
+  // With `parts`, the format keeps ICU's text unnormalized (as formatToParts gives it) and the
+  // type of each part.
+  // With `ranges` (formatRange), also the text of a range for each largest field that differs.
+  function dateLocale(node, method, tags, values, parts = false, ranges = false) {
     const options = node.arguments[1];
     const config = { ...values };
     const date = ['year', 'month', 'day'];
@@ -13538,7 +13890,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (months?.includes(undefined)) fail(node, 'Unsupported Date months for ' + resolved.calendar);
     const shape = format.formatToParts(months?.[0] ?? sample);
     // V8 normalizes ICU's narrow no-break spaces in format() but not formatToParts().
-    const normalize = text => text.replaceAll('\u202f', ' ');
+    const normalize = parts ? text => text : text => text.replaceAll('\u202f', ' ');
+    if (parts && hebrew) fail(node, 'formatToParts of the Hebrew calendar is unsupported');
+    if (parts && resolved.calendar === 'coptic' && shape.some(p => p.type === 'era')) {
+      fail(node, 'formatToParts of Coptic eras is unsupported');
+    }
     const unsupported = field => fail(node, 'Unsupported Date ' + field + ' format for ' + resolved.locale);
     const probe = t => {
       let fields = format.formatToParts(t);
@@ -13582,11 +13938,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         calendar.gematria = !!gematria;
       }
     }
-    const parts = shape.map(({ type, value }, index) => {
+    const fields = shape.map(({ type, value }, index) => {
       const name = t => normalize(probe(t)[index].value);
       if (type === 'timeZoneName') {
-        const label = timeZone => new Intl.DateTimeFormat(tags, { ...config, timeZone })
-          .formatToParts(sample).find(part => part.type === type).value.replaceAll('\u202f', ' ');
+        const labelOf = timeZone => new Intl.DateTimeFormat(tags, { ...config, timeZone })
+          .formatToParts(sample).find(part => part.type === type).value;
+        const label = timeZone => normalize(labelOf(timeZone));
         const numeric = config.timeZoneName === 'shortOffset' || config.timeZoneName === 'longOffset';
         // Numeric zero can display as Greenwich Mean Time only during certain years.
         if (zone.kind === 'fixed' && (zone.minutes !== 0 || numeric || /^UTC$/iu.test(requestedZone))) {
@@ -13655,7 +14012,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (hebrew) values.month = hebrewMonth(values.year, values.month);
       }
       const observed = probe(t);
-      for (const [i, part] of parts.entries()) {
+      for (const [i, part] of fields.entries()) {
         if (shape[i].type === 'timeZoneName') continue; // UTC probe, actual zone checked separately.
         let text;
         switch (part.kind) {
@@ -13689,7 +14046,174 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         check(day * 86400000);
       }
     }
-    return { zone, parts, digits: resolved.numberingSystem === 'latn' ? undefined : digits, calendar };
+    const result = { zone, parts: fields, digits: resolved.numberingSystem === 'latn' ? undefined : digits, calendar,
+      ...parts && { types: shape.map(p => p.type) } };
+    if (ranges) result.ranges = dateRanges(node, method, tags, config, format, result);
+    return result;
+  }
+
+  // ICU's DateIntervalFormat formats a range by the largest calendar field in which the two
+  // times differ (era, year, month, day, half of the day, hour, minute, second, millisecond, or
+  // none): an interval pattern of fields from either time or shared, or both times in full
+  // (with the date, or the era, added when the format lacks it). For each of these the compiler
+  // takes ICU's parts for sample pairs and finds each part's field in the format or in the
+  // format with those fields added, then checks the template on further pairs.
+  const RANGE_CATEGORIES = ['era', 'year', 'month', 'day', 'ampm', 'hour', 'minute', 'second', 'ms', 'none'];
+  const RANGE_SOURCES = ['shared', 'startRange', 'endRange'];
+  function dateRanges(node, method, tags, config, format, single) {
+    const unsupported = reason => fail(node, 'Unsupported Intl.DateTimeFormat range: ' + reason);
+    if (single.calendar || format.resolvedOptions().calendar !== 'gregory') unsupported('ranges need the Gregorian calendar');
+    if (single.types.includes('timeZoneName')) unsupported('ranges with a time zone name');
+    const formats = [{ parts: single.parts, types: single.types, intl: format }];
+    const styled = config.dateStyle || config.timeStyle;
+    const dated = ['year', 'month', 'day', 'weekday'].some(key => key in config);
+    const timeOnly = { short: { hour: 'numeric', minute: '2-digit' }, medium: { hour: 'numeric', minute: '2-digit', second: '2-digit' } };
+    const extras = [
+      !styled && { era: 'short' },
+      !styled && !dated && { year: 'numeric', month: 'numeric', day: 'numeric' },
+      !styled && 'hour' in config && { hour: '2-digit' },
+      !styled && !dated && 'hour' in config && { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit' },
+      !config.dateStyle && timeOnly[config.timeStyle] && { timeStyle: undefined, ...timeOnly[config.timeStyle], year: 'numeric', month: 'numeric', day: 'numeric' },
+    ].filter(Boolean);
+    for (const extra of extras) {
+      const options = { ...config, ...extra };
+      for (const key of Object.keys(options)) if (options[key] === undefined) delete options[key];
+      try {
+        const intl = new Intl.DateTimeFormat(tags, options);
+        const aux = dateLocale(node, 'format', tags, options, true);
+        formats.push({ parts: aux.parts, types: aux.types, intl });
+      } catch {
+        // A format ICU or the compiler cannot make offers no fields.
+      }
+    }
+    const values = (intl, t) => intl.formatToParts(t);
+    // Sample pairs for each category: from several times, the time with one field changed.
+    const bases = [Date.UTC(2024, 8, 3, 3, 4, 5, 678), Date.UTC(1970, 0, 1), Date.UTC(2001, 11, 31, 23, 59, 59, 999),
+      Date.UTC(2019, 4, 15, 12, 30, 45, 5), Date.UTC(-50, 6, 20, 18, 1, 2, 3), Date.UTC(275000, 1, 28, 9, 9, 9, 9),
+      Date.UTC(1999, 1, 9, 11, 59, 0, 500), Date.UTC(2010, 9, 31, 0, 0, 0, 0)];
+    const change = (t, category) => {
+      const d = new Date(t);
+      const set = (field, value) => d['setUTC' + field](value);
+      switch (category) {
+        case 'era': d.setUTCFullYear(d.getUTCFullYear() > 0 ? -d.getUTCFullYear() - 3 : 2024); break;
+        case 'year': d.setUTCFullYear(d.getUTCFullYear() + (d.getUTCFullYear() === 0 ? -1 : d.getUTCFullYear() > 0 ? 1 : -1)); break;
+        case 'month': set('Month', (d.getUTCMonth() + 5) % 12); break;
+        case 'day': set('Date', d.getUTCDate() > 20 ? d.getUTCDate() - 9 : d.getUTCDate() + 7); break;
+        case 'ampm': set('Hours', (d.getUTCHours() + 12) % 24); break;
+        case 'hour': set('Hours', d.getUTCHours() % 12 < 6 ? d.getUTCHours() + 5 : d.getUTCHours() - 5); break;
+        case 'minute': set('Minutes', (d.getUTCMinutes() + 17) % 60); break;
+        case 'second': set('Seconds', (d.getUTCSeconds() + 23) % 60); break;
+        case 'ms': set('Milliseconds', d.getUTCMilliseconds() > 500 ? d.getUTCMilliseconds() - 333 : d.getUTCMilliseconds() + 321); break;
+        default:
+      }
+      return d.getTime();
+    };
+    const categoryOf = (a, b) => {
+      const key = t => {
+        const d = new Date(t);
+        const year = d.getUTCFullYear();
+        return [year > 0, year, d.getUTCMonth(), d.getUTCDate(), d.getUTCHours() >= 12, d.getUTCHours(), d.getUTCMinutes(),
+          d.getUTCSeconds(), d.getUTCMilliseconds()];
+      };
+      const [x, y] = [key(a), key(b)];
+      const index = x.findIndex((value, i) => value !== y[i]);
+      return RANGE_CATEGORIES[index < 0 ? 9 : index];
+    };
+    // A synthetic era field, for formats ICU adds the era to: its names from a pair of eras.
+    const eraOf = intl => {
+      const parts = intl.formatRangeToParts(Date.UTC(-5, 0, 1), Date.UTC(2024, 0, 1));
+      const names = ['startRange', 'endRange'].map(source => parts.find(p => p.type === 'era' && p.source === source)?.value);
+      return names.every(name => name !== undefined) ? { parts: [{ kind: 'era', names }], types: ['era'], era: names } : undefined;
+    };
+    const era = eraOf(format);
+    // Interval patterns can show a field in another width than the format (`HH` for `H`, `MM`
+    // for `MMMM`): formats of each such field alone, in each width, offer those.
+    const widths = { year: ['numeric', '2-digit'], month: ['numeric', '2-digit', 'short', 'long', 'narrow'],
+      day: ['numeric', '2-digit'], weekday: ['short', 'long', 'narrow'], hour: ['numeric', '2-digit'],
+      minute: ['numeric', '2-digit'], second: ['numeric', '2-digit'] };
+    const observed = new Set();
+    for (const t of bases) {
+      for (const category of RANGE_CATEGORIES) {
+        const b = change(t, category);
+        if (Math.abs(t) <= 8.64e15 && Math.abs(b) <= 8.64e15) for (const part of format.formatRangeToParts(t, b)) observed.add(part.type);
+      }
+    }
+    const { hourCycle } = format.resolvedOptions();
+    for (const type of Object.keys(widths).filter(type => observed.has(type))) {
+      for (const width of widths[type]) {
+        const options = { timeZone: 'UTC', calendar: 'gregory', numberingSystem: format.resolvedOptions().numberingSystem,
+          [type]: width, ...type === 'hour' && hourCycle && { hourCycle } };
+        try {
+          const intl = new Intl.DateTimeFormat(tags, options);
+          const aux = dateLocale(node, 'format', tags, options, true);
+          formats.push({ parts: aux.parts, types: aux.types, intl });
+        } catch {
+          // A width ICU or the compiler cannot format offers no field.
+        }
+      }
+    }
+    const templates = RANGE_CATEGORIES.map(category => {
+      const pairs = bases.map(t => [t, change(t, category)]).filter(([a, b]) => categoryOf(a, b) === category
+        && Math.abs(a) <= 8.64e15 && Math.abs(b) <= 8.64e15);
+      if (!pairs.length) unsupported(`no sample times for ${category}`);
+      let template;
+      for (const [a, b] of pairs) {
+        const observed = format.formatRangeToParts(a, b);
+        const candidates = observed.map(part => {
+          const source = RANGE_SOURCES.indexOf(part.source);
+          if (part.type === 'literal') return [{ literal: part.value, source }];
+          const t = source === 2 ? b : a;
+          const found = [];
+          formats.forEach((f, k) => f.types.forEach((type, i) => {
+            if (type === part.type && values(f.intl, t)[i]?.value === part.value) found.push({ format: k, part: i, source });
+          }));
+          if (part.type === 'era' && era && era.era[Number(new Date(t).getUTCFullYear() > 0)] === part.value) {
+            found.push({ format: -1, part: 0, source });
+          }
+          return found;
+        });
+        if (!template) template = candidates;
+        else if (template.length !== candidates.length) unsupported(`the range text of ${category} varies`);
+        else {
+          template = template.map((options, index) => options.filter(option => candidates[index]
+            .some(other => JSON.stringify(other) === JSON.stringify(option))));
+        }
+        const missing = template.findIndex(options => !options.length);
+        if (missing >= 0) unsupported(`the ${observed[missing]?.type} field ${JSON.stringify(observed[missing]?.value)} of the ${category} range of ${new Date(a).toISOString()} and ${new Date(b).toISOString()} is in no format`);
+      }
+      return template.map(options => options[0]);
+    });
+    if (templates.flat().some(part => part.format === -1)) {
+      formats.push({ parts: era.parts, types: era.types });
+      for (const part of templates.flat()) if (part.format === -1) part.format = formats.length - 1;
+    }
+    // Check the templates against ICU on further pairs.
+    const model = (a, b) => templates[RANGE_CATEGORIES.indexOf(categoryOf(a, b))].map(part => {
+      if ('literal' in part) return { type: 'literal', value: part.literal, source: RANGE_SOURCES[part.source] };
+      const t = part.source === 2 ? b : a;
+      const f = formats[part.format];
+      const value = f.intl ? values(f.intl, t)[part.part].value : f.parts[0].names[Number(new Date(t).getUTCFullYear() > 0)];
+      return { type: f.types[part.part], value, source: RANGE_SOURCES[part.source] };
+    });
+    let seed = 1234567;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const checks = [];
+    for (const t of bases) for (const category of RANGE_CATEGORIES) checks.push([t, change(t, category)]);
+    for (let i = 0; i < 200; i++) {
+      const a = Math.round((random() - 0.5) * 2 * 8.64e15 * random() ** 4);
+      const scales = [1, 1000, 60000, 3600000, 86400000, 2592000000, 31536000000];
+      checks.push([a, a + Math.round((random() - 0.3) * scales[Math.floor(random() * scales.length)] * 3)]);
+    }
+    for (const [a, b] of checks) {
+      if (!(Math.abs(a) <= 8.64e15 && Math.abs(b) <= 8.64e15)) continue;
+      const want = JSON.stringify(format.formatRangeToParts(a, b).map(({ type, value, source }) => ({ type, value, source })));
+      const got = JSON.stringify(model(a, b));
+      if (want !== got) unsupported(`the range of ${new Date(a).toISOString()} and ${new Date(b).toISOString()} is ${want}, but the model gives ${got}`);
+    }
+    return { formats: formats.map(({ parts, types }) => ({ parts, types })),
+      templates: templates.map(template => template.map(part => 'literal' in part
+        ? { kind: 'literal', value: part.literal, source: part.source }
+        : { kind: 'field', format: part.format, part: part.part, source: part.source })) };
   }
   // Capture the handle, not the time. Evaluating the right operand (including
   // a property getter) can mutate the Date or replace the original reference.
@@ -24181,6 +24705,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (value === undefined) return { kind: 'undefined', type };
       const item = materialize(value, inner, node, depth + 1);
       return item && coerce({ type: inner, ir: item }, type, node);
+    }
+    // A union of primitives (`useGrouping: boolean | string`): the member the value is.
+    const members = unionOf(type);
+    if (members?.every(member => ['f64', 'bool', 'text', 'bigint'].includes(member))) {
+      for (const member of members) {
+        const item = materialize(value, member, node, depth + 1);
+        if (item) return coerce({ type: member, ir: item }, type, node);
+      }
+      return undefined;
     }
     const tag = Object.prototype.toString.call(value);
     if (type === 'f64') {
