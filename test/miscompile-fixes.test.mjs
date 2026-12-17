@@ -165,6 +165,108 @@ function fail(): void { throw 7; }`, message],
   ]);
 });
 
+test('(e as Error).message is a string where only Errors reach the catch clause or handler', async t => {
+  // One function throws a primitive; another try only calls functions that throw Errors.
+  await compareStrings(t, `
+function bad(): void { throw 'nope'; }
+function good(n: number): number { if (n < 0) throw new TypeError('negative ' + n); return n; }
+function twice(n: number): number { return good(n) * 2; }
+export function mixed(): string {
+  const out: string[] = [];
+  try { bad(); } catch (e) { out.push(String((e as Error).message)); }
+  try { twice(-1); } catch (e) {
+    out.push((e as Error).message.toUpperCase());
+    const m: string = (e as Error).message;
+    out.push(m + ' ' + (e as Error).name.length);
+  }
+  return out.join('|');
+}
+`, ['mixed']);
+  // Thrown data and class instances elsewhere: a try reaching only Errors reads them directly.
+  await compareStrings(t, `
+class Oops { constructor(public detail: string) {} }
+function bad(n: number): void { if (n === 1) throw { message: 'data' }; if (n === 2) throw new Oops('x'); }
+function good(): void { throw new RangeError('range'); }
+export function data(): string {
+  const out: string[] = [];
+  for (const n of [1, 2]) try { bad(n); } catch (e) { out.push(String((e as Error).message)); }
+  try { good(); } catch (e) { out.push((e as Error).message.toUpperCase() + (e as Error).name.length); }
+  return out.join('|');
+}
+`, ['data']);
+  // A rejection handler on a promise that only rejects with Errors, beside one that does not.
+  await compareAwaited(t, `
+async function load(n: number): Promise<string> { if (n === 0) throw new Error('empty'); return 'x' + n; }
+async function bad(): Promise<string> { throw 'prim'; }
+export async function handlers(): Promise<string> {
+  const out: string[] = [];
+  out.push(String(await bad().catch((err: Error) => String(err.message))));
+  out.push(await load(0).catch((err: Error) => err.message.toUpperCase()));
+  out.push(await load(1).then(v => v, (err: Error) => err.message.toLowerCase()));
+  const kept = load(0);
+  try { await kept; } catch (e) { out.push((e as Error).message.slice(1)); }
+  return out.join('|');
+}
+`, ['handlers']);
+});
+
+test('the streams runtime\'s primitive rejections reach only handlers on streams', async t => {
+  await matchesNode(t, `
+function check(n: number): number { if (n > 1) throw new RangeError('too big ' + n); return n; }
+export async function streamed(): Promise<string> {
+  const out: string[] = [];
+  const stream = new ReadableStream<string>({ start(c) { c.enqueue('a'); c.error('bad'); } });
+  const reader = stream.getReader();
+  try { await reader.read(); await reader.read(); } catch (e) { out.push(String((e as Error).message) + ' ' + String(e)); }
+  try { check(5); } catch (e) { out.push((e as Error).message.toUpperCase()); }
+  return out.join('|');
+}
+`);
+});
+
+test('(e as Error).message used as a string fails at conversion where a primitive can reach it', async t => {
+  const message = /message of a caught value or rejection reason typed Error is undefined when the program throws a primitive/;
+  await rejects(t, [
+    ['a callee two calls deep', `function deep(): void { throw 7; }
+function middle(): void { deep(); }
+export function main(): string { try { middle(); } catch (e) { return (e as Error).message.toUpperCase(); } return ''; }`, message],
+    ['an async callee two calls deep', `async function deep(): Promise<void> { throw 'd'; }
+async function middle(): Promise<void> { await deep(); }
+export async function main(): Promise<string> { try { await middle(); } catch (e) { return (e as Error).message.toUpperCase(); } return ''; }`, message],
+    ['a handler on a promise that may reject with a primitive', `async function load(n: number): Promise<string> { if (n === 0) throw 'empty'; return 'x'; }
+export async function main(): Promise<string> { return load(0).catch((err: Error) => err.message.toUpperCase()); }`, message],
+    ['a function value', `function run(f: () => void): string { try { f(); } catch (e) { return (e as Error).message.toUpperCase(); } return ''; }
+export function main(): string { return run(() => { throw 'x'; }); }`, message],
+    ['a rethrow', `function bad(): void { throw 1; }
+export function main(): string {
+  try { try { bad(); } catch (e) { throw e; } } catch (e) { return (e as Error).message.toUpperCase(); }
+  return '';
+}`, message],
+    ['an overriding method', `class A { run(): void { throw new Error('a'); } }
+class B extends A { override run(): void { throw 'b'; } }
+export function main(): string { const a: A = new B(); try { a.run(); } catch (e) { return (e as Error).message.toUpperCase(); } return ''; }`, message],
+    ['a getter', `class A { get v(): number { throw 'g'; } }
+export function main(): string { const a = new A(); try { return String(a.v); } catch (e) { return (e as Error).message.toUpperCase(); } }`, message],
+    ['a conversion', `class A { toString(): string { throw 's'; } }
+export function main(): string { const a = new A(); try { return 'v' + a; } catch (e) { return (e as Error).message.toUpperCase(); } }`, message],
+    ['a promise kept in a variable', `export async function main(): Promise<string> {
+  const p = Promise.reject(3);
+  try { await p; } catch (e) { return (e as Error).message.toUpperCase(); }
+  return '';
+}`, message],
+    ['a promise executor', `export async function main(): Promise<string> {
+  try { await new Promise<void>((_, reject) => reject('no')); } catch (e) { return (e as Error).message.toUpperCase(); }
+  return '';
+}`, message],
+    ["a generator's throw", `function* gen(): Generator<number> { try { yield 1; } catch (e) { throw e; } }
+export function main(): string {
+  const it = gen(); it.next();
+  try { it.throw('t'); } catch (e) { return (e as Error).message.toUpperCase(); }
+  return '';
+}`, message],
+  ]);
+});
+
 test('Promise.all of promises of nothing fulfills with undefineds in Node.js job order', async t => {
   await compareAwaited(t, `
 function ticker(log: string[], n: number): void {

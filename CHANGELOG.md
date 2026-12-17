@@ -37,6 +37,13 @@ release workflow uses it as the GitHub release notes.
   pairs, and `Object.values` of functions of one signature beside other values gives a union of
   them. Tuples can hold functions, and a narrowed union converted to a string only converts the
   members it can hold.
+- `(e as Error).message` and `.name` are strings again in catch clauses and rejection handlers that
+  only Errors can reach, also in programs that throw or reject with primitives or data elsewhere,
+  and in every program that uses streams. The compiler works out what each `try` block and each
+  `.catch` or `.then` handler can receive by following calls, awaited promises and rethrows, and
+  keeps reading the value as possibly `undefined` (or failing at conversion where it is used as a
+  string) where a primitive or data may arrive. Catch clauses that no thrown class instance can
+  reach also skip the dispatch over thrown classes.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`
