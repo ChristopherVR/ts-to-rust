@@ -306,7 +306,7 @@ The `node:fs/promises` functions run their work on a thread of their own and set
 
 ## `console`
 
-`console.log(...)`, `console.info(...)`, `console.debug(...)` and `console.dirxml(...)` write a line to standard output. `console.error(...)` and `console.warn(...)` write to standard error. They accept strings, numbers, booleans, symbols, `null` and `undefined`, including unions and optional values. An empty call writes a blank line. You can spread strings, numeric typed arrays, Buffers and arrays of strings, numbers, booleans or symbols. Each spread captures its elements before the next argument runs.
+`console.log(...)`, `console.info(...)`, `console.debug(...)` and `console.dirxml(...)` write a line to standard output. `console.error(...)` and `console.warn(...)` write to standard error. They accept strings, numbers, booleans, symbols, `null` and `undefined`, including unions and optional values, and typed arrays, shown as `util.inspect` shows them (`BigInt64Array(2) [ 1n, 2n ]`, aligned columns past six elements, `... n more items` past 100); a typed array may not follow a format string that is computed or contains `%`. An empty call writes a blank line. You can spread strings, numeric typed arrays, Buffers and arrays of strings, numbers, booleans or symbols. Each spread captures its elements before the next argument runs.
 
 Only an initial string supplies format specifiers. A symbol prints as `Symbol(description)`, including for `%s` and `%o`. Numeric specifiers produce `NaN` for a symbol and `%j` produces `undefined`.
 
@@ -409,7 +409,7 @@ Fails at conversion: the `options` argument (transfer lists), and values whose c
 
 `crypto.getRandomValues(array)` fills an `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `BigInt64Array` or `BigUint64Array` with random values from the operating system (`getrandom`; on `wasm32`, the JavaScript host's `crypto.getRandomValues`). A `Float16Array`, `Float32Array` or `Float64Array` throws `TypeMismatchError: The data argument must be an integer-type TypedArray` (code 17), as Node.js does. The array is given:
 
-- as a statement on a local (or a parameter the function changes, which callers lend mutably, as for `bytes.fill`);
+- as a statement on a local (or a parameter the function changes, which callers lend mutably, as for `bytes.fill`), or on a `subarray` view of a local that the function keeps using (the view shares the local's elements, see [Bytes](bytes.md#views-that-share-their-typed-array));
 - as a value of a fresh array: `crypto.getRandomValues(new Uint32Array(1))[0]`.
 
 More than 65,536 bytes throws `QuotaExceededError: The requested length exceeds 65,536 bytes`. Multi-byte elements are assembled in native byte order, as a typed array over random bytes is.
@@ -583,7 +583,7 @@ Text needs fonts, which a native program does not have, so `fillText`, `strokeTe
 Everything not listed above fails at conversion, among them:
 
 - Web Crypto: algorithm names and key formats computed at run time other than from a union of string literals, algorithm objects that are not literals (or `const` locals used only as `crypto.subtle` arguments), members of `key.algorithm` other than those above, wrapping with an algorithm that cannot encrypt (HMAC, ECDSA, ...), `SHA3-*` and other experimental Node.js algorithms (`Ed448`, `X448`, ML-DSA, ...), and importing or exporting PBKDF2/HKDF keys as JWK;
-- `getRandomValues` of arrays that are neither fresh nor a changeable local (`rows[0]`: the compiler's typed arrays do not share storage, so the filled array would not be the one read later);
+- `getRandomValues` of arrays that are neither fresh, a changeable local nor a view of one (`rows[0]`, `this.words`: typed arrays held by other values do not share storage, so the filled array would not be the one read later);
 - `structuredClone` with options that transfer objects (transferring detaches an `ArrayBuffer`, which the compiler's buffer model does not have), and of the values listed above;
 - `TextDecoder` for ISO-2022-JP, and for Shift_JIS, EUC-JP, Big5 and EUC-KR with a label that is not a literal (see [`TextDecoder`](#textdecoder));
 - `AbortSignal` events other than `abort` listeners and `onabort`, the stream forms listed under [Streams](#streams) and `CompressionStream`, workers, other `performance` members (besides `now()`, `timeOrigin` and the [user timing](#timers-and-performance-now) functions), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:crypto`, `node:fs`, `node:os`, `node:path`, `node:url` and `node:zlib` functions above.

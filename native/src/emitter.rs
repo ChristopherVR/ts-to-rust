@@ -2098,7 +2098,12 @@ impl<'m> Emitter<'m> {
             Stmt::Let {
                 name,
                 ty,
-                value: Expr::TypedWindow { name: array, args },
+                value:
+                    Expr::TypedWindow {
+                        name: array,
+                        args,
+                        live,
+                    },
                 ..
             } => {
                 let Some(kind) = ty.typed() else {
@@ -2123,6 +2128,36 @@ impl<'m> Emitter<'m> {
                     .map_or("::core::primitive::f64::INFINITY", String::as_str);
                 let helper = self.text_module();
                 let array = self.emitted_name(array, scope).to_owned();
+                if *live {
+                    // Each use of the view borrows its window of the array again, so the array
+                    // stays usable in between.
+                    self.require_helpers(&["window_span"]);
+                    let start_name = self.fresh_local_name("__tsr_view_start", scope);
+                    let end_name = self.fresh_local_name("__tsr_view_end", scope);
+                    self.line(
+                        depth,
+                        &format!(
+                            "let ({start_name}, {end_name}) = self::{helper}::window_bounds({array}.len(), {start}, {end});"
+                        ),
+                    );
+                    // The bounds stay reserved while the view is in scope.
+                    for bound in [&start_name, &end_name] {
+                        let local = Local {
+                            ty: Scalar::F64,
+                            mutable: false,
+                            borrowed: false,
+                        };
+                        scope.bind(bound, local, bound.clone())?;
+                    }
+                    let emitted =
+                        format!("self::{helper}::span(&mut {array}, {start_name}, {end_name})");
+                    let local = Local {
+                        ty: *ty,
+                        mutable: true,
+                        borrowed: true,
+                    };
+                    return scope.bind(name, local, emitted);
+                }
                 self.bind_local(
                     scope,
                     name,
@@ -2893,7 +2928,8 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("{what} does not match {ty}"));
                 }
                 let element = ty.element().unwrap_or_else(|| typed_element(ty));
-                if op.binary().is_some() && element != Scalar::F64 {
+                let bigint = element == Scalar::bigint() && typed;
+                if op.binary().is_some() && element != Scalar::F64 && !bigint {
                     return invalid("compound element assignment requires numbers");
                 }
                 if let Some(kind) = kind
@@ -2912,7 +2948,36 @@ impl<'m> Emitter<'m> {
                 let index_name = self.fresh_local_name("__tsr_index", scope);
                 let value_name = self.fresh_local_name("__tsr_value", scope);
                 let mut lines = vec![format!("let {index_name} = {index};")];
-                if let Some(binary) = op.binary() {
+                if let Some(binary) = op.binary()
+                    && bigint
+                {
+                    // A missing element reads as `undefined`, which a bigint operator rejects
+                    // with a TypeError once the right side has run.
+                    let old_name = self.fresh_local_name("__tsr_old", scope);
+                    self.require_helpers(&["array_at"]);
+                    let function = match binary {
+                        crate::ir::Binary::Add => "add",
+                        crate::ir::Binary::Sub => "sub",
+                        crate::ir::Binary::Mul => "mul",
+                        crate::ir::Binary::Div => "div",
+                        crate::ir::Binary::Rem => "rem",
+                        crate::ir::Binary::BitAnd => "bit_and",
+                        crate::ir::Binary::BitOr => "bit_or",
+                        crate::ir::Binary::BitXor => "bit_xor",
+                        crate::ir::Binary::Shl => "shl",
+                        crate::ir::Binary::Shr => "shr",
+                        _ => return invalid(format!("unsupported bigint operator {binary}")),
+                    };
+                    lines.push(format!(
+                        "let {old_name} = self::{}::at(&{emitted}[..], {index_name}){};",
+                        self.array_module(),
+                        number_map(ty)
+                    ));
+                    lines.push(format!("let {value_name} = {value};"));
+                    lines.push(format!(
+                        "let {value_name} = match {old_name} {{ ::core::option::Option::Some({old_name}) => self::__tsr_bigint::{function}(&{old_name}, &{value_name}), ::core::option::Option::None => self::__tsr_bigint::mixed_operand() }};"
+                    ));
+                } else if let Some(binary) = op.binary() {
                     let old_name = self.fresh_local_name("__tsr_old", scope);
                     self.require_helpers(&["array_at"]);
                     let read = if typed {
@@ -2973,8 +3038,15 @@ impl<'m> Emitter<'m> {
                 };
                 // Two distinct local slices are already disjoint. Keep snapshot
                 // semantics for overlapping windows and effectful offsets.
+                // A view sharing an array borrows it at each use: never alongside the array.
+                let spans = |name: &str| {
+                    scope
+                        .emitted(name)
+                        .is_some_and(|rust| rust.contains("::span("))
+                };
                 let borrow = matches!(source, Expr::Variable { name: input }
-                    if input != name && scope.get(input).is_some_and(|local| local.ty == ty
+                    if input != name && !spans(input) && !spans(name)
+                        && scope.get(input).is_some_and(|local| local.ty == ty
                         || (local.ty == Scalar::Bytes && kind == crate::types::Typed::U8)))
                     && matches!(
                         offset,
@@ -3071,8 +3143,8 @@ impl<'m> Emitter<'m> {
                     return invalid("fill requires a typed array");
                 };
                 let value = self
-                    .expression(value, scope)?
-                    .expect(Scalar::F64, "fill value")?;
+                    .owned_value(value, scope)?
+                    .expect(typed_element(ty), "fill value")?;
                 let bound = |bound: &Option<Expr>, default: &str| -> Result<String> {
                     match bound {
                         Some(bound) => self
@@ -3834,6 +3906,24 @@ impl<'m> Emitter<'m> {
             || (source_ty == Scalar::NumberArray && kind == crate::types::Typed::F64);
         if same {
             return Ok(source_view);
+        }
+        if kind.is_bigint() {
+            // Bigints copy only from bigints: an array of them, or the other 64-bit kind (the
+            // same bits).
+            let convert = if Scalar::array(Scalar::bigint()) == Some(source_ty) {
+                format!("|value| {}", self.typed_conversion(kind, "value.clone()"))
+            } else if source_ty
+                .typed()
+                .is_some_and(crate::types::Typed::is_bigint)
+            {
+                format!("|&value| value as {}", kind.rust())
+            } else {
+                return invalid(format!("set cannot copy from {source_ty}"));
+            };
+            return Ok(format!(
+                "{source_view}.iter().map({convert}).collect::<::std::vec::Vec<{}>>().as_slice()",
+                kind.rust()
+            ));
         }
         let convert = if source_ty == Scalar::NumberArray {
             self.typed_conversion(kind, "value")
@@ -7562,6 +7652,13 @@ impl<'m> Emitter<'m> {
                             "{items}.iter().map(|value| if *value {{ \"true\" }} else {{ \"false\" }}.encode_utf16().collect::<::std::vec::Vec<u16>>()).collect::<::std::vec::Vec<_>>().join({separator})"
                         )
                     }),
+                    Some(element) if element == Scalar::bigint() => {
+                        Box::new(|items: &str, separator: &str| {
+                            format!(
+                                "{items}.iter().map(|value| self::__tsr_bigint::to_text(value, 10.0)).collect::<::std::vec::Vec<_>>().join({separator})"
+                            )
+                        })
+                    }
                     Some(element) if element == Scalar::date() => {
                         self.require_helpers(&["host_date_text"]);
                         Box::new(|items: &str, separator: &str| {
@@ -8201,6 +8298,11 @@ impl<'m> Emitter<'m> {
                             .expect(element, "search value")?,
                         "|_: &self::__tsr_symbol::Symbol, _: &self::__tsr_symbol::Symbol| false",
                     ),
+                    _ if element == Scalar::bigint() => (
+                        self.owned_value(needle, scope)?
+                            .expect(element, "search value")?,
+                        "|_: &self::__tsr_bigint::BigInt, _: &self::__tsr_bigint::BigInt| false",
+                    ),
                     _ => {
                         return invalid(format!(
                             "{op} searches arrays of numbers, strings, booleans or symbols"
@@ -8300,6 +8402,23 @@ impl<'m> Emitter<'m> {
                 } else {
                     return invalid(format!("expected a typed array, got {ty}"));
                 };
+                // The elements of a BigInt64Array or BigUint64Array are bigints.
+                if let Some(kind) = ty.typed().filter(|kind| kind.is_bigint()) {
+                    let Some(array) = Scalar::array(Scalar::bigint()) else {
+                        return invalid("an array of bigints is unsupported");
+                    };
+                    let from = if kind == crate::types::Typed::I64 {
+                        "from_i64"
+                    } else {
+                        "from_u64"
+                    };
+                    return Ok(Rendered {
+                        ty: array,
+                        rust: format!(
+                            "({slice}).iter().map(|&value| self::__tsr_bigint::BigInt::{from}(value)).collect::<::std::vec::Vec<self::__tsr_bigint::BigInt>>()"
+                        ),
+                    });
+                }
                 let Some(array) = Scalar::array(Scalar::F64) else {
                     return invalid("an array of numbers is unsupported");
                 };
@@ -8605,8 +8724,8 @@ impl<'m> Emitter<'m> {
                         format!("({}).to_vec()", self.array_view(input, scope)?)
                     };
                     let num = self
-                        .expression(value, scope)?
-                        .expect(Scalar::F64, "with value")?;
+                        .owned_value(value, scope)?
+                        .expect(typed_element(ty), "with value")?;
                     let val = self.typed_conversion(kind, &num);
                     (out_ty, copy, val, true)
                 } else {

@@ -1061,6 +1061,11 @@ pub(crate) enum Expr {
     TypedWindow {
         name: String,
         args: Vec<Expr>,
+        /// A view that shares `o` while `o` stays in use: each use of the local borrows the
+        /// window of `o` afresh (its bounds are fixed when the view is made), so writes through
+        /// either show through the other, as in JavaScript.
+        #[serde(default)]
+        live: bool,
     },
     /// The bytes a `DataView` with an offset (and length) covers within a Uint8Array's
     /// bytes; `whole` when they are the whole buffer (owned bytes), so a window outside them

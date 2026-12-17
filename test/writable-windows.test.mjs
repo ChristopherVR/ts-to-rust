@@ -12,9 +12,6 @@ test('writable windows of owned bytes match JavaScript', async t => {
 // a borrow cannot stand for the view.
 test('writable windows whose source is used meanwhile fail at conversion', async t => {
   await rejects(t, [
-    ['the source read', `export function f(): number {
-  const o = new Uint8Array(4); const w = o.subarray(1); w[0] = 5; const x = o[1] ?? 0; w[1] = 6; return x;
-}`, /./u],
     ['a window in use across an await', `export async function f(): Promise<number> {
   const o = new Uint8Array(4); const w = o.subarray(1); w[0] = 5; await Promise.resolve(); w[1] = 6; return o[1] ?? 0;
 }`, /await or a yield/u],
@@ -22,6 +19,16 @@ test('writable windows whose source is used meanwhile fail at conversion', async
   const o = new Uint8Array(4); const w = o.subarray(1); w[0] = 5; return [w];
 }`, /./u],
   ]);
+});
+
+// A source used while the window is in use: the window is a view sharing it (each use borrows
+// the window afresh), so reads of the source see the writes through the window.
+test('a window whose source is read meanwhile shares it as in JavaScript', async t => {
+  await compareStrings(t, `
+export function main(): string {
+  const o = new Uint8Array(4); const w = o.subarray(1); w[0] = 5; const x = o[1] ?? 0; w[1] = 6; return x + ';' + o.join();
+}
+`, ['main']);
 });
 
 // A window that a continue leaves before its last use is not copied: it borrows the source

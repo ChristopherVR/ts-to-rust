@@ -72,6 +72,16 @@ release workflow uses it as the GitHub release notes.
   awaiting a promise its object holds, a tree node holding a generator over its children), so
   such cycles no longer leak when the promise never settles or the generator is abandoned, and
   `FinalizationRegistry` cleanups run for them.
+- `BigInt64Array` and `BigUint64Array` support `set`, `fill`, `join`, `indexOf`/`lastIndexOf`/
+  `includes`, `at`, `sort`/`reverse`, `toSorted`/`toReversed`/`with`, the callback methods
+  (`map` and `filter` make a new array of the same kind), `from`/`of`, compound element
+  assignment (a missing element throws Node's `TypeError`), string conversion, `JSON.stringify`
+  (a `TypeError` unless empty) and `subarray` views. `console.log` shows typed arrays as
+  `util.inspect` does. A `subarray` view of a typed array local that stays in use shares its
+  elements (writes show through both, `byteOffset` and `buffer.byteLength` are the window's),
+  including for `crypto.getRandomValues`; `x.set(x.subarray(...))` reads its source first, and
+  `for...of` over a typed array the body changes reads the current element at each step.
+  `bigint[]` supports `join`, `indexOf` and `includes`.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend
