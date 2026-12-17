@@ -377,8 +377,18 @@ test('stream forms that are not supported fail at conversion', async t => {
     ['a stream of any', "export function f(): ReadableStream { return new ReadableStream(); }", /a stream of any is unsupported/u],
     ['a callback using this', "export function f(): ReadableStream<number> { return new ReadableStream<number>({ start() { console.log(this); } }); }",
       /cannot use this/u],
-    ['a fetch body beside constructed streams', "export async function f(): Promise<number> { const r = await fetch('http://localhost/'); const s = new ReadableStream<number>(); return (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
-      /fetch body/u],
+    ['tee of a fetch body beside constructed streams', "export async function f(): Promise<number> { const r = await fetch('http://localhost/'); const s = new ReadableStream<number>(); return r.body!.tee().length + (s.locked ? 1 : 0); }",
+      /tee of a stream of Uint8Array in a program with byte streams/u],
+    ['an optional response before body', "export async function f(r: Response | undefined): Promise<number> { const s = new ReadableStream<number>(); return (r?.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
+      /response\?\.body is unsupported/u],
+    ['a response body member read by element access', "export async function f(r: Response): Promise<number> { const s = new ReadableStream<number>(); return (r['body'] === null ? 0 : 1) + (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
+      /write response\.body as a property access/u],
+    ['a response body member destructured', "export async function f(r: Response): Promise<number> { const s = new ReadableStream<number>(); const { bodyUsed } = r; return (bodyUsed ? 0 : 1) + (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
+      /destructuring a response's body members is unsupported/u],
+    ['a response method read as a value', "export async function f(r: Response): Promise<number> { const s = new ReadableStream<number>(); const read: () => Promise<string> = r.text; return (await read()).length + (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
+      /response\.text must be called where it is read/u],
+    ['a request body beside constructed streams', "export function f(r: Request): number { const s = new ReadableStream<number>(); return (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
+      /cannot also read a request body as a stream/u],
   ]);
 });
 

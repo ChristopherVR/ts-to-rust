@@ -1890,3 +1890,167 @@ class __TsrCompressionStream {
     return this._transform.writable;
   }
 }
+
+// @fetch-bodies: the rest is added only to a program that also reads `response.body`.
+//
+// `response.body` beside streams the program constructs: a byte stream of the runtime's, made
+// as undici's fetch makes the body (lib/web/fetch/index.js in Node.js's deps/undici): a source
+// whose start keeps the controller (`fetchParams.controller.controller`), whose pull resumes the
+// network read and enqueues each chunk until the stream needs no more data, and whose cancel
+// aborts the fetch, with the byte stream's high water mark of 0. Here the network is the host's
+// body stream (native/src/host/fetch.rs), which has the whole body. `bodyUsed`, `clone()` and
+// the methods reading the body whole check this stream: the rewrite calls
+// `__tsrResponseBodyUsed`, `__tsrResponseConsume` or `__tsrResponseTee` first, which keep the
+// host's stream locked while this one is locked or disturbed, as undici's methods would find it.
+
+// The chunk type of the library's `Response.body` (the rewrite gives it).
+type __TsrBodyChunk = Uint8Array<ArrayBuffer>;
+
+// fetchParams.controller: the stream's controller, the host body it reads, and whether the
+// fetch was aborted (cancelled).
+class __TsrFetchBody {
+  _response: Response;
+  _host: ReadableStream<__TsrBodyChunk>;
+  _hostReader: ReadableStreamDefaultReader<__TsrBodyChunk> | undefined = undefined;
+  _controller: __TsrReadableStreamDefaultController<__TsrBodyChunk> | undefined = undefined;
+  _aborted = false;
+  // The reader undici's own reads hold (`text()`, ...), or a tee's (`clone()`).
+  _internalReader: __TsrReadableStreamDefaultReader<__TsrBodyChunk> | undefined = undefined;
+  _streamSlot: __TsrReadableStream<__TsrBodyChunk> | undefined = undefined;
+  constructor(response: Response, host: ReadableStream<__TsrBodyChunk>) {
+    this._response = response;
+    this._host = host;
+  }
+
+  get _stream(): __TsrReadableStream<__TsrBodyChunk> {
+    return this._streamSlot!;
+  }
+}
+
+// The stream (undici's `new ReadableStream({ start, pull, cancel, type: 'bytes' })`).
+function __tsrFetchBodyStream(body: __TsrFetchBody): __TsrReadableStream<__TsrBodyChunk> {
+  return new __TsrReadableStream<__TsrBodyChunk>({
+    bytes: true,
+    startSync: (controller: __TsrReadableStreamDefaultController<__TsrBodyChunk>): void => {
+      body._controller = controller;
+    },
+    pullAsync: (controller: __TsrReadableStreamDefaultController<__TsrBodyChunk>): Promise<void> => __tsrFetchResume(body),
+    cancelSync: (reason: unknown): void => {
+      if (!body._aborted) __tsrFetchAbort(body);
+    },
+  }, { size: (chunk: __TsrBodyChunk): number => chunk.byteLength });
+}
+
+// The bodies by response (each record keeps its response, so the key stays its own).
+declare function __tsrResponseId(response: Response): number;
+const __tsrFetchBodies: Map<number, __TsrFetchBody> = new Map<number, __TsrFetchBody>();
+
+// The host body's reader, taken when the stream first needs it.
+function __tsrFetchHostReader(body: __TsrFetchBody): ReadableStreamDefaultReader<__TsrBodyChunk> {
+  let reader = body._hostReader;
+  if (reader === undefined) {
+    reader = body._host.getReader();
+    body._hostReader = reader;
+  }
+  return reader;
+}
+
+// fetchParams.controller.abort: the network read stops.
+function __tsrFetchAbort(body: __TsrFetchBody): void {
+  body._aborted = true;
+  __tsrHandled(__tsrFetchHostReader(body).cancel());
+}
+
+// fetchParams.controller.resume: read the network until the stream needs no more data.
+async function __tsrFetchResume(body: __TsrFetchBody): Promise<void> {
+  const controller = body._controller!;
+  for (;;) {
+    const result = await __tsrFetchHostReader(body).read();
+    if (body._aborted) break;
+    if (result.done) {
+      // readableStreamClose: a stream already closed stays so.
+      try {
+        controller.close();
+      } catch (error) {
+      }
+      return;
+    }
+    if (result.value.byteLength) controller.enqueue(result.value);
+    if (controller._stream._state === 'errored') {
+      __tsrFetchAbort(body);
+      return;
+    }
+    const desired = controller.desiredSize;
+    if (desired === null || desired <= 0) return;
+  }
+}
+
+// `response.body`: one stream for each response (null for a null body). A body the host has
+// already read or locked (`text()` before the first `response.body`) is locked and disturbed.
+function __tsrResponseBody(response: Response): __TsrReadableStream<__TsrBodyChunk> | null {
+  const found = __tsrFetchBodies.get(__tsrResponseId(response));
+  if (found !== undefined) return found._stream;
+  const host = response.body;
+  if (host === null) return null;
+  const used = response.bodyUsed;
+  const locked = host.locked;
+  const body = new __TsrFetchBody(response, host);
+  body._streamSlot = __tsrFetchBodyStream(body);
+  __tsrFetchBodies.set(__tsrResponseId(response), body);
+  if (used || locked) __tsrFetchBodyClaim(body);
+  return body._stream;
+}
+
+// undici's own read of the stream (or a tee): it holds a reader and has disturbed the stream.
+function __tsrFetchBodyClaim(body: __TsrFetchBody): void {
+  const stream = body._stream;
+  if (stream._reader === undefined) body._internalReader = new __TsrReadableStreamDefaultReader<__TsrBodyChunk>(stream);
+  stream._disturbed = true;
+}
+
+// The host body follows the stream: locked while the stream is locked or disturbed, so the
+// host's methods reject (or clone throws) as undici's would.
+function __tsrFetchBodySync(body: __TsrFetchBody): void {
+  const stream = body._stream;
+  if (stream._reader !== undefined || stream._disturbed) {
+    // (A body the host has read is locked already.)
+    if (body._hostReader === undefined && !body._host.locked) __tsrFetchHostReader(body);
+  } else {
+    const reader = body._hostReader;
+    if (reader !== undefined) {
+      reader.releaseLock();
+      body._hostReader = undefined;
+    }
+  }
+}
+
+// `response.bodyUsed`: whether the body's stream is disturbed.
+function __tsrResponseBodyUsed(response: Response): boolean {
+  const body = __tsrFetchBodies.get(__tsrResponseId(response));
+  return body !== undefined ? body._stream._disturbed : response.bodyUsed;
+}
+
+// Before `text()`, `json()`, `arrayBuffer()`, `bytes()` or `blob()`: a usable body is read whole
+// through its stream (which is then locked and disturbed); an unusable one makes the host reject.
+function __tsrResponseConsume(response: Response): Response {
+  const body = __tsrFetchBodies.get(__tsrResponseId(response));
+  if (body === undefined) return response;
+  __tsrFetchBodySync(body);
+  const stream = body._stream;
+  if (stream._reader === undefined && !stream._disturbed) __tsrFetchBodyClaim(body);
+  return response;
+}
+
+// Before `clone()`: a usable body is teed, which locks its stream, and the response gets a new
+// stream (one of the host's branches); an unusable one makes the host throw.
+function __tsrResponseTee(response: Response): Response {
+  const body = __tsrFetchBodies.get(__tsrResponseId(response));
+  if (body === undefined) return response;
+  __tsrFetchBodySync(body);
+  const stream = body._stream;
+  if (stream._reader === undefined && !stream._disturbed) {
+    body._internalReader = new __TsrReadableStreamDefaultReader<__TsrBodyChunk>(stream);
+    __tsrFetchBodies.delete(__tsrResponseId(response));
+  }
+  return response;
+}

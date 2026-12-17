@@ -20,16 +20,31 @@
 // other than new Uint8Arrays, sources of the standard library's types (`UnderlyingDefaultSource`,
 // which do not say which callbacks return promises), callbacks of object literals that use
 // `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
-// Maps and sync generators, transferring streams, `CompressionStream('brotli')`, and a program that also
-// reads fetch bodies as streams (`response.body` is the host's own stream).
+// Maps and sync generators, transferring streams, `CompressionStream('brotli')`, and `request.body`.
+//
+// `response.body` in such a program is a byte stream of the runtime (its fetch part, made as
+// undici makes the body), and the response's other body members (`bodyUsed`, `clone`, `text`,
+// ...) go through the runtime first, so they see that stream's state.
 import { readFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
 
 const K = ts.SyntaxKind;
-const RUNTIME = readFileSync(new URL('./streams-runtime.ts', import.meta.url), 'utf8')
+const FULL_RUNTIME = readFileSync(new URL('./streams-runtime.ts', import.meta.url), 'utf8')
   .replace(/^(?:\/\/[^\n]*\n)+/u, '');
+// The runtime's last part makes `response.body` a stream of its own (added to a program that
+// reads it).
+const FETCH_MARK = FULL_RUNTIME.indexOf('\n// @fetch-bodies');
+const RUNTIME = FULL_RUNTIME.slice(0, FETCH_MARK + 1);
+const FETCH_RUNTIME = FULL_RUNTIME.slice(FETCH_MARK + 1);
+// The members of Response the rewrite sends through the fetch body runtime, and its function
+// for each (a method is called on the response the function gives back).
+const BODY_MEMBERS = new Map([
+  ['body', '__tsrResponseBody'], ['bodyUsed', '__tsrResponseBodyUsed'], ['clone', '__tsrResponseTee'],
+  ['text', '__tsrResponseConsume'], ['json', '__tsrResponseConsume'], ['arrayBuffer', '__tsrResponseConsume'],
+  ['bytes', '__tsrResponseConsume'], ['blob', '__tsrResponseConsume'],
+]);
 
 // The standard library's names and the runtime's.
 const NAMES = new Map([
@@ -161,10 +176,36 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     return Boolean(type.objectFlags & ts.ObjectFlags.Reference) && checker.getTypeArguments(type).some(arg => anyIn(arg, seen));
   };
 
+  // A member of the library's Response that reads its body (`response.body`, `text`, ...), as
+  // `[name, receiver]`; fails for one the rewrite cannot route through the runtime.
+  const isResponse = node => {
+    const owner = checker.getTypeAtLocation(node)?.getNonNullableType().symbol;
+    return Boolean(owner && owner.name === 'Response' && libraryOnly(program, owner));
+  };
+  const responseMember = node => {
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)
+        && BODY_MEMBERS.has(node.argumentExpression.text) && isResponse(node.expression)) {
+      fail(node, `write response.${node.argumentExpression.text} as a property access in a program that constructs streams and reads response.body`);
+    }
+    if (ts.isObjectBindingPattern(node)) {
+      const source = node.parent && (ts.isVariableDeclaration(node.parent) || ts.isParameter(node.parent)) ? node.parent : undefined;
+      if (source && isResponse(source.name) && node.elements.some(element => BODY_MEMBERS.has((element.propertyName ?? element.name).getText()))) {
+        fail(node, 'destructuring a response\'s body members is unsupported in a program that constructs streams and reads response.body');
+      }
+    }
+    if (!ts.isPropertyAccessExpression(node) || !BODY_MEMBERS.has(node.name.text) || !isResponse(node.expression)) return undefined;
+    if (node.questionDotToken) fail(node, `response?.${node.name.text} is unsupported in a program that constructs streams and reads response.body; test the response first`);
+    if (!['body', 'bodyUsed'].includes(node.name.text) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+      fail(node, `response.${node.name.text} must be called where it is read in a program that constructs streams and reads response.body`);
+    }
+    return node;
+  };
+
   // First the uses: does the program construct streams at all?
   const users = new Set();
   let constructs = false;
   let bodies;
+  let requestBody;
   for (const file of files) {
     if (!hasStreams(file.text) && !/\.body\b/u.test(file.text)) continue;
     (function visit(node) {
@@ -175,16 +216,19 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       }
       if (ts.isPropertyAccessExpression(node) && node.name.text === 'body') {
         const owner = checker.getTypeAtLocation(node.expression)?.getNonNullableType().symbol;
-        if (owner && (owner.name === 'Response' || owner.name === 'Request') && libraryOnly(program, owner)) bodies ??= node;
+        if (owner && owner.name === 'Request' && libraryOnly(program, owner)) requestBody ??= node;
+        if (owner && owner.name === 'Response' && libraryOnly(program, owner)) bodies ??= node;
       }
       ts.forEachChild(node, visit);
     })(file);
   }
   if (!constructs) return false;
+  if (requestBody) fail(requestBody, 'a program that constructs streams cannot also read a request body as a stream');
   // The chunk type of byte streams, as the library gives it (`Uint8Array<ArrayBuffer>` in
   // TypeScript 5.7's), for the runtime's ReadableByteStreamController.
   let byteChunk = 'Uint8Array';
-  const byteStreams = [...files].some(file => /\btype\s*:\s*['"]bytes['"]/u.test(file.text));
+  // `response.body` is a byte stream too.
+  const byteStreams = Boolean(bodies) || [...files].some(file => /\btype\s*:\s*['"]bytes['"]/u.test(file.text));
   // A module that only reads members of streams made elsewhere (`stream.pipeThrough(...)`) is
   // rewritten too.
   for (const file of files) {
@@ -195,7 +239,22 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       ts.forEachChild(node, visit);
     })(file);
   }
-  if (bodies) fail(bodies, 'a program that constructs streams cannot also read a fetch body as a stream (response.body is the host\'s own stream)');
+  // `response.body` beside constructed streams: a stream of the runtime's (the runtime's fetch
+  // part), and every module reading a response's body goes through it.
+  let bodyChunk;
+  if (bodies) {
+    const [chunk] = checker.getTypeArguments(checker.getTypeAtLocation(bodies).getNonNullableType());
+    if (!chunk || anyIn(chunk)) fail(bodies, 'response.body beside constructed streams needs the library\'s chunk type (ReadableStream<Uint8Array>)');
+    bodyChunk = typeText(chunk, bodies);
+    for (const file of files) {
+      if (file.isDeclarationFile || users.has(file)) continue;
+      (function visit(node) {
+        if (users.has(file)) return;
+        if (responseMember(node)) users.add(file);
+        ts.forEachChild(node, visit);
+      })(file);
+    }
+  }
   // The runtime goes into one module the others import it from: one that imports no other
   // module using streams (directly or not), so the runtime is evaluated before any of them.
   const dependencies = new Map();
@@ -229,10 +288,12 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     const [, second] = users;
     fail(second, 'streams used in modules that import one another in a cycle are unsupported; keep the code that uses streams out of the cycle');
   }
-  const runtimeNames = new Set([...RUNTIME.matchAll(/^(?:class|interface|type|function) (__[Tt]sr\w+)/gmu)].map(match => match[1]));
+  const fullRuntime = bodies ? RUNTIME + FETCH_RUNTIME : RUNTIME;
+  const runtimeNames = new Set([...fullRuntime.matchAll(/^(?:class|interface|type|function) (__[Tt]sr\w+)/gmu)].map(match => match[1]));
   const exported = new Set();
   for (const file of users) lowerFile(file);
-  let runtime = RUNTIME.replace('__TsrReadableStreamDefaultController<Uint8Array>;', `__TsrReadableStreamDefaultController<${byteChunk}>;`);
+  let runtime = fullRuntime.replace('__TsrReadableStreamDefaultController<Uint8Array>;', `__TsrReadableStreamDefaultController<${byteChunk}>;`);
+  if (bodies) runtime = runtime.replace('type __TsrBodyChunk = Uint8Array<ArrayBuffer>;', `type __TsrBodyChunk = ${bodyChunk};`);
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
   const homeList = edits.get(home);
   homeList.push({ start: afterImports(home), end: afterImports(home), text: runtime + '\n', order: -1 });
@@ -693,6 +754,15 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
         insert(arg.end, ')', 1);
       }
       visit(arg);
+      return;
+    }
+    if (bodies && responseMember(node)) {
+      // `__tsrResponseBody(response)`, or `__tsrResponseConsume(response).text()`.
+      const name = node.name.text;
+      insert(node.getStart(file), `${BODY_MEMBERS.get(name)}(`, -1);
+      if (name === 'body' || name === 'bodyUsed') list.push({ start: node.expression.end, end: node.end, text: ')' });
+      else insert(node.expression.end, ')', 1);
+      visit(node.expression);
       return;
     }
     if (ts.isPropertyAccessExpression(node)) {

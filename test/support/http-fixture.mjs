@@ -45,6 +45,17 @@ const server = createServer((request, response) => {
         return send(200, { 'content-type': 'application/octet-stream' }, Buffer.from([0, 1, 127, 128, 255]));
       case '/gzip':
         return send(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' }, gzipSync('compressed '.repeat(40)));
+      case '/gzip-file':
+        // gzip bytes the client does not decode (no content-encoding).
+        return send(200, { 'content-type': 'application/gzip' }, gzipSync('inflated '.repeat(30)));
+      case '/large':
+        // 200 KB in three writes, a turn apart: more than one chunk for any reader.
+        response.writeHead(200, { ...CORS, 'content-type': 'application/octet-stream' });
+        response.write(Buffer.alloc(70000, 1));
+        return setTimeout(() => {
+          response.write(Buffer.alloc(70000, 2));
+          setTimeout(() => response.end(Buffer.alloc(60000, 3)), 20);
+        }, 20);
       case '/phrase':
         // The server's own reason phrase, and header values with whitespace around them.
         response.writeHead(203, 'Made  Up', { ...CORS, 'content-type': 'text/plain', 'x-a': 'trailing \t ', 'x-b': '\t both ' });

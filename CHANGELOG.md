@@ -5,6 +5,10 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- A program that constructs streams can also read `response.body`. The body is a byte stream of the
+  streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
+  iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`
+  follow its locked and disturbed state, as in Node.js. Its `tee()` still fails at conversion.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`

@@ -487,6 +487,9 @@ pub mod __tsr_host_fetch {
         let value = (end > state.offset).then(|| state.bytes[state.offset..end].to_vec());
         state.offset = end;
         if value.is_none() {
+            // The body is read: its bytes are no longer needed.
+            state.bytes = Arc::default();
+            state.offset = 0;
             state.finish(false);
         }
         Promise::attempt(Ok(ReadResult {
@@ -742,6 +745,12 @@ pub mod __tsr_host_fetch {
 
     pub fn response_body_used(response: Response) -> bool {
         response.body_used()
+    }
+
+    /// A key for the response while it is alive: the streams runtime keeps its `response.body`
+    /// stream by it (and the response with it, so the key is not reused).
+    pub fn response_id(response: Response) -> f64 {
+        Arc::as_ptr(&response.0) as usize as f64
     }
 
     pub fn response_text(response: Response) -> Promise<Vec<u16>> {

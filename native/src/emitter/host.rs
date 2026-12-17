@@ -1175,6 +1175,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "response.id",
+        FETCH,
+        "response_id",
+        None,
+        [Value(response)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
         "response.text",
         FETCH,
         "response_text",

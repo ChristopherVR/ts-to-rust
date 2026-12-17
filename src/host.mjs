@@ -1404,6 +1404,8 @@ export function createHost(ctx) {
     ['__tsrDeflaterFinish', ['zlib.deflaterFinish', ['f64'], 'f64']],
     ['__tsrDeflaterChunk', ['zlib.deflaterChunk', ['f64'], 'typed<u8>']],
     ['__tsrDeflaterClose', ['zlib.deflaterClose', ['f64'], 'void']],
+    // The fetch part's key for a response (its `response.body` stream).
+    ['__tsrResponseId', ['response.id', ['host<response>'], 'f64']],
   ]);
   function inflaterCall(node, locals) {
     if (!ts.isIdentifier(node.expression) || !INFLATER_OPS.has(node.expression.text)) return undefined;

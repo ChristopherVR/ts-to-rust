@@ -479,3 +479,167 @@ export async function streams(): Promise<string> {
 }
 `));
 });
+
+// response.body in a program that constructs streams is a byte stream of the streams runtime,
+// made as undici makes it. Chunk boundaries follow the network in Node.js, so these check the
+// bytes, not the chunks (but for bodies small enough to arrive in one).
+test('response.body beside constructed streams reads, locks, clones and cancels as undici does', async t => {
+  const base = await fixture(t);
+  await matchesNode(t, program(base, `
+export async function basic(): Promise<string> {
+  const out: string[] = [];
+  const response = await fetch(BASE + '/bytes');
+  const body = response.body!;
+  out.push(String(body === response.body), String(body.locked), String(response.bodyUsed));
+  const reader = body.getReader();
+  out.push(String(body.locked), String(response.bodyUsed));
+  const first = reader.read();
+  out.push(String(response.bodyUsed));
+  const r1 = await first;
+  out.push(String(r1.done), String(r1.value?.join(',')));
+  const last = await reader.read();
+  out.push(String(last.done), String(last.value === undefined));
+  try { await response.text(); } catch (e) { out.push(String(e)); }
+  try { response.clone(); } catch (e) { out.push(String(e)); }
+  const made = new ReadableStream<number>({ start(c) { c.enqueue(1); c.close(); } });
+  out.push(String(made.locked));
+  return out.join(' | ');
+}
+async function collect(stream: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<number[]> {
+  const reader = stream.getReader();
+  const sizes: number[] = [];
+  let total = 0;
+  let sum = 0;
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    total += result.value.byteLength;
+    for (const byte of result.value) sum += byte;
+  }
+  sizes.push(total, sum);
+  return sizes;
+}
+export async function piped(): Promise<string> {
+  const response = await fetch(BASE + '/gzip-file');
+  const text = response.body!.pipeThrough(new DecompressionStream('gzip'));
+  const reader = text.getReader();
+  let out = '';
+  const decoder = new TextDecoder();
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    out += decoder.decode(result.value, { stream: true });
+  }
+  return out.length + ' ' + out.slice(0, 18) + ' ' + String(response.bodyUsed) + ' ' + String(response.body!.locked);
+}
+export async function sink(): Promise<string> {
+  const response = await fetch(BASE + '/large');
+  let total = 0;
+  let writes = 0;
+  const log: string[] = [];
+  await response.body!.pipeTo(new WritableStream<Uint8Array<ArrayBuffer>>({
+    write(chunk) { total += chunk.byteLength; writes++; },
+    close() { log.push('close'); },
+  }));
+  log.push(String(total), String(writes > 0), String(response.bodyUsed));
+  return log.join(' ');
+}
+export async function large(): Promise<string> {
+  const response = await fetch(BASE + '/large');
+  return (await collect(response.body!)).join(' ');
+}
+export async function released(): Promise<string> {
+  const response = await fetch(BASE + '/text');
+  const reader = response.body!.getReader();
+  const before = String(response.body!.locked);
+  reader.releaseLock();
+  const text = await response.text();
+  let again = '';
+  try { response.body!.getReader(); } catch (e) { again = String(e); }
+  return before + ' ' + String(response.body!.locked) + ' ' + text + ' ' + String(response.bodyUsed) + ' ' + again;
+}
+export async function textFirst(): Promise<string> {
+  const response = await fetch(BASE + '/text');
+  const text = await response.text();
+  const body = response.body!;
+  let error = '';
+  try { await body.cancel(); } catch (e) { error = String(e); }
+  return text + ' ' + String(body.locked) + ' ' + String(response.bodyUsed) + ' ' + error;
+}
+export async function cloned(): Promise<string> {
+  const response = await fetch(BASE + '/text');
+  const before = response.body!;
+  const copy = response.clone();
+  const out = [String(before.locked), String(response.body === before), String(response.body!.locked)];
+  out.push(await response.text(), await copy.text(), String(response.bodyUsed), String(copy.bodyUsed));
+  let error = '';
+  try { await before.cancel(); } catch (e) { error = String(e); }
+  out.push(error);
+  return out.join(' | ');
+}
+export async function cancelled(): Promise<string> {
+  const response = await fetch(BASE + '/text');
+  const body = response.body!;
+  const log: string[] = [];
+  const done = body.cancel('stop').then(() => log.push('cancelled'));
+  log.push(String(response.bodyUsed));
+  await done;
+  let error = '';
+  try { await response.text(); } catch (e) { error = String(e); }
+  const reader = body.getReader();
+  const result = await reader.read();
+  log.push(error, String(result.done));
+  return log.join(' ');
+}
+export async function order(): Promise<string> {
+  const response = await fetch(BASE + '/bytes');
+  const reader = response.body!.getReader();
+  const log: string[] = [];
+  reader.closed.then(() => log.push('closed'));
+  const first = reader.read().then(result => { log.push('first ' + String(result.done)); });
+  const second = reader.read().then(result => { log.push('second ' + String(result.done)); });
+  const third = reader.read().then(result => { log.push('third ' + String(result.done)); });
+  await Promise.all([first, second, third]);
+  await reader.closed;
+  return log.join(', ');
+}
+export async function iterated(): Promise<string> {
+  const response = await fetch(BASE + '/bytes');
+  let count = 0;
+  for await (const chunk of response.body!) count += chunk.byteLength;
+  return String(count) + ' ' + String(response.bodyUsed);
+}
+export async function made(): Promise<string> {
+  const response = new Response('made here');
+  const stream = response.body!.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, number>({
+    transform(chunk, controller) { controller.enqueue(chunk.byteLength); },
+  }));
+  const reader = stream.getReader();
+  const sizes: number[] = [];
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    sizes.push(result.value);
+  }
+  return sizes.join(',') + ' ' + String(Response.error().body === null);
+}
+`));
+});
+
+test('response.body read in a module apart from the streams it is piped into', async t => {
+  const base = await fixture(t);
+  await matchesNode(t, program(base, `import { lengths } from './lengths';
+export async function sizes(): Promise<string> {
+  const response = await fetch(BASE + '/large');
+  const total = await lengths(response.body!);
+  return String(total) + ' ' + String(response.bodyUsed) + ' ' + String((await fetch(BASE + '/text')).bodyUsed);
+}
+`), undefined, {
+    'lengths.ts': `export async function lengths(stream: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<number> {
+  let total = 0;
+  await stream.pipeTo(new WritableStream<Uint8Array<ArrayBuffer>>({ write(chunk) { total += chunk.byteLength; } }));
+  return total;
+}
+`,
+  });
+});
