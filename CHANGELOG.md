@@ -19,6 +19,13 @@ release workflow uses it as the GitHub release notes.
   union than its record's open symbol index. In interop mode, reading a property of a caught package
   object that has a custom prototype, accessors or symbol keys gives its value in JavaScript
   (getters run) rather than `undefined`, and so do writes, key lists and `JSON.stringify` of it.
+- More arrays with holes compile. An array can store `undefined` alongside its holes
+  (`Vec<Option<Option<T>>>`), and every read tells them apart as Node.js does. Functions can leave
+  holes in, change and return the arrays with holes their callers lend them, and `sort()` and
+  `reverse()` results can be kept by a local or iterated. A write that always goes past the end of
+  an array that cannot hold holes (`a[a.length + 1] = x` on a field) fails at conversion instead of
+  panicking, and holes in arrays of `null`-able elements, which read `null` as a hole, fail at
+  conversion.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`

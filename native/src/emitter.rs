@@ -12620,6 +12620,8 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::ArrayRange { .. }
             | Expr::ArrayCallback { .. }
             | Expr::ArraySort { .. }
+            // The value of an assignment is a copy of the assigned local.
+            | Expr::AssignValue { .. }
             | Expr::MapFromPairs { .. }
             | Expr::DictFromPairs { .. }
             | Expr::ArrayLiteral { .. }

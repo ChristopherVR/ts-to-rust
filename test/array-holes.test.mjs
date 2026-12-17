@@ -293,16 +293,214 @@ test('arrays with holes pass to and return from functions, and sort or reverse a
   await compareStrings(t, ACROSS, ['passed', 'sortedValues']);
 });
 
+// Arrays that store `undefined` alongside holes (`Vec<Option<Option<T>>>`): every read where
+// the two agree flattens both layers; `in`, the methods that skip holes, `includes` and
+// `indexOf`, `sort` and console output tell them apart.
+const BOTH = `
+export function reads(): string {
+  const a: (number | undefined)[] = [1, , undefined, 4];
+  a[6] = undefined;
+  a.push(undefined, 7);
+  const r: string[] = [];
+  r.push(String(a.length), String(a[1]), String(a[2]), String(a[3]), String(a.at(-1)), String(a.at(6)), String(a[5]));
+  r.push(String(1 in a), String(2 in a), String(5 in a), String(6 in a), String(Object.hasOwn(a, 2)));
+  return r.join(' ');
+}
+export function iterate(): string {
+  const a: (string | undefined)[] = ['a', , undefined, 'd'];
+  a[5] = undefined;
+  let s = '';
+  for (const x of a) s += String(x) + ',';
+  const keys: number[] = [];
+  for (const k of a.keys()) keys.push(k);
+  const ents: string[] = [];
+  for (const [i, v] of a.entries()) ents.push(i + '=' + v);
+  const vals: string[] = [];
+  for (const v of a.values()) vals.push(String(v));
+  const spread = [...a];
+  const from = Array.from(a);
+  return [s, keys.join(), ents.join(), vals.join(), String(spread.length), String(spread[1]), String(from[2])].join(' ');
+}
+export function finds(): string {
+  const a: (number | undefined)[] = [5, , undefined, 4, , 9];
+  return [String(a.find(x => x === undefined)), String(a.findIndex(x => x === undefined)),
+    String(a.find(x => (x ?? 0) > 4)),
+    String(a.includes(undefined)), String(a.indexOf(undefined)), String(a.lastIndexOf(undefined)), String(a.indexOf(4)), String(a.includes(9)), String(a.lastIndexOf(5, -2))].join(' ');
+}
+export function holesOnlySearch(): string {
+  const a = [1, , 3];
+  return [String(a.includes(undefined)), String(a.indexOf(undefined)), String(a.lastIndexOf(undefined))].join(' ');
+}
+export function texts(): string {
+  const a: (number | undefined)[] = [1, , undefined, 4];
+  a.length = 6;
+  const s = a.slice(1, 5);
+  return [a.join('-'), JSON.stringify(a), s.join('|'), String(s.length)].join(' ');
+}
+export function skipping(): string {
+  const a: (number | undefined)[] = [1, , undefined, 4];
+  let visits = 0;
+  a.forEach(() => { visits++; });
+  const m = a.map(x => x === undefined ? 'u' : 'd');
+  return [String(visits), m.join(), String(m.length), String(1 in m), String(2 in m),
+    String(a.filter(x => x === undefined).length), String(a.some(x => x === undefined)), String(a.every(x => x !== undefined)),
+    String(a.reduce((acc: number, x) => acc + (x ?? 100), 0)), a.flatMap(x => [x ?? 0]).join()].join(' ');
+}
+export function removes(): string {
+  const a: (number | undefined)[] = [undefined, , 3, undefined];
+  a.length = 6;
+  a.push(undefined);
+  const r: string[] = [];
+  r.push(String(a.pop()), String(a.length), String(a.pop()), String(a.length), String(a.pop()), String(a.length), String(a.pop()));
+  r.push(String(a.shift()), String(a.length), String(a.shift()), String(0 in a), String(a.shift()), JSON.stringify(a));
+  const b = [1, , 3];
+  r.push(String(b.shift()), String(b.shift()), String(0 in b), String(b.shift()), String(b.shift()), String(b.length));
+  return r.join(' ');
+}
+export function sorts(): string {
+  const a: (string | undefined)[] = ['b', , undefined, 'a', , undefined, 'c'];
+  a.sort();
+  const b: (number | undefined)[] = [3, undefined, , 1, 2];
+  b.sort((x, y) => x! - y!);
+  const c: (number | undefined)[] = [3, undefined, , 1];
+  const j = c.sort().join('/');
+  return [JSON.stringify(a), String(a.length), String(4 in a), String(5 in a), String(a[4]), JSON.stringify(b), String(3 in b), String(4 in b), j, String(2 in c), String(3 in c)].join(' ');
+}
+export function compound(): string {
+  const a: (number | undefined)[] = [1, , undefined];
+  a[0]! += 1;
+  a[1]! += 1;
+  a[2]! += 1;
+  a[4]! += 1;
+  return [a.join(), String(3 in a)].join(' ');
+}
+export function mapped(): string {
+  const a = [1, , 3, 4];
+  const m = a.map(x => x! > 2 ? undefined : x);
+  return [String(m.length), JSON.stringify(m), String(1 in m), String(2 in m), m.join('-'), String(m.indexOf(undefined)), String(m.includes(undefined))].join(' ');
+}
+`;
+
+test('arrays that store undefined alongside holes read each path as Node does', async t => {
+  await compareStrings(t, BOTH, ['reads', 'iterate', 'finds', 'holesOnlySearch', 'texts', 'skipping', 'removes', 'sorts', 'compound', 'mapped']);
+});
+
+const BOTH_ACROSS = `
+function show(a: (number | undefined)[]): string {
+  const parts: string[] = [];
+  a.forEach((x, i) => { parts.push(i + ':' + x); });
+  return [String(a.length), a.join(), parts.join(' '), String(1 in a), String(2 in a), JSON.stringify(a), String(a.indexOf(undefined)), String(a.includes(undefined)), String(a[2])].join('|');
+}
+function make(n: number): (number | undefined)[] {
+  const a: (number | undefined)[] = new Array(n);
+  a[1] = undefined;
+  a[2] = 3;
+  return a;
+}
+function single(): (number | undefined)[] {
+  const a = [1, , 3];
+  return a;
+}
+function pick(n: number): (number | undefined)[] { return n > 2 ? make(n) : single(); }
+export function passed(): string {
+  const a: (number | undefined)[] = [1, , undefined];
+  const b = make(4);
+  b.push(undefined);
+  const c = pick(1);
+  const d = pick(5);
+  return [show(a), show(b), show([5, undefined]), show(c), show(d), show(make(3)), show(single())].join(' ; ');
+}
+`;
+
+test('arrays that store undefined alongside holes pass to and return from functions', async t => {
+  await compareStrings(t, BOTH_ACROSS, ['passed']);
+});
+
+// `sort` and `reverse` of an array with holes as values kept by a local (the array used no
+// more), iterated by a loop that leaves the array alone, spread or given to `Array.from`.
+const SORTED = `
+export function kept(): string {
+  const a = [5, , 1, , 3];
+  const b = a.sort();
+  b.push(9);
+  const c: (string | undefined)[] = ['b', , undefined, 'a'];
+  const d = c.reverse();
+  return [b.join(), String(b.length), String(4 in b), String(3 in b), JSON.stringify(d), String(1 in d), String(2 in d), String(d.indexOf(undefined))].join(' ');
+}
+export function iterated(): string {
+  const a = [5, , 1, , 3];
+  let s = '';
+  for (const x of a.reverse()) s += String(x) + ',';
+  for (const x of a.sort((p, q) => q! - p!)) s += String(x) + ';';
+  const c: (number | undefined)[] = [2, undefined, , 1];
+  for (const x of c.sort()) s += String(x) + '/';
+  const spread = [...c.reverse()];
+  const from = Array.from(a.sort());
+  return [s, a.join(), String(1 in a), c.join(), String(spread.length), String(spread[0]), from.join()].join(' ');
+}
+`;
+
+test('sort and reverse of an array with holes kept or iterated as values', async t => {
+  await compareStrings(t, SORTED, ['kept', 'iterated']);
+});
+
+// Parameters that leave holes in the arrays their callers lend, or change or return arrays with
+// holes they are given: the callers' locals hold holes too.
+const CHANGED = `
+function grow(a: number[], n: number): void {
+  a[a.length + n] = n;
+  a.length += 1;
+}
+function clear(a: number[], i: number): void { delete a[i]; }
+function bump(xs: number[]): void { xs[0] = (xs[0] ?? 0) + 1; xs.push(7); }
+function relay(a: number[]): void { grow(a, 1); }
+export function changed(): string {
+  const a = [1, 2, 3];
+  grow(a, 2);
+  clear(a, 0);
+  relay(a);
+  const b: number[] = [];
+  bump(b);
+  const c: number[] = new Array(3);
+  c[2] = 3;
+  bump(c);
+  return [a.join(), String(a.length), String(0 in a), String(4 in a), JSON.stringify(a), b.join(), c.join(), String(1 in c), String(c.length)].join(' ');
+}
+function same(a: number[]): number[] { return a; }
+function either(a: number[], b: number[], first: boolean): number[] { return first ? a : b; }
+export function returned(): string {
+  const a: number[] = [1];
+  a[2] = 3;
+  const b = same(a);
+  b.push(4);
+  const c = same([7, 8]);
+  const d: number[] = new Array(2);
+  d[1] = 5;
+  const d2: number[] = [];
+  d2.length = 1;
+  const e = either(d, d2, true);
+  return [b.join(), String(1 in b), String(b.length), c.join(), e.join(), String(0 in e)].join(' ');
+}
+`;
+
+test('functions change, leave holes in and return the arrays with holes they are given', async t => {
+  await compareStrings(t, CHANGED, ['changed', 'returned']);
+});
+
 test('arrays with holes outside the exact forms fail at conversion', async t => {
   const holey = 'const a: number[] = []; a[a.length + 1] = 2;';
   await rejects(t, [
     ['passed to an entry-point function', `export function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} return f(a); }`,
       /an array that may have holes \(a write past the end\) cannot be passed here: an entry-point function cannot take or return an array with holes/u],
     ['returned by an entry-point function', `export function g(): number[] { ${holey} return a; }`, /cannot be returned here: an entry-point function/u],
-    ['changed by the function it is passed to', `function f(x: number[]): void { x[0] = 1; }\nexport function g(): string { ${holey} f(a); return a.join(); }`,
-      /\(a parameter given an array with holes\) cannot be changed by a function it is passed to/u],
-    ['returned by the function it is passed to', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} return f(a).join(); }`,
-      /cannot be returned by the function it was passed to/u],
+    ['returned by the function it is passed to and read directly', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} return f(a).join(); }`,
+      /the result of f may have holes: it can only initialize/u],
+    ['returned by the function it is passed to while still used', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} const b = f(a); return b.join() + a.length; }`,
+      /f returns its parameter x, which may hold holes, as a copy: pass a new array or a local of the calling function used no more/u],
+    ['returned by a function that changes it', `function f(x: number[]): number[] { x[0] = 1; return x; }\nexport function g(): string { ${holey} const b = f(a); return b.join(); }`,
+      /cannot be returned by a function that changes it/u],
+    ['sorted by the function it is passed to', `function f(x: number[]): void { x.sort(); }\nexport function g(): string { ${holey} f(a); return a.join(); }`,
+      /cannot use sort in a function it is passed to/u],
     ['passed to a function used as a value', `function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} const h = f; return f(a) + h([1]); }`,
       /f takes or returns an array that may have holes, so it must be called directly/u],
     ['passed to a generic function', `function f<T>(x: T[]): number { return x.length; }\nexport function g(): string { ${holey} return String(f(a)); }`,
@@ -315,12 +513,32 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
       /the result of f may have holes: it can only initialize/u],
     ['compound exponentiation', `export function g(): string { ${holey} a[1]! **= 2; return a.join(); }`, /other than \*\*=/u],
     ['element increment as a value', `export function g(): string { ${holey} const x = a[1]!++; return a.join() + x; }`, /element increments only as statements/u],
-    ['stored undefined', 'export function g(): string { const a = [1, , 2]; a.push(undefined); return a.join(); }', /cannot store undefined/u],
+    ['stored null', 'export function g(): string { const a: (number | null)[] = [1, null]; a[3] = 2; return a.join(); }', /needs an array of defined elements/u],
+    ['find taking an array that stores both', 'export function g(): string { const a = [1, , 2]; a.push(undefined); return String(a.find((x, i, all) => all.length > i)); }',
+      /find of an array that stores both holes and undefined cannot take the array as an argument/u],
     ['find over defined elements', `export function g(): string { ${holey} return String(a.find((x) => x > 1)); }`,
       /find visits the holes of an array as undefined/u],
-    ['sorted as a value kept', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); return b.join(); }', /can be sorted as a value only to read the result at once/u],
-    ['reversed as a value iterated', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (const x of a.reverse()) s += x; return s; }', /can be reversed as a value only to read the result at once/u],
+    ['sorted as a value kept while the array is still used', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); return b.join() + a.length; }', /can be sorted as a value only to read the result at once/u],
+    ['sorted as a value kept in a loop', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (let i = 0; i < 2; i++) { const b = a.sort(); s += b.join(); } return s; }', /can be sorted as a value only/u],
+    ['reversed as a value iterated by a loop that uses it', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (const x of a.reverse()) s += String(x) + a.length; return s; }', /can be reversed as a value only to read the result at once/u],
     ['assigned again', 'export function g(): string { let a = [3, , 1]; a = [1]; return a.join(); }', /cannot be assigned again/u],
     ['spread into a dense array', `export function g(): string { ${holey} const b: number[] = [...a]; return b.join(); }`, /unsupported/u],
+  ]);
+});
+
+// A write that always goes past the end of an array that cannot hold holes fails at conversion
+// (it would otherwise panic where JavaScript leaves holes).
+test('writes past the end of arrays that cannot hold holes fail at conversion', async t => {
+  const message = /a write past the end of an array would leave holes, and this array cannot hold them/u;
+  await rejects(t, [
+    ['a parameter given module data', 'const M = [1];\nfunction f(a: number[]): void { a[a.length + 2] = 1; }\nexport function g(): string { f(M); return M.join(); }',
+      /f may leave holes in the array it changes \(its parameter a\), so it needs a const or let local that can hold them/u],
+    ['a parameter of a function used as a value', 'function f(a: number[]): void { a[a.length + 2] = 1; }\nexport function g(): string { const h = f; const a = [1]; h(a); return a.join(); }',
+      /f takes or returns an array that may have holes, so it must be called directly/u],
+    ['a field', 'class K { xs: number[] = []; grow(): void { this.xs[this.xs.length + 1] = 2; } }\nexport function g(): string { const k = new K(); k.grow(); return k.xs.join(); }', message],
+    ['module data', 'const M: number[] = [];\nexport function g(): string { M[M.length + 1] = 1; return M.join(); }', message],
+    ['a length increment of a parameter given a field', 'class K { xs: string[] = []; }\nfunction f(a: string[]): void { a.length++; }\nexport function g(): string { const k = new K(); f(k.xs); return k.xs.join(); }',
+      /f may leave holes in the array it changes/u],
+    ['a length growth of a call result', 'function h(): number[] { return [1]; }\nexport function g(): string { const a = h(); a.length += 2; return a.join(); }', message],
   ]);
 });
