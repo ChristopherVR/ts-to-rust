@@ -2,7 +2,10 @@
 // Node.js's bundled zlib, Chromium's fork): the compressed bytes must be Node.js's for every level,
 // strategy, window and memory level, through the synchronous functions, the callback forms (whose
 // callbacks must run when Node.js runs them) and CompressionStream (whose chunks must be Node.js's).
-// Brotli compression and zlib's stream classes still fail at conversion.
+// Brotli compression (a port of the encoder of Node.js's bundled Brotli) must give Node.js's bytes
+// for every quality and parameter, through brotliCompressSync, brotliCompress and
+// CompressionStream('brotli'); scripts/brotli-compare.mjs checks far more inputs than these.
+// zlib's stream classes and Zstandard compression still fail at conversion.
 import { test } from 'node:test';
 import { matchesNode } from './support/host.mjs';
 import { rejects } from './support/compare.mjs';
@@ -220,10 +223,195 @@ export async function piped(): Promise<string> {
 `);
 });
 
+// Brotli parameter sets, each written as a literal in the program: every quality (each picks its
+// own hasher and block splitter), windows small enough for the other hashers, size hints that
+// pick the large-input hashers, the modes, block sizes, literal context modeling off, distance
+// parameters, values Node.js clamps or skips, and keys written as strings.
+const BROTLI_PARAMS = [
+  '', '{ params: {} }', ...Array.from({ length: 12 }, (_, quality) => `{ params: { [constants.BROTLI_PARAM_QUALITY]: ${quality} } }`),
+  '{ params: { [constants.BROTLI_PARAM_QUALITY]: 5, [constants.BROTLI_PARAM_LGWIN]: 10 } }',
+  '{ params: { [constants.BROTLI_PARAM_QUALITY]: 9, [constants.BROTLI_PARAM_LGWIN]: 16 } }',
+  '{ params: { [constants.BROTLI_PARAM_QUALITY]: 6, [constants.BROTLI_PARAM_SIZE_HINT]: 2000000 } }',
+  '{ params: { [constants.BROTLI_PARAM_QUALITY]: 4, [constants.BROTLI_PARAM_SIZE_HINT]: 1048576 } }',
+  '{ params: { [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_TEXT, [constants.BROTLI_PARAM_QUALITY]: 7 } }',
+  '{ params: { [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_FONT, [constants.BROTLI_PARAM_QUALITY]: 10 } }',
+  '{ params: { 1: 8, 3: 16, 4: true } }',
+  '{ params: { 1: 8, 7: 2, 8: 24 } }',
+  "{ params: { '1': 3, 2: -1, 5: 0 } }",
+  '{ params: { 1: 2, 2: 30, 3: 99 } }',
+  '{ params: { 1: 1, 2: 12 } }',
+  '{ params: { 1: 99, 7: 3, 8: 4 } }',
+  '{ params: { 1: 4.7, 4: false, 6: 0 } }',
+];
+
+test('node:zlib synchronous Brotli compression matches Node.js byte for byte', async t => {
+  const calls = BROTLI_PARAMS.map((options, index) => `    case ${index}: return brotliCompressSync(data${options ? `, ${options}` : ''});`);
+  await matchesNode(t, `
+import { brotliCompressSync, constants, crc32 } from 'node:zlib';
+${INPUTS}
+function compress(index: number, data: Buffer): Buffer {
+  switch (index) {
+${calls.join('\n')}
+    default: return data;
+  }
+}
+
+export function compressions(): string {
+  const out: string[] = [];
+  for (let option = 0; option < ${BROTLI_PARAMS.length}; option++) {
+    for (let kind = 0; kind < 3; kind++) {
+      for (const size of SIZES) {
+        const result = compress(option, input(kind, size));
+        out.push(result.length + ':' + crc32(result));
+      }
+    }
+  }
+  return out.join(' ');
+}
+
+export function small(): string {
+  return [brotliCompressSync('hello hello hello').toString('base64'), brotliCompressSync('').toString('hex'), String(brotliCompressSync('x').length),
+    brotliCompressSync(new Uint8Array([1, 2, 3]), { params: { [constants.BROTLI_PARAM_QUALITY]: 0 } }).toString('hex'),
+    brotliCompressSync(Buffer.alloc(5), { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } }).toString('hex')].join(' ');
+}
+`);
+});
+
+test('node:zlib Brotli compression callbacks give Node.js bytes when Node.js runs them', async t => {
+  await matchesNode(t, `
+import { brotliCompress, constants, crc32 } from 'node:zlib';
+${INPUTS}
+class Log {
+  text = '';
+  put(entry: string): void { this.text += entry + ' '; }
+}
+
+export async function order(): Promise<string> {
+  await Promise.resolve();
+  const log = new Log();
+  setImmediate(() => log.put('immediate'));
+  brotliCompress(Buffer.from('hello hello hello'), { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } }, (error, result) => {
+    if (error) throw error;
+    log.put('brotli:' + result.toString('base64'));
+    process.nextTick(() => log.put('tick-in'));
+    Promise.resolve().then(() => log.put('micro-in'));
+    brotliCompress('nested', { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } }, (error, result) => {
+      if (error) throw error;
+      log.put('nested:' + result.toString('hex'));
+    });
+  });
+  brotliCompress(input(0, 300000), { params: { [constants.BROTLI_PARAM_QUALITY]: 2 } }, (error, result) => {
+    if (error === null) log.put('random:' + result.length + ':' + crc32(result));
+  });
+  Promise.resolve().then(() => log.put('micro'));
+  process.nextTick(() => log.put('tick'));
+  log.put('sync');
+  await new Promise<void>(resolve => setTimeout(resolve, 200));
+  return log.text;
+}
+
+export async function bytes(): Promise<string> {
+  const out: string[] = [];
+  for (let kind = 0; kind < 3; kind++) {
+    for (const size of SIZES) {
+      const data = input(kind, size);
+      for (let variant = 0; variant < 3; variant++) {
+        const result = await new Promise<Buffer>((resolve, reject) => {
+          if (variant === 0) brotliCompress(data, (error, result) => { if (error) reject(error); else resolve(result); });
+          else if (variant === 1) brotliCompress(data, { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } }, (error, result) => { if (error) reject(error); else resolve(result); });
+          else brotliCompress(data, { params: { 1: 0, 2: 18 } }, (error, result) => { if (error) reject(error); else resolve(result); });
+        });
+        out.push(result.length + ':' + crc32(result));
+      }
+    }
+  }
+  return out.join(' ');
+}
+`);
+});
+
+test("CompressionStream('brotli') gives Node.js chunks", async t => {
+  await matchesNode(t, `
+import { crc32 } from 'node:zlib';
+${INPUTS}
+async function drain(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader();
+  const sizes: string[] = [];
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    const value = result.value;
+    sizes.push(value.length + ':' + crc32(value));
+  }
+  return sizes.join(',');
+}
+
+function bytes(kind: number, size: number): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(input(kind, size));
+}
+
+async function compressed(chunks: Uint8Array<ArrayBuffer>[], wait: boolean): Promise<string> {
+  // @ts-ignore The DOM library's CompressionFormat leaves out 'brotli', which Node.js accepts.
+  const stream = new CompressionStream('brotli');
+  const writer = stream.writable.getWriter();
+  const reading = drain(stream.readable);
+  for (const chunk of chunks) {
+    if (wait) await writer.write(chunk.slice());
+    else writer.write(chunk.slice()).catch(() => {});
+  }
+  if (wait) await writer.close();
+  else writer.close().catch(() => {});
+  return await reading;
+}
+
+export async function streams(): Promise<string> {
+  const out: string[] = [];
+  for (let kind = 0; kind < 3; kind++) {
+    out.push(await compressed([bytes(kind, 5)], true));
+    out.push(await compressed([bytes(kind, 1000), bytes(kind, 70000), bytes(kind, 3)], true));
+    out.push(await compressed([bytes(kind, 1000), bytes(kind, 20000), bytes(kind, 3)], false));
+    out.push(await compressed([bytes(kind, 140000)], kind === 1));
+    out.push(await compressed([], true));
+  }
+  return out.join(' | ');
+}
+
+export async function piped(): Promise<string> {
+  const source = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('hello '.repeat(1000)));
+      controller.enqueue(new TextEncoder().encode('world'));
+      controller.close();
+    },
+  });
+  // @ts-ignore The DOM library's CompressionFormat leaves out 'brotli', which Node.js accepts.
+  const reader = source.pipeThrough(new CompressionStream('brotli')).pipeThrough(new DecompressionStream('deflate')).getReader();
+  try {
+    await reader.read();
+    return 'read';
+  } catch (error) {
+    return error instanceof Error ? error.name + ':' + error.message : 'other';
+  }
+}
+`);
+});
+
 test('compression forms that are not supported fail at conversion', async t => {
   await rejects(t, [
-    ['brotli compression', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x').length; }",
-      /brotliCompressSync/u],
+    ['a Brotli stream class', "import { createBrotliCompress } from 'node:zlib'; export function f(): void { createBrotliCompress(); }",
+      /createBrotliCompress/u],
+    ['a Brotli quality known at run time', "import { brotliCompressSync, constants } from 'node:zlib'; export function f(quality: number): number { return brotliCompressSync('x', { params: { [constants.BROTLI_PARAM_QUALITY]: quality } }).length; }",
+      /Brotli parameter's value must be a number or boolean literal/u],
+    ['a Brotli parameter Node.js does not know', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { params: { 9: 1 } }).length; }",
+      /9 is not a valid Brotli parameter/u],
+    ['a Brotli parameter given twice', "import { brotliCompressSync, constants } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { params: { [constants.BROTLI_PARAM_QUALITY]: 1, 1: 2 } }).length; }",
+      /given twice/u],
+    ['a large Brotli window', "import { brotliCompressSync, constants } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: true } }).length; }",
+      /BROTLI_PARAM_LARGE_WINDOW is unsupported/u],
+    ['literal context modeling out of range', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { params: { 4: 2 } }).length; }",
+      /must be 0 or 1/u],
+    ['a Brotli option other than params', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { chunkSize: 1024 } as {}).length; }",
+      /supports the params option/u],
     ['a level out of range', "import { deflateSync } from 'node:zlib'; export function f(): number { return deflateSync('x', { level: 10 }).length; }",
       /level option of deflateSync must be an integer from -1 to 9/u],
     ['a gzip window of 8 bits', "import { gzipSync } from 'node:zlib'; export function f(): number { return gzipSync('x', { windowBits: 8 }).length; }",
@@ -234,7 +422,9 @@ test('compression forms that are not supported fail at conversion', async t => {
       /object literal|supports the options/u],
     ['a zlib stream', "import { createDeflate } from 'node:zlib'; export function f(): void { createDeflate(); }",
       /createDeflate/u],
-    ['Brotli CompressionStream', "export function f(): void { new CompressionStream('brotli'); }",
-      /CompressionStream takes a format|TS2345/u],
+    ['Brotli DecompressionStream', "export function f(): void {\n  // @ts-ignore Node.js's format\n  new DecompressionStream('brotli');\n}",
+      /DecompressionStream takes a format/u],
+    ['a Brotli CompressionStream format known at run time', "export function f(format: 'gzip' | 'brotli'): void {\n  // @ts-ignore Node.js's format\n  new CompressionStream(format);\n}",
+      /CompressionStream takes a format/u],
   ]);
 });

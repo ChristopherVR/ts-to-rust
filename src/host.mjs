@@ -168,6 +168,14 @@ const ZLIB_CONSTANTS = { Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSIO
   Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0, Z_MIN_WINDOWBITS: 8,
   Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15, Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
   Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1 };
+// node:zlib's Brotli encoder `constants` a parameter's key or value may name.
+const BROTLI_CONSTANTS = { BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2,
+  BROTLI_OPERATION_EMIT_METADATA: 3, BROTLI_PARAM_MODE: 0, BROTLI_MODE_GENERIC: 0, BROTLI_MODE_TEXT: 1, BROTLI_MODE_FONT: 2,
+  BROTLI_DEFAULT_MODE: 0, BROTLI_PARAM_QUALITY: 1, BROTLI_MIN_QUALITY: 0, BROTLI_MAX_QUALITY: 11, BROTLI_DEFAULT_QUALITY: 11,
+  BROTLI_PARAM_LGWIN: 2, BROTLI_MIN_WINDOW_BITS: 10, BROTLI_MAX_WINDOW_BITS: 24, BROTLI_LARGE_MAX_WINDOW_BITS: 30,
+  BROTLI_DEFAULT_WINDOW: 22, BROTLI_PARAM_LGBLOCK: 3, BROTLI_MIN_INPUT_BLOCK_BITS: 16, BROTLI_MAX_INPUT_BLOCK_BITS: 24,
+  BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: 4, BROTLI_PARAM_SIZE_HINT: 5, BROTLI_PARAM_LARGE_WINDOW: 6,
+  BROTLI_PARAM_NPOSTFIX: 7, BROTLI_PARAM_NDIRECT: 8 };
 // The digests of node:crypto, by the index the runtime (native/src/host/node_crypto.rs) takes,
 // and the names OpenSSL (so Node.js) knows each by, matched without regard to case.
 const NODE_DIGESTS = [
@@ -1404,6 +1412,11 @@ export function createHost(ctx) {
     ['__tsrDeflaterFinish', ['zlib.deflaterFinish', ['f64'], 'f64']],
     ['__tsrDeflaterChunk', ['zlib.deflaterChunk', ['f64'], 'typed<u8>']],
     ['__tsrDeflaterClose', ['zlib.deflaterClose', ['f64'], 'void']],
+    ['__tsrBrotliEncoderOpen', ['zlib.brotliEncoderOpen', ['f64'], 'f64']],
+    ['__tsrBrotliEncoderWrite', ['zlib.brotliEncoderWrite', ['f64', 'bytes'], 'f64']],
+    ['__tsrBrotliEncoderFinish', ['zlib.brotliEncoderFinish', ['f64'], 'f64']],
+    ['__tsrBrotliEncoderChunk', ['zlib.brotliEncoderChunk', ['f64'], 'typed<u8>']],
+    ['__tsrBrotliEncoderClose', ['zlib.brotliEncoderClose', ['f64'], 'void']],
   ]);
   function inflaterCall(node, locals) {
     if (!ts.isIdentifier(node.expression) || !INFLATER_OPS.has(node.expression.text)) return undefined;
@@ -1459,11 +1472,25 @@ export function createHost(ctx) {
       const callback = zlibCallback(args.at(-1), locals, name);
       return host('zlib.compressCallback' + (callback.optional ? 'Optional' : ''), [options, input, callback.ir], 'void');
     }
-    if (/^(brotliCompress|zstdCompress)(Sync)?$|^create(BrotliCompress|ZstdCompress)$/u.test(name)) {
-      fail(node, `${name} of node:zlib is not supported: Node.js compresses with its bundled C library, and no Rust port produces its bytes (the brotli crate 8.0.4 matched Node.js's Brotli 1.2.0 on 110 of 200 inputs)`);
+    if (name === 'brotliCompressSync') {
+      if (args.length !== 1 && args.length !== 2) fail(node, 'brotliCompressSync takes the data and optional options');
+      const [options, sizeHint] = brotliOptions(args[1], name);
+      return host('zlib.brotliCompress', [bits(options), bits(sizeHint), data(args[0])], 'host<buffer>');
     }
-    if (/^create(Deflate|DeflateRaw|Gzip)$/u.test(name)) {
-      fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${name.slice(6, 7).toLowerCase() + name.slice(7)}Sync, its callback form or CompressionStream`);
+    if (name === 'brotliCompress') {
+      if (args.length !== 2 && args.length !== 3) fail(node, 'brotliCompress takes the data, optional options and a callback');
+      const [options, sizeHint] = brotliOptions(args.length === 3 ? args[1] : undefined, name);
+      const input = data(args[0]);
+      const callback = zlibCallback(args.at(-1), locals, name);
+      return host('zlib.brotliCompressCallback' + (callback.optional ? 'Optional' : ''), [bits(options), bits(sizeHint), input, callback.ir], 'void');
+    }
+    if (/^zstdCompress(Sync)?$|^createZstdCompress$/u.test(name)) {
+      fail(node, `${name} of node:zlib is not supported: Node.js compresses with its bundled zstd 1.5.7, which no Rust port reproduces`);
+    }
+    if (/^create(Deflate|DeflateRaw|Gzip|BrotliCompress)$/u.test(name)) {
+      const sync = name === 'createBrotliCompress' ? 'brotliCompress' : name.slice(6, 7).toLowerCase() + name.slice(7);
+      const stream = name === 'createBrotliCompress' ? "CompressionStream('brotli')" : 'CompressionStream';
+      fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${sync}Sync, its callback form or ${stream}`);
     }
     fail(node, `${name} of node:zlib is not supported by the host layer`);
   }
@@ -1500,20 +1527,97 @@ export function createHost(ctx) {
     const windowBits = mode === 1 && values.windowBits === 8 ? 9 : values.windowBits;
     return mode | level << 2 | windowBits << 6 | values.memLevel << 10 | values.strategy << 14;
   }
-  function zlibOptionValue(expr) {
+  function zlibOptionValue(expr, constants = ZLIB_CONSTANTS) {
     const bare = strip(expr);
     if (ts.isNumericLiteral(bare)) return Number(bare.text);
     if (ts.isPrefixUnaryExpression(bare) && bare.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(bare.operand)) {
       return -Number(bare.operand.text);
     }
-    if (ts.isPropertyAccessExpression(bare) && Object.hasOwn(ZLIB_CONSTANTS, bare.name.text)) {
+    if (ts.isPropertyAccessExpression(bare) && Object.hasOwn(constants, bare.name.text)) {
       const owner = bare.expression;
       const isConstants = ts.isPropertyAccessExpression(owner) ? owner.name.text === 'constants'
         : ts.isIdentifier(owner) && owner.text === 'constants';
       const declaration = checker.getSymbolAtLocation(bare)?.declarations?.[0];
       if (isConstants && declaration && /[\\/]@types[\\/]node[\\/]|[\\/]host-node\.d\.ts$/u.test(declaration.getSourceFile().fileName)) {
-        return ZLIB_CONSTANTS[bare.name.text];
+        return constants[bare.name.text];
       }
+    }
+    return undefined;
+  }
+
+  // The options of a Brotli compression (`{ params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }`):
+  // an object literal of `params`, an object literal whose keys are parameter numbers (number or
+  // string literals, or node:zlib's `constants`) and whose values are number or boolean literals
+  // or constants. Node.js stores each value as a uint32 (skipping 0xFFFFFFFF) and the encoder
+  // clamps the quality, window and block size and ignores distance parameters it cannot use; the
+  // values it ends up with are packed for the runtime (native/src/host/zlib.rs), with the size
+  // hint apart.
+  function brotliOptions(arg, name) {
+    const raw = new Map();
+    if (arg) {
+      const bare = strip(arg);
+      if (!ts.isObjectLiteralExpression(bare)) fail(arg, `the options of ${name} must be an object literal of params`);
+      for (const prop of bare.properties) {
+        const key = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : undefined;
+        if (!ts.isPropertyAssignment(prop) || key !== 'params') {
+          fail(prop, `${name} supports the params option (chunkSize, flush and the other options change how Node.js runs the stream)`);
+        }
+        const params = strip(prop.initializer);
+        if (!ts.isObjectLiteralExpression(params)) fail(prop.initializer, `the params of ${name} must be an object literal`);
+        for (const param of params.properties) {
+          if (!ts.isPropertyAssignment(param)) fail(param, `the params of ${name} must be properties whose values are written out`);
+          const text = brotliParamKey(param.name);
+          if (text === undefined) {
+            fail(param.name, `a Brotli parameter's key must be a number literal, a string literal or a node:zlib constant (constants.BROTLI_PARAM_QUALITY)`);
+          }
+          const key = +text;
+          if (!Number.isInteger(key) || key < 0 || key > 8) fail(param.name, `${text} is not a valid Brotli parameter (Node.js throws ERR_BROTLI_INVALID_PARAM)`);
+          if (raw.has(key)) fail(param.name, `Brotli parameter ${key} is given twice (Node.js throws ERR_BROTLI_INVALID_PARAM)`);
+          const init = strip(param.initializer);
+          const value = init.kind === ts.SyntaxKind.TrueKeyword ? 1 : init.kind === ts.SyntaxKind.FalseKeyword ? 0
+            : zlibOptionValue(init, { ...ZLIB_CONSTANTS, ...BROTLI_CONSTANTS });
+          if (value === undefined) {
+            fail(param.initializer, `a Brotli parameter's value must be a number or boolean literal or a node:zlib constant`);
+          }
+          raw.set(key, value >>> 0);
+        }
+      }
+    }
+    // Node.js skips a parameter of 0xFFFFFFFF (its mark for one not given).
+    const given = key => raw.has(key) && raw.get(key) !== 0xFFFFFFFF;
+    const value = (key, fallback) => given(key) ? raw.get(key) : fallback;
+    const clamp = (number, min, max) => Math.min(max, Math.max(min, number));
+    if (given(4) && raw.get(4) > 1) {
+      fail(arg, `the Brotli parameter BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING must be 0 or 1 (Node.js throws ERR_ZLIB_INITIALIZATION_FAILED)`);
+    }
+    if (given(6) && raw.get(6) !== 0) fail(arg, `the Brotli parameter BROTLI_PARAM_LARGE_WINDOW is unsupported (large windows are not ported)`);
+    // The encoder reads the quality, window and block size as ints.
+    const quality = clamp(value(1, 11) | 0, 0, 11);
+    const lgwin = clamp(value(2, 22) | 0, 10, 24);
+    const lgblockValue = value(3, 0) | 0;
+    const lgblock = lgblockValue === 0 ? 0 : clamp(lgblockValue, 16, 24);
+    // Only the font mode is told apart from the others.
+    const modeValue = value(0, 0);
+    const mode = modeValue <= 2 ? modeValue : 0;
+    // Distance parameters the encoder would not use are dropped, as it drops them.
+    let npostfix = value(7, 0);
+    let ndirect = value(8, 0);
+    if (npostfix > 3 || ndirect > 120 || (((ndirect >>> npostfix) & 15) << npostfix) !== ndirect) {
+      npostfix = 0;
+      ndirect = 0;
+    }
+    const options = quality | lgwin << 4 | lgblock << 9 | mode << 14 | value(4, 0) << 16 | npostfix << 17 | ndirect << 19;
+    return [options, value(5, 0)];
+  }
+  // The text of a Brotli parameter's key, as Node.js's `Object.keys` gives it.
+  function brotliParamKey(name) {
+    if (ts.isNumericLiteral(name)) return String(Number(name.text));
+    if (ts.isStringLiteral(name)) return name.text;
+    if (ts.isComputedPropertyName(name)) {
+      const value = zlibOptionValue(name.expression, { ...ZLIB_CONSTANTS, ...BROTLI_CONSTANTS });
+      if (value !== undefined) return String(value);
+      const bare = strip(name.expression);
+      if (ts.isStringLiteralLike(bare)) return bare.text;
     }
     return undefined;
   }

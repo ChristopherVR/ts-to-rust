@@ -20,8 +20,9 @@
 // other than new Uint8Arrays, sources of the standard library's types (`UnderlyingDefaultSource`,
 // which do not say which callbacks return promises), callbacks of object literals that use
 // `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
-// Maps and sync generators, transferring streams, `CompressionStream('brotli')`, and a program that also
-// reads fetch bodies as streams (`response.body` is the host's own stream).
+// Maps and sync generators, transferring streams, `DecompressionStream('brotli')`, a Brotli
+// `CompressionStream` whose format is not the literal, and a program that also reads fetch bodies
+// as streams (`response.body` is the host's own stream).
 import { readFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
@@ -231,8 +232,14 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   }
   const runtimeNames = new Set([...RUNTIME.matchAll(/^(?:class|interface|type|function) (__[Tt]sr\w+)/gmu)].map(match => match[1]));
   const exported = new Set();
+  let brotliStreams = false;
   for (const file of users) lowerFile(file);
   let runtime = RUNTIME.replace('__TsrReadableStreamDefaultController<Uint8Array>;', `__TsrReadableStreamDefaultController<${byteChunk}>;`);
+  // Without a Brotli CompressionStream, its encoder (which is large) is left out.
+  if (!brotliStreams) {
+    runtime = runtime.replace(/brotli \? __tsrBrotliEncoder\w+\([^()]*\) : /gu, '')
+      .replace(/if \(brotli\) __tsrBrotliEncoderClose\(deflater\);\n\s*else /u, '');
+  }
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
   const homeList = edits.get(home);
   homeList.push({ start: afterImports(home), end: afterImports(home), text: runtime + '\n', order: -1 });
@@ -640,10 +647,18 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       }
       if (name === 'DecompressionStream' || name === 'CompressionStream') {
         const [format] = args;
-        const message = `${name} takes a format that is 'gzip', 'deflate' or 'deflate-raw' (a literal, or a string of a union of them)`;
+        const message = name === 'CompressionStream'
+          ? "CompressionStream takes a format that is 'gzip', 'deflate', 'deflate-raw' (a literal, or a string of a union of them) or the literal 'brotli'"
+          : `${name} takes a format that is 'gzip', 'deflate' or 'deflate-raw' (a literal, or a string of a union of them); 'brotli' is unsupported`;
         if (!format || ts.isSpreadElement(format) || args.length > 1) fail(format ?? node, message);
         replace(node.expression, NAMES.get(name));
         if (ts.isStringLiteralLike(format)) {
+          if (name === 'CompressionStream' && format.text === 'brotli') {
+            // The Brotli encoder (format 3), which the runtime keeps only for programs that use it.
+            brotliStreams = true;
+            replace(format, '3');
+            return;
+          }
           if (!DECOMPRESSION_FORMATS.has(format.text)) fail(format, message);
           replace(format, String(DECOMPRESSION_FORMATS.get(format.text)));
           return;
