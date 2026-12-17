@@ -391,11 +391,23 @@ impl Emitter<'_> {
                 input,
                 fulfilled,
                 rejected,
+                view,
             } => {
                 let input_ty = self.expression_type(input, scope)?;
                 let (Some(value), Some(result)) = (input_ty.promised(), ty.promised()) else {
                     return invalid("then needs promises");
                 };
+                if *view {
+                    let (Some(map), None) = (fulfilled, rejected) else {
+                        return invalid("a promise view converts its value only");
+                    };
+                    let map = self.detached(map, scope, &[value], result)?;
+                    let promise = self.expression(input, scope)?.rust;
+                    return Ok(Rendered {
+                        ty: *ty,
+                        rust: format!("{ASYNC}::Promise::adopting({promise}, {map})"),
+                    });
+                }
                 // Callbacks returning promises: values are returned as `Promise::direct`.
                 let returns = [fulfilled, rejected]
                     .into_iter()

@@ -2090,6 +2090,10 @@ pub(crate) enum Expr {
         fulfilled: Option<Box<Expr>>,
         #[serde(default)]
         rejected: Option<Box<Expr>>,
+        /// `input` seen as a promise of `ty`, for a handler's returned promise: only
+        /// `fulfilled` (the conversion of its value), rendered as `Promise::adopting`.
+        #[serde(default)]
+        view: bool,
     },
     /// `promise.finally(callback)`.
     PromiseFinally {

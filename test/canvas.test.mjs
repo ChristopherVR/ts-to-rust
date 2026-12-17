@@ -26,14 +26,15 @@ globalThis.Path2D = napi.Path2D;
 globalThis.ImageData = napi.ImageData;
 `;
 
-const SHOW = names => `${BROWSER}const app = require('./bundle.cjs');
-(async () => {
-  for (const name of ${JSON.stringify(names)}) {
-    let line;
-    try { line = String(await app[name]()); } catch (error) { line = '<' + error.name + ': ' + error.message + '>'; }
-    console.log(name + ': ' + line);
-  }
-})();
+// An ES module, as support/host.mjs's SHOW_JS is.
+const SHOW = names => `import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+${BROWSER}const app = require('./bundle.cjs');
+for (const name of ${JSON.stringify(names)}) {
+  let line;
+  try { line = String(await app[name]()); } catch (error) { line = '<' + error.name + ': ' + error.message + '>'; }
+  console.log(name + ': ' + line);
+}
 `;
 
 const lines = text => new Map(text.replace(/\r\n/gu, '\n').trim().split('\n').map(line => {
@@ -81,8 +82,8 @@ async function matchesCanvas(t, source, browserOnly = {}) {
   await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true,
     platform: 'node', format: 'cjs', logLevel: 'silent' });
   const names = Object.keys(createRequire(join(space.root, 'entry.ts'))('./bundle.cjs'));
-  space.write('show.cjs', SHOW(names));
-  const node = lines(success(space.run(process.execPath, ['show.cjs'])));
+  space.write('show.mjs', SHOW(names));
+  const node = lines(success(space.run(process.execPath, ['show.mjs'])));
   success(space.compile());
   const rust = lines(success(runRust(space.read('generated.rs'), dependencies(space), names, space.root)));
   for (const name of names) {

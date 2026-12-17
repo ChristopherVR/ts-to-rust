@@ -144,12 +144,39 @@ const TIMERS = `
       }
     });
   };
+  // process.nextTick: the ticks run, all of them and those they queue, once the promise jobs run
+  // out (an ES module is evaluated in a promise job), and after each timer or immediate
+  // callback before its promise jobs, as Node's processTicksAndRejections runs them. A throwing
+  // tick is an uncaught exception: loading fails.
+  const ticks = [];
+  const runTicks = () => {
+    if (!ticks.length) return false;
+    while (ticks.length) {
+      const tick = ticks.shift();
+      try {
+        tick.callback(...tick.args);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    return true;
+  };
+  // Only nextTick: the rest of process is state of the machine the program runs on.
+  const nextTick = function nextTick(callback, ...args) {
+    if (typeof callback !== 'function') throw new TypeError('process.nextTick needs a function');
+    ticks.push({ callback, args });
+  };
+  globalThis.process = new Proxy(Object.freeze({ __proto__: null }), { get(target, key) {
+    if (key === 'nextTick') return nextTick;
+    throw new Error('process.' + String(key) + ' is state of the machine the program runs on, which compile-time evaluation cannot read');
+  } });
   const check = () => {
     if (failure) throw failure.error;
   };
   Object.defineProperty(globalThis, '__tsr_timers', { value: {
     fire() {
       check();
+      if (runTicks()) return true;
       pending.sort((a, b) => a.expiry - b.expiry || a.order - b.order);
       // The timers due in this timer phase run before its check phase.
       const due = timerPhase && pending[0]?.expiry === timerPhase.expiry;
@@ -160,6 +187,7 @@ const TIMERS = `
         task = ++tasks;
         checkPhase.tasks.add(task);
         item.callback(...item.args);
+        runTicks();
         return true;
       }
       checkPhase = undefined;
@@ -171,6 +199,7 @@ const TIMERS = `
       base = timer.expiry;
       if (!timer.repeat) {
         timer.callback(...timer.args);
+        runTicks();
         return true;
       }
       pending.cleared = timer;
@@ -180,11 +209,16 @@ const TIMERS = `
         pending.cleared = undefined;
       }
       if (!timer.stopped) schedule(timer.callback, timer.delay, timer.args, true, timer.handle);
+      runTicks();
       return true;
     },
     get pending() {
       check();
       return pending.length + immediates.length;
+    },
+    get ticks() {
+      check();
+      return ticks.length;
     },
   } });
 }
@@ -259,6 +293,9 @@ export function runModules(sources, links, entry, prelude = '', asyncFiles = [])
     while (!Object.hasOwn(state, 'error') && !state.done && vm.runInContext('__tsr_timers.fire()', context, { timeout: timeout() }));
     if (Object.hasOwn(state, 'error')) throw state.error;
     if (!state.done) throw new Error('top-level await waits for something other than promise jobs, timers and immediates (such as I/O, which compile-time evaluation cannot do: the program would see the files as they were when it was compiled)');
+    if (vm.runInContext('__tsr_timers.ticks', context)) {
+      throw new Error('a process.nextTick callback is still pending when the modules finish loading: Node runs it among the program\'s calls');
+    }
     if (vm.runInContext('__tsr_timers.pending', context)) {
       throw new Error('a timer is still pending when the modules finish loading: Node fires it among the program\'s calls');
     }

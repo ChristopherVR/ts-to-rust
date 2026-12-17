@@ -67,14 +67,17 @@ export function workspace(t, options = []) {
 
 // Each named export takes no arguments and returns (a promise of) a string, number or boolean;
 // a thrown error or rejection prints as `<name: message>`.
-const SHOW_JS = names => `const app = require('./bundle.cjs');
-(async () => {
-  for (const name of ${JSON.stringify(names)}) {
-    let line;
-    try { line = String(await app[name]()); } catch (error) { line = '<' + error.name + ': ' + error.message + '>'; }
-    console.log(name + ': ' + line);
-  }
-})();
+// The script is an ES module, as `entry.ts` is when Node.js runs it (docs/language/async.md#built-ins):
+// Node.js evaluates an ES module in a promise job, so the promise jobs the first call queues run
+// before its `process.nextTick` callbacks, as in the compiled program. (A CommonJS script would
+// run its ticks first.)
+export const SHOW_JS = names => `import { createRequire } from 'node:module';
+const app = createRequire(import.meta.url)('./bundle.cjs');
+for (const name of ${JSON.stringify(names)}) {
+  let line;
+  try { line = String(await app[name]()); } catch (error) { line = '<' + error.name + ': ' + error.message + '>'; }
+  console.log(name + ': ' + line);
+}
 `;
 
 function mainRust(names) {
@@ -148,8 +151,8 @@ export async function matchesNode(t, source, expected, modules = {}) {
   await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true,
     platform: 'node', format: 'cjs', logLevel: 'silent' });
   const exports = Object.keys(createRequire(join(space.root, 'entry.ts'))('./bundle.cjs'));
-  space.write('show.cjs', SHOW_JS(exports));
-  const nodeRun = run(process.execPath, ['show.cjs'], { cwd: space.root });
+  space.write('show.mjs', SHOW_JS(exports));
+  const nodeRun = run(process.execPath, ['show.mjs'], { cwd: space.root });
   const node = success(nodeRun);
   success(space.compile());
   // Both run in the workspace, so they see the same current directory.
@@ -169,12 +172,12 @@ export async function matchesNodeIn(t, source, envs) {
   await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true,
     platform: 'node', format: 'cjs', logLevel: 'silent' });
   const exports = Object.keys(createRequire(join(space.root, 'entry.ts'))('./bundle.cjs'));
-  space.write('show.cjs', SHOW_JS(exports));
+  space.write('show.mjs', SHOW_JS(exports));
   success(space.compile());
   const runs = runRust(space.read('generated.rs'), dependencies(space), exports, space.root, envs);
   // Each run's stderr and Node.js's, for tests that compare them.
   space.stderrs = envs.map((env, index) => {
-    const nodeRun = run(process.execPath, ['show.cjs'], { cwd: space.root, env: withEnv(env) });
+    const nodeRun = run(process.execPath, ['show.mjs'], { cwd: space.root, env: withEnv(env) });
     assert.equal(success(runs[index]), success(nodeRun), JSON.stringify(env));
     return { env, stderr: runs[index].stderr, nodeStderr: nodeRun.stderr };
   });

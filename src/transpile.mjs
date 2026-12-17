@@ -3078,6 +3078,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = '__tsr_chain' + chainCount++;
       return { kind: 'optionalchain', input: value.ir, name, then: get({ kind: 'variable', name }) };
     }
+    // A predicate proving several members (`x is string | number` of a `string | number |
+    // boolean`): the value repacked as the smaller union, the last member unchecked.
+    const smaller = unionAt(definedOf(target) ?? target);
+    if (smaller && smaller.type === (definedOf(target) ?? target) && !nullishOf(target)
+        && smaller.members.every(member => union.members.includes(member))
+        && (unionOf(value.type) ? !definedOf(target) : definedOf(value.type) && definedOf(target))) {
+      const name = '__tsr_chain' + chainCount++;
+      const held = { kind: 'variable', name };
+      const wrap = member => ({ kind: 'union', op: unionWrapOp(member), type: smaller.type,
+        value: { kind: 'union', op: 'get', value: held, type: member } });
+      const repacked = smaller.members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
+        test: { kind: 'union', op: 'is', value: held, type: member }, yes: wrap(member), no: rest }), wrap(smaller.members.at(-1)));
+      const input = definedOf(value.type) ? value.ir : { kind: 'some', value: value.ir };
+      const ir = { kind: 'optionalchain', input, name, then: repacked };
+      return definedOf(target) ? ir : { kind: 'unwrap', value: ir };
+    }
     fail(node, `narrowing ${value.type} to ${target} is unsupported`);
   }
   // A primitive union read where TypeScript narrowed its type (`typeof u === 'number'`).
@@ -3281,12 +3297,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let) return 'state';
       return (builtin(identifier) || host.isGlobalFunction(identifier)) && pure.has(identifier.text) ? 'builtin' : 'other';
     };
+    // In a graph with top-level await, `process.nextTick(...)` calls too (the evaluator runs the
+    // ticks as Node.js does; the rest of `process` is the machine's state).
+    const nextTickCall = node => asyncStatements.size > 0 && promises.isNextTick(node.parent)
+      && node.parent.expression === node && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent;
     let ok = true;
     (function scan(node) {
       if (!ok) return;
       if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
           && !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)) {
-        if (kind(node) === 'other') ok = false;
+        if (kind(node) === 'other' && !nextTickCall(node)) ok = false;
       }
       const target = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) ? node.left
         : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))

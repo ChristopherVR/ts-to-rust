@@ -280,6 +280,36 @@ export function finds(): string {
 `, ['finds']);
 });
 
+// A predicate proving several members of a union array's element type (`x is string | number`
+// of a `(string | number | boolean)[]`, written or inferred) gives the smaller union.
+test('find and filter with a predicate proving several union members', async t => {
+  await compareStrings(t, `
+class Box { constructor(public n: number) {} }
+type V = string | number | boolean;
+type W = string | number | Box | boolean;
+function notBool(x: V): x is string | number { return typeof x !== 'boolean'; }
+function scalar(x: W): x is string | number | boolean { return !(x instanceof Box); }
+const show = (x: string | number): string => typeof x === 'string' ? x : String(x + 1);
+export function several(): string {
+  const xs: V[] = ['a', 1, true, 'b', 2, false];
+  const ys = xs.filter(notBool);
+  const zs = xs.filter(x => typeof x !== 'boolean');
+  const f = xs.find((x): x is string | number => typeof x !== 'boolean');
+  const g = [...xs].reverse().find((x): x is string | number => typeof x !== 'boolean');
+  const v: V = xs[2]!;
+  let s = '';
+  if (notBool(v)) s += typeof v; else s += 'bool';
+  for (const x of xs) if (notBool(x)) s += show(x);
+  const ws: W[] = [new Box(3), 'q', 4, true, new Box(5)];
+  const scalars = ws.filter(scalar);
+  const boxes = ws.filter((w): w is Box | number => w instanceof Box || typeof w === 'number');
+  return ys.map(show).join(',') + '|' + zs.map(show).join(',') + '|' + (f === undefined ? 'none' : show(f)) + '|'
+    + (g === undefined ? 'none' : show(g)) + '|' + s + '|' + scalars.map(String).join(',')
+    + '|' + boxes.map(b => typeof b === 'number' ? 'n' + b : 'box' + b.n).join(',');
+}
+`, ['several']);
+});
+
 // `x => x instanceof Box` over a `(string | Box)[]`: find gives `Box | undefined`, stored back into the union.
 test('find and filter with an inferred instanceof predicate over a class union array match Node', async t => {
   await compareStrings(t, `

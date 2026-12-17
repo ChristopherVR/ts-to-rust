@@ -52,7 +52,7 @@ Load the MSVC environment before running `cargo` or `npm test` (for example, cal
 
 Tests compile emitted Rust and compare its behavior with Node's, across signal quantization, finance and eligibility rules, including exhaustive two-byte prefixes, floating-point boundaries and rejected coercions. The usual pattern (`compareStrings` in `test/support/compare.mjs`):
 
-1. Bundle the TypeScript with esbuild and run each named export in Node.
+1. Bundle the TypeScript with esbuild and run each named export in Node. `matchesNode` (`test/support/host.mjs`) calls the exports from an ES module, as `node entry.ts` runs the program's file, so `process.nextTick` callbacks and promise jobs queued by the first call run in the order of an [ES module entry](language/async.md#built-ins); `compareStrings` calls them from the test, after an `await`, which gives the same order.
 2. Convert the same source with ts-to-rust (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`).
 3. Build the generated Rust with `clippy-driver --edition=2024 -Dwarnings` and run it. A module that needs crates (its `generated.deps.toml`, such as `jiff` for dates in the host's time zone) builds with Cargo and Clippy instead, as `test/support/host.mjs` does.
 4. Require identical output, line by line.
