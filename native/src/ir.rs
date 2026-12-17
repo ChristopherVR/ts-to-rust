@@ -647,6 +647,7 @@ pub(crate) enum CalendarKind {
     Hybrid,
     IslamicCivil,
     IslamicTbla,
+    IslamicUmalqura,
     Alexandrian,
     Indian,
     Persian,

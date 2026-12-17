@@ -100,6 +100,11 @@ export function pluralOperands(int, frac, e = 0) {
     const moved = frac.padEnd(e, '0');
     int = (int + moved.slice(0, e)).replace(/^0+(?=\d)/u, '');
     frac = moved.slice(e);
+  } else if (e < 0) {
+    // A negative scientific exponent moves integer digits into the fraction.
+    const moved = int.padStart(1 - e, '0');
+    frac = moved.slice(e) + frac;
+    int = moved.slice(0, e).replace(/^0+(?=\d)/u, '');
   }
   const trimmed = frac.replace(/0+$/u, '');
   const fraction = digits => Number(digits.slice(0, 19) || '0');
@@ -201,7 +206,9 @@ function roundAt({ N, Q }, m, increment, mode, negative) {
     rem = 0n;
     den = 1n;
   } else {
-    den = 10n ** BigInt(m - Q);
+    // (Far below the rounding position only the digits' size matters: an exact string can have
+    // an exponent of millions.)
+    den = 10n ** BigInt(Math.min(m - Q, N.toString().length + 2));
     U = N / den;
     rem = N % den;
   }
@@ -298,14 +305,30 @@ function group(int, { primary, secondary, minGrouping }) {
 }
 
 // The number as the formatter rounds and scales it: digits and plural keys, before the affixes.
+// `x` is a double or an exact value from exactValue.
 function quantity(spec, x) {
-  const negative = x < 0 || Object.is(x, -0);
+  const exact = typeof x === 'object';
+  const negative = exact ? x.negative : x < 0 || Object.is(x, -0);
   const { type, increment } = spec.rounding;
-  let value = type === 'f' && increment !== 1 && increment !== 5 ? approximate(x) : shortest(x);
+  let value = exact ? x : type === 'f' && increment !== 1 && increment !== 5 ? approximate(x) : shortest(x);
   value = { N: value.N, Q: value.Q + spec.shift };
   let divisor = 0;
   let rounded;
-  if (spec.compact && value.N !== 0n) {
+  if (spec.scientific && value.N !== 0n) {
+    // ICU's ScientificHandler: the exponent of the leading digit (a multiple of the interval for
+    // engineering notation), again for the next magnitude when rounding carries into it.
+    const mag = magnitude(value);
+    const exponentOf = m => m - (spec.scientific.interval > 1 ? ((m % spec.scientific.interval) + spec.scientific.interval) % spec.scientific.interval : 0);
+    divisor = exponentOf(mag);
+    rounded = applyRounding({ N: value.N, Q: value.Q - divisor }, spec.rounding, negative);
+    if (rounded.value.N !== 0n && magnitude(rounded.value) !== mag - divisor) {
+      const next = exponentOf(mag + 1);
+      if (next !== divisor) {
+        rounded = applyRounding({ N: rounded.value.N, Q: rounded.value.Q - (next - divisor) }, spec.rounding, negative);
+        divisor = next;
+      }
+    }
+  } else if (spec.compact && value.N !== 0n) {
     const mag = magnitude(value);
     divisor = divisorFor(spec, mag);
     rounded = applyRounding({ N: value.N, Q: value.Q - divisor }, spec.rounding, negative);
@@ -320,7 +343,7 @@ function quantity(spec, x) {
     rounded = applyRounding(value, spec.rounding, negative);
   }
   const zero = rounded.value.N === 0n;
-  const patternMag = zero ? 0 : Math.max(0, magnitude(rounded.value) + divisor);
+  const patternMag = zero || spec.scientific ? 0 : Math.max(0, magnitude(rounded.value) + divisor);
   const { int, frac } = displayed(rounded.value, rounded.minFraction, spec.rounding.minInt);
   return { negative, zero, int, frac, divisor, patternMag };
 }
@@ -346,7 +369,7 @@ function numberText(spec, q) {
 
 // The number's own parts, as ICU's formatToParts gives them: integer runs between group
 // separators, then the decimal separator and the fraction.
-function numberParts(spec, { int, frac }) {
+function numberParts(spec, { int, frac, divisor }) {
   const map = text => text.replace(/\d/gu, d => spec.digits[Number(d)]);
   const parts = [];
   for (const [index, run] of group(int, spec.grouping).entries()) {
@@ -354,11 +377,17 @@ function numberParts(spec, { int, frac }) {
     parts.push({ type: 'integer', value: map(run) });
   }
   if (frac) parts.push({ type: 'decimal', value: spec.decimal }, { type: 'fraction', value: map(frac) });
+  // Scientific notation: the separator, the exponent's sign and its digits.
+  if (spec.scientific) {
+    parts.push(...spec.scientific.separator, ...divisor < 0 ? spec.scientific.minus : [],
+      { type: 'exponentInteger', value: map(String(Math.abs(divisor))) });
+  }
   return parts;
 }
 
 // The parts of `x` formatted with `spec` (undefined when the spec has no text for its plural form).
 export function formatPartsModel(spec, x) {
+  if (typeof x === 'object') return formatExactModel(spec, x);
   if (Number.isNaN(x)) return spec.nan;
   if (x === Infinity) return spec.infinity;
   if (x === -Infinity) return spec.negativeInfinity;
@@ -367,6 +396,35 @@ export function formatPartsModel(spec, x) {
     : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
   return affixes && [...affixes[0], ...numberParts(spec, q), ...affixes[1]];
 }
+
+function formatExactModel(spec, x) {
+  const q = quantity(spec, x);
+  const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero
+    : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
+  return affixes && [...affixes[0], ...numberParts(spec, q), ...affixes[1]];
+}
+
+// ECMA-402's StringToIntlMathematicalValue as V8 applies it to a string argument of `format`: the
+// trimmed text as a StrNumericLiteral, exact (`{ negative, N, Q }`, the value N * 10^Q), except
+// that text that is not one is NaN and decimal text whose Number is infinite is that infinity
+// (`0x...` text is exact however large). A `bigint` is exact too.
+export function exactValue(x) {
+  if (typeof x === 'bigint') return { negative: x < 0n, N: x < 0n ? -x : x, Q: 0 };
+  const text = x.trim();
+  const number = Number(text);
+  if (Number.isNaN(number)) return number;
+  if (/^0[box]/iu.test(text)) return { negative: false, N: BigInt(text), Q: 0 };
+  if (!Number.isFinite(number)) return number;
+  const [, sign, int = '', frac = '', exponent = '0'] = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/iu.exec(text);
+  return { negative: sign === '-', N: BigInt(int + frac || '0'), Q: Number(exponent) - frac.length };
+}
+
+// Strings and bigints the formatter is checked on when a program formats exact values.
+const EXACT_SAMPLES = ['0', '-0', '1', '-1', '0.5', '1.005', '-1.005', '2.5', '-2.5', '0.125', '4.35', '99.95', '999999.5', '9.995',
+  '123456789012345678901234567890.123456789', '0.000000000000000000000001', '1e21', '-1e-7', '12345678901234567890',
+  '1000000000000000000001', '0x1F', '0x' + 'f'.repeat(300), '0b101', '0o17', '  42  ', '', '.5', '5.', '+5', 'abc', 'Infinity', '-Infinity', '1e400',
+  '-1e400', '1e-30', '-1e-400', '1500', '-0.0', '0.001', '1e6', '2e6', '999.9999', '0.0045',
+  0n, -1n, 7n, 10n ** 30n + 1n, -(2n ** 70n), 999999999999999999999n, 1000n, 1500000n];
 
 export function formatModel(spec, x) {
   const parts = formatPartsModel(spec, x);
@@ -377,15 +435,17 @@ const affixText = list => list.map(p => p.value).join('');
 
 // --- Deriving a spec ----------------------------------------------------------------------------
 
-const NUMERIC_PARTS = new Set(['integer', 'group', 'decimal', 'fraction']);
+const NUMERIC_PARTS = new Set(['integer', 'group', 'decimal', 'fraction', 'exponentSeparator', 'exponentMinusSign', 'exponentInteger']);
 
-// The parts before and after the number in ICU's parts, and the number's text between them.
+// The parts before and after the number in ICU's parts, and the number's text between them (a
+// scientific exponent can have literals between its separator and sign).
 function split(parts) {
   const first = parts.findIndex(p => NUMERIC_PARTS.has(p.type));
   let last = -1;
   parts.forEach((p, i) => { if (NUMERIC_PARTS.has(p.type)) last = i; });
   if (first < 0) return undefined;
-  if (parts.slice(first, last + 1).some(p => !NUMERIC_PARTS.has(p.type))) return undefined;
+  const separator = parts.findIndex(p => p.type === 'exponentSeparator');
+  if (parts.slice(first, last + 1).some((p, i) => !NUMERIC_PARTS.has(p.type) && !(p.type === 'literal' && separator >= 0 && first + i > separator))) return undefined;
   return [plainParts(parts.slice(0, first)), affixText(parts.slice(first, last + 1)), plainParts(parts.slice(last + 1))];
 }
 
@@ -430,9 +490,10 @@ const DIGIT_OPTIONS = ['minimumIntegerDigits', 'minimumFractionDigits', 'maximum
 
 // A `typed` spec also keeps the type of each part (for formatToParts); `ranges` adds the text
 // of formatRange (see rangeSpec).
-export function numberFormatSpec(locales, options, typed = false, ranges = false) {
+// With `exact`, the spec is also checked on strings and bigints (see exactValue).
+export function numberFormatSpec(locales, options, typed = false, ranges = false, exact = false) {
   const format = new Intl.NumberFormat(locales, options);
-  const result = formatSpec(format, options, () => false, typed || ranges);
+  const result = formatSpec(format, options, () => false, typed || ranges, exact);
   return ranges ? { ...result, text: result.text + '\u0005' + rangeSpec(format, result.spec) } : result;
 }
 
@@ -457,7 +518,9 @@ function rangeEntry(spec, x) {
   const q = quantity(spec, x);
   const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero
     : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
-  return { key: text(affixes[0]) + '\u0003' + text(affixes[1]), number: numberParts(spec, q) };
+  // (A literal inside a scientific exponent is left out, as the run-time formatter does; the
+  // check against ICU then fails for such a format.)
+  return { key: text(affixes[0]) + '\u0003' + text(affixes[1]), number: numberParts(spec, q).filter(p => RANGE_NUMERIC.has(p.type)) };
 }
 
 // The parts of ICU's formatRangeToParts around the numbers: before the first, between them and
@@ -533,14 +596,26 @@ function rangeSpec(format, spec) {
   ].join('\u0006');
 }
 
+// The units of Intl.RelativeTimeFormat, in the order of a formatter value's specs (see
+// relativeTimeValueSpec and native/src/host/intl.rs's `relative_unit`).
+export const RELATIVE_UNITS = ['second', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year'];
+
+// A formatter value's spec: the typed spec of every unit, separated by U+000F.
+export function relativeTimeValueSpec(locales, options) {
+  const specs = RELATIVE_UNITS.map(unit => relativeTimeSpec(locales, { ...options, __unit: unit }, true));
+  return { text: specs.map(spec => spec.text).join('\u000f'), resolved: specs[0].resolved };
+}
+
 // Intl.RelativeTimeFormat's `format(value, unit)` for one unit: the number formatted as the
 // locale's decimal format, with the text of the unit, sign and plural form around it, and with
 // `numeric: 'auto'` the phrases of particular values (`yesterday`, `now`).
-export function relativeTimeSpec(locales, options) {
+// The spec's first section is the unit's singular name (formatToParts' `unit`); with `typed`,
+// the number spec keeps the type of each part.
+export function relativeTimeSpec(locales, options, typed = false) {
   const { __unit: unit, ...rest } = options ?? {};
   const relative = new Intl.RelativeTimeFormat(locales, rest);
   const resolved = relative.resolvedOptions();
-  relative.format(1, unit);
+  const singular = relative.formatToParts(100, unit).find(part => part.unit)?.unit ?? unit;
   // ICU formats the number with its locale's decimal format, rounding half to even.
   const numbers = new Intl.NumberFormat(resolved.locale, { numberingSystem: resolved.numberingSystem });
   const format = {
@@ -560,8 +635,8 @@ export function relativeTimeSpec(locales, options) {
     if (skip(x) !== (want !== always.format(x, unit))) unsupported(`${x} formats as ${JSON.stringify(want)}, unlike the model`);
     if (skip(x) && want !== specials.find(([k]) => k === autoOffset(x))[1]) unsupported(`${x} formats as ${JSON.stringify(want)}`);
   }
-  const spec = formatSpec(format, {}, skip);
-  return { ...spec, text: [...specials.flat(), spec.text].join('\u0005'), resolved };
+  const spec = formatSpec(format, {}, skip, typed);
+  return { ...spec, text: [singular, ...specials.flat(), spec.text].join('\u0005'), resolved };
 }
 
 // ICU's offset test: the hundredfold rounded half away from zero, within (-2.1, 2.1), as whole
@@ -575,11 +650,8 @@ export function autoOffset(x) {
 
 // The spec of a formatter (an Intl.NumberFormat, or an adapter with its methods), whose style
 // options are `options`; values for which `skip` holds are not checked.
-function formatSpec(format, options, skip = () => false, typed = false) {
+function formatSpec(format, options, skip = () => false, typed = false, exact = false) {
   const resolved = format.resolvedOptions();
-  if (resolved.notation === 'scientific' || resolved.notation === 'engineering') {
-    unsupported(`notation '${resolved.notation}' is not supported`);
-  }
   const compact = resolved.notation === 'compact';
   // Digits: the numbering system's ten glyphs, in order.
   const digits = [...new Intl.NumberFormat('en', { numberingSystem: resolved.numberingSystem, useGrouping: false,
@@ -610,8 +682,23 @@ function formatSpec(format, options, skip = () => false, typed = false) {
   const spec = {
     digits, decimal, group: groupSymbol, grouping, rounding, shift: resolved.style === 'percent' ? 2 : 0, compact, typed,
     nan: special(NaN), infinity: special(Infinity), negativeInfinity: special(-Infinity),
-    rules: undefined, ruleText: '', magnitudes: [],
+    rules: undefined, ruleText: '', magnitudes: [], scientific: undefined,
   };
+  if (resolved.notation === 'scientific' || resolved.notation === 'engineering') {
+    // The parts between the mantissa and the exponent's digits, for a positive and a negative
+    // exponent: the separator, then for a negative one any literal and the minus sign.
+    const exponent = x => {
+      const parts = format.formatToParts(x);
+      const start = parts.findIndex(p => p.type === 'exponentSeparator');
+      const end = parts.findIndex(p => p.type === 'exponentInteger');
+      if (start < 0 || end < start) unsupported(`${x} formats as ${JSON.stringify(format.format(x))}, which has no exponent`);
+      return plainParts(parts.slice(start, end));
+    };
+    const separator = exponent(1e5);
+    const negative = exponent(1e-5);
+    if (JSON.stringify(negative.slice(0, separator.length)) !== JSON.stringify(separator)) unsupported('the exponent separator depends on its sign');
+    spec.scientific = { interval: resolved.notation === 'engineering' ? 3 : 1, separator, minus: negative.slice(separator.length) };
+  }
   const affixesOf = x => {
     const parts = split(format.formatToParts(x));
     if (!parts) unsupported(`${x} formats as ${JSON.stringify(format.format(x))}, which is not one run of digits`);
@@ -673,6 +760,13 @@ function formatSpec(format, options, skip = () => false, typed = false) {
       if (parts !== expected) unsupported(`the parts of ${x} are ${expected}, but the model gives ${parts}`);
     }
   }
+  for (const x of exact ? EXACT_SAMPLES : []) {
+    const value = exactValue(x);
+    const show = typeof x === 'bigint' ? x + 'n' : JSON.stringify(x);
+    const got = JSON.stringify(formatPartsModel(spec, value));
+    const want = JSON.stringify(plainParts(format.formatToParts(x)));
+    if (got !== want) unsupported(`the parts of ${show} are ${want}, but the model gives ${got}`);
+  }
   return { spec, text: serialize(spec), resolved };
 }
 
@@ -724,7 +818,8 @@ export function serialize(spec) {
     spec.typed ? 'N2' : 'N1', spec.digits.join('\u0002'), spec.decimal, spec.group,
     [g.primary, g.secondary, g.minGrouping].join('\u0002'), serializeRounding(r), spec.shift,
     text(spec.nan), text(spec.infinity), text(spec.negativeInfinity), [...spec.zero, ...spec.negativeZero].map(text).join('\u0002'),
-    spec.ruleText, spec.compact ? 1 : 0, ...magnitudes,
+    spec.ruleText, spec.scientific ? ['s' + spec.scientific.interval, text(spec.scientific.separator), text(spec.scientific.minus)].join('\u0002')
+      : spec.compact ? 1 : 0, ...magnitudes,
   ].join('\u0001');
 }
 
@@ -814,4 +909,53 @@ export function listFormatSpec(locales, options) {
   const middle = ([text, alternative, rule]) => [text, alternative, rule].join('\u0002');
   return { spec, resolved,
     text: ['L1', spec.two.before, middle(spec.two.middle), spec.two.after, middle(spec.start), middle(spec.middle), middle(spec.end)].join('\u0001') };
+}
+
+// --- Display names ------------------------------------------------------------------------------
+//
+// Intl.DisplayNames' `of(code)` for a code known only at run time: the name of every code of the
+// type that has one, from ICU. V8 checks that the code is well formed (a RangeError otherwise) and
+// looks it up as given: regions and scripts only in their canonical case (`US`, `Latn`), currencies
+// in any case. A code without a name is itself (`fallback: 'code'`) or undefined.
+
+const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+export const DATE_TIME_FIELDS = ['era', 'year', 'quarter', 'month', 'weekOfYear', 'weekday', 'day', 'dayPeriod', 'hour',
+  'minute', 'second', 'timeZoneName'];
+
+function* words(length, first, rest) {
+  if (!length) { yield ''; return; }
+  for (const head of first) for (const tail of words(length - 1, rest, rest)) yield head + tail;
+}
+
+export function displayNamesValueSpec(locales, options) {
+  const names = new Intl.DisplayNames(locales, options);
+  const resolved = names.resolvedOptions();
+  const none = new Intl.DisplayNames(locales, { ...options, fallback: 'none' });
+  const { type } = resolved;
+  const lower = LETTERS.toLowerCase();
+  const digits = '0123456789';
+  const codes = {
+    region: () => [...words(2, LETTERS, LETTERS), ...words(3, digits, digits)],
+    script: () => words(4, LETTERS, lower),
+    currency: () => words(3, LETTERS, LETTERS),
+    dateTimeField: () => DATE_TIME_FIELDS,
+  }[type];
+  if (!codes) unsupported(`the names of ${type} codes known only at run time are unbounded; pass a literal code or a finite union of literal codes`);
+  const entries = [];
+  for (const code of codes()) {
+    const name = none.of(code);
+    if (name !== undefined) entries.push([code, name]);
+  }
+  // The lookup's case rules (see above), checked on variants of the codes.
+  const swap = code => [...code].map(c => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()).join('');
+  for (const [code, name] of type === 'dateTimeField' ? [] : entries) {
+    for (const variant of new Set([code.toLowerCase(), code.toUpperCase(), swap(code)])) {
+      if (variant === code) continue;
+      const got = none.of(variant);
+      const want = type === 'currency' ? name : undefined;
+      if (got !== want) unsupported(`the name of ${JSON.stringify(variant)} is ${JSON.stringify(got)}, unlike that of ${JSON.stringify(code)}`);
+    }
+  }
+  const text = ['D1', type, resolved.fallback, ...entries.map(entry => entry.join('\u0002'))].join('\u0001');
+  return { text, resolved };
 }

@@ -24,7 +24,7 @@ import { createHoles } from './holes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
-import { IntlUnsupported, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec } from './intl.mjs';
+import { IntlUnsupported, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec } from './intl.mjs';
 
 const K = ts.SyntaxKind;
 const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
@@ -1545,7 +1545,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return own && checker.getTypeOfSymbol(own).flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral
         | ts.TypeFlags.BooleanLiteral) && !(own.flags & ts.SymbolFlags.Optional);
     }));
-    if (!discriminant) return undefined;
+    // The library's Intl.RelativeTimeFormatPart (a literal, or a number part with its unit) has
+    // no literal discriminant: its `type` tells the variants apart.
+    const relativePart = union.aliasSymbol?.name === 'RelativeTimeFormatPart' && union.aliasSymbol.parent?.name === 'Intl'
+      && isDefaultLibrary(union.aliasSymbol.declarations[0].getSourceFile());
+    if (!discriminant && !relativePart) return undefined;
     const fields = new Map();
     for (const member of members) {
       if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return undefined;
@@ -1976,7 +1980,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (type.flags & (F.Number | F.NumberLiteral) && !(type.flags & F.EnumLiteral)) return 'f64';
     if (type.flags & (F.Boolean | F.BooleanLiteral)) return 'bool';
-    if (type.flags & (F.String | F.StringLiteral)) return 'text';
+    // (A template literal type such as `${number}`, Intl.StringNumericLiteral's, is a string.)
+    if (type.flags & (F.String | F.StringLiteral | F.TemplateLiteral)) return 'text';
     if (checker.isTupleType(type)) {
       // `as const` arrays are readonly tuples; a homogeneous one is an array.
       const items = checker.getTypeArguments(type);
@@ -8991,7 +8996,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       right: recordKeyIr(field, locals) });
     const tests = fields.map(field => {
       const matches = matchesKey(field.name);
-      if (!(recordProperty(source, field.name)?.flags & ts.SymbolFlags.Optional)) return matches;
+      // A field of only some variants of a union record (no property of the union) is present
+      // when it holds a value, as an optional property is.
+      const property = recordProperty(source, field.name);
+      if (property && !(property.flags & ts.SymbolFlags.Optional)) return matches;
       return { kind: 'binary', op: '&&', left: matches,
         right: ownField(object.type, field, { kind: 'variable', name }) };
     });
@@ -12201,8 +12209,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!ts.isPropertyAccessExpression(target) || q(target)) return undefined;
     const name = target.name.text;
     const receiverType = valueType(typeAt(target.expression));
-    if (receiverType === 'bigint' && (name === 'toString' || name === 'toLocaleString' && !node.arguments.length)) {
-      if (node.arguments.length > 1 || name === 'toLocaleString') fail(node, 'bigint toString takes one radix');
+    if (receiverType === 'bigint' && name === 'toLocaleString') {
+      // Formatted exactly, as Intl.NumberFormat's format of a bigint.
+      const value = exactNumberText(expression(target.expression, locals));
+      return { type: 'text', ir: intlLocaleCall(node, 'NumberFormat', value, locals, undefined, false, true) };
+    }
+    if (receiverType === 'bigint' && name === 'toString') {
+      if (node.arguments.length > 1) fail(node, 'bigint toString takes one radix');
       const radix = node.arguments[0] && !isUndefined(node.arguments[0]) ? expression(node.arguments[0], locals)
         : { type: 'f64', ir: numberIr('f64', '10') };
       if (radix.type !== 'f64') fail(node, 'toString radix must be a number');
@@ -13152,6 +13165,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ['japanese', { kind: 'hybrid' }],
     ['islamic-civil', { kind: 'islamic-civil', starts: [[-100000000, 0, false]] }],
     ['islamic-tbla', { kind: 'islamic-tbla', starts: [[-100000000, 0, false]] }],
+    // (native/src/date.rs carries ICU's Umm al-Qura month lengths of AH 1300 to 1600.)
+    ['islamic-umalqura', { kind: 'islamic-umalqura', starts: [[-100000000, 0, false]] }],
     ['coptic', { kind: 'alexandrian', starts: [[-100000000, 1, true], [-615558, 0, false]] }],
     ['ethiopic', { kind: 'alexandrian', starts: [[-100000000, -5776, false], [-716367, -276, false]] }],
     ['ethioaa', { kind: 'alexandrian', starts: [[-100000000, -5776, false]] }],
@@ -13225,8 +13240,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const statement = construction && declaration.parent.parent;
     return Boolean(construction && ts.isIdentifier(declaration.name) && declaration.parent.flags & ts.NodeFlags.Const
       && ts.isVariableStatement(statement) && ts.isSourceFile(statement.parent) && declaration.parent.declarations.length === 1
-      && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword) && literalDateTimeFormat(construction)
-      && intlKind(construction) !== 'RelativeTimeFormat');
+      && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword) && literalDateTimeFormat(construction));
   }
   // Whether a declaration `const f = new Intl.X(literals)` (alone in its statement, not exported)
   // is only ever the receiver of the methods above: it then has no run-time value. Otherwise
@@ -13290,12 +13304,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (formatter && ts.isSourceFile(statement.parent) && statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
       fail(statement, `an Intl.${intlKind(formatter)} cannot be exported from a module; export a function that makes one`);
     }
-    // An Intl.RelativeTimeFormat has no value: it must be inlined.
-    const relative = declarations.map(d => d.initializer && dateTimeFormatConstruction(d.initializer))
-      .find(construction => construction && intlKind(construction) === 'RelativeTimeFormat');
-    if (relative) {
-      fail(relative, 'an Intl.RelativeTimeFormat is supported only as the receiver of format(value, unit) or resolvedOptions().property, bound alone by a const with literal locales and options');
-    }
     return false;
   }
   function dateTimeFormatExpression(node, locals) {
@@ -13337,7 +13345,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const ir = { kind: 'conditional',
       test: { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [date] } },
       yes: { kind: 'expect', value: { kind: 'undefined', type: parts ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true }, error },
-      no: formatted };
+      no: parts ? icuParts(formatted) : formatted };
     const bound = { kind: 'bind', name, value: receiver, then: ir };
     return parts ? partRecords(node, bound) : { type: 'text', ir: bound };
   }
@@ -13355,14 +13363,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function formatterValue(construction, locals) {
     const kind = intlKind(construction);
     const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
-    if (kind === 'NumberFormat' || kind === 'PluralRules' || kind === 'ListFormat') {
+    if (kind !== 'DateTimeFormat') {
       const spec = intlLocaleCall(args, kind, undefined, locals, undefined, 'spec');
       const [type, op] = { NumberFormat: ['host<numberformat>', 'intl.numberFormatNew'], PluralRules: ['host<pluralrules>', 'intl.pluralRulesNew'],
-        ListFormat: ['host<listformat>', 'intl.listFormatNew'] }[kind];
+        ListFormat: ['host<listformat>', 'intl.listFormatNew'], RelativeTimeFormat: ['host<relativetimeformat>', 'intl.relativeTimeFormatNew'],
+        DisplayNames: ['host<displaynames>', 'intl.displayNamesNew'] }[kind];
       return { type, ir: { kind: 'host', op, args: [spec] } };
     }
-    if (kind === 'DateTimeFormat') return { type: 'host<datetimeformat>', ir: dateLocaleCall(args, 'format', undefined, locals, 'value') };
-    fail(construction, `an Intl.${kind} is supported only as the receiver of ${kind === 'DisplayNames' ? 'of(code)' : 'format(value, unit)'} or resolvedOptions()`);
+    return { type: 'host<datetimeformat>', ir: dateLocaleCall(args, 'format', undefined, locals, 'value') };
   }
   // Intl.Collator and Intl.Segmenter need ICU's collation and segmentation data, which the runtime
   // does not carry: a use of one fails with this message.
@@ -13378,7 +13386,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A method call on a formatter value.
   function formatterValueCall(node, method, target, locals) {
     const kind = { 'host<numberformat>': 'NumberFormat', 'host<pluralrules>': 'PluralRules',
-      'host<datetimeformat>': 'DateTimeFormat', 'host<listformat>': 'ListFormat' }[valueType(typeAt(target))];
+      'host<datetimeformat>': 'DateTimeFormat', 'host<listformat>': 'ListFormat',
+      'host<relativetimeformat>': 'RelativeTimeFormat', 'host<displaynames>': 'DisplayNames' }[valueType(typeAt(target))];
     if (!kind) return undefined;
     if (method === 'resolvedOptions') {
       const construction = constDateTimeFormat(target);
@@ -13393,6 +13402,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (kind === 'ListFormat') {
       const list = listFormatCall(node, method, undefined, locals, formatter);
       return { type: list.type, ir: bind(list.ir) };
+    }
+    if (kind === 'RelativeTimeFormat') return relativeValueCall(node, method, locals, formatter, bind);
+    if (kind === 'DisplayNames') {
+      if (method !== 'of') fail(node, `Intl.DisplayNames.prototype.${method} is not supported; use of(code)`);
+      if (!arg || more.length || ts.isSpreadElement(arg)) fail(node, 'of takes one code');
+      const code = expression(arg, locals);
+      if (code.type !== 'text') fail(arg, 'of takes a string code');
+      return { type: 'optionaltext', ir: bind(displayOf(code.ir, formatter, true)) };
     }
     if (kind !== 'DateTimeFormat') {
       const expected = kind === 'PluralRules' ? 'select' : 'format';
@@ -13410,6 +13427,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (method !== expected && !parts) fail(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}()`);
       if (!arg || more.length || ts.isSpreadElement(arg)) fail(node, `${method} takes one number`);
       const value = expression(arg, locals);
+      if (kind === 'NumberFormat' && ['text', 'bigint'].includes(value.type)) {
+        const ir = bind({ kind: 'host', op: parts ? 'intl.numberFormatTextPartsWith' : 'intl.numberFormatTextWith', args: [exactNumberText(value), formatter] });
+        return parts ? partRecords(node, ir) : { type: 'text', ir };
+      }
       if (value.type !== 'f64') fail(arg, `${method} takes a number`);
       const op = kind === 'PluralRules' ? 'intl.pluralSelectWith' : parts ? 'intl.numberFormatPartsWith' : 'intl.numberFormatWith';
       const ir = bind({ kind: 'host', op, args: [value.ir, formatter] });
@@ -13429,8 +13450,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const ir = bind({ kind: 'bind', name: dateName, value: formattedDate(arg, locals), then: { kind: 'conditional',
       test: { kind: 'numbertest', op: 'nan', value: time },
       yes: { kind: 'expect', value: { kind: 'undefined', type: parts ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true }, error },
-      no: { kind: 'host', op: parts ? 'intl.datePartsWith' : 'intl.dateFormatWith', args: [time, formatter] } } });
+      no: parts ? icuParts({ kind: 'host', op: 'intl.datePartsWith', args: [time, formatter] })
+        : { kind: 'host', op: 'intl.dateFormatWith', args: [time, formatter] } } });
     return parts ? partRecords(node, ir) : { type: 'text', ir };
+  }
+  // The parts of a valid time, of which there are none on the days ICU cannot format (two days
+  // past Hebrew year 193151): V8's formatToParts throws a TypeError there.
+  function icuParts(ir) {
+    const error = { kind: 'newerror', name: 'TypeError', message: { kind: 'textliteral', units: [...'Internal error. Icu error.'].map(c => c.charCodeAt(0)) } };
+    return { kind: 'expect', value: { kind: 'host', op: 'intl.someParts', args: [ir] }, error };
   }
 
   // What Node.js formats `t` as: a Date method, or Intl.DateTimeFormat's format.
@@ -13531,8 +13559,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       : { kind: 'conditional', test, yes, no };
     // The same declaration can select a different calendar, zone or pattern
     // on every call. Check each possible combination with the host ICU.
-    function format({ tag }, options = config, index = 0) {
-      if (index === fields.length) {
+    function format({ tag }, options = config, index = 0, list = fields) {
+      // A conditional's options: the chosen object's, then the fields after it.
+      if (list[index]?.variants) {
+        const [yes, no] = list[index].variants.map(variant => format({ tag }, { ...options, ...variant.config }, 0,
+          [...variant.fields, ...list.slice(index + 1)]));
+        return choose({ kind: 'variable', name: list[index].name }, yes, no);
+      }
+      if (index === list.length) {
         if (fields.length) {
           try {
             localeFormat(method, 0, tag, options);
@@ -13542,12 +13576,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return { kind: 'datecall', op, args, format: dateLocale(node, method, [tag], options, Boolean(parts), ranges) };
       }
-      const { key, choices, name, optional } = fields[index];
+      const { key, choices, name, optional } = list[index];
       const variable = { kind: 'variable', name };
       const left = optional ? { kind: 'unwrap', value: variable } : variable;
       let result;
       for (const choice of choices) {
-        const branch = format({ tag }, choice === undefined ? options : { ...options, [key]: choice }, index + 1);
+        const branch = format({ tag }, choice === undefined ? options : { ...options, [key]: choice }, index + 1, list);
         if (!result) result = branch;
         else {
           const test = choice === undefined ? { kind: 'isundefined', value: variable, negate: false }
@@ -13639,7 +13673,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
     if (method === 'resolvedOptions') return resolvedOptionsObject(node, construction);
     const expected = kind === 'PluralRules' ? 'select' : 'format';
-    const parts = kind === 'NumberFormat' && method === 'formatToParts';
+    const parts = (kind === 'NumberFormat' || kind === 'RelativeTimeFormat') && method === 'formatToParts';
     if (kind === 'NumberFormat' && ['formatRange', 'formatRangeToParts'].includes(method)) {
       const [start, end] = numberRangeArguments(node, method, locals, !literalDateTimeFormat(construction));
       const ranged = method === 'formatRange' ? 'range' : 'rangeParts';
@@ -13652,6 +13686,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const [code, ...rest] = node.arguments;
       if (!code || rest.length || ts.isSpreadElement(code)) fail(node, 'of takes one code');
       if (!isPure(code) && !literalDateTimeFormat(construction)) fail(code, 'of of an Intl.DisplayNames with computed arguments takes a variable or literal code');
+      // A code known only at run time is looked up in a table of the type's names.
+      const plain = stripAssertions(code);
+      const codeType = checker.getTypeAtLocation(plain);
+      if (!ts.isStringLiteralLike(plain) && !(codeType.isUnion() ? codeType.types : [codeType]).every(t => t.isStringLiteral())) {
+        const table = intlLocaleCall(args, kind, undefined, locals, undefined, 'spec');
+        const value = expression(code, locals);
+        if (value.type !== 'text') fail(code, 'of takes a string code');
+        const name = '__tsr_display_table' + chainCount++;
+        return { type: 'optionaltext', ir: { kind: 'bind', name, value: table, then: displayOf(value.ir, { kind: 'variable', name }, false) } };
+      }
       return { type: 'optionaltext', ir: intlLocaleCall(args, kind, undefined, locals, code, 'display') };
     }
     if (method !== expected && !parts) fail(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}()`);
@@ -13666,9 +13710,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(arg, `${method} of an Intl.${kind} with computed arguments takes a variable or literal`);
     }
     const value = expression(arg, locals);
-    if (value.type !== 'f64') fail(arg, `${method} takes a number`);
-    if (parts) return partRecords(node, intlLocaleCall(args, kind, value.ir, locals, unit, true));
-    return { type: 'text', ir: intlLocaleCall(args, kind, value.ir, locals, unit) };
+    // Intl.NumberFormat formats a string or a bigint exactly (src/intl.mjs's exactValue).
+    const exact = kind === 'NumberFormat' && ['text', 'bigint'].includes(value.type);
+    if (value.type !== 'f64' && !exact) fail(arg, `${method} takes a number`);
+    const input = exact ? exactNumberText(value) : value.ir;
+    if (parts) return partRecords(node, intlLocaleCall(args, kind, input, locals, unit, true, exact));
+    return { type: 'text', ir: intlLocaleCall(args, kind, input, locals, unit, false, exact) };
   }
   // `format(list)` and `formatToParts(list)` of an Intl.ListFormat construction (or a const bound to
   // one), or of a formatter value (`formatter`, a variable holding it): the list is an array of strings.
@@ -13689,6 +13736,45 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ? { kind: 'host', op: parts ? 'intl.listFormatParts' : 'intl.listFormat', args: [list.ir, spec] }
       : { kind: 'host', op: parts ? 'intl.listFormatPartsWith' : 'intl.listFormatWith', args: [list.ir, formatter] };
     return parts ? partRecords(node, ir) : { type: 'text', ir };
+  }
+  // `format(value, unit)` and `formatToParts(value, unit)` of an Intl.RelativeTimeFormat value
+  // (`formatter`, a variable holding it, bound by `bind`): it holds the spec of every unit, and the
+  // unit is chosen when the program runs. As in Node.js, a value that is not finite throws first,
+  // then a unit that is not one of the eight (singular or plural).
+  function relativeValueCall(node, method, locals, formatter, bind) {
+    const parts = method === 'formatToParts';
+    if (method !== 'format' && !parts) fail(node, `Intl.RelativeTimeFormat.prototype.${method} is not supported; use format(value, unit)`);
+    const [arg, unit, ...more] = node.arguments;
+    if (!arg || !unit || more.length || node.arguments.some(ts.isSpreadElement)) fail(node, `${method} takes a number and a unit`);
+    const value = expression(arg, locals);
+    if (value.type !== 'f64') fail(arg, `${method} takes a number`);
+    const name = expression(unit, locals);
+    if (name.type !== 'text') fail(unit, `${method} takes a unit string`);
+    const [v, u, i] = ['__tsr_relative_value', '__tsr_relative_unit', '__tsr_relative_index'].map(n => ({ kind: 'variable', name: n + chainCount++ }));
+    const type = parts ? optionalOf(arrayOf('text')) : 'optionaltext';
+    const units = text => ({ kind: 'textliteral', units: [...text].map(c => c.charCodeAt(0)) });
+    const thrown = message => ({ kind: 'expect', value: { kind: 'undefined', type, annotated: true },
+      error: { kind: 'newerror', name: 'RangeError', message } });
+    const label = `Intl.RelativeTimeFormat.prototype.${method}()`;
+    const unitError = { kind: 'textconcat', left: { kind: 'textconcat', left: units(`Invalid unit argument for ${label} '`), right: u }, right: units("'") };
+    const checked = { kind: 'conditional', test: { kind: 'numbertest', op: 'finite', value: v },
+      yes: { kind: 'conditional', test: { kind: 'binary', op: '<', left: i, right: numberIr('f64', '0') }, yes: thrown(unitError),
+        no: { kind: 'host', op: parts ? 'intl.relativeFormatPartsWith' : 'intl.relativeFormatWith', args: [v, i, formatter] } },
+      no: thrown(units(`Value need to be finite number for ${label}`)) };
+    const ir = bind({ kind: 'bind', name: v.name, value: value.ir, then: { kind: 'bind', name: u.name, value: name.ir,
+      then: { kind: 'bind', name: i.name, value: { kind: 'host', op: 'intl.relativeUnit', args: [u] }, then: checked } } });
+    return parts ? partRecords(node, ir) : { type: 'text', ir };
+  }
+  // `of(code)` of a code known at run time with a table of names (`table`: its spec text, or with
+  // `held` an Intl.DisplayNames value): a code that is not well formed throws V8's RangeError.
+  function displayOf(code, table, held) {
+    const name = '__tsr_display_code' + chainCount++;
+    const variable = { kind: 'variable', name };
+    const thrown = { kind: 'some', value: { kind: 'expect', value: { kind: 'undefined', type: 'optionaltext', annotated: true },
+      error: { kind: 'newerror', name: 'RangeError', message: { kind: 'textliteral', units: [...'invalid_argument'].map(c => c.charCodeAt(0)) } } } };
+    return { kind: 'bind', name, value: code, then: { kind: 'conditional',
+      test: { kind: 'host', op: held ? 'intl.displayValidWith' : 'intl.displayValid', args: [variable, table] },
+      yes: { kind: 'host', op: held ? 'intl.displayOfWith' : 'intl.displayOf', args: [variable, table] }, no: thrown } };
   }
   // The two numbers of formatRange: evaluated in order, before the constructor's arguments when
   // those are computed (so they must be pure then).
@@ -13770,12 +13856,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = valueType(typeAt(node));
     const element = type && elementOf(type);
     const fields = element && recordFields(element);
-    const names = ['type', 'value', 'source'];
-    if (!fields || fields.some(field => !names.includes(field.name) || field.type !== 'text')) {
-      fail(node, 'the parts of an Intl format must be typed as records of strings (type, value, source)');
+    const names = ['type', 'value', 'source', 'unit'];
+    if (!fields || fields.some(field => !names.includes(field.name) || field.type !== 'text' && !(field.name === 'unit' && field.type === 'optionaltext'))) {
+      fail(node, 'the parts of an Intl format must be typed as records of strings (type, value, source, unit)');
     }
     const name = '__tsr_part' + chainCount++;
-    const read = field => ({ kind: 'host', op: 'intl.partField',
+    const read = field => ({ kind: 'host', op: field.type === 'text' ? 'intl.partField' : 'intl.partFieldOptional',
       args: [{ kind: 'literal', type: 'f64', value: String(names.indexOf(field.name)) }, { kind: 'variable', name }] });
     const record = recordLiteral(element, fields.map(read));
     return { type, ir: { kind: 'arraycallback', op: 'map', input: ir,
@@ -13794,18 +13880,43 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return undefined;
   }
-  function intlSpec(kind, locales, options, typed = false, ranges = false) {
+  // The text of a string or bigint that Intl.NumberFormat formats exactly.
+  function exactNumberText(value) {
+    return value.type === 'bigint' ? { kind: 'bigintcall', op: 'text', args: [value.ir, numberIr('f64', '10')] } : value.ir;
+  }
+  // Whether the program formats strings or bigints with Intl.NumberFormat values: their specs are
+  // then checked on exact values too.
+  let exactNumbersFound;
+  function exactNumbers() {
+    if (exactNumbersFound !== undefined) return exactNumbersFound;
+    exactNumbersFound = false;
+    const visit = node => {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.arguments.length === 1
+          && ['format', 'formatToParts'].includes(node.expression.name.text)
+          && checker.getTypeAtLocation(node.expression.expression)?.symbol?.name === 'NumberFormat'
+          && checker.getTypeAtLocation(node.arguments[0]).flags & (ts.TypeFlags.StringLike | ts.TypeFlags.BigIntLike)) {
+        exactNumbersFound = true;
+      }
+      if (!exactNumbersFound) ts.forEachChild(node, visit);
+    };
+    for (const file of program.getSourceFiles()) if (!file.isDeclarationFile && !isDefaultLibrary(file)) visit(file);
+    return exactNumbersFound;
+  }
+  function intlSpec(kind, locales, options, typed = false, ranges = false, exact = false) {
     if (kind === 'RelativeTimeFormat') {
-      if (!options?.__unit) return { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
-      return relativeTimeSpec(locales, options);
+      // A formatter value (a typed spec without a unit) holds every unit's spec.
+      if (!options?.__unit) return typed ? relativeTimeValueSpec(locales, options) : { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
+      return relativeTimeSpec(locales, options, typed);
     }
     if (kind === 'ListFormat') return listFormatSpec(locales, options);
     if (kind === 'DisplayNames') {
       const { __unit: code, ...rest } = options ?? {};
+      // A formatter value, or a code known only at run time: the table of the type's names.
+      if (code === undefined && typed) return displayNamesValueSpec(locales, rest);
       const names = new Intl.DisplayNames(locales, rest);
       return { resolved: names.resolvedOptions(), text: code === undefined ? undefined : names.of(code) };
     }
-    return kind === 'PluralRules' ? pluralRulesSpec(locales, options) : numberFormatSpec(locales, options, typed, ranges);
+    return kind === 'PluralRules' ? pluralRulesSpec(locales, options) : numberFormatSpec(locales, options, typed, ranges, exact);
   }
   // `n.toLocaleString(locales, options)`, `Intl.NumberFormat(locales, options).format(n)` and
   // `Intl.PluralRules(locales, options).select(n)` (`node.arguments` are the locales and options,
@@ -13814,8 +13925,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // the run-time formatter reads (native/src/host/intl.rs).
   // With `parts`, the result is formatToParts' list of parts (see partRecords); with `parts`
   // 'spec' and no value, the (typed) spec a formatter value holds.
-  // With `parts` 'range' or 'rangeParts', `value` is formatRange's two numbers.
-  function intlLocaleCall(node, kind, value, locals, unit, parts = false) {
+  // With `parts` 'range' or 'rangeParts', `value` is formatRange's two numbers. With `exact`,
+  // `value` is the text of a string or bigint, formatted exactly.
+  function intlLocaleCall(node, kind, value, locals, unit, parts = false, exact = false) {
     // 'display': Intl.DisplayNames `of(code)` (the code given as `unit`), an optional string.
     const display = parts === 'display';
     const spec = parts === 'spec' || display;
@@ -13899,11 +14011,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       error: { kind: 'newerror', name, message: literal(message) } });
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes
       : { kind: 'conditional', test, yes, no };
-    function format({ tag }, options = config, index = 0) {
-      if (index === fields.length) {
+    function format({ tag }, options = config, index = 0, list = fields) {
+      // A conditional's options (see dateLocaleOptions).
+      if (list[index]?.variants) {
+        const [yes, no] = list[index].variants.map(variant => format({ tag }, { ...options, ...variant.config }, 0,
+          [...variant.fields, ...list.slice(index + 1)]));
+        return choose({ kind: 'variable', name: list[index].name }, yes, no);
+      }
+      if (index === list.length) {
         let text;
         try {
-          text = intlSpec(kind, tag, options, Boolean(parts), range || spec && kind === 'NumberFormat' && numberRanges()).text;
+          text = intlSpec(kind, tag, options, Boolean(parts), range || spec && kind === 'NumberFormat' && numberRanges(),
+            exact || spec && kind === 'NumberFormat' && exactNumbers()).text;
         } catch (error) {
           if (error instanceof IntlUnsupported) fail(node, `Unsupported ${label} for ${tag}: ${error.message}`);
           if (!computed) fail(node, `Invalid ${label} options: ` + error.message);
@@ -13918,19 +14037,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (kind === 'RelativeTimeFormat') {
           // A value that is not finite throws, as in Node.js.
           return { kind: 'conditional', test: { kind: 'numbertest', op: 'finite', value: input },
-            yes: { kind: 'host', op: 'intl.relativeFormat', args: [input, literal(text)] },
-            no: failure('RangeError', 'Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()') };
+            yes: { kind: 'host', op: parts ? 'intl.relativeFormatParts' : 'intl.relativeFormat', args: [input, literal(text)] },
+            no: failure('RangeError', `Value need to be finite number for Intl.RelativeTimeFormat.prototype.${parts ? 'formatToParts' : 'format'}()`) };
         }
         const op = kind === 'PluralRules' ? 'intl.pluralSelect' : kind === 'ListFormat' ? (parts ? 'intl.listFormatParts' : 'intl.listFormat')
-          : parts ? 'intl.numberFormatParts' : 'intl.numberFormat';
+          : exact ? parts ? 'intl.numberFormatTextParts' : 'intl.numberFormatText' : parts ? 'intl.numberFormatParts' : 'intl.numberFormat';
         return { kind: 'host', op, args: [input, literal(text)] };
       }
-      const { key, choices, name, optional } = fields[index];
+      const { key, choices, name, optional } = list[index];
       const variable = { kind: 'variable', name };
       const left = optional ? { kind: 'unwrap', value: variable } : variable;
       let result;
       for (const choice of choices) {
-        const branch = format({ tag }, choice === undefined ? options : { ...options, [key]: choice }, index + 1);
+        const branch = format({ tag }, choice === undefined ? options : { ...options, [key]: choice }, index + 1, list);
         if (!result) result = branch;
         else {
           const test = choice === undefined ? { kind: 'isundefined', value: variable, negate: false }
@@ -13963,18 +14082,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fields = [];
     const seen = new Set();
     let optionalRecord;
+    // A later property overrides an earlier one (after a spread): its choice and value are
+    // dropped, though its expression still runs.
+    function override(key) {
+      delete config[key];
+      const index = fields.findIndex(field => field.key === key);
+      if (index >= 0) fields.splice(index, 1);
+    }
+    // `type` is the value's type, or a list of the types it can have.
     function option(key, value, type, arg, optionalProperty = false) {
-      const parts = type.isUnion() ? type.types : [type];
+      const parts = Array.isArray(type) ? type.flatMap(t => t.isUnion() ? t.types : [t]) : type.isUnion() ? type.types : [type];
       const optional = optionalProperty || parts.some(t => t.flags & ts.TypeFlags.Undefined);
       const present = parts.filter(t => !(t.flags & ts.TypeFlags.Undefined));
       const expected = schema.number.includes(key) ? 'f64' : schema.bool.includes(key)
         && present.every(t => t.flags & ts.TypeFlags.BooleanLiteral) ? 'bool' : 'text';
       const invalid = () => fail(value, `${schema.label} options require literal values or finite choices of the expected type`);
-      const choices = present.map(t => {
+      const choices = [...new Set(present.map(t => {
         if (expected === 'bool' && t.flags & ts.TypeFlags.BooleanLiteral) return t.intrinsicName === 'true';
         if (expected === 'f64' && t.isNumberLiteral() || expected === 'text' && t.isStringLiteral()) return t.value;
         invalid();
-      });
+      }))];
       // The first value is the default branch. Check optional absence
       // on the outside, before any read of the contained value.
       if (expected === 'bool') choices.sort();
@@ -13983,6 +14110,51 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = '__tsr_locale_option' + chainCount++;
       (optionalRecord?.reads ?? bindings).push({ name, value: arg.ir });
       fields.push({ key, choices, name, optional });
+    }
+    if (object && ts.isConditionalExpression(object)) {
+      conditionalOptions(object);
+      return { config, fields };
+    }
+    // `test ? { ... } : { ... }`: the test runs first and chooses one object's options (a field
+    // with `variants`, see format in dateLocaleCall). Values other than literals must be pure,
+    // since they run before the test chooses.
+    function conditionalOptions(conditional) {
+      const test = condition(conditional.condition, locals);
+      if (test.type !== 'bool') fail(conditional, 'conditional requires a boolean test');
+      const name = '__tsr_locale_test' + chainCount++;
+      bindings.push({ name, value: test.ir });
+      const variants = [conditional.whenTrue, conditional.whenFalse].map(branch => {
+        const object = stripAssertions(branch);
+        const chosen = { config: Object.create(null), fields: [] };
+        if (isUndefined(object) && object.kind !== K.NullKeyword) return chosen;
+        if (!ts.isObjectLiteralExpression(object)) fail(branch, `${schema.label} options chosen by a condition must be object literals`);
+        const start = fields.length;
+        for (const property of object.properties) {
+          const shorthand = ts.isShorthandPropertyAssignment(property);
+          const key = (ts.isPropertyAssignment(property) || shorthand) && property.name.text;
+          if (!keys.includes(key)) fail(property, `Unsupported ${schema.label} option in a conditional`);
+          const value = stripAssertions(shorthand ? property.name : property.initializer);
+          if (value.kind !== K.NullKeyword && isUndefined(value)) continue;
+          const literal = literalOption(key, value);
+          if (literal !== undefined) chosen.config[key] = literal;
+          else {
+            if (!isPure(value)) fail(value, `${schema.label} options chosen by a condition take literals or pure values`);
+            option(key, value, checker.getTypeAtLocation(value), expression(value, locals));
+          }
+        }
+        chosen.fields = fields.splice(start);
+        return chosen;
+      });
+      fields.push({ name, variants });
+    }
+    // The value of a literal option (undefined for any other expression).
+    function literalOption(key, value) {
+      if (schema.bool.includes(key) && [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(value.kind)) {
+        return value.kind === ts.SyntaxKind.TrueKeyword;
+      }
+      if (schema.number.includes(key) && ts.isNumericLiteral(value)) return Number(value.text);
+      if (textKey(key) && ts.isStringLiteralLike(value)) return value.text;
+      return undefined;
     }
     if (object && !(ts.isIdentifier(object) && isUndefined(object))) {
       if (!ts.isObjectLiteralExpression(object)) {
@@ -14008,18 +14180,37 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { config, fields, optionalRecord };
       }
       for (const property of object.properties) {
+        // `...record`: each of its fields, as a record argument's (one that may be absent cannot
+        // override an earlier property).
+        if (ts.isSpreadAssignment(property)) {
+          const source = expression(property.expression, locals);
+          const members = recordFields(source.type);
+          if (!members || tupleOf(source.type)) fail(property, `${schema.label} options can spread only a record`);
+          const type = checker.getNonNullableType(checker.getTypeAtLocation(property.expression));
+          const name = '__tsr_date_options' + chainCount++;
+          bindings.push({ name, value: source.ir });
+          for (const field of members) {
+            const symbol = type.getProperty(field.name);
+            if (!symbol || !keys.includes(field.name)) fail(property, `Unsupported ${schema.label} option: ` + field.name);
+            const fieldType = checker.getTypeOfSymbol(symbol);
+            const absent = symbol.flags & ts.SymbolFlags.Optional || (fieldType.isUnion() ? fieldType.types : [fieldType]).some(t => t.flags & ts.TypeFlags.Undefined);
+            if (absent && seen.has(field.name)) fail(property, `a spread option that may be absent cannot override ${field.name}`);
+            override(field.name);
+            seen.add(field.name);
+            option(field.name, property, fieldType, { type: field.type, ir: recordRead(field, { kind: 'variable', name }) }, Boolean(symbol.flags & ts.SymbolFlags.Optional));
+          }
+          continue;
+        }
         const shorthand = ts.isShorthandPropertyAssignment(property);
         const key = (ts.isPropertyAssignment(property) || shorthand) && property.name.text;
-        if (!keys.includes(key) || seen.has(key)) fail(property, `Unsupported or duplicate ${schema.label} option`);
+        if (!keys.includes(key)) fail(property, `Unsupported or duplicate ${schema.label} option`);
+        override(key);
         seen.add(key);
         const value = stripAssertions(shorthand ? property.name : property.initializer);
         if (value.kind !== K.NullKeyword && isUndefined(value)) continue;
-        if (schema.bool.includes(key) && [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(value.kind)) {
-          config[key] = value.kind === ts.SyntaxKind.TrueKeyword;
-        } else if (schema.number.includes(key) && ts.isNumericLiteral(value)) {
-          config[key] = Number(value.text);
-        } else if (textKey(key) && ts.isStringLiteralLike(value)) {
-          config[key] = value.text;
+        const literal = literalOption(key, value);
+        if (literal !== undefined) {
+          config[key] = literal;
         } else {
           // A shorthand name is the property symbol, while its value comes
           // from the enclosing scope. Keep ordinary cell and optional reads.
@@ -14084,10 +14275,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const shape = format.formatToParts(months?.[0] ?? sample);
     // V8 normalizes ICU's narrow no-break spaces in format() but not formatToParts().
     const normalize = parts ? text => text : text => text.replaceAll('\u202f', ' ');
-    if (parts && hebrew) fail(node, 'formatToParts of the Hebrew calendar is unsupported');
-    if (parts && resolved.calendar === 'coptic' && shape.some(p => p.type === 'era')) {
-      fail(node, 'formatToParts of Coptic eras is unsupported');
-    }
     const unsupported = field => fail(node, 'Unsupported Date ' + field + ' format for ' + resolved.locale);
     const probe = t => {
       let fields = format.formatToParts(t);

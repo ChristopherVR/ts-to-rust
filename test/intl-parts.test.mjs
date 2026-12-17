@@ -230,6 +230,58 @@ export function values(): string {
 `, ['ranges', 'values']);
 });
 
+test('Intl.RelativeTimeFormat formatToParts and formatter values match Node.js', async t => {
+  await compareStrings(t, ASCII + `
+const VALUES = [0, -0, 1, -1, 2, -2, 1.004, -1.5, 1234.5, -1e21, 0.0049, 3];
+const auto = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+type Unit = 'day' | 'weeks' | 'quarter';
+
+function show(parts: Intl.RelativeTimeFormatPart[]): string {
+  return parts.map(p => p.type + '=' + p.value + ('unit' in p ? '@' + p.unit : '')).join(',');
+}
+
+export function parts(): string {
+  const out: string[] = [];
+  for (const x of VALUES) {
+    out.push(show(auto.formatToParts(x, 'day')), show(new Intl.RelativeTimeFormat('de', { style: 'short' }).formatToParts(x, 'months')));
+  }
+  return ascii(out.join('|'));
+}
+
+function make(locale: 'en' | 'fr' | 'ja', numeric: 'auto' | 'always'): Intl.RelativeTimeFormat {
+  return new Intl.RelativeTimeFormat(locale, { numeric });
+}
+
+export function values(): string {
+  const formats = [make('en', 'auto'), make('fr', 'always'), make('ja', 'always'), auto];
+  const units: string[] = ['second', 'minutes', 'hour', 'days', 'week', 'month', 'quarters', 'year', 'fortnight', 'Day', 's'];
+  const out: string[] = [];
+  for (const format of formats) {
+    for (const unit of units) {
+      for (const x of [-1, 2.5, NaN]) {
+        try {
+          out.push(format.format(x, unit as Intl.RelativeTimeFormatUnit), show(format.formatToParts(x, unit as Intl.RelativeTimeFormatUnit)));
+        } catch (error) {
+          out.push(String(error));
+        }
+      }
+    }
+  }
+  out.push(auto.resolvedOptions().numeric);
+  return ascii(out.join('|'));
+}
+
+const short = new Intl.RelativeTimeFormat('es', { style: 'narrow' });
+export function chosen(unit: Unit): string {
+  const held = [short];
+  return ascii(held[0]!.format(-3, unit) + ' ' + show(short.formatToParts(1, unit)));
+}
+export function units(): string {
+  return ['day', 'weeks', 'quarter'].map(u => chosen(u as Unit)).join('|');
+}
+`, ['parts', 'values', 'units']);
+});
+
 test('Intl.ListFormat gives Node.js lists', async t => {
   await compareStrings(t, ASCII + `
 const WORDS = ['', 'i', 'Ignacio', 'hielo', 'hia', 'o', 'Hola', '8', '11', '110', 'apple', '\\u05e9\\u05dc\\u05d5\\u05dd', '1', 'b'];
@@ -296,14 +348,48 @@ export function names(): string {
 `, ['names']);
 });
 
+test('Intl.DisplayNames of codes known at run time and as values match Node.js', async t => {
+  await compareStrings(t, ASCII + `
+const CODES: string[] = ['US', 'us', 'Us', 'DE', 'ZZ', 'QQ', '419', '999', '001', 'USA', 'U1', '', 'Latn', 'latn', 'LATN', 'Cyrl',
+  'Zzzz', 'Qaaa', 'Lat', 'EUR', 'eur', 'uSd', 'XXX', 'QQQ', 'EU', 'year', 'weekOfYear', 'Year', 'week', 'dayPeriod', 'timeZoneName'];
+type Kind = 'region' | 'script' | 'currency' | 'dateTimeField';
+const regions = new Intl.DisplayNames('fr', { type: 'region' });
+
+function names(locale: 'en' | 'ja', type: Kind, fallback: 'code' | 'none'): Intl.DisplayNames {
+  return new Intl.DisplayNames(locale, { type, fallback });
+}
+
+export function looked(): string {
+  const out: string[] = [];
+  const held = [names('en', 'region', 'code'), names('ja', 'script', 'none'), names('en', 'currency', 'code'),
+    names('ja', 'dateTimeField', 'none'), names('en', 'region', 'none')];
+  for (const code of CODES) {
+    for (const format of held) {
+      try {
+        out.push(format.of(code) ?? '-');
+      } catch (error) {
+        out.push(String(error));
+      }
+    }
+    try {
+      out.push(regions.of(code) ?? '-', new Intl.DisplayNames('de', { type: 'currency', style: 'narrow' }).of(code) ?? '-');
+    } catch (error) {
+      out.push(String(error));
+    }
+  }
+  return ascii(out.join('|'));
+}
+`, ['looked']);
+});
+
 test('Intl formats that cannot match ICU fail at conversion', async t => {
   await rejects(t, [
     ['collator', "export function f(a: string, b: string): number { return new Intl.Collator('en').compare(a, b); }\n", /Intl.Collator is not supported: the runtime has no ICU collation data/u],
     ['sort by collator', "export function f(a: string[]): string[] { return a.sort(new Intl.Collator('de').compare); }\n", /Intl.Collator is not supported/u],
     ['segmenter', "export function f(a: string): number { return [...new Intl.Segmenter('en').segment(a)].length; }\n", /Intl.Segmenter is not supported: the runtime has no ICU segmentation data/u],
-    ['display code', "export function f(a: string): string { return new Intl.DisplayNames('en', { type: 'region' }).of(a) ?? ''; }\n",
-      /the code of Intl.DisplayNames of must be a literal or a finite union of literals/u],
-    ['display value', "export function f(): Intl.DisplayNames { return new Intl.DisplayNames('en', { type: 'region' }); }\n", /unsupported result type: Intl\.DisplayNames: a formatter has no run-time value/u],
+    ['display language code', "export function f(a: string): string { return new Intl.DisplayNames('en', { type: 'language' }).of(a) ?? ''; }\n",
+      /the names of language codes known only at run time are unbounded/u],
+    ['display calendar value', "export function f(): Intl.DisplayNames { return new Intl.DisplayNames('en', { type: 'calendar' }); }\n", /the names of calendar codes known only at run time are unbounded/u],
     ['date range time zone name', "export function f(a: number, b: number): string { return new Intl.DateTimeFormat('en', { timeZoneName: 'short', timeZone: 'UTC' }).formatRange(a, b); }\n", /ranges with a time zone name/u],
     ['date range calendar', "export function f(a: number, b: number): string { return new Intl.DateTimeFormat('en-u-ca-japanese', { timeZone: 'UTC' }).formatRange(a, b); }\n", /ranges need the Gregorian calendar/u],
   ]);

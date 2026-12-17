@@ -175,6 +175,88 @@ pub mod __tsr_host_intl {
         plural_select(value, &rules.0)
     }
 
+    /// An `Intl.DisplayNames` held as a value: its table (see `display_of`).
+    #[derive(Clone)]
+    pub struct DisplayNames(Arc<[u16]>);
+
+    impl DisplayNames {
+        pub fn new(spec: &[u16]) -> Self {
+            DisplayNames(Arc::from(spec))
+        }
+    }
+
+    pub fn display_valid_with(code: &[u16], names: DisplayNames) -> bool {
+        display_valid(code, &names.0)
+    }
+
+    pub fn display_of_with(code: &[u16], names: DisplayNames) -> Option<Vec<u16>> {
+        display_of(code, &names.0)
+    }
+
+    /// Whether `code` is well formed for the table's type (src/intl.mjs's
+    /// `displayNamesValueSpec`): of another, `of` throws a RangeError.
+    pub fn display_valid(code: &[u16], spec: &[u16]) -> bool {
+        let text = String::from_utf16_lossy(spec);
+        let kind = text.split('\u{1}').nth(1).unwrap_or_default();
+        let letters = |length: usize| {
+            code.len() == length
+                && code
+                    .iter()
+                    .all(|unit| u8::try_from(*unit).is_ok_and(|b| b.is_ascii_alphabetic()))
+        };
+        match kind {
+            "region" => {
+                letters(2)
+                    || code.len() == 3
+                        && code
+                            .iter()
+                            .all(|unit| u8::try_from(*unit).is_ok_and(|b| b.is_ascii_digit()))
+            }
+            // (V8 takes an empty script code, which has no name.)
+            "script" => code.is_empty() || letters(4),
+            "currency" => letters(3),
+            _ => {
+                const FIELDS: [&str; 12] = [
+                    "era",
+                    "year",
+                    "quarter",
+                    "month",
+                    "weekOfYear",
+                    "weekday",
+                    "day",
+                    "dayPeriod",
+                    "hour",
+                    "minute",
+                    "second",
+                    "timeZoneName",
+                ];
+                FIELDS.contains(&String::from_utf16_lossy(code).as_str())
+            }
+        }
+    }
+
+    /// `Intl.DisplayNames.prototype.of` of a well-formed code with a table: `D1`, the type, the
+    /// fallback, then each code and its name (separated by U+0002). Currencies are looked up in
+    /// any case, other codes as given; a code without a name is itself or undefined.
+    pub fn display_of(code: &[u16], spec: &[u16]) -> Option<Vec<u16>> {
+        let text = String::from_utf16_lossy(spec);
+        let mut fields = text.split('\u{1}');
+        let kind = fields.nth(1).unwrap_or_default();
+        let fallback = fields.next().unwrap_or_default();
+        let mut key = String::from_utf16_lossy(code);
+        if kind == "currency" {
+            key.make_ascii_uppercase();
+        }
+        for entry in fields {
+            if let Some((known, name)) = entry.split_once('\u{2}')
+                && known == key
+            {
+                return Some(name.encode_utf16().collect());
+            }
+        }
+        (fallback == "code").then(|| code.to_vec())
+    }
+
     /// An `Intl.DateTimeFormat` held as a value: the parts of a valid time, as `formatToParts`
     /// gives them (each part's type and text separated by U+0001).
     #[derive(Clone)]
@@ -231,6 +313,11 @@ pub mod __tsr_host_intl {
 
     pub fn date_parts_with(time: f64, format: DateTimeFormat) -> Vec<Vec<u16>> {
         (format.0)(time)
+    }
+
+    /// The parts of a date, or none on the days ICU cannot format (where V8 throws).
+    pub fn some_parts(parts: Vec<Vec<u16>>) -> Option<Vec<Vec<u16>>> {
+        (!parts.is_empty()).then_some(parts)
     }
 
     /// A decimal `digits * 10^exponent`, its digits (0 to 9) without leading zeros (none for zero).
@@ -361,7 +448,9 @@ pub mod __tsr_host_intl {
         } else {
             let dropped = (m - value.exponent) as usize;
             if dropped >= value.digits.len() {
-                let mut rest = ::std::vec![0; dropped - value.digits.len()];
+                // (Only the first discarded digit and whether any is nonzero matter: an exact
+                // string can have an exponent of millions.)
+                let mut rest = ::std::vec![0; (dropped - value.digits.len()).min(1)];
                 rest.extend_from_slice(&value.digits);
                 (Vec::new(), rest)
             } else {
@@ -591,6 +680,22 @@ pub mod __tsr_host_intl {
                 String::from(trimmed)
             };
             frac = String::from(&moved[e as usize..]);
+        } else if e < 0 {
+            // A negative scientific exponent moves integer digits into the fraction.
+            let shift = e.unsigned_abs() as usize;
+            let mut moved = String::new();
+            while moved.len() + int.len() < shift + 1 {
+                moved.push('0');
+            }
+            moved.push_str(&int);
+            let split = moved.len() - shift;
+            frac = ::std::format!("{}{frac}", &moved[split..]);
+            let trimmed = moved[..split].trim_start_matches('0');
+            int = if trimmed.is_empty() {
+                String::from("0")
+            } else {
+                String::from(trimmed)
+            };
         }
         let trimmed = frac.trim_end_matches('0');
         let fraction = |digits: &str| {
@@ -722,10 +827,53 @@ pub mod __tsr_host_intl {
         affixes: Vec<(&'a str, &'a str, &'a str)>,
     }
 
-    /// `Intl.RelativeTimeFormat.prototype.format` of a finite value for one unit: the phrases of
-    /// `numeric: 'auto'` (each offset and its text, separated by U+0005), then a number spec.
-    pub fn relative_format(value: f64, spec: &[u16]) -> Vec<u16> {
-        let mut sections: Vec<&[u16]> = spec.split(|unit| *unit == 5).collect();
+    /// An `Intl.RelativeTimeFormat` held as a value: the typed spec of each unit (in the order
+    /// of `relative_unit`), separated by U+000F.
+    #[derive(Clone)]
+    pub struct RelativeTimeFormat(Arc<[u16]>);
+
+    impl RelativeTimeFormat {
+        pub fn new(spec: &[u16]) -> Self {
+            RelativeTimeFormat(Arc::from(spec))
+        }
+
+        fn unit(&self, index: f64) -> &[u16] {
+            self.0
+                .split(|unit| *unit == 0x0f)
+                .nth(index as usize)
+                .unwrap_or_default()
+        }
+    }
+
+    /// The index of a unit argument of `format` (singular or plural), or -1 for one that is not
+    /// a unit (which throws a RangeError).
+    pub fn relative_unit(unit: &[u16]) -> f64 {
+        const UNITS: [&str; 8] = [
+            "second", "minute", "hour", "day", "week", "month", "quarter", "year",
+        ];
+        let text = String::from_utf16_lossy(unit);
+        let singular = text.strip_suffix('s').unwrap_or(&text);
+        UNITS
+            .iter()
+            .position(|known| *known == singular)
+            .map_or(-1.0, |index| index as f64)
+    }
+
+    pub fn relative_format_with(value: f64, unit: f64, format: RelativeTimeFormat) -> Vec<u16> {
+        relative_format(value, format.unit(unit))
+    }
+
+    pub fn relative_format_parts_with(
+        value: f64,
+        unit: f64,
+        format: RelativeTimeFormat,
+    ) -> Vec<Vec<u16>> {
+        relative_format_parts(value, format.unit(unit))
+    }
+
+    /// The phrase of `numeric: 'auto'` for `value`, if any, and the number spec.
+    fn relative_phrase(value: f64, spec: &[u16]) -> (Option<Vec<u16>>, &[u16]) {
+        let mut sections: Vec<&[u16]> = spec.split(|unit| *unit == 5).skip(1).collect();
         let number = sections.pop().unwrap_or_default();
         // ICU's test: the hundredfold, rounded half away from zero, within (-2.1, 2.1).
         if value > -2.1 && value < 2.1 {
@@ -737,12 +885,51 @@ pub mod __tsr_host_intl {
                     if let [key, text] = pair
                         && String::from_utf16_lossy(key) == offset
                     {
-                        return text.to_vec();
+                        return (Some(text.to_vec()), number);
                     }
                 }
             }
         }
-        number_format(value, number)
+        (None, number)
+    }
+
+    /// `Intl.RelativeTimeFormat.prototype.format` of a finite value for one unit: the unit's
+    /// singular name, the phrases of `numeric: 'auto'` (each offset and its text), then a number
+    /// spec, separated by U+0005.
+    pub fn relative_format(value: f64, spec: &[u16]) -> Vec<u16> {
+        match relative_phrase(value, spec) {
+            (Some(text), _) => text,
+            (None, number) => number_format(value, number),
+        }
+    }
+
+    /// `formatToParts`: a phrase is one literal; otherwise the number's parts, which carry the
+    /// unit (each part's type, value, an empty source and the unit, separated by U+0001).
+    pub fn relative_format_parts(value: f64, spec: &[u16]) -> Vec<Vec<u16>> {
+        let unit = spec.split(|unit| *unit == 5).next().unwrap_or_default();
+        match relative_phrase(value, spec) {
+            (Some(text), _) => {
+                let mut part: Vec<u16> = "literal\u{1}".encode_utf16().collect();
+                part.extend(text);
+                ::std::vec![part]
+            }
+            (None, number) => {
+                let text = String::from_utf16_lossy(number);
+                number_parts(value, &text)
+                    .into_iter()
+                    .map(|(kind, value)| {
+                        let mut out: Vec<u16> = kind.encode_utf16().collect();
+                        out.push(1);
+                        out.extend(value);
+                        if kind != "literal" {
+                            out.extend([1, 1]);
+                            out.extend_from_slice(unit);
+                        }
+                        out
+                    })
+                    .collect()
+            }
+        }
     }
 
     /// Format `value` with a spec from src/intl.mjs's `serialize`.
@@ -778,6 +965,13 @@ pub mod __tsr_host_intl {
             .to_vec()
     }
 
+    /// An optional field of a part (`unit`, which only number parts of a relative time have).
+    pub fn part_field_optional(index: u32, part: &[u16]) -> Option<Vec<u16>> {
+        part.split(|unit| *unit == 1)
+            .nth(index as usize)
+            .map(<[u16]>::to_vec)
+    }
+
     /// A run of parts in a spec field: in a typed spec (`N2`) types and values separated by
     /// U+0004, otherwise its text alone.
     fn affix(text: &str, typed: bool) -> Vec<(&str, Vec<u16>)> {
@@ -799,11 +993,138 @@ pub mod __tsr_host_intl {
 
     /// The parts of `value` formatted with a spec: the affixes' parts around the number's.
     fn number_parts(value: f64, text: &str) -> Vec<(&str, Vec<u16>)> {
-        number_entry(value, text).1
+        number_entry(value, None, text).1
     }
 
-    /// The parts of `value` and the key of its affix set (as src/intl.mjs's `rangeEntry`).
-    fn number_entry(value: f64, text: &str) -> (String, Vec<(&str, Vec<u16>)>) {
+    /// `format` of a string (or a bigint's decimal text): src/intl.mjs's `exactValue`.
+    pub fn number_format_text(value: &[u16], spec: &[u16]) -> Vec<u16> {
+        let text = String::from_utf16_lossy(spec);
+        exact_parts(value, &text)
+            .into_iter()
+            .flat_map(|(_, value)| value)
+            .collect()
+    }
+
+    pub fn number_format_text_parts(value: &[u16], spec: &[u16]) -> Vec<Vec<u16>> {
+        let text = String::from_utf16_lossy(spec);
+        exact_parts(value, &text)
+            .into_iter()
+            .map(|(kind, value)| {
+                let mut out: Vec<u16> = kind.encode_utf16().collect();
+                out.push(1);
+                out.extend(value);
+                out
+            })
+            .collect()
+    }
+
+    pub fn number_format_text_with(value: &[u16], format: NumberFormat) -> Vec<u16> {
+        number_format_text(value, &format.0)
+    }
+
+    pub fn number_format_text_parts_with(value: &[u16], format: NumberFormat) -> Vec<Vec<u16>> {
+        number_format_text_parts(value, &format.0)
+    }
+
+    fn exact_parts<'a>(value: &[u16], text: &'a str) -> Vec<(&'a str, Vec<u16>)> {
+        match exact_value(value) {
+            Ok(exact) => number_entry(0.0, Some(&exact), text).1,
+            Err(special) => number_entry(special, None, text).1,
+        }
+    }
+
+    /// ECMA-402's StringToIntlMathematicalValue as V8 applies it: the text without JavaScript
+    /// white space as a StrNumericLiteral, exact (its sign and decimal), except that other text
+    /// is NaN and text whose Number is infinite is that infinity (the `Err` values).
+    fn exact_value(value: &[u16]) -> Result<(bool, Decimal), f64> {
+        let space = |unit: &u16| {
+            matches!(
+                *unit,
+                0x9..=0xd
+                    | 0x20
+                    | 0xa0
+                    | 0x1680
+                    | 0x2000..=0x200a
+                    | 0x2028
+                    | 0x2029
+                    | 0x202f
+                    | 0x205f
+                    | 0x3000
+                    | 0xfeff
+            )
+        };
+        let start = value.iter().position(|unit| !space(unit)).unwrap_or(value.len());
+        let end = value.iter().rposition(|unit| !space(unit)).map_or(start, |end| end + 1);
+        let Ok(text) = String::from_utf16(&value[start..end]) else {
+            return Err(f64::NAN);
+        };
+        let bytes = text.as_bytes();
+        // A non-decimal integer (`0x1F`, `0b101`, `0o17`): exact, however large.
+        if bytes.len() > 2 && bytes[0] == b'0' && matches!(bytes[1] | 0x20, b'x' | b'o' | b'b') {
+            let radix = match bytes[1] | 0x20 {
+                b'x' => 16,
+                b'o' => 8,
+                _ => 2,
+            };
+            let mut digits: Vec<u8> = ::std::vec![0];
+            for byte in &bytes[2..] {
+                let Some(digit) = char::from(*byte).to_digit(radix) else {
+                    return Err(f64::NAN);
+                };
+                // Multiply the decimal digits by the radix and add the digit.
+                let mut carry = digit;
+                for d in digits.iter_mut().rev() {
+                    let current = u32::from(*d) * radix + carry;
+                    *d = (current % 10) as u8;
+                    carry = current / 10;
+                }
+                while carry > 0 {
+                    digits.insert(0, (carry % 10) as u8);
+                    carry /= 10;
+                }
+            }
+            return Ok((false, Decimal::from_digits(digits, 0)));
+        }
+        let (negative, rest) = match bytes.first() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            _ => (false, text.as_str()),
+        };
+        if rest == "Infinity" {
+            return Err(if negative { f64::NEG_INFINITY } else { f64::INFINITY });
+        }
+        let (mantissa, exponent) = match rest.find(['e', 'E']) {
+            Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+            None => (rest, None),
+        };
+        let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digit_run = |run: &str| run.bytes().all(|b| b.is_ascii_digit());
+        let exponent_ok = exponent.is_none_or(|e| {
+            let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+            !digits.is_empty() && digit_run(digits)
+        });
+        if !digit_run(int) || !digit_run(frac) || int.is_empty() && frac.is_empty() && !text.is_empty() || !exponent_ok {
+            return Err(f64::NAN);
+        }
+        if text.parse::<f64>().is_ok_and(f64::is_infinite) {
+            return Err(if negative { f64::NEG_INFINITY } else { f64::INFINITY });
+        }
+        // An exponent beyond i32 is saturated: the double test above caught the large ones.
+        let shift = exponent.map_or(0, |e| e.parse::<i64>().unwrap_or(if e.starts_with('-') { i64::MIN } else { i64::MAX }));
+        let exponent = shift
+            .saturating_sub(frac.len() as i64)
+            .clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2)) as i32;
+        let digits = int.bytes().chain(frac.bytes()).map(|b| b - b'0').collect();
+        Ok((negative, Decimal::from_digits(digits, exponent)))
+    }
+
+    /// The parts of `value` (or of an exact value) and the key of its affix set (as
+    /// src/intl.mjs's `rangeEntry`).
+    fn number_entry<'a>(
+        value: f64,
+        exact: Option<&(bool, Decimal)>,
+        text: &'a str,
+    ) -> (String, Vec<(&'a str, Vec<u16>)>) {
         // A spec with ranges has them after U+0005.
         let text = text.split('\u{5}').next().unwrap_or_default();
         let fields: Vec<&str> = text.split('\u{1}').collect();
@@ -833,6 +1154,17 @@ pub mod __tsr_host_intl {
         let zero_forms: Vec<&str> = field(10).split('\u{2}').collect();
         let rules = field(11);
         let compact = field(12) == "1";
+        // Scientific notation: `s` and the exponent interval, the separator's parts and a negative
+        // exponent's sign parts.
+        let scientific: Option<(i32, &str, &str)> = field(12).strip_prefix('s').map(|rest| {
+            let mut items = rest.split('\u{2}');
+            let interval = items.next().and_then(|i| i.parse().ok()).unwrap_or(1);
+            (
+                interval,
+                items.next().unwrap_or_default(),
+                items.next().unwrap_or_default(),
+            )
+        });
         let magnitudes: Vec<Magnitude> = fields
             .get(13..)
             .unwrap_or_default()
@@ -857,17 +1189,44 @@ pub mod __tsr_host_intl {
             magnitudes.get(index).map_or(0, |m| m.divisor)
         };
 
-        let negative = value.is_sign_negative();
+        let negative = exact.map_or(value.is_sign_negative(), |(negative, _)| *negative);
         let approximate_input =
             rounding.kind == b'f' && rounding.increment != 1 && rounding.increment != 5;
-        let mut source = if approximate_input {
+        let mut source = if let Some((_, decimal)) = exact {
+            decimal.clone()
+        } else if approximate_input {
             approximate(value)
         } else {
             shortest(value)
         };
         source.exponent += shift;
         let mut divisor = 0;
-        let (rounded, min_fraction) = if compact && !source.is_zero() {
+        let (rounded, min_fraction) = if let Some((interval, ..)) = scientific
+            && !source.is_zero()
+        {
+            // ICU's ScientificHandler: the exponent of the leading digit (a multiple of the
+            // interval), again for the next magnitude when rounding carries into it.
+            let exponent_of = |mag: i32| mag - mag.rem_euclid(interval.max(1));
+            let mag = source.magnitude();
+            divisor = exponent_of(mag);
+            let scaled = Decimal {
+                digits: source.digits.clone(),
+                exponent: source.exponent - divisor,
+            };
+            let mut result = apply_rounding(&scaled, &rounding, negative);
+            if !result.0.is_zero() && result.0.magnitude() != mag - divisor {
+                let next = exponent_of(mag + 1);
+                if next != divisor {
+                    let rescaled = Decimal {
+                        digits: result.0.digits.clone(),
+                        exponent: result.0.exponent - (next - divisor),
+                    };
+                    result = apply_rounding(&rescaled, &rounding, negative);
+                    divisor = next;
+                }
+            }
+            result
+        } else if compact && !source.is_zero() {
             let mag = source.magnitude();
             divisor = divisor_for(mag);
             let scaled = Decimal {
@@ -891,7 +1250,7 @@ pub mod __tsr_host_intl {
             apply_rounding(&source, &rounding, negative)
         };
         let zero = rounded.is_zero();
-        let pattern = if zero {
+        let pattern = if zero || scientific.is_some() {
             0
         } else {
             (rounded.magnitude() + divisor).max(0)
@@ -930,6 +1289,17 @@ pub mod __tsr_host_intl {
                 glyph(&mut digits, *digit);
             }
             number.push(("fraction", digits));
+        }
+        if let Some((_, separator, minus)) = scientific {
+            number.extend(affix(separator, typed));
+            if divisor < 0 {
+                number.extend(affix(minus, typed));
+            }
+            let mut digits = Vec::new();
+            for digit in divisor.unsigned_abs().to_string().bytes() {
+                glyph(&mut digits, digit);
+            }
+            number.push(("exponentInteger", digits));
         }
 
         let (prefix, suffix) = if zero {
@@ -979,15 +1349,22 @@ pub mod __tsr_host_intl {
     pub fn number_range_parts(start: f64, end: f64, spec: &[u16]) -> Vec<Vec<u16>> {
         let text = String::from_utf16_lossy(spec);
         let ranges = text.split_once('\u{5}').map_or("", |(_, ranges)| ranges);
-        let (first_key, first) = number_entry(start, &text);
-        let (second_key, second) = number_entry(end, &text);
+        let (first_key, first) = number_entry(start, None, &text);
+        let (second_key, second) = number_entry(end, None, &text);
         let numeric = |parts: Vec<(&str, Vec<u16>)>| -> Vec<(String, Vec<u16>)> {
             parts
                 .into_iter()
                 .filter(|(kind, _)| {
                     matches!(
                         *kind,
-                        "integer" | "group" | "decimal" | "fraction" | "infinity"
+                        "integer"
+                            | "group"
+                            | "decimal"
+                            | "fraction"
+                            | "infinity"
+                            | "exponentSeparator"
+                            | "exponentMinusSign"
+                            | "exponentInteger"
                     )
                 })
                 .map(|(kind, value)| (String::from(kind), value))

@@ -194,6 +194,10 @@ fn texts() -> Scalar {
     Scalar::array(Scalar::Text).expect("an array of strings")
 }
 
+fn optional_texts() -> Scalar {
+    Scalar::optional(texts()).expect("an optional array of strings")
+}
+
 fn text_rows() -> Scalar {
     Scalar::array(texts()).expect("an array of string arrays")
 }
@@ -367,6 +371,14 @@ fn date_time_format() -> Scalar {
 
 fn list_format() -> Scalar {
     Scalar::host(Host::ListFormat)
+}
+
+fn relative_time_format() -> Scalar {
+    Scalar::host(Host::RelativeTimeFormat)
+}
+
+fn display_names() -> Scalar {
+    Scalar::host(Host::DisplayNames)
 }
 
 fn performance_entries() -> Scalar {
@@ -1524,6 +1536,42 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "intl.numberFormatText",
+        INTL,
+        "number_format_text",
+        None,
+        [Text, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.numberFormatTextParts",
+        INTL,
+        "number_format_text_parts",
+        None,
+        [Text, Text],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.numberFormatTextWith",
+        INTL,
+        "number_format_text_with",
+        None,
+        [Text, Value(number_format)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.numberFormatTextPartsWith",
+        INTL,
+        "number_format_text_parts_with",
+        None,
+        [Text, Value(number_format)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
         "intl.numberFormatNew",
         INTL,
         "NumberFormat::new",
@@ -1704,12 +1752,120 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "intl.partFieldOptional",
+        INTL,
+        "part_field_optional",
+        None,
+        [Bits, Text],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
         "intl.relativeFormat",
         INTL,
         "relative_format",
         None,
         [Number, Text],
         Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.someParts",
+        INTL,
+        "some_parts",
+        None,
+        [Value(texts)],
+        Returns::Type(optional_texts),
+        false
+    ),
+    op!(
+        "intl.displayValid",
+        INTL,
+        "display_valid",
+        None,
+        [Text, Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "intl.displayOf",
+        INTL,
+        "display_of",
+        None,
+        [Text, Text],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "intl.displayNamesNew",
+        INTL,
+        "DisplayNames::new",
+        None,
+        [Text],
+        Returns::Type(display_names),
+        false
+    ),
+    op!(
+        "intl.displayValidWith",
+        INTL,
+        "display_valid_with",
+        None,
+        [Text, Value(display_names)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "intl.displayOfWith",
+        INTL,
+        "display_of_with",
+        None,
+        [Text, Value(display_names)],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "intl.relativeFormatParts",
+        INTL,
+        "relative_format_parts",
+        None,
+        [Number, Text],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.relativeTimeFormatNew",
+        INTL,
+        "RelativeTimeFormat::new",
+        None,
+        [Text],
+        Returns::Type(relative_time_format),
+        false
+    ),
+    op!(
+        "intl.relativeUnit",
+        INTL,
+        "relative_unit",
+        None,
+        [Text],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "intl.relativeFormatWith",
+        INTL,
+        "relative_format_with",
+        None,
+        [Number, Number, Value(relative_time_format)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.relativeFormatPartsWith",
+        INTL,
+        "relative_format_parts_with",
+        None,
+        [Number, Number, Value(relative_time_format)],
+        Returns::Type(texts),
         false
     ),
     op!(

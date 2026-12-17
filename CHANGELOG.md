@@ -70,6 +70,14 @@ release workflow uses it as the GitHub release notes.
   entry updates give values in the same places (`String(row[k]!++)`). Module-level `var`, `let`
   patterns and top-level destructuring statements become module state, and a function's `var`
   that closures read only after an assignment no longer needs an initializer.
+- `Intl` covers more of Node.js: `Intl.NumberFormat`'s scientific and engineering notation,
+  exact formatting of strings and `bigint`s (`format('12345678901234567890.5')`, also
+  `bigint.toLocaleString`), `Intl.RelativeTimeFormat`'s `formatToParts` and formatters held as
+  values with a unit known at run time, `Intl.DisplayNames` of region, script, currency and
+  date-time field codes known only at run time (from tables of ICU's names) and as values, the
+  `islamic-umalqura` calendar, `formatToParts` with the Hebrew calendar and Coptic eras, and date
+  options that spread records or choose between object literals with a condition. These failed
+  at conversion before.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

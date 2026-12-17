@@ -149,10 +149,12 @@ pub(crate) enum Host {
     PluralRules,
     DateTimeFormat,
     ListFormat,
+    RelativeTimeFormat,
+    DisplayNames,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 32] = [
+    const ALL: [(Self, &'static str, &'static str); 34] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -272,6 +274,16 @@ impl Host {
             Self::ListFormat,
             "listformat",
             "self::__tsr_host_intl::ListFormat",
+        ),
+        (
+            Self::RelativeTimeFormat,
+            "relativetimeformat",
+            "self::__tsr_host_intl::RelativeTimeFormat",
+        ),
+        (
+            Self::DisplayNames,
+            "displaynames",
+            "self::__tsr_host_intl::DisplayNames",
         ),
     ];
 
