@@ -3,6 +3,13 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.110
+
+- Format, regenerate the examples and the front-end bundle (49d3b66)
+- Read response.body beside streams the program constructs (0a40531)
+
+Built from main commit 49d3b664692c88e5391b1d6aa6b95cea64636e6d.
+
 ## Unreleased
 
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
