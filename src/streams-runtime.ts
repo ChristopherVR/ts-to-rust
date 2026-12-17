@@ -141,6 +141,7 @@ interface __TsrPipeOptions {
   preventClose?: boolean;
   preventAbort?: boolean;
   preventCancel?: boolean;
+  signal?: AbortSignal;
 }
 
 interface __TsrReadableWritablePair<T, W> {
@@ -215,10 +216,11 @@ class __TsrReadableStream<T> {
     const preventAbort = options.preventAbort;
     const preventCancel = options.preventCancel;
     const preventClose = options.preventClose;
+    const signal = options.signal;
     if (this._reader !== undefined) throw __tsrStateError('The ReadableStream is locked');
     if (writable._writer !== undefined) throw __tsrStateError('The WritableStream is locked');
     const promise = __tsrReadableStreamPipeTo<T>(this, writable, preventClose === true, preventAbort === true,
-      preventCancel === true);
+      preventCancel === true, signal);
     __tsrHandled(promise);
     return readable;
   }
@@ -227,10 +229,11 @@ class __TsrReadableStream<T> {
     const preventAbort = options.preventAbort;
     const preventCancel = options.preventCancel;
     const preventClose = options.preventClose;
+    const signal = options.signal;
     if (this._reader !== undefined) return Promise.reject(__tsrStateError('The ReadableStream is locked'));
     if (destination._writer !== undefined) return Promise.reject(__tsrStateError('The WritableStream is locked'));
     return __tsrReadableStreamPipeTo<T>(this, destination, preventClose === true, preventAbort === true,
-      preventCancel === true);
+      preventCancel === true, signal);
   }
 
   tee(): [__TsrReadableStream<T>, __TsrReadableStream<T>] {
@@ -256,6 +259,22 @@ function __tsrCreateReadableStream<T>(start: () => Promise<void> | undefined, pu
     controller._cancelAlgorithm = cancel;
     controller._startResult = start();
   } }, size === undefined ? { highWaterMark } : { highWaterMark, size });
+  return stream;
+}
+
+// ReadableStream.from(asyncGenerator) (readableStreamFromIterable): a stream pulling the
+// generator. Cancelling returns it with undefined rather than the reason, which a generator
+// cannot observe (but for a reason that is a promise, which Node.js's generator awaits).
+function __tsrReadableStreamFrom<T>(iterator: AsyncGenerator<T, unknown, undefined>): __TsrReadableStream<T> {
+  const streams: __TsrReadableStream<T>[] = [];
+  const stream = __tsrCreateReadableStream<T>(() => undefined,
+    (): Promise<void> => __tsrPromiseCall(() => iterator.next().then((result: IteratorResult<T, unknown>) => {
+      const controller = streams[0]!._controller;
+      if (result.done) __tsrReadableStreamDefaultControllerClose<T>(controller);
+      else __tsrReadableStreamDefaultControllerEnqueue<T>(controller, result.value);
+    })),
+    (reason: unknown): Promise<void> => __tsrPromiseCall(() => iterator.return(undefined).then(() => {})), 0, undefined);
+  streams.push(stream);
   return stream;
 }
 
@@ -900,9 +919,33 @@ class __TsrWritableStreamDefaultController<W> {
   _closeAlgorithm: (() => Promise<void>) | undefined = undefined;
   _abortAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;
   _startResult: Promise<void> | undefined = undefined;
+  // Node.js's controller has an AbortController the stream's abort aborts; it is made when its
+  // signal is first read (aborted then with the first reason, if the stream was aborted).
+  _abortController: AbortController | undefined = undefined;
+  _aborted = false;
+  _abortReason: unknown = undefined;
 
   constructor(stream: __TsrWritableStream<W>) {
     this._stream = stream;
+  }
+
+  get signal(): AbortSignal {
+    let controller = this._abortController;
+    if (controller === undefined) {
+      controller = new AbortController();
+      this._abortController = controller;
+      if (this._aborted) controller.abort(this._abortReason);
+    }
+    return controller.signal;
+  }
+
+  _abort(reason: unknown): void {
+    if (!this._aborted) {
+      this._aborted = true;
+      this._abortReason = reason;
+    }
+    const controller = this._abortController;
+    if (controller !== undefined) controller.abort(reason);
   }
 
   _start(started: Promise<void>): void {
@@ -927,6 +970,7 @@ class __TsrWritableStreamDefaultController<W> {
 function __tsrWritableStreamAbort<W>(stream: __TsrWritableStream<W>, reason: unknown): Promise<void> {
   const state = stream._state;
   if (state === 'closed' || state === 'errored') return Promise.resolve();
+  stream._controller._abort(reason);
   const pending = stream._pendingAbortRequest;
   if (pending !== undefined) return pending.abort.promise;
   let wasAlreadyErroring = false;
@@ -1237,6 +1281,8 @@ function __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller:
 const __TSR_ABORT_DEST = 0;
 const __TSR_CANCEL_SOURCE = 1;
 const __TSR_CLOSE_DEST = 2;
+// The pipe's signal aborted: abort the destination and cancel the source, as not prevented.
+const __TSR_SIGNAL_ACTIONS = 3;
 
 class __TsrPipeState {
   currentWrite: Promise<void> = Promise.resolve();
@@ -1253,6 +1299,8 @@ class __TsrPipe<T> {
   preventCancel: boolean;
   state = new __TsrPipeState();
   promise = new __TsrVoidDeferred();
+  signal: AbortSignal | undefined = undefined;
+  abortListener: () => void = () => {};
 
   constructor(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>, reader: __TsrReadableStreamDefaultReader<T>,
       writer: __TsrWritableStreamDefaultWriter<T>, preventClose: boolean, preventAbort: boolean, preventCancel: boolean) {
@@ -1268,11 +1316,23 @@ class __TsrPipe<T> {
   finalize(rejected: boolean, error: unknown): void {
     __tsrWritableStreamDefaultWriterRelease<T>(this.writer);
     __tsrReadableStreamReaderGenericRelease<T>(this.reader);
+    const signal = this.signal;
+    if (signal !== undefined) signal.removeEventListener('abort', this.abortListener);
     if (rejected) this.promise.reject(error);
     else this.promise.resolve();
   }
 
   action(kind: number, error: unknown): Promise<void> {
+    if (kind === __TSR_SIGNAL_ACTIONS) {
+      const promises: Promise<void>[] = [];
+      if (!this.preventAbort) {
+        promises.push(this.dest._state === 'writable' ? __tsrWritableStreamAbort<T>(this.dest, error) : Promise.resolve());
+      }
+      if (!this.preventCancel) {
+        promises.push(this.source._state === 'readable' ? __tsrReadableStreamCancel<T>(this.source, error) : Promise.resolve());
+      }
+      return __tsrSafePromiseAll(promises);
+    }
     if (kind === __TSR_ABORT_DEST) return __tsrWritableStreamAbort<T>(this.dest, error);
     if (kind === __TSR_CANCEL_SOURCE) return __tsrReadableStreamCancel<T>(this.source, error);
     return __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<T>(this.writer);
@@ -1315,14 +1375,44 @@ class __TsrPipe<T> {
     else this.shutdown(true, error);
   }
 
+  // abortAlgorithm: the signal's reason (a DOMException or the program's value) is the error.
+  aborted(reason: unknown): void {
+    this.shutdownWithAnAction(__TSR_SIGNAL_ACTIONS, reason, true, reason);
+  }
+
   sourceClosed(): void {
     if (!this.preventClose) this.shutdownWithAnAction(__TSR_CLOSE_DEST, undefined, false, undefined);
     else this.shutdown(false, undefined);
   }
 }
 
+class __TsrPipeCount {
+  value = 1;
+}
+
+// SafePromiseAll: each promise followed by a promise of Node.js's SafePromise, all of them by
+// SafePromise.all (as Promise.all settles), and that by the result.
+function __tsrSafePromiseAll(promises: Promise<void>[]): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const all = new __TsrVoidDeferred();
+    const remaining = new __TsrPipeCount();
+    for (const promise of promises) {
+      const wrapped = new Promise<void>((done, fail) => { promise.then(() => done(), (error: unknown) => fail(error)); });
+      remaining.value++;
+      wrapped.then(() => {
+        remaining.value--;
+        if (remaining.value === 0) all.resolve();
+      }, (error: unknown) => all.reject(error));
+    }
+    remaining.value--;
+    if (remaining.value === 0) all.resolve();
+    all.promise.then(() => resolve(), (error: unknown) => reject(error));
+  });
+}
+
 function __tsrReadableStreamPipeTo<T>(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>,
-    preventClose: boolean, preventAbort: boolean, preventCancel: boolean): Promise<void> {
+    preventClose: boolean, preventAbort: boolean, preventCancel: boolean,
+    signal: AbortSignal | undefined): Promise<void> {
   // The reader and writer throw (and the pipe rejects) only when the stream is locked.
   if (source._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));
   if (dest._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));
@@ -1330,6 +1420,16 @@ function __tsrReadableStreamPipeTo<T>(source: __TsrReadableStream<T>, dest: __Ts
   const writer = new __TsrWritableStreamDefaultWriter<T>(dest);
   source._disturbed = true;
   const pipe = new __TsrPipe<T>(source, dest, reader, writer, preventClose, preventAbort, preventCancel);
+  if (signal !== undefined) {
+    if (signal.aborted) {
+      pipe.aborted(signal.reason);
+      return pipe.promise.promise;
+    }
+    // addAbortListener: a listener run once.
+    pipe.signal = signal;
+    pipe.abortListener = () => pipe.aborted(signal.reason);
+    signal.addEventListener('abort', pipe.abortListener, { once: true });
+  }
   __tsrHandled(__tsrPipeRun<T>(pipe.state, reader, writer));
   // watchErrored(source), watchErrored(dest), watchClosed(source)
   if (source._state === 'errored') pipe.sourceErrored(source._storedError);
@@ -1688,6 +1788,11 @@ async function __tsrInflaterFlush(inflater: number,
     for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));
     __tsrInflaterClose(inflater);
   }
+}
+
+// A format computed at run time (of a union of the formats): the inflater's mode.
+function __tsrDecompressionFormat(format: string): number {
+  return format === 'deflate' ? 0 : format === 'deflate-raw' ? 1 : 2;
 }
 
 class __TsrDecompressionStream {

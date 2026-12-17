@@ -134,10 +134,12 @@ export function runRust(rust, deps, names, cwd = undefined, envs = undefined) {
 }
 
 // Compiles `source` and compares the Rust binary's output with Node running the same program
-// (bundled with esbuild). Returns the workspace and the printed lines.
-export async function matchesNode(t, source, expected) {
+// (bundled with esbuild). Returns the workspace and the printed lines. `modules` maps further
+// file names to their source, for programs of several modules.
+export async function matchesNode(t, source, expected, modules = {}) {
   const space = workspace(t);
   space.write('entry.ts', source);
+  for (const [path, text] of Object.entries(modules)) space.write(path, text);
   await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true,
     platform: 'node', format: 'cjs', logLevel: 'silent' });
   const exports = Object.keys(createRequire(join(space.root, 'entry.ts'))('./bundle.cjs'));
