@@ -175,10 +175,13 @@ const heldObject = member => elementOf(member) && !hasFn(member)
 const heldMember = member => member === 'bytes' ? 'typed<u8>' : member;
 const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
-const mapOf = type => /^map<(f64|bool|text|symbol|module),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module)>$/u.exec(type ?? '')?.[1];
+// Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
+// identity.
+const mapOf = type => /^map<(f64|bool|text|symbol|module|class<[\w$]+>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|class<[\w$]+>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
 const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module']);
+const isCollectionKey = key => collectionKeys.has(key) || /^class<[\w$]+>$/u.test(key ?? '');
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // The weak collections and references, by their compiler type's name.
@@ -440,7 +443,10 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   }
   // Decorated classes, `accessor` fields and mixins are written another way first (see
   // src/class-rewrite.mjs); the rewritten program must check too.
-  const rewritten = rewriteClasses(program, source, host, fail);
+  // The names JavaScript gives classes the rewrite declares under other names (a mixin applied
+  // in a module-level const makes an anonymous class), by file and class name.
+  const classNames = new Map();
+  const rewritten = rewriteClasses(program, source, host, fail, undefined, undefined, classNames);
   if (rewritten) {
     program = rewritten;
     source = program.getSourceFile(input);
@@ -465,7 +471,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   }
 
   return analyzeSource(source, program, project, { allowPackages, compilePackages, interopPackages,
-    units: units && unitContext(program, units), environment: lowered?.environment ?? [], browser: target === 'browser' });
+    units: units && unitContext(program, units), environment: lowered?.environment ?? [], browser: target === 'browser', classNames });
 }
 
 // Whether a module only declares, imports and re-exports types: every top-level statement is a
@@ -581,7 +587,7 @@ function failShared(node, kind, message) {
   }
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -2085,7 +2091,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // Keys compare with SameValueZero; object keys (reference identity) are unsupported.
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
       const key = keyType && valueType(keyType);
-      if (!collectionKeys.has(key)) return undefined;
+      if (!isCollectionKey(key)) return undefined;
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
       const value = valueTypeArgument && toFunc(ownedType(valueTypeArgument));
       return value && value !== 'bytes' && value !== 'dataview' && !hasFn(value) ? `map<${key},${value}>` : undefined;
@@ -3628,7 +3634,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A Map or Set names its unsupported key or value rather than its first method.
     if (COLLECTIONS.has(defined.symbol?.name) && defined.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       const [key, value] = checker.getTypeArguments(defined);
-      if (key && !collectionKeys.has(valueType(key))) return `${name} (key ${typeName(key)}: only numbers, strings, booleans and symbols)`;
+      if (key && !isCollectionKey(valueType(key))) return `${name} (key ${typeName(key)}: only numbers, strings, booleans, symbols and class instances)`;
       return value && !ownedType(value) ? `${name} (value ${unsupportedType(value, depth + 1)})` : name;
     }
     for (const property of checker.getPropertiesOfType(defined)) {
@@ -7444,6 +7450,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         }
       }
+      // `A === B` of two names of classes (two applications of a mixin in module-level consts):
+      // each names one class for good, so the result is known and evaluating them has no effects.
+      if (strictEquality.has(node.operatorToken.kind)) {
+        const named = side => {
+          const inner = stripAssertions(side);
+          return ts.isIdentifier(inner) ? classBySymbol.get(targetSymbol(inner)) : undefined;
+        };
+        const [first, second] = [named(node.left), named(node.right)];
+        if (first && second) {
+          return { type: 'bool', ir: (first === second) === (node.operatorToken.kind === K.EqualsEqualsEqualsToken) ? TRUE : FALSE };
+        }
+      }
       const left = expression(node.left, locals);
       const rhs = stripAssertions(node.right);
       const emptyFallback = [K.QuestionQuestionToken, K.BarBarToken].includes(node.operatorToken.kind)
@@ -9165,6 +9183,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (inspectClasses.has(root)) return { t: 'ref', id: inspectClasses.get(root).id };
       const hierarchy = classList.filter(info => info.root.name === root && !info.template);
       if (!hierarchy.length || hierarchy.some(info => info.root === errorRoot || info.synthetic)) unsupported('this object');
+      // The objects standing for classes (src/constructor-values.mjs) print as `[class Dog]` in
+      // Node.js only as direct arguments of console methods.
+      if (hierarchy.some(info => info.members.has('__test') && info.members.has('__new'))) unsupported('a class inside another value');
       const entry = { id: inspectTable.length, shape: { t: 'class', root, classes: [] }, conversions: new Set() };
       inspectTable.push(entry.shape);
       inspectClasses.set(root, entry);
@@ -9177,7 +9198,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         }
         if (info.abstract) continue;
-        const label = info.node?.name?.text ?? info.tsName;
+        const label = inspectedClassName(info);
         if (!label) unsupported('an object of an anonymous class');
         const fields = ownFields(info).map(field => {
           if (hasFn(field.type) || /^func</u.test(field.type)) unsupported(`an object with the function field ${field.key}`);
@@ -9738,7 +9759,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function collectionProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     if (WEAK_TYPES.has(name)) weakProblem(node, type);
-    fail(node, 'Map and Set keys must be numbers, strings, booleans or symbols (object keys compare by identity), '
+    fail(node, 'Map and Set keys must be numbers, strings, booleans, symbols or class instances (other objects compare by identity too, which compiled keys of those types do not), '
       + 'with supported values: ' + unsupportedType(type));
   }
 
@@ -19905,8 +19926,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // The name of a class as JavaScript gives it (`constructor.name`).
+  // The name JavaScript gives a class: its own name, else the binding's; a class the rewrite
+  // declared for an anonymous class (a mixin applied in a module-level const) has ''.
+  function jsClassName(info) {
+    const declared = info.node && classNames?.get(`${info.node.getSourceFile().fileName}\0${info.tsName}`);
+    if (declared !== undefined) return declared;
+    return info.node?.name?.text ?? info.tsName;
+  }
+
+  // The name util.inspect shows for an object of the class: the nearest class of its chain with
+  // a name (it skips anonymous classes).
+  function inspectedClassName(info) {
+    if (!info.node) return info.tsName;
+    for (let current = info; current?.node; current = current.base) {
+      const name = jsClassName(current);
+      if (name) return name;
+    }
+    return undefined;
+  }
+
   function className_(info, node) {
-    const name = info.node?.name?.text ?? (info.node && info.tsName);
+    const name = info.node && jsClassName(info);
     if (!name) fail(node, 'reading constructor.name of a caught value that may be an object of an anonymous class is unsupported');
     return name;
   }
@@ -20229,7 +20269,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       try {
         for (const info of members) {
           if (info.abstract) continue;
-          const label = info.node?.name?.text;
+          const label = info.node?.name && inspectedClassName(info);
           if (info.generic || !label || !/^[A-Za-z_$][\w$]*$/u.test(label)) return false;
           let tagMember;
           for (let current = info; current; current = current.base) {
@@ -23278,7 +23318,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declaration = checker.getSymbolAtLocation(node.name)?.valueDeclaration;
       if (info && !info.template && declaration?.getSourceFile().isDeclarationFile && ts.isInterfaceDeclaration(declaration.parent)
           && declaration.parent.name.text === 'Function') {
-        return { type: 'text', ir: textLiteral(className_(info, node)) };
+        return { type: 'text', ir: textLiteral(info.node ? jsClassName(info) : className_(info, node)) };
       }
     }
     const member = memberAt(node);

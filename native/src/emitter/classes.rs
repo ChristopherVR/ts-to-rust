@@ -476,6 +476,12 @@ impl<'m> Emitter<'m> {
             for member in members {
                 self.handle_roots(member, out, records);
             }
+        } else if let Some(key) = ty.map_key().filter(|key| key.class_name().is_some()) {
+            // A Map or Set keyed by objects holds them in its keys.
+            out.insert(key.class_name().unwrap_or_default());
+            if let Some(value) = ty.map_value() {
+                self.handle_roots(value, out, records);
+            }
         } else if let Some(inner) = ty
             .defined()
             .or_else(|| ty.element())
@@ -573,6 +579,20 @@ impl<'m> Emitter<'m> {
                         body,
                     ));
                 }
+            }
+            return (!lines.is_empty()).then_some(lines);
+        }
+        if let Some(key) = ty.map_key().filter(|key| key.class_name().is_some()) {
+            // Objects as Map keys or Set elements: each key, then each value of a Map.
+            let mut lines = Vec::new();
+            if let Some(body) = self.trace_value(key, &binding, group, records, depth + 1) {
+                let keys = if ty.is_set() { "iter" } else { "keys" };
+                lines.extend(block(format!("for {binding} in {value}.{keys}()"), body));
+            }
+            if let Some(inner) = ty.map_value()
+                && let Some(body) = self.trace_value(inner, &binding, group, records, depth + 1)
+            {
+                lines.extend(block(format!("for {binding} in {value}.values()"), body));
             }
             return (!lines.is_empty()).then_some(lines);
         }

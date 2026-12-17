@@ -313,6 +313,26 @@ export function inside(): string { return run('a') + '|' + run('b'); }
 ` });
 });
 
+test('each mixin application is a class of its own, named as JavaScript names it', t => {
+  matchesNode(t, { 'entry.ts': `
+type Ctor<T = {}> = new (...args: any[]) => T;
+function Tagged<B extends Ctor>(Base: B) { return class extends Base { tag = 't'; }; }
+function Named<B extends Ctor>(Base: B) { return class Labelled extends Base { label = 'l'; }; }
+class User { id = 1; }
+const A = Tagged(User);
+const B = Tagged(User);
+const L = Named(A);
+function sealed<T extends Ctor>(target: T, context: ClassDecoratorContext) { return class extends target { s = 1; }; }
+@sealed class Widget { w = 2; }
+export function identity(): string {
+  const a = new A();
+  const l = new L();
+  return \`\${A === B} \${A !== B} \${A === A} \${a instanceof A} \${a instanceof B} \${a instanceof User} \${l instanceof A} \${l instanceof B} \`
+    + \`[\${A.name}] [\${B.name}] \${L.name} [\${Widget.name}]\`;
+}
+` });
+});
+
 test('mixins and classes declared in functions match JavaScript', t => {
   matchesNode(t, { 'mixins.ts': `export type Constructor<T = {}> = new (...args: any[]) => T;
 function pad(n: number): string { return n < 10 ? '0' + n : String(n); }

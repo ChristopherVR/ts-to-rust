@@ -286,7 +286,7 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
   const map = 'const m = new Map<string, number>([["a", 1]]);';
   for (const [source, message] of [
     ['interface P { x: number }\nexport function f(p: P): number { const m = new Map<P, number>(); m.set(p, 1); return m.size; }',
-      /keys must be numbers, strings, booleans or symbols/u],
+      /keys must be numbers, strings, booleans, symbols or class instances/u],
     ['export function f(): number { const m = new WeakMap<object, number>(); return m.has({}) ? 1 : 0; }', /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],
     [`export function f(): number { ${map} for (const k of m.keys()) m.delete(k); return m.size; }`, /cannot change while it is iterated/u],
     [`export function f(): number { ${map} m.forEach((v, k) => { m.set(k, v + 1); }); return m.size; }`, /cannot change while it is iterated/u],
@@ -308,7 +308,7 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     [`export function f(): number { ${map} m.forEach((v, k, all) => { all.delete(k); }); return m.size; }`, /cannot change|borrowed/u],
     ['export function f(): number { const s = new Set<string>(["a"]); s.forEach((v, again, all) => { all.add(again); }); return s.size; }',
       /cannot change|borrowed/u],
-    ['export class M extends Promise<number> {}\nexport function f(): number { return 1; }', /subclassing Promise is unsupported: Node.js constructs the subclass/u],
+    ['export class M extends Promise<number> {}\nexport function f(): number { return 1; }', /M must be generic in its value, as class M<T> extends Promise<T>/u],
   ]) {
     write('entry.ts', source);
     const result = compile();
