@@ -537,6 +537,13 @@ declare module 'node:zlib' {
   export function deflateRaw(buffer: InputType, options: ZlibOptions, callback: CompressCallback): void;
   export function gzip(buffer: InputType, callback: CompressCallback): void;
   export function gzip(buffer: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  /** The options of a Brotli compression: its parameters, keyed by `constants.BROTLI_PARAM_*`. */
+  interface BrotliOptions {
+    params?: { [key: number]: boolean | number };
+  }
+  export function brotliCompressSync(buffer: InputType, options?: BrotliOptions): Buffer;
+  export function brotliCompress(buffer: InputType, callback: CompressCallback): void;
+  export function brotliCompress(buffer: InputType, options: BrotliOptions, callback: CompressCallback): void;
   export namespace constants {
     const Z_NO_COMPRESSION: number;
     const Z_BEST_SPEED: number;
@@ -556,6 +563,32 @@ declare module 'node:zlib' {
     const Z_MIN_LEVEL: number;
     const Z_MAX_LEVEL: number;
     const Z_DEFAULT_LEVEL: number;
+    const BROTLI_OPERATION_PROCESS: number;
+    const BROTLI_OPERATION_FLUSH: number;
+    const BROTLI_OPERATION_FINISH: number;
+    const BROTLI_OPERATION_EMIT_METADATA: number;
+    const BROTLI_PARAM_MODE: number;
+    const BROTLI_MODE_GENERIC: number;
+    const BROTLI_MODE_TEXT: number;
+    const BROTLI_MODE_FONT: number;
+    const BROTLI_DEFAULT_MODE: number;
+    const BROTLI_PARAM_QUALITY: number;
+    const BROTLI_MIN_QUALITY: number;
+    const BROTLI_MAX_QUALITY: number;
+    const BROTLI_DEFAULT_QUALITY: number;
+    const BROTLI_PARAM_LGWIN: number;
+    const BROTLI_MIN_WINDOW_BITS: number;
+    const BROTLI_MAX_WINDOW_BITS: number;
+    const BROTLI_LARGE_MAX_WINDOW_BITS: number;
+    const BROTLI_DEFAULT_WINDOW: number;
+    const BROTLI_PARAM_LGBLOCK: number;
+    const BROTLI_MIN_INPUT_BLOCK_BITS: number;
+    const BROTLI_MAX_INPUT_BLOCK_BITS: number;
+    const BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: number;
+    const BROTLI_PARAM_SIZE_HINT: number;
+    const BROTLI_PARAM_LARGE_WINDOW: number;
+    const BROTLI_PARAM_NPOSTFIX: number;
+    const BROTLI_PARAM_NDIRECT: number;
   }
 }
 

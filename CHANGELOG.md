@@ -64,6 +64,12 @@ release workflow uses it as the GitHub release notes.
   `name` (`''` for an anonymous class expression) and print with the nearest named class; these
   names were wrong before. Printing a class inside an array or Map now fails at conversion instead
   of printing a generated object.
+- Brotli compression compiles, byte for byte Node.js's output at every quality:
+  `brotliCompressSync`, `brotliCompress` (with `params` written as literals or `constants`) and
+  `CompressionStream('brotli')`. The runtime ports the encoder of Node.js's bundled Brotli 1.2.0
+  statement for statement; `scripts/brotli-compare.mjs` checks it against Node.js on generated
+  inputs. Large windows, `createBrotliCompress` and Zstandard compression still fail at
+  conversion.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`

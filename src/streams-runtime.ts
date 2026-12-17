@@ -1860,38 +1860,50 @@ class __TsrDecompressionStream {
 
 // `CompressionStream`: Node.js's zlib stream with default options behind a readable and a
 // writable side, as `DecompressionStream`. The deflater (native/src/host/zlib.rs) compresses each
-// write in Node.js's passes, so the chunks are Node.js's.
+// write in Node.js's passes, so the chunks are Node.js's; for `'brotli'` (format 3) the Brotli
+// encoder does. src/streams.mjs drops the Brotli calls from a program that makes no Brotli stream.
 declare function __tsrDeflaterOpen(format: number): number;
 declare function __tsrDeflaterWrite(deflater: number, chunk: Uint8Array): number;
 declare function __tsrDeflaterFinish(deflater: number): number;
 declare function __tsrDeflaterChunk(deflater: number): Uint8Array;
 declare function __tsrDeflaterClose(deflater: number): void;
+declare function __tsrBrotliEncoderOpen(format: number): number;
+declare function __tsrBrotliEncoderWrite(encoder: number, chunk: Uint8Array): number;
+declare function __tsrBrotliEncoderFinish(encoder: number): number;
+declare function __tsrBrotliEncoderChunk(encoder: number): Uint8Array;
+declare function __tsrBrotliEncoderClose(encoder: number): void;
 
-async function __tsrDeflaterWriteChunk(deflater: number, chunk: Uint8Array,
+async function __tsrDeflaterWriteChunk(deflater: number, brotli: boolean, chunk: Uint8Array,
     controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
   await __tsrInflaterTurn();
-  const count = __tsrDeflaterWrite(deflater, chunk);
-  for (let i = 0; i < count; i++) controller.enqueue(__tsrDeflaterChunk(deflater));
+  const count = brotli ? __tsrBrotliEncoderWrite(deflater, chunk) : __tsrDeflaterWrite(deflater, chunk);
+  for (let i = 0; i < count; i++) controller.enqueue(brotli ? __tsrBrotliEncoderChunk(deflater) : __tsrDeflaterChunk(deflater));
 }
 
-async function __tsrDeflaterFlush(deflater: number,
+async function __tsrDeflaterFlush(deflater: number, brotli: boolean,
     controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
   await __tsrInflaterTurn();
-  const count = __tsrDeflaterFinish(deflater);
-  for (let i = 0; i < count; i++) controller.enqueue(__tsrDeflaterChunk(deflater));
-  __tsrDeflaterClose(deflater);
+  const count = brotli ? __tsrBrotliEncoderFinish(deflater) : __tsrDeflaterFinish(deflater);
+  for (let i = 0; i < count; i++) controller.enqueue(brotli ? __tsrBrotliEncoderChunk(deflater) : __tsrDeflaterChunk(deflater));
+  __tsrDeflaterEnd(deflater, brotli);
+}
+
+function __tsrDeflaterEnd(deflater: number, brotli: boolean): void {
+  if (brotli) __tsrBrotliEncoderClose(deflater);
+  else __tsrDeflaterClose(deflater);
 }
 
 class __TsrCompressionStream {
   _transform: __TsrTransformStream<Uint8Array, Uint8Array>;
   constructor(format: number) {
-    const deflater = __tsrDeflaterOpen(format);
+    const brotli = format === 3;
+    const deflater = brotli ? __tsrBrotliEncoderOpen(format) : __tsrDeflaterOpen(format);
     this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({
       transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
-        __tsrDeflaterWriteChunk(deflater, chunk.slice(), controller),
+        __tsrDeflaterWriteChunk(deflater, brotli, chunk.slice(), controller),
       flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
-        __tsrDeflaterFlush(deflater, controller),
-      cancelSync: (reason: unknown): void => { __tsrDeflaterClose(deflater); },
+        __tsrDeflaterFlush(deflater, brotli, controller),
+      cancelSync: (reason: unknown): void => { __tsrDeflaterEnd(deflater, brotli); },
     }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });
   }
 

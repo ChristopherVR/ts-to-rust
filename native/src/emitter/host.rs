@@ -502,6 +502,11 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"brotli-decompressor = "=6.4.2""#,
                 ],
             ),
+            // The encoder shares the decoder's copy of the static dictionary.
+            (
+                Some("host_brotli_encode"),
+                &[r#"brotli-decompressor = "=6.4.2""#],
+            ),
         ],
     ),
     (
@@ -3062,6 +3067,78 @@ const OPS: &[Op] = &[
         "brotli_callback_optional",
         Some("host_brotli_callback"),
         [Bytes, Value(zlib_optional_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.brotliCompress",
+        ZLIB,
+        "brotli_compress",
+        Some("host_brotli_encode"),
+        [Bits, Bits, Bytes],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "zlib.brotliCompressCallback",
+        ZLIB,
+        "brotli_compress_callback",
+        Some("host_brotli_compress_callback"),
+        [Bits, Bits, Bytes, Value(zlib_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.brotliCompressCallbackOptional",
+        ZLIB,
+        "brotli_compress_callback_optional",
+        Some("host_brotli_compress_callback"),
+        [Bits, Bits, Bytes, Value(zlib_optional_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.brotliEncoderOpen",
+        ZLIB,
+        "brotli_encoder_open",
+        Some("host_brotli_encoder"),
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.brotliEncoderWrite",
+        ZLIB,
+        "brotli_encoder_write",
+        Some("host_brotli_encoder"),
+        [Number, Bytes],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.brotliEncoderFinish",
+        ZLIB,
+        "brotli_encoder_finish",
+        Some("host_brotli_encoder"),
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.brotliEncoderChunk",
+        ZLIB,
+        "brotli_encoder_chunk",
+        Some("host_brotli_encoder"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.brotliEncoderClose",
+        ZLIB,
+        "brotli_encoder_close",
+        Some("host_brotli_encoder"),
+        [Number],
         Returns::Type(void),
         false
     ),
@@ -5860,6 +5937,10 @@ impl Emitter<'_> {
                 "host_brotli_callback" => {
                     self.require_helpers(&["host_brotli", "host_zlib_callback"])
                 }
+                "host_brotli_compress_callback" => {
+                    self.require_helpers(&["host_brotli_encode", "host_zlib_callback"])
+                }
+                "host_brotli_encoder" => self.require_helpers(&["host_brotli_encode"]),
                 // Entries sort with the runtime of `Array.prototype.sort`.
                 "host_performance_entries" => {
                     self.require_helpers(&["array_timsort"]);
