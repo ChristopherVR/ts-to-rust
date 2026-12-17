@@ -131,7 +131,7 @@ test('classes in functions used as values fail closed where they would differ', 
   await rejects(t, [
     ['constructor parameter', kennel + 'function build(C: new () => { bark(): string }): string { return new C().bark(); }\nexport function f(): string { return build(kennel("!")); }',
       /a class in a function used as a value can only be constructed/u],
-    ['other properties', kennel + 'export function f(): string { return kennel("!").name; }', /a class in a function used as a value can only be constructed/u],
+    ['other properties', kennel + 'export function f(): number { return kennel("!").length; }', /a class in a function used as a value can only be constructed/u],
     ['unstable instanceof', kennel + 'export function f(): boolean { const D = kennel("!"); return new D() instanceof D; }',
       /instanceof of a class in a function used as a value needs a variable/u],
     ['loop variable', 'export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { class P { n(): number { return j; } } j++; t += new P().n(); } return t; }',
@@ -190,5 +190,14 @@ export function names(): string {
   const D = k.Dog;
   return \`\${k.label} \${k.Dog.name} \${D.name}|\${A.name}|\${typeof A} \${P.name} \${I.name} \${new A().v} \${new D('rex').speak()}\`;
 }
-`, ['loops', 'assigned', 'names']);
+let calls = 0;
+function counted(s: string) { calls++; class Dog { bark(): string { return s; } } return Dog; }
+function counted2(n: number) { calls++; return class { v = n; }; }
+export function called(): string {
+  const a = counted('!').name;
+  const b = typeof counted('?');
+  const c = (counted2(1)).name;
+  return a + ' ' + b + ' [' + c + '] ' + calls;
+}
+`, ['loops', 'assigned', 'names', 'called']);
 });
