@@ -33,7 +33,8 @@ const K = ts.SyntaxKind;
 const UTIL_MODULES = new Set(['node:util', 'util']);
 const ZLIB_MODULES = new Set(['node:zlib', 'zlib']);
 const FS_MODULES = new Set(['node:fs', 'fs']);
-const ZLIB_CALLBACKS = new Set(['inflate', 'inflateRaw', 'gunzip', 'unzip', 'brotliDecompress', 'deflate', 'deflateRaw', 'gzip', 'brotliCompress']);
+const ZLIB_CALLBACKS = new Set(['inflate', 'inflateRaw', 'gunzip', 'unzip', 'brotliDecompress', 'deflate', 'deflateRaw', 'gzip', 'brotliCompress',
+  'zstdCompress', 'zstdDecompress']);
 // node:fs callback functions whose node:fs/promises function has the same name and result.
 const FS_CALLBACKS = new Set(['readFile', 'writeFile', 'appendFile', 'readdir', 'mkdir', 'unlink', 'rm', 'rename',
   'copyFile', 'stat', 'lstat', 'realpath', 'mkdtemp', 'rmdir', 'truncate', 'access']);

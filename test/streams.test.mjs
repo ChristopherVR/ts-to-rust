@@ -745,6 +745,26 @@ export async function others(): Promise<string> {
   for await (const n of ReadableStream.from(empty)) out.push(String(n));
   return out.join(' ');
 }
+export async function iterators(): Promise<string> {
+  const log = new Log();
+  const list = [1, 2, 3];
+  const values = list.values();
+  const stream = ReadableStream.from(values);
+  ticker(log, 24);
+  for await (const value of stream) log.put('v' + String(value));
+  const map = new Map<string, number>([['a', 1], ['b', 2]]);
+  for await (const k of ReadableStream.from(map.keys())) log.put('k' + k);
+  for await (const [k, v] of ReadableStream.from(map.entries())) log.put(k + String(v));
+  for await (const v of ReadableStream.from(map.values())) log.put('m' + String(v));
+  for await (const [i, v] of ReadableStream.from(['x', 'y'].entries())) log.put(String(i) + v);
+  for await (const k of ReadableStream.from([5, 6].keys())) log.put('i' + String(k));
+  const set = new Set<string>(['s', 't']);
+  const reader = ReadableStream.from(set.values()).getReader();
+  reader.read().then(r => log.put('r1 ' + String(r.value)));
+  await reader.cancel('stop');
+  log.put('cancelled');
+  return log.text();
+}
 `, undefined, { 'tsconfig.json': tsconfig });
   // Iterables whose iterator Node.js gets by running program code, and generators returning
   // promises, fail at conversion.

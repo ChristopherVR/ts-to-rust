@@ -72,6 +72,32 @@ export async function timers(): Promise<string> {
 `);
 });
 
+test('util.promisify of the node:zlib Zstandard functions settles as Node.js does', async t => {
+  await matchesNode(t, `import { promisify } from 'node:util';
+import { zstdCompress, zstdDecompress, constants } from 'node:zlib';
+const compress = promisify(zstdCompress);
+export async function roundTrip(): Promise<string> {
+  const log: string[] = [];
+  const text = 'hello hello hello zstd world';
+  const a = await compress(text);
+  const b = await promisify(zstdCompress)(text, { params: { [constants.ZSTD_c_compressionLevel]: 19, [constants.ZSTD_c_checksumFlag]: true } });
+  log.push(a.toString('hex'), b.toString('hex'), (await promisify(zstdDecompress)(b)).toString());
+  try {
+    await promisify(zstdDecompress)(Buffer.from('not zstd'));
+  } catch (e) {
+    log.push((e as Error).message + ' ' + String((e as { code?: unknown }).code));
+  }
+  const order: string[] = [];
+  const p1 = compress(text).then(() => { order.push('zstd'); });
+  setImmediate(() => order.push('immediate'));
+  Promise.resolve().then(() => order.push('micro'));
+  await p1;
+  log.push(order.join(','));
+  return log.join('|');
+}
+`);
+});
+
 test('util.promisify of the node:zlib compressions settles as Node.js does', async t => {
   await matchesNode(t, `import { promisify } from 'node:util';
 import { deflate, deflateRaw, gzip, brotliCompress, inflate, inflateRaw, gunzip, brotliDecompress, constants } from 'node:zlib';

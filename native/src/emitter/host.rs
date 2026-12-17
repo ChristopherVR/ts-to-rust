@@ -3423,7 +3423,7 @@ const OPS: &[Op] = &[
         "zlib.handleTurn",
         ZLIB,
         "handle_turn",
-        Some("host_zlib_handle"),
+        Some("host_handle_turn"),
         [Value(abort_listener)],
         Returns::Type(void),
         false
@@ -3478,6 +3478,51 @@ const OPS: &[Op] = &[
         ZLIB,
         "brotli_handle_close",
         Some("host_brotli_handle"),
+        [Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.zstdHandleOpen",
+        ZLIB,
+        "zstd_handle_open",
+        Some("host_zstd_handle"),
+        [Number, Pairs, Number],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.zstdHandleWrite",
+        ZLIB,
+        "zstd_handle_write",
+        Some("host_zstd_handle"),
+        [Number, Number, Bytes, Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.zstdHandleOutput",
+        ZLIB,
+        "zstd_handle_output",
+        Some("host_zstd_handle"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.zstdHandleError",
+        ZLIB,
+        "zstd_handle_error",
+        Some("host_zstd_handle"),
+        [Number],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
+        "zlib.zstdHandleClose",
+        ZLIB,
+        "zstd_handle_close",
+        Some("host_zstd_handle"),
         [Number],
         Returns::Type(void),
         false
@@ -6370,6 +6415,7 @@ impl Emitter<'_> {
                 "host_brotli_handle" => {
                     self.require_helpers(&["host_brotli", "host_brotli_encode"]);
                 }
+                "host_zstd_handle" => self.require_helpers(&["host_zstd"]),
                 // Entries sort with the runtime of `Array.prototype.sort`.
                 "host_performance_entries" => {
                     self.require_helpers(&["array_timsort"]);

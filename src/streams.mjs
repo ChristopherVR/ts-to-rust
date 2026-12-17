@@ -38,6 +38,10 @@ import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
 
 const K = ts.SyntaxKind;
+// The standard library's sync iterables that ReadableStream.from takes (see iterableKind): their
+// iterators run no program code when they are made.
+const SYNC_ITERABLES = new Set(['Generator', 'Set', 'ReadonlySet', 'Map', 'ReadonlyMap', 'ArrayIterator', 'MapIterator',
+  'SetIterator']);
 const FULL_RUNTIME = readFileSync(new URL('./streams-runtime.ts', import.meta.url), 'utf8')
   .replace(/^(?:\/\/[^\n]*\n)+/u, '');
 // The runtime's last part makes `response.body` a stream of its own (added to a program that
@@ -181,7 +185,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     const symbol = type.aliasSymbol ?? type.symbol;
     if (!symbol || !libraryOnly(program, symbol)) return undefined;
     if (symbol.name === 'AsyncGenerator') return 'async';
-    return ['Generator', 'Set', 'ReadonlySet', 'Map', 'ReadonlyMap'].includes(symbol.name) ? 'sync' : undefined;
+    return SYNC_ITERABLES.has(symbol.name) ? 'sync' : undefined;
   };
   // Synchronous or returning a promise, by a callback's return type.
   const modeOf = (type, node, name) => {

@@ -14138,7 +14138,7 @@ pub mod __tsr_host_zlib {
         /// first, then each parameter in the order of its key, as the `int` Node.js passes (the
         /// front end leaves out 0xFFFFFFFF, which Node.js skips). zstd-safe takes some parameters
         /// as enums or booleans, so their values are checked here as the C library checks them.
-        fn compressor(params: &[(i32, i32)], pledged: f64) -> Result<CCtx<'static>, Failure> {
+        pub fn compressor(params: &[(i32, i32)], pledged: f64) -> Result<CCtx<'static>, Failure> {
             use ::zstd_safe::{FrameFormat, Strategy as S};
             let mut cctx = CCtx::create();
             if pledged >= 0.0 {
@@ -14201,7 +14201,7 @@ pub mod __tsr_host_zlib {
         }
 
         /// A decompressor: `ZSTD_d_windowLogMax` (100) is its only parameter.
-        fn decompressor(params: &[(i32, i32)]) -> Result<DCtx<'static>, Failure> {
+        pub fn decompressor(params: &[(i32, i32)]) -> Result<DCtx<'static>, Failure> {
             let mut dctx = DCtx::create();
             for &(key, value) in params {
                 let set = key == 100
@@ -14365,7 +14365,7 @@ pub mod __tsr_host_zlib {
 
     /// The error Node.js throws (or passes to the callback) for a failure.
     #[cfg(not(target_arch = "wasm32"))]
-    fn zstd_failure(failure: zstd_codec::Failure) -> Error {
+    pub fn zstd_failure(failure: zstd_codec::Failure) -> Error {
         match failure {
             zstd_codec::Failure::Parameter => Error::coded_plain(
                 "Error",
@@ -14430,7 +14430,7 @@ pub mod __tsr_host_zlib {
     /// On `wasm32`, Node.js's own `node:zlib`, found with `process.getBuiltinModule`; elsewhere
     /// (a browser) a call stops the instance with a panic that says so.
     #[cfg(target_arch = "wasm32")]
-    mod zstd_node {
+    pub mod zstd_node {
         use super::Error;
         use ::js_sys::{Function, Object, Reflect, Uint8Array};
         use ::std::string::String;
@@ -14464,7 +14464,7 @@ pub mod __tsr_host_zlib {
         }
 
         /// `{ params, pledgedSrcSize }`, each value as the uint32 Node.js stores.
-        fn options(params: &[(i32, i32)], pledged: f64) -> JsValue {
+        pub fn options(params: &[(i32, i32)], pledged: f64) -> JsValue {
             let table = Object::new();
             for &(key, value) in params {
                 let _ = Reflect::set(&table, &JsValue::from(key), &JsValue::from(value as u32));
@@ -14513,7 +14513,7 @@ pub mod __tsr_host_zlib {
             Error::system(&name, message, &code, false, properties)
         }
 
-        fn function(name: &str) -> (JsValue, Function) {
+        pub fn function(name: &str) -> (JsValue, Function) {
             ZLIB.with(|zlib| {
                 let function = Reflect::get(zlib, &JsValue::from_str(name))
                     .ok()
@@ -14563,6 +14563,267 @@ pub mod __tsr_host_zlib {
             callback.forget();
             Ok(promise)
         }
+    }
+    // @end-helper
+
+    // @helper host_zstd_handle
+    /// The handles of node:zlib's Zstandard stream classes (`createZstdCompress()`,
+    /// `createZstdDecompress()`; see src/node-streams-runtime.ts), by number: Node.js's
+    /// `ZstdCompressContext` and `ZstdDecompressContext`, called once per pass as the zlib
+    /// handles are (`zlib_handle_write`). A pass is one `ZSTD_compressStream2` (with the stream's
+    /// flush: 0 `ZSTD_e_continue`, 1 `ZSTD_e_flush`, 2 `ZSTD_e_end`) or `ZSTD_decompressStream`
+    /// over the input with room for `avail_out` bytes, as Node.js's thread pool runs it. Modes 10
+    /// (compress) and 11 (decompress). On `wasm32` a handle is the handle of a stream of Node.js's
+    /// own node:zlib, run with its `writeSync`.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod zstd_handles {
+        use super::zstd_codec::{self, Failure};
+        use super::{Error, zstd_failure};
+        use ::std::vec::Vec;
+        use ::zstd_safe::zstd_sys::ZSTD_EndDirective as End;
+        use ::zstd_safe::{CCtx, DCtx, InBuffer, OutBuffer};
+
+        enum Coder {
+            Compress(CCtx<'static>),
+            Decompress(DCtx<'static>),
+        }
+
+        struct Handle {
+            coder: Coder,
+            out: Vec<u8>,
+            error: Option<Error>,
+        }
+
+        static HANDLES: ::std::sync::Mutex<::std::collections::BTreeMap<u64, Handle>> =
+            ::std::sync::Mutex::new(::std::collections::BTreeMap::new());
+        static NEXT: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(1);
+
+        fn handles() -> ::std::sync::MutexGuard<'static, ::std::collections::BTreeMap<u64, Handle>>
+        {
+            HANDLES
+                .lock()
+                .unwrap_or_else(::std::sync::PoisonError::into_inner)
+        }
+
+        /// A handle with Node.js's parameters; one the library refuses throws Node.js's
+        /// `Setting parameter failed` (`ERR_ZLIB_INITIALIZATION_FAILED`), as `handle.init` does.
+        pub fn open(mode: f64, params: &[(i32, i32)], pledged: f64) -> Result<f64, Error> {
+            let coder = if mode == 10.0 {
+                zstd_codec::compressor(params, pledged).map(Coder::Compress)
+            } else {
+                zstd_codec::decompressor(params).map(Coder::Decompress)
+            }
+            .map_err(zstd_failure)?;
+            let id = NEXT.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
+            handles().insert(
+                id,
+                Handle {
+                    coder,
+                    out: Vec::new(),
+                    error: None,
+                },
+            );
+            Ok(id as f64)
+        }
+
+        pub fn write(id: f64, flush: f64, input: &[u8], avail_out: f64) -> f64 {
+            let mut all = handles();
+            let Some(handle) = all.get_mut(&(id as u64)) else {
+                return -1.0;
+            };
+            let end = match flush as u32 & 15 {
+                1 => End::ZSTD_e_flush,
+                2 => End::ZSTD_e_end,
+                _ => End::ZSTD_e_continue,
+            };
+            let mut out = ::std::vec![0u8; avail_out as usize];
+            let (result, read, made) = {
+                let mut source = InBuffer::around(input);
+                let mut target = OutBuffer::around(&mut out[..]);
+                let result = match &mut handle.coder {
+                    Coder::Compress(cctx) => cctx.compress_stream2(&mut target, &mut source, end),
+                    Coder::Decompress(dctx) => dctx.decompress_stream(&mut target, &mut source),
+                };
+                (result, source.pos(), target.pos())
+            };
+            if let Err(code) = result {
+                handle.error = Some(zstd_failure(Failure::Zstd(code)));
+                return -1.0;
+            }
+            out.truncate(made);
+            handle.out = out;
+            (input.len() - read) as f64
+        }
+
+        pub fn output(id: f64) -> Vec<u8> {
+            handles()
+                .get_mut(&(id as u64))
+                .map(|handle| ::std::mem::take(&mut handle.out))
+                .unwrap_or_default()
+        }
+
+        pub fn error(id: f64) -> Option<Error> {
+            handles()
+                .get_mut(&(id as u64))
+                .and_then(|handle| handle.error.take())
+        }
+
+        pub fn close(id: f64) {
+            handles().remove(&(id as u64));
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    mod zstd_handles {
+        use super::zstd_node;
+        use super::{Error, coded_failure};
+        use ::js_sys::{Array, Function, Reflect, Uint8Array, Uint32Array};
+        use ::std::cell::RefCell;
+        use ::std::rc::Rc;
+        use ::std::vec::Vec;
+        use ::wasm_bindgen::closure::Closure;
+        use ::wasm_bindgen::{JsCast, JsValue};
+
+        /// A stream of Node.js's node:zlib: its handle, its write state (`availOutAfter`,
+        /// `availInAfter`) and the error its handle reported (`onerror`, which is replaced so
+        /// the stream itself never sees it).
+        struct Handle {
+            handle: JsValue,
+            state: Uint32Array,
+            error: Rc<RefCell<Option<Error>>>,
+            out: Vec<u8>,
+            _onerror: Closure<dyn FnMut(JsValue, JsValue, JsValue)>,
+        }
+
+        ::std::thread_local! {
+            static HANDLES: RefCell<::std::collections::BTreeMap<u64, Handle>> =
+                const { RefCell::new(::std::collections::BTreeMap::new()) };
+            static NEXT: ::std::cell::Cell<u64> = const { ::std::cell::Cell::new(1) };
+        }
+
+        fn get(object: &JsValue, key: &str) -> JsValue {
+            Reflect::get(object, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
+        }
+
+        pub fn open(mode: f64, params: &[(i32, i32)], pledged: f64) -> Result<f64, Error> {
+            let name = if mode == 10.0 {
+                "createZstdCompress"
+            } else {
+                "createZstdDecompress"
+            };
+            let (zlib, create) = zstd_node::function(name);
+            let stream = create
+                .call1(&zlib, &zstd_node::options(params, pledged))
+                .map_err(|error| zstd_node::thrown(&error))?;
+            let handle = get(&stream, "_handle");
+            let state: Uint32Array = get(&stream, "_writeState").unchecked_into();
+            let error = Rc::new(RefCell::new(None));
+            let reported = Rc::clone(&error);
+            let onerror = Closure::<dyn FnMut(JsValue, JsValue, JsValue)>::new(
+                move |message: JsValue, errno: JsValue, code: JsValue| {
+                    *reported.borrow_mut() = Some(coded_failure(
+                        &message.as_string().unwrap_or_default(),
+                        errno.as_f64().unwrap_or(0.0),
+                        &code.as_string().unwrap_or_default(),
+                    ));
+                },
+            );
+            let _ = Reflect::set(&handle, &JsValue::from_str("onerror"), onerror.as_ref());
+            let id = NEXT.with(|next| {
+                let id = next.get();
+                next.set(id + 1);
+                id
+            });
+            HANDLES.with(|all| {
+                all.borrow_mut().insert(
+                    id,
+                    Handle {
+                        handle,
+                        state,
+                        error,
+                        out: Vec::new(),
+                        _onerror: onerror,
+                    },
+                )
+            });
+            Ok(id as f64)
+        }
+
+        pub fn write(id: f64, flush: f64, input: &[u8], avail_out: f64) -> f64 {
+            HANDLES.with(|all| {
+                let mut all = all.borrow_mut();
+                let Some(handle) = all.get_mut(&(id as u64)) else {
+                    return -1.0;
+                };
+                let out = Uint8Array::new_with_length(avail_out as u32);
+                let args = Array::new();
+                args.push(&JsValue::from(f64::from(flush as u32 & 15)));
+                args.push(&Uint8Array::from(input).into());
+                args.push(&JsValue::from(0));
+                args.push(&JsValue::from(input.len() as f64));
+                args.push(&out);
+                args.push(&JsValue::from(0));
+                args.push(&JsValue::from(avail_out));
+                let write: Function = get(&handle.handle, "writeSync").unchecked_into();
+                let _ = write.apply(&handle.handle, &args);
+                if handle.error.borrow().is_some() {
+                    return -1.0;
+                }
+                let made = avail_out as u32 - handle.state.get_index(0);
+                handle.out = out.subarray(0, made).to_vec();
+                f64::from(handle.state.get_index(1))
+            })
+        }
+
+        pub fn output(id: f64) -> Vec<u8> {
+            HANDLES.with(|all| {
+                all.borrow_mut()
+                    .get_mut(&(id as u64))
+                    .map(|handle| ::std::mem::take(&mut handle.out))
+                    .unwrap_or_default()
+            })
+        }
+
+        pub fn error(id: f64) -> Option<Error> {
+            HANDLES.with(|all| {
+                all.borrow()
+                    .get(&(id as u64))
+                    .and_then(|handle| handle.error.borrow_mut().take())
+            })
+        }
+
+        pub fn close(id: f64) {
+            if let Some(handle) = HANDLES.with(|all| all.borrow_mut().remove(&(id as u64)))
+                && let Ok(close) = get(&handle.handle, "close").dyn_into::<Function>()
+            {
+                let _ = close.call0(&handle.handle);
+            }
+        }
+    }
+
+    /// `createZstdCompress(options)` and `createZstdDecompress(options)`: a handle for Node.js's
+    /// mode with the front end's parameters (as for `zstd_compress`).
+    pub fn zstd_handle_open(mode: f64, params: &[(i32, i32)], pledged: f64) -> Result<f64, Error> {
+        zstd_handles::open(mode, params, pledged)
+    }
+
+    /// One pass: the input left, or -1 when the pass failed.
+    pub fn zstd_handle_write(id: f64, flush: f64, input: &[u8], avail_out: f64) -> f64 {
+        zstd_handles::write(id, flush, input, avail_out)
+    }
+
+    /// The bytes the last pass produced.
+    pub fn zstd_handle_output(id: f64) -> Vec<u8> {
+        zstd_handles::output(id)
+    }
+
+    /// The error of the last pass: zstd's message, with its `errno` and Node.js's `code`.
+    pub fn zstd_handle_error(id: f64) -> Error {
+        zstd_handles::error(id).unwrap_or_else(|| failure("Zstd error"))
+    }
+
+    pub fn zstd_handle_close(id: f64) {
+        zstd_handles::close(id);
     }
     // @end-helper
 
@@ -14937,7 +15198,9 @@ pub mod __tsr_host_zlib {
     pub fn zlib_handle_close(id: f64) {
         zlib_handles().remove(&(id as u64));
     }
+    // @end-helper
 
+    // @helper host_handle_turn
     /// The completion of a pass of a stream's handle: Node.js runs it on the thread pool, and
     /// its callback runs in a host task (the poll phase) once it is done.
     pub fn handle_turn(

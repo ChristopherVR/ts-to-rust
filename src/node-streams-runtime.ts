@@ -11,7 +11,8 @@
 // loop (an immediate) and its callback, `processCallback`, pushes the bytes it produced.
 // Listeners are kept per event, in the order they were added, as EventEmitter keeps them.
 
-// The handle for Node.js's mode (1 DEFLATE to 9 BROTLI_ENCODE), the options packed at compile time.
+// The handle for Node.js's mode (1 DEFLATE to 9 BROTLI_ENCODE, 10 ZSTD_COMPRESS and 11
+// ZSTD_DECOMPRESS), the options packed at compile time.
 declare function __tsrZlibStreamOpen(mode: number, options: object | undefined, name: string): number;
 declare function __tsrZlibHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;
 declare function __tsrZlibHandleOutput(handle: number): Uint8Array;
@@ -22,6 +23,10 @@ declare function __tsrBrotliHandleWrite(handle: number, flush: number, input: Ui
 declare function __tsrBrotliHandleOutput(handle: number): Uint8Array;
 declare function __tsrBrotliHandleError(handle: number): Error;
 declare function __tsrBrotliHandleClose(handle: number): void;
+declare function __tsrZstdHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;
+declare function __tsrZstdHandleOutput(handle: number): Uint8Array;
+declare function __tsrZstdHandleError(handle: number): Error;
+declare function __tsrZstdHandleClose(handle: number): void;
 
 // Node.js's internal errors (the compiler gives each the code its function is named for).
 function __tsrError_ERR_STREAM_WRITE_AFTER_END(): Error {
@@ -216,7 +221,8 @@ class __TsrNodeZlib {
 
   // ---- ZlibBase ----
   _mode: number;
-  _brotli: boolean;
+  // The handle's family: 0 zlib, 1 Brotli, 2 Zstandard.
+  _family: number;
   _handle: number;
   _handleOpen: boolean = true;
   _writeInProgress: boolean = false;
@@ -252,11 +258,12 @@ class __TsrNodeZlib {
   // BROTLI_ENCODE), `handle` its handle (`__tsrZlibStreamOpen`).
   constructor(mode: number, handle: number) {
     this._mode = mode;
-    this._brotli = mode >= 8;
+    this._family = mode >= 10 ? 2 : mode >= 8 ? 1 : 0;
     this._handle = handle;
-    // Z_NO_FLUSH and Z_FINISH, or BROTLI_OPERATION_PROCESS and BROTLI_OPERATION_FINISH.
+    // Z_NO_FLUSH and Z_FINISH, BROTLI_OPERATION_PROCESS and BROTLI_OPERATION_FINISH, or
+    // ZSTD_e_continue and ZSTD_e_end.
     this._defaultFlushFlag = 0;
-    this._finishFlushFlag = this._brotli ? 2 : 4;
+    this._finishFlushFlag = this._family === 0 ? 4 : 2;
     // Transform: the readable side's sync guard is unset.
     this._r &= ~__TSR_R_SYNC;
   }
@@ -1428,19 +1435,17 @@ function __tsrNodeHandleWrite(stream: __TsrNodeZlib): void {
 
 // The pass, run on the thread pool, and `AfterThreadPoolWork`.
 function __tsrNodePassDone(stream: __TsrNodeZlib, input: Uint8Array, flush: number, availOut: number): void {
-  const handle = stream._handle;
-  const brotli = stream._brotli;
-  const availInAfter = brotli ? __tsrBrotliHandleWrite(handle, flush, input, availOut) : __tsrZlibHandleWrite(handle, flush, input, availOut);
+  const availInAfter = __tsrNodeHandlePass(stream, flush, input, availOut);
   stream._writeInProgress = false;
   if (availInAfter < 0) {
     // `CheckError()` failed: `onerror` (zlibOnError).
-    const error = brotli ? __tsrBrotliHandleError(handle) : __tsrZlibHandleError(handle);
+    const error = __tsrNodeHandleError(stream);
     __tsrNodeWritableDestroy(stream, error);
     stream._kError = error;
     if (stream._pendingClose) __tsrNodeHandleClose(stream);
     return;
   }
-  const out = brotli ? __tsrBrotliHandleOutput(handle) : __tsrZlibHandleOutput(handle);
+  const out = __tsrNodeHandleOutput(stream);
   __tsrNodeProcessCallback(stream, availInAfter, availOut - out.length, out);
   if (stream._pendingClose) __tsrNodeHandleClose(stream);
 }
@@ -1501,9 +1506,36 @@ function __tsrNodeZlibClose(stream: __TsrNodeZlib): void {
 
 function __tsrNodeHandleClose(stream: __TsrNodeZlib): void {
   stream._pendingClose = false;
-  const brotli = stream._brotli;
-  if (brotli) __tsrBrotliHandleClose(stream._handle);
-  else __tsrZlibHandleClose(stream._handle);
+  const family = stream._family;
+  if (family === 0) __tsrZlibHandleClose(stream._handle); // family zlib
+  if (family === 1) __tsrBrotliHandleClose(stream._handle); // family brotli
+  if (family === 2) __tsrZstdHandleClose(stream._handle); // family zstd
+}
+
+// The handle's operations, by family. src/node-streams.mjs drops the lines (marked `// family`)
+// of the families the program does not use, whose host code would otherwise be built in.
+function __tsrNodeHandlePass(stream: __TsrNodeZlib, flush: number, input: Uint8Array, availOut: number): number {
+  const family = stream._family;
+  if (family === 0) return __tsrZlibHandleWrite(stream._handle, flush, input, availOut); // family zlib
+  if (family === 1) return __tsrBrotliHandleWrite(stream._handle, flush, input, availOut); // family brotli
+  if (family === 2) return __tsrZstdHandleWrite(stream._handle, flush, input, availOut); // family zstd
+  return -1;
+}
+
+function __tsrNodeHandleOutput(stream: __TsrNodeZlib): Uint8Array {
+  const family = stream._family;
+  if (family === 0) return __tsrZlibHandleOutput(stream._handle); // family zlib
+  if (family === 1) return __tsrBrotliHandleOutput(stream._handle); // family brotli
+  if (family === 2) return __tsrZstdHandleOutput(stream._handle); // family zstd
+  return new Uint8Array(0);
+}
+
+function __tsrNodeHandleError(stream: __TsrNodeZlib): Error {
+  const family = stream._family;
+  if (family === 0) return __tsrZlibHandleError(stream._handle); // family zlib
+  if (family === 1) return __tsrBrotliHandleError(stream._handle); // family brotli
+  if (family === 2) return __tsrZstdHandleError(stream._handle); // family zstd
+  return new Error('no handle');
 }
 
 // ---- the runtime's own 'error' listeners ----
