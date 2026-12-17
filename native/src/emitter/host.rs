@@ -1239,6 +1239,78 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "response.hasBody",
+        FETCH,
+        "response_has_body",
+        None,
+        [Value(response)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "response.bodyBytes",
+        FETCH,
+        "response_body_bytes",
+        None,
+        [Value(response)],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "response.mimeType",
+        FETCH,
+        "response_mime_type",
+        None,
+        [Value(response)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "request.id",
+        FETCH,
+        "request_id",
+        None,
+        [Value(request)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "request.hasBody",
+        FETCH,
+        "request_has_body",
+        None,
+        [Value(request)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "request.bodyBytes",
+        FETCH,
+        "request_body_bytes",
+        None,
+        [Value(request)],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "request.mimeType",
+        FETCH,
+        "request_mime_type",
+        None,
+        [Value(request)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "fetch.blobOf",
+        FETCH,
+        "blob_of",
+        None,
+        [Bytes, Text],
+        Returns::Type(blob),
+        false
+    ),
+    op!(
         "response.id",
         FETCH,
         "response_id",

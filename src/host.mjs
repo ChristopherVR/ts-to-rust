@@ -1422,6 +1422,16 @@ export function createHost(ctx) {
     ['__tsrDeflaterClose', ['zlib.deflaterClose', ['f64'], 'void']],
     // The fetch part's key for a response (its `response.body` stream).
     ['__tsrResponseId', ['response.id', ['host<response>'], 'f64']],
+    // The streams runtime's bodies the program made (`new Request(url, { body })`, ...).
+    ['__tsrResponseHasBody', ['response.hasBody', ['host<response>'], 'bool']],
+    ['__tsrResponseBodyBytes', ['response.bodyBytes', ['host<response>'], 'typed<u8>']],
+    ['__tsrResponseMimeType', ['response.mimeType', ['host<response>'], 'text']],
+    ['__tsrRequestId', ['request.id', ['host<request>'], 'f64']],
+    ['__tsrEmptyBody', ['fetch.empty', [], 'typed<u8>']],
+    ['__tsrBodyBlobOf', ['fetch.blobOf', ['bytes', 'text'], 'host<blob>']],
+    ['__tsrRequestHasBody', ['request.hasBody', ['host<request>'], 'bool']],
+    ['__tsrRequestBodyBytes', ['request.bodyBytes', ['host<request>'], 'typed<u8>']],
+    ['__tsrRequestMimeType', ['request.mimeType', ['host<request>'], 'text']],
     ['__tsrBrotliDecoderOpen', ['zlib.brotliDecoderOpen', ['f64'], 'f64']],
     ['__tsrBrotliDecoderWrite', ['zlib.brotliDecoderWrite', ['f64', 'bytes'], 'f64']],
     ['__tsrBrotliDecoderFinish', ['zlib.brotliDecoderFinish', ['f64'], 'f64']],
@@ -3632,6 +3642,10 @@ export function createHost(ctx) {
     }
     const bytes = copyBuffer(ctx.readShared(value, strip(node)));
     if (bytes.type === 'typed<u8>') return [bytes.ir, none('optionaltext')];
+    // A Uint8Array or ArrayBuffer of a program whose buffers are shared between views: a copy.
+    if (bytes.type === 'host<view_u8>' || bytes.type === 'host<arraybuffer>') {
+      return [ctx.coerce(bytes, 'typed<u8>', ts.isShorthandPropertyAssignment(node) ? node.name : strip(node)), none('optionaltext')];
+    }
     fail(node, 'a fetch body must be a string, a Uint8Array, URLSearchParams, FormData or a Blob');
   }
 

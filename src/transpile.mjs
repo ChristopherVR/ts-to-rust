@@ -7645,6 +7645,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A dynamic value asserted as a record, class or array type stays dynamic (see
       // `dynamic.view`).
       if (value.type === DYN && (!target || dynamic.viewable(target))) return value;
+      // A promise of a dynamic value asserted as `Promise<any>` (the streams runtime's
+      // `json()`, src/streams.mjs): `any` there is the dynamic value the library means.
+      if (!target && value.type === `promise<${DYN}>` && ts.isTypeReferenceNode(node.type)
+          && node.type.typeName.getText() === 'Promise' && node.type.typeArguments?.[0]?.kind === K.AnyKeyword) return value;
       if (!target) fail(node, 'unsupported type assertion');
       // Owned bytes asserted as a Uint8Array or ArrayBuffer stay owned.
       if (target === 'bytes' && value.type === 'typed<u8>') return value;

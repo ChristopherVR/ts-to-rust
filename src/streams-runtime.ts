@@ -3210,6 +3210,8 @@ async function __tsrFetchResume(body: __TsrFetchBody): Promise<void> {
 // `response.body`: one stream for each response (null for a null body). A body the host has
 // already read or locked (`text()` before the first `response.body`) is locked and disturbed.
 function __tsrResponseBody(response: Response): __TsrReadableStream<__TsrBodyChunk> | null {
+  const made = __tsrMadeResponses.get(__tsrResponseId(response));
+  if (made !== undefined) return made._stream;
   const found = __tsrFetchBodies.get(__tsrResponseId(response));
   if (found !== undefined) return found._stream;
   const host = response.body;
@@ -3248,6 +3250,8 @@ function __tsrFetchBodySync(body: __TsrFetchBody): void {
 
 // `response.bodyUsed`: whether the body's stream is disturbed.
 function __tsrResponseBodyUsed(response: Response): boolean {
+  const made = __tsrMadeResponses.get(__tsrResponseId(response));
+  if (made !== undefined) return made._stream !== null && made._stream._disturbed;
   const body = __tsrFetchBodies.get(__tsrResponseId(response));
   return body !== undefined ? body._stream._disturbed : response.bodyUsed;
 }
@@ -3275,4 +3279,317 @@ function __tsrResponseTee(response: Response): Response {
     __tsrFetchBodies.delete(__tsrResponseId(response));
   }
   return response;
+}
+
+// Bodies the program builds (`new Request(url, { body })`, `new Response(body)`,
+// `Response.json(...)`, and their clones): undici's body, whose stream is made by extractBody
+// (lib/web/fetch/body.js in Node.js's deps/undici) when the request or response is. The rewrite
+// wraps each construction in `__tsrRequestMade`, `__tsrResponseMade` or (a stream body)
+// `__tsrRequestStream`/`__tsrResponseStream`, and sends the body members of requests and
+// responses here first. The host keeps the body's bytes (it encodes the body as undici does);
+// the stream, `bodyUsed`, `clone()` and the methods reading the body whole are undici's, on this
+// stream. A response without such a record is one `fetch` gave (see above).
+
+// A body: its stream (null for a null body), with the request or response it belongs to (kept,
+// so its key is not reused).
+class __TsrMadeBody {
+  _stream: __TsrReadableStream<__TsrBodyChunk> | null;
+  _request: Request | undefined = undefined;
+  _response: Response | undefined = undefined;
+  _controller: __TsrReadableStreamDefaultController<__TsrBodyChunk> | undefined = undefined;
+  constructor(stream: __TsrReadableStream<__TsrBodyChunk> | null) {
+    this._stream = stream;
+  }
+}
+
+declare function __tsrRequestId(request: Request): number;
+declare function __tsrRequestHasBody(request: Request): boolean;
+declare function __tsrRequestBodyBytes(request: Request): Uint8Array;
+declare function __tsrRequestMimeType(request: Request): string;
+declare function __tsrResponseHasBody(response: Response): boolean;
+declare function __tsrResponseBodyBytes(response: Response): Uint8Array;
+declare function __tsrResponseMimeType(response: Response): string;
+declare function __tsrBodyBlobOf(bytes: Uint8Array, type: string): Blob;
+
+const __tsrMadeRequests: Map<number, __TsrMadeBody> = new Map<number, __TsrMadeBody>();
+const __tsrMadeResponses: Map<number, __TsrMadeBody> = new Map<number, __TsrMadeBody>();
+
+// undici's readableStreamClose: close, and answer a BYOB read waiting on the stream; a stream
+// already closed (or cancelled, or errored) stays as it is.
+function __tsrBodyClose(controller: __TsrReadableStreamDefaultController<__TsrBodyChunk>): void {
+  try {
+    controller.close();
+    const request = controller.byobRequest; // @byob
+    if (request !== null) request.respond(0); // @byob
+  } catch (error) {
+  }
+}
+
+// extractBody of a string, URLSearchParams or BufferSource (the bytes the host encoded): a byte
+// stream whose start keeps the controller, with a no-op pull and cancel; the bytes, if any, are
+// enqueued at once, and a microtask closes it.
+function __tsrBodyOfBytes(bytes: Uint8Array): __TsrMadeBody {
+  const body = new __TsrMadeBody(null);
+  body._stream = new __TsrReadableStream<__TsrBodyChunk>({
+    bytes: true,
+    startSync: (controller: __TsrReadableStreamDefaultController<__TsrBodyChunk>): void => {
+      body._controller = controller;
+    },
+    pullSync: (controller: __TsrReadableStreamDefaultController<__TsrBodyChunk>): void => {},
+    cancelSync: (reason: unknown): void => {},
+    fromBytes: (view: Uint8Array<ArrayBuffer>): __TsrBodyChunk => view, // @byob
+    toBytes: (chunk: __TsrBodyChunk): Uint8Array => chunk, // @byob
+  }, { size: (chunk: __TsrBodyChunk): number => chunk.byteLength });
+  const controller = body._controller!;
+  if (bytes.byteLength) controller.enqueue(new Uint8Array(bytes));
+  queueMicrotask(() => __tsrBodyClose(controller));
+  return body;
+}
+
+const __tsrUnusableBody = 'Response body object should not be disturbed or locked';
+
+// `new Request(input, init)` and `new Response(body, init)` (or `Response.json(...)`) of a body
+// the host holds as bytes, or of none.
+function __tsrRequestMade(request: Request): Request {
+  const body = __tsrRequestHasBody(request) ? __tsrBodyOfBytes(__tsrRequestBodyBytes(request)) : new __TsrMadeBody(null);
+  body._request = request;
+  __tsrMadeRequests.set(__tsrRequestId(request), body);
+  return request;
+}
+
+function __tsrResponseMade(response: Response): Response {
+  const body = __tsrResponseHasBody(response) ? __tsrBodyOfBytes(__tsrResponseBodyBytes(response)) : new __TsrMadeBody(null);
+  body._response = response;
+  __tsrMadeResponses.set(__tsrResponseId(response), body);
+  return response;
+}
+
+// The empty body the host gets in place of a stream (`(__tsr_hold(stream), __tsrEmptyBody())`).
+declare function __tsrEmptyBody(): Uint8Array<ArrayBuffer>;
+
+// A stream body: the host gets an empty body in its place (so it checks the method and status
+// as for any body, and adds no content type). The request checks the stream after the host has
+// checked the rest, then the duplex option; the response checks it at once, before its init
+// (which the rewrite allows only when it cannot run code).
+function __tsrRequestStream(make: (hold: (stream: __TsrReadableStream<__TsrBodyChunk>) => void) => Request,
+    duplex: boolean): Request {
+  const held: __TsrReadableStream<__TsrBodyChunk>[] = [];
+  const request = make((stream: __TsrReadableStream<__TsrBodyChunk>): void => {
+    held.push(stream);
+  });
+  const stream = held[0]!;
+  if (stream._disturbed || stream._reader !== undefined) throw new TypeError(__tsrUnusableBody);
+  if (!duplex) throw new TypeError('RequestInit: duplex option is required when sending a body.');
+  const body = new __TsrMadeBody(stream);
+  body._request = request;
+  __tsrMadeRequests.set(__tsrRequestId(request), body);
+  return request;
+}
+
+function __tsrResponseStream(make: (hold: (stream: __TsrReadableStream<__TsrBodyChunk>) => void) => Response): Response {
+  const held: __TsrReadableStream<__TsrBodyChunk>[] = [];
+  const response = make((stream: __TsrReadableStream<__TsrBodyChunk>): void => {
+    if (stream._disturbed || stream._reader !== undefined) throw new TypeError(__tsrUnusableBody);
+    held.push(stream);
+  });
+  const body = new __TsrMadeBody(held[0]!);
+  body._response = response;
+  __tsrMadeResponses.set(__tsrResponseId(response), body);
+  return response;
+}
+
+// bodyUnusable: the stream is locked or disturbed.
+function __tsrBodyUnusable(body: __TsrMadeBody): boolean {
+  const stream = body._stream;
+  return stream !== null && (stream._reader !== undefined || stream._disturbed);
+}
+
+// consumeBody's successSteps: the converted bytes settle the promise (an error converting them
+// rejects it).
+function __tsrBodySettle<R>(deferred: __TsrDeferred<R>, convert: (bytes: Uint8Array<ArrayBuffer>) => R,
+    bytes: Uint8Array<ArrayBuffer>): void {
+  let value: R;
+  try {
+    value = convert(bytes);
+  } catch (error) {
+    deferred.reject(error);
+    return;
+  }
+  deferred.resolve(value);
+}
+
+// readAllBytes: read the stream to its end, then settle with the bytes (or reject with the
+// error).
+async function __tsrBodyReadAll<R>(reader: __TsrReadableStreamDefaultReader<__TsrBodyChunk>, deferred: __TsrDeferred<R>,
+    convert: (bytes: Uint8Array<ArrayBuffer>) => R): Promise<void> {
+  try {
+    const chunks: __TsrBodyChunk[] = [];
+    let byteLength = 0;
+    for (;;) {
+      const result = await reader.read();
+      if (result.done) {
+        const bytes = new Uint8Array(byteLength);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        __tsrBodySettle<R>(deferred, convert, bytes);
+        return;
+      }
+      const chunk = result.value;
+      chunks.push(chunk);
+      byteLength += chunk.byteLength;
+    }
+  } catch (error) {
+    deferred.reject(error);
+  }
+}
+
+// consumeBody: reject an unusable body; else read it whole (a null body at once) and convert the
+// bytes.
+function __tsrBodyConsume<R>(body: __TsrMadeBody, convert: (bytes: Uint8Array<ArrayBuffer>) => R): Promise<R> {
+  if (__tsrBodyUnusable(body)) return Promise.reject(new TypeError('Body is unusable: Body has already been read'));
+  const deferred = new __TsrDeferred<R>();
+  const stream = body._stream;
+  if (stream === null) {
+    __tsrBodySettle<R>(deferred, convert, new Uint8Array(0));
+    return deferred.promise;
+  }
+  __tsrBodyReadAll<R>(new __TsrReadableStreamDefaultReader<__TsrBodyChunk>(stream), deferred, convert);
+  return deferred.promise;
+}
+
+// utf8DecodeBytes: UTF-8 without a leading byte order mark, malformed sequences replaced.
+function __tsrBodyUtf8(bytes: Uint8Array<ArrayBuffer>): string {
+  if (bytes.byteLength === 0) return '';
+  const start = bytes.byteLength >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF ? 3 : 0;
+  return new TextDecoder().decode(bytes.subarray(start));
+}
+
+function __tsrBodyText(body: __TsrMadeBody): Promise<string> {
+  return __tsrBodyConsume<string>(body, (bytes: Uint8Array<ArrayBuffer>): string => __tsrBodyUtf8(bytes));
+}
+
+// (A dynamic value: the rewrite gives the program the library's `Promise<any>`.)
+function __tsrBodyJson(body: __TsrMadeBody): Promise<unknown> {
+  return __tsrBodyConsume<unknown>(body, (bytes: Uint8Array<ArrayBuffer>): unknown => JSON.parse(__tsrBodyUtf8(bytes)));
+}
+
+function __tsrBodyArrayBuffer(body: __TsrMadeBody): Promise<ArrayBuffer> {
+  return __tsrBodyConsume<ArrayBuffer>(body, (bytes: Uint8Array<ArrayBuffer>): ArrayBuffer => bytes.buffer);
+}
+
+function __tsrBodyBytes(body: __TsrMadeBody): Promise<Uint8Array<ArrayBuffer>> {
+  return __tsrBodyConsume<Uint8Array<ArrayBuffer>>(body, (bytes: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> => bytes);
+}
+
+function __tsrBodyBlob(body: __TsrMadeBody, type: string): Promise<Blob> {
+  return __tsrBodyConsume<Blob>(body, (bytes: Uint8Array<ArrayBuffer>): Blob => __tsrBodyBlobOf(bytes, type));
+}
+
+// cloneBody: the stream is teed; the body keeps the first branch, the clone gets the second.
+function __tsrBodyClone(body: __TsrMadeBody): __TsrMadeBody {
+  const stream = body._stream;
+  if (stream === null) return new __TsrMadeBody(null);
+  const branches = stream.tee();
+  body._stream = branches[0];
+  return new __TsrMadeBody(branches[1]);
+}
+
+// The members of a request. Every request is one the program made, whose body the runtime
+// made with it; one made by code the rewrite did not see gets its body when first read.
+function __tsrRequestRecord(request: Request): __TsrMadeBody {
+  const body = __tsrMadeRequests.get(__tsrRequestId(request));
+  if (body !== undefined) return body;
+  __tsrRequestMade(request);
+  return __tsrMadeRequests.get(__tsrRequestId(request))!;
+}
+
+function __tsrRequestBody(request: Request): __TsrReadableStream<__TsrBodyChunk> | null {
+  return __tsrRequestRecord(request)._stream;
+}
+
+function __tsrRequestBodyUsed(request: Request): boolean {
+  const stream = __tsrRequestRecord(request)._stream;
+  return stream !== null && stream._disturbed;
+}
+
+function __tsrRequestClone(request: Request): Request {
+  const body = __tsrRequestRecord(request);
+  if (__tsrBodyUnusable(body)) throw new TypeError('unusable');
+  const copy = request.clone();
+  const cloned = __tsrBodyClone(body);
+  cloned._request = copy;
+  __tsrMadeRequests.set(__tsrRequestId(copy), cloned);
+  return copy;
+}
+
+function __tsrRequestText(request: Request): Promise<string> {
+  return __tsrBodyText(__tsrRequestRecord(request));
+}
+
+function __tsrRequestJson(request: Request): Promise<unknown> {
+  return __tsrBodyJson(__tsrRequestRecord(request));
+}
+
+function __tsrRequestArrayBuffer(request: Request): Promise<ArrayBuffer> {
+  return __tsrBodyArrayBuffer(__tsrRequestRecord(request));
+}
+
+function __tsrRequestBytes(request: Request): Promise<Uint8Array<ArrayBuffer>> {
+  return __tsrBodyBytes(__tsrRequestRecord(request));
+}
+
+function __tsrRequestBlob(request: Request): Promise<Blob> {
+  return __tsrBodyBlob(__tsrRequestRecord(request), __tsrRequestMimeType(request));
+}
+
+// The members of a response: of the body the program made, or else of the body `fetch` gave.
+function __tsrResponseClone(response: Response): Response {
+  const body = __tsrMadeResponses.get(__tsrResponseId(response));
+  if (body === undefined) return __tsrResponseTee(response).clone();
+  if (__tsrBodyUnusable(body)) throw new TypeError('Response.clone: Body has already been consumed.');
+  const copy = response.clone();
+  const cloned = __tsrBodyClone(body);
+  cloned._response = copy;
+  __tsrMadeResponses.set(__tsrResponseId(copy), cloned);
+  return copy;
+}
+
+function __tsrResponseText(response: Response): Promise<string> {
+  const body = __tsrMadeResponses.get(__tsrResponseId(response));
+  return body !== undefined ? __tsrBodyText(body) : __tsrResponseConsume(response).text();
+}
+
+function __tsrResponseJson(response: Response): Promise<unknown> {
+  const body = __tsrMadeResponses.get(__tsrResponseId(response));
+  return body !== undefined ? __tsrBodyJson(body) : __tsrResponseConsume(response).json();
+}
+
+function __tsrResponseArrayBuffer(response: Response): Promise<ArrayBuffer> {
+  const body = __tsrMadeResponses.get(__tsrResponseId(response));
+  if (body !== undefined) return __tsrBodyArrayBuffer(body);
+  return __tsrResponseConsume(response).arrayBuffer(); // @no-byob
+  return __tsrResponseHostBytes(response).then((bytes: Uint8Array<ArrayBuffer>): ArrayBuffer => bytes.buffer); // @byob
+}
+
+function __tsrResponseBytes(response: Response): Promise<Uint8Array<ArrayBuffer>> {
+  const body = __tsrMadeResponses.get(__tsrResponseId(response));
+  if (body !== undefined) return __tsrBodyBytes(body);
+  return __tsrResponseConsume(response).bytes(); // @no-byob
+  return __tsrResponseHostBytes(response); // @byob
+}
+
+// @byob-begin
+// The host's bytes as a view of this program's ArrayBuffers (which may be shared between views).
+async function __tsrResponseHostBytes(response: Response): Promise<Uint8Array<ArrayBuffer>> {
+  const bytes = await __tsrResponseConsume(response).bytes();
+  return new Uint8Array(bytes);
+}
+// @byob-end
+
+function __tsrResponseBlob(response: Response): Promise<Blob> {
+  const body = __tsrMadeResponses.get(__tsrResponseId(response));
+  return body !== undefined ? __tsrBodyBlob(body, __tsrResponseMimeType(response)) : __tsrResponseConsume(response).blob();
 }

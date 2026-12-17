@@ -753,6 +753,38 @@ pub mod __tsr_host_fetch {
         Arc::as_ptr(&response.0) as usize as f64
     }
 
+    /// Whether a response has a body (the streams runtime's bodies the program made).
+    pub fn response_has_body(response: Response) -> bool {
+        lock(&response.0.body).is_some()
+    }
+
+    /// The bytes of a body the program made, as the host encoded them (unread: the streams
+    /// runtime reads its own stream of them).
+    pub fn response_body_bytes(response: Response) -> Vec<u8> {
+        lock(&response.0.body)
+            .as_ref()
+            .map(|stream| lock(&stream.0).bytes.as_ref().clone())
+            .unwrap_or_default()
+    }
+
+    /// The response's MIME type as `blob()` gives it.
+    pub fn response_mime_type(response: Response) -> Vec<u16> {
+        let media_type = response
+            .headers()
+            .get(&units("content-type"))
+            .map(|value| mime_type(&text(&value)))
+            .unwrap_or_default();
+        units(&media_type)
+    }
+
+    /// `blob()` of a body the streams runtime read: its bytes, typed with the MIME type.
+    pub fn blob_of(bytes: &[u8], media_type: &[u16]) -> super::__tsr_host_blob::Blob {
+        super::__tsr_host_blob::build(
+            ::std::vec![super::__tsr_host_blob::from_bytes(bytes.to_vec())],
+            media_type,
+        )
+    }
+
     pub fn response_text(response: Response) -> Promise<Vec<u16>> {
         response.text()
     }
@@ -1019,6 +1051,29 @@ pub mod __tsr_host_fetch {
 
     pub fn request_body_used(request: Request) -> bool {
         *lock(&request.0.body_used)
+    }
+
+    /// A key for the request while it is alive (the streams runtime keeps its body by it).
+    pub fn request_id(request: Request) -> f64 {
+        Arc::as_ptr(&request.0) as usize as f64
+    }
+
+    pub fn request_has_body(request: Request) -> bool {
+        request.0.body.is_some()
+    }
+
+    pub fn request_body_bytes(request: Request) -> Vec<u8> {
+        request.0.body.clone().unwrap_or_default()
+    }
+
+    pub fn request_mime_type(request: Request) -> Vec<u16> {
+        let media_type = request
+            .0
+            .headers
+            .get(&units("content-type"))
+            .map(|value| mime_type(&text(&value)))
+            .unwrap_or_default();
+        units(&media_type)
     }
 
     pub fn request_clone(request: Request) -> Result<Request, Error> {
