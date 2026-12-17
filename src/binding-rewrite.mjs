@@ -5,7 +5,7 @@
 // also used as values (run as statements before their statement), `for...of` and `for...in`
 // heads that assign an existing target (`for (x of xs)`, `for (this.cur of xs)`,
 // `for ([k, v] of map)`), and symbol index entry updates used as values
-// (`const old = row[key]!++`). Each rewrite keeps JavaScript's evaluation order. The compiler edits the sources, builds the program again from the edited text
+// (`const old = row[key]!++`), and string literal keys of class instances (`p["x"]` is `p.x`). Each rewrite keeps JavaScript's evaluation order. The compiler edits the sources, builds the program again from the edited text
 // (TypeScript checks it) and compiles that program; diagnostics point at the source as written.
 import { resolve } from 'node:path';
 import ts from 'typescript';
@@ -235,6 +235,7 @@ function collect(files, checker, fail, vars) {
       if (rewriteNode(context, node)) return;
       ts.forEachChild(node, visit);
     })(file);
+    if (!list.length) literalKeys(context, files);
     if (list.length) edits.set(file, list);
   }
   const varAt = diagnostic => {
@@ -263,6 +264,29 @@ function rewriteNode(context, node) {
   }
   if (symbolUpdate(context, node)) return true;
   return false;
+}
+
+// ---- Literal keys of class instances -----------------------------------------------------------
+
+// `p["x"]` of an instance of a class the program declares, with a member `x`, is `p.x` (also
+// written, updated and called), as JavaScript reads a string key that is a name: `p?.["x"]` is
+// `p?.x`.
+function literalKeys({ file, checker, list }, files) {
+  const own = new Set(files);
+  (function visit(node) {
+    if (ts.isElementAccessExpression(node)) {
+      const key = strip(node.argumentExpression);
+      const receiver = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+      const member = ts.isStringLiteralLike(key) && /^[A-Za-z_$][\w$]*$/u.test(key.text)
+        && receiver.symbol?.flags & ts.SymbolFlags.Class && !(receiver.flags & ts.TypeFlags.Union)
+        && receiver.symbol.declarations?.every(declaration => own.has(declaration.getSourceFile()))
+        && checker.getPropertyOfType(receiver, key.text);
+      if (member && !checker.getIndexInfosOfType(receiver).length) {
+        list.push({ start: node.expression.end, end: node.end, text: `${node.questionDotToken ? '?.' : '.'}${key.text}` });
+      }
+    }
+    ts.forEachChild(node, visit);
+  })(file);
 }
 
 // ---- Destructuring assignments ------------------------------------------------------------------
@@ -319,10 +343,39 @@ function destructuringAssignment(context, node) {
   // before its statement, when nothing the statement evaluates before it can tell.
   const place = hoistPlace(context, use, destructuringEffects(context, node));
   if (place === CLAIMED) return true;
-  if (typeof place === 'string') fail(node, VALUE_PLACES + ': this one is ' + place);
+  if (typeof place === 'string') {
+    // Where it runs conditionally or repeatedly, or after code that could tell (`ok && ([a, b] =
+    // [b, a])`, a branch of `?:`, a loop condition, after a call): one comma expression in place,
+    // through temporaries declared before its statement.
+    const outer = CONDITIONAL_PLACES.some(prefix => place.startsWith(prefix)) && enclosingStatement(use);
+    if (!outer) fail(node, VALUE_PLACES + ': this one is ' + place);
+    if (!claim(context, outer)) return true;
+    let loop = outer;
+    while (ts.isLabeledStatement(loop)) loop = loop.statement;
+    commaAssignment(context, node, outer, { loop: ts.isForStatement(loop) ? loop : undefined, where: 'used as a value here', needValue: true });
+    return true;
+  }
   const { statements, value } = lowerDestructuring(context, node, true);
   hoist(context, place, use, statements, value);
   return true;
+}
+
+// The reasons of `hoistPlace` for an assignment inside a statement of a function body that runs
+// conditionally, repeatedly or after code that could tell.
+const CONDITIONAL_PLACES = ['in the right operand of', 'in a branch of', 'after ?.', 'in a loop condition', 'in a case expression',
+  'after '];
+
+// The statement of a function body holding `node` (a labelled statement whole), or undefined
+// outside one (module code, a parameter default, a class member).
+function enclosingStatement(node) {
+  for (let current = node; current.parent; current = current.parent) {
+    const parent = current.parent;
+    if (isFunctionLike(parent) || ts.isClassLike(parent) || ts.isSourceFile(parent)) return undefined;
+    if ((ts.isBlock(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)) && parent.statements.includes(current)) {
+      return current;
+    }
+  }
+  return undefined;
 }
 
 // ---- Effects moved before their statement -----------------------------------------------------
@@ -544,10 +597,20 @@ function hoist(context, place, use, statements, value) {
 // nested patterns over arrays, tuples and objects: a comma expression of assignments through
 // temporaries declared (and typed) before the loop.
 function loopAssignment(context, node, loop, head) {
-  const { fail, text, fresh, list, file, checker } = context;
   let outer = loop;
   while (ts.isLabeledStatement(outer.parent)) outer = outer.parent;
-  if (!statementPlace(outer)) fail(node, 'a destructuring assignment in a for-loop head needs the loop in a block');
+  if (!statementPlace(outer)) context.fail(node, 'a destructuring assignment in a for-loop head needs the loop in a block');
+  commaAssignment(context, node, outer, { loop, head, where: 'in a for-loop head' });
+}
+
+// `pattern = source` as one comma expression of assignments through temporaries declared before
+// the statement `outer`, in place of the assignment `node` (`head`, the outermost operand
+// holding it, takes no parentheses). Its value (`needValue`) is the source: the temporary
+// holding it, or a new array of an array literal's elements. Used where the assignment runs
+// conditionally or repeatedly, so it cannot run before its statement. `where` names the place
+// in messages.
+function commaAssignment(context, node, outer, { loop, head, where, needValue = false }) {
+  const { fail, text, fresh, list, file, checker } = context;
   const declarations = [];
   const steps = [];
   const typeText = type => checker.typeToString(type, outer, ts.TypeFormatFlags.NoTruncation);
@@ -561,7 +624,7 @@ function loopAssignment(context, node, loop, head) {
     if (ts.isIdentifier(target)) {
       const symbol = checker.getSymbolAtLocation(target);
       const declaration = symbol?.valueDeclaration;
-      if (declaration && loop.initializer && declaration.pos >= loop.initializer.pos && declaration.end <= loop.initializer.end) {
+      if (declaration && loop?.initializer && declaration.pos >= loop.initializer.pos && declaration.end <= loop.initializer.end) {
         return typeText(checker.getTypeOfSymbol(symbol));
       }
       return `typeof ${text(target)}`;
@@ -570,7 +633,7 @@ function loopAssignment(context, node, loop, head) {
   };
   const orUndefined = type => /=>/u.test(type) ? `(${type}) | undefined` : `${type} | undefined`;
   const leaf = target => {
-    if (!pureReference(target)) fail(target, 'a destructuring assignment in a for-loop head assigns names, or fields or elements of a name or this');
+    if (!pureReference(target)) fail(target, `a destructuring assignment ${where} assigns names, or fields or elements of a name or this`);
     return text(target);
   };
   // The write of `part` from `read` (an expression without effects) of type `type`.
@@ -605,7 +668,7 @@ function loopAssignment(context, node, loop, head) {
         const part = parts[index];
         const simple = part && !part.omitted && !part.rest && !part.initializer && !isPattern(part.target);
         const restIndex = parts.findIndex(item => item.rest);
-        const kept = part && !part.omitted || restIndex >= 0 && index >= restIndex;
+        const kept = needValue || part && !part.omitted || restIndex >= 0 && index >= restIndex;
         const held = temp(simple ? typeOf(part.target) : kept ? typeText(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(element))) : 'unknown');
         steps.push(`${held} = ${text(element)}`);
         return { temp: held, node: element };
@@ -613,7 +676,7 @@ function loopAssignment(context, node, loop, head) {
       parts.forEach((part, index) => {
         if (part.omitted) return;
         if (part.rest) {
-          if (isPattern(part.target)) fail(part.target, 'a rest pattern in a for-loop head is unsupported');
+          if (isPattern(part.target)) fail(part.target, `a rest pattern ${where} is unsupported`);
           steps.push(`${leaf(part.target)} = [${items.slice(index).map(item => item ? item.temp : 'undefined').join(', ')}]`);
           return;
         }
@@ -626,11 +689,16 @@ function loopAssignment(context, node, loop, head) {
         }
         put(part, item.temp, checker.getTypeAtLocation(item.node));
       });
-      return;
+      // A new array of the elements, of the type the assignment has (a tuple, as it is checked).
+      return needValue ? `[${items.map(item => item.temp).join(', ')}] as ${typeText(checker.getTypeAtLocation(node))}` : undefined;
     }
     const type = source.type ?? checker.getNonNullableType(checker.getTypeAtLocation(source.node));
+    const made = source.node && strip(source.node);
+    if (needValue && array && made && !(ts.isCallExpression(made) || ts.isNewExpression(made))) {
+      fail(made, `a destructuring assignment ${where} takes an array made there (an array literal or a call's result): its value is the array itself, which JavaScript shares`);
+    }
     if (array && !(checker.isArrayType(type) || checker.isTupleType(type))) {
-      fail(source.node ?? pattern, 'a destructuring assignment in a for-loop head takes arrays, tuples and objects (an iterator would run code between its parts)');
+      fail(source.node ?? pattern, `a destructuring assignment ${where} takes arrays, tuples and objects (an iterator would run code between its parts)`);
     }
     let from = source.temp;
     if (!from) {
@@ -641,7 +709,7 @@ function loopAssignment(context, node, loop, head) {
       if (part.omitted) return;
       if (array) {
         if (part.rest) {
-          if (isPattern(part.target)) fail(part.target, 'a rest pattern in a for-loop head is unsupported');
+          if (isPattern(part.target)) fail(part.target, `a rest pattern ${where} is unsupported`);
           steps.push(`${leaf(part.target)} = ${from}.slice(${index})`);
           return;
         }
@@ -649,7 +717,7 @@ function loopAssignment(context, node, loop, head) {
         put(part, `${from}[${index}]`, found);
         return;
       }
-      if (part.rest) fail(part.target, 'object rest in a for-loop head is unsupported');
+      if (part.rest) fail(part.target, `object rest ${where} is unsupported`);
       let read;
       let found;
       if (ts.isComputedPropertyName(part.key)) {
@@ -662,8 +730,17 @@ function loopAssignment(context, node, loop, head) {
       }
       put(part, read, found);
     });
+    if (!array || source.temp) return from;
+    // The source is new (a call's result or a literal), so a new array of its elements is the
+    // same value: nothing else holds the array.
+    if (checker.isTupleType(type)) {
+      const count = checker.getTypeArguments(type).length;
+      return `[${Array.from({ length: count }, (_, index) => `${from}[${index}]`).join(', ')}] as ${typeText(type)}`;
+    }
+    return `${from}.slice()`;
   }
-  lower(strip(node.left), { node: node.right });
+  const value = lower(strip(node.left), { node: node.right });
+  if (needValue) steps.push(value);
   list.push({ start: outer.getStart(file), end: outer.getStart(file), text: declarations.join(' ') + ' ' });
   const use = outermost(node);
   list.push({ start: use.getStart(file), end: use.end, text: use === head ? steps.join(', ') : `(${steps.join(', ')})` });

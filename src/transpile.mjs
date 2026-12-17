@@ -795,6 +795,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
     // The roots of the program classes a PromiseLike value may hold, as `{ type, instance }`.
     promiseLikeRoots: type => promiseLikeClass(type)?.roots.map(root => ({ type: classType(root.info), instance: root.instance })),
+    // A PromiseLike type no class of the program implements: its values are promises.
+    promiseOnly: type => membersReady && promiseLikeClass(type) === null && !thenClasses(),
     handlerClosure: (node, locals, expected) => closureExpression(node, locals, expected, false, { handler: true }),
     thenBinding(node, element) {
       const owner = element ? classOfType(element, node) : classAtValue(node);
@@ -2006,15 +2008,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (promised !== undefined) return promised || undefined;
     const like = promiseLikeClass(type);
     if (like !== undefined) {
-      if (!like) return undefined;
       const awaited = checker.getAwaitedType(type);
       if (!awaited) return undefined;
-      const roots = like.roots.map(root => classType(root.info));
-      if (awaited.flags & (F.Void | F.Undefined | F.Never)) return unionType(['promise<void>', ...roots]);
+      // No class of the program implements it, nor has a `then` (a cast could give one): a
+      // PromiseLike value can only be a promise.
+      if (!like && thenClasses()) return undefined;
+      const roots = like ? like.roots.map(root => classType(root.info)) : [];
+      const held = members => members.length === 1 ? members[0] : unionType(members);
+      if (awaited.flags & (F.Void | F.Undefined | F.Never)) return held(['promise<void>', ...roots]);
       const inner = ownedType(awaited);
       if (!inner || ['bytes', 'dataview', 'unit'].includes(inner) || hasFn(inner) || inner.startsWith('mut<')
         || inner.includes('promise<') || inner.includes('resolver<')) return undefined;
-      return unionType([`promise<${inner}>`, ...roots]);
+      return held([`promise<${inner}>`, ...roots]);
     }
     const iterator = generators.valueType(type);
     if (iterator !== undefined) return iterator || undefined;
@@ -2370,6 +2375,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // overrides. `{ roots: [{ info, instance }] }`; undefined for any other type, null when no
   // class of the program has such instances.
   const promiseLikes = new Map();
+  // Whether a class of the program has a `then` member (a value cast to PromiseLike may hold
+  // one of its instances even where the class does not implement it).
+  function thenClasses() {
+    return classList.some(info => info.symbol && checker.getPropertyOfType(checker.getDeclaredTypeOfSymbol(info.symbol), 'then'));
+  }
   function promiseLikeClass(type) {
     const symbol = type?.symbol;
     if (!(type.flags & ts.TypeFlags.Object) || symbol?.name !== 'PromiseLike'
@@ -5165,6 +5175,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const typeAt = node => arrayView(chainValues.size && inChain(node)
     ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node));
   namespaceTypeAt = typeAt;
+  // The caught local of `e?.method(...)` going on (`e?.method().x`), for an unnarrowed caught
+  // value `e`: the method call and the reads after it dispatch on the thrown object's class.
+  function caughtCallChain(node, locals) {
+    if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node) && !ts.isCallExpression(node)) return undefined;
+    let link;
+    for (let current = node; ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)
+        || ts.isCallExpression(current) || ts.isNonNullExpression(current); current = current.expression) {
+      if (q(current)) link = current;
+    }
+    if (!link || ts.isCallExpression(link) || !ts.isCallExpression(link.parent) || link.parent.expression !== link
+        || link.parent === node) return undefined;
+    const root = stripParens(link.expression);
+    const local = ts.isIdentifier(root) && locals.get(checker.getSymbolAtLocation(root));
+    return local?.caught && unnarrowedReason(root, locals) ? local : undefined;
+  }
+
   function optionalChain(node, locals) {
     if (absentGlobalChain(node)) return { type: 'undefined', ir: null };
     if (ts.isPropertyAccessExpression(node) && q(node)) {
@@ -5200,13 +5226,40 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     const link = links.reverse().find(candidate => !itself(candidate));
     if (!link) return undefined;
-    let base = expression(link.expression, locals);
+    // `e?.method().x` of an unnarrowed caught value in a program that throws class instances:
+    // the reason itself is tested (the call and the reads after it dispatch on its class).
+    const caughtRoot = instanceReasons && caughtCallChain(node, locals);
+    let base = caughtRoot ? { type: DYN, ir: { kind: 'caught', name: caughtRoot.name, part: 'data' } } : expression(link.expression, locals);
     // A `T | null | undefined` base: both empty values end the chain.
     if (!definedOf(base.type) && nullishOf(base.type)) {
       base = { type: optionalOf(nullishOf(base.type)), ir: { kind: 'nullish', op: 'flatten', value: base.ir } };
     }
     plainLinks.add(link);
     try {
+      // A dynamic base (an unnarrowed caught value) whose chain the dynamic lowering did not
+      // take whole (`e?.toString().length`): null and undefined end the chain, else the rest
+      // reads the value.
+      if (base.type === DYN) {
+        const name = '__tsr_chain' + chainCount++;
+        const held = { kind: 'variable', name };
+        chainValues.set(link.expression, { type: DYN, ir: held });
+        let then;
+        try {
+          then = expression(node, locals);
+        } finally {
+          chainValues.delete(link.expression);
+        }
+        if (['void', 'bytes', 'dataview'].includes(then.type)) fail(node, 'unsupported optional chain result');
+        const test = { kind: 'dyn', op: 'isnullish', args: [held] };
+        if (then.type === DYN) {
+          return { type: DYN, ir: { kind: 'bind', name, value: base.ir,
+            then: { kind: 'conditional', test, yes: { kind: 'dyn', op: 'undefined', args: [] }, no: then.ir } } };
+        }
+        const type = definedOf(then.type) || nullishOf(then.type) ? then.type : optionalOf(then.type);
+        if (!type) fail(node, 'unsupported optional chain result');
+        return { type, ir: { kind: 'bind', name, value: base.ir, then: { kind: 'conditional', test,
+          yes: { kind: 'undefined', type, annotated: true }, no: coerce(then, type, node) } } };
+      }
       const defined = definedOf(base.type);
       if (!defined) return expression(node, locals);
       const name = '__tsr_chain' + chainCount++;
@@ -6339,6 +6392,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Object key enumeration accepts `object`, which normally asks for a dynamic literal.
     // A literal with fixed symbol keys needs its concrete record representation.
     const recordKeys = ts.isObjectLiteralExpression(node) && fixedKeysArgument(node);
+    if (instanceReasons && caughtCallChain(node, locals)) {
+      const chained = optionalChain(node, locals);
+      if (chained) return chained;
+    }
     const dynamicValue = !recordKeys && dynamic.expression(node, locals);
     if (dynamicValue) return dynamicValue;
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
@@ -7364,7 +7421,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
         return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: true } };
       }
-      if (local && local.mutable && !local.closure && !hasFn(local.type) && (!collection || readOnlyUse(node))) {
+      // (An operand of a comma expression other than the last, holding a new value: its value
+      // is not used, and nothing else holds it.)
+      let discarded = false;
+      for (let use = node; ;) {
+        while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+        if (!ts.isBinaryExpression(use.parent) || use.parent.operatorToken.kind !== K.CommaToken) break;
+        if (use.parent.left === use) {
+          const right = stripParens(node.right);
+          discarded = ts.isArrayLiteralExpression(right) || ts.isObjectLiteralExpression(right) || ts.isCallExpression(right)
+            || ts.isNewExpression(right);
+          break;
+        }
+        use = use.parent;
+      }
+      if (local && local.mutable && !local.closure && !hasFn(local.type) && (!collection || discarded || readOnlyUse(node))) {
         const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
         return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value } };
       }
@@ -7426,6 +7497,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'String'
         && builtin(node.expression) && node.arguments.length === 1) {
       return { type: 'text', ir: toText(expression(node.arguments[0], locals), node.arguments[0]) };
+    }
+    // `Boolean(x)`: whether `x` is truthy, as a condition tests it (no argument: false).
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Boolean'
+        && builtin(node.expression) && node.arguments.length <= 1 && !node.arguments.some(ts.isSpreadElement)) {
+      return node.arguments.length ? condition(node.arguments[0], locals) : { type: 'bool', ir: FALSE };
     }
     if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
       // Type assertions are erased at runtime; the value must already have a compatible type.
@@ -7813,6 +7889,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (left.type !== right.type && ['f64', 'bool', 'text'].some(scalar => [left.type, right.type]
           .every(type => type === scalar || type === optionalOf(scalar)))) {
           return { type: 'bool', ir: { kind: 'bytecompare', op: strictEquality.get(operator), left: left.ir, right: right.ir } };
+        }
+        // A host object (a Blob, Response, Headers...) and one that may be undefined
+        // (`blobs[0] === blob`): both as optional, compared by identity.
+        const held = definedOf(left.type) ?? definedOf(right.type);
+        if (left.type !== right.type && held?.startsWith('host<')
+            && [left.type, right.type].every(type => type === held || type === optionalOf(held))) {
+          const type = optionalOf(held);
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+            left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
         }
         // `x === true`, `false !== x`: `x` or `!x` (a literal runs no code, so the order holds).
         if (left.type === 'bool' && right.type === 'bool') {
@@ -15549,24 +15634,42 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'text', ir: wrapBindings(bindings, text ?? empty) };
   }
 
-  // The elements of an array of arrays (of arrays...) of strings, numbers or booleans, each as
-  // the string its `join()` gives: an array of strings.
-  function nestedJoinTexts(items) {
+  // An array whose `join()` converts each element as it is: strings, numbers, booleans, dates
+  // and bigints (`undefined` and `null` join as empty strings).
+  const plainJoinable = type => type === 'date' || type === 'bigint'
+    || ['text', 'f64', 'bool'].includes(nullishOf(type) ?? definedOf(type) ?? type);
+  const primitiveUnion = type => Boolean(unionOf(type)?.every(member => ['text', 'f64', 'bool'].includes(member)));
+
+  // The elements of an array as the strings its `join()` gives them: the array itself when its
+  // elements join as they are, else an array of strings made from elements that are unions of
+  // strings, numbers and booleans (`[n, text]`) or arrays of joinable elements (nested), any of
+  // them optional. Undefined when an element cannot convert.
+  function joinTexts(items) {
     const element = elementOf(items.type);
-    if (!element || !elementOf(element)) return undefined;
-    const inner = elementOf(element);
+    if (!element) return undefined;
+    if (plainJoinable(element)) return items;
     const name = '__tsr_joined' + chainCount++;
-    const read = { type: element, ir: { kind: 'variable', name } };
-    let text;
-    if (['text', 'f64', 'bool'].includes(nullishOf(inner) ?? definedOf(inner) ?? inner)) {
-      text = { kind: 'arrayjoin', input: read.ir, separator: { kind: 'textliteral', units: [44] } };
-    } else {
-      const deeper = nestedJoinTexts(read);
-      if (!deeper) return undefined;
-      text = { kind: 'arrayjoin', input: deeper.ir, separator: { kind: 'textliteral', units: [44] } };
-    }
+    const read = { kind: 'variable', name };
+    const comma = { kind: 'textliteral', units: [44] };
+    const text = (type, ir) => {
+      if (primitiveUnion(type)) return { kind: 'union', op: 'text', value: ir, type: 'text' };
+      if (elementOf(type)) {
+        const inner = joinTexts({ type, ir });
+        return inner && { kind: 'arrayjoin', input: inner.ir, separator: comma };
+      }
+      return undefined;
+    };
+    const defined = definedOf(element);
+    let body;
+    if (defined) {
+      const inner = '__tsr_chain' + chainCount++;
+      const then = text(defined, { kind: 'variable', name: inner });
+      body = then && { kind: 'bytefallback', left: { kind: 'optionalchain', input: read, name: inner, then },
+        right: { kind: 'textliteral', units: [] } };
+    } else body = text(element, read);
+    if (!body) return undefined;
     return { type: arrayOf('text'), ir: { kind: 'arraycallback', op: 'map', input: items.ir,
-      callback: { element: name, type: 'text', body: [{ kind: 'return', value: text }] } } };
+      callback: { element: name, type: 'text', body: [{ kind: 'return', value: body }] } } };
   }
 
   function joinedArray(items, argument, locals) {
@@ -15605,14 +15708,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const items = expression(target.expression, locals);
       // `null` and `undefined` elements join as empty strings.
       const element = elementOf(items.type);
-      if (element === 'date' || element === 'bigint' || ['text', 'f64', 'bool'].includes(nullishOf(element) ?? definedOf(element) ?? element)) {
-        return joinedArray(items, node.arguments[0], locals);
-      }
+      if (element && plainJoinable(element)) return joinedArray(items, node.arguments[0], locals);
       if (tupleOf(items.type)) return tupleJoin(items, node.arguments[0], node, locals);
-      // An array of arrays: each element converts to a string as its own `join()` does.
+      // An array of arrays or of unions: each element converts to a string first (a literal
+      // separator, so converting before it is evaluated cannot be observed).
       const argument = node.arguments[0] && stripParens(node.arguments[0]);
       const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
-        && nestedJoinTexts(items);
+        && joinTexts(items);
       if (joined) return joinedArray(joined, node.arguments[0], locals);
     }
     const text = (argument) => {
@@ -16033,6 +16135,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const then = tupleJoin({ type: definedOf(value.type), ir: { kind: 'variable', name } }, undefined, node).ir;
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
         right: { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) } };
+    }
+    // An array's string is its elements joined with commas, as `join()` makes it.
+    const texts = elementOf(value.type) && joinTexts(value);
+    if (texts) return joinedArray(texts, undefined).ir;
+    if (elementOf(definedOf(value.type) ?? '') && joinTexts({ type: definedOf(value.type), ir: null })) {
+      const declared = checker.getTypeAtLocation(node);
+      empty ??= (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
+        ? 'null' : 'undefined';
+      const name = '__tsr_chain' + chainCount++;
+      const then = toText({ type: definedOf(value.type), ir: { kind: 'variable', name } }, node);
+      return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
+        right: { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) } };
     }
     if (value.type === 'bytes' || numericTyped(value.type) || bigTyped(value.type)) {
       // A typed array's string is its elements joined with commas, as `join()` makes it.
@@ -17956,6 +18070,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const excluded = [];
     const statements = [];
     let source = expr.ir;
+    // A record held only by its hidden temporary (`await reader.read()`, a call's result): its
+    // collection fields move to the bindings. Records never change their collections, so while
+    // the bindings do not change them either, holding them alone reads as sharing them.
+    const temporary = source.kind !== 'variable' && !sharedRecordOf(expr.type);
+    const moved = new Set();
     if (source.kind !== 'variable') {
       const name = '__tsr_record' + forOfEntries++;
       statements.push({ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir });
@@ -18049,6 +18168,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         continue;
       }
       const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(item.name), currentFunction);
+      if (temporary && isCollection(definedOf(field.type) ?? field.type)) {
+        const symbol = checker.getSymbolAtLocation(item.name);
+        if (pushedArrays.has(symbol)) fail(item, 'a collection destructured from a record cannot change (JavaScript would change the record\'s collection); copy it explicitly');
+        if (moved.has(field.name)) fail(item, 'destructuring a collection field twice is unsupported (JavaScript shares it between the bindings)');
+        moved.add(field.name);
+        // A `let` given other values later takes each whole (see `collectionAssignment`).
+        const reassignable = Boolean(mutable === undefined ? changes : mutable && reassigned(item.name));
+        loopBorrowed.add(symbol);
+        const local = bindLocal(item.name, { type: field.type, mutable: reassignable, reassignable, loopBorrow: true }, locals);
+        statements.push({ kind: 'let', name: local.name, type: local.type, mutable: reassignable,
+          value: { kind: 'movefield', name: source.name, field: field.name } });
+        continue;
+      }
       const copy = !changes && !sharedRecordOf(expr.type) && (elementOf(field.type) ? { kind: 'arrayconcat', type: field.type, parts: [read] }
         : numericTyped(field.type) ? { kind: 'typednew', type: field.type, source: read } : undefined);
       if (copy) {
@@ -18344,7 +18476,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [];
       }
       const initializer = stripParens(decl.initializer);
-      if (ts.isIdentifier(decl.name) && (isFunctionValue(initializer))) {
+      // A function given to a local declared as a union (`const f: string | Fn = n => n - 1`) is
+      // one of the union's members: an ordinary value, below.
+      if (ts.isIdentifier(decl.name) && isFunctionValue(initializer)
+          && !unionOf(valueType(checker.getTypeAtLocation(decl.name)) ?? '')) {
         if (mutable) return functionLet(decl.name, initializer, locals);
         return localClosure(decl.name, initializer, locals);
       }
@@ -20021,12 +20156,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const reason = unnarrowedReason(callee.expression, locals);
     if (!reason) return undefined;
     // `e?.method()`: undefined when the value is null or undefined. A chain going on past the call
-    // (`e?.method().x`) would end there too.
+    // (`e?.method().x`) ends there too: `optionalChain` guards the whole chain, then calls this
+    // again with the link plain.
     const optional = q(callee);
-    if (optional && ts.isOptionalChain(node.parent) && node.parent.expression === node) {
-      fail(node.parent, 'an optional chain going on past a method call of a caught value that is not narrowed is unsupported;'
-        + ' narrow it with instanceof first');
-    }
+    if (optional && ts.isOptionalChain(node.parent) && node.parent.expression === node) return undefined;
     const key = staticReadKey(callee);
     if (key === undefined || OBJECT_PROTOTYPE_KEYS.has(key) || node.arguments.some(ts.isSpreadElement)) fail(node, INSTANCE_READ);
     // JavaScript reads the method (throwing for null and undefined), then evaluates the arguments,
@@ -21095,6 +21228,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const lowered = callbackCall(call, locals);
         liveUnsupported(call);
         if (lowered) return [lowered.ir];
+      }
+      // `new X();`: the object is made (its constructor runs) and dropped.
+      if (ts.isNewExpression(call)) {
+        const made = expression(call, locals);
+        return [{ kind: 'let', name: '__tsr_dropped' + chainCount++, type: made.type, mutable: false, value: made.ir }];
       }
       return updateIr(node.expression, locals, node);
     }

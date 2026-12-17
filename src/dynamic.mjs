@@ -579,11 +579,14 @@ export function createDynamic(ctx) {
     if ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) && dynamicIn(callee.expression, locals)) {
       const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
       const invoke = makeCall => withReceiver(callee, locals, receiver =>
-        guard(receiver, callee.questionDotToken, node.questionDotToken && name, ir => {
+        // A link the main lowering already guards (see `optionalChain`) reads as a plain one.
+        guard(receiver, callee.questionDotToken && !ctx.plainLink(callee), node.questionDotToken && name, ir => {
           const result = makeCall(ir);
           if (!continuation) return result;
-          if (result.type !== DYN) return undefined;
-          return continuation(result.ir);
+          // A primitive result (`e?.toString().length`): the chain goes on through it as a
+          // dynamic value, the same string, number or boolean.
+          if (result.type !== DYN && !PRIMITIVES.includes(result.type)) return undefined;
+          return continuation(box(result).ir);
         }, deleting), deleting);
       if (name === 'push') {
         return invoke(recvIr => pushCall(recvIr, args, locals));

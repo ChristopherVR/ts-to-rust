@@ -83,6 +83,7 @@ Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (i
 - local closures used as values, including an `abort` listener a signal keeps;
 - a `let` holding a function (`let abort: () => void = () => {}`), which later assignments replace with other owned values;
 - a local closure that refers to itself (`const f = (n: number): number => n < 2 ? 1 : n * f(n - 1)`, or a listener that removes itself). It reads itself through a weak reference, so it does not keep itself alive.
+- an arrow or function expression given to a local declared as a union with a function type (`const one: string | Fn = (n: number) => n - 1`), as a module function's name is.
 
 A nested helper that is only called locally can borrow a function parameter from the enclosing invocation. This includes a local function declaration that passes the parameter to `String.replace`.
 

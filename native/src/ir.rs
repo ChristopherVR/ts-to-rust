@@ -1807,6 +1807,12 @@ pub(crate) enum Expr {
     Move {
         name: String,
     },
+    /// A field moved out of an owned record local that nothing reads again (the hidden
+    /// temporary of `const { value } = await reader.read()`), so the value is not shared.
+    MoveField {
+        name: String,
+        field: String,
+    },
     /// An owned local's value, leaving it empty (`structuredClone(x, { transfer: [x.buffer] })`
     /// detaches `x`, which then reads as an empty typed array).
     Take {

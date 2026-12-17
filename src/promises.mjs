@@ -46,7 +46,8 @@ export function createPromiseLowering(ctx) {
 
   // A non-callable data field named "then" is an ordinary value.
   function isThenable(type) {
-    if (!type || isPromiseType(type)) return false;
+    // A PromiseLike no class of the program implements holds only promises.
+    if (!type || isPromiseType(type) || ctx.promiseOnly?.(type)) return false;
     if (type.isUnion?.()) return type.types.some(isThenable);
     if (!(type.flags & ts.TypeFlags.Object)) return type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? true : false;
     const member = checker.getTypeOfPropertyOfType(type, 'then');
@@ -1023,7 +1024,9 @@ export function createPromiseLowering(ctx) {
       const callback = detached(node.arguments[0], locals, [], result, 'a finally callback');
       return { type: input.type, ir: { kind: 'promisefinally', input: input.ir, callback } };
     }
-    const type = linked ? input.type : valueType(ctx.typeAt(node));
+    // `then` of a PromiseLike value that can only be a promise makes a PromiseLike (a promise).
+    const made = ctx.typeAt(node);
+    const type = linked ? input.type : valueType(made) ?? (ctx.promiseOnly?.(made) ? ctx.valueType(made) : undefined);
     if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     const result = promisedOf(type);
     const [first, second, ...rest] = node.arguments;
@@ -1521,7 +1524,7 @@ export function createPromiseLowering(ctx) {
     if (ts.isPropertyAccessExpression(callee) && ['then', 'catch', 'finally'].includes(callee.name.text)
         && !callee.questionDotToken) {
       const receiver = ctx.typeAt(callee.expression);
-      if (isPromiseType(receiver)) return promiseMethod(node, locals);
+      if (isPromiseType(receiver) || callee.name.text === 'then' && ctx.promiseOnly?.(receiver)) return promiseMethod(node, locals);
       if (callee.name.text === 'then' && isThenable(receiver) && !ctx.thenBinding(callee.expression)) {
         fail(node, 'direct calls on this thenable are unsupported');
       }

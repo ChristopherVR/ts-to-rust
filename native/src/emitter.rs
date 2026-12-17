@@ -9854,6 +9854,15 @@ impl<'m> Emitter<'m> {
                 };
                 (local.ty, self.emitted_name(name, scope).to_owned())
             }
+            Expr::MoveField { name, field } => {
+                let Some(local) = scope.get(name).filter(|local| !local.borrowed) else {
+                    return invalid(format!(
+                        "only an owned record local can be moved from: {name}"
+                    ));
+                };
+                let (ty, emitted) = self.field(local.ty, field)?;
+                (ty, format!("{}.{emitted}", self.emitted_name(name, scope)))
+            }
             Expr::Take { name } => {
                 let Some(local) = scope
                     .get(name)
@@ -12667,6 +12676,8 @@ fn is_fresh(value: &Expr) -> bool {
         Expr::Copy { .. }
             // A taken local is empty afterwards: the value is moved, not shared.
             | Expr::Take { .. }
+            // A field moved out of a record nothing reads again is not shared.
+            | Expr::MoveField { .. }
             // A dictionary read clones the stored value.
             | Expr::DictGet { .. }
             | Expr::ArrayFill { .. }

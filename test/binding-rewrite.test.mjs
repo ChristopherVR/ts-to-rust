@@ -614,27 +614,11 @@ export function twice(): string { return bump() + '|' + bump(); }
 
 test('destructuring assignments outside the exact subset fail at conversion', async t => {
   await rejects(t, [
-    ['in the right operand of &&', `export function f(flag: boolean): number {
+    ['an existing array as a value in the right operand of &&', `export function f(flag: boolean, xs: [number, number]): number {
   let a = 1, b = 2;
-  const ok = flag && ([a, b] = [b, a]).length > 0;
+  const ok = flag && ([a, b] = xs).length > 0;
   return ok ? a : b;
-}`, /this one is in the right operand of &&, \|\| or \?\?/],
-    ['after a call in its statement', `function g(): number { return 1; }
-export function f(): number {
-  let a = 1, b = 2;
-  const h = (n: number, xs: number[]) => n + xs.length;
-  return h(g(), [a, b] = [b, a]) + a;
-}`, /this one is after code that runs before it in its statement/],
-    ['after a read of its target', `export function f(): number {
-  let a = 1, b = 2;
-  const h = (n: number, xs: number[]) => n + xs.length;
-  return h(a, [a, b] = [b, a]) + b;
-}`, /this one is after a read of a in its statement/],
-    ['in a while condition', `export function f(): number {
-  let a = 1, b = 2;
-  while (([a, b] = [b, a + b])[0] < 10) {}
-  return a;
-}`, /this one is in a loop condition or update/],
+}`, /a destructuring assignment used as a value here takes an array made there/],
     ['an iterable into a target whose reference runs code', `function* gen(): Generator<number | undefined> { yield 1; }
 const o: { a: number | undefined } = { a: 0 };
 function pick() { return o; }
