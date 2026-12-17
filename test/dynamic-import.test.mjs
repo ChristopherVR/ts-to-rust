@@ -844,11 +844,77 @@ export async function run(): Promise<string> { return typeof import.meta + ':' +
 }, ['run'], ['run: object:6,7,9,11']));
 
 const USE = "export async function f(): Promise<number> {\n";
+// A path built from a template or `+` whose parts are finite unions of literals is one of the
+// strings they make, though TypeScript types it as `string`.
+test('import paths built from templates of finite unions select their module', t => traces(t, LOG + `
+type Name = 'lazy' | 'other';
+async function load(name: Name, n: 1 | 2, log: Log): Promise<void> {
+  const m = await import(\`./\${name}.js\`);
+  const prefix = './' + name;
+  const b = await import(prefix + '.js');
+  const c = await import(\`./part\${n}\${'.js'}\`);
+  log.put(m.label + b.label + c.label + (m === b));
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 70);
+  await load('lazy', 2, log);
+  await load('other', 1, log);
+  await clock;
+  return log.text;
+}
+`, {
+  'lazy.ts': "export const label = 'A';",
+  'other.ts': "export const label = 'B';",
+  'part1.ts': "export const label = 'P1';",
+  'part2.ts': "export const label = 'P2';",
+}, ['run'], [
+  'run: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 AAP2true 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 BBP1true 62 63 64 65 66 67 68 69 70',
+]));
+
+// An alternative that names no file rejects with Node's ERR_MODULE_NOT_FOUND, five jobs after
+// the call, each time; the message names the absolute paths.
+test('import path alternatives that name no file reject with ERR_MODULE_NOT_FOUND', t => traces(t, LOG + `
+type Path = './lazy.js' | './missing.js' | './gone/x.js';
+async function load(path: Path, log: Log): Promise<void> {
+  try {
+    const m = await import(path);
+    log.put(m.label);
+  } catch (e) {
+    const error = e as NodeJS.ErrnoException;
+    log.put(error.code + ':' + error.name + ':' + (e instanceof Error) + ':' + String(e).slice(0, 49)
+      + ':' + error.message.includes(path.includes('gone') ? 'x.js' : 'missing.js')
+      + ':' + error.message.includes(' imported from '));
+  }
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 30);
+  const a = load('./missing.js', log);
+  const b = load('./lazy.js', log);
+  const c = load('./gone/x.js', log);
+  await a; await b; await c;
+  await load('./missing.js', log);
+  await clock;
+  return log.text;
+}
+`, {
+  'lazy.ts': "export const label = 'A';",
+}, ['run'], [
+  'run: 1 2 3 4 5 ERR_MODULE_NOT_FOUND:Error:true:Error [ERR_MODULE_NOT_FOUND]: Cannot find module :true:true'
+    + ' ERR_MODULE_NOT_FOUND:Error:true:Error [ERR_MODULE_NOT_FOUND]: Cannot find module :true:true 6 7 8 9 10 11 A 12 13 14 15 16 17 18'
+    + ' ERR_MODULE_NOT_FOUND:Error:true:Error [ERR_MODULE_NOT_FOUND]: Cannot find module :true:true 19 20 21 22 23 24 25 26 27 28 29 30',
+]));
+
 test('import() that cannot settle exactly fails at conversion', t => rejects(t, [
   ['a runtime specifier', 'export async function f(path: string): Promise<number> { const m = await import(path); return m.N; }',
     /dynamic import\(\) needs one string literal specifier/u],
-  ['a missing import alternative', "export async function f(path: './entry.js' | './missing.js'): Promise<void> { await import(path); }",
-    /Cannot find module '.\/missing.js'/u],
+  ['a missing package alternative', "export async function f(path: './entry.js' | 'missing-package'): Promise<void> { await import(path); }",
+    /Cannot find module 'missing-package'/u],
+  ['only missing import alternatives', "export async function f(path: './missing.js' | './gone.js'): Promise<void> { await import(path); }",
+    /every alternative of this import\(\) names a missing module/u],
+  ['a template hole of any string', "export async function f(name: string): Promise<void> { await import(`./${name}.js`); }",
+    /dynamic import\(\) needs one string literal specifier/u],
   ['a thenable import alternative', "export function then(): void {} export async function f(path: './entry.js'): Promise<void> { await import(path); }",
     /import\(\) of a module that exports then is unsupported/u],
   ['a missing selected member', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); return m.N; }",

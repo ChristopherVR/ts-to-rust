@@ -275,6 +275,24 @@ impl Emitter<'_> {
                     ),
                 )
             }
+            Expr::ImportMissing { ty, message, url } => {
+                let Some(value) = ty.promised() else {
+                    return invalid("a missing import needs a promise type");
+                };
+                let units = |text: &str| {
+                    let units: Vec<String> =
+                        text.encode_utf16().map(|unit| unit.to_string()).collect();
+                    format!("::std::vec![{}]", units.join(", "))
+                };
+                (
+                    *ty,
+                    format!(
+                        "{ASYNC}::import_missing::<{value}>(self::__tsr_error::Error::system(\"Error\", {}, \"ERR_MODULE_NOT_FOUND\", true, ::std::vec![(\"code\", self::__tsr_error::Property::Text(\"ERR_MODULE_NOT_FOUND\".encode_utf16().collect())), (\"url\", self::__tsr_error::Property::Text({}))]))",
+                        units(message),
+                        units(url)
+                    ),
+                )
+            }
             Expr::ResolverOf { value } => {
                 let Some(inner) = self.expression_type(value, scope)?.promised() else {
                     return invalid("expected a promise for its resolving functions");

@@ -5,6 +5,11 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Converting a module namespace (or a union holding one) to a string or a number, or comparing
+  it with `==` to a number, now throws Node.js's `TypeError: Cannot convert object to primitive
+  value` instead of failing at conversion. `import()` paths built from templates or `+` whose
+  parts are finite unions of literals select their module, and an alternative that is a relative
+  path naming no file rejects with Node.js's `ERR_MODULE_NOT_FOUND` error and timing.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

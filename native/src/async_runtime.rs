@@ -1277,6 +1277,19 @@ pub mod __tsr_async {
         promise
     }
 
+    /// `import(specifier)` of a path that names no file: Node's loader rejects it with
+    /// `error` (its `ERR_MODULE_NOT_FOUND`) after its resolution's jobs, each time.
+    pub fn import_missing<T: Clone + Send + 'static>(error: Error) -> Promise<T> {
+        let mut hops = Promise::resolved(());
+        for _ in 0..HOPS_MISSING {
+            hops = hops.then(Ok, Err);
+        }
+        let (promise, resolver) = Promise::with_resolvers();
+        hops.subscribe(Box::new(move |_| resolver.reject(error)));
+        promise
+    }
+    const HOPS_MISSING: usize = 3;
+
     /// `queueMicrotask(callback)`.
     pub fn queue_microtask(callback: impl FnOnce() -> Result<(), Error> + Send + 'static) {
         enqueue(Box::new(move || {
