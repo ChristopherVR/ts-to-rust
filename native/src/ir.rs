@@ -43,6 +43,59 @@ pub(crate) struct Module {
     /// The ICU4X data of the program's collators and segmenters (see `IcuData`).
     #[serde(default)]
     pub icu: IcuData,
+    /// The public `Namespace` enum and the entry-point functions that take or return it.
+    #[serde(default)]
+    pub namespaces: Option<EntryNamespaces>,
+}
+
+/// Module namespaces at the entry point: inside the program a namespace is its module's number;
+/// Rust callers pass and receive a generated `Namespace` enum, which the public function
+/// converts (see docs/generated-code.md).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EntryNamespaces {
+    /// The enum's variants: each module whose namespace the program uses as a value.
+    pub variants: Vec<NamespaceVariant>,
+    /// The exported functions whose parameters or result hold a namespace.
+    pub exports: Vec<NamespaceExport>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NamespaceVariant {
+    /// The module's number inside the program.
+    pub id: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NamespaceExport {
+    pub name: String,
+    /// Per parameter: how it holds a namespace, if it does.
+    pub params: Vec<Option<NamespaceParam>>,
+    /// How the result holds a namespace, if it does.
+    pub result: Option<NamespaceShape>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NamespaceParam {
+    pub kind: NamespaceShape,
+    /// The modules the parameter's type allows.
+    pub modules: Vec<u32>,
+    /// The parameter's TypeScript type, for the message when a caller passes another module.
+    #[serde(rename = "type")]
+    pub ty: String,
+}
+
+/// A namespace (`typeof lib`), an optional one, or an array of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum NamespaceShape {
+    One,
+    Optional,
+    Array,
 }
 
 /// The collators and segmenters a program uses, resolved at conversion (src/icu-data.mjs), and
@@ -80,8 +133,16 @@ pub(crate) enum JsonShape {
     Text,
     /// A `Date`: its ISO string, or `null` for an invalid date (`toJSON`).
     Date,
-    /// A union of primitives.
-    Union,
+    /// A union of primitives, and possibly a module namespace: `namespace` names the generated
+    /// function that writes a namespace's JSON from its module's number.
+    Union {
+        #[serde(default)]
+        namespace: Option<String>,
+    },
+    /// A module namespace (its module's number), written by the generated function `helper`.
+    Module {
+        helper: String,
+    },
     /// A `Map` or `Set`: no own enumerable properties, so `{}`.
     Empty,
     /// A typed array: an object of its indexes.

@@ -13,6 +13,7 @@ pub(crate) mod interop;
 mod json;
 mod locks;
 mod moves;
+mod namespaces;
 mod promises;
 mod regexp;
 mod spills;
@@ -251,6 +252,8 @@ pub(crate) struct Emitter<'m> {
     environments: classes::Environments,
     /// Promises and async functions.
     promises: promises::PromiseState,
+    /// Exported functions that take or return module namespaces (see `namespaces`).
+    namespaces: namespaces::NamespaceState<'m>,
     /// Generators and iteration.
     generators: generators::GeneratorState,
     /// Packages kept as JavaScript (interop mode).
@@ -421,6 +424,10 @@ impl<'m> Emitter<'m> {
         }
         let promise_state =
             promises::exported_promises(module, &mut emitted_globals, &mut used_names);
+        let namespace_state =
+            namespaces::entry_namespaces(module, &mut emitted_globals, &mut used_names, |name| {
+                promise_state.wraps(name)
+            })?;
         let (failing, data_view, throws) = fallible_functions(module);
         let fallible = failing.functions;
         let mut records = HashMap::new();
@@ -525,6 +532,7 @@ impl<'m> Emitter<'m> {
             caught: RefCell::default(),
             environments: classes::Environments::default(),
             promises: promise_state,
+            namespaces: namespace_state,
             generators: generators::GeneratorState::default(),
             interop: module.interop.as_ref(),
             held: RefCell::new(None),
@@ -544,6 +552,7 @@ impl<'m> Emitter<'m> {
         for item in &module.items {
             emitter.item(item)?;
         }
+        emitter.namespace_enum(module)?;
         for function in emitter.json_functions.borrow().values() {
             emitter.output.borrow_mut().push_str(function);
         }
@@ -1676,6 +1685,8 @@ impl<'m> Emitter<'m> {
                 }
                 if self.wrapped_export(name) {
                     self.promise_export(name, &signature, *result, &arrow);
+                } else if self.namespace_export(name) {
+                    self.namespace_wrapper(name, &signature, *result, &arrow)?;
                 } else {
                     self.export_alias(name, *exported);
                 }
@@ -11718,43 +11729,53 @@ fn union_module(output: &str) -> String {
     }
     let mut module = UNION_MODULE.trim_end().trim_end_matches('}').to_owned();
     // Unions with a module namespace member (`typeof ns | number`): the namespace is its
-    // module's number, compared by identity as numbers compare (never NaN). One array or class
-    // handle may come last (`typeof ns | Box`): a handle compares by identity, an owned array
-    // equals nothing.
+    // module's number, compared by identity as numbers compare (never NaN). A Date, a bigint
+    // and class handles compare as they do elsewhere (handles by identity); one array may come
+    // last instead of classes, and an owned array equals nothing.
     let mut namespaced: Vec<_> = used
         .iter()
         .filter(|name| {
             let parts: Vec<_> = name.split("Or").collect();
-            let (last, rest) = parts.split_last().unwrap_or((&"", &[]));
             parts.contains(&"Module")
-                && rest
-                    .iter()
-                    .all(|part| matches!(*part, "Number" | "Boolean" | "String" | "Module"))
-                && matches!(
-                    *last,
-                    "Number" | "Boolean" | "String" | "Module" | "Array" | "Object"
-                )
+                && parts.iter().all(|part| {
+                    matches!(
+                        *part,
+                        "Number" | "Boolean" | "String" | "BigInt" | "Module" | "Date" | "Array"
+                    ) || part
+                        .strip_prefix("Object")
+                        .is_some_and(|index| index.chars().all(|c| c.is_ascii_digit()))
+                })
         })
         .collect();
     namespaced.sort_unstable();
     for name in namespaced {
-        let mut params = "";
+        let mut params = Vec::new();
+        let mut bounds = Vec::new();
         let mut equal = String::new();
         let variants: String = name
             .split("Or")
             .map(|variant| {
                 let ty = match variant {
-                    "String" => "::std::vec::Vec<u16>",
-                    "Boolean" => "bool",
+                    "String" => "::std::vec::Vec<u16>".to_owned(),
+                    "Boolean" => "bool".to_owned(),
+                    "Date" => "super::__tsr_date::Date".to_owned(),
                     "Array" => {
-                        params = "<A>";
-                        "::std::vec::Vec<A>"
+                        params.push("A".to_owned());
+                        bounds.push("A".to_owned());
+                        "::std::vec::Vec<A>".to_owned()
                     }
-                    "Object" => {
-                        params = "<O>";
-                        "O"
+                    "BigInt" => {
+                        params.push("I".to_owned());
+                        bounds.push("I: PartialEq".to_owned());
+                        "I".to_owned()
                     }
-                    _ => "f64",
+                    _ if variant.starts_with("Object") => {
+                        let param = variant.replace("Object", "O");
+                        bounds.push(format!("{param}: PartialEq"));
+                        params.push(param.clone());
+                        param
+                    }
+                    _ => "f64".to_owned(),
                 };
                 if variant != "Array" {
                     equal.push_str(&format!(
@@ -11770,13 +11791,11 @@ fn union_module(output: &str) -> String {
             ));
             continue;
         }
-        let bound = if params == "<O>" {
-            "<O: PartialEq>"
-        } else {
-            "<A>"
-        };
+        let params = format!("<{}>", params.join(", "));
+        let bounds = format!("<{}>", bounds.join(", "));
         module.push_str(&format!(
-            "\n    #[derive(Clone, Debug)]\n    pub enum {name}{params} {{\n{variants}    }}\n\n    impl{bound} PartialEq for {name}{params} {{\n        fn eq(&self, other: &Self) -> bool {{\n            match (self, other) {{\n{equal}                _ => false,\n            }}\n        }}\n    }}\n"
+            "\n    #[derive(Clone, Debug)]\n    pub enum {name}{params} {{\n{variants}    }}\n\n    impl{bound} PartialEq for {name}{params} {{\n        fn eq(&self, other: &Self) -> bool {{\n            match (self, other) {{\n{equal}                _ => false,\n            }}\n        }}\n    }}\n",
+            bound = bounds
         ));
     }
     if dates {

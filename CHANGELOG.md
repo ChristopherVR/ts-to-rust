@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Module namespaces cross the entry point: an exported function can take or return a namespace
+  (`typeof lib`, an optional one, or an array of them as a result), as the generated public
+  `Namespace` enum. A namespace can share a union with a Date, a bigint or several classes,
+  converts to a string or number while it may be both `null` and `undefined`, and
+  `JSON.stringify` writes a namespace held in an array, a record or a union, also with a key
+  list or indentation.
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).

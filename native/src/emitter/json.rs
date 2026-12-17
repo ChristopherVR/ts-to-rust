@@ -168,6 +168,18 @@ impl Emitter<'_> {
         ))
     }
 
+    /// The emitted name of the generated function writing a namespace's JSON, which cannot
+    /// throw.
+    fn namespace_json_helper(&self, helper: &str) -> Result<String> {
+        let Some(emitted) = self.emitted_globals.get(helper) else {
+            return invalid(format!("missing namespace JSON function {helper}"));
+        };
+        if self.fallible.contains(helper) {
+            return invalid("a namespace JSON function cannot throw");
+        }
+        Ok(format!("self::{emitted}"))
+    }
+
     /// Whether a shape writes a dynamic value somewhere (through the records it names).
     fn json_dynamic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
         Ok(match shape {
@@ -252,7 +264,14 @@ impl Emitter<'_> {
                     "if let ::core::option::Option::Some(iso) = {var}.to_json() {{ self::{text}::json_quote(out, &iso); }} else {{ {NULL} }} "
                 ));
             }
-            JsonShape::Union => {
+            JsonShape::Module { helper } => {
+                if ty != Scalar::F64 && !ty.is_module() {
+                    return invalid("JSON namespace shape over a non-number");
+                }
+                let helper = self.namespace_json_helper(helper)?;
+                code.push_str(&format!("out.extend({helper}(*{var})); "));
+            }
+            JsonShape::Union { namespace } => {
                 let Some(members) = ty.union_members() else {
                     return invalid("JSON union shape over a non-union");
                 };
@@ -265,7 +284,12 @@ impl Emitter<'_> {
                         Scalar::F64 => JsonShape::Number,
                         Scalar::Bool => JsonShape::Bool,
                         _ if member.is_module() => {
-                            return invalid("JSON.stringify of a union with a module namespace");
+                            let Some(helper) = namespace else {
+                                return invalid("JSON.stringify of a union with a module namespace");
+                            };
+                            JsonShape::Module {
+                                helper: helper.clone(),
+                            }
                         }
                         _ => JsonShape::Text,
                     };

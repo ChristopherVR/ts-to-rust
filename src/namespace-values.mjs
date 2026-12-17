@@ -108,8 +108,10 @@ export function findNamespaceParameters({ checker, modules, source, namespaceImp
     const symbol = checker.getSymbolAtLocation(fn.name);
     if (fn.typeParameters?.length) refuse(fn, fn, 'a generic function cannot take a module namespace; give the parameter a concrete type');
     if (symbol.declarations.length !== 1) fail(fn, 'an overloaded function cannot take a module namespace');
+    // An entry-point function whose parameters are typed as namespaces takes them from Rust
+    // callers as runtime values (the generated `Namespace` enum); a structural one has none.
     if (entryExports.has(symbol)) {
-      fail(fn, 'an entry-point function cannot take a module namespace: Rust callers have no namespace to pass');
+      refuse(fn, fn, 'an entry-point function cannot take a module namespace for a structural parameter type: type it as a namespace (typeof lib), so Rust callers can pass one');
     }
     // Every reference is a direct call (or names it in an import or export of the program).
     for (const module of modules.keys()) {
@@ -232,11 +234,31 @@ export function namespaceTypeModules(checker, modules, type) {
 // such a value selects among the modules whose namespace the program uses as a value and that
 // TypeScript lets the value be. The modules are those named as namespaces anywhere but as the
 // object of a member read, and the targets of import().
-export function findRuntimeNamespaces({ checker, modules, namespaceImports, dynamicImports, dynamicExportUses, canonical }) {
+export function findRuntimeNamespaces({ checker, modules, source, namespaceImports, dynamicImports, dynamicExportUses, canonical }) {
   const moduleOf = symbol => symbol?.declarations?.find(decl => ts.isSourceFile(decl) && modules.has(decl));
   const commonJs = file => file.fileName.endsWith('.cts') || file.symbol?.exports?.has('export=');
   const escaping = new Set();
   const add = file => { if (file && !commonJs(file)) escaping.add(file); };
+  // A namespace an entry-point function takes or returns is a value Rust callers pass or receive.
+  const entryModule = source && (checker.getSymbolAtLocation(source) ?? source.symbol);
+  const signatureNamespaces = (type, seen = new Set()) => {
+    if (!type || seen.has(type)) return;
+    seen.add(type);
+    const held = namespaceTypeModules(checker, modules, type);
+    if (held?.modules) held.modules.forEach(add);
+    if (type.isUnion()) type.types.forEach(part => signatureNamespaces(part, seen));
+    else if (type.flags & ts.TypeFlags.Object && type.objectFlags & ts.ObjectFlags.Reference) {
+      checker.getTypeArguments(type).forEach(part => signatureNamespaces(part, seen));
+    }
+  };
+  for (const symbol of entryModule ? checker.getExportsOfModule(entryModule) : []) {
+    const declaration = canonical(symbol)?.valueDeclaration;
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.getSourceFile() !== source) continue;
+    const signature = checker.getSignatureFromDeclaration(declaration);
+    if (!signature) continue;
+    signature.parameters.forEach(parameter => signatureNamespaces(checker.getTypeOfSymbol(parameter)));
+    signatureNamespaces(checker.getReturnTypeOfSignature(signature));
+  }
   for (const entry of dynamicImports.values()) {
     for (const choice of entry.choices ?? [entry]) add(choice.target);
   }
