@@ -257,6 +257,176 @@ export async function roundTrip(): Promise<string> {
 `);
 });
 
+test('Zstandard stream classes as in Node.js', async t => {
+  const text = Array.from({ length: 5000 }, (_, i) => `row ${i} ${'z'.repeat(i % 29)}\n`).join('');
+  const packed = zlib.zstdCompressSync(text);
+  const bad = Buffer.from(packed); bad[30] ^= 0x5a;
+  await matchesNode(t, `import { createZstdCompress, createZstdDecompress, createGzip, createGunzip, constants } from 'node:zlib';
+import type { ZstdCompress } from 'node:zlib';
+import { pipeline } from 'node:stream';
+import { pipeline as pipelinePromise } from 'node:stream/promises';
+class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+class Chunks { items: Buffer[] = []; push(b: Buffer): void { this.items.push(b); } all(): Buffer { const items = this.items.slice(); return Buffer.concat(items); } }
+function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 30); }); }
+function watch(name: string, s: ZstdCompress, log: Log, chunks: Chunks): void {
+  s.on('data', (chunk: Buffer) => { log.put(name + ' data ' + chunk.length); chunks.push(chunk); });
+  s.on('end', () => log.put(name + ' end'));
+  s.on('finish', () => log.put(name + ' finish'));
+  s.on('close', () => log.put(name + ' close'));
+  s.on('error', (err: Error) => log.put(name + ' error ' + err.message + ' ' + String((err as { code?: unknown }).code) + ' ' + String((err as { errno?: unknown }).errno)));
+}
+const TEXT = ${JSON.stringify(text)};
+export async function compressText(): Promise<string> {
+  await settle();
+  const log = new Log();
+  const chunks = new Chunks();
+  const s = createZstdCompress();
+  watch('c', s, log, chunks);
+  log.put('w1 ' + s.write('hello ', (err) => log.put('cb1 ' + (err ? err.message : 'none'))));
+  log.put('w2 ' + s.write(Buffer.from('world')));
+  s.end(() => log.put('end cb'));
+  process.nextTick(() => log.put('tick'));
+  await settle();
+  log.put(chunks.all().toString('hex'));
+  return log.text();
+}
+export async function levels(): Promise<string> {
+  await settle();
+  const log = new Log();
+  const chunks = new Chunks();
+  const s = createZstdCompress({ params: { [constants.ZSTD_c_compressionLevel]: 19, [constants.ZSTD_c_checksumFlag]: true }, pledgedSrcSize: 40000 });
+  watch('c', s, log, chunks);
+  s.end(TEXT.slice(0, 40000));
+  await settle();
+  log.put(chunks.all().toString('base64'));
+  const wrong = new Chunks();
+  const w = createZstdCompress({ pledgedSrcSize: 3 });
+  watch('w', w, log, wrong);
+  w.end('more than three');
+  await settle();
+  try {
+    createZstdCompress({ params: { [constants.ZSTD_c_windowLog]: 5 } });
+  } catch (err) {
+    log.put('threw ' + (err as Error).message + ' ' + String((err as { code?: unknown }).code));
+  }
+  return log.text();
+}
+export async function roundTrip(): Promise<string> {
+  await settle();
+  const log = new Log();
+  const out = new Chunks();
+  const a = createZstdCompress();
+  const b = createZstdDecompress({ params: { [constants.ZSTD_d_windowLogMax]: 27 } });
+  const c = createGzip();
+  const d = createGunzip();
+  d.on('data', (chunk: Buffer) => out.push(chunk));
+  pipeline(a, b, c, d, (err) => log.put('done ' + (err ? err.message : 'ok')));
+  for (let i = 0; i < TEXT.length; i += 30000) log.put('w ' + a.write(TEXT.slice(i, i + 30000)));
+  a.end();
+  await settle();
+  log.put('same ' + String(out.all().toString() === TEXT) + ' ' + String(a.bytesWritten) + ' ' + String(b.bytesWritten));
+  return log.text();
+}
+export async function decompressBig(): Promise<string> {
+  await settle();
+  const log = new Log();
+  const chunks = new Chunks();
+  const s = createZstdDecompress();
+  watch('d', s, log, chunks);
+  const data = ${lit(packed)};
+  for (let i = 0; i < data.length; i += 3000) log.put('w ' + s.write(data.slice(i, Math.min(data.length, i + 3000))));
+  s.end();
+  await settle();
+  log.put('total ' + String(chunks.all().length));
+  return log.text();
+}
+export async function damaged(): Promise<string> {
+  await settle();
+  const log = new Log();
+  const chunks = new Chunks();
+  const s = createZstdDecompress();
+  watch('d', s, log, chunks);
+  s.end(${lit(bad)});
+  await settle();
+  const n = createZstdDecompress();
+  watch('n', n, log, chunks);
+  n.end('not zstd at all');
+  await settle();
+  const p = createZstdDecompress();
+  const q = createZstdCompress();
+  try {
+    const done = pipelinePromise(p, q);
+    p.end('nope');
+    await done;
+  } catch (err) {
+    log.put('rejected ' + (err as Error).message);
+  }
+  log.put('destroyed ' + String(s.destroyed) + ' ' + String(p.destroyed) + ' ' + String(q.destroyed));
+  return log.text();
+}
+`);
+});
+
+test('finished of zlib streams, and the callbacks without an error, as in Node.js', async t => {
+  await matchesNode(t, `import { createGzip, createGunzip, createDeflate, createInflate } from 'node:zlib';
+import { pipeline, finished } from 'node:stream';
+import * as stream from 'node:stream';
+import { finished as finishedPromise } from 'node:stream/promises';
+class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+function show(err: Error | undefined): string { return err === undefined ? 'undefined' : err.message; }
+function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 30); }); }
+export async function callbacks(): Promise<string> {
+  await settle();
+  const log = new Log();
+  const a = createGzip();
+  const b = createGunzip();
+  b.on('data', (chunk: Buffer) => log.put('data ' + chunk.toString()));
+  pipeline(a, b, (err) => log.put('pipeline ' + show(err) + ' ' + String(err === undefined)));
+  finished(b, (err) => log.put('finished b ' + show(err)));
+  stream.finished(a, (err: Error | undefined) => log.put('finished a ' + show(err)));
+  a.end('hello');
+  await settle();
+  const c = createDeflate();
+  c.resume();
+  c.close((err) => log.put('close ' + show(err)));
+  await settle();
+  const d = createInflate();
+  d.on('error', (err: Error) => log.put('error ' + err.message));
+  const stop = finished(d, (err) => log.put('finished d ' + show(err)));
+  const e = createInflate();
+  e.on('error', (err: Error) => log.put('error e ' + err.message));
+  finished(e, (err) => log.put('finished e ' + show(err)));
+  stop();
+  d.end('not deflate');
+  e.end('not deflate either');
+  await settle();
+  const f = createGzip();
+  f.on('error', () => log.put('f error'));
+  setImmediate(() => log.put('immediate'));
+  const done = finishedPromise(f);
+  f.resume();
+  f.end('x');
+  await done;
+  log.put('awaited');
+  const g = createGzip();
+  const failed = finishedPromise(g);
+  g.destroy(new Error('boom'));
+  try {
+    await failed;
+  } catch (err) {
+    log.put('rejected ' + (err as Error).message);
+  }
+  const h = createGzip();
+  h.resume();
+  h.end();
+  await settle();
+  finished(h, (err) => log.put('late ' + show(err)));
+  await settle();
+  return log.text();
+}
+`);
+});
+
 test('zlib stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
     ['another event', "import { createGzip } from 'node:zlib'; export function f(): void { createGzip().on('readable', () => {}); }",
@@ -271,6 +441,10 @@ test('zlib stream forms that are not supported fail at conversion', async t => {
       /has no exported member 'Transform'/u],
     ['options of a decompressor', "import { createGunzip } from 'node:zlib'; export function f(): void { createGunzip({ chunkSize: 1024 }); }",
       /Expected 0 arguments/u],
+    ['a pipeline callback that cannot take undefined', "import { createGzip, createGunzip } from 'node:zlib'; import { pipeline } from 'node:stream'; export function f(): void { pipeline(createGzip(), createGunzip(), (err: Error | null) => {}); }",
+      /not assignable|calls pipeline's callback with undefined/u],
+    ['finished of two streams', "import { createGzip } from 'node:zlib'; import { finished } from 'node:stream/promises'; export async function f(): Promise<void> { await finished(createGzip(), { error: false }); }",
+      /Expected 1 arguments|finished takes a stream/u],
     ['pipeline options', "import { createGzip, createGunzip } from 'node:zlib'; import { pipeline } from 'node:stream/promises'; export async function f(): Promise<void> { await pipeline(createGzip(), createGunzip(), { end: false }); }",
       /not assignable/u],
   ]);

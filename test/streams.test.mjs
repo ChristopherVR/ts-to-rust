@@ -423,6 +423,169 @@ export async function roundTrip(): Promise<string> {
 `);
 });
 
+// CompressionStream and DecompressionStream are Node.js's zlib streams behind its webstreams
+// adapters: a write resolves when the zlib stream takes the chunk, the last chunk before close()
+// gets the finishing flush, and errors reach the writer and the reader in Node.js's order.
+test('CompressionStream and DecompressionStream interleave writes, reads and errors as in Node.js', async t => {
+  const text = Array.from({ length: 2000 }, (_, i) => `row ${i} ${'y'.repeat(i % 13)}\n`).join('');
+  const lit = b => `new Uint8Array([${[...b].join(',')}])`;
+  const gz = zlib.gzipSync(text), df = zlib.deflateSync(text);
+  const damaged = Buffer.from(df);
+  damaged[200] ^= 0x55;
+  const trailing = Buffer.concat([zlib.deflateSync('abc'), Buffer.from('junk')]);
+  const gzTrailing = Buffer.concat([zlib.gzipSync('abc'), Buffer.from('junk!junk!')]);
+  // A caught error shown with its code and cause (what the compiler supports of a caught value).
+  const show = e => `(String(${e}) + ' code ' + String((${e} as { code?: unknown }).code) + (${e} instanceof Error && ${e}.cause instanceof Error ? ' cause ' + String(${e}.cause) : ''))`;
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join('\\n'); } }
+function tick(log: Log, n: number): Promise<void> {
+  return new Promise<void>((resolve) => { setTimeout(() => { log.put('tick ' + String(n)); resolve(); }, 0); });
+}
+async function chunks(format: 'gzip' | 'deflate' | 'deflate-raw', data: Uint8Array<ArrayBuffer>, split: number): Promise<string> {
+  const log = new Log();
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+  let n = 0;
+  for (let i = 0; i < data.length; i += split) {
+    const k = n++;
+    log.put('desired ' + String(writer.desiredSize));
+    writer.write(data.slice(i, Math.min(data.length, i + split))).then(() => log.put('w' + String(k)), (e) => log.put('w' + String(k) + ' ' + ${show('e')}));
+    void Promise.resolve().then(() => log.put('job after w' + String(k)));
+  }
+  writer.close().then(() => log.put('closed'), (e) => log.put('close ' + ${show('e')}));
+  writer.closed.then(() => log.put('writer closed'), (e) => log.put('writer closed ' + ${show('e')}));
+  let total = 0;
+  try {
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) { log.put('done ' + String(total)); break; }
+      total += r.value.byteLength;
+      log.put('r ' + String(r.value.byteLength));
+    }
+  } catch (e) {
+    log.put('read ' + ${show('e')} + ' after ' + String(total));
+  }
+  await tick(log, 1);
+  await tick(log, 2);
+  return log.text();
+}
+export async function gzipChunks(): Promise<string> { return chunks('gzip', ${lit(gz)}, 3000); }
+export async function deflateChunks(): Promise<string> { return chunks('deflate', ${lit(df)}, 1500); }
+export async function damagedChunks(): Promise<string> { return chunks('deflate', ${lit(damaged)}, 300); }
+export async function truncatedChunks(): Promise<string> { return chunks('gzip', ${lit(gz.subarray(0, gz.length - 30))}, 700); }
+export async function trailingChunks(): Promise<string> { return chunks('deflate', ${lit(trailing)}, 4); }
+export async function gzipTrailingChunks(): Promise<string> { return chunks('gzip', ${lit(gzTrailing)}, 9); }
+export async function rawTrailing(): Promise<string> { return chunks('deflate-raw', ${lit(zlib.deflateRawSync('abc'))}, 2); }
+export async function badFirst(): Promise<string> { return chunks('gzip', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), 4); }
+export async function readBeforeWrite(): Promise<string> {
+  const log = new Log();
+  const cs = new CompressionStream('gzip');
+  const reader = cs.readable.getReader();
+  const read = reader.read().then((r) => log.put('first read ' + String(r.done) + ' ' + String(r.value?.byteLength)));
+  const writer = cs.writable.getWriter();
+  const data = new TextEncoder().encode('interleaved '.repeat(4000));
+  writer.write(data).then(() => log.put('w0'));
+  log.put('ready ' + String(writer.desiredSize));
+  await read;
+  writer.write(data.slice(0, 100)).then(() => log.put('w1'));
+  writer.close().then(() => log.put('closed'));
+  let sizes: number[] = [];
+  for (;;) {
+    const r = await reader.read();
+    if (r.done) break;
+    sizes.push(r.value.byteLength);
+  }
+  log.put('sizes ' + sizes.join('/'));
+  return log.text();
+}
+export async function backpressure(): Promise<string> {
+  const log = new Log();
+  const cs = new CompressionStream('deflate');
+  const writer = cs.writable.getWriter();
+  // Data that does not compress, so the zlib stream's readable side fills up.
+  const data = new Uint8Array(70000);
+  let x = 12345;
+  for (let i = 0; i < data.length; i++) { x = (x * 1103515245 + 12345) % 2147483648; data[i] = x & 255; }
+  for (let i = 0; i < 4; i++) {
+    const k = i;
+    writer.write(data.slice(k * 17500, (k + 1) * 17500)).then(() => log.put('w' + String(k) + ' desired ' + String(writer.desiredSize)));
+  }
+  // (No timer here: Node.js runs zlib's passes on its thread pool, which a timer would race.)
+  await Promise.resolve();
+  log.put('desired ' + String(writer.desiredSize));
+  const reader = cs.readable.getReader();
+  void writer.close().then(() => log.put('closed'));
+  let total = 0;
+  for (;;) {
+    const r = await reader.read();
+    if (r.done) break;
+    total += r.value.byteLength;
+  }
+  log.put('total ' + String(total > 60000));
+  return log.text();
+}
+export async function cancelled(): Promise<string> {
+  const log = new Log();
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  writer.write(${lit(df.subarray(0, 600))}).then(() => log.put('w'), (e) => log.put('w ' + ${show('e')}));
+  writer.closed.then(() => log.put('writer closed'), (e) => log.put('writer closed ' + ${show('e')}));
+  const reader = ds.readable.getReader();
+  const r = await reader.read();
+  log.put('r ' + String(r.done));
+  await reader.cancel(new Error('enough'));
+  log.put('cancelled');
+  writer.write(new Uint8Array([1])).then(() => log.put('w2'), (e) => log.put('w2 ' + ${show('e')}));
+  await tick(log, 1);
+  return log.text();
+}
+export async function aborted(): Promise<string> {
+  const log = new Log();
+  const cs = new CompressionStream('deflate-raw');
+  const writer = cs.writable.getWriter();
+  const reader = cs.readable.getReader();
+  writer.write(new TextEncoder().encode('abort me')).then(() => log.put('w'), (e) => log.put('w ' + ${show('e')}));
+  await writer.abort(new RangeError('stop'));
+  log.put('aborted');
+  try { await reader.read(); log.put('read ok'); } catch (e) { log.put('read ' + ${show('e')}); }
+  const cs2 = new CompressionStream('gzip');
+  const writer2 = cs2.writable.getWriter();
+  const reader2 = cs2.readable.getReader();
+  await writer2.abort();
+  try { await reader2.read(); log.put('read2 ok'); } catch (e) { log.put('read2 ' + ${show('e')}); }
+  return log.text();
+}
+`);
+});
+
+// A program with node:zlib streams and DecompressionStream shares one zlib stream runtime.
+test('node:zlib streams and DecompressionStream in one program as in Node.js', async t => {
+  await matchesNode(t, `import { createGzip } from 'node:zlib';
+export async function both(): Promise<string> {
+  const log: string[] = [];
+  const gzip = createGzip();
+  const parts: Uint8Array<ArrayBuffer>[] = [];
+  gzip.on('data', (chunk: Buffer) => { parts.push(new Uint8Array(chunk)); });
+  await new Promise<void>((resolve) => { gzip.on('end', () => resolve()); gzip.end('shared runtime '.repeat(50)); });
+  log.push('gzip parts ' + String(parts.length));
+  const ds = new DecompressionStream('gzip');
+  const writer = ds.writable.getWriter();
+  for (const part of parts) writer.write(part).then(() => log.push('w'), () => log.push('w failed'));
+  writer.close().then(() => log.push('closed'), () => log.push('close failed'));
+  const reader = ds.readable.getReader();
+  let text = '';
+  for (;;) {
+    const r = await reader.read();
+    if (r.done) break;
+    text += new TextDecoder().decode(r.value);
+    log.push('r ' + String(r.value.byteLength));
+  }
+  log.push(String(text === 'shared runtime '.repeat(50)));
+  return log.join(',');
+}
+`);
+});
+
 test('stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
     ['a BYOB read into a wider typed array', "export async function f(): Promise<number> { const s = new ReadableStream({ type: 'bytes' }); const r = await s.getReader({ mode: 'byob' }).read(new Uint16Array(2)); return r.done ? 0 : 1; }",
@@ -744,6 +907,26 @@ export async function others(): Promise<string> {
   const empty: number[] = [];
   for await (const n of ReadableStream.from(empty)) out.push(String(n));
   return out.join(' ');
+}
+export async function iterators(): Promise<string> {
+  const log = new Log();
+  const list = [1, 2, 3];
+  const values = list.values();
+  const stream = ReadableStream.from(values);
+  ticker(log, 24);
+  for await (const value of stream) log.put('v' + String(value));
+  const map = new Map<string, number>([['a', 1], ['b', 2]]);
+  for await (const k of ReadableStream.from(map.keys())) log.put('k' + k);
+  for await (const [k, v] of ReadableStream.from(map.entries())) log.put(k + String(v));
+  for await (const v of ReadableStream.from(map.values())) log.put('m' + String(v));
+  for await (const [i, v] of ReadableStream.from(['x', 'y'].entries())) log.put(String(i) + v);
+  for await (const k of ReadableStream.from([5, 6].keys())) log.put('i' + String(k));
+  const set = new Set<string>(['s', 't']);
+  const reader = ReadableStream.from(set.values()).getReader();
+  reader.read().then(r => log.put('r1 ' + String(r.value)));
+  await reader.cancel('stop');
+  log.put('cancelled');
+  return log.text();
 }
 `, undefined, { 'tsconfig.json': tsconfig });
   // Iterables whose iterator Node.js gets by running program code, and generators returning

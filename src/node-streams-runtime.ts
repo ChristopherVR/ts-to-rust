@@ -11,7 +11,8 @@
 // loop (an immediate) and its callback, `processCallback`, pushes the bytes it produced.
 // Listeners are kept per event, in the order they were added, as EventEmitter keeps them.
 
-// The handle for Node.js's mode (1 DEFLATE to 9 BROTLI_ENCODE), the options packed at compile time.
+// The handle for Node.js's mode (1 DEFLATE to 9 BROTLI_ENCODE, 10 ZSTD_COMPRESS and 11
+// ZSTD_DECOMPRESS), the options packed at compile time.
 declare function __tsrZlibStreamOpen(mode: number, options: object | undefined, name: string): number;
 declare function __tsrZlibHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;
 declare function __tsrZlibHandleOutput(handle: number): Uint8Array;
@@ -22,6 +23,17 @@ declare function __tsrBrotliHandleWrite(handle: number, flush: number, input: Ui
 declare function __tsrBrotliHandleOutput(handle: number): Uint8Array;
 declare function __tsrBrotliHandleError(handle: number): Error;
 declare function __tsrBrotliHandleClose(handle: number): void;
+declare function __tsrZstdHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;
+declare function __tsrZstdHandleOutput(handle: number): Uint8Array;
+declare function __tsrZstdHandleError(handle: number): Error;
+declare function __tsrZstdHandleClose(handle: number): void;
+// Node.js's AbortError, and `handleKnownInternalErrors` of its webstreams adapters.
+declare function __tsrZlibAbortError(): Error;
+declare function __tsrZlibWebAdapted(error: Error): Error;
+// Whether a cancel or abort reason (any value) is truthy, and the reason as the error the stream
+// is destroyed with.
+declare function __tsrZlibReasonTruthy(reason: unknown): boolean;
+declare function __tsrZlibReasonError(reason: unknown): Error;
 
 // Node.js's internal errors (the compiler gives each the code its function is named for).
 function __tsrError_ERR_STREAM_WRITE_AFTER_END(): Error {
@@ -44,6 +56,9 @@ function __tsrError_ERR_STREAM_PREMATURE_CLOSE(): Error {
 }
 function __tsrError_ERR_STREAM_UNABLE_TO_PIPE(): Error {
   return new Error('Cannot pipe to a closed or destroyed stream');
+}
+function __tsrError_ERR_TRAILING_JUNK_AFTER_STREAM_END(): Error {
+  return new TypeError('Trailing junk found after the end of the compressed stream');
 }
 
 function __tsrNodeErrorCode(error: Error): string {
@@ -216,7 +231,8 @@ class __TsrNodeZlib {
 
   // ---- ZlibBase ----
   _mode: number;
-  _brotli: boolean;
+  // The handle's family: 0 zlib, 1 Brotli, 2 Zstandard.
+  _family: number;
   _handle: number;
   _handleOpen: boolean = true;
   _writeInProgress: boolean = false;
@@ -226,6 +242,9 @@ class __TsrNodeZlib {
   _defaultFlushFlag: number;
   _finishFlushFlag: number;
   _kError: Error | null = null;
+  // `rejectGarbageAfterEnd` (DecompressionStream's inflaters): input after the end of the data
+  // is an error.
+  _rejectGarbage: boolean = false;
   bytesWritten: number = 0;
   // The handle's write in progress (`handle.buffer`, `handle.cb`, ...).
   _hBuffer: Uint8Array = new Uint8Array(0);
@@ -252,11 +271,12 @@ class __TsrNodeZlib {
   // BROTLI_ENCODE), `handle` its handle (`__tsrZlibStreamOpen`).
   constructor(mode: number, handle: number) {
     this._mode = mode;
-    this._brotli = mode >= 8;
+    this._family = mode >= 10 ? 2 : mode >= 8 ? 1 : 0;
     this._handle = handle;
-    // Z_NO_FLUSH and Z_FINISH, or BROTLI_OPERATION_PROCESS and BROTLI_OPERATION_FINISH.
+    // Z_NO_FLUSH and Z_FINISH, BROTLI_OPERATION_PROCESS and BROTLI_OPERATION_FINISH, or
+    // ZSTD_e_continue and ZSTD_e_end.
     this._defaultFlushFlag = 0;
-    this._finishFlushFlag = this._brotli ? 2 : 4;
+    this._finishFlushFlag = this._family === 0 ? 4 : 2;
     // Transform: the readable side's sync guard is unset.
     this._r &= ~__TSR_R_SYNC;
   }
@@ -333,7 +353,8 @@ class __TsrNodeZlib {
     return __tsrNodeUnpipe(this, null);
   }
 
-  close(callback?: (error: Error | null) => void): void {
+  // ZlibBase's `close(callback)`: `finished(this, callback)`, then `destroy()`.
+  close(callback?: (error: Error | undefined) => void): void {
     if (callback !== undefined) {
       const eos = new __TsrNodeEos(this, true, true, __TSR_EOS_USER);
       eos.user = callback;
@@ -1363,6 +1384,13 @@ function __tsrNodeTransformWriteDone(stream: __TsrNodeZlib): void {
 const __TSR_DONE_WRITE = 1;
 const __TSR_DONE_FLUSH = 2;
 
+// `_transform`'s callback with an error: the write's `onwrite(er)`; `final`'s (called from
+// 'prefinish' without a callback) destroys the stream.
+function __tsrNodeChunkFailed(stream: __TsrNodeZlib, kind: number, err: Error): void {
+  if (kind === __TSR_DONE_WRITE) __tsrNodeOnwrite(stream, err);
+  else if (kind === __TSR_DONE_FLUSH) __tsrNodeWritableDestroy(stream, err);
+}
+
 function __tsrNodeChunkDone(stream: __TsrNodeZlib, kind: number): void {
   if (kind === __TSR_DONE_WRITE) __tsrNodeTransformWriteDone(stream);
   else if (kind === __TSR_DONE_FLUSH) __tsrNodePush(stream, null);
@@ -1428,19 +1456,17 @@ function __tsrNodeHandleWrite(stream: __TsrNodeZlib): void {
 
 // The pass, run on the thread pool, and `AfterThreadPoolWork`.
 function __tsrNodePassDone(stream: __TsrNodeZlib, input: Uint8Array, flush: number, availOut: number): void {
-  const handle = stream._handle;
-  const brotli = stream._brotli;
-  const availInAfter = brotli ? __tsrBrotliHandleWrite(handle, flush, input, availOut) : __tsrZlibHandleWrite(handle, flush, input, availOut);
+  const availInAfter = __tsrNodeHandlePass(stream, flush, input, availOut);
   stream._writeInProgress = false;
   if (availInAfter < 0) {
     // `CheckError()` failed: `onerror` (zlibOnError).
-    const error = brotli ? __tsrBrotliHandleError(handle) : __tsrZlibHandleError(handle);
+    const error = __tsrNodeHandleError(stream);
     __tsrNodeWritableDestroy(stream, error);
     stream._kError = error;
     if (stream._pendingClose) __tsrNodeHandleClose(stream);
     return;
   }
-  const out = brotli ? __tsrBrotliHandleOutput(handle) : __tsrZlibHandleOutput(handle);
+  const out = __tsrNodeHandleOutput(stream);
   __tsrNodeProcessCallback(stream, availInAfter, availOut - out.length, out);
   if (stream._pendingClose) __tsrNodeHandleClose(stream);
 }
@@ -1485,6 +1511,14 @@ function __tsrNodeProcessCallback(stream: __TsrNodeZlib, availInAfter: number, a
   }
   if (availInAfter > 0) {
     // Input left with room for output: the stream ended early.
+    if (stream._rejectGarbage) {
+      const err = __tsrError_ERR_TRAILING_JUNK_AFTER_STREAM_END();
+      __tsrNodeWritableDestroy(stream, err);
+      const failed = stream._hCb;
+      stream._hCb = 0;
+      __tsrNodeChunkFailed(stream, failed, err);
+      return;
+    }
     __tsrNodePush(stream, null);
   }
   const cb = stream._hCb;
@@ -1501,9 +1535,36 @@ function __tsrNodeZlibClose(stream: __TsrNodeZlib): void {
 
 function __tsrNodeHandleClose(stream: __TsrNodeZlib): void {
   stream._pendingClose = false;
-  const brotli = stream._brotli;
-  if (brotli) __tsrBrotliHandleClose(stream._handle);
-  else __tsrZlibHandleClose(stream._handle);
+  const family = stream._family;
+  if (family === 0) __tsrZlibHandleClose(stream._handle); // family zlib
+  if (family === 1) __tsrBrotliHandleClose(stream._handle); // family brotli
+  if (family === 2) __tsrZstdHandleClose(stream._handle); // family zstd
+}
+
+// The handle's operations, by family. src/node-streams.mjs drops the lines (marked `// family`)
+// of the families the program does not use, whose host code would otherwise be built in.
+function __tsrNodeHandlePass(stream: __TsrNodeZlib, flush: number, input: Uint8Array, availOut: number): number {
+  const family = stream._family;
+  if (family === 0) return __tsrZlibHandleWrite(stream._handle, flush, input, availOut); // family zlib
+  if (family === 1) return __tsrBrotliHandleWrite(stream._handle, flush, input, availOut); // family brotli
+  if (family === 2) return __tsrZstdHandleWrite(stream._handle, flush, input, availOut); // family zstd
+  return -1;
+}
+
+function __tsrNodeHandleOutput(stream: __TsrNodeZlib): Uint8Array {
+  const family = stream._family;
+  if (family === 0) return __tsrZlibHandleOutput(stream._handle); // family zlib
+  if (family === 1) return __tsrBrotliHandleOutput(stream._handle); // family brotli
+  if (family === 2) return __tsrZstdHandleOutput(stream._handle); // family zstd
+  return new Uint8Array(0);
+}
+
+function __tsrNodeHandleError(stream: __TsrNodeZlib): Error {
+  const family = stream._family;
+  if (family === 0) return __tsrZlibHandleError(stream._handle); // family zlib
+  if (family === 1) return __tsrBrotliHandleError(stream._handle); // family brotli
+  if (family === 2) return __tsrZstdHandleError(stream._handle); // family zstd
+  return new Error('no handle');
 }
 
 // ---- the runtime's own 'error' listeners ----
@@ -1564,7 +1625,8 @@ class __TsrNodeEos {
   readable: boolean;
   writable: boolean;
   kind: number;
-  user: ((error: Error | null) => void) | null = null;
+  // (Called as Node.js calls it: with no argument when the stream finished.)
+  user: ((error: Error | undefined) => void) | null = null;
   destroyer: __TsrNodeDestroyer | null = null;
   pipeline: __TsrNodePipeline | null = null;
   willEmitClose: boolean = false;
@@ -1649,7 +1711,10 @@ function __tsrNodeEosCall(eos: __TsrNodeEos, error: Error | null): void {
   eos.called = true;
   if (eos.kind === __TSR_EOS_USER) {
     const callback = eos.user;
-    if (callback !== null) callback(error);
+    if (callback !== null) {
+      if (error === null) callback(undefined);
+      else callback(error);
+    }
   } else if (eos.kind === __TSR_EOS_DESTROYER) {
     const destroyer = eos.destroyer;
     if (destroyer !== null) destroyer.finished = error === null;
@@ -1718,7 +1783,7 @@ function __tsrNodeDestroyerDestroy(destroyer: __TsrNodeDestroyer, err: Error | n
 }
 
 class __TsrNodePipeline {
-  callback: (error: Error | null) => void;
+  callback: (error: Error | undefined) => void;
   callbackCalled: boolean = false;
   error: Error | null = null;
   destroys: __TsrNodeDestroyer[] = [];
@@ -1728,7 +1793,7 @@ class __TsrNodePipeline {
   errorStreams: __TsrNodeZlib[] = [];
   errorIds: number[] = [];
   finishCount: number = 0;
-  constructor(callback: (error: Error | null) => void) {
+  constructor(callback: (error: Error | undefined) => void) {
     this.callback = callback;
   }
 
@@ -1766,11 +1831,14 @@ function __tsrNodePipelineCallBack(pipeline: __TsrNodePipeline): void {
   if (pipeline.callbackCalled) return;
   pipeline.callbackCalled = true;
   const callback = pipeline.callback;
-  callback(pipeline.error);
+  // `process.nextTick(callback, error)`: `error` is undefined unless the pipeline failed.
+  const error = pipeline.error;
+  if (error === null) callback(undefined);
+  else callback(error);
 }
 
 // `pipeline(...streams, callback)` of zlib streams.
-function __tsrNodePipeline(streams: __TsrNodeZlib[], callback: (error: Error | null) => void): __TsrNodeZlib {
+function __tsrNodePipeline(streams: __TsrNodeZlib[], callback: (error: Error | undefined) => void): __TsrNodeZlib {
   const pipeline = new __TsrNodePipeline(callback);
   let ret: __TsrNodeZlib = streams[0]!;
   for (let i = 0; i < streams.length; i++) {
@@ -1854,4 +1922,70 @@ function __tsrNodePipelineSourceDone(pipeline: __TsrNodePipeline, src: __TsrNode
   } else {
     __tsrNodePipelineFinish(pipeline, err);
   }
+}
+
+// `finished(stream, callback)` of node:stream (end-of-stream's `eos` with no options): the
+// cleanup function it returns removes its listeners, after which the callback is not called.
+function __tsrNodeFinished(stream: __TsrNodeZlib, callback: (error: Error | undefined) => void): () => void {
+  const eos = new __TsrNodeEos(stream, true, true, __TSR_EOS_USER);
+  eos.user = callback;
+  __tsrNodeEos(eos);
+  return (): void => eos.run();
+}
+
+// @web-adapters: the rest is added only to a program that names CompressionStream or
+// DecompressionStream.
+// ---- for Node.js's webstreams adapters (CompressionStream, DecompressionStream) ----
+
+// `isFinished(stream)` of lib/internal/streams/utils.js.
+function __tsrNodeIsFinished(stream: __TsrNodeZlib): boolean {
+  if (stream.destroyed) return true;
+  // isReadable: readable and not finished (an errored stream has not finished reading).
+  const readFinished = (stream._r & __TSR_ERRORED) === 0 && (stream._r & __TSR_R_END_EMITTED) !== 0;
+  if (stream.readable && !readFinished) return false;
+  // isWritable: writable and not ended.
+  const writeEnded = __tsrNodeIsWritableEnded(stream);
+  if (stream.writable && !writeEnded) return false;
+  return true;
+}
+
+// `isWritableEnded(stream)` of lib/internal/streams/utils.js.
+function __tsrNodeIsWritableEnded(stream: __TsrNodeZlib): boolean {
+  if (stream.writableEnded) return true;
+  if ((stream._w & __TSR_ERRORED) !== 0) return false;
+  return (stream._w & __TSR_W_ENDED) !== 0;
+}
+
+// `destroyer(stream, err)` of lib/internal/streams/destroy.js (node:stream's `destroy`), with the
+// reason a web stream was cancelled or aborted with: a falsy reason destroys an unfinished stream
+// with an AbortError.
+function __tsrNodeDestroyStream(stream: __TsrNodeZlib, reason: unknown): void {
+  if (stream.destroyed) return;
+  let err: Error | null = null;
+  if (__tsrZlibReasonTruthy(reason)) err = __tsrZlibReasonError(reason);
+  else if (!__tsrNodeIsFinished(stream)) err = __tsrZlibAbortError();
+  __tsrNodeWritableDestroy(stream, err);
+}
+
+// `lazyZlib().createDeflate()` and the others, as `CompressionStream` (`compress`) and
+// `DecompressionStream` make them for a format: 0 'deflate', 1 'deflate-raw', 2 'gzip',
+// 3 'brotli'. DecompressionStream's zlib inflaters reject garbage after the end.
+function __tsrNodeZlibForFormat(compress: boolean, format: number): __TsrNodeZlib {
+  if (compress) {
+    if (format === 0) return new __TsrNodeZlib(1, __tsrZlibStreamOpen(1, undefined, 'createDeflate')); // family zlib
+    if (format === 1) return new __TsrNodeZlib(5, __tsrZlibStreamOpen(5, undefined, 'createDeflateRaw')); // family zlib
+    if (format === 2) return new __TsrNodeZlib(3, __tsrZlibStreamOpen(3, undefined, 'createGzip')); // family zlib
+    if (format === 3) return new __TsrNodeZlib(9, __tsrZlibStreamOpen(9, undefined, 'createBrotliCompress')); // family brotli
+  } else {
+    if (format === 0) return __tsrNodeRejectingGarbage(new __TsrNodeZlib(2, __tsrZlibStreamOpen(2, undefined, 'createInflate'))); // family zlib
+    if (format === 1) return new __TsrNodeZlib(6, __tsrZlibStreamOpen(6, undefined, 'createInflateRaw')); // family zlib
+    if (format === 2) return __tsrNodeRejectingGarbage(new __TsrNodeZlib(4, __tsrZlibStreamOpen(4, undefined, 'createGunzip'))); // family zlib
+    if (format === 3) return new __TsrNodeZlib(8, __tsrZlibStreamOpen(8, undefined, 'createBrotliDecompress')); // family brotli
+  }
+  throw new Error('ts-to-rust: this compression format is not compiled');
+}
+
+function __tsrNodeRejectingGarbage(stream: __TsrNodeZlib): __TsrNodeZlib {
+  stream._rejectGarbage = true;
+  return stream;
 }

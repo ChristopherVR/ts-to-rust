@@ -96,6 +96,7 @@ export async function compareWasm(t, source, name, { target = 'node', expected: 
   write('Cargo.toml', `[package]\nname = "wasm_case"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n`
     + `[lib]\ncrate-type = ["cdylib"]\n\n[dependencies]\n${dependencies(read, root)}\n\n[workspace]\n`);
   write('src/lib.rs', [
+    '#[allow(dead_code)]',
     'mod generated;',
     'use wasm_bindgen::prelude::*;',
     '',

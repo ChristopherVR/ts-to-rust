@@ -36,8 +36,13 @@ import { readFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
+import { nodeZlibRuntime } from './node-streams.mjs';
 
 const K = ts.SyntaxKind;
+// The standard library's sync iterables that ReadableStream.from takes (see iterableKind): their
+// iterators run no program code when they are made.
+const SYNC_ITERABLES = new Set(['Generator', 'Set', 'ReadonlySet', 'Map', 'ReadonlyMap', 'ArrayIterator', 'MapIterator',
+  'SetIterator']);
 const FULL_RUNTIME = readFileSync(new URL('./streams-runtime.ts', import.meta.url), 'utf8')
   .replace(/^(?:\/\/[^\n]*\n)+/u, '');
 // The runtime's last part makes `response.body` a stream of its own (added to a program that
@@ -181,7 +186,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     const symbol = type.aliasSymbol ?? type.symbol;
     if (!symbol || !libraryOnly(program, symbol)) return undefined;
     if (symbol.name === 'AsyncGenerator') return 'async';
-    return ['Generator', 'Set', 'ReadonlySet', 'Map', 'ReadonlyMap'].includes(symbol.name) ? 'sync' : undefined;
+    return SYNC_ITERABLES.has(symbol.name) ? 'sync' : undefined;
   };
   // Synchronous or returning a promise, by a callback's return type.
   const modeOf = (type, node, name) => {
@@ -346,6 +351,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   const exported = new Set();
   let brotliStreams = false;
   let brotliDecoderStreams = false;
+  let compressionStreams = false;
   for (const file of users) lowerFile(file);
   let runtime = fullRuntime.replace('__TsrReadableStreamDefaultController<Uint8Array>;', `__TsrReadableStreamDefaultController<${byteChunk}>;`);
   if (bodies) runtime = runtime.replace('type __TsrBodyChunk = Uint8Array<ArrayBuffer>;\n', '').replaceAll('__TsrBodyChunk', bodyChunk);
@@ -354,20 +360,25 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     runtime = runtime.replace('type __TsrReadResult<T> = { value: T; done: false } | { value: undefined; done: true };',
       'type __TsrReadResult<T> = { value: T; done: false } | { value: T | undefined; done: true };');
   }
-  // Without a Brotli CompressionStream, its encoder (which is large) is left out.
-  if (!brotliStreams) {
-    runtime = runtime.replace(/brotli \? __tsrBrotliEncoder\w+\([^()]*\) : /gu, '')
-      .replace(/if \(brotli\) __tsrBrotliEncoderClose\(deflater\);\n\s*else /u, '');
-  }
+  // Without a Brotli CompressionStream or DecompressionStream, the Brotli coders (which are
+  // large) are left out.
   for (const [kept, name] of [[brotliStreams, 'CompressionStream'], [brotliDecoderStreams, 'DecompressionStream']]) {
     if (kept) continue;
     const failure = `  if (name === '${name}') throw new Error("ts-to-rust: ${name}('brotli') reached through a cast is unsupported: the program's formats leave 'brotli' out, so its Brotli coder is not compiled");\n`;
     runtime = runtime.replace('  // @brotli-format\n', `  // @brotli-format\n${failure}`);
   }
-  // Without a Brotli DecompressionStream, its decoder is left out.
-  if (!brotliDecoderStreams) {
-    runtime = runtime.replace(/unbrotli \? __tsrBrotliDecoder\w+\([^()]*\) : /gu, '')
-      .replace(/if \(unbrotli\) __tsrBrotliDecoderClose\(inflater\);\n\s*else /u, '');
+  // CompressionStream and DecompressionStream are Node.js's zlib streams behind its webstreams
+  // adapters: the zlib stream runtime (src/node-streams.mjs) comes with this one, unless the
+  // node:zlib streams pass already added it to this module.
+  compressionStreams ||= [...users].some(file => /\b(?:CompressionStream|DecompressionStream)\b/u.test(file.text));
+  if (!compressionStreams) {
+    runtime = runtime.replace(/^\/\/ @compression:[^]*?(?=^\/\/ @fetch-bodies|(?![^]))/mu, '');
+  } else {
+    const zlibHome = [...files].find(file => !file.isDeclarationFile && /^(?:export )?class __TsrNodeZlib\b/mu.test(file.text));
+    if (zlibHome && zlibHome !== home) {
+      fail(zlibHome, 'node:zlib streams and CompressionStream or DecompressionStream in different modules are unsupported; keep the code that makes them in one module');
+    }
+    if (!zlibHome) runtime += '\n' + nodeZlibRuntime({ zlib: true, brotli: brotliStreams || brotliDecoderStreams, zstd: false }, true);
   }
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
   const homeList = edits.get(home);
@@ -942,6 +953,7 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
         const message = `${name} takes a format that is 'gzip', 'deflate', 'deflate-raw' or 'brotli' (a literal, or a string of a union of them)`;
         if (!format || ts.isSpreadElement(format) || args.length > 1) fail(format ?? node, message);
         replace(node.expression, NAMES.get(name));
+        compressionStreams = true;
         // The Brotli encoder and decoder (format 3), which the runtime keeps only for programs
         // that use them.
         const brotli = () => {
@@ -1061,8 +1073,9 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
           const pair = call.arguments[0];
           if (owner === 'ReadableStream' && member === 'pipeThrough' && pair
               && ['TransformStream', 'DecompressionStream', 'CompressionStream'].includes(interfaceOf(checker.getTypeAtLocation(pair)))) {
-            replace(node.name, '_pipeThroughStream');
+            // (CompressionStream and DecompressionStream: their `{ readable, writable }` pair.)
             if (interfaceOf(checker.getTypeAtLocation(pair)) !== 'TransformStream') insert(pair.end, '._transform');
+            else replace(node.name, '_pipeThroughStream');
           }
           if (owner === 'ReadableStream' && member === 'values' && call.arguments[0]) {
             const options = call.arguments[0];

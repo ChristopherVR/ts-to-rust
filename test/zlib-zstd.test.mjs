@@ -289,10 +289,11 @@ export async function callbacks(): Promise<string> {
 
 test('zstd forms that are not supported fail at conversion', async t => {
   await rejects(t, [
-    ['a zstd stream class', "import { createZstdCompress } from 'node:zlib'; export function f(): void { createZstdCompress(); }",
-      /createZstdCompress/u],
-    ['a zstd decompression stream class', "import { createZstdDecompress } from 'node:zlib'; export function f(): void { createZstdDecompress(); }",
-      /createZstdDecompress/u],
+    // (The stream classes compile: see test/zlib-streams.test.mjs.)
+    ['a zstd stream class with a level known at run time', "import { createZstdCompress, constants } from 'node:zlib'; export function f(level: number): boolean { return createZstdCompress({ params: { [constants.ZSTD_c_compressionLevel]: level } }).write('x'); }",
+      /zstd parameter's value must be/u],
+    ['a zstd decompression stream class with chunkSize', "import { createZstdDecompress } from 'node:zlib'; export function f(): boolean { return createZstdDecompress({ chunkSize: 1024 } as never).write('x'); }",
+      /supports the options params and pledgedSrcSize/u],
     ['a level known at run time', "import { zstdCompressSync, constants } from 'node:zlib'; export function f(level: number): number { return zstdCompressSync('x', { params: { [constants.ZSTD_c_compressionLevel]: level } }).length; }",
       /zstd parameter's value must be a number or boolean literal/u],
     ['a parameter Node.js does not know', "import { zstdCompressSync } from 'node:zlib'; export function f(): number { return zstdCompressSync('x', { params: { 1000: 1 } }).length; }",
@@ -323,4 +324,13 @@ export function pack(): number { return zstdCompressSync('x').length; }`);
   const result = space.compile();
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /zstdCompressSync of node:zlib is not available with --target browser/u);
+});
+
+test('--target browser rejects the Zstandard stream classes too', t => {
+  const space = workspace(t, ['--target', 'browser']);
+  space.write('entry.ts', `import { createZstdCompress } from 'node:zlib';
+export function pack(): boolean { return createZstdCompress().write('x'); }`);
+  const result = space.compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /createZstdCompress of node:zlib is not available with --target browser/u);
 });

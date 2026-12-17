@@ -53,6 +53,15 @@ function __tsrPromiseCall(call: () => Promise<void>): Promise<void> {
   return new Promise<void>(resolve => resolve(call()));
 }
 
+// An async function returning what `call` returns: a promise it follows, or undefined.
+function __tsrMaybeCall(call: () => Promise<void> | undefined): Promise<void> {
+  return new Promise<void>(resolve => {
+    const result = call();
+    if (result === undefined) resolve();
+    else resolve(result);
+  });
+}
+
 // An async function calling the synchronous `call`.
 function __tsrVoidCall(call: () => void): Promise<void> {
   return new Promise<void>(resolve => {
@@ -1862,6 +1871,8 @@ interface __TsrUnderlyingSink<W> {
   startAsync?: (controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;
   writeSync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => void;
   writeAsync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;
+  // A write that returns a promise only sometimes (Node.js's own sinks).
+  writeMaybe?: (chunk: W) => Promise<void> | undefined;
   closeSync?: () => void;
   closeAsync?: () => Promise<void>;
   abortSync?: (reason: unknown) => void;
@@ -1911,12 +1922,14 @@ class __TsrWritableStream<W> {
     controller._sizeAlgorithm = size;
     const writeSync = sink.writeSync;
     const writeAsync = sink.writeAsync;
+    const writeMaybe = sink.writeMaybe;
     const closeSync = sink.closeSync;
     const closeAsync = sink.closeAsync;
     const abortSync = sink.abortSync;
     const abortAsync = sink.abortAsync;
     if (writeAsync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrPromiseCall(() => writeAsync(chunk, controller));
     else if (writeSync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrVoidCall(() => writeSync(chunk, controller));
+    else if (writeMaybe !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrMaybeCall(() => writeMaybe(chunk));
     if (closeAsync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrPromiseCall(() => closeAsync());
     else if (closeSync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrVoidCall(() => closeSync());
     if (abortAsync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => abortAsync(reason));
@@ -2883,66 +2896,157 @@ function __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(stream: __TsrTra
   return deferred.promise;
 }
 
-// `DecompressionStream`: Node.js's zlib stream behind a readable and a writable side. The
-// inflater (native/src/host/zlib.rs) decodes each write in Node.js's passes, so the chunks are
-// Node.js's; a write is decoded in a later turn of the event loop, as Node.js's thread pool does.
-// For `'brotli'` (format 3) the Brotli decoder does; src/streams.mjs drops its calls from a
-// program that makes no Brotli `DecompressionStream`.
-declare function __tsrInflaterOpen(format: number): number;
-declare function __tsrInflaterWrite(inflater: number, chunk: Uint8Array): number;
-declare function __tsrInflaterFinish(inflater: number): number;
-declare function __tsrInflaterChunk(inflater: number): Uint8Array;
-declare function __tsrInflaterClose(inflater: number): void;
-declare function __tsrBrotliDecoderOpen(format: number): number;
-declare function __tsrBrotliDecoderWrite(decoder: number, chunk: Uint8Array): number;
-declare function __tsrBrotliDecoderFinish(decoder: number): number;
-declare function __tsrBrotliDecoderChunk(decoder: number): Uint8Array;
-declare function __tsrBrotliDecoderClose(decoder: number): void;
+// @compression: this part (to @fetch-bodies) is added only to a program that names
+// CompressionStream or DecompressionStream.
+// `CompressionStream` and `DecompressionStream` (lib/internal/webstreams/compression.js): a
+// zlib stream of node:zlib (`createDeflate()`, `createGunzip({ rejectGarbageAfterEnd: true })`,
+// ...; the zlib stream runtime, src/node-streams-runtime.ts, which src/streams.mjs adds beside
+// this one) behind a writable and a readable side made by Node.js's adapters
+// (`newReadableWritablePairFromDuplex` in lib/internal/webstreams/adapters.js). A write resolves
+// once the zlib stream takes the chunk; the zlib stream decodes it in passes on the thread pool,
+// and its 'data', 'end' and 'error' events reach the readable side. The last chunk before
+// `close()` gets zlib's finishing flush, as in Node.js.
 
-function __tsrInflaterTurn(): Promise<void> {
-  return new Promise<void>((resolve) => { setImmediate(() => resolve()); });
+// The state of `newWritableStreamFromStreamWritable` and `newReadableStreamFromStreamReadable`
+// over one zlib stream.
+class __TsrZlibPair {
+  zlib: __TsrNodeZlib;
+  wController: __TsrWritableStreamDefaultController<Uint8Array> | undefined = undefined;
+  backpressure: __TsrVoidDeferred | undefined = undefined;
+  closed: __TsrVoidDeferred | undefined = undefined;
+  wCleanup: (() => void) | undefined = undefined;
+  rController: __TsrReadableStreamDefaultController<Uint8Array> | undefined = undefined;
+  rCleanup: (() => void) | undefined = undefined;
+  wasCanceled = false;
+  writableSlot: __TsrWritableStream<Uint8Array> | undefined = undefined;
+  readableSlot: __TsrReadableStream<Uint8Array> | undefined = undefined;
+  constructor(zlib: __TsrNodeZlib) {
+    this.zlib = zlib;
+  }
 }
 
-async function __tsrInflaterWriteChunk(inflater: number, unbrotli: boolean, chunk: Uint8Array,
-    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
-  await __tsrInflaterTurn();
-  // Node.js's zlib stream reports an error from the data by erroring both sides; the write
-  // itself succeeds.
-  let count = 0;
-  try {
-    count = unbrotli ? __tsrBrotliDecoderWrite(inflater, chunk) : __tsrInflaterWrite(inflater, chunk);
-  } catch (error) {
-    // The passes before the error still pushed their chunks.
-    for (;;) {
-      const chunk = unbrotli ? __tsrBrotliDecoderChunk(inflater) : __tsrInflaterChunk(inflater);
-      if (!chunk.length) break;
-      controller.enqueue(chunk);
+// `SafePromisePrototypeFinally(promise, onFinally)` (primordials): the promise's outcome after
+// `onFinally` runs, through Node.js's chain of promises.
+function __tsrSafeFinally(promise: Promise<void>, onFinally: () => void): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    new Promise<void>((resolve2, reject2) => { promise.then(() => resolve2(), (error: unknown) => reject2(error)); })
+      .finally(() => onFinally()).then(() => resolve(), (error: unknown) => reject(error));
+  });
+}
+
+// `newReadableWritablePairFromDuplex(duplex)` of a new zlib stream (which is writable and
+// readable).
+function __tsrZlibPairFromDuplex(zlib: __TsrNodeZlib): __TsrZlibPair {
+  const pair = new __TsrZlibPair(zlib);
+  pair.writableSlot = __tsrZlibWritable(pair);
+  pair.readableSlot = __tsrZlibReadable(pair);
+  return pair;
+}
+
+// The sink's `write(chunk)`: nothing, or (when the zlib stream wants no more) a promise that
+// settles at its 'drain' or its end.
+function __tsrZlibPairWrite(pair: __TsrZlibPair, chunk: Uint8Array): Promise<void> | undefined {
+  const zlib = pair.zlib;
+  if (zlib.writableNeedDrain || !zlib.write(chunk)) {
+    const deferred = new __TsrVoidDeferred();
+    pair.backpressure = deferred;
+    return __tsrSafeFinally(deferred.promise, (): void => { pair.backpressure = undefined; });
+  }
+  return undefined;
+}
+
+// The sink's `close()`.
+function __tsrZlibPairClose(pair: __TsrZlibPair): Promise<void> {
+  const zlib = pair.zlib;
+  if (pair.closed === undefined && !__tsrNodeIsWritableEnded(zlib)) {
+    const closed = new __TsrVoidDeferred();
+    pair.closed = closed;
+    zlib.end();
+    return closed.promise;
+  }
+  pair.wController = undefined;
+  return Promise.resolve();
+}
+
+// `newWritableStreamFromStreamWritable(zlib)`.
+function __tsrZlibWritable(pair: __TsrZlibPair): __TsrWritableStream<Uint8Array> {
+  const zlib = pair.zlib;
+  pair.wCleanup = __tsrNodeFinished(zlib, (found: Error | undefined): void => {
+    const cleanup = pair.wCleanup;
+    if (cleanup !== undefined) cleanup();
+    zlib._on_error((error: Error): void => {}, false);
+    const controller = pair.wController;
+    if (found !== undefined) {
+      const error = __tsrZlibWebAdapted(found);
+      const backpressure = pair.backpressure;
+      if (backpressure !== undefined) backpressure.reject(error);
+      const closed = pair.closed;
+      if (closed !== undefined) {
+        closed.reject(error);
+        pair.closed = undefined;
+      }
+      if (controller !== undefined) controller.error(error);
+      pair.wController = undefined;
+      return;
     }
-    __tsrInflaterEnd(inflater, unbrotli);
-    // Node.js's adapter resolves a write once the zlib stream takes it, before the thread pool
-    // decodes it: the error comes after the write's promise settles.
-    setImmediate(() => controller.error(error));
-    return;
-  }
-  for (let i = 0; i < count; i++) controller.enqueue(unbrotli ? __tsrBrotliDecoderChunk(inflater) : __tsrInflaterChunk(inflater));
+    const closed = pair.closed;
+    if (closed !== undefined) {
+      closed.resolve();
+      pair.closed = undefined;
+      return;
+    }
+    if (controller !== undefined) controller.error(__tsrZlibAbortError());
+    pair.wController = undefined;
+  });
+  zlib._on_drain((): void => {
+    const backpressure = pair.backpressure;
+    if (backpressure !== undefined) backpressure.resolve();
+  }, false);
+  // The zlib stream's writable high water mark (16 KiB), counted in chunks.
+  return new __TsrWritableStream<Uint8Array>({
+    startSync: (controller: __TsrWritableStreamDefaultController<Uint8Array>): void => { pair.wController = controller; },
+    writeMaybe: (chunk: Uint8Array): Promise<void> | undefined => __tsrZlibPairWrite(pair, chunk),
+    closeAsync: (): Promise<void> => __tsrZlibPairClose(pair),
+    abortSync: (reason: unknown): void => { __tsrNodeDestroyStream(pair.zlib, reason); },
+  }, { highWaterMark: 16384 });
 }
 
-async function __tsrInflaterFlush(inflater: number, unbrotli: boolean,
-    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
-  await __tsrInflaterTurn();
-  let count = 0;
-  try {
-    count = unbrotli ? __tsrBrotliDecoderFinish(inflater) : __tsrInflaterFinish(inflater);
-  } finally {
-    // (An error ends the stream: its inflater is no longer needed.)
-    for (let i = 0; i < count; i++) controller.enqueue(unbrotli ? __tsrBrotliDecoderChunk(inflater) : __tsrInflaterChunk(inflater));
-    __tsrInflaterEnd(inflater, unbrotli);
-  }
-}
-
-function __tsrInflaterEnd(inflater: number, unbrotli: boolean): void {
-  if (unbrotli) __tsrBrotliDecoderClose(inflater);
-  else __tsrInflaterClose(inflater);
+// `newReadableStreamFromStreamReadable(zlib)`.
+function __tsrZlibReadable(pair: __TsrZlibPair): __TsrReadableStream<Uint8Array> {
+  const zlib = pair.zlib;
+  zlib.pause();
+  pair.rCleanup = __tsrNodeFinished(zlib, (found: Error | undefined): void => {
+    const cleanup = pair.rCleanup;
+    if (cleanup !== undefined) cleanup();
+    zlib._on_error((error: Error): void => {}, false);
+    const controller = pair.rController!;
+    if (found !== undefined) {
+      controller.error(__tsrZlibWebAdapted(found));
+      return;
+    }
+    if (pair.wasCanceled) return;
+    controller.close();
+  });
+  zlib._on_data((chunk: Buffer): void => {
+    const controller = pair.rController!;
+    // A copy, detached from the zlib stream's buffer.
+    controller.enqueue(new Uint8Array(chunk));
+    const desired = controller.desiredSize;
+    if (desired === null || desired <= 0) zlib.pause();
+  }, false);
+  // The zlib stream's readable high water mark (16 KiB), counted in bytes.
+  return new __TsrReadableStream<Uint8Array>({
+    startSync: (controller: __TsrReadableStreamDefaultController<Uint8Array>): void => {
+      pair.rController = controller;
+    },
+    pullSync: (controller: __TsrReadableStreamDefaultController<Uint8Array>): void => {
+      zlib.resume();
+    },
+    cancelSync: (reason: unknown): void => {
+      pair.wasCanceled = true;
+      __tsrNodeDestroyStream(pair.zlib, reason);
+    },
+  }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });
 }
 
 // A format computed at run time (of a union of the formats): the inflater's or deflater's mode.
@@ -2963,85 +3067,46 @@ function __tsrBrotliFormat(name: string): number {
 }
 
 class __TsrDecompressionStream {
-  _transform: __TsrTransformStream<Uint8Array, Uint8Array>;
+  _pair: __TsrZlibPair;
+  // Its sides, for `pipeThrough`.
+  _transform: __TsrReadableWritablePair<Uint8Array, Uint8Array>;
   constructor(format: number) {
-    const unbrotli = format === 3;
-    const inflater = unbrotli ? __tsrBrotliDecoderOpen(format) : __tsrInflaterOpen(format);
-    // Node.js's adapters: the writable side counts chunks up to the zlib stream's 16 KiB
-    // high water mark, the readable side counts bytes up to it.
-    this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({
-      transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
-        __tsrInflaterWriteChunk(inflater, unbrotli, chunk.slice(), controller),
-      flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
-        __tsrInflaterFlush(inflater, unbrotli, controller),
-      cancelSync: (reason: unknown): void => { __tsrInflaterEnd(inflater, unbrotli); },
-    }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });
+    const zlib = __tsrNodeZlibForFormat(false, format);
+    const pair = __tsrZlibPairFromDuplex(zlib);
+    this._pair = pair;
+    this._transform = { readable: pair.readableSlot!, writable: pair.writableSlot! };
+    // A zlib error aborts the writable side, unless it is locked (a writer or a pipe holds it).
+    zlib._on_error((error: Error): void => {
+      const writable = pair.writableSlot!;
+      if (!writable.locked) writable.abort(error);
+    }, false);
   }
 
   get readable(): __TsrReadableStream<Uint8Array> {
-    return this._transform.readable;
+    return this._pair.readableSlot!;
   }
 
   get writable(): __TsrWritableStream<Uint8Array> {
-    return this._transform.writable;
+    return this._pair.writableSlot!;
   }
-}
-
-// `CompressionStream`: Node.js's zlib stream with default options behind a readable and a
-// writable side, as `DecompressionStream`. The deflater (native/src/host/zlib.rs) compresses each
-// write in Node.js's passes, so the chunks are Node.js's; for `'brotli'` (format 3) the Brotli
-// encoder does. src/streams.mjs drops the Brotli calls from a program that makes no Brotli stream.
-declare function __tsrDeflaterOpen(format: number): number;
-declare function __tsrDeflaterWrite(deflater: number, chunk: Uint8Array): number;
-declare function __tsrDeflaterFinish(deflater: number): number;
-declare function __tsrDeflaterChunk(deflater: number): Uint8Array;
-declare function __tsrDeflaterClose(deflater: number): void;
-declare function __tsrBrotliEncoderOpen(): number;
-declare function __tsrBrotliEncoderWrite(encoder: number, chunk: Uint8Array): number;
-declare function __tsrBrotliEncoderFinish(encoder: number): number;
-declare function __tsrBrotliEncoderChunk(encoder: number): Uint8Array;
-declare function __tsrBrotliEncoderClose(encoder: number): void;
-
-async function __tsrDeflaterWriteChunk(deflater: number, brotli: boolean, chunk: Uint8Array,
-    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
-  await __tsrInflaterTurn();
-  const count = brotli ? __tsrBrotliEncoderWrite(deflater, chunk) : __tsrDeflaterWrite(deflater, chunk);
-  for (let i = 0; i < count; i++) controller.enqueue(brotli ? __tsrBrotliEncoderChunk(deflater) : __tsrDeflaterChunk(deflater));
-}
-
-async function __tsrDeflaterFlush(deflater: number, brotli: boolean,
-    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
-  await __tsrInflaterTurn();
-  const count = brotli ? __tsrBrotliEncoderFinish(deflater) : __tsrDeflaterFinish(deflater);
-  for (let i = 0; i < count; i++) controller.enqueue(brotli ? __tsrBrotliEncoderChunk(deflater) : __tsrDeflaterChunk(deflater));
-  __tsrDeflaterEnd(deflater, brotli);
-}
-
-function __tsrDeflaterEnd(deflater: number, brotli: boolean): void {
-  if (brotli) __tsrBrotliEncoderClose(deflater);
-  else __tsrDeflaterClose(deflater);
 }
 
 class __TsrCompressionStream {
-  _transform: __TsrTransformStream<Uint8Array, Uint8Array>;
+  _pair: __TsrZlibPair;
+  // Its sides, for `pipeThrough`.
+  _transform: __TsrReadableWritablePair<Uint8Array, Uint8Array>;
   constructor(format: number) {
-    const brotli = format === 3;
-    const deflater = brotli ? __tsrBrotliEncoderOpen() : __tsrDeflaterOpen(format);
-    this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({
-      transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
-        __tsrDeflaterWriteChunk(deflater, brotli, chunk.slice(), controller),
-      flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
-        __tsrDeflaterFlush(deflater, brotli, controller),
-      cancelSync: (reason: unknown): void => { __tsrDeflaterEnd(deflater, brotli); },
-    }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });
+    const pair = __tsrZlibPairFromDuplex(__tsrNodeZlibForFormat(true, format));
+    this._pair = pair;
+    this._transform = { readable: pair.readableSlot!, writable: pair.writableSlot! };
   }
 
   get readable(): __TsrReadableStream<Uint8Array> {
-    return this._transform.readable;
+    return this._pair.readableSlot!;
   }
 
   get writable(): __TsrWritableStream<Uint8Array> {
-    return this._transform.writable;
+    return this._pair.writableSlot!;
   }
 }
 

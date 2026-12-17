@@ -559,6 +559,8 @@ declare module 'node:zlib' {
   export function zstdDecompress(buffer: InputType, callback: CompressCallback): void;
   export function zstdDecompress(buffer: InputType, options: ZstdOptions, callback: CompressCallback): void;
   export namespace brotliCompress { function __promisify__(buffer: InputType, options?: BrotliOptions): Promise<Buffer>; }
+  export namespace zstdCompress { function __promisify__(buffer: InputType, options?: ZstdOptions): Promise<Buffer>; }
+  export namespace zstdDecompress { function __promisify__(buffer: InputType, options?: ZstdOptions): Promise<Buffer>; }
   /** A stream of the classes below (see docs/language/host-apis.md#nodezlib). */
   export interface ZlibStream {
     write(chunk: string | Uint8Array, callback?: (error: Error | null) => void): boolean;
@@ -579,7 +581,7 @@ declare module 'node:zlib' {
     resume(): this;
     isPaused(): boolean;
     destroy(error?: Error): this;
-    close(callback?: (error: Error | null) => void): void;
+    close(callback?: (error: Error | undefined) => void): void;
     readonly destroyed: boolean;
     readonly closed: boolean;
     readonly readable: boolean;
@@ -602,6 +604,8 @@ declare module 'node:zlib' {
   export interface Unzip extends ZlibStream {}
   export interface BrotliCompress extends ZlibStream {}
   export interface BrotliDecompress extends ZlibStream {}
+  export interface ZstdCompress extends ZlibStream {}
+  export interface ZstdDecompress extends ZlibStream {}
   export function createGzip(options?: ZlibOptions): Gzip;
   export function createGunzip(): Gunzip;
   export function createDeflate(options?: ZlibOptions): Deflate;
@@ -611,6 +615,8 @@ declare module 'node:zlib' {
   export function createUnzip(): Unzip;
   export function createBrotliCompress(options?: BrotliOptions): BrotliCompress;
   export function createBrotliDecompress(): BrotliDecompress;
+  export function createZstdCompress(options?: ZstdOptions): ZstdCompress;
+  export function createZstdDecompress(options?: ZstdOptions): ZstdDecompress;
   export namespace constants {
     const Z_NO_COMPRESSION: number;
     const Z_BEST_SPEED: number;
@@ -698,8 +704,12 @@ declare module 'zlib' {
 
 declare module 'node:stream' {
   import type { ZlibStream } from 'node:zlib';
-  /** `pipeline` of node:zlib streams (see docs/language/host-apis.md#nodezlib). */
-  export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[], (error: Error | null) => void]): ZlibStream;
+  /**
+   * `pipeline` and `finished` of node:zlib streams (see docs/language/host-apis.md#nodezlib). Node.js
+   * calls back with no error (undefined) once the streams finish.
+   */
+  export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[], (error: Error | undefined) => void]): ZlibStream;
+  export function finished(stream: ZlibStream, callback: (error: Error | undefined) => void): () => void;
 }
 
 declare module 'stream' {
@@ -709,6 +719,7 @@ declare module 'stream' {
 declare module 'node:stream/promises' {
   import type { ZlibStream } from 'node:zlib';
   export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[]]): Promise<void>;
+  export function finished(stream: ZlibStream): Promise<void>;
 }
 
 declare module 'stream/promises' {

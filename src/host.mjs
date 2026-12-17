@@ -1441,10 +1441,20 @@ export function createHost(ctx) {
     ['__tsrBrotliHandleOutput', ['zlib.brotliHandleOutput', ['f64'], 'typed<u8>']],
     ['__tsrBrotliHandleError', ['zlib.brotliHandleError', ['f64'], 'error']],
     ['__tsrBrotliHandleClose', ['zlib.brotliHandleClose', ['f64'], 'void']],
+    ['__tsrZstdHandleWrite', ['zlib.zstdHandleWrite', ['f64', 'f64', 'bytes', 'f64'], 'f64']],
+    ['__tsrZstdHandleOutput', ['zlib.zstdHandleOutput', ['f64'], 'typed<u8>']],
+    ['__tsrZstdHandleError', ['zlib.zstdHandleError', ['f64'], 'error']],
+    ['__tsrZstdHandleClose', ['zlib.zstdHandleClose', ['f64'], 'void']],
+    // Node.js's webstreams adapters over a zlib stream (src/streams-runtime.ts).
+    ['__tsrZlibWebAdapted', ['zlib.webAdapted', ['error'], 'error']],
+    ['__tsrZlibAbortError', ['zlib.abortError', [], 'error']],
+    ['__tsrZlibReasonTruthy', ['zlib.reasonTruthy', ['error'], 'bool']],
+    ['__tsrZlibReasonError', ['zlib.reasonError', ['error'], 'error']],
   ]);
   // `__tsrZlibStreamOpen(mode, options)`, which src/node-streams.mjs writes for
   // `createGzip(options)` and the other stream classes: the handle of Node.js's mode (1 DEFLATE
-  // to 9 BROTLI_ENCODE), with the options packed as the synchronous forms pack them.
+  // to 9 BROTLI_ENCODE, 10 ZSTD_COMPRESS, 11 ZSTD_DECOMPRESS), with the options packed as the
+  // synchronous forms pack them.
   function zlibStreamOpen(node) {
     if (!ts.isIdentifier(node.expression) || node.expression.text !== '__tsrZlibStreamOpen') return undefined;
     const declaration = checker.getResolvedSignature(node)?.declaration;
@@ -1453,6 +1463,13 @@ export function createHost(ctx) {
     const mode = Number(strip(modeArg).text);
     const name = strip(nameArg).text;
     const options = optionsArg && !ctx.isUndefined(strip(optionsArg)) ? optionsArg : undefined;
+    if (mode >= 10) {
+      // On wasm32 it is a stream of Node.js's own node:zlib, which a page does not have.
+      if (ctx.browser) fail(node, `${name} of node:zlib is not available with --target browser: on wasm32 Zstandard runs on Node.js's own node:zlib`);
+      const [pairs, pledged] = zstdOptions(options, name, mode === 10);
+      const params = { kind: 'literal', type: 'f64', value: pairs.map(([key, value]) => `${key}:${value}`).join(';') || '-' };
+      return host('zlib.zstdHandleOpen', [bits(mode), params, bits(mode === 10 ? pledged : -1)], 'f64');
+    }
     if (mode >= 8) {
       if (mode === 8 && options) fail(options, `the options of ${name} are unsupported`);
       const [packed, sizeHint] = mode === 9 ? brotliOptions(options, name) : [0, 0];
@@ -1479,7 +1496,8 @@ export function createHost(ctx) {
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
     const [op, params, result] = INFLATER_OPS.get(node.expression.text);
     if (node.arguments.length !== params.length) fail(node, `${node.expression.text} takes ${params.length} arguments`);
-    const args = node.arguments.map((arg, index) => lower(arg, locals, params[index], 'the inflater argument'));
+    const args = node.arguments.map((arg, index) => params[index] === 'error' ? ctx.errorValue(arg, locals)
+      : lower(arg, locals, params[index], 'the inflater argument'));
     return host(op, args, result);
   }
 
@@ -1541,9 +1559,6 @@ export function createHost(ctx) {
       return host('zlib.brotliCompressCallback' + (callback.optional ? 'Optional' : ''), [bits(options), bits(sizeHint), input, callback.ir], 'void');
     }
     if (ZSTD_FUNCTIONS.has(name)) return zstdCall(node, name, locals, data);
-    if (name === 'createZstdCompress' || name === 'createZstdDecompress') {
-      fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${name.slice(6, 7).toLowerCase() + name.slice(7)}Sync or its callback form`);
-    }
     fail(node, `${name} of node:zlib is not supported by the host layer`);
   }
 

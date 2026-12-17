@@ -1,6 +1,7 @@
 // node:zlib's stream classes (`createGzip()`, `createGunzip()`, `createDeflate()`,
 // `createInflate()`, `createDeflateRaw()`, `createInflateRaw()`, `createUnzip()`,
-// `createBrotliCompress()`, `createBrotliDecompress()`) and node:stream's `pipeline` of them,
+// `createBrotliCompress()`, `createBrotliDecompress()`, `createZstdCompress()`,
+// `createZstdDecompress()`) and node:stream's `pipeline` of them,
 // rewritten to plain TypeScript before the program is lowered.
 //
 // The program is compiled with a runtime written in TypeScript next to it
@@ -16,7 +17,8 @@
 //   `pause` or `resume`;
 // - `stream.end(callback)` to `stream.end(null, callback)`;
 // - `pipeline(a, b, ..., callback)` of node:stream, and of node:stream/promises without the
-//   callback, to the runtime's pipeline;
+//   callback, to the runtime's pipeline, and `finished(stream, callback)` (or
+//   node:stream/promises's `finished(stream)`) to its end-of-stream;
 // - the types `Gzip`, `Gunzip`, ... to the runtime's class.
 //
 // `write`, `end`, `pipe` (to another such stream), `unpipe`, `pause`, `resume`, `isPaused`,
@@ -36,10 +38,11 @@ const STREAM_PROMISES_MODULES = new Set(['node:stream/promises', 'stream/promise
 const CREATORS = new Map([
   ['createDeflate', 1], ['createInflate', 2], ['createGzip', 3], ['createGunzip', 4], ['createDeflateRaw', 5],
   ['createInflateRaw', 6], ['createUnzip', 7], ['createBrotliDecompress', 8], ['createBrotliCompress', 9],
+  ['createZstdCompress', 10], ['createZstdDecompress', 11],
 ]);
 // node:zlib's stream types.
 const STREAM_TYPES = new Set(['Deflate', 'Inflate', 'Gzip', 'Gunzip', 'DeflateRaw', 'InflateRaw', 'Unzip',
-  'BrotliCompress', 'BrotliDecompress', 'Zlib', 'ZlibBase', 'ZlibStream']);
+  'BrotliCompress', 'BrotliDecompress', 'ZstdCompress', 'ZstdDecompress', 'Zlib', 'ZlibBase', 'ZlibStream']);
 const EVENTS = new Set(['data', 'error', 'end', 'finish', 'close', 'drain', 'pause', 'resume']);
 const LISTENS = new Map([['on', false], ['addListener', false], ['once', true]]);
 // The members the runtime provides.
@@ -48,8 +51,27 @@ const MEMBERS = new Set(['write', 'end', 'pipe', 'unpipe', 'pause', 'resume', 'i
   'writableEnded', 'writableFinished', 'writableLength', 'writableNeedDrain', 'bytesWritten']);
 const NOT_COMPILED = 'Node.js streams other than node:zlib\'s are not compiled (see docs/language/host-apis.md#node-js-zlib-nodezlib)';
 
-export const hasNodeStreams = text => /\bcreate(?:Deflate|Inflate|Gzip|Gunzip|DeflateRaw|InflateRaw|Unzip|BrotliCompress|BrotliDecompress)\b/u.test(text)
+export const hasNodeStreams = text => /\bcreate(?:Deflate|Inflate|Gzip|Gunzip|DeflateRaw|InflateRaw|Unzip|BrotliCompress|BrotliDecompress|ZstdCompress|ZstdDecompress)\b/u.test(text)
   || /['"](?:node:)?stream(?:\/promises)?['"]/u.test(text);
+
+const WEB_COMPRESSION = /\b(?:CompressionStream|DecompressionStream)\b/u;
+
+// The runtime with only the handle families `families` names (`zlib`, `brotli`, `zstd`): the
+// others are left out (the Brotli coders are large, and Zstandard is a C library that needs a C
+// compiler). With `web`, it keeps its part for Node.js's webstreams adapters, which
+// src/streams.mjs builds CompressionStream and DecompressionStream with.
+export function nodeZlibRuntime(families, web) {
+  let runtime = web ? RUNTIME : RUNTIME.slice(0, RUNTIME.indexOf('// @web-adapters:'));
+  for (const [family, name] of [['zlib', 'Zlib'], ['brotli', 'Brotli'], ['zstd', 'Zstd']]) {
+    if (families[family]) continue;
+    runtime = runtime.replace(new RegExp(`^[^\\n]*// family ${family}\\n`, 'gmu'), '');
+    // Only the declarations of the family left out may name it.
+    if (new RegExp(`(?<!declare function )__tsr${name}Handle(?!Turn)\\w+\\(`, 'u').test(runtime)) {
+      throw new Error('src/node-streams-runtime.ts no longer chooses its handle family as src/node-streams.mjs expects');
+    }
+  }
+  return runtime;
+}
 
 // Whether a declaration is Node.js's (src/host-node.d.ts or `@types/node`).
 const nodeDeclaration = decl => /[\\/]@types[\\/]node[\\/]|[\\/]host-node\.d\.ts$/u.test(decl.getSourceFile().fileName);
@@ -65,24 +87,16 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
   if (users.length > 1) {
     fail(users[1][0], 'node:zlib streams in more than one module are unsupported; keep the code that makes and uses them in one module');
   }
-  const [[file, { brotli, zlib }]] = users;
-  let runtime = RUNTIME;
-  // The handle family the program does not use is left out (the Brotli coders are large).
-  if (!brotli) {
-    runtime = runtime.replace(/brotli \? __tsrBrotliHandle\w+\([^()]*\) : /gu, '')
-      .replace(/if \(brotli\) __tsrBrotliHandleClose\([^()]*\);\n\s*else /u, '');
-  }
-  if (!zlib) {
-    runtime = runtime.replace(/brotli \? (__tsrBrotliHandle\w+\([^()]*\)) : __tsrZlibHandle\w+\([^()]*\)/gu, '$1')
-      .replace(/if \(brotli\) (__tsrBrotliHandleClose\([^()]*\);)\n\s*else __tsrZlibHandleClose\([^()]*\);/u, '$1');
-  }
-  // Only the declarations of the family left out may name it.
-  const calls = family => [...runtime.matchAll(new RegExp(`(?<!declare function )__tsr${family}Handle(?!Turn)\\w+\\(`, 'gu'))];
-  if (!brotli && calls('Brotli').length || !zlib && calls('Zlib').length) {
-    throw new Error('src/node-streams-runtime.ts no longer chooses its handle family as src/node-streams.mjs expects');
+  const [[file, families]] = users;
+  // CompressionStream and DecompressionStream (src/streams.mjs) are built on this runtime too:
+  // with them, it keeps the zlib and Brotli handles.
+  const web = [...files].some(other => !other.isDeclarationFile && !program.isSourceFileDefaultLibrary(other) && WEB_COMPRESSION.test(other.text));
+  if (web) {
+    families.zlib = true;
+    families.brotli = true;
   }
   const at = afterImports(file);
-  edits.get(file).push({ start: at, end: at, text: runtime + '\n', order: -1 });
+  edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families, web) + '\n', order: -1 });
   return true;
 
   function lowerFile(file) {
@@ -128,10 +142,12 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
             else if (STREAM_TYPES.has(name)) bindings.set(symbol, { type: name, element });
           } else if (name === 'pipeline') {
             bindings.set(symbol, { pipeline: promises ? 'promise' : 'callback' });
+          } else if (name === 'finished') {
+            bindings.set(symbol, { finished: promises ? 'promise' : 'callback' });
           } else if (name === 'promises' && !promises) {
             bindings.set(symbol, { namespace: 'promises' });
           } else {
-            fail(element, `${specifier}'s ${name} is not supported: ${NOT_COMPILED}; pipeline of node:zlib streams is`);
+            fail(element, `${specifier}'s ${name} is not supported: ${NOT_COMPILED}; pipeline and finished of node:zlib streams are`);
           }
         }
       }
@@ -142,6 +158,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     const textOf = node => emitNode(node, inner => overrides.has(inner) ? overrides.get(inner)() : undefined);
     let brotli = false;
     let zlib = false;
+    let zstd = false;
     const removed = new Set();
 
     // What a reference names: { create }, { pipeline }, { type }, { namespace }, or undefined.
@@ -161,8 +178,9 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           return undefined;
         }
         if (name === 'pipeline') return { pipeline: base.namespace === 'promises' ? 'promise' : 'callback' };
+        if (name === 'finished') return { finished: base.namespace === 'promises' ? 'promise' : 'callback' };
         if (name === 'promises' && base.namespace === 'stream') return { namespace: 'promises' };
-        fail(node, `node:stream's ${name} is not supported: ${NOT_COMPILED}; pipeline of node:zlib streams is`);
+        fail(node, `node:stream's ${name} is not supported: ${NOT_COMPILED}; pipeline and finished of node:zlib streams are`);
       }
       return undefined;
     };
@@ -195,14 +213,15 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
         const target = meaning(node);
-        if (target?.create || target?.pipeline) {
+        if (target?.create || target?.pipeline || target?.finished) {
           const call = node.parent;
           if (!ts.isCallExpression(call) || call.expression !== node || call.questionDotToken) {
-            fail(node, `${target.create ?? 'pipeline'} must be called directly`);
+            fail(node, `${target.create ?? (target.pipeline ? 'pipeline' : 'finished')} must be called directly`);
           }
           if (call.arguments.some(ts.isSpreadElement)) fail(call, 'spread arguments are unsupported');
           if (target.create) created(call, target.create);
-          else pipelined(call, target.pipeline);
+          else if (target.pipeline) pipelined(call, target.pipeline);
+          else finishedCall(call, target.finished);
           for (const arg of call.arguments) visit(arg);
           return;
         }
@@ -253,7 +272,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       ts.forEachChild(node, apply);
     })(file);
-    return { brotli, zlib };
+    return { brotli, zlib, zstd };
 
     function usesStreams(statement) {
       const named = statement.importClause?.namedBindings;
@@ -268,7 +287,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     function created(call, name) {
       const mode = CREATORS.get(name);
       if (call.arguments.length > 1) fail(call, `${name} takes optional options`);
-      if (mode >= 8) brotli = true;
+      if (mode >= 10) zstd = true;
+      else if (mode >= 8) brotli = true;
       else zlib = true;
       const options = call.arguments[0];
       overrides.set(call, () => `new __TsrNodeZlib(${mode}, __tsrZlibStreamOpen(${mode}, ${options ? textOf(options) : 'undefined'}, '${name}'))`);
@@ -287,11 +307,47 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       if (callback && checker.getTypeAtLocation(callback).getCallSignatures().length === 0) {
         fail(callback, 'the last argument of pipeline must be its callback (options are unsupported)');
       }
+      if (callback) undefinedError(callback, 'pipeline');
       const streams = () => `[${args.map(textOf).join(', ')}]`;
       if (callback) {
         overrides.set(call, () => `__tsrNodePipeline(${streams()}, ${textOf(callback)})`);
       } else {
-        overrides.set(call, () => `new Promise<void>((resolve, reject) => { __tsrNodePipeline(${streams()}, (error: Error | null): void => { if (error !== null) reject(error); else resolve(); }); })`);
+        overrides.set(call, () => `new Promise<void>((resolve, reject) => { __tsrNodePipeline(${streams()}, (error: Error | undefined): void => { if (error !== undefined) reject(error); else resolve(); }); })`);
+      }
+    }
+
+    // `finished(stream, callback)`, or node:stream/promises's `finished(stream)`.
+    function finishedCall(call, flavor) {
+      const args = call.arguments;
+      const callback = flavor === 'callback' ? args[1] : undefined;
+      if (args.length !== (callback ? 2 : 1)) {
+        fail(call, `finished takes a stream${flavor === 'callback' ? ' and a callback' : ''} (options are unsupported)`);
+      }
+      if (!isStream(checker.getTypeAtLocation(args[0]))) {
+        fail(args[0], `finished of ${checker.typeToString(checker.getTypeAtLocation(args[0]))} is unsupported: ${NOT_COMPILED}`);
+      }
+      if (callback && checker.getTypeAtLocation(callback).getCallSignatures().length === 0) {
+        fail(callback, 'the second argument of finished must be its callback (options are unsupported)');
+      }
+      if (callback) {
+        undefinedError(callback, 'finished');
+        overrides.set(call, () => `__tsrNodeFinished(${textOf(args[0])}, ${textOf(callback)})`);
+      } else {
+        overrides.set(call, () => `new Promise<void>((resolve, reject) => { __tsrNodeFinished(${textOf(args[0])}, (error: Error | undefined): void => { if (error !== undefined) reject(error); else resolve(); }); })`);
+      }
+    }
+
+    // Node.js calls back without an error (undefined) once the streams finish: a callback whose
+    // parameter cannot be undefined (`(error: Error | null) => ...`, as `@types/node` declares
+    // it) would see a value Node.js never gives it.
+    function undefinedError(callback, name) {
+      const [signature] = checker.getTypeAtLocation(callback).getCallSignatures();
+      const [param] = signature.getParameters();
+      if (!param) return;
+      const type = checker.getTypeOfSymbolAtLocation(param, callback);
+      const parts = type.isUnion() ? type.types : [type];
+      if (!parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Void))) {
+        fail(callback, `Node.js calls ${name}'s callback with undefined when the streams finish; declare its parameter so it can be undefined (error: Error | undefined)`);
       }
     }
 
@@ -360,6 +416,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       if (name === 'unpipe' && args.length) fail(call, 'unpipe of a node:zlib stream takes no destination');
       if (name === 'destroy' && args.length > 1) fail(call, 'destroy of a node:zlib stream takes an optional error');
+      if (name === 'close' && args.length) undefinedError(args[0], 'close');
     }
   }
 }

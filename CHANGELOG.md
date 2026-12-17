@@ -64,12 +64,23 @@ release workflow uses it as the GitHub release notes.
   (the second used to panic at run time). A `forEach` callback that changes the array of numbers,
   booleans or strings it iterates compiles and matches Node.js (it made Rust that did not
   compile); other array callbacks that change their array fail at conversion.
+- `createZstdCompress` and `createZstdDecompress` of `node:zlib` compile on the zlib stream runtime,
+  pass for pass as Node.js's `ZstdContext` runs, with Node.js's chunks, events and errors (on
+  `wasm32` they drive the handle of a Node.js stream). `util.promisify` takes `zstdCompress` and
+  `zstdDecompress`. `finished` of `node:stream` and `node:stream/promises` compiles for node:zlib
+  streams. The callbacks of `pipeline`, `finished` and `close` now get `undefined` when nothing
+  failed, as in Node.js, rather than `null`; a callback typed `(error: Error | null)` fails at
+  conversion. `ReadableStream.from` takes the iterators of arrays, Maps and Sets.
+  `CompressionStream` and `DecompressionStream` are now built as Node.js builds them: a zlib
+  stream of that runtime behind a port of Node.js's webstreams adapters. A write resolves when
+  zlib takes the chunk, the last chunk gets zlib's finishing flush, and bad or truncated data
+  written in several chunks errors the writer, the reader and `close()` as in Node.js.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C
   compiler to build. Parameters are literals or constants, checked by zstd at run time as in
   Node.js. `scripts/zstd-compare.mjs` checks them against Node.js on generated inputs. On `wasm32`
-  they call Node.js's own `node:zlib`. The Zstandard stream classes still fail at conversion.
+  they call Node.js's own `node:zlib`.
 - Function values: a class's method that reads `this` first, or a built-in method, passed to a
   built-in caller without its object throws Node.js's `TypeError` when called. Arrows in `let`
   locals and class fields have their `name` and `length`, and `String(f)` of a declared function
