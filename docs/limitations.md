@@ -77,3 +77,5 @@ Each language page ends with the cases in its area that fail at conversion.
 ## Performance
 
 Native performance depends on the workload. The [checksums example](https://github.com/ChristopherVR/ts-to-rust/tree/main/examples/checksums) includes a benchmark against Node.js.
+
+Expressions and statements nest without a fixed limit up to a few thousand levels; the emitter rejects IR nested deeper than 4,096 levels with a message. Conversion takes about as long as TypeScript takes to check the file, which grows faster than the file for long chains that test one variable again and again. See [Large and deeply nested programs](performance.md#large-and-deeply-nested-programs).

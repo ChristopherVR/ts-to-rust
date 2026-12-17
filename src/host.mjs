@@ -367,6 +367,10 @@ export function createHost(ctx) {
   function truthy(node) {
     node = strip(node);
     if (!ctx.isPure(node)) return undefined;
+    // A comparison or arithmetic is never a host object, and a condition tests each side of
+    // `&&` and `||` on its own: asking TypeScript for the type of each link in a long chain
+    // would check the whole chain again each time.
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken) return undefined;
     if (globalName(node)) return true;
     if (definedInterfaceAt(node) && !browserOnly(definedInterfaceAt(node))) return true;
     if (ts.isPropertyAccessExpression(node)) {

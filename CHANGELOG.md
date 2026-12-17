@@ -51,6 +51,13 @@ release workflow uses it as the GitHub release notes.
   `text()`, `json()`, `arrayBuffer()`, `bytes()`, `blob()`, `clone()` and `tee()` follow undici,
   job for job, with its errors, and `fetch(request)` checks and pipes the body as undici does.
   `Blob` and `FormData` bodies and `new Request(request)` fail at conversion in such a program.
+- Long chains and deep nesting convert. A `+` chain in module data no longer takes exponential
+  time, and neither does the emitter on a long arithmetic chain. Chains of `&&`, `||`, `??`,
+  comparisons and nested conditionals no longer ask TypeScript to check the whole chain again for
+  each link. A deeply nested file converts on a worker thread with a 512 MB stack instead of
+  failing with "Maximum call stack size exceeded". The emitter's stack is now 1 GiB, and it accepts
+  IR nested up to 4,096 levels. A program with many classes no longer slows the emitter's class
+  layout down quadratically. See [Performance](docs/performance.md#large-and-deeply-nested-programs).
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).

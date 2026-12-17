@@ -19,7 +19,7 @@ std::fs::write("module.rs", rust)?;
 
 | Item | Meaning |
 |---|---|
-| `emit(ir_json: &str) -> Result<String, CompileError>` | Emits one IR module as Rust source. Runs on its own thread with a 256 MiB stack (`EMITTER_STACK_BYTES`), because the emitter recurses as deeply as the source's expressions nest. |
+| `emit(ir_json: &str) -> Result<String, CompileError>` | Emits one IR module as Rust source. Runs on its own thread with a 1 GiB stack (`EMITTER_STACK_BYTES`; only the pages it touches are used), because the emitter recurses as deeply as the source's expressions nest. |
 | `compile(input: &[u8]) -> Result<String, CompileError>` | The same on the calling thread, from bytes. |
 | `CompileError` | `InputTooLarge` (over `MAX_INPUT_BYTES`, 16 MiB), `InvalidInput` (not JSON of the IR's shape), `UnsupportedVersion` (IR of a version other than `IR_VERSION`), `InvalidIr` (a program the emitter rejects). Implements `std::error::Error`. |
 | `IR_VERSION` | The IR version the emitter accepts (currently 1). |

@@ -31,12 +31,13 @@ pub const IR_VERSION: u32 = 1;
 /// The largest IR document, in bytes, the emitter accepts.
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 /// The stack [`emit`] gives the emitter: expressions nest as deeply as the source does.
-pub const EMITTER_STACK_BYTES: usize = 256 * 1024 * 1024;
+pub const EMITTER_STACK_BYTES: usize = 1024 * 1024 * 1024;
 /// How deeply the IR's JSON arrays and objects may nest for [`compile_nested`] and [`emit`].
 /// Deeper than `serde_json`'s default limit of 128: a choice among many cases (a union of a few
-/// hundred `Intl` locales) is a chain of conditionals, one level deeper for each case. An
+/// hundred `Intl` locales) is a chain of conditionals, one level deeper for each case, and a
+/// long `+` chain or `else if` ladder in the source nests one or two levels for each link. An
 /// [`EMITTER_STACK_BYTES`] stack holds this, also in a debug build.
-pub const MAX_IR_DEPTH: usize = 1024;
+pub const MAX_IR_DEPTH: usize = 4096;
 
 /// Why IR could not be turned into Rust.
 #[derive(Debug)]
