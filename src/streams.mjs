@@ -3,17 +3,21 @@
 //
 // The program is compiled with a streams runtime written in TypeScript next to it
 // (src/streams-runtime.ts), which follows Node.js's implementation promise for promise, so the
-// job ordering is Node.js's. This pass adds the runtime to the module that uses streams and
-// renames the standard library's stream types and constructors to the runtime's classes. The
-// underlying source, sink or transformer written in a constructor call becomes the runtime's
-// canonical shape: each callback is marked synchronous or asynchronous (`startSync`,
-// `pullAsync`, ...) by its return type, since Node.js resolves a promise with a callback's
-// result, which takes two more jobs when the result is a promise.
+// job ordering is Node.js's. This pass adds the runtime to one module that uses streams (one
+// importing no other such module; the others import the runtime's classes from it) and renames
+// the standard library's stream types and constructors to the runtime's classes. The underlying
+// source, sink or transformer written in a constructor call becomes the runtime's canonical
+// shape: each callback is marked synchronous or asynchronous (`startSync`, `pullAsync`, ...) by
+// its return type, since Node.js resolves a promise with a callback's result, which takes two
+// more jobs when the result is a promise. One built elsewhere (a class instance, a variable, a
+// function's result) goes through a generated function giving the same shape by its type, whose
+// callbacks call its methods (so `this` is the object, as in Node.js).
 //
-// Fails at conversion: byte streams and BYOB readers, sources and strategies other than object
-// literals in the call, `signal` options and the writable controller's `signal`, transferring
-// streams, `CompressionStream`, streams in more than one module, and a program that also reads
-// fetch bodies as streams (`response.body` is the host's own stream).
+// Fails at conversion: byte streams and BYOB readers, sources of the standard library's types
+// (`UnderlyingDefaultSource`, which do not say which callbacks return promises), callbacks of
+// object literals that use `this`, ReadableStream.from of anything but an async generator,
+// transferring streams, `CompressionStream`, and a program that also reads fetch bodies as
+// streams (`response.body` is the host's own stream).
 import { readFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
@@ -250,7 +254,9 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
         if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isClassLike(node)
             && !(ts.isMethodDeclaration(node) && node !== prop)) ts.forEachChild(node, visit);
       })(ts.isMethodDeclaration(prop) ? prop.body ?? prop : ts.isFunctionExpression(fn) ? fn.body : fn);
-      if (usesThis) fail(usesThis, `the ${name} callback of a ${KINDS[kind]} cannot use ${usesThis.getText(file)}`);
+      if (usesThis) {
+        fail(usesThis, `the ${name} callback of a ${KINDS[kind]} written as an object literal cannot use ${usesThis.getText(file)} (compiled object literals have no this); make the ${KINDS[kind]} an instance of a class, whose methods are called on it`);
+      }
       // Synchronous or returning a promise, by its return type.
       const type = ts.isMethodDeclaration(prop)
         ? checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(prop))

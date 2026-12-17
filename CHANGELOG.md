@@ -5,6 +5,14 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `node:util` is supported: `promisify` of node:zlib and node:fs callback functions, `setTimeout`,
+  `setImmediate` and the program's own callback functions; `format` and `inspect` of primitives;
+  the `types` checks; `isDeepStrictEqual` of primitives and arrays; and the `TextEncoder` and
+  `TextDecoder` re-exports. Streams the program constructs work across modules, take sources,
+  sinks, transformers and strategies built elsewhere (class instances, whose methods see the
+  object as `this`), the pipe `signal` option and the writable controller's `signal`,
+  `ReadableStream.from` of an async generator, a `DecompressionStream` format of a union, and
+  chunk types of `any` the callbacks show.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend
