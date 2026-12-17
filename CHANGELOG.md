@@ -11,6 +11,10 @@ release workflow uses it as the GitHub release notes.
   `new Inflate(cb)` and `new Inflate()` compile instead of failing with `conflicting types:
   fn | record`. Calls that pass both a callback and an options object for the same parameter
   still fail closed, with a diagnostic naming the prologue's test.
+- A type that holds an `Intl` formatter (`Map<string, Intl.DateTimeFormat>` as a formatter cache,
+  `Intl.NumberFormat[]`, a function returning `Intl.DateTimeFormat`) fails at conversion with an
+  error that names the formatter as the value without a run-time representation, instead of
+  listing its `resolvedOptions` method. A `Map` or `Set` with an unsupported value names it.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

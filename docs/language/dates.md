@@ -145,7 +145,7 @@ A formatter has no run-time value: the compiler resolves its format at conversio
 - A formatter bound to a `const` (in a module or a function) needs literal locales and an object literal of literal options, since each `format` call is converted with them. It must be bound alone and cannot be exported.
 - `new Intl.DateTimeFormat(locales, options).format(date)` written in one expression can also use the finite choices the locale methods accept. Its `format` argument must then be a variable or a literal, so the constructor's arguments still run first, and every choice must be valid, since the constructor would throw before `format` checks the time.
 - A property of `resolvedOptions()` read directly (`format.resolvedOptions().calendar`) of a formatter with literal arguments is a constant from the compiler's ICU. Properties that depend on the host fail at conversion: `locale` without locales (the default locale) and `timeZone` without a `timeZone` option (the host zone). The whole object (`const options = format.resolvedOptions()`) is unsupported.
-- Any other use of a formatter fails at conversion, including `formatToParts`, `formatRange`, passing it as a value and `format` as a callback.
+- Any other use of a formatter fails at conversion, including `formatToParts`, `formatRange`, passing it as a value and `format` as a callback. A type that holds a formatter, such as a `Map<string, Intl.DateTimeFormat>` cache, an array of formatters or a function returning one, fails with an error that names the formatter. A formatter for a locale known only at run time (a `string` parameter) is unsupported: the program carries only the formats the compiler resolved.
 
 ### Calendars
 

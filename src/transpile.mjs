@@ -3273,6 +3273,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (depth > 3) return name;
     if (namespaceTypeModules(checker, modules, type)?.mixed) return `${name} (a module namespace and other values in one union)`;
     const defined = checker.getNonNullableType(type);
+    // An Intl formatter is resolved at conversion and inlined where it is called, so it has
+    // no run-time value to store, pass or return (docs/language/dates.md#intldatetimeformat).
+    const formatter = intlFormatterType(defined);
+    if (formatter) {
+      return `Intl.${formatter}: a formatter has no run-time value to store, pass or return;`
+        + ' call it where it is made or through a const of literal locales and options';
+    }
     if (checker.isArrayType(defined)) {
       const element = checker.getTypeArguments(defined)[0];
       return element && !ownedType(element) ? `${name} (element ${unsupportedType(element, depth + 1)})` : name;
@@ -3297,6 +3304,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     return name;
+  }
+
+  // Which Intl formatter interface (`Intl.DateTimeFormat` and the others INTL_CONSTRUCTORS
+  // names) a type is, if any.
+  function intlFormatterType(type) {
+    const symbol = type.symbol;
+    if (!symbol || !INTL_CONSTRUCTORS.includes(symbol.name) || !(symbol.flags & ts.SymbolFlags.Interface)) return undefined;
+    const declarations = symbol.declarations ?? [];
+    // The interface merges with the constructor's `var`, both in the default library's `Intl`.
+    const inIntl = declaration => ts.isInterfaceDeclaration(declaration) && ts.isModuleBlock(declaration.parent)
+      && declaration.parent.parent.name.text === 'Intl';
+    return declarations.some(inIntl) && declarations.every(d => isDefaultLibrary(d.getSourceFile()))
+      ? symbol.name : undefined;
   }
 
   // Why a function type has no compiler type: its first parameter or result without one.
@@ -8938,7 +8958,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     if (WEAK_TYPES.has(name)) weakProblem(node, type);
     fail(node, 'Map and Set keys must be numbers, strings, booleans or symbols (object keys compare by identity), '
-      + 'with supported values: ' + typeName(type));
+      + 'with supported values: ' + unsupportedType(type));
   }
 
   // `new Map()`, `new Map([[k, v], ...])`, `new Map(map)`, `new Set()`, `new Set(iterable)`.
