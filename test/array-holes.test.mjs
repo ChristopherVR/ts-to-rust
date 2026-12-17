@@ -157,6 +157,80 @@ export function bumped(): string {
 }
 `;
 
+const COMPOUND = `
+export function compound(): string {
+  const a = [1, , 3];
+  a[0]! += 10;
+  a[1]! += 1;
+  a[2]! *= 2;
+  a[2]! |= 1;
+  a[4]! -= 1;
+  a[0]!++;
+  a[1]!--;
+  --a[2]!;
+  a[0]! >>>= 1;
+  a[1]! |= 0;
+  return [String(a.length), a.join(), String(3 in a), String(4 in a), JSON.stringify(a)].join('|');
+}
+export function lengthChanges(): string {
+  const a = [1, 2, 3];
+  a.length++;
+  const grown = a.join() + ':' + String(3 in a);
+  a.length += 2;
+  a.length--;
+  a.length -= 3;
+  const cut = a.join();
+  a.length *= 3;
+  let r = 'none';
+  try { a.length -= 10; } catch (e) { r = (e as Error).name + ':' + (e as Error).message; }
+  a[0]! += 1;
+  return [grown, cut, String(a.length), a.join(), r, String(1 in a)].join('|');
+}
+export function orderOf(): string {
+  const a: number[] = [];
+  a.length = 2;
+  const seen: string[] = [];
+  const at = (i: number): number => { seen.push('i' + i); return i; };
+  const by = (n: number): number => { seen.push('v' + n); return n; };
+  a[at(1)]! += by(4);
+  a.length += by(1);
+  return seen.join() + '|' + a.join() + '|' + String(a.length);
+}
+`;
+
+const SEARCH = `
+export function starts(): string {
+  const a = [1, , 3, 1, , 3];
+  const s = ['x', , 'y', 'x'];
+  const r: string[] = [];
+  for (const from of [-10, -4, -1, 0, 1, 2.7, 3, 5, 6, 100, NaN, -Infinity, Infinity, -0]) {
+    r.push([a.indexOf(1, from), a.lastIndexOf(3, from), a.indexOf(3, from), a.lastIndexOf(1, from), a.includes(3, from) ? 1 : 0, s.indexOf('x', from), s.lastIndexOf('x', from)].join(' '));
+  }
+  r.push(String(a.lastIndexOf(1, undefined)) + ' ' + String(a.indexOf(1, undefined)));
+  return r.join(';');
+}
+export function argument(): string {
+  const a = [1, , 3];
+  a[5] = 6;
+  const seen: string[] = [];
+  a.forEach((x, i, all) => { seen.push(i + ':' + x + '/' + all.length + '/' + String(i + 1 in all) + '/' + all.indexOf(6)); });
+  const m = a.map((x, i, all) => x! + all.length + (all[i + 1] ?? 100));
+  const f = a.filter((x, i, all) => all.lastIndexOf(x!) === i);
+  const total = a.reduce((acc: number, x, i, all) => acc + x! * all.length, 0);
+  const found = a.findIndex((x: number | undefined, i, all) => x === undefined && !(i in all) && all.length > 3);
+  const some = a.some((x, i, all) => { let n = 0; all.forEach(() => { n++; }); return n === 3 && x === 6; });
+  return [seen.join(' '), m.join(), JSON.stringify(m), f.join(), String(total), String(found), String(some)].join('|');
+}
+`;
+
+test('searches with a start index and callbacks that read the array itself skip its holes', async t => {
+  await compareStrings(t, SEARCH, ['starts', 'argument']);
+});
+
+test('compound writes of elements and the length of an array with holes read a hole as NaN', async t => {
+  await compareStrings(t, COMPOUND, ['compound', 'lengthChanges', 'orderOf']);
+});
+
 test('map and find over a shared array their callback changes, and callbacks taking it, follow the specification', async t => {
   await compareStrings(t, LIVE, ['liveMap', 'liveFind', 'third', 'thirdMap', 'bumped']);
 });
@@ -167,12 +241,11 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
     ['passed to a function', `function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} return f(a); }`,
       /an array that may have holes \(a write past the end\) can only be indexed/u],
     ['returned', `export function g(): number[] { ${holey} return a; }`, /cannot be passed, stored, returned/u],
-    ['compound element write', `export function g(): string { ${holey} a[1]! += 1; return a.join(); }`, /cannot take a compound assignment/u],
+    ['compound exponentiation', `export function g(): string { ${holey} a[1]! **= 2; return a.join(); }`, /other than \*\*=/u],
+    ['element increment as a value', `export function g(): string { ${holey} const x = a[1]!++; return a.join() + x; }`, /element increments only as statements/u],
     ['stored undefined', 'export function g(): string { const a = [1, , 2]; a.push(undefined); return a.join(); }', /cannot store undefined/u],
     ['find over defined elements', `export function g(): string { ${holey} return String(a.find((x) => x > 1)); }`,
       /find visits the holes of an array as undefined/u],
-    ['array argument', `export function g(): string { ${holey} return a.map((x, i, all) => all.length).join(); }`,
-      /cannot take the array as an argument/u],
     ['sorted as a value', 'export function g(): string { const a = [3, , 1]; return a.sort().join(); }', /can be sorted only as a statement/u],
     ['assigned again', 'export function g(): string { let a = [3, , 1]; a = [1]; return a.join(); }', /cannot be assigned again/u],
     ['spread into a dense array', `export function g(): string { ${holey} const b: number[] = [...a]; return b.join(); }`, /unsupported/u],

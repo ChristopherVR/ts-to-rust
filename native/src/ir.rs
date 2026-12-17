@@ -1524,6 +1524,17 @@ pub(crate) enum Expr {
     TypedToArray {
         input: Box<Expr>,
     },
+    /// An array of primitives shown by the console as `util.inspect` shows it (only as a
+    /// console argument; an array there is otherwise a spread). With `holes`, the array's
+    /// optional elements are holes when missing.
+    ConsoleArray {
+        input: Box<Expr>,
+        #[serde(default)]
+        holes: bool,
+        /// A missing optional element is a stored `null` (a `(T | null)[]`), not `undefined`.
+        #[serde(default)]
+        null: bool,
+    },
     /// A change to the local (or changing parameter) `name`.
     MapChange {
         op: MapChange,

@@ -1195,6 +1195,7 @@ impl<'a> Effects<'a> {
             | Expr::ArrayFlat { input: value }
             | Expr::MapValues { input: value }
             | Expr::TypedToArray { input: value }
+            | Expr::ConsoleArray { input: value, .. }
             | Expr::Diverge { value, .. }
             | Expr::NumberText { value }
             | Expr::NumberRadix { value, .. }

@@ -55,6 +55,13 @@ release workflow uses it as the GitHub release notes.
   Node.js wraps them (an async generator returning `yield* iterable`), so values arrive in
   Node.js's job order. Async generators returning nothing may `return undefined;` and
   `return yield* inner;`, which await the value as in Node.js.
+- `console.log`, `console.error`, `console.dir` and `util.inspect` show arrays of strings,
+  numbers, booleans and symbols (optional elements and holes too) as Node.js does: one line when
+  they fit in 80 columns, aligned columns past six entries, `<n empty items>` and `... n more
+  items`; they failed at conversion before. Typed arrays now break lines at 80 columns, as
+  Node.js does, instead of 128. Arrays that may have holes take compound element writes
+  (`a[i] += 1`, `a[i]++`), compound `length` updates (`a.length++`), `indexOf` and
+  `lastIndexOf` with a start index, and callbacks that read the array as their last argument.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal
