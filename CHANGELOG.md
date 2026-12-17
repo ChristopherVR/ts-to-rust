@@ -3,6 +3,14 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.113
+
+- Format, regenerate the examples and the front-end bundle (a1f00e8)
+- Merge branch 'worktree-agent-a8a0bf4a69bda798d' into integrate-unsupported (445af02)
+- Compile Brotli compression with a port of Node.js's encoder (03aad1e)
+
+Built from main commit a1f00e800cba8b964b73407307935753c787a871.
+
 ## Unreleased
 
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
