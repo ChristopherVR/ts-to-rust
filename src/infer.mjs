@@ -3844,11 +3844,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         noteIndex(node, object, inferredIndex, context, false);
         // By default a missing key reads absent. indexStorage replaces this
         // conversion when a write creates the named property "undefined".
+        // The receiver may be `undefined` or `null` too (a field only some constructions set).
         const mixedKey = inferredIndex.includes('number') && inferredIndex.some(textFact);
         const missingIndex = (mixedKey || inferredIndex.includes('undefined')) && !model.inBounds(node)
           && inferredIndex.every(fact => fact === 'number' || fact === 'undefined' || mixedKey && textFact(fact))
-          && object.length && object.every(fact => fact.startsWith('array:') || textFact(fact)
-            || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4))) && !writes(node);
+          && object.some(fact => !isEmpty(fact)) && object.every(fact => fact.startsWith('array:') || textFact(fact)
+            || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)) || isEmpty(fact)) && !writes(node);
         if (missingIndex) (mixedKey ? mixedIndexKeys : nanOperands).add(nodeId(node.argumentExpression) + sfx(node, context));
         const index = missingIndex || inferredIndex.includes('undefined') && model.inBounds(node)
           ? ['number'] : inferredIndex;

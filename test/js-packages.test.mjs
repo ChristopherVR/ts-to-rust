@@ -399,6 +399,36 @@ async function matchesNode(t, packages, source, flags, modules = {}, external = 
   return readFileSync(join(root, 'generated.rs'), 'utf8');
 }
 
+// xpath's `nodeAt(this.nodes, this.iteratorIndex)`: fields a constructor sets only for some
+// kinds of result, so both the array and the index may be undefined.
+test('an element read of a maybe-undefined array at a maybe-undefined index matches Node', async t => {
+  await matchesNode(t, [{ results: {
+    'package.json': JSON.stringify({ name: 'results', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      var nodeAt = function (nodes, index) {
+        var node = nodes[index];
+        return node === undefined ? null : node;
+      };
+      function Result(kind, v) {
+        if (kind !== 2) this.nodes = v;
+        if (kind === 1) this.i = 0;
+      }
+      Result.prototype.size = function () { return this.nodes === undefined ? -1 : this.nodes.length; };
+      Result.prototype.next = function () {
+        var node = nodeAt(this.nodes, this.i);
+        if (node !== null) this.i++;
+        return node;
+      };
+      exports.run = function () {
+        var r = new Result(1, ['a', 'b']);
+        var out = [r.next(), r.next(), r.next()].join(',') + ':' + new Result(2, []).size();
+        return out + ':' + new Result(3, ['x']).next();
+      };`,
+  } }], `import { run } from 'results'; export function main(): string { return run(); }`,
+  ['--compile-package', 'results']);
+});
+
 test('package locals can change between instances and primitives and update missing counters', async t => {
   await matchesNode(t, [{ values: {
     'package.json': JSON.stringify({ name: 'values', main: 'index.js', types: 'index.d.ts' }),

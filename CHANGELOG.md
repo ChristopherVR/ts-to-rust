@@ -15,6 +15,10 @@ release workflow uses it as the GitHub release notes.
   `Intl.NumberFormat[]`, a function returning `Intl.DateTimeFormat`) fails at conversion with an
   error that names the formatter as the value without a run-time representation, instead of
   listing its `resolvedOptions` method. A `Map` or `Set` with an unsupported value names it.
+- Compiled JavaScript packages: an element read of an array that may be `undefined` at an index
+  that may be `undefined` (xpath's `nodeAt(this.nodes, this.iteratorIndex)`, fields a
+  constructor sets only for some results) reads `undefined` for the missing index, as an array
+  that is always present already did, instead of failing with "no evidence".
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend
