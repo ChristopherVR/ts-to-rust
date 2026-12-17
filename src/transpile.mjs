@@ -2608,6 +2608,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (target === 'unit' && value.type === 'undefined' && !value.null) return UNIT;
     // An optional `undefined` (a field `x?: undefined`) read as `undefined`: its only value.
     if (target === 'unit' && definedOf(value.type) === 'unit' && ['variable', 'field', 'get'].includes(value.ir?.kind)) return UNIT;
+    // An optional local TypeScript narrowed to `undefined` (`const o: number | undefined =
+    // undefined; [o]`), never assigned again: `undefined`.
+    if (target === 'unit' && definedOf(value.type) && value.ir?.kind === 'variable' && node && narrowedUndefined(node)) return UNIT;
     if (target === 'nullunit' && value.type === 'undefined' && value.null) return UNIT;
     // A call or void expression can produce undefined after running effects.
     // Keep its evaluation when changing the representation to an empty option.
@@ -7566,6 +7569,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           .every(type => type === scalar || type === optionalOf(scalar)))) {
           return { type: 'bool', ir: { kind: 'bytecompare', op: strictEquality.get(operator), left: left.ir, right: right.ir } };
         }
+        // `x === true`, `false !== x`: `x` or `!x` (a literal runs no code, so the order holds).
+        if (left.type === 'bool' && right.type === 'bool') {
+          const literal = [left, right].findIndex(side => side.ir.kind === 'literal' && side.ir.type === 'bool');
+          if (literal >= 0) {
+            const other = (literal === 0 ? right : left).ir;
+            const keep = ([left, right][literal].ir.value === 'true') === (operator === K.EqualsEqualsEqualsToken);
+            return { type: 'bool', ir: keep ? other : { kind: 'unary', op: '!', value: other } };
+          }
+        }
         return pair(left, right, left.type, strictEquality.get(operator), 'bool');
       }
       if (logical.has(operator) && left.type === right.type && (left.type === 'f64' || left.type === 'text')) {
@@ -8827,6 +8839,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const symbol = ts.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier
       ? checker.getShorthandAssignmentValueSymbol(identifier.parent) : checker.getSymbolAtLocation(identifier);
     const declaration = symbol?.valueDeclaration;
+    if (declaration && ts.isVariableDeclaration(declaration) && ts.isVariableStatement(declaration.parent?.parent)
+        && ts.isSourceFile(declaration.parent.parent.parent)) {
+      // Spread into a new object (`throw { ...data }`), module data of primitive fields is copied
+      // as JavaScript copies it.
+      const primitive = type => ['f64', 'text', 'bool'].includes(nullishOf(type) ?? definedOf(type) ?? type);
+      const fields = ts.isSpreadAssignment(identifier.parent) && recordFields(valueType(typeAt(identifier)));
+      if (Array.isArray(fields) && fields.every(field => primitive(field.type))) return;
+      fail(node, `the module's record ${identifier.text} cannot become a dynamically typed value (thrown, or passed as unknown):`
+        + ' JavaScript would share the object, so a change made through the dynamic value would also change the module\'s'
+        + ` record, but here it would change a copy; throw or pass a new object (\`{ ...${identifier.text} }\` when its fields are`
+        + ' strings, numbers and booleans)');
+    }
     if (!declaration || ts.isParameter(declaration) || !currentFunction
         || !(declaration.pos >= currentFunction.pos && declaration.end <= currentFunction.end)) {
       fail(node, 'only a record local of this function (at its last use) or a fresh object can become a dynamically typed value (JavaScript would share it)');
@@ -10679,6 +10703,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!callType && op === 'map' && ts.isNewExpression(node.parent) && node.parent.arguments?.[0] === node) {
       const mapParts = mapOf(unshared(safeValueType(checker.getContextualType(node.parent) ?? typeAt(node.parent))));
       if (mapParts) callType = arrayOf(tupleFromFields([{ name: '_0', type: mapParts[0] }, { name: '_1', type: mapParts[1] }]));
+    }
+    // `find` of an array of function values gives one of its values (owned, as the array holds them).
+    if ((op === 'find' || op === 'findlast') && funcOf(element) && callType && toFunc(callType) === optionalOf(element)) {
+      callType = optionalOf(element);
     }
     // Methods of a dynamic array (`any[]`): what they return of its elements is dynamic.
     let guarded;
@@ -15148,6 +15176,68 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(node, 'unsupported regular expression call: ' + name);
   }
 
+  // `tuple.join(separator)` (and `String(tuple)`, `tuple.toString()`, with a comma): each element's
+  // text, an empty one for `undefined` and `null`, as an array's `join` gives them. The tuple is
+  // read once, then the separator is evaluated, as JavaScript reads the receiver first.
+  function tupleJoin(tuple, argument, node, locals) {
+    const fields = tupleOf(tuple.type);
+    const name = '__tsr_tuple' + chainCount++;
+    const read = tuple.ir.kind === 'variable' ? tuple.ir : { kind: 'variable', name };
+    let separator = { kind: 'textliteral', units: [44] };
+    const bindings = tuple.ir.kind === 'variable' ? [] : [{ kind: 'bind', name, value: tuple.ir }];
+    if (argument && !(isUndefined(argument) && stripParens(argument).kind !== K.NullKeyword)) {
+      const value = expression(argument, locals);
+      if (value.type !== 'text' && value.type !== 'optionaltext') fail(argument, 'join separator must be a string or undefined');
+      const held = '__tsr_separator' + chainCount++;
+      bindings.push({ kind: 'bind', name: held, value: value.type === 'text' ? value.ir
+        : { kind: 'bytefallback', left: value.ir, right: separator } });
+      separator = { kind: 'variable', name: held };
+    }
+    const empty = { kind: 'textliteral', units: [] };
+    const elementText = (type, ir) => {
+      if (['text', 'f64', 'bool'].includes(type)) return toText({ type, ir }, node);
+      if (elementOf(type) && ['text', 'f64', 'bool'].includes(nullishOf(elementOf(type)) ?? definedOf(elementOf(type)) ?? elementOf(type))) {
+        return { kind: 'arrayjoin', input: ir, separator: { kind: 'textliteral', units: [44] } };
+      }
+      if (nullishOf(type)) return elementText(optionalOf(nullishOf(type)), { kind: 'nullish', op: 'flatten', value: ir });
+      const defined = definedOf(type);
+      if (defined === 'text') return { kind: 'bytefallback', left: ir, right: empty };
+      if (defined === 'unit' || type === 'unit' || type === 'nullunit') return empty;
+      if (defined && ['f64', 'bool'].includes(defined)) {
+        const inner = '__tsr_chain' + chainCount++;
+        return { kind: 'bytefallback', left: { kind: 'optionalchain', input: ir, name: inner,
+          then: elementText(defined, { kind: 'variable', name: inner }) }, right: empty };
+      }
+      fail(node, `converting a tuple to a string is supported for elements that are strings, numbers, booleans or arrays of them; this one is ${type}`);
+    };
+    let text;
+    fields.forEach((field, index) => {
+      const part = elementText(field.type, recordRead(field, read));
+      text = index === 0 ? part : { kind: 'textconcat', left: { kind: 'textconcat', left: text, right: separator }, right: part };
+    });
+    return { type: 'text', ir: wrapBindings(bindings, text ?? empty) };
+  }
+
+  // The elements of an array of arrays (of arrays...) of strings, numbers or booleans, each as
+  // the string its `join()` gives: an array of strings.
+  function nestedJoinTexts(items) {
+    const element = elementOf(items.type);
+    if (!element || !elementOf(element)) return undefined;
+    const inner = elementOf(element);
+    const name = '__tsr_joined' + chainCount++;
+    const read = { type: element, ir: { kind: 'variable', name } };
+    let text;
+    if (['text', 'f64', 'bool'].includes(nullishOf(inner) ?? definedOf(inner) ?? inner)) {
+      text = { kind: 'arrayjoin', input: read.ir, separator: { kind: 'textliteral', units: [44] } };
+    } else {
+      const deeper = nestedJoinTexts(read);
+      if (!deeper) return undefined;
+      text = { kind: 'arrayjoin', input: deeper.ir, separator: { kind: 'textliteral', units: [44] } };
+    }
+    return { type: arrayOf('text'), ir: { kind: 'arraycallback', op: 'map', input: items.ir,
+      callback: { element: name, type: 'text', body: [{ kind: 'return', value: text }] } } };
+  }
+
   function joinedArray(items, argument, locals) {
     const comma = { kind: 'textliteral', units: [44] };
     const join = (a, b) => ({ kind: 'arrayjoin', input: a.ir, separator: b.ir });
@@ -15177,6 +15267,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target) || q(target)) return undefined;
     const name = target.name.text;
+    if (name === 'toString' && !node.arguments.length && tupleOf(valueType(typeAt(target.expression)) ?? '')) {
+      return tupleJoin(expression(target.expression, locals), undefined, node, locals);
+    }
     if (name === 'join' && node.arguments.length <= 1) {
       const items = expression(target.expression, locals);
       // `null` and `undefined` elements join as empty strings.
@@ -15184,6 +15277,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (element === 'date' || element === 'bigint' || ['text', 'f64', 'bool'].includes(nullishOf(element) ?? definedOf(element) ?? element)) {
         return joinedArray(items, node.arguments[0], locals);
       }
+      if (tupleOf(items.type)) return tupleJoin(items, node.arguments[0], node, locals);
+      // An array of arrays: each element converts to a string as its own `join()` does.
+      const argument = node.arguments[0] && stripParens(node.arguments[0]);
+      const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
+        && nestedJoinTexts(items);
+      if (joined) return joinedArray(joined, node.arguments[0], locals);
     }
     const text = (argument) => {
       const value = expression(argument, locals);
@@ -15565,7 +15664,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right };
     }
     // A value that is always `undefined` or always `null` (nothing is stored).
-    if (value.type === 'unit' || value.type === 'nullunit' || value.type === 'undefined' && value.ir === null) {
+    if (value.type === 'unit' || value.type === 'nullunit' || value.type === 'undefined' && value.ir === null
+        || definedOf(value.type) === 'unit') {
       const word = value.type === 'nullunit' || value.null ? 'null' : 'undefined';
       const literal = { kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) };
       // A plain field read can disappear, but its receiver may be a call.
@@ -15579,6 +15679,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A class instance: ToPrimitive with hint "string", or "default" as an operand of `+`.
     const primitive = objectPrimitive(value, node, conversionHint(node));
     if (primitive) return toText(primitive, node);
+    if (tupleOf(value.type)) return tupleJoin(value, undefined, node).ir;
+    if (tupleOf(definedOf(value.type) ?? '')) {
+      const name = '__tsr_chain' + chainCount++;
+      const then = tupleJoin({ type: definedOf(value.type), ir: { kind: 'variable', name } }, undefined, node).ir;
+      return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
+        right: { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) } };
+    }
     if (value.type === 'bytes' || numericTyped(value.type) || bigTyped(value.type)) {
       // A typed array's string is its elements joined with commas, as `join()` makes it.
       return { kind: 'arrayjoin', input: { kind: 'typedtoarray', input: value.ir }, separator: { kind: 'textliteral', units: [44] } };
@@ -18186,6 +18293,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // Whether a local is assigned after its declaration, anywhere in the current function
   // (closures included).
+  // `node` reads a local or parameter that TypeScript narrowed to `undefined` here, and that is
+  // never assigned after its declaration, so the narrowing holds at run time.
+  function narrowedUndefined(node) {
+    node = stripParens(node);
+    if (!ts.isIdentifier(node) || typeAt(node).flags !== ts.TypeFlags.Undefined) return false;
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!declaration || !ts.isIdentifier(declaration.name)) return false;
+    if (ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+        && declaration.parent.flags & ts.NodeFlags.Const) return true;
+    // `reassigned` looks through the current function only.
+    let scope = declaration.parent;
+    while (scope && !ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
+    return (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration)) && Boolean(currentFunction)
+      && scope === currentFunction && !reassigned(declaration.name);
+  }
+
   function reassigned(name) {
     const symbol = checker.getSymbolAtLocation(name);
     let found = false;
@@ -19501,9 +19624,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!ts.isCallExpression(node) || q(node)) return undefined;
     const callee = stripParens(node.expression);
-    if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee) || q(callee)) return undefined;
+    if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return undefined;
     const reason = unnarrowedReason(callee.expression, locals);
     if (!reason) return undefined;
+    // `e?.method()`: undefined when the value is null or undefined. A chain going on past the call
+    // (`e?.method().x`) would end there too.
+    const optional = q(callee);
+    if (optional && ts.isOptionalChain(node.parent) && node.parent.expression === node) {
+      fail(node.parent, 'an optional chain going on past a method call of a caught value that is not narrowed is unsupported;'
+        + ' narrow it with instanceof first');
+    }
     const key = staticReadKey(callee);
     if (key === undefined || OBJECT_PROTOTYPE_KEYS.has(key) || node.arguments.some(ts.isSpreadElement)) fail(node, INSTANCE_READ);
     // JavaScript reads the method (throwing for null and undefined), then evaluates the arguments,
@@ -19547,10 +19677,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return boxInstanceValue({ type: fn.result, ir: call }, key, node, caughtReadOnlyUse(node));
       }, missing(data(held)).ir, true);
-      if (!bound) return dispatched;
-      // Null and undefined throw on the read, before the arguments.
+      const nullish = { kind: 'dyn', op: 'isnullish', args: [data(held)] };
+      if (!bound) return optional ? { kind: 'conditional', test: nullish, yes: { kind: 'dyn', op: 'undefined', args: [] }, no: dispatched } : dispatched;
+      // Null and undefined throw on the read, before the arguments (or end an optional chain).
       const evaluated = wrapBindings(bindings, dispatched);
-      return { kind: 'conditional', test: { kind: 'dyn', op: 'isnullish', args: [data(held)] }, yes: missing(data(held)).ir, no: evaluated };
+      return { kind: 'conditional', test: nullish, yes: optional ? { kind: 'dyn', op: 'undefined', args: [] } : missing(data(held)).ir, no: evaluated };
     }) };
   }
 
@@ -20043,8 +20174,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return view;
   }
 
-  // A read caughtInstanceRead lowers (`e.key` of an unnarrowed reason, or a read of one).
+  // A read caughtInstanceRead lowers (`e.key` of an unnarrowed reason, or a read of one), or a
+  // method call of one (`e.list()`), whose result is a dynamic value.
   function instanceReadable(node, locals) {
+    if (ts.isCallExpression(node) && !q(node)) {
+      const callee = stripParens(node.expression);
+      return (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
+        && Boolean(unnarrowedReason(callee.expression, locals));
+    }
     if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
     if (unnarrowedReason(node.expression, locals)) return !['cause', 'errors', 'stack'].includes(staticReadKey(node));
     return instanceReadable(stripParens(node.expression), locals);

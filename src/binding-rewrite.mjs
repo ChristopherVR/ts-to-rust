@@ -696,9 +696,24 @@ function assignPattern(context, pattern, source, statements, needValue) {
   const type = source.type ?? checker.getNonNullableType(checker.getTypeAtLocation(source.node));
   const iterable = array && !(checker.isArrayType(type) || checker.isTupleType(type));
   if (iterable && !parts.length) fail(pattern, 'an empty pattern closes the iterator without a step, which is unsupported');
+  // TypeScript checks a destructuring assignment from an array as if each element were there
+  // (without noUncheckedIndexedAccess), but a shorter array leaves the target undefined.
+  let missing = false;
+  if (array && !iterable) {
+    parts.forEach((part, index) => {
+      if (part.omitted || part.rest || part.initializer || isPattern(part.target)) return;
+      if (checker.isTupleType(type) && index < type.target.minLength) return;
+      missing = true;
+      if (admitsUndefined(declaredType(checker, part.target))) return;
+      fail(part.target, `the array may have no element ${index}, which JavaScript then assigns as undefined, but this target's type `
+        + `${checker.typeToString(declaredType(checker, part.target))} excludes undefined: give the part a default or check the length first`);
+    });
+  }
   // Names only from an array, with defaults that run no code: one binding pattern of fresh names,
-  // then each name in order (nothing can observe the order).
-  if (names && !iterable && patternExpressions(pattern).every(item => inert(item, leaves))) {
+  // then each name in order (nothing can observe the order). An element that may be missing is
+  // read by index instead (`u = value[0]`): with noUncheckedIndexedAccess off, a fresh name of
+  // the pattern would be typed as the element, which cannot hold the `undefined` it may read.
+  if (names && !iterable && !missing && patternExpressions(pattern).every(item => inert(item, leaves))) {
     let from = source.text;
     if (needValue && !source.temp) {
       from = fresh('value');
@@ -765,7 +780,10 @@ function assignPattern(context, pattern, source, statements, needValue) {
         } else statements.push(`${targetReference(context, part.target, statements)} = ${from}.slice(${index});`);
         return;
       }
-      step(part, `${from}[${index}]`, index);
+      // An element past the end is undefined (with noUncheckedIndexedAccess off, the checker
+      // types the read as the element, so the length decides it).
+      const there = isPattern(part.target) || checker.isTupleType(type) && index < type.target.minLength;
+      step(part, there ? `${from}[${index}]` : `(${from}.length > ${index} ? ${from}[${index}] : undefined)`, index);
       return;
     }
     if (part.rest) {

@@ -5,6 +5,17 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Valid TypeScript that gave Rust Clippy rejects or failed with an internal error now compiles:
+  `x === true` and `x === false` (now `x` and `!x`), a local whose first value is replaced before
+  any read, empty parameter defaults (`peers: Cell[] = []`, `''`, `0`, `false`, now
+  `unwrap_or_default()`), a local TypeScript narrowed to `undefined` in an array, `find` over an
+  array of function values, `join` of arrays of arrays (`(await Promise.all(rows)).join()`),
+  `String`, templates, `join` and `toString` of tuples (also `first?.join()` of an optional one),
+  `e?.method()` and `e.list().length` of a caught value that is not narrowed, `throw { ...data }`
+  of a module record, and destructuring assignments from arrays that may be shorter into targets
+  that admit `undefined` with `noUncheckedIndexedAccess` off. Throwing a module record itself, and
+  destructuring a possibly missing element into a target that excludes `undefined`, fail at
+  conversion with a message that says why.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`

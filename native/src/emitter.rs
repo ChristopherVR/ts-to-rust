@@ -215,6 +215,9 @@ pub(crate) struct Emitter<'m> {
     declares: std::cell::Cell<bool>,
     /// The `let` being emitted is never read afterwards (code after it was decided away).
     unread_let: std::cell::Cell<bool>,
+    /// The `let` being emitted is assigned again, by a later statement of its list, before
+    /// anything reads it: its initial value is never read.
+    overwritten_let: std::cell::Cell<bool>,
     /// Every local name the body being emitted reads or writes, and how deeply statement lists
     /// of that body are nested.
     body_names: RefCell<HashSet<String>>,
@@ -496,6 +499,7 @@ impl<'m> Emitter<'m> {
             declared: RefCell::default(),
             declares: std::cell::Cell::new(false),
             unread_let: std::cell::Cell::new(false),
+            overwritten_let: std::cell::Cell::new(false),
             body_names: RefCell::new(HashSet::new()),
             int_plan: RefCell::default(),
             body_depth: std::cell::Cell::new(0),
@@ -1472,7 +1476,27 @@ impl<'m> Emitter<'m> {
                                 && value
                                     .chars()
                                     .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-                            defaults.push(if matches!(default, Expr::Literal { .. }) || number {
+                            // `''`, `0`, `false` and `[]` are the type's `Default`.
+                            let empty = match default {
+                                Expr::ArrayLiteral { items, .. } => {
+                                    items.is_empty() && parameter.ty.element().is_some()
+                                }
+                                Expr::TextLiteral { units } => {
+                                    units.is_empty() && parameter.ty == Scalar::Text
+                                }
+                                Expr::Literal { ty, value } => {
+                                    *ty == parameter.ty
+                                        && (*ty == Scalar::F64 && value == "0"
+                                            || *ty == Scalar::Bool && value == "false")
+                                }
+                                _ => false,
+                            };
+                            defaults.push(if empty {
+                                format!(
+                                    "let {emitted}: {} = {emitted}.unwrap_or_default();",
+                                    parameter.ty
+                                )
+                            } else if matches!(default, Expr::Literal { .. }) || number {
                                 format!(
                                     "let {emitted}: {} = {emitted}.unwrap_or({value});",
                                     parameter.ty
@@ -1866,6 +1890,8 @@ impl<'m> Emitter<'m> {
             {
                 self.unread_let
                     .set(!self.body_names.borrow().contains(name.as_str()));
+                self.overwritten_let
+                    .set(overwritten_before_read(name, &items[index + 1..]));
             }
             self.statement(
                 &items[index],
@@ -2217,11 +2243,21 @@ impl<'m> Emitter<'m> {
                 placeholder,
             } => {
                 let unread = self.unread_let.replace(false);
+                // Keep the initializer's effects even when a later statement replaces its value
+                // before any read.
+                let overwritten = self.overwritten_let.replace(false)
+                    || matches!(next, Some(Stmt::Assign { name: target, op: Assign::Set, value })
+                        if target == name && !crate::effects::expression_reads(value).contains_key(name.as_str()));
                 if *ty == Scalar::F64
                     && !unread
                     && let Some(line) = self.int_let(node, name, *mutable, value, scope)?
                 {
-                    self.line(depth, &line);
+                    let allow = if *mutable && overwritten {
+                        "#[allow(unused_assignments)] "
+                    } else {
+                        ""
+                    };
+                    self.line(depth, &format!("{allow}{line}"));
                     return Ok(());
                 }
                 if matches!(*ty, Scalar::Bytes | Scalar::DataView) && *mutable {
@@ -2270,9 +2306,6 @@ impl<'m> Emitter<'m> {
                 }
                 let qualifier = if *mutable { "mut " } else { "" };
                 let value_assigned = self.storage.value_assigned.contains(name.as_str());
-                // Keep the initializer's effects even when the next statement discards its value.
-                let overwritten = matches!(next, Some(Stmt::Assign { name: target, op: Assign::Set, value })
-                    if target == name && !crate::effects::expression_reads(value).contains_key(name.as_str()));
                 let name = self.emitted_name(name, scope);
                 // A JavaScript binding starts as `undefined`, which an assignment may replace
                 // before anything reads it (a hoisted `var`, or a placeholder); so may an
@@ -11729,6 +11762,32 @@ fn union_module(output: &str) -> String {
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";
 
 const UNREACHABLE: &str = "::core::unreachable!(\"abstract method without an implementation\")";
+
+/// Whether the first of `rest` to use the local `name` sets it whole (`name = value`, at the top
+/// of the list, with a value that does not read it): then the value `name` held before is never
+/// read. A statement that does not use `name` cannot read it, whatever it runs.
+fn overwritten_before_read(name: &str, rest: &[Stmt]) -> bool {
+    for statement in rest {
+        let one = std::slice::from_ref(statement);
+        if let Stmt::Assign {
+            name: target,
+            op: Assign::Set,
+            value,
+        } = statement
+            && target == name
+        {
+            return !crate::effects::expression_reads(value).contains_key(name)
+                && !crate::effects::expression_nested(value).contains(name);
+        }
+        if crate::effects::used_names(one).contains(name)
+            || crate::effects::nested_names(one).contains(name)
+            || crate::effects::assigned_names(one).contains(name)
+        {
+            return false;
+        }
+    }
+    false
+}
 
 /// Whether `expr` certainly does not read the local `name`, so evaluating it earlier is
 /// unobservable. Unknown shapes answer false.
