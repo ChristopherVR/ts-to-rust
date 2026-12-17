@@ -180,7 +180,7 @@ test('classes extending Map and Set fail closed where they would differ', async 
     ['WeakMap as a WeakMap', 'class W extends WeakMap<object, number> {}\nfunction g(m: WeakMap<object, number>): boolean { return m.has({}); }\nexport function f(): boolean { return g(new W()); }',
       /cannot be used as a built-in WeakMap$/mu],
     ['Promise', 'class P extends Promise<number> {}\nexport function f(): number { return 1; }',
-      /subclassing the built-in Promise is unsupported/u],
+      /subclassing Promise is unsupported: Node.js constructs the subclass/u],
   ]);
 });
 

@@ -20319,6 +20319,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return;
     }
     if (ts.isIdentifier(target) && builtin(target)) {
+      if (target.text === 'Promise') {
+        // Node.js constructs the subclass (through Symbol.species) for every then, catch and finally
+        // on its objects, and resolving or awaiting one takes two more jobs than a built-in promise
+        // (a thenable job calling its then), which the compiled promises do not model.
+        fail(heritage, 'subclassing Promise is unsupported: Node.js constructs the subclass for each then, catch and finally (Symbol.species) and awaiting or resolving with one of its objects takes extra jobs, which compiled promises do not reproduce');
+      }
       if (target.text !== 'Error') {
         fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map, Set, WeakMap and WeakSet can be extended)`);
       }
@@ -21860,6 +21866,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       else fail(node, `unsupported member ${node.name?.text ?? node.argumentExpression.getText()} of generic class ${template.tsName}`);
     }
     if (found.size > 1) {
+      // Classes of one hierarchy (`Dog | Cat`, both extending Animal): the member they override
+      // from, called and read with dispatch.
+      const roots = new Set([...found].map(member => {
+        let root = member;
+        while (root.base) root = root.base;
+        return root;
+      }));
+      if (roots.size === 1 && found.has([...roots][0])) return [...roots][0];
       if (quiet) return [...found][0];
       fail(node, 'a member read through a union of classes is unsupported');
     }
@@ -21943,6 +21957,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (forcedMember?.node !== node) {
       const union = unionDispatch(node, node, locals, () => memberRead(node, locals));
       if (union) return union;
+    }
+    // `Dog.name`: the built-in name of a class without a static member of that name.
+    if (node.name && node.name.text === 'name' && (ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression))) {
+      const info = classBySymbol.get(targetSymbol(node.expression));
+      const declaration = checker.getSymbolAtLocation(node.name)?.valueDeclaration;
+      if (info && !info.template && declaration?.getSourceFile().isDeclarationFile && ts.isInterfaceDeclaration(declaration.parent)
+          && declaration.parent.name.text === 'Function') {
+        return { type: 'text', ir: textLiteral(className_(info, node)) };
+      }
     }
     const member = memberAt(node);
     if (!member) return undefined;

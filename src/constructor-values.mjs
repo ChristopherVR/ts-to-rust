@@ -8,8 +8,13 @@
 //     and `__test(value)` (`value instanceof` it);
 //   - `typeof Animal` becomes a generated class extending `__tsr_Ctor_N<Animal>`, with a method
 //     for each static member read, written or called through such a value;
+//   - a union of constructor types (`typeof Dog | typeof Cat`) becomes `__tsr_Ctor_N<Dog | Cat>`,
+//     with the construct signature TypeScript gives the union; overloaded construct signatures
+//     give `__new`, `__new_1`...; `new (...args: any[]) => T` takes what its `new`s pass;
 //   - each class passed as such a value has one object per constructor type (a module constant),
-//     of a generated class whose methods construct and test that class.
+//     of a generated class whose methods construct and test that class;
+//   - where TypeScript infers the type from the classes (`const list = [Dog, Cat]`), the holder
+//     is declared with that type, written with the generated classes.
 // Then `new ctor(...)` is `ctor.__new(...)`, `x instanceof ctor` is `ctor.__test(x)`, `ctor.name`
 // reads the name and `ctor === Dog` compares the objects, which are made once, as JavaScript's
 // classes are. The rewrite is plain TypeScript with the same behavior, so the modules loading at
@@ -21,9 +26,9 @@ import { dirname, relative } from 'node:path';
 
 const K = ts.SyntaxKind;
 // Generic types whose type arguments hold values (a constructor type there is rewritten).
-const HOLDERS = new Set(['Array', 'ReadonlyArray', 'Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'Record', 'Promise', 'Partial', 'Readonly']);
+const HOLDERS = new Set(['Array', 'ReadonlyArray', 'Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet', 'Record', 'Promise', 'Partial', 'Readonly']);
 
-export function lowerConstructorValues({ program, checker, files, fail, edits, fresh }) {
+export function lowerConstructorValues({ program, checker, files, entry, fail, edits, fresh }) {
   if (![...files].some(file => /\bclass\b/u.test(file.text))) return false;
   const isLibrary = node => program.isSourceFileDefaultLibrary(node.getSourceFile()) || node.getSourceFile().isDeclarationFile;
   const aliased = symbol => symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
@@ -135,38 +140,89 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
   // ---- Families: what a constructor type becomes.
   const bases = new Map();
   const statics = new Map();
-  const signatureOf = (type, node) => {
+  // The construct signatures of `type`, which must all make one instance type.
+  const signaturesOf = (type, node) => {
     const signatures = type.getConstructSignatures();
-    if (signatures.length !== 1) fail(node, 'a constructor type with overloaded construct signatures is unsupported');
-    return signatures[0];
+    const results = new Set(signatures.map(signature => checker.typeToString(signature.getReturnType())));
+    if (results.size !== 1) fail(node, 'overloaded construct signatures making different instance types are unsupported');
+    return signatures;
   };
   const typeText = (type, node) => {
     const text = checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation);
     if (/\bimport\(|typeof |\{|=>/u.test(text)) fail(node, `unsupported type in a constructor type: ${text}`);
     return text;
   };
-  // The generic class for construct signature `signature` (abstract constructor types share it:
-  // an abstract class's object throws if constructed, which TypeScript rules out).
-  const baseFor = (signature, node) => {
-    const parameters = signature.getParameters().map((parameter, index) => {
+  // The generic class for construct signatures `signatures` (abstract constructor types share it:
+  // an abstract class's object throws if constructed, which TypeScript rules out). It has a
+  // method constructing the class for each signature: `__new`, then `__new_1`... for overloads.
+  // `new (...args: any[]) => T` is open: its one method takes the arguments every `new` of such
+  // a value passes, which must agree (see `openSite`).
+  const baseFor = (signatures, node) => {
+    if (signatures.length === 1 && isAnyRest(signatures[0])) {
+      let base = bases.get('...any');
+      if (!base) {
+        base = { name: fresh('__tsr_Ctor'), open: true, overloads: [{ method: '__new', parameters: undefined }] };
+        bases.set('...any', base);
+      }
+      return base;
+    }
+    // Signatures no arguments fit (a parameter of type never) are left out.
+    const overloads = signatures.map((signature, index) => ({ method: index ? `__new_${index}` : '__new', parameters: parametersOf(signature, node) }))
+      .filter(overload => overload.parameters.every(Boolean));
+    const key = overloads.length + ':' + overloads.map(overload => overload.parameters.map(p => (p.rest ? '...' : '') + (p.optional ? '?' : '') + p.type).join(', ')).join(' | ');
+    let base = bases.get(key);
+    if (!base) {
+      base = { name: fresh('__tsr_Ctor'), overloads };
+      bases.set(key, base);
+    }
+    return base;
+  };
+  const isAnyRest = signature => {
+    const parameters = signature.getParameters();
+    const declaration = parameters.length === 1 ? parameters[0].valueDeclaration : undefined;
+    if (!declaration || !ts.isParameter(declaration) || !declaration.dotDotDotToken) return false;
+    const type = checker.getTypeOfSymbolAtLocation(parameters[0], declaration);
+    return Boolean(type.flags & ts.TypeFlags.Any || checker.isArrayType(type) && checker.getTypeArguments(type)[0]?.flags & ts.TypeFlags.Any);
+  };
+  const parametersOf = (signature, node) => {
+    const all = signature.getParameters();
+    return all.map((parameter, index) => {
       const declaration = parameter.valueDeclaration;
-      if (!declaration || !ts.isParameter(declaration)) fail(node, 'unsupported constructor type parameters');
+      if (!declaration || !ts.isParameter(declaration)) {
+        // The signature TypeScript makes for a union of constructor types whose parameters differ:
+        // each parameter takes what every class takes (`never` if nothing).
+        const type = checker.getTypeOfSymbol(parameter);
+        if (type.flags & ts.TypeFlags.Never) return undefined;
+        const rest = index === all.length - 1 && Boolean(signature.flags & 1);
+        const optional = !rest && index >= (signature.minArgumentCount ?? all.length);
+        return { rest, optional, type: typeText(type, node), name: `p${index}` };
+      }
       const type = checker.getTypeOfSymbolAtLocation(parameter, declaration);
       if (typeUsesParameters(type)) fail(declaration, 'a constructor type whose parameters use type parameters is unsupported');
       const rest = Boolean(declaration.dotDotDotToken);
       if (rest && type.flags & ts.TypeFlags.Any || rest && checker.isArrayType(type) && checker.getTypeArguments(type)[0]?.flags & ts.TypeFlags.Any) {
-        fail(declaration, 'a constructor type with `...args: any[]` is unsupported (declare the constructor parameters)');
+        fail(declaration, 'a constructor type with `...args: any[]` after other parameters is unsupported (declare the constructor parameters)');
       }
       const optional = !rest && Boolean(declaration.questionToken || declaration.initializer);
       return { rest, optional, type: typeText(type, declaration), name: `p${index}` };
     });
-    const key = parameters.map(p => (p.rest ? '...' : '') + (p.optional ? '?' : '') + p.type).join(', ');
-    let base = bases.get(key);
-    if (!base) {
-      base = { name: fresh('__tsr_Ctor'), parameters };
-      bases.set(key, base);
+  };
+  // `new c(...)` of a value whose base is open: the arguments' types fix its parameters.
+  const openSite = (base, node) => {
+    const parameters = (node.arguments ?? []).map((argument, index) => {
+      if (ts.isSpreadElement(argument)) fail(argument, 'spreading arguments into a class value of type new (...args: any[]) => T is unsupported');
+      const type = checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(argument));
+      if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) fail(argument, 'an argument of type any to a class value of type new (...args: any[]) => T is unsupported');
+      return { rest: false, optional: false, type: typeText(type, argument), name: `p${index}`, value: type };
+    });
+    const text = list => list.map(p => p.type).join(', ');
+    const overload = base.overloads[0];
+    if (!overload.parameters) {
+      overload.parameters = parameters;
+      overload.site = node;
+    } else if (text(overload.parameters) !== text(parameters)) {
+      fail(node, `class values of type new (...args: any[]) => T are constructed with (${text(parameters)}) here and with (${text(overload.parameters)}) elsewhere, which is unsupported (declare the constructor parameters)`);
     }
-    return base;
   };
   const typeUsesParameters = type => {
     if (type.flags & ts.TypeFlags.TypeParameter) return true;
@@ -177,37 +233,47 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
   const staticFor = (info, node) => {
     let family = statics.get(info);
     if (family) return family;
-    if (info.node.typeParameters?.length) fail(node, `a generic class as a value (typeof ${info.name}) is unsupported`);
+    if (info.node.typeParameters?.length) fail(node, `a generic class as a value of its own type (typeof ${info.name}) is unsupported: declare a constructor type that names its type arguments (new (...) => ${info.name}<...>)`);
     const type = checker.getTypeOfSymbol(info.symbol);
-    family = { name: fresh(`__tsr_${info.name}_class`), info, base: baseFor(signatureOf(type, node), node), instance: info.name,
+    family = { name: fresh(`__tsr_${info.name}_class`), info, base: baseFor(signaturesOf(type, node), node), instance: info.name,
       members: new Map(), static: true };
     statics.set(info, family);
     return family;
   };
   // The family of a value of type `type` (undefined: not a constructor value this rewrite owns).
-  const familyOf = (type, node) => {
+  const familyOf = (type, node, probe = false) => {
     if (!type) return undefined;
     if (type.isUnion()) {
       const parts = type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)));
-      if (parts.length === type.types.length) {
-        const families = parts.map(part => familyOf(part, node));
-        if (families.every(family => !family)) return undefined;
-        fail(node, 'a union of constructor types is unsupported (declare one constructor type)');
-      }
-      if (parts.length !== 1) return undefined;
-      type = parts[0];
+      if (parts.length === 1) return familyOf(parts[0], node);
+      const families = parts.map(part => familyOf(part, node, true));
+      if (families.every(family => !family)) return undefined;
+      if (parts.some(isFunctionClass)) fail(node, 'a union of classes including a class declared in a function is unsupported (declare a constructor type)');
+      if (families.some(family => !family)) fail(node, 'a union of a class value and other values is unsupported');
+      return unionFamily(parts.length === type.types.length ? type : checker.getNonNullableType(type), node);
     }
     if (!(type.flags & ts.TypeFlags.Object) || !type.getConstructSignatures().length || type.getCallSignatures().length) return undefined;
     const info = type.symbol && byStatic.get(type.symbol);
-    if (info) return staticFor(info, node);
+    if (info) return probe || staticFor(info, node);
     if (isFunctionClass(type)) return undefined;
     const declarations = type.symbol?.declarations ?? [];
     if (!declarations.length || declarations.some(isLibrary)) return undefined;
     if (!declarations.every(declaration => ts.isConstructorTypeNode(declaration) || ts.isTypeLiteralNode(declaration))) return undefined;
+    if (probe) return true;
     if (checker.getPropertiesOfType(type).length) fail(node, 'a constructor type with properties is unsupported (use typeof of a class)');
-    const signature = signatureOf(type, node);
-    const instance = signature.getReturnType();
-    return { base: baseFor(signature, node), instanceType: instance };
+    const signatures = signaturesOf(type, node);
+    return { base: baseFor(signatures, node), instanceType: signatures[0].getReturnType() };
+  };
+  // A union of constructor types (`typeof Dog | typeof Cat`, as TypeScript infers for `[Dog, Cat]`)
+  // is one family whose construct signature is the one TypeScript gives the union and whose
+  // instance type is the union of the instance types: each class in it is an object of that
+  // family, so the values can be mixed in one array and compared.
+  const unionFamily = (type, node) => {
+    const signatures = type.getConstructSignatures();
+    if (!signatures.length) {
+      fail(node, `the classes of ${checker.typeToString(type)} take different constructor parameters, so a value of the union cannot be one constructor type (declare one constructor type)`);
+    }
+    return { base: baseFor(signaturesOf(type, node), node), instanceType: signatures[0].getReturnType() };
   };
   const familyText = (family, node, inScope) => {
     if (family.static) return family.name;
@@ -224,25 +290,38 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
   // ---- The objects standing for classes: one per class and family.
   const objects = new Map();
   const objectFor = (info, family, site) => {
-    if (info.node.typeParameters?.length) fail(site, `a generic class as a value (${info.name}) is unsupported`);
     const instance = family.static ? family.instance : checker.typeToString(family.instanceType, undefined, ts.TypeFormatFlags.NoTruncation);
     if (!family.static && !classInstanceText(family.instanceType)) {
       fail(site, `the instance type of a constructor type must be a class (here ${instance})`);
     }
-    const expected = family.static ? family.info : classes.get(family.instanceType.symbol) ?? byStatic.get(family.instanceType.symbol);
-    if (expected && !chainOf(info).includes(expected)) fail(site, `${info.name} is not ${expected.name} or a class extending it`);
+    const expected = family.static ? [family.info] : instanceParts(family.instanceType).map(part => classes.get(part.symbol) ?? byStatic.get(part.symbol));
+    if (!chainOf(info).some(item => expected.includes(item))) {
+      fail(site, `${info.name} is not ${expected.map(item => item.name).join(' or ')} or a class extending ${expected.length > 1 ? 'one of them' : 'it'}`
+        + ' (TypeScript can type classes that look alike as one another: declare the constructor type)');
+    }
+    // A generic class constructs the instantiation the constructor type names (`new () => Box<number>`).
+    let typeArguments = '';
+    if (info.node.typeParameters?.length) {
+      const part = !family.static && !family.instanceType.isUnion() && family.instanceType;
+      if (!part || classes.get(part.symbol) !== info && byStatic.get(part.symbol) !== info) {
+        fail(site, family.static ? `a generic class as a value of its own type (typeof ${info.name}) is unsupported (declare a constructor type that names its type arguments)`
+          : `the generic class ${info.name} as a value needs a constructor type whose instance type is ${info.name} with its type arguments`);
+      }
+      typeArguments = `<${checker.getTypeArguments(part).map(argument => typeText(argument, site)).join(', ')}>`;
+    }
     if (!family.static && typeUsesParameters(family.instanceType)) fail(site, 'a class passed for a constructor type whose instance type uses type parameters of the enclosing code is unsupported');
     if (info.node.members.some(member => member.name && ts.isIdentifier(member.name) && member.name.text === 'name'
         && member.modifiers?.some(m => m.kind === K.StaticKeyword))) fail(site, `${info.name} as a value: a static member named name is unsupported`);
     const key = `${family.static ? family.name : family.base.name + '<' + instance + '>'}\0${info.name}\0${info.file.fileName}\0${info.node.pos}`;
     let object = objects.get(key);
     if (!object) {
-      object = { info, family, instance, className: fresh(info.ref ?? info.name), name: fresh(`__tsr_${info.ref ?? info.name}`) };
+      object = { info, family, instance, typeArguments, className: fresh(info.ref ?? info.name), name: fresh(`__tsr_${info.ref ?? info.name}`) };
       objects.set(key, object);
     }
     return object;
   };
-  const classInstanceText = type => Boolean(type.symbol && classes.get(type.symbol) || byStatic.get(type.symbol));
+  const instanceParts = type => type.isUnion() ? type.types : [type];
+  const classInstanceText = type => instanceParts(type).every(part => Boolean(part.symbol && (classes.get(part.symbol) || byStatic.get(part.symbol))));
   const chainOf = info => {
     const chain = [];
     for (let current = info; current && !chain.includes(current);) {
@@ -287,12 +366,125 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
     }
     if (ts.isVariableDeclaration(parent) && parent.initializer === outer && !parent.type) return 'own';
     const contextual = checker.getContextualType(outer);
-    return contextual ? familyOf(contextual, site) ?? 'none' : 'none';
+    if (contextual) return familyOf(contextual, site) ?? 'none';
+    const inferred = inferredType(outer);
+    return inferred ? familyOf(inferred, site) ?? 'none' : 'none';
+  };
+  // Holders whose type TypeScript infers from the classes in them (`const list = [Dog, Cat]`,
+  // `const C = flag ? Dog : Cat`, `for (const c of [Dog, Cat])`): the type each class value
+  // gets there. The holder is then declared with that type, written with the generated classes.
+  const inferredHolders = new Map();
+  const inferredType = (expression, nested = false, register = true) => {
+    let outer = expression;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    if (ts.isVariableDeclaration(parent) && parent.initializer === outer && !parent.type && ts.isIdentifier(parent.name)
+        && nested) {
+      const type = checker.getTypeAtLocation(parent.name);
+      if (register) inferredHolders.set(parent, type);
+      return type;
+    }
+    if (ts.isForOfStatement(parent) && parent.expression === outer && nested) {
+      const type = checker.getTypeAtLocation(outer);
+      if (register) inferredHolders.set(outer, type);
+      return type;
+    }
+    if (ts.isArrayLiteralExpression(parent)) {
+      const type = inferredType(parent, true, register);
+      return type && checker.isArrayType(type) ? checker.getTypeArguments(type)[0] : undefined;
+    }
+    if (ts.isConditionalExpression(parent) && parent.condition !== outer
+        || ts.isBinaryExpression(parent) && [K.QuestionQuestionToken, K.BarBarToken].includes(parent.operatorToken.kind) && parent.right === outer) {
+      return inferredType(parent, true, register);
+    }
+    // An array literal or a choice of classes used in place (`[Dog, Cat].map(...)`): written with
+    // the type TypeScript infers for it.
+    if (nested && !ts.isAsExpression(parent) && !ts.isSatisfiesExpression(parent) && !checker.getContextualType(outer)) {
+      const type = checker.getTypeAtLocation(outer);
+      if (register) inferredHolders.set(outer, type);
+      return type;
+    }
+    return undefined;
+  };
+  // The type `type` of an inferred holder, with its constructor types written as generated classes.
+  const holderTypeText = (type, file, node) => {
+    const parts = type.isUnion() ? type.types : [type];
+    const nullish = parts.filter(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null));
+    const rest = nullish.length ? (parts.length - nullish.length === 1 ? parts.find(part => !nullish.includes(part)) : checker.getNonNullableType(type)) : type;
+    let text;
+    const family = familyOf(rest, node);
+    if (family) {
+      use(file, family.static ? family : family.base);
+      text = familyText(family, node);
+    } else if (checker.isArrayType(rest)) {
+      text = `(${holderTypeText(checker.getTypeArguments(rest)[0], file, node)})[]`;
+    } else {
+      fail(node, `class values in a holder TypeScript types as ${checker.typeToString(type)} are unsupported (declare its type)`);
+    }
+    return [text, ...nullish.map(part => checker.typeToString(part))].join(' | ');
   };
 
   // ---- Scan: constructor type nodes and class values.
   const typeNodes = new Map();
   const valueSites = new Map();
+  const printedSites = new Map();
+  // Map keys and Set elements compare objects by identity, which compiled Maps and Sets do not
+  // support for any object: classes are no exception (WeakMap and WeakSet keys work).
+  const unkeyed = (name, node) => {
+    const symbol = aliased(checker.getSymbolAtLocation(name));
+    const declarations = symbol?.declarations ?? [];
+    if (['Map', 'ReadonlyMap', 'Set', 'ReadonlySet'].includes(symbol?.name) && declarations.length && declarations.every(isLibrary)) {
+      fail(node, `classes as ${symbol.name.replace('Readonly', '')} ${symbol.name.endsWith('Map') ? 'keys' : 'elements'} are unsupported: compiled Maps and Sets key by value, not by object identity (key them by the class's name, or use a WeakMap or WeakSet)`);
+    }
+  };
+  const isGlobal = (node, name) => {
+    if (!ts.isIdentifier(node) || node.text !== name) return false;
+    const declarations = checker.getSymbolAtLocation(node)?.declarations ?? [];
+    return declarations.length > 0 && declarations.every(isLibrary);
+  };
+  // A class converted to a string is its source text, which depends on how TypeScript became
+  // JavaScript (tsc, esbuild and Node.js's type stripping each print it differently).
+  const sourceTextUse = site => {
+    let outer = site;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    const name = site.getText();
+    if (ts.isCallExpression(parent) && parent.arguments[0] === outer && isGlobal(parent.expression, 'String')
+        || ts.isTemplateSpan(parent) || ts.isBinaryExpression(parent) && [K.PlusToken, K.PlusEqualsToken].includes(parent.operatorToken.kind)) {
+      return `converting the class ${name} to a string gives its source text, which depends on how TypeScript is compiled to JavaScript, so it is unsupported (use ${name}.name)`;
+    }
+    return undefined;
+  };
+  // `console.log(Dog)` prints `[class Dog]` or `[class Dog extends Animal]`: a direct argument of
+  // a console method, when no format string comes before it and the class has no static fields
+  // (Node.js prints them after the name).
+  const printedClass = (site, info) => {
+    let outer = site;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const call = outer.parent;
+    if (!ts.isCallExpression(call) || !call.arguments.includes(outer) || !ts.isPropertyAccessExpression(call.expression)
+        || !isGlobal(call.expression.expression, 'console') || !['log', 'info', 'warn', 'error', 'debug'].includes(call.expression.name.text)) return undefined;
+    const name = site.getText();
+    const first = call.arguments[0];
+    if (first !== outer && !(ts.isStringLiteralLike(first) && !first.text.includes('%'))
+        && checker.getTypeAtLocation(first).flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
+      fail(site, `printing the class ${name} after a string that may be a format string is unsupported`);
+    }
+    if (info.node.members.some(member => ts.isClassStaticBlockDeclaration(member)
+        || ts.isPropertyDeclaration(member) && member.modifiers?.some(m => m.kind === K.StaticKeyword))) {
+      fail(site, `printing the class ${name}, which has static fields, is unsupported`);
+    }
+    const jsName = info.node.name?.text ?? info.name;
+    const heritage = info.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0]?.expression;
+    let base = '';
+    if (heritage) {
+      const named = classNamed(heritage);
+      if (named) base = named.node.name?.text ?? named.name;
+      else if (ts.isIdentifier(heritage)) base = heritage.text;
+      else fail(site, `printing the class ${name}, whose base is not a named class, is unsupported`);
+    }
+    return `[class ${jsName || '(anonymous)'}${base ? ' extends ' + base : ''}]`;
+  };
   const returnedClasses = new Map();
   let any = false;
   const isValueTypePosition = node => {
@@ -333,10 +525,17 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
           && isValueTypePosition(node)) {
         const family = familyOf(checker.getTypeFromTypeNode(node), node);
         if (family) {
+          const holder = node.parent;
+          if (ts.isTypeReferenceNode(holder) && holder.typeArguments?.[0] === node) unkeyed(holder.typeName, node);
           typeNodes.set(node, family);
           any = true;
           return;
         }
+      }
+      if (ts.isNewExpression(node) && (isGlobal(node.expression, 'Map') || isGlobal(node.expression, 'Set'))) {
+        const type = checker.getTypeAtLocation(node);
+        const key = type.flags & ts.TypeFlags.Object && type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type)[0] : undefined;
+        if (key && familyOf(key, node, true)) unkeyed(node.expression, node);
       }
       if (ts.isClassExpression(node) && !isExcluded(node) && ts.findAncestor(node.parent, ts.isFunctionLike)) {
         // `return class { ... }` from a function declared to return a constructor type.
@@ -361,7 +560,17 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
           if (info.local && (family === 'own' || family?.static)) family = 'skip';
           // Where no constructor type is expected (`'abx'.search(Pattern)`, a species getter), the
           // class stays as written: the lowering compiles or rejects that use as before.
-          if (family === 'none') family = 'skip';
+          if (family === 'none') {
+            const reason = sourceTextUse(node);
+            if (reason) fail(node, reason);
+            const printed = printedClass(node, info);
+            if (printed !== undefined) {
+              printedSites.set(node, printed);
+              any = true;
+              return;
+            }
+            family = 'skip';
+          }
           if (family !== 'skip') {
             valueSites.set(node, { info, family });
             any = true;
@@ -413,6 +622,11 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
   };
   const rewrite = (file, node) => {
     const emit = child => emitNode(child, grand => rewrite(file, grand));
+    if (inferredHolders.has(node)) {
+      const type = holderTypeText(inferredHolders.get(node), file, node);
+      if (ts.isVariableDeclaration(node)) return `${node.name.getText(file)}: ${type} = ${emit(node.initializer)}`;
+      return `(${emitNode(node, child => child === node ? undefined : rewrite(file, child))} as ${type})`;
+    }
     if (typeNodes.has(node)) {
       const family = typeNodes.get(node);
       use(file, family.static ? family : family.base);
@@ -424,6 +638,7 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
     }
     if (returnedClasses.has(node)) {
       const { info, family } = returnedClasses.get(node);
+      if (family.base.open) fail(node, 'returning a class expression for a constructor type with `...args: any[]` is unsupported (declare the constructor parameters)');
       const object = objectFor(info, family, info.node);
       object.inline = true;
       let text = emitNode(info.node, child => child === info.node ? undefined : rewrite(file, child));
@@ -431,6 +646,7 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
       const statements = `${text}\n${objectText(object)}\nreturn ${object.name};`;
       return ts.isReturnStatement(node) && ts.isBlock(node.parent) ? statements : `{ ${statements} }`;
     }
+    if (printedSites.has(node)) return JSON.stringify(printedSites.get(node));
     if (valueSites.has(node)) {
       const { info, family } = valueSites.get(node);
       let target = family;
@@ -446,7 +662,19 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
     if (ts.isNewExpression(node)) {
       const family = valueFamily(node.expression);
       if (family) {
-        return `${emit(node.expression)}.__new(${(node.arguments ?? []).map(emit).join(', ')})`;
+        const base = family.base;
+        let method = '__new';
+        if (base.open) {
+          openSite(base, node);
+        } else if (base.overloads.length > 1) {
+          const resolved = checker.getResolvedSignature(node);
+          const signatures = checker.getTypeAtLocation(node.expression).getConstructSignatures();
+          const index = signatures.findIndex(signature => signature === resolved || signature.getDeclaration() === resolved?.getDeclaration());
+          if (index < 0) fail(node, 'the construct signature of this new is unknown');
+          method = index ? `__new_${index}` : '__new';
+          if (!base.overloads.some(overload => overload.method === method)) fail(node, 'the construct signature of this new is unknown');
+        }
+        return `${emit(node.expression)}.${method}(${(node.arguments ?? []).map(emit).join(', ')})`;
       }
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword) {
@@ -455,7 +683,7 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
         if (!stableText(node.right)) fail(node.right, 'instanceof of a class value needs a variable, `this` or a property of them on the right');
         if (!stableText(node.left) && !ts.isNewExpression(node.left) && !ts.isCallExpression(node.left)) fail(node.left, 'unsupported instanceof operand');
         const operand = checker.getTypeAtLocation(node.left);
-        const operandClass = operand.symbol && classes.get(operand.symbol);
+        const operandClass = instanceParts(operand).every(part => part.symbol && classes.get(part.symbol));
         if (!operandClass && !(operand.flags & ts.TypeFlags.TypeParameter)) {
           fail(node.left, 'instanceof of a class value needs an object of a class on the left');
         }
@@ -472,7 +700,7 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
         const key = node.name.text;
         if (key === 'name') {
           if (isWritten(node)) fail(node, 'a class value\'s name cannot be assigned');
-          return `${emit(node.expression)}.name`;
+          return `${emit(node.expression)}${node.questionDotToken ? '?.' : '.'}name`;
         }
         if (!family.static) fail(node.name, `a class value of a constructor type has no member ${key} (only name, new and instanceof)`);
         const member = memberOf(family, key, node.name);
@@ -487,7 +715,7 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
         }
         if (isWritten(node)) fail(node, `unsupported update of the static ${key} through a class value (assign it with =)`);
         member.read = true;
-        return `${receiver}.__get_${key}()`;
+        return `${receiver}${node.questionDotToken ? '?.' : '.'}__get_${key}()`;
       }
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !classNamed(node.expression)) {
@@ -495,7 +723,7 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
       if (family?.static) {
         const member = memberOf(family, node.expression.name.text, node.expression.name);
         if (member.method) {
-          return `${emit(node.expression.expression)}.__call_${member.key}(${node.arguments.map(emit).join(', ')})`;
+          return `${emit(node.expression.expression)}${node.expression.questionDotToken ? '?.' : '.'}__call_${member.key}(${node.arguments.map(emit).join(', ')})`;
         }
       }
     }
@@ -555,7 +783,7 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
           .includes(parent.expression.name.text))) fail(node, 'a class value cannot be passed to a built-in function');
       }
     }
-    const contextual = checker.getContextualType(outer);
+    const contextual = checker.getContextualType(outer) ?? inferredType(outer, false, false);
     const target = contextual && familyOf(contextual, node);
     if (target && !fits(family, target)) fail(node, 'converting a class value between different constructor types is unsupported');
   };
@@ -574,50 +802,33 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
 
   // ---- The generated classes. An object standing for a class is made in the module declaring
   // the class (or next to the declaration of a class in a function), a `typeof` class in the
-  // module declaring that class, and the generic classes in a module that the others can import
-  // without a cycle while the modules load.
+  // module declaring that class, and the generic classes in the module of those whose body runs
+  // first as the modules load, so the others can extend them (also when the modules import each
+  // other).
   const placed = new Map();
-  const put = (file, text, at) => {
+  const put = (file, text, at, order = 0) => {
     if (!placed.has(file)) placed.set(file, []);
-    placed.get(file).push({ text, at });
+    placed.get(file).push({ text, at, order });
   };
   const hosts = new Set([...objects.values()].filter(object => !object.info.local).map(object => object.info.file));
   for (const object of objects.values()) if (object.info.local) hosts.add(object.info.file);
   for (const family of statics.values()) hosts.add(family.info.file);
-  const imports = file => {
-    const out = new Set();
-    for (const statement of file.statements) {
-      const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && statement.moduleSpecifier;
-      const target = specifier && ts.isStringLiteral(specifier) && checker.getSymbolAtLocation(specifier)?.valueDeclaration;
-      if (target && files.has(target)) out.add(target);
-    }
-    return out;
-  };
-  const reaches = (from, to) => {
-    const seen = new Set();
-    const stack = [...imports(from)];
-    while (stack.length) {
-      const file = stack.pop();
-      if (file === to) return true;
-      if (seen.has(file)) continue;
-      seen.add(file);
-      stack.push(...imports(file));
-    }
-    return false;
-  };
   const usedFiles = new Set([...typeNodes.keys(), ...valueSites.keys()].map(node => node.getSourceFile()));
-  const home = hosts.size <= 1 ? [...hosts][0] ?? [...usedFiles][0]
-    : [...hosts].find(file => [...hosts].every(other => other === file || !reaches(file, other)));
-  if (!home) {
-    fail([...valueSites.keys()][0] ?? [...typeNodes.keys()][0], 'the modules declaring classes used as constructor values import each other (a cycle), which is unsupported');
+  let home = [...hosts][0] ?? [...usedFiles][0];
+  if (hosts.size > 1) {
+    const order = loadOrder();
+    home = order.find(file => hosts.has(file)) ?? home;
   }
   for (const base of bases.values()) base.home = home;
   for (const family of statics.values()) family.home = family.info.file;
   for (const object of objects.values()) object.home = object.info.file;
   const exported = item => item.home && [...uses].some(([file, set]) => file !== item.home && set.has(item)) ? 'export ' : '';
+  // What each module's generated classes extend.
+  for (const family of statics.values()) use(family.home, family.base);
+  for (const object of objects.values()) use(object.home, object.family.static ? object.family : object.family.base);
   for (const base of bases.values()) {
     put(home, `${exported(base)}abstract class ${base.name}<T> { constructor(readonly name: string) {}`
-      + ` abstract __new(${parameterList(base)}): T;`
+      + base.overloads.map(overload => ` abstract ${overload.method}(${parameterList(overload)}): T;`).join('')
       + ' abstract __test(value: T): boolean; }');
   }
   for (const family of statics.values()) {
@@ -630,11 +841,9 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
         if (member.write) members.push(`abstract __set_${member.key}(value: ${member.type}): ${member.type};`);
       }
     }
-    use(family.home, family.base);
     put(family.home, `${exported(family)}abstract class ${family.name} extends ${family.base.name}<${family.instance}> { ${members.join(' ')} }`);
   }
   for (const object of objects.values()) {
-    use(object.home, object.family.static ? object.family : object.family.base);
     if (object.inline) continue;
     const text = objectText(object, object.info.local ? '' : exported(object));
     if (object.info.local) put(object.info.file, '\n' + text, object.info.statement.end);
@@ -655,7 +864,8 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
     }
   }
   for (const [file, list] of placed) {
-    const top = list.filter(item => item.at === undefined).map(item => item.text);
+    // Imports first: code before an import leaves the order the modules load in unknown.
+    const top = list.filter(item => item.at === undefined).sort((a, b) => a.order - b.order).map(item => item.text);
     if (top.length) {
       const at = afterImports(file);
       edits.get(file).push({ start: at, end: at, text: top.join('\n') + '\n', order: -1 });
@@ -666,6 +876,60 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
   }
   return true;
 
+  // The modules in the order their bodies run, from the entry: each after the modules it imports
+  // for their values (imports TypeScript erases, of types or of names only used as types, do not
+  // load a module), in the order of its imports, a module already loading not again.
+  function loadOrder() {
+    const order = [];
+    const seen = new Set();
+    const visit = file => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      for (const target of runtimeImports(file)) visit(target);
+      order.push(file);
+    };
+    visit(entry && files.has(entry) ? entry : [...files][0]);
+    for (const file of files) visit(file);
+    return order;
+  }
+  function runtimeImports(file) {
+    const values = new Set();
+    (function visit(node) {
+      if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node) || ts.isImportDeclaration(node) || ts.isTypeAliasDeclaration(node)
+          || ts.isInterfaceDeclaration(node) || ts.isHeritageClause(node) && node.token === K.ImplementsKeyword) return;
+      if (ts.isIdentifier(node)) {
+        const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+          ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+        if (symbol) values.add(symbol);
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+    const out = [];
+    for (const statement of file.statements) {
+      const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && statement.moduleSpecifier;
+      const target = specifier && ts.isStringLiteral(specifier) && checker.getSymbolAtLocation(specifier)?.valueDeclaration;
+      if (!target || !files.has(target)) continue;
+      if (ts.isExportDeclaration(statement)) {
+        if (!statement.isTypeOnly) out.push(target);
+        continue;
+      }
+      const clause = statement.importClause;
+      if (!clause) {
+        out.push(target);
+        continue;
+      }
+      if (clause.isTypeOnly) continue;
+      const names = [];
+      if (clause.name) names.push(clause.name);
+      if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) names.push(clause.namedBindings.name);
+      if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        names.push(...clause.namedBindings.elements.filter(element => !element.isTypeOnly).map(element => element.name));
+      }
+      if (names.some(name => values.has(checker.getSymbolAtLocation(name)))) out.push(target);
+    }
+    return out;
+  }
+
   // The class of the object standing for class `object.info` as a value of `object.family`, and
   // the object.
   function objectText(object, exportText = '') {
@@ -673,17 +937,29 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
     const base = family.base;
     const ref = info.ref ?? info.name;
     const heritage = family.static ? family.name : `${base.name}<${instance}>`;
-    const members = [`constructor() { super(${JSON.stringify(info.name)}); }`];
-    const own = (info.returned ? checker.getTypeAtLocation(info.node) : checker.getTypeOfSymbol(info.symbol)).getConstructSignatures()[0];
-    const accepted = own ? own.getParameters().length : 0;
-    const restOwn = own?.getDeclaration()?.parameters?.some(p => p.dotDotDotToken);
-    const args = base.parameters.filter((p, index) => restOwn || index < accepted).map(p => (p.rest ? '...' : '') + p.name);
-    if (info.node.modifiers?.some(m => m.kind === K.AbstractKeyword)) {
-      members.push(`__new(${parameterList(base)}): ${instance} { throw new TypeError('Cannot construct an abstract class'); }`);
-    } else {
-      members.push(`__new(${parameterList(base)}): ${instance} { return new ${ref}(${args.join(', ')}); }`);
+    const members = [`constructor() { super(${JSON.stringify(info.node.name?.text ?? info.name)}); }`];
+    // The class's constructor takes as many arguments as its longest signature declares.
+    const owns = (info.returned ? checker.getTypeAtLocation(info.node) : checker.getTypeOfSymbol(info.symbol)).getConstructSignatures();
+    const accepted = Math.max(0, ...owns.map(own => own.getParameters().length));
+    const restOwn = owns.some(own => own.getDeclaration()?.parameters?.some(p => p.dotDotDotToken));
+    for (const overload of base.overloads) {
+      const parameters = overload.parameters ?? [];
+      const args = parameters.filter((p, index) => restOwn || index < accepted).map(p => (p.rest ? '...' : '') + p.name);
+      if (info.node.modifiers?.some(m => m.kind === K.AbstractKeyword)) {
+        members.push(`${overload.method}(${parameterList(overload)}): ${instance} { throw new TypeError('Cannot construct an abstract class'); }`);
+        continue;
+      }
+      if (base.open && !overload.site) {
+        // Nothing constructs a value of this type.
+        members.push(`${overload.method}(): ${instance} { throw new TypeError('unreachable'); }`);
+        continue;
+      }
+      if (base.open) checkOpen(info, owns, parameters, overload.site);
+      members.push(`${overload.method}(${parameterList(overload)}): ${instance} { return new ${ref}${object.typeArguments ?? ''}(${args.join(', ')}); }`);
     }
-    members.push(`__test(value: ${instance}): boolean { const object: ${rootOf(info).name} = value; return object instanceof ${ref}; }`);
+    members.push(!family.static && family.instanceType.isUnion()
+      ? `__test(value: ${instance}): boolean { return value instanceof ${ref}; }`
+      : `__test(value: ${instance}): boolean { const object: ${rootOf(info).name}${object.typeArguments && rootOf(info) === info ? object.typeArguments : ''} = value; return object instanceof ${ref}; }`);
     if (family.static) {
       for (const member of family.members.values()) {
         if (member.method) {
@@ -704,8 +980,25 @@ export function lowerConstructorValues({ program, checker, files, fail, edits, f
     return `class ${object.className} extends ${heritage} { ${members.join(' ')} }\n${exportText}const ${object.name} = new ${object.className}();`;
   }
 
+  // A class constructed through an open constructor type must take the arguments given.
+  function checkOpen(info, owns, parameters, site) {
+    if (!site) return;
+    const fits = owns.some(own => {
+      const declared = own.getParameters();
+      const required = own.getDeclaration()?.parameters?.filter(p => !p.questionToken && !p.initializer && !p.dotDotDotToken).length ?? 0;
+      const rest = own.getDeclaration()?.parameters?.some(p => p.dotDotDotToken);
+      if (parameters.length < required || !rest && parameters.length > declared.length) return false;
+      return parameters.every((p, index) => {
+        const parameter = declared[Math.min(index, declared.length - 1)];
+        let type = checker.getTypeOfSymbol(parameter);
+        if (rest && index >= declared.length - 1 && checker.isArrayType(type)) type = checker.getTypeArguments(type)[0];
+        return checker.isTypeAssignableTo(p.value, type);
+      });
+    });
+    if (!fits) fail(site, `${info.name || 'the class'} does not take the arguments (${parameters.map(p => p.type).join(', ')}) this new passes through a class value of type new (...args: any[]) => T`);
+  }
   function parameterList(base) {
-    return base.parameters.map(p => `${p.rest ? '...' : ''}${p.name}${p.optional ? '?' : ''}: ${p.type}`).join(', ');
+    return (base.parameters ?? []).map(p => `${p.rest ? '...' : ''}${p.name}${p.optional ? '?' : ''}: ${p.type}`).join(', ');
   }
   function signatureParameters(signature, declaration) {
     return declaration.parameters.map((p, index) => {

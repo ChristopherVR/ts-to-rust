@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
+import { matchesNode } from './support/host.mjs';
 
 // Classes as constructor values (src/constructor-values.mjs): a class passed for a constructor
 // type (`new (name: string) => T`, `typeof Animal`) is an object of a generated class standing
@@ -208,18 +209,134 @@ export function f(): string {
 `, ['f']);
 });
 
+test('classes in holders TypeScript types by inference match JavaScript', async t => {
+  await compareStrings(t, `class Animal { constructor(public name: string) {} speak(): string { return this.name; } }
+class Dog extends Animal { speak(): string { return 'woof ' + this.name; } fetch(): number { return 1; } }
+class Cat extends Animal { purr(): string { return 'purr'; } }
+class Tag { constructor(public label: string) {} t = 0; }
+class Num { constructor(public n: number) {} u = 0; }
+class Either { constructor(public v: number | string) {} w = 0; }
+export function f(): string {
+  const list = [Dog, Cat];
+  const out: string[] = [];
+  for (const c of list) { const a = new c('x'); out.push(a.speak(), c.name, String(a instanceof c), String(c === Dog)); }
+  const pick = list.length > 1 ? Cat : Dog;
+  out.push(pick.name, new pick('p').speak(), String(pick === list[1]));
+  for (const k of [Cat, Dog]) out.push(k.name);
+  const maybe = list.length > 5 ? Dog : undefined;
+  out.push(String(maybe === undefined), Dog.name, list[0]?.name ?? '');
+  const mixed = [Tag, Num];
+  for (const k of mixed) out.push(k.name);
+  const shared = [Num, Either];
+  for (const k of shared) { const o = new k(4); out.push(k.name, String(o instanceof k), String(o instanceof Num)); }
+  out.push(String(mixed[0] === Tag), String(shared[1] === Either));
+  return out.join(' ');
+}
+`, ['f']);
+});
+
+test('generic classes, any rest parameters and overloads as constructor values match JavaScript', async t => {
+  await compareStrings(t, `class Box<T> { v: T[] = []; constructor(public label: string) {} }
+class Pair<A, B> { constructor(public a: A, public b: B) {} }
+function make(c: new (label: string) => Box<number>): number { const b = new c('n'); b.v.push(1, 2); return b.v.length; }
+function makeS(c: new (label: string) => Box<string>): string { const b = new c('s'); b.v.push('a'); return b.label + b.v.join(','); }
+function pair(c: new (a: number, b: string) => Pair<number, string>): string { const p = new c(1, 'x'); return p.b + p.a + c.name; }
+class A { constructor(public n: number, public s: string = 'd') {} show(): string { return this.s + this.n; } }
+class B extends A { constructor(n: number) { super(n * 2, 'b'); } }
+class C extends A { constructor(...xs: number[]) { super(xs.length, 'c'); } }
+type Any = new (...args: any[]) => A;
+function build(c: Any, n: number): string { return new c(n).show() + c.name; }
+type Over = { new (): A; new (n: number): A };
+class D extends A { constructor(n?: number) { super(n ?? 7, 'o'); } }
+function over(c: Over): string { return new c().show() + new c(3).show(); }
+export function f(): string {
+  const b = new Box<number>('q');
+  const k: new (label: string) => Box<number> = Box;
+  return [String(make(Box)), makeS(Box), pair(Pair), String(b instanceof k), k.name, String(k === Box),
+    build(A, 1), build(B, 2), build(C, 3), over(D)].join(' ');
+}
+`, ['f']);
+});
+
+test('classes as WeakMap keys and WeakSet elements match JavaScript', async t => {
+  await compareStrings(t, `class Animal { constructor(public name: string) {} }
+class Dog extends Animal { bark = 1; }
+class Cat extends Animal { purr = 2; }
+type Ctor = new (name: string) => Animal;
+const counts = new WeakMap<Ctor, number>();
+const seen = new WeakSet<Ctor>();
+function count(c: Ctor): number { const n = (counts.get(c) ?? 0) + 1; counts.set(c, n); seen.add(c); return n; }
+export function f(): string {
+  return [String(count(Dog)), String(count(Cat)), String(count(Dog)), String(seen.has(Dog)), String(counts.has(Animal))].join(' ');
+}
+`, ['f']);
+});
+
+test('constructor values in modules that import each other match JavaScript', async t => {
+  const modules = {
+    'a.ts': `import { make, B } from './b';
+export class A { tag(): string { return 'a'; } only = 'a'; }
+export function useA(): string { return make(A) + make(B); }
+`,
+    'b.ts': `import { A } from './a';
+export class B { tag(): string { return 'b'; } extra = 1; }
+export function make(c: new () => A | B): string { const o = new c(); return o.tag() + c.name; }
+export function useB(): string { return make(B) + make(A) + String([A, B].length) + [B, A].map(c => c.name).join(''); }
+`,
+  };
+  await compareStrings(t, `import { useA } from './a';
+import { useB } from './b';
+export function f(): string { return useA() + ' ' + useB(); }
+`, ['f'], modules);
+  await compareStrings(t, `import { useB } from './b';
+import { useA } from './a';
+export function f(): string { return useB() + ' ' + useA(); }
+`, ['f'], modules);
+});
+
+test('printing classes matches Node.js', async t => {
+  await matchesNode(t, `class Animal { constructor(public name: string) {} }
+class Dog extends Animal {}
+const Named = class Inner {};
+class Oops extends Error {}
+export function f(): string {
+  console.log(Dog);
+  console.log(Animal, 1, Dog.name);
+  console.log('x', Named, Oops);
+  console.log(Named.name);
+  return '';
+}
+`);
+});
+
 test('constructor values fail closed where they would differ', async t => {
   await rejects(t, [
-    ['unannotated array of classes', 'class A {}\nclass B {}\nexport function f(): number { const list = [A, B]; return list.length; }',
-      /unsupported expression/u],
+    ['classes TypeScript types as one another', 'class A {}\nclass B {}\nexport function f(): number { const list = [A, B]; return list.length; }',
+      /B is not A or a class extending it \(TypeScript can type classes that look alike as one another/u],
     ['class given to a built-in', 'class A {}\nexport function f(): string { return String(A); }',
-      /unsupported expression/u],
-    ['rest any constructor type', 'class A {}\ntype C = new (...args: any[]) => A;\nfunction make(c: C): A { return new c(); }\nexport function f(): boolean { return make(A) instanceof A; }',
-      /\.\.\.args: any\[\]/u],
+      /converting the class A to a string gives its source text/u],
+    ['class in a template', 'class A {}\nexport function f(): string { return `${A}`; }',
+      /converting the class A to a string gives its source text/u],
+    ['class printed after a format string', 'class A {}\nexport function f(s: string): void { console.log(s, A); }',
+      /printing the class A after a string that may be a format string/u],
+    ['class with static fields printed', 'class A { static n = 1; }\nexport function f(): void { console.log(A); }',
+      /printing the class A, which has static fields/u],
+    ['rest any constructor type given the wrong arguments', 'class A { constructor(public n: number) {} }\ntype C = new (...args: any[]) => A;\nfunction make(c: C): A { return new c("x"); }\nexport function f(): number { return make(A).n; }',
+      /A does not take the arguments \(string\)/u],
+    ['rest any constructor type constructed two ways', 'class A { constructor(public n?: number) {} }\ntype C = new (...args: any[]) => A;\nfunction make(c: C): A { return new c(1); }\nfunction make2(c: C): A { return new c(); }\nexport function f(): number { return make(A).n! + make2(A).n!; }',
+      /constructed with \(\) here and with \(number\) elsewhere/u],
+    ['typeof a generic class', 'class Box<T> { v: T[] = []; }\nfunction make(c: typeof Box): number { return new c<number>().v.length; }\nexport function f(): number { return make(Box); }',
+      /a generic class as a value of its own type \(typeof Box\)/u],
+    ['classes as Set elements', 'class A { a = 1; }\nclass B { b = 1; }\nexport function f(): number { const s = new Set([A, B]); return s.size; }',
+      /classes as Set elements are unsupported/u],
+    ['classes as Map keys', 'class A {}\nexport function f(): number { const m = new Map<new () => A, number>(); m.set(A, 1); return m.size; }',
+      /classes as Map keys are unsupported/u],
+    ['static read through a union', 'class A { static k = 1; a = 1; }\nclass B { static k = 2; b = 1; }\nexport function f(): number { let t = 0; for (const c of [A, B]) t += c.k; return t; }',
+      /has no member k/u],
+    ['Promise subclass', 'class P<T> extends Promise<T> {}\nexport async function f(): Promise<number> { return await new P<number>(r => r(1)); }',
+      /subclassing Promise is unsupported: Node.js constructs the subclass for each then/u],
     ['inherited static written', 'class A { static n = 1; }\nclass B extends A {}\nfunction bump(c: typeof A): number { c.n = 5; return c.n; }\nexport function f(): number { return bump(A) + bump(B); }',
       /assigning the static n through a class value that may be B, which inherits it, is unsupported/u],
-    ['generic class as a value', 'class Box<T> { v: T[] = []; }\nfunction make(c: new () => Box<number>): number { return new c().v.length; }\nexport function f(): number { return make(Box); }',
-      /a generic class as a value/u],
     ['instanceof of a call', 'class A {}\nfunction pick(): new () => A { return A; }\nexport function f(): boolean { return new A() instanceof pick(); }',
       /instanceof of a class value needs a variable/u],
     ['class value given to a built-in', 'class A {}\nexport function f(c: new () => A): string { return String(c); }\nexport function g(): string { return f(A); }',

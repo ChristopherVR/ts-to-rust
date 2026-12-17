@@ -5,6 +5,15 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Classes as values: `const list = [Dog, Cat]`, `flag ? Dog : Cat` and `for (const c of [Dog, Cat])`
+  work without a declared constructor type, through the union TypeScript infers (`new`, `name`,
+  `instanceof`, `===`). Generic classes can be given for a constructor type naming their type
+  arguments, `new (...args: any[]) => T` takes the arguments its `new` expressions pass,
+  overloaded construct signatures and unions of constructor types work, classes can be `WeakMap`
+  keys and `WeakSet` elements, and the modules declaring them may import each other. `Dog.name`
+  compiles, and `console.log(Dog)` prints `[class Dog]` as Node.js does. Converting a class to a
+  string, classes as `Map` keys or `Set` elements, and `Promise` subclasses fail with messages
+  that say why.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal
