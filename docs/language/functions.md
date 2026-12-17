@@ -133,7 +133,9 @@ These fail at conversion:
 
 - A method that uses `this` other than by reading a property of it first (`console.log(x); this.lines.push(x)`), also when an override in a subclass does, an object literal's method that uses `this`, and a method that uses `this` passed to a function of the program (which could call it with a `this` of its own). Pass an arrow function instead (`xs.forEach(x => log.add(x))`).
 - Built-in methods that work without their object or do not check it first (`obj.hasOwnProperty`).
-- A method with a rest parameter, one that a subclass overrides, and a method passed where the caller gives it its own `this` (`xs.map(obj.method, obj)`, event listeners).
+- A method with a rest parameter, one that a subclass overrides, and a method passed where the caller gives it its own `this` (event listeners).
+
+A built-in method's `thisArg` (`xs.map(callback, thisArg)`, also `forEach`, `filter`, `some`, `every`, `find`, `flatMap`, `Array.from` and `forEach` of a `Map` or `Set`) works when reading it has no effects (`this`, a literal, `null`, a `const`): an arrow function, or a function that does not use `this`, ignores it; a function expression given the `this` it is written in (`xs.map(function (this: Scaler, x: number) { return this.scale(x); }, this)`) runs as an arrow; and `obj.method` given `obj` itself (`xs.map(scaler.scale, scaler)`) calls the method on `obj` with the arguments it declares. Other `thisArg`s fail at conversion.
 
 ### `name` and `length`
 

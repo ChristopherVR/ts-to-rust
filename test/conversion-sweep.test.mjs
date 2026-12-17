@@ -100,6 +100,34 @@ test('a mixin given a computed tag', async t => {
   await compareStrings(t, 'type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Tagged<B extends Ctor>(Base: B, tag: string) { return class extends Base { tag = tag; }; }\nclass Base { x = 1; }\nexport function main(): string { const t = \'hi\' + 1; const T = Tagged(Base, t); return new T().tag; }\n', ['main']);
 });
 
+test('a declare field restating an inherited field\'s type', async t => {
+  await compareStrings(t, 'type Kind = \'a\' | \'b\' | \'c\';\nclass Node2 { kind: Kind = \'a\'; label = \'n\'; constructor(k: Kind) { this.kind = k; } }\nclass Leaf extends Node2 { declare kind: \'b\' | \'c\'; size = 1; constructor() { super(\'b\'); } describe(): string { return this.kind + this.size; } }\nexport function main(): string { const l = new Leaf(); l.kind = \'c\'; const n: Node2 = l; return l.describe() + n.kind + n.label; }\n', ['main']);
+});
+
+test('a caught value passed to an unknown parameter is tested as in its catch clause', async t => {
+  await compareStrings(t, 'class AppError extends Error { code = 3; }\nfunction f(n: number): number { if (n > 2) throw new AppError(\'app\'); if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; if (n === 0) throw 42; return n; }\nfunction report(err: unknown): string { if (err instanceof AppError) return \'app \' + err.code; return err instanceof Error ? err.name + \': \' + err.message : \'non-error \' + String(err) + typeof err; }\nexport function main(): string { const out: string[] = []; for (const n of [1, 2, 3, -1, 0]) { try { out.push(String(f(n))); } catch (e) { out.push(report(e)); } } return out.join(\',\'); }\n', ['main']);
+});
+
+test('a caught value passed on through unknown parameters', async t => {
+  await compareStrings(t, 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); return n; }\nfunction inner(err: unknown): string { return err instanceof Error ? err.message : \'x\'; }\nfunction outer(err: unknown): string { return \'outer \' + inner(err); }\nexport function main(): string { try { f(2); return \'\'; } catch (e) { return outer(e); } }\n', ['main']);
+});
+
+test('conversions and comparisons of a caught value given to an unknown parameter', async t => {
+  await compareStrings(t, 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; if (n === 0) throw { code: 7, message: \'data\' }; return n; }\nfunction text(err: unknown): string { return JSON.stringify(err); }\nexport function main(): string { const out: string[] = []; for (const n of [2, -1, 0]) { try { f(n); } catch (e) { out.push(text(e)); } } return out.join(\',\'); }\n', ['main']);
+});
+
+test('rethrowing a caught value given to an unknown parameter', async t => {
+  await compareStrings(t, 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; return n; }\nfunction rethrow(err: unknown): never { throw err; }\nexport function main(): string { const out: string[] = []; for (const n of [2, -1]) { try { f(n); } catch (e) { try { rethrow(e); } catch (again) { out.push(again === e ? \'same\' : \'other\'); out.push(String(again)); } } } return out.join(\',\'); }\n', ['main']);
+});
+
+test('an unknown parameter holding a caught value, asserted to Error', async t => {
+  await compareStrings(t, 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; if (n === 0) throw { code: 7, message: \'data\' }; return n; }\nfunction text(err: unknown): string { return String((err as Error).message); }\nexport function main(): string { const out: string[] = []; for (const n of [2, -1, 0]) { try { f(n); } catch (e) { out.push(text(e)); } } return out.join(\',\'); }\n', ['main']);
+});
+
+test('typeof narrowing of a caught value given to an unknown parameter', async t => {
+  await compareStrings(t, 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; if (n === 0) throw { code: 7, message: \'data\' }; return n; }\nfunction text(err: unknown): string { return typeof err === \'string\' ? err.toUpperCase() : \'n\'; }\nexport function main(): string { const out: string[] = []; for (const n of [2, -1, 0]) { try { f(n); } catch (e) { out.push(text(e)); } } return out.join(\',\'); }\n', ['main']);
+});
+
 test('neighbouring cases still fail at conversion', async t => {
   await rejects(t, [
     ['this in a static method of a class that is extended', 'class A { static x = 1; static make(): number { return this.x; } }\nclass B extends A {}\nexport function f(): number { return B.make(); }\n', /`this` in static methods is unsupported/u],
@@ -112,6 +140,8 @@ test('neighbouring cases still fail at conversion', async t => {
     ['a destructured assertion a primitive may reach, stored as a string', 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; return n; }\nexport function main(): string { const out: string[] = []; for (const n of [2, -1]) { try { f(n); } catch (e) { const { message } = e as Error; out.push(String(message)); } } return out.join(); }\n', /message of a caught value or rejection reason typed Error is undefined/u],
     ['a mixin argument a function changes, inside a larger expression', 'type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Tagged<B extends Ctor>(Base: B, tag: string) { return class extends Base { tag = tag; }; }\nclass Base { x = 1; }\nexport function g(t: string): string { t = t + \'!\'; return new (Tagged(Base, t))().tag; }\n', /arguments of a mixin applied in a function, other than its base, must be literals/u],
     ['a constructor returning a value', 'class A { x = 1; constructor(n: number) { if (n) return { x: 2 } as A; } }\nexport function f(): number { return new A(1).x; }', /return in a constructor is unsupported/u],
+    ['a declare field of its own', 'class A { declare x: number; constructor() { this.x = 2; } }\nexport function main(): string { return String(new A().x); }\n', /`declare` fields are unsupported/u],
+    ['message of an unknown parameter holding a caught value, stored as a string', 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; return n; }\nfunction text(err: unknown): string { const m: string = (err as Error).message; return m; }\nexport function main(): string { try { f(2); return \'\'; } catch (e) { return text(e); } }\n', /message of a caught value or rejection reason typed Error is undefined/u],
     ['a thisArg with effects', 'let n = 0;\nfunction next(): number { return n++; }\nexport function f(): number { return [1].map(x => x, next()).length; }', /no thisArg/u],
   ]);
 });

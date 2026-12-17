@@ -4392,6 +4392,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const argument = node.arguments[index];
       if (declared.flags & ts.TypeFlags.Unknown) {
         if (!argument) fail(node, 'an unknown parameter needs an argument');
+        // A catch binding not narrowed is passed as the reason (an `Error` holding what was thrown).
+        if (caughtArgument(argument) && !streamsRuntimeNode(argument)) {
+          unknownTypes[index] = 'error';
+          return;
+        }
         // A dynamic value TypeScript types as a record (a view) is passed as the dynamic value.
         unknownTypes[index] = (dynamic.isDynamicNode(argument) ? DYN : undefined) ?? valueType(checker.getTypeAtLocation(argument));
         // A record passed as `unknown` becomes a dynamic object (the function reads it as one).
@@ -20628,6 +20633,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isAsExpression(base) || ts.isTypeAssertionExpression(base)) {
       const caught = caughtBase(base, locals);
       if (caught) reason = { kind: 'caughterror', name: caught.name };
+      // An `unknown` parameter given a reason (see caughtArgument).
+      const inner = stripParens(base.expression);
+      const held = !caught && ts.isIdentifier(inner) && reasonParameters.has(checker.getSymbolAtLocation(inner)?.valueDeclaration)
+        && reasonLocal(inner, locals);
+      if (held) reason = { kind: 'variable', name: held.name };
     } else if (ts.isIdentifier(base)) {
       // A handler's parameter declared `Error`, not a binding narrowed by `instanceof Error`.
       const caught = caughtBase(base, locals);
@@ -21120,6 +21130,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return errorGuardsFound;
   }
 
+  // A catch binding (or an `unknown` parameter holding one, see emitCallable) given to an
+  // `unknown` parameter of a function of the program, not narrowed: the function is compiled for
+  // a reason (an `Error` holding whatever was thrown), which it tests as a catch clause would.
+  let reasonParameters = new Set();
+  function caughtArgument(argument) {
+    const bare = stripParens(argument);
+    const declaration = ts.isIdentifier(bare) && checker.getSymbolAtLocation(bare)?.valueDeclaration;
+    return Boolean(declaration && (ts.isVariableDeclaration(declaration) && ts.isCatchClause(declaration.parent)
+      || reasonParameters.has(declaration)) && checker.getTypeAtLocation(bare).flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any));
+  }
+  function unknownParameterOf(call, argument) {
+    const signature = checker.getResolvedSignature(call);
+    const declaration = signature?.declaration;
+    const index = call.arguments.indexOf(argument);
+    const parameter = declaration && ts.isFunctionDeclaration(declaration) && declaration.parameters[index];
+    return parameter && !parameter.dotDotDotToken && checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown;
+  }
+
   // A `const` holding a catch binding asserted to Error, used only to read its `message` and `name`.
   function assertedErrorLocal(declaration) {
     if (!ts.isIdentifier(declaration.name) || !(declaration.parent.flags & ts.NodeFlags.Const)) return false;
@@ -21183,6 +21211,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // as a value of type `Error` (passed, stored, returned).
       if (valueType(checker.getTypeAtLocation(node)) === 'error' && !errnoException(checker.getTypeAtLocation(node))
           && !errorTypeGuards()) {
+        return { type: 'error', ir: { kind: 'caughterror', name: local.name } };
+      }
+      // Passed to an `unknown` parameter of a function of the program (compiled for the types it
+      // is given): the reason, which the function tests as a catch clause would.
+      if (ts.isCallExpression(parent) && parent.arguments.includes(child) && !streamsRuntimeNode(child) && unknownParameterOf(parent, child)) {
         return { type: 'error', ir: { kind: 'caughterror', name: local.name } };
       }
       // Passed where `unknown` is expected inside the streams runtime (an error it hands on to a
@@ -23653,7 +23686,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const modifier of member.modifiers ?? []) {
         if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
         if (modifier.kind === K.AccessorKeyword) fail(modifier, 'auto-accessor fields are unsupported');
-        if (modifier.kind === K.DeclareKeyword) fail(modifier, '`declare` fields are unsupported');
+        if (modifier.kind !== K.DeclareKeyword) continue;
+        // `declare model: Model` restating an inherited field's type defines nothing at run time.
+        const key = ts.isPropertyDeclaration(member) && ts.isIdentifier(member.name) && !isStaticMember(member) && member.name.text;
+        const previous = key && inheritedMember(info, key);
+        let type = previous?.kind === 'field' && ownedType(checker.getTypeOfSymbol(checker.getSymbolAtLocation(member.name)));
+        if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
+        if (!type || toFunc(type) !== previous.type) {
+          fail(modifier, '`declare` fields are unsupported, other than one restating the type of an inherited field (a `declare` field defines no property)');
+        }
+      }
+      if (member.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
+        memberByDecl.set(member, inheritedMember(info, member.name.text));
+        continue;
       }
       const name = member.name;
       // `[Symbol.iterator]()`: the method for...of, spread and iterable parameters call.
@@ -26571,11 +26616,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function emitCallable({ binding: fn, implementation }) {
     if (fn.generic) return;
     const saved = typeSubst;
+    const savedReasons = reasonParameters;
     typeSubst = fn.subst ?? new Map();
+    reasonParameters = new Set(implementation.parameters.filter((_, index) => fn.unknownTypes?.[index] === 'error'));
     try {
       emitCallableBody(fn, implementation);
     } finally {
       typeSubst = saved;
+      reasonParameters = savedReasons;
     }
   }
   function emitCallableBody(fn, implementation) {

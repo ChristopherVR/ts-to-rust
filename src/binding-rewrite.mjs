@@ -149,7 +149,7 @@ export function rewriteBindings(program, entry, host, errorsOf, fail) {
     const checker = current.getTypeChecker();
     const files = [...projectModules(current, checker, current.getSourceFile(entry.fileName))];
     for (;;) {
-      const plan = collect(files, checker, fail, round === 0 ? { unassigned, hoisted } : undefined);
+      const plan = collect(files, checker, fail, round === 0 ? { unassigned, hoisted } : undefined, current);
       if (!plan.edits.size) return changed ? current : undefined;
       for (const file of plan.edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
       const next = rebuild(current, host, plan.edits, evaluated);
@@ -214,7 +214,7 @@ export function rebuild(program, host, edits, evaluated) {
 
 // The edits of one round: each file's list, and `varAt(diagnostic)`, the hoisted `var` symbol a
 // diagnostic of the rebuilt program names (first round only).
-function collect(files, checker, fail, vars) {
+function collect(files, checker, fail, vars, program) {
   const edits = new Map();
   const places = [];
   for (const file of files) {
@@ -225,7 +225,8 @@ function collect(files, checker, fail, vars) {
       do name = `${base}${count++}`; while (file.identifiers?.has(name));
       return name;
     };
-    const context = { file, checker, fail, fresh, list, text: node => node.getText(file), claimed: [] };
+    const context = { file, checker, fail, fresh, list, text: node => node.getText(file), claimed: [],
+      isLibrary: source => program.isSourceFileDefaultLibrary(source) };
     if (vars) {
       hoistVars(context, vars, places);
       moduleVars(context);
@@ -362,7 +363,7 @@ function thisArgCallback(context, node) {
   const declaration = signature?.declaration;
   const index = node.arguments.length - 1;
   const parameter = declaration?.parameters?.[index];
-  if (!parameter || !declaration.getSourceFile().isDeclarationFile || !ts.isIdentifier(parameter.name)
+  if (!parameter || !context.isLibrary(declaration.getSourceFile()) || !ts.isIdentifier(parameter.name)
       || parameter.name.text !== 'thisArg' || parameter.dotDotDotToken) return false;
   const thisArg = strip(node.arguments[index]);
   const callback = strip(node.arguments[index - 1]);
