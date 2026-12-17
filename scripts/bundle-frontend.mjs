@@ -5,7 +5,7 @@
 //   npm run bundle        rewrite native/frontend/ts-to-rust.mjs
 //
 // test/front-end-bundle.test.mjs fails when the committed bundle is out of date.
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
@@ -29,6 +29,19 @@ export async function bundleFrontEnd() {
       name: 'project-typescript',
       setup(builder) {
         builder.onResolve({ filter: /^typescript$/ }, () => ({ path: typescriptShim }));
+      },
+    }, {
+      // The streams runtime (src/streams-runtime.ts) is source text the front end adds to
+      // programs: the bundle carries it inline, as the installed binary has no src/ beside it.
+      name: 'inline-streams-runtime',
+      setup(builder) {
+        builder.onLoad({ filter: /[\\/]src[\\/]streams\.mjs$/ }, ({ path }) => {
+          const source = readFileSync(path, 'utf8');
+          const load = "readFileSync(new URL('./streams-runtime.ts', import.meta.url), 'utf8')";
+          if (!source.includes(load)) throw new Error('src/streams.mjs no longer loads its runtime as expected');
+          const runtime = readFileSync(new URL('../src/streams-runtime.ts', import.meta.url), 'utf8');
+          return { contents: source.replace(load, JSON.stringify(runtime)), loader: 'js' };
+        });
       },
     }],
   });

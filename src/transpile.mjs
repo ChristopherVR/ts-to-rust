@@ -6502,12 +6502,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
-        // (A read typed by a bare type parameter proves nothing: its argument may be optional.)
+        // (A read typed by a bare type parameter proves nothing unless the instance's argument
+        // for it cannot be empty: `Deferred<T | undefined>` may hold undefined, a `V` of `number` not.)
         const declared = checker.getTypeOfSymbol(symbol);
         const atNode = checker.getTypeAtLocation(node);
+        const argument = atNode.flags & ts.TypeFlags.TypeParameter ? typeSubst.get(atNode) : undefined;
+        const definedArgument = typeof argument === 'string' && !definedOf(argument) && !nullishOf(argument);
         if (definedOf(local.type) && ts.isIdentifier(node)
             && (mayBeEmpty(declared) || declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))
-            && !mayBeEmpty(atNode) && !(atNode.flags & ts.TypeFlags.TypeParameter)) {
+            && !mayBeEmpty(atNode) && (!(atNode.flags & ts.TypeFlags.TypeParameter) || definedArgument)) {
           return { type: definedOf(local.type), ir: { kind: 'unwrap', value: read.ir } };
         }
         return read;
