@@ -71,9 +71,9 @@ impl Emitter<'_> {
                 bind,
             } => {
                 let (_, returns, _, is_async) = any_parts(*ty)?;
-                // A synchronous generator traces its frame while its body is suspended.
+                // A generator object traces its frame while its body is suspended.
                 let (mut prelude, mut inner, opening, framed) =
-                    self.framed_captures(body, scope, *owns, true, !is_async)?;
+                    self.framed_captures(body, scope, *owns, true, true)?;
                 if let Some(bound) = bind {
                     let value = self
                         .owned_value(&bound.value, scope)?

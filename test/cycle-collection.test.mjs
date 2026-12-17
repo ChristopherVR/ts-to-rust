@@ -362,7 +362,8 @@ test('reference cycles through promises are reclaimed', async t => {
 
 // Cycles through suspended computations: a tree node holding a generator suspended in its body
 // (which captured the node), a holder whose promise never settles while a `then` callback, a
-// `catch`/`finally` chain and an awaiting async function captured the holder, objects a
+// `catch`/`finally` chain and an awaiting async function captured the holder, async generators
+// idle, suspended at a `yield` and awaiting their object's promise, objects a
 // FinalizationRegistry watches (its cleanups run as host tasks), cycles kept from outside, and a
 // promise a timer settles later, whose reactions then run on the objects they captured.
 const SUSPENDED_SOURCE = `
@@ -398,6 +399,15 @@ class Later {
   watch(): void { this.value.then(v => { this.seen = v; }); }
   async wait(): Promise<number> { return (await this.value) + this.seen; }
 }
+class Feed {
+  never = new Promise<number>(() => {});
+  stream: AsyncGenerator<number> | undefined;
+  constructor(readonly id: number) {}
+  async *items(): AsyncGenerator<number> {
+    yield this.id;
+    yield await this.never;
+  }
+}
 class Kept {
   static node: Node | undefined;
   static holder: Holder | undefined;
@@ -413,6 +423,22 @@ export function trees(n: number): number {
     const idle = new Node('idle');
     idle.add('x');
     idle.walker = idle.walk();
+  }
+  return total;
+}
+export async function feeds(n: number): Promise<number> {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const idle = new Feed(i);
+    idle.stream = idle.items();
+    const yielded = new Feed(i);
+    yielded.stream = yielded.items();
+    const first = await yielded.stream.next();
+    total += first.done ? 0 : first.value;
+    const waiting = new Feed(i);
+    waiting.stream = waiting.items();
+    await waiting.stream.next();
+    void waiting.stream.next();
   }
   return total;
 }
@@ -500,6 +526,7 @@ fn main() {
     let base = live_objects();
     println!("{}", generated::trees(3000.0).unwrap());
     println!("{}", generated::holders(3000.0));
+    println!("{}", generated::feeds(1000.0).unwrap());
     collect();
     assert_eq!(live_objects(), base, "cycles through suspended generators and pending reactions are reclaimed");
     generated::registered(200.0).unwrap();
@@ -538,7 +565,7 @@ test('reference cycles through suspended generators and pending reactions are re
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
   // Node.js leaves when (and whether) it collects to its engine: every cleanup runs here.
-  const expected = [String(js.trees(3000)), String(js.holders(3000)), 'cleaned 400'];
+  const expected = [String(js.trees(3000)), String(js.holders(3000)), String(await js.feeds(1000)), 'cleaned 400'];
   js.keep();
   expected.push(js.kept(), String(await js.settled()), 'ok');
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
@@ -547,7 +574,8 @@ test('reference cycles through suspended generators and pending reactions are re
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // The values the suspended computations captured are in frames their holders trace.
   assert.match(generated, /impl self::__tsr_object::Object for HolderTsrObject \{\n {4}const CYCLIC: bool = true;/u);
-  assert.match(generated, /::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
+  assert.match(generated, /__tsr_gen::Gen<.*?>>::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
+  assert.match(generated, /__tsr_agen::AsyncGen<.*?>>::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
   assert.match(generated, /__tsr_async::spawn_traced\(__tsr_frame\.share\(\), async move/u);
   assert.match(generated, /\.then_traced\(/u);
   writeFileSync(join(root, 'main.rs'), SUSPENDED_MAIN);

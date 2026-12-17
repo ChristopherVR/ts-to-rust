@@ -983,7 +983,9 @@ impl Emitter<'_> {
         params: &[Scalar],
         returns: Scalar,
     ) -> Result<String> {
-        Ok(self.detached_framed(callback, scope, params, returns, false)?.0)
+        Ok(self
+            .detached_framed(callback, scope, params, returns, false)?
+            .0)
     }
 
     /// `detached` of a callback a pending promise holds, with `framed`: when it captures values

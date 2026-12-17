@@ -465,7 +465,7 @@ impl<'m> Emitter<'m> {
         } else if let Some(inner) = ty.promised().or_else(|| ty.resolved_by()) {
             out.insert(SUSPENDED.to_owned());
             self.handle_roots(inner, out, records);
-        } else if let Some((_, _, _, false)) = ty.generator_parts() {
+        } else if ty.generator_parts().is_some() {
             out.insert(SUSPENDED.to_owned());
         } else if let Some(inner) = ty.cell_value() {
             self.handle_roots(inner, out, records);
@@ -539,7 +539,7 @@ impl<'m> Emitter<'m> {
             lines.push("});".to_owned());
             return Some(lines);
         }
-        if let Some((_, _, _, false)) = ty.generator_parts() {
+        if ty.generator_parts().is_some() {
             // A generator is a node of the collection, which traces what its suspended body
             // captured (see `generator_cycles.rs`).
             return group

@@ -57,9 +57,11 @@ pub mod __tsr_async {
 
     fn add_frames(_: &mut Frames, _: Frames) {}
 
-    fn enter_task(_: &Arc<Task>, _: &Waker) {}
+    /// Marks a suspended computation (an async function, an async generator) as polled with
+    /// `waker` until `leave_waiting`.
+    pub fn enter_waiting<W: ?Sized>(_: &Arc<W>, _: &Waker) {}
 
-    fn leave_task() {}
+    pub fn leave_waiting() {}
     // @suspended-frames-end
 
     /// A rejected promise, checked for a handler once the microtask queue is empty.
@@ -1578,14 +1580,14 @@ pub mod __tsr_async {
             // An async function resumes only while it waits, but a collection of another
             // thread may hold its state for a moment.
             let mut slot = lock(&task.state);
-            enter_task(task, &waker);
+            enter_waiting(task, &waker);
             let ready = slot.future.as_mut().is_some_and(|future| {
                 future
                     .as_mut()
                     .poll(&mut Context::from_waker(&waker))
                     .is_ready()
             });
-            leave_task();
+            leave_waiting();
             if ready {
                 let done = TaskState {
                     future: None,

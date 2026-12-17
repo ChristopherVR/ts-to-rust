@@ -22,37 +22,47 @@
     /// What a waiting async function holds that the collector traces: its frame (the values
     /// it captured) and the promise it settles, which its body holds once.
     #[derive(Default)]
-    struct TaskFrame(Option<(super::__tsr_object::Kept, ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>)>);
+    struct TaskFrame(Option<(super::__tsr_object::Kept, Settles)>);
+
+    /// The promise an async function settles, as a node of the collection.
+    type Settles = ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>;
+
+    type Waiting = (::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>, Waker);
 
     ::std::thread_local! {
-        /// The async function being polled on this thread, with the waker it is polled with.
-        static CURRENT_TASK: ::core::cell::RefCell<Vec<(::std::sync::Weak<Task>, Waker)>> =
+        /// The suspended computations (async functions, async generators) being polled on this
+        /// thread, innermost last, with the wakers they are polled with.
+        static WAITING: ::core::cell::RefCell<Vec<Waiting>> =
             const { ::core::cell::RefCell::new(Vec::new()) };
     }
 
-    fn enter_task(task: &Arc<Task>, waker: &Waker) {
-        CURRENT_TASK.with(|current| current.borrow_mut().push((Arc::downgrade(task), waker.clone())));
+    /// Marks `node`, a suspended computation the collector can trace, as polled with `waker`
+    /// until `leave_waiting`: an `await` it reaches holds it through that waker.
+    pub fn enter_waiting<W: super::__tsr_object::Erased + Send + Sync + 'static>(
+        node: &Arc<W>,
+        waker: &Waker,
+    ) {
+        let weak: ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync> =
+            Arc::downgrade(node) as ::std::sync::Weak<W>;
+        let _ = WAITING.try_with(|waiting| waiting.borrow_mut().push((weak, waker.clone())));
     }
 
-    fn leave_task() {
-        let left = CURRENT_TASK.with(|current| current.borrow_mut().pop());
+    pub fn leave_waiting() {
+        let left = WAITING.try_with(|waiting| waiting.borrow_mut().pop());
         drop(left);
     }
 
-    /// The async function an `await` polled with `waker` resumes, when its reaction holds it
-    /// through that waker (and nothing else polls the awaiting future).
+    /// The suspended computation an `await` polled with `waker` resumes, when its reaction
+    /// holds it through that waker (and nothing else polls the awaiting future).
     fn task_frames(waker: &Waker) -> Frames {
-        CURRENT_TASK.with(|current| {
-            let current = current.borrow();
-            match current.last() {
-                Some((task, polled)) if polled.will_wake(waker) => {
-                    let task: ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync> =
-                        task.clone();
-                    ::std::vec![Held::Node(task)]
+        WAITING
+            .try_with(|waiting| match waiting.borrow().last() {
+                Some((node, polled)) if polled.will_wake(waker) => {
+                    ::std::vec![Held::Node(node.clone())]
                 }
                 _ => Vec::new(),
-            }
-        })
+            })
+            .unwrap_or_default()
     }
 
     fn add_frames(frames: &mut Frames, more: Frames) {
@@ -161,9 +171,7 @@
         promise
     }
 
-    fn task_target<T: Clone + Send + 'static>(
-        promise: &Promise<T>,
-    ) -> ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync> {
+    fn task_target<T: Clone + Send + 'static>(promise: &Promise<T>) -> Settles {
         Arc::downgrade(&promise.0) as ::std::sync::Weak<Shared<T>>
     }
 

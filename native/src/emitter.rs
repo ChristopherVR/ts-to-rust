@@ -558,15 +558,36 @@ impl<'m> Emitter<'m> {
         emitter.function_types()?;
         // Async generators build on the promise and generator runtimes.
         let uses_agen = emitter.output.borrow().contains("self::__tsr_agen::");
+        let mut agen_cycles = None;
         if uses_agen {
             if emitter.uses_global_name("__tsr_agen") {
                 return invalid("module binding conflicts with the async generator runtime");
             }
             emitter.output.borrow_mut().push('\n');
-            emitter
-                .output
-                .borrow_mut()
-                .push_str(include_str!("async_generator_runtime.rs"));
+            let runtime = include_str!("async_generator_runtime.rs");
+            // Async generator objects are nodes of the cycle collector when the program has one
+            // (the object runtime comes later, on the condition below; see
+            // `async_generator_cycles.rs`).
+            let output = emitter.output.borrow();
+            let cycles =
+                output.contains("self::__tsr_object::") || output.contains("self::__tsr_weak::");
+            drop(output);
+            agen_cycles = Some(cycles);
+            let runtime = if cycles {
+                without_region(
+                    runtime,
+                    "    // @suspended-frames\n",
+                    "    // @suspended-frames-end\n",
+                )
+                .replacen(
+                    "    // @object-cycles\n",
+                    include_str!("async_generator_cycles.rs"),
+                    1,
+                )
+            } else {
+                runtime.replacen("    // @object-cycles\n", "", 1)
+            };
+            emitter.output.borrow_mut().push_str(&runtime);
         }
         if emitter.throws
             || uses_agen
@@ -741,18 +762,26 @@ impl<'m> Emitter<'m> {
             };
             // Promises a traced value holds are nodes of the cycle collector when the program
             // has one (see `promise_cycles.rs`).
-            runtime = if emitter.output.borrow().contains("pub mod __tsr_object {") {
-                without_region(&runtime, "    // @suspended-frames\n", "    // @suspended-frames-end\n")
-                    .replacen(
-                        "    type Hook<T> = ::core::marker::PhantomData<fn(&T)>;\n",
-                        "    type Hook<T> = Option<fn(&T, &mut super::__tsr_object::Tracer)>;\n",
-                        1,
-                    )
-                    .replacen(
-                        "    // @object-cycles\n",
-                        include_str!("promise_cycles.rs"),
-                        1,
-                    )
+            let object_cycles = emitter.output.borrow().contains("pub mod __tsr_object {");
+            if agen_cycles.is_some_and(|cycles| cycles != object_cycles) {
+                return invalid("the async generator runtime and the object runtime disagree");
+            }
+            runtime = if object_cycles {
+                without_region(
+                    &runtime,
+                    "    // @suspended-frames\n",
+                    "    // @suspended-frames-end\n",
+                )
+                .replacen(
+                    "    type Hook<T> = ::core::marker::PhantomData<fn(&T)>;\n",
+                    "    type Hook<T> = Option<fn(&T, &mut super::__tsr_object::Tracer)>;\n",
+                    1,
+                )
+                .replacen(
+                    "    // @object-cycles\n",
+                    include_str!("promise_cycles.rs"),
+                    1,
+                )
             } else {
                 runtime.replacen("    // @object-cycles\n", "", 1)
             };
@@ -783,12 +812,16 @@ impl<'m> Emitter<'m> {
             // Generator objects a traced value holds are nodes of the cycle collector when the
             // program has one (see `generator_cycles.rs`).
             let runtime = if emitter.output.borrow().contains("pub mod __tsr_object {") {
-                without_region(runtime, "    // @suspended-frames\n", "    // @suspended-frames-end\n")
-                    .replacen(
-                        "    // @object-cycles\n",
-                        include_str!("generator_cycles.rs"),
-                        1,
-                    )
+                without_region(
+                    runtime,
+                    "    // @suspended-frames\n",
+                    "    // @suspended-frames-end\n",
+                )
+                .replacen(
+                    "    // @object-cycles\n",
+                    include_str!("generator_cycles.rs"),
+                    1,
+                )
             } else {
                 runtime.replacen("    // @object-cycles\n", "", 1)
             };
