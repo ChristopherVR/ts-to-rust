@@ -110,6 +110,25 @@ export function holes(): string {
 `);
 });
 
+test('console.log tells the holes of an array from the undefined it stores', async t => {
+  await matchesNode(t, `
+import { inspect } from 'node:util';
+export function both(): string {
+  const a: (number | undefined)[] = [1, , undefined, , , 4];
+  console.log(a);
+  a[8] = undefined;
+  a.push(undefined);
+  console.log(a);
+  const s: (string | undefined)[] = new Array(3);
+  s[1] = undefined;
+  s.length = 5;
+  console.log(inspect(s));
+  a.forEach((x, i, all) => { if (i === 0) console.log(all, x); });
+  return 'done';
+}
+`);
+});
+
 test('arrays after a computed format string and nested arrays show as Node.js shows them', async t => {
   await matchesNode(t, `
 export function formatted(): string {

@@ -102,6 +102,9 @@ const elementOf = type => /^array<(.*)>$/u.exec(type ?? '')?.[1] ?? /^array:(.*)
 const optionalOf = type => type === 'f64' ? 'optionalnumber' : type === 'text' ? 'optionaltext' : `optional<${type}>`;
 const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optionaltext' ? 'text'
   : /^optional<(.*)>$/u.exec(type ?? '')?.[1];
+// A slot of an array with holes that also stores `undefined` (src/holes.mjs): `optional<T?>`, an
+// optional of an optional in Rust (None is a hole, Some(None) a stored undefined).
+const isHoleSlot = type => Boolean(type?.startsWith('optional<') && definedOf(definedOf(type)));
 // `T | null | undefined`: an optional of an optional in Rust (None is undefined, Some(None) null).
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
@@ -2472,6 +2475,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    // A slot of an array that stores holes and `undefined` (src/holes.mjs): any value, `undefined`
+    // too, is a present element (a hole is made only by the hole code itself).
+    if (isHoleSlot(target)) return { kind: 'some', value: coerce(value, definedOf(target), node) };
+    // An array with holes passed or returned as one that also stores `undefined`: its holes stay
+    // holes (in other arrays of `T | undefined`, `None` is a stored `undefined`).
+    if (isHoleSlot(elementOf(target)) && value.type === arrayOf(definedOf(elementOf(target))) && node && holes.holeyValue(node)) {
+      const slot = '__tsr_slot' + chainCount++;
+      const held = { kind: 'variable', name: slot };
+      return { kind: 'arraycallback', op: 'map', input: value.ir, callback: { element: slot, type: elementOf(target), body: [{ kind: 'return',
+        value: { kind: 'conditional', test: { kind: 'isundefined', value: held, negate: false },
+          yes: { kind: 'undefined', type: elementOf(target) }, no: { kind: 'some', value: held } } }] } };
+    }
     if (target === 'error') {
       if (value.type === 'caught') return { kind: 'caughterror', name: value.ir.name };
       if (value.type?.startsWith('class<') && errorRoot && value.type === `class<${errorRoot.name}>`) {
@@ -5454,6 +5469,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (claimed) return claimed;
     let value = lowerExpression(node, locals);
     if (ts.isCallExpression(node)) liveUnsupported(node);
+    // An array with holes that also stores `undefined` (src/holes.mjs): an element read flattens
+    // its two layers, and the reads where the two agree read it as an array of `T | undefined`.
+    if (isHoleSlot(value?.type) && (['arrayat', 'arraypop'].includes(value.ir.kind)
+        || value.ir.kind === 'mutate' && ['pop', 'shift'].includes(value.ir.op))) {
+      value = { type: definedOf(value.type), ir: { kind: 'nullish', op: 'flatten', value: value.ir } };
+    }
+    if (value?.type && elementOf(value.type) && holes.undefinedToo(value.type)) value = holes.flatRead(node, value);
     const removal = value?.ir?.kind === 'mutate' && ['pop', 'shift'].includes(value.ir.op);
     if ((ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) || ts.isCallExpression(node))
         && (removal || ['dictget', 'mapget', 'arrayat', 'arraypop'].includes(value?.ir?.kind)) && definedOf(value.type)) {
@@ -10727,7 +10749,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (local.holes) {
         // (src/holes.mjs lets a value be read only at once: `a.sort().join()`.)
         if (reverse) return statement ? { type: 'void', statements: holes.reverse(local, true) } : { type: local.type, ir: holes.reverse(local, false) };
-        const element = definedOf(elementOf(local.type));
+        const element = holes.baseOf(local.type);
         if (!node.arguments.length && !['text', 'f64', 'bool'].includes(element)) {
           fail(node, 'sort without a comparator compares strings; supported for string, number and boolean arrays');
         }
@@ -11154,7 +11176,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // The array argument of an array that may have holes (src/holes.mjs) is that array, declared
       // as an array of its elements.
       const holey = role === 'other' && ownerHoles && elementOf(declared)
-        && (definedOf(elementOf(declared)) ?? elementOf(declared)) === definedOf(elementOf(type));
+        && (definedOf(elementOf(declared)) ?? elementOf(declared)) === holes.baseOf(type);
       if (declared !== type && !borrows && !holey) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true, loopBorrow: role === 'other' && isCollection(type), ...(holey ? { holes: ownerHoles } : {}) }, scope);
@@ -12604,6 +12626,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'f64', ir: { kind: 'arraypush', name: local.name, items: arrayElements(node.arguments, local.type, locals) } };
       }
     }
+    // `a.shift()` of an array with holes (src/holes.mjs): its first element (a hole reads as
+    // undefined), the holes after it moving down with the elements.
+    const holeyShift = name === 'shift' && !node.arguments.length && holes.holeyInput(target.expression, locals);
+    if (holeyShift && !holeyShift.parameter) {
+      if (iterating.has(checker.getSymbolAtLocation(stripParens(target.expression)))) fail(node, 'an array cannot change while for...of iterates it');
+      const removed = { kind: 'arraysplice', name: holeyShift.name, start: numberIr('f64', '0'), count: numberIr('f64', '1'), items: [] };
+      return { type: elementRead(holeyShift.type), ir: { kind: 'arrayat', input: removed, index: numberIr('f64', '0') } };
+    }
     if (elementOf(receiverType) && name === 'pop' && !node.arguments.length) {
       if (checker.isTupleType(checker.getNonNullableType(typeAt(target.expression)))) fail(node, 'pop of a tuple is unsupported');
       const receiver = stripParens(target.expression);
@@ -12708,10 +12738,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const sorted = ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression)
         && ['sort', 'reverse'].includes(receiver.expression.name.text) && holes.holeyInput(receiver.expression.expression, locals);
       if (holes.holeyInput(target.expression, locals) || sorted) {
-        const element = definedOf(elementOf(input.type));
+        const element = holes.baseOf(input.type);
         const held = sorted ? { type: input.type, ir: { kind: 'variable', name: '__tsr_sorted' + chainCount++ } } : input;
         const needle = expression(node.arguments[0], locals);
-        if (needle.type !== element) fail(node.arguments[0], `${name} needs a ${element} argument`);
+        if (needle.type !== element && needle.type !== 'undefined') fail(node.arguments[0], `${name} needs a ${element} argument`);
         const found = holes.search(name, held, needle, searchStart());
         if (found === 'unsupported') fail(node, name + ' of an array that may have holes searches numbers, strings or booleans');
         return sorted ? { type: found.type, ir: { kind: 'bind', name: held.ir.name, value: input.ir, then: found.ir } } : found;
@@ -18917,7 +18947,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     changeableLocal(left.expression, 'element write', locals);
     if (local.holes) {
-      if (op !== '=' && definedOf(elementOf(local.type)) !== 'f64') fail(left, 'compound assignment of an element of an array that may have holes needs numbers');
+      if (op !== '=' && !['f64', 'optionalnumber'].includes(definedOf(elementOf(local.type)))) fail(left, 'compound assignment of an element of an array that may have holes needs numbers');
       // An index that is not an array index panics, which a catch clause could otherwise observe.
       if (insideCaughtBlock(left)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
       for (const part of [left.argumentExpression, right].filter(Boolean)) {

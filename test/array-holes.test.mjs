@@ -293,6 +293,129 @@ test('arrays with holes pass to and return from functions, and sort or reverse a
   await compareStrings(t, ACROSS, ['passed', 'sortedValues']);
 });
 
+// Arrays that store `undefined` alongside holes (`Vec<Option<Option<T>>>`): every read where
+// the two agree flattens both layers; `in`, the methods that skip holes, `includes` and
+// `indexOf`, `sort` and console output tell them apart.
+const BOTH = `
+export function reads(): string {
+  const a: (number | undefined)[] = [1, , undefined, 4];
+  a[6] = undefined;
+  a.push(undefined, 7);
+  const r: string[] = [];
+  r.push(String(a.length), String(a[1]), String(a[2]), String(a[3]), String(a.at(-1)), String(a.at(6)), String(a[5]));
+  r.push(String(1 in a), String(2 in a), String(5 in a), String(6 in a), String(Object.hasOwn(a, 2)));
+  return r.join(' ');
+}
+export function iterate(): string {
+  const a: (string | undefined)[] = ['a', , undefined, 'd'];
+  a[5] = undefined;
+  let s = '';
+  for (const x of a) s += String(x) + ',';
+  const keys: number[] = [];
+  for (const k of a.keys()) keys.push(k);
+  const ents: string[] = [];
+  for (const [i, v] of a.entries()) ents.push(i + '=' + v);
+  const vals: string[] = [];
+  for (const v of a.values()) vals.push(String(v));
+  const spread = [...a];
+  const from = Array.from(a);
+  return [s, keys.join(), ents.join(), vals.join(), String(spread.length), String(spread[1]), String(from[2])].join(' ');
+}
+export function finds(): string {
+  const a: (number | undefined)[] = [5, , undefined, 4, , 9];
+  return [String(a.find(x => x === undefined)), String(a.findIndex(x => x === undefined)),
+    String(a.find(x => (x ?? 0) > 4)),
+    String(a.includes(undefined)), String(a.indexOf(undefined)), String(a.lastIndexOf(undefined)), String(a.indexOf(4)), String(a.includes(9)), String(a.lastIndexOf(5, -2))].join(' ');
+}
+export function holesOnlySearch(): string {
+  const a = [1, , 3];
+  return [String(a.includes(undefined)), String(a.indexOf(undefined)), String(a.lastIndexOf(undefined))].join(' ');
+}
+export function texts(): string {
+  const a: (number | undefined)[] = [1, , undefined, 4];
+  a.length = 6;
+  const s = a.slice(1, 5);
+  return [a.join('-'), JSON.stringify(a), s.join('|'), String(s.length)].join(' ');
+}
+export function skipping(): string {
+  const a: (number | undefined)[] = [1, , undefined, 4];
+  let visits = 0;
+  a.forEach(() => { visits++; });
+  const m = a.map(x => x === undefined ? 'u' : 'd');
+  return [String(visits), m.join(), String(m.length), String(1 in m), String(2 in m),
+    String(a.filter(x => x === undefined).length), String(a.some(x => x === undefined)), String(a.every(x => x !== undefined)),
+    String(a.reduce((acc: number, x) => acc + (x ?? 100), 0)), a.flatMap(x => [x ?? 0]).join()].join(' ');
+}
+export function removes(): string {
+  const a: (number | undefined)[] = [undefined, , 3, undefined];
+  a.length = 6;
+  a.push(undefined);
+  const r: string[] = [];
+  r.push(String(a.pop()), String(a.length), String(a.pop()), String(a.length), String(a.pop()), String(a.length), String(a.pop()));
+  r.push(String(a.shift()), String(a.length), String(a.shift()), String(0 in a), String(a.shift()), JSON.stringify(a));
+  const b = [1, , 3];
+  r.push(String(b.shift()), String(b.shift()), String(0 in b), String(b.shift()), String(b.shift()), String(b.length));
+  return r.join(' ');
+}
+export function sorts(): string {
+  const a: (string | undefined)[] = ['b', , undefined, 'a', , undefined, 'c'];
+  a.sort();
+  const b: (number | undefined)[] = [3, undefined, , 1, 2];
+  b.sort((x, y) => x! - y!);
+  const c: (number | undefined)[] = [3, undefined, , 1];
+  const j = c.sort().join('/');
+  return [JSON.stringify(a), String(a.length), String(4 in a), String(5 in a), String(a[4]), JSON.stringify(b), String(3 in b), String(4 in b), j, String(2 in c), String(3 in c)].join(' ');
+}
+export function compound(): string {
+  const a: (number | undefined)[] = [1, , undefined];
+  a[0]! += 1;
+  a[1]! += 1;
+  a[2]! += 1;
+  a[4]! += 1;
+  return [a.join(), String(3 in a)].join(' ');
+}
+export function mapped(): string {
+  const a = [1, , 3, 4];
+  const m = a.map(x => x! > 2 ? undefined : x);
+  return [String(m.length), JSON.stringify(m), String(1 in m), String(2 in m), m.join('-'), String(m.indexOf(undefined)), String(m.includes(undefined))].join(' ');
+}
+`;
+
+test('arrays that store undefined alongside holes read each path as Node does', async t => {
+  await compareStrings(t, BOTH, ['reads', 'iterate', 'finds', 'holesOnlySearch', 'texts', 'skipping', 'removes', 'sorts', 'compound', 'mapped']);
+});
+
+const BOTH_ACROSS = `
+function show(a: (number | undefined)[]): string {
+  const parts: string[] = [];
+  a.forEach((x, i) => { parts.push(i + ':' + x); });
+  return [String(a.length), a.join(), parts.join(' '), String(1 in a), String(2 in a), JSON.stringify(a), String(a.indexOf(undefined)), String(a.includes(undefined)), String(a[2])].join('|');
+}
+function make(n: number): (number | undefined)[] {
+  const a: (number | undefined)[] = new Array(n);
+  a[1] = undefined;
+  a[2] = 3;
+  return a;
+}
+function single(): (number | undefined)[] {
+  const a = [1, , 3];
+  return a;
+}
+function pick(n: number): (number | undefined)[] { return n > 2 ? make(n) : single(); }
+export function passed(): string {
+  const a: (number | undefined)[] = [1, , undefined];
+  const b = make(4);
+  b.push(undefined);
+  const c = pick(1);
+  const d = pick(5);
+  return [show(a), show(b), show([5, undefined]), show(c), show(d), show(make(3)), show(single())].join(' ; ');
+}
+`;
+
+test('arrays that store undefined alongside holes pass to and return from functions', async t => {
+  await compareStrings(t, BOTH_ACROSS, ['passed']);
+});
+
 test('arrays with holes outside the exact forms fail at conversion', async t => {
   const holey = 'const a: number[] = []; a[a.length + 1] = 2;';
   await rejects(t, [
@@ -315,7 +438,9 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
       /the result of f may have holes: it can only initialize/u],
     ['compound exponentiation', `export function g(): string { ${holey} a[1]! **= 2; return a.join(); }`, /other than \*\*=/u],
     ['element increment as a value', `export function g(): string { ${holey} const x = a[1]!++; return a.join() + x; }`, /element increments only as statements/u],
-    ['stored undefined', 'export function g(): string { const a = [1, , 2]; a.push(undefined); return a.join(); }', /cannot store undefined/u],
+    ['stored null', 'export function g(): string { const a: (number | null)[] = [1, null]; a[3] = 2; return a.join(); }', /needs an array of defined elements/u],
+    ['find taking an array that stores both', 'export function g(): string { const a = [1, , 2]; a.push(undefined); return String(a.find((x, i, all) => all.length > i)); }',
+      /find of an array that stores both holes and undefined cannot take the array as an argument/u],
     ['find over defined elements', `export function g(): string { ${holey} return String(a.find((x) => x > 1)); }`,
       /find visits the holes of an array as undefined/u],
     ['sorted as a value kept', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); return b.join(); }', /can be sorted as a value only to read the result at once/u],

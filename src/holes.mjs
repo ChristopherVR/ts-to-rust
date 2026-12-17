@@ -31,7 +31,7 @@ const LIVE_MAP = 'the map result of a shared array its callback may change';
 const READS = new Set(['forEach', 'map', 'filter', 'some', 'every', 'reduce', 'reduceRight', 'flatMap', 'find',
   'findIndex', 'findLast', 'findLastIndex', 'indexOf', 'lastIndexOf', 'includes', 'join', 'at', 'keys', 'entries',
   'values', 'slice']);
-const CHANGES = new Set(['push', 'pop', 'sort', 'reverse']);
+const CHANGES = new Set(['push', 'pop', 'shift', 'sort', 'reverse']);
 // What may read `a.sort()` or `a.reverse()` used as a value (the array itself): at once, with
 // no callback that could change the array meanwhile.
 const SORTED_READS = new Set(['join', 'indexOf', 'lastIndexOf', 'includes', 'at', 'length']);
@@ -95,6 +95,12 @@ export function createHoles(ctx) {
     };
     const positive = side => ts.isNumericLiteral(stripParens(side)) && Number(stripParens(side).text) >= 1;
     return isLength(index.left) && positive(index.right) || isLength(index.right) && positive(index.left);
+  };
+
+  // Whether the elements of an array type admit `null` (stored as the `None` a hole would be).
+  const holdsNull = type => {
+    const element = type && checker.isArrayType(type) && checker.getTypeArguments(type)[0];
+    return Boolean(element && (element.flags & ts.TypeFlags.Null || element.isUnion() && element.types.some(part => part.flags & ts.TypeFlags.Null)));
   };
 
   // What a declaration of an array with holes holds, or undefined for any other declaration.
@@ -170,7 +176,7 @@ export function createHoles(ctx) {
     const base = definedOf(element) ?? element;
     // Dynamically typed arrays (`unknown[]`) keep their own holes (src/dynamic.mjs).
     if (!element || base === 'dyn') return undefined;
-    if (!base || nullishOf(base) || definedOf(base) || base === 'undefined' || base === 'unit') {
+    if (!base || nullishOf(base) || definedOf(base) || base === 'undefined' || base === 'unit' || holdsNull(declaredType)) {
       fail(decl, `${reason} needs an array of defined elements (holes read as undefined)`);
     }
     const mayBeUndefined = node => {
@@ -179,19 +185,49 @@ export function createHoles(ctx) {
         || type.isUnion() && type.types.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)));
     };
     const storesUndefined = value => value && !ts.isOmittedExpression(value) && !ts.isSpreadElement(value) && mayBeUndefined(value);
-    if (ts.isArrayLiteralExpression(init) && init.elements.some(storesUndefined)) {
-      fail(init, `${reason}: storing undefined in an array that may have holes is unsupported (a hole and undefined would be told apart)`);
-    }
-    const type = arrayOf(optionalOf(base));
+    // An array that also stores `undefined` (its declared elements admit it) tells the two apart:
+    // `Some(None)` is a stored `undefined`, `None` a hole.
+    const undefinedToo = Boolean(definedOf(element)) && (ts.isArrayLiteralExpression(init) && init.elements.some(storesUndefined)
+      || storedUndefined(init) || uses.some(use => storesUndefinedAt(use, storesUndefined)));
+    const type = arrayOf(optionalOf(undefinedToo ? element : base));
     if (ctx.isShared(type)) fail(decl, `${reason}: an array with holes cannot share its kind with arrays of optional elements another reference holds`);
-    const mutated = checkUses(uses, { reason, base, storesUndefined, owner });
+    const mutated = checkUses(uses, { reason, base, storesUndefined: undefinedToo ? () => false : storesUndefined, owner, both: undefinedToo });
     // `element` is what the program reads: `T`, or `T | undefined` as TypeScript declared it.
-    return { type, element, base, mutated, reason, symbol };
+    return { type, element, base, mutated, reason, symbol, undefinedToo };
+  }
+
+  // Whether the use of an array writes `undefined` into it: `a[i] = v` or `a.push(v)`.
+  function storesUndefinedAt(use, storesUndefined) {
+    const parent = parentOf(use);
+    const site = outermost(use);
+    if (ts.isElementAccessExpression(parent) && outermost(parent.expression) === site) {
+      const above = outermost(parent).parent;
+      return ts.isBinaryExpression(above) && above.left === outermost(parent) && above.operatorToken.kind === K.EqualsToken && storesUndefined(above.right);
+    }
+    if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'push' && ts.isCallExpression(outermost(parent).parent)) {
+      return outermost(parent).parent.arguments.some(storesUndefined);
+    }
+    return false;
+  }
+
+  // Whether an initializer is an array that stores `undefined` alongside holes: the `map` of a
+  // local with holes whose callback may return `undefined`, or a call returning such an array.
+  function storedUndefined(init) {
+    if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === 'map') {
+      const receiver = stripParens(init.expression.expression);
+      const source = ts.isIdentifier(receiver) && canonicalDeclaration(receiver);
+      if (!source || !declared(source)) return false;
+      const result = checker.getTypeAtLocation(init);
+      const mapped = checker.isArrayType(result) && checker.getTypeArguments(result)[0];
+      return Boolean(mapped && (mapped.flags & ts.TypeFlags.Undefined || mapped.isUnion() && mapped.types.some(part => part.flags & ts.TypeFlags.Undefined)));
+    }
+    if (ts.isCallExpression(init)) return Boolean(holeyCall(init)?.undefinedToo);
+    return false;
   }
 
   // Checks the uses of a local or parameter that may hold holes; whether any changes it. A
   // parameter (`param`) only reads the array its caller lends.
-  function checkUses(uses, { reason, base, storesUndefined, owner, param = false }) {
+  function checkUses(uses, { reason, base, storesUndefined, owner, param = false, both = false }) {
     let mutated = false;
     for (const use of uses) {
       const parent = parentOf(use);
@@ -263,7 +299,7 @@ export function createHoles(ctx) {
       }
       // Passed to a function of the program that only reads it: its parameter holds the holes.
       if (ts.isCallExpression(parent) && parent.arguments.some(arg => outermost(arg) === site)) {
-        const problem = parameterProblem(parent, parent.arguments.findIndex(arg => outermost(arg) === site));
+        const problem = parameterProblem(parent, parent.arguments.findIndex(arg => outermost(arg) === site), both);
         if (!problem) continue;
         unsupported(`cannot be passed here: ${problem}`);
       }
@@ -318,7 +354,7 @@ export function createHoles(ctx) {
   }
 
   // Why the argument at `index` of `call` cannot hold holes, or undefined when its parameter can.
-  function parameterProblem(call, index) {
+  function parameterProblem(call, index, both = false) {
     const { fn, problem } = programFunction(call);
     if (problem) return problem;
     if (call.arguments.slice(0, index + 1).some(ts.isSpreadElement)) return 'a spread argument cannot hold holes';
@@ -329,7 +365,13 @@ export function createHoles(ctx) {
     }
     // Parameter types are fixed before bodies are lowered.
     if (prepared && !preparing && !given.has(parameter)) return 'an array whose holes are found only as its function is compiled (a map result over a shared array) cannot be passed to a function';
+    if (prepared && !preparing && both && !givenBoth.has(parameter)) return 'an array that stores both holes and undefined cannot be passed here';
     given.add(parameter);
+    // A parameter given an array that stores both holes and `undefined` holds both.
+    if (both && !givenBoth.has(parameter)) {
+      givenBoth.add(parameter);
+      parameters.delete(parameter);
+    }
     return undefined;
   }
 
@@ -347,8 +389,10 @@ export function createHoles(ctx) {
 
   // A parameter that a call gives an array with holes: it holds them too (read only).
   const parameters = new Map();
-  // The parameters some call gives an array with holes.
+  // The parameters some call gives an array with holes, and those given one that also stores
+  // `undefined`.
   const given = new Set();
+  const givenBoth = new Set();
   // Finds, once, every array of the program that may have holes: the locals, and the
   // parameters and results they reach (a parameter passed on reaches another).
   let prepared = false;
@@ -371,8 +415,8 @@ export function createHoles(ctx) {
         ts.forEachChild(node, scan);
       })(file);
     }
-    for (let size = -1; size !== given.size;) {
-      size = given.size;
+    for (let size = -1; size !== given.size + givenBoth.size;) {
+      size = given.size + givenBoth.size;
       for (const parameter of [...given]) parameterInfo(parameter);
     }
     preparing = false;
@@ -455,11 +499,11 @@ export function createHoles(ctx) {
     const fn = parameter.parent;
     if (!ts.isFunctionDeclaration(fn) || !fn.name || !fn.body || !ts.isIdentifier(parameter.name)) return undefined;
     const reason = 'a parameter given an array with holes';
-    const info = holderInfo(parameter, checker.getTypeAtLocation(parameter), reason);
+    const info = holderInfo(parameter, checker.getTypeAtLocation(parameter), reason, givenBoth.has(parameter));
     const symbol = checker.getSymbolAtLocation(parameter.name);
     info.symbol = symbol;
     parameters.set(parameter, info);
-    checkUses(usesOf(symbol, fn.body, parameter.name), { reason, base: info.base, storesUndefined: () => false, owner: fn, param: true });
+    checkUses(usesOf(symbol, fn.body, parameter.name), { reason, base: info.base, storesUndefined: () => false, owner: fn, param: true, both: info.undefinedToo });
     return info;
   }
 
@@ -476,7 +520,8 @@ export function createHoles(ctx) {
     })(fn.body ?? fn);
     if (!returns.some(value => holeyValue(value))) return undefined;
     const signature = checker.getSignatureFromDeclaration(fn);
-    const info = holderInfo(fn.name ?? fn, signature && checker.getReturnTypeOfSignature(signature), 'a function result');
+    const info = holderInfo(fn.name ?? fn, signature && checker.getReturnTypeOfSignature(signature), 'a function result',
+      returns.some(value => holeyValue(value, true)));
     results.set(fn, info);
     callsOf(fn).forEach(call => {
       let use = call;
@@ -492,7 +537,7 @@ export function createHoles(ctx) {
         fail(call, `the result of ${fn.name.text} may have holes and cannot be returned here: ${problem}`);
       }
       if (ts.isCallExpression(parent) && parent.arguments.includes(use)) {
-        const problem = parameterProblem(parent, parent.arguments.indexOf(use));
+        const problem = parameterProblem(parent, parent.arguments.indexOf(use), info.undefinedToo);
         if (!problem) return;
         fail(call, `the result of ${fn.name.text} may have holes and cannot be passed here: ${problem}`);
       }
@@ -503,15 +548,16 @@ export function createHoles(ctx) {
   }
 
   // The representation of an array with holes of TypeScript type `type`.
-  function holderInfo(node, type, reason) {
+  function holderInfo(node, type, reason, both = false) {
     const element = type && checker.isArrayType(type) && elementOf(ctx.unshared(ctx.valueType(type)));
     const base = definedOf(element) ?? element;
-    if (!base || base === 'dyn' || nullishOf(base) || definedOf(base) || base === 'undefined' || base === 'unit') {
+    if (!base || base === 'dyn' || nullishOf(base) || definedOf(base) || base === 'undefined' || base === 'unit' || holdsNull(type)) {
       fail(node, `${reason} may hold holes, which needs an array of defined elements (holes read as undefined)`);
     }
-    const holder = arrayOf(optionalOf(base));
+    const undefinedToo = both && Boolean(definedOf(element));
+    const holder = arrayOf(optionalOf(undefinedToo ? element : base));
     if (ctx.isShared(holder)) fail(node, `${reason} may hold holes: an array with holes cannot share its kind with arrays of optional elements another reference holds`);
-    return { type: holder, element, base, mutated: false, reason };
+    return { type: holder, element, base, mutated: false, reason, undefinedToo };
   }
 
   // The statement a returned value (`return c ? x : y`) belongs to.
@@ -522,16 +568,18 @@ export function createHoles(ctx) {
 
   // Whether an expression is an array that may have holes: a local or parameter that holds
   // them, or a call of a function that returns them (either arm of a conditional).
-  function holeyValue(node) {
+  // (With `both`, whether it is one that also stores `undefined`.)
+  function holeyValue(node, both = false) {
     node = stripParens(ctx.stripAssertions(node));
-    if (ts.isConditionalExpression(node)) return holeyValue(node.whenTrue) || holeyValue(node.whenFalse);
+    if (ts.isConditionalExpression(node)) return holeyValue(node.whenTrue, both) || holeyValue(node.whenFalse, both);
+    const holds = info => Boolean(info && (!both || info.undefinedToo));
     if (ts.isIdentifier(node)) {
       const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
-      if (declaration && ts.isVariableDeclaration(declaration)) return Boolean(declared(declaration));
-      if (declaration && ts.isParameter(declaration)) return Boolean(parameterInfo(declaration));
+      if (declaration && ts.isVariableDeclaration(declaration)) return holds(declared(declaration));
+      if (declaration && ts.isParameter(declaration)) return holds(parameterInfo(declaration));
       return false;
     }
-    return ts.isCallExpression(node) && Boolean(holeyCall(node));
+    return ts.isCallExpression(node) && holds(holeyCall(node));
   }
 
   // What a call of a function returning an array with holes returns, or undefined.
@@ -607,27 +655,34 @@ export function createHoles(ctx) {
     return declaration && ts.isVariableDeclaration(declaration) ? declaration : undefined;
   }
 
-  // The undefined value of an optional element: a hole.
-  const hole = (element, node) => ctx.coerce({ type: 'undefined', ir: null }, optionalOf(element), node);
+  // Whether an array with holes also stores `undefined` (`Vec<Option<Option<T>>>`), and the
+  // defined element type of one.
+  const undefinedToo = type => Boolean(definedOf(definedOf(elementOf(type))));
+  const baseOf = type => undefinedToo(type) ? definedOf(definedOf(elementOf(type))) : definedOf(elementOf(type));
+
+  // The undefined value of an optional element: a hole (`element` is what a slot holds).
+  const hole = element => ({ kind: 'undefined', type: optionalOf(element) });
   // Whether a number is an array index (an integer in 0 .. 2^32 - 2; -0 counts as 0).
   const isIndex = index => binary('&&', binary('===', binary('>>>', index, num(0)), index), binary('!==', index, num(4294967295)));
 
   // `const a = <init>` of a holey local.
   function declaration(decl, locals, mutableLet) {
     const info = declared(decl);
-    const { type, base: element } = info;
+    const { type } = info;
+    // What a slot that is not a hole holds: `T`, or `T | undefined` when the array stores both.
+    const element = definedOf(elementOf(type));
     const init = stripParens(ctx.stripAssertions(decl.initializer));
     let value;
     if (ts.isArrayLiteralExpression(init)) {
       const items = init.elements.map(item => {
-        if (ts.isOmittedExpression(item)) return hole(element, item);
+        if (ts.isOmittedExpression(item)) return hole(element);
         if (ts.isSpreadElement(item)) fail(item, 'an array literal with holes cannot also spread values');
         return ctx.coerce(ctx.owned(ctx.expression(item, locals), item), optionalOf(element), item);
       });
       value = { kind: 'arrayliteral', type, items };
     } else if (isArrayConstructor(init)) {
       const length = ctx.coerce(ctx.expression(init.arguments[0], locals), 'f64', init.arguments[0]);
-      value = { kind: 'arrayfill', type, length, value: hole(element, init) };
+      value = { kind: 'arrayfill', type, length, value: hole(element) };
     } else {
       const made = ctx.expression(decl.initializer, locals);
       value = made.type === type ? made.ir : ctx.coerce(ctx.owned(made, decl.initializer), type, decl.initializer);
@@ -650,21 +705,22 @@ export function createHoles(ctx) {
     let value;
     if (op === '=') value = ctx.coerce(ctx.owned(ctx.expression(right, locals), right), optionalOf(element), right);
     else {
-      if (element !== 'f64') fail(left, 'compound assignment of an element of an array that may have holes needs numbers');
+      if (element !== 'f64' && element !== 'optionalnumber') fail(left, 'compound assignment of an element of an array that may have holes needs numbers');
       const old = fresh('old');
+      const at = { kind: 'arrayat', input: variable(local.name), index: variable(i) };
       before.push({ kind: 'let', name: old, type: 'optionalnumber', mutable: false,
-        value: { kind: 'arrayat', input: variable(local.name), index: variable(i) } });
+        value: element === 'f64' ? at : { kind: 'nullish', op: 'flatten', value: at } });
       const amount = right ? ctx.coerce(ctx.expression(right, locals), 'f64', right) : num(1);
       const read = { kind: 'conditional', test: { kind: 'isundefined', value: variable(old), negate: false },
         yes: { kind: 'nonfinite', value: 'nan' }, no: { kind: 'unwrap', value: variable(old) } };
-      value = ctx.coerce({ type: 'f64', ir: combine(op, read, amount) }, 'optionalnumber', left);
+      value = ctx.coerce({ type: 'f64', ir: combine(op, read, amount) }, optionalOf(element), left);
     }
     return [
       ...before,
       { kind: 'let', name: v, type: optionalOf(element), mutable: false, value },
       { kind: 'if', test: isIndex(variable(i)), yes: [
         { kind: 'while', test: binary('<', { kind: 'arraylength', input: variable(local.name) }, variable(i)),
-          body: [{ kind: 'push', name: local.name, value: hole(element, left) }] }] },
+          body: [{ kind: 'push', name: local.name, value: hole(element) }] }] },
       // An index that is not an array index would set a property: the write panics.
       { kind: 'arrayset', name: local.name, index: variable(i), op: '=', value: variable(v) },
     ];
@@ -694,7 +750,7 @@ export function createHoles(ctx) {
       return [
         { kind: 'let', name: i, type: 'f64', mutable: false, value: index.ir },
         { kind: 'if', test: binary('&&', isIndex(variable(i)), binary('<', variable(i), length)),
-          yes: [{ kind: 'arrayset', name: local.name, index: variable(i), op: '=', value: hole(element, node) }] },
+          yes: [{ kind: 'arrayset', name: local.name, index: variable(i), op: '=', value: hole(element) }] },
       ];
     }
     // `a.length op= v` reads the length before evaluating `v`.
@@ -709,7 +765,7 @@ export function createHoles(ctx) {
       { kind: 'if', test: binary('!==', binary('>>>', variable(n), num(0)), variable(n)),
         yes: [{ kind: 'throw', value: { kind: 'newerror', name: 'RangeError', message: text('Invalid array length') } }] },
       { kind: 'while', test: binary('>', length, variable(n)), body: [{ kind: 'expr', value: { kind: 'arraypop', name: local.name } }] },
-      { kind: 'while', test: binary('<', length, variable(n)), body: [{ kind: 'push', name: local.name, value: hole(element, node) }] },
+      { kind: 'while', test: binary('<', length, variable(n)), body: [{ kind: 'push', name: local.name, value: hole(element) }] },
     ];
   }
 
@@ -734,10 +790,11 @@ export function createHoles(ctx) {
 
   // The callback of a method that skips holes, over the optional elements: a hole returns
   // `skip` at once, an element binds the callback's element name to its value.
-  function skipping(callback, element, skip) {
+  function skipping(callback, element, skip, type) {
     const slot = fresh('slot');
     const body = [{ kind: 'if', test: { kind: 'isundefined', value: variable(slot), negate: false }, yes: [{ kind: 'return', value: skip }] }];
-    const read = definedOf(element) ? variable(slot) : { kind: 'unwrap', value: variable(slot) };
+    // A slot of an array of `T | undefined` elements without stored `undefined` is the element.
+    const read = elementOf(type) === element ? variable(slot) : { kind: 'unwrap', value: variable(slot) };
     if (callback.element && mentions(callback.body, callback.element)) {
       body.push({ kind: 'let', name: callback.element, type: element, mutable: false, value: read });
     }
@@ -752,50 +809,61 @@ export function createHoles(ctx) {
     const element = local.holes;
     if (op === 'map') {
       const mapped = elementOf(callType);
-      if (!mapped || definedOf(mapped) || nullishOf(mapped)) fail(node, 'map of an array with holes needs a result whose elements cannot be undefined or null');
+      if (!mapped || nullishOf(mapped) || definedOf(definedOf(mapped))) fail(node, 'map of an array with holes needs a result whose elements cannot be null');
       const result = optionalOf(mapped);
-      const callback = skipping(lower(element, result), element, hole(mapped, node));
+      const callback = skipping(lower(element, result), element, hole(mapped), local.type);
       return { type: arrayOf(result), ir: { kind: 'arraycallback', op: 'map', input: input.ir, callback } };
     }
     if (op === 'foreach') {
-      const callback = skipping(lower(element, 'optionalnumber'), element, { kind: 'undefined', type: 'optionalnumber' });
+      const callback = skipping(lower(element, 'optionalnumber'), element, { kind: 'undefined', type: 'optionalnumber' }, local.type);
       return { type: 'void', ir: { kind: 'foreach', input: input.ir, callback } };
     }
     const callback = lower(element, resultType);
     if (op === 'filter') {
-      const kept = { kind: 'arraycallback', op: 'filter', input: input.ir, callback: skipping(callback, element, { kind: 'literal', type: 'bool', value: 'false' }) };
-      if (definedOf(element)) return { type: input.type, ir: kept };
+      const kept = { kind: 'arraycallback', op: 'filter', input: input.ir, callback: skipping(callback, element, { kind: 'literal', type: 'bool', value: 'false' }, local.type) };
+      if (elementOf(local.type) === element) return { type: input.type, ir: kept };
       const item = fresh('kept');
       return { type: arrayOf(element), ir: { kind: 'arraycallback', op: 'map', input: kept,
         callback: { element: item, type: element, body: [{ kind: 'return', value: { kind: 'unwrap', value: variable(item) } }] } } };
     }
     if (op === 'some' || op === 'every') {
       const skip = { kind: 'literal', type: 'bool', value: op === 'every' ? 'true' : 'false' };
-      return { type: 'bool', ir: { kind: 'arraycallback', op, input: input.ir, callback: skipping(callback, element, skip) } };
+      return { type: 'bool', ir: { kind: 'arraycallback', op, input: input.ir, callback: skipping(callback, element, skip, local.type) } };
     }
     if (op === 'flatmap') {
       const skip = { kind: 'arrayliteral', type: resultType, items: [] };
-      return { type: resultType, ir: { kind: 'arraycallback', op, input: input.ir, callback: skipping(callback, element, skip) } };
+      return { type: resultType, ir: { kind: 'arraycallback', op, input: input.ir, callback: skipping(callback, element, skip, local.type) } };
     }
     // reduce and reduceRight: a hole leaves the accumulator as it is.
     const skip = variable(callback.accumulator);
-    return { type: resultType, ir: { kind: 'arraycallback', op, input: input.ir, callback: skipping(callback, element, skip), initial: initial() } };
+    return { type: resultType, ir: { kind: 'arraycallback', op, input: input.ir, callback: skipping(callback, element, skip, local.type), initial: initial() } };
   }
 
   // `a.indexOf(x, from?)`, `a.lastIndexOf(x, from?)` and `a.includes(x, from?)` of a holey
   // local: holes are skipped (`includes` reads them as undefined, which a defined argument never
   // equals). `start` is the IR of `from` as a number (an explicit `undefined` already 0).
   function search(name, input, needle, start) {
-    const element = definedOf(elementOf(input.type));
+    const element = baseOf(input.type);
     if (!['f64', 'text', 'bool'].includes(element)) return 'unsupported';
+    const both = undefinedToo(input.type);
     const slot = fresh('slot');
     const wanted = fresh('needle');
-    const item = { kind: 'unwrap', value: variable(slot) };
-    let same = binary('===', item, variable(wanted));
-    if (name === 'includes' && element === 'f64') {
-      same = binary('||', same, binary('&&', binary('!==', item, item), binary('!==', variable(wanted), variable(wanted))));
+    const value = { kind: 'unwrap', value: variable(slot) };
+    const item = both ? { kind: 'unwrap', value } : value;
+    const isHole = { kind: 'isundefined', value: variable(slot), negate: false };
+    // A stored `undefined` (only an array that stores both has one).
+    const isUndefined = both && binary('&&', { ...isHole, negate: true }, { kind: 'isundefined', value, negate: false });
+    let test;
+    if (needle.type === 'undefined') {
+      // `includes` reads a hole as undefined; `indexOf` and `lastIndexOf` skip holes.
+      test = name === 'includes' ? (both ? binary('||', isHole, isUndefined) : isHole) : both ? isUndefined : { kind: 'literal', type: 'bool', value: 'false' };
+    } else {
+      let same = binary('===', item, variable(wanted));
+      if (name === 'includes' && element === 'f64') {
+        same = binary('||', same, binary('&&', binary('!==', item, item), binary('!==', variable(wanted), variable(wanted))));
+      }
+      test = binary('&&', { ...isHole, negate: true }, both ? binary('&&', { kind: 'isundefined', value, negate: true }, same) : same);
     }
-    let test = binary('&&', { kind: 'isundefined', value: variable(slot), negate: true }, same);
     const op = name === 'includes' ? 'some' : name === 'indexOf' ? 'findindex' : 'findlastindex';
     const callback = { element: slot, type: 'bool', body: [] };
     let found = { kind: 'arraycallback', op, input: input.ir, callback };
@@ -819,72 +887,91 @@ export function createHoles(ctx) {
       found = { kind: 'bind', name: raw, value: start, then: found };
     }
     callback.body.push({ kind: 'return', value: test });
+    if (needle.type === 'undefined') return { type: name === 'includes' ? 'bool' : 'f64', ir: found };
     return { type: name === 'includes' ? 'bool' : 'f64', ir: { kind: 'bind', name: wanted, value: needle.ir, then: found } };
   }
 
-  // `a.sort(compare?)` of a holey local, as a statement: the elements are sorted and written
-  // back first, the holes after them (a comparator is never called with a hole). `lower(type)`
-  // lowers the comparator for elements of a type.
-  function sort(local, lower, node) {
-    const base = definedOf(elementOf(local.type));
+  // The parts of `a.sort(compare?)` of a holey local: the defined elements (`values`), sorted
+  // (`sorted`, read from `values`), then the stored `undefined` elements (`undefs`, counted from
+  // the array before the sort, only when the array stores both) and then the holes. A
+  // comparator is never called with either. `lower(type)` lowers the comparator for elements of
+  // a type.
+  function sortParts(local, lower, node) {
+    const base = baseOf(local.type);
+    const both = undefinedToo(local.type);
     // A comparator reads the elements as declared: `T | undefined` sorts the defined optional
     // elements themselves, `T` their values.
     const declaredOptional = Boolean(lower && definedOf(local.holes));
-    const values = fresh('values');
-    const count = fresh('count');
+    const optionalBase = optionalOf(base);
     const kept = fresh('kept');
+    const present = value => ({ kind: 'isundefined', value, negate: true });
+    const unwrap = value => ({ kind: 'unwrap', value });
     let dense = { kind: 'arraycallback', op: 'filter', input: variable(local.name),
-      callback: { element: kept, type: 'bool', body: [{ kind: 'return', value: { kind: 'isundefined', value: variable(kept), negate: true } }] } };
-    if (!declaredOptional) {
+      callback: { element: kept, type: 'bool', body: [{ kind: 'return',
+        value: both ? binary('&&', present(variable(kept)), present(unwrap(variable(kept)))) : present(variable(kept)) }] } };
+    if (both || !declaredOptional) {
       const item = fresh('item');
+      const read = both && !declaredOptional ? unwrap(unwrap(variable(item))) : unwrap(variable(item));
       dense = { kind: 'arraycallback', op: 'map', input: dense,
-        callback: { element: item, type: base, body: [{ kind: 'return', value: { kind: 'unwrap', value: variable(item) } }] } };
+        callback: { element: item, type: declaredOptional ? optionalBase : base, body: [{ kind: 'return', value: read }] } };
     }
+    const values = fresh('values');
     let sorted = { kind: 'arraysort', input: { kind: 'move', name: values } };
     if (lower) sorted.callback = lower(local.holes);
+    const sortedType = declaredOptional ? optionalBase : base;
     if (declaredOptional) sorted.defined = true;
-    else {
+    if (sortedType !== elementOf(local.type)) {
       const back = fresh('back');
       sorted = { kind: 'arraycallback', op: 'map', input: sorted,
-        callback: { element: back, type: optionalOf(base), body: [{ kind: 'return', value: ctx.coerce({ type: base, ir: variable(back) }, optionalOf(base), node) }] } };
+        callback: { element: back, type: elementOf(local.type), body: [{ kind: 'return', value: ctx.coerce({ type: sortedType, ir: variable(back) }, elementOf(local.type), node) }] } };
     }
-    return [
-      { kind: 'let', name: count, type: 'f64', mutable: false, value: { kind: 'arraylength', input: variable(local.name) } },
-      { kind: 'let', name: values, type: declaredOptional ? local.type : arrayOf(base), mutable: false, value: dense },
-      { kind: 'assign', name: local.name, op: '=', value: sorted },
-      { kind: 'while', test: binary('<', { kind: 'arraylength', input: variable(local.name) }, variable(count)),
-        body: [{ kind: 'push', name: local.name, value: hole(base, node) }] },
-    ];
+    const slot = fresh('slot');
+    const undefs = both && { kind: 'arraylength', input: { kind: 'arraycallback', op: 'filter', input: variable(local.name),
+      callback: { element: slot, type: 'bool', body: [{ kind: 'return',
+        value: binary('&&', present(variable(slot)), { kind: 'isundefined', value: unwrap(variable(slot)), negate: false }) }] } } };
+    const stored = { kind: 'some', value: { kind: 'undefined', type: optionalBase } };
+    return { values, valuesType: arrayOf(sortedType), dense, sorted, undefs, stored, slot: definedOf(elementOf(local.type)) };
   }
 
-  // `a.sort(compare?)` of a holey local used as a value: the sorted elements, then the holes,
-  // assigned to the local; the value is a copy of the array, which its reader only reads.
-  function sortValue(local, lower, node) {
-    const base = definedOf(elementOf(local.type));
-    const declaredOptional = Boolean(lower && definedOf(local.holes));
-    const values = fresh('values');
+  // `a.sort(compare?)` of a holey local, as a statement: the elements are sorted and written
+  // back first, the stored `undefined` elements and the holes after them.
+  function sort(local, lower, node) {
+    const { values, valuesType, dense, sorted, undefs, stored, slot } = sortParts(local, lower, node);
     const count = fresh('count');
-    const kept = fresh('kept');
-    let dense = { kind: 'arraycallback', op: 'filter', input: variable(local.name),
-      callback: { element: kept, type: 'bool', body: [{ kind: 'return', value: { kind: 'isundefined', value: variable(kept), negate: true } }] } };
-    if (!declaredOptional) {
-      const item = fresh('item');
-      dense = { kind: 'arraycallback', op: 'map', input: dense,
-        callback: { element: item, type: base, body: [{ kind: 'return', value: { kind: 'unwrap', value: variable(item) } }] } };
+    const length = { kind: 'arraylength', input: variable(local.name) };
+    const statements = [
+      { kind: 'let', name: count, type: 'f64', mutable: false, value: length },
+    ];
+    const missing = fresh('undefs');
+    if (undefs) statements.push({ kind: 'let', name: missing, type: 'f64', mutable: false, value: undefs });
+    statements.push({ kind: 'let', name: values, type: valuesType, mutable: false, value: dense },
+      { kind: 'assign', name: local.name, op: '=', value: sorted });
+    if (undefs) {
+      const upto = fresh('upto');
+      statements.push({ kind: 'let', name: upto, type: 'f64', mutable: false, value: binary('+', length, variable(missing)) },
+        { kind: 'while', test: binary('<', length, variable(upto)), body: [{ kind: 'push', name: local.name, value: stored }] });
     }
-    let sorted = { kind: 'arraysort', input: { kind: 'move', name: values } };
-    if (lower) sorted.callback = lower(local.holes);
-    if (declaredOptional) sorted.defined = true;
-    else {
-      const back = fresh('back');
-      sorted = { kind: 'arraycallback', op: 'map', input: sorted,
-        callback: { element: back, type: optionalOf(base), body: [{ kind: 'return', value: ctx.coerce({ type: base, ir: variable(back) }, optionalOf(base), node) }] } };
-    }
-    const padding = { kind: 'arrayfill', type: local.type, length: variable(count), value: hole(base, node) };
-    return { kind: 'bind', name: count, value: { kind: 'arraylength', input: variable(local.name) },
-      then: { kind: 'bind', name: values, value: dense,
-        then: { kind: 'bind', name: count, value: binary('-', variable(count), { kind: 'arraylength', input: variable(values) }),
-          then: { kind: 'assignvalue', name: local.name, value: { kind: 'arrayconcat', type: local.type, parts: [sorted, padding] } } } } };
+    statements.push({ kind: 'while', test: binary('<', length, variable(count)), body: [{ kind: 'push', name: local.name, value: hole(slot) }] });
+    return statements;
+  }
+
+  // `a.sort(compare?)` of a holey local used as a value: the sorted elements, then the stored
+  // `undefined` elements and the holes, assigned to the local; the value is a copy of the array,
+  // which its reader only reads.
+  function sortValue(local, lower, node) {
+    const { values, dense, sorted, undefs, stored, slot } = sortParts(local, lower, node);
+    const count = fresh('count');
+    const missing = fresh('undefs');
+    const parts = [sorted];
+    if (undefs) parts.push({ kind: 'arrayfill', type: local.type, length: variable(missing), value: stored });
+    parts.push({ kind: 'arrayfill', type: local.type, length: variable(count), value: hole(slot) });
+    let holesLeft = binary('-', variable(count), { kind: 'arraylength', input: variable(values) });
+    if (undefs) holesLeft = binary('-', holesLeft, variable(missing));
+    let made = { kind: 'bind', name: values, value: dense,
+      then: { kind: 'bind', name: count, value: holesLeft,
+        then: { kind: 'assignvalue', name: local.name, value: { kind: 'arrayconcat', type: local.type, parts } } } };
+    if (undefs) made = { kind: 'bind', name: missing, value: undefs, then: made };
+    return { kind: 'bind', name: count, value: { kind: 'arraylength', input: variable(local.name) }, then: made };
   }
 
   // `a.reverse()` of a holey local: the holes reverse with the elements.
@@ -894,6 +981,32 @@ export function createHoles(ctx) {
       : { kind: 'assignvalue', name: local.name, value: reversed };
   }
 
+  // A read of an array that stores holes and `undefined` where the two read the same (the
+  // methods below, `for...of`, spreads, `Array.from`, `JSON.stringify`): an array of `T |
+  // undefined` (a copy). Other uses keep the array (`value`) as it is.
+  const FLAT_READS = new Set(['join', 'slice', 'keys', 'entries', 'values', 'find', 'findIndex', 'findLast', 'findLastIndex']);
+  function flatRead(node, value) {
+    if (!undefinedToo(value.type)) return value;
+    const parent = parentOf(node);
+    const site = outermost(node);
+    let flat = false;
+    if (ts.isPropertyAccessExpression(parent) && outermost(parent.expression) === site && FLAT_READS.has(parent.name.text)) {
+      const call = outermost(parent).parent;
+      const callback = ts.isCallExpression(call) && call.arguments[0] && stripParens(call.arguments[0]);
+      if (parent.name.text.startsWith('find') && callback && ts.isFunctionLike(callback) && callback.parameters.length > 2) {
+        fail(callback.parameters[2], `${parent.name.text} of an array that stores both holes and undefined cannot take the array as an argument`);
+      }
+      flat = true;
+    } else if (ts.isForOfStatement(parent) && outermost(parent.expression) === site || ts.isSpreadElement(parent)) flat = true;
+    else if (ts.isCallExpression(parent) && (builtinCall(parent, 'Array', 'from') || builtinCall(parent, 'JSON', 'stringify'))
+      && parent.arguments[0] && outermost(parent.arguments[0]) === site) flat = true;
+    if (!flat) return value;
+    const item = fresh('item');
+    const slot = definedOf(elementOf(value.type));
+    return { type: arrayOf(slot), ir: { kind: 'arraycallback', op: 'map', input: value.ir,
+      callback: { element: item, type: slot, body: [{ kind: 'return', value: { kind: 'nullish', op: 'flatten', value: variable(item) } }] } } };
+  }
+
   // Whether `items.map(callback)` initializes a local that holds the holes a live map leaves.
   function liveMap(call) {
     let decl = call.parent;
@@ -901,5 +1014,5 @@ export function createHoles(ctx) {
     return Boolean(decl && ts.isVariableDeclaration(decl) && decided.get(decl)?.reason === LIVE_MAP);
   }
 
-  return { liveMap, declared, declaration, write, update, has, callbackMethod, search, sort, holeyInput, parameterType, parameterHoles, resultType, holeyValue, sortValue, reverse };
+  return { liveMap, declared, declaration, write, update, has, callbackMethod, search, sort, holeyInput, parameterType, parameterHoles, resultType, holeyValue, sortValue, reverse, undefinedToo, baseOf, prepare, flatRead };
 }
