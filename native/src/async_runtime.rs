@@ -44,6 +44,26 @@ pub mod __tsr_async {
 
     // @object-cycles
 
+    // @suspended-frames
+    /// What the cycle collector traces through a pending promise's reactions, and through an
+    /// async function waiting in one: nothing unless the program has objects on reference
+    /// cycles, which replaces these with the definitions in `promise_cycles.rs`.
+    type Frames = ::core::marker::PhantomData<()>;
+    type TaskFrame = ::core::marker::PhantomData<()>;
+
+    fn task_frames(_: &Waker) -> Frames {
+        ::core::marker::PhantomData
+    }
+
+    fn add_frames(_: &mut Frames, _: Frames) {}
+
+    /// Marks a suspended computation (an async function, an async generator) as polled with
+    /// `waker` until `leave_waiting`.
+    pub fn enter_waiting<W: ?Sized>(_: &Arc<W>, _: &Waker) {}
+
+    pub fn leave_waiting() {}
+    // @suspended-frames-end
+
     /// A rejected promise, checked for a handler once the microtask queue is empty.
     trait Tracked: Send + Sync {
         fn unhandled(&self) -> Option<Error>;
@@ -496,6 +516,8 @@ pub mod __tsr_async {
         /// Passes the handles a fulfilled value holds to the cycle collector (set when a traced
         /// value holding the promise is traced; see `Promise::trace`).
         hook: Hook<T>,
+        /// What the pending reactions hold that the cycle collector traces.
+        frames: Frames,
     }
 
     /// How a promise's value is traced: nothing unless the program has objects on reference
@@ -565,6 +587,7 @@ pub mod __tsr_async {
                     then_init: None,
                     observers: Vec::new(),
                     hook: Default::default(),
+                    frames: Default::default(),
                 }),
                 buffered: AtomicBool::new(false),
                 mark: ::core::sync::atomic::AtomicU32::new(0),
@@ -697,6 +720,8 @@ pub mod __tsr_async {
                     ::core::unreachable!("a promise settles once");
                 };
                 let observers = ::core::mem::take(&mut inner.observers);
+                // The reactions leave for their jobs, with what they hold.
+                inner.frames = Default::default();
                 (reactions, observers, outcome.is_err() && !inner.handled)
             };
             if track {
@@ -798,6 +823,12 @@ pub mod __tsr_async {
 
         /// PerformPromiseThen with a native reaction: runs in a job once the promise settles.
         pub fn subscribe(&self, reaction: Box<dyn FnOnce(Result<T, Error>) + Send>) {
+            self.subscribe_with(reaction, Frames::default());
+        }
+
+        /// `subscribe` with what the reaction holds that the cycle collector traces while it
+        /// waits (see `Frames`).
+        fn subscribe_with(&self, reaction: Reaction<T>, frames: Frames) {
             let mut inner = lock(&self.0);
             inner.handled = true;
             // finally and the combinators perform PromiseResolve just before
@@ -811,6 +842,7 @@ pub mod __tsr_async {
             let ready = match &mut inner.state {
                 State::Pending(reactions) => {
                     reactions.push(reaction);
+                    add_frames(&mut inner.frames, frames);
                     return;
                 }
                 State::Fulfilled(value) => Ok(value.clone()),
@@ -1531,9 +1563,21 @@ pub mod __tsr_async {
         }
     }
 
-    /// An async function's body, polled from the reaction job that resumes it.
+    /// An async function's body, polled from the reaction job that resumes it. While it
+    /// waits, the cycle collector reaches it through the reaction of the promise it awaits
+    /// (see `promise_cycles.rs`).
     struct Task {
-        future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        state: Mutex<TaskState>,
+        /// Whether the task is in a candidate buffer.
+        buffered: AtomicBool,
+        /// Its number plus one in the running collection, 0 outside one.
+        mark: ::core::sync::atomic::AtomicU32,
+    }
+
+    struct TaskState {
+        future: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+        /// What the body holds that the cycle collector traces.
+        frame: TaskFrame,
     }
 
     impl Wake for Task {
@@ -1545,23 +1589,40 @@ pub mod __tsr_async {
     impl Task {
         fn resume(task: &Arc<Self>) {
             let waker = Waker::from(Arc::clone(task));
-            let mut slot = task
-                .future
-                .try_lock()
-                .expect("an async function resumes only while it waits");
-            if let Some(future) = slot.as_mut()
-                && future
+            // An async function resumes only while it waits, but a collection of another
+            // thread may hold its state for a moment.
+            let mut slot = lock(&task.state);
+            enter_waiting(task, &waker);
+            let ready = slot.future.as_mut().is_some_and(|future| {
+                future
                     .as_mut()
                     .poll(&mut Context::from_waker(&waker))
                     .is_ready()
-            {
-                *slot = None;
+            });
+            leave_waiting();
+            if ready {
+                let done = TaskState {
+                    future: None,
+                    frame: Default::default(),
+                };
+                let finished = ::core::mem::replace(&mut *slot, done);
+                drop(slot);
+                drop(finished);
             }
         }
 
         fn start(future: impl Future<Output = ()> + Send + 'static) {
+            Self::start_with(future, Default::default());
+        }
+
+        fn start_with(future: impl Future<Output = ()> + Send + 'static, frame: TaskFrame) {
             let task = Arc::new(Self {
-                future: Mutex::new(Some(Box::pin(future))),
+                state: Mutex::new(TaskState {
+                    future: Some(Box::pin(future)),
+                    frame,
+                }),
+                buffered: AtomicBool::new(false),
+                mark: ::core::sync::atomic::AtomicU32::new(0),
             });
             Self::resume(&task);
         }
@@ -1615,10 +1676,14 @@ pub mod __tsr_async {
             if let Some(promise) = self.promise.take() {
                 let waker = context.waker().clone();
                 let outcome = Arc::clone(&self.outcome);
-                promise.subscribe(Box::new(move |settled| {
-                    *lock(&outcome) = Some(settled);
-                    waker.wake();
-                }));
+                let frames = task_frames(&waker);
+                promise.subscribe_with(
+                    Box::new(move |settled| {
+                        *lock(&outcome) = Some(settled);
+                        waker.wake();
+                    }),
+                    frames,
+                );
                 return Poll::Pending;
             }
             match lock(&self.outcome).take() {

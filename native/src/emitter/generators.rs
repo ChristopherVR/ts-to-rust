@@ -71,7 +71,9 @@ impl Emitter<'_> {
                 bind,
             } => {
                 let (_, returns, _, is_async) = any_parts(*ty)?;
-                let (mut prelude, mut inner, opening) = self.captures(body, scope, *owns, true)?;
+                // A generator object traces its frame while its body is suspended.
+                let (mut prelude, mut inner, opening, framed) =
+                    self.framed_captures(body, scope, *owns, true, true)?;
                 if let Some(bound) = bind {
                     let value = self
                         .owned_value(&bound.value, scope)?
@@ -92,7 +94,13 @@ impl Emitter<'_> {
                 let text = self.body_text(body, &mut inner, returns, is_async, &opening);
                 self.generators.bodies.borrow_mut().pop();
                 let text = text?;
-                let made = format!("<{ty}>::new(move |{CO}| async move {{\n{text}}})");
+                let made = if framed {
+                    format!(
+                        "<{ty}>::new_traced(__tsr_frame.share(), move |{CO}| async move {{\n{text}}})"
+                    )
+                } else {
+                    format!("<{ty}>::new(move |{CO}| async move {{\n{text}}})")
+                };
                 let rust = if prelude.is_empty() {
                     made
                 } else {

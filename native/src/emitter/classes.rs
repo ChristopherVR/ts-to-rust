@@ -37,6 +37,8 @@ struct Place {
 pub(super) struct Environments {
     /// The hierarchies on a cycle through function values (with `FUNCTIONS`), if any.
     group: std::cell::RefCell<Option<HashSet<String>>>,
+    /// The hierarchies on a cycle through suspended computations (with `SUSPENDED`), if any.
+    suspended: std::cell::RefCell<Option<HashSet<String>>>,
     /// The environment types: their definitions, and how many there are.
     text: std::cell::RefCell<String>,
     count: std::cell::Cell<usize>,
@@ -45,6 +47,11 @@ pub(super) struct Environments {
 /// The node standing for every function value in the reachability between hierarchies: a
 /// closure can capture any object.
 const FUNCTIONS: &str = "<functions>";
+
+/// The node standing for every promise and generator object: a pending promise's reactions, an
+/// async function waiting in one and a suspended generator's body can hold (through the frame of
+/// the values they captured) any object.
+const SUSPENDED: &str = "<suspended>";
 
 impl<'m> Emitter<'m> {
     /// Validates the class table: unique names, known bases without cycles, field types, and
@@ -238,6 +245,7 @@ impl<'m> Emitter<'m> {
             }
         }
         let cycles = self.cycle_groups(&roots);
+        *self.environments.suspended.borrow_mut() = cycles.get(SUSPENDED).cloned();
         let group = cycles.get(FUNCTIONS).cloned();
         let mut traced = crate::types::Traced::default();
         if let Some(group) = &group {
@@ -405,9 +413,12 @@ impl<'m> Emitter<'m> {
         // A function value can hold (through its environment) any object, and function values
         // (which lead back to it only through objects).
         let every: HashSet<String> = roots.iter().map(|root| (*root).to_owned()).collect();
-        direct.insert(FUNCTIONS, every);
+        direct.insert(FUNCTIONS, every.clone());
+        // So can a promise or a generator (through what its suspended computations captured).
+        direct.insert(SUSPENDED, every);
         let mut roots = roots.to_vec();
         roots.push(FUNCTIONS);
+        roots.push(SUSPENDED);
         let roots = roots.as_slice();
         let closure = |from: &str| {
             let mut seen: HashSet<String> = HashSet::new();
@@ -451,11 +462,12 @@ impl<'m> Emitter<'m> {
             out.insert(root);
         } else if ty.func_signature().is_some() {
             out.insert(FUNCTIONS.to_owned());
-        } else if let Some(inner) = ty
-            .cell_value()
-            .or_else(|| ty.promised())
-            .or_else(|| ty.resolved_by())
-        {
+        } else if let Some(inner) = ty.promised().or_else(|| ty.resolved_by()) {
+            out.insert(SUSPENDED.to_owned());
+            self.handle_roots(inner, out, records);
+        } else if ty.generator_parts().is_some() {
+            out.insert(SUSPENDED.to_owned());
+        } else if let Some(inner) = ty.cell_value() {
             self.handle_roots(inner, out, records);
         } else if let Some(members) = ty.union_members() {
             for member in members {
@@ -514,14 +526,25 @@ impl<'m> Emitter<'m> {
         }
         if let Some(inner) = ty.promised().or_else(|| ty.resolved_by()) {
             // A promise is a node of the collection, which traces its fulfilled value with this
-            // function (see `promise_cycles.rs`).
-            let body = self.trace_value(inner, &binding, group, records, depth + 1)?;
+            // function (see `promise_cycles.rs`), and what its pending reactions hold.
+            let Some(body) = self.trace_value(inner, &binding, group, records, depth + 1) else {
+                return group
+                    .contains(SUSPENDED)
+                    .then(|| vec![format!("{value}.trace(__tsr_tracer, |_, _| {{}});")]);
+            };
             let mut lines = vec![format!(
                 "{value}.trace(__tsr_tracer, |{binding}, __tsr_tracer| {{"
             )];
             lines.extend(body.into_iter().map(|line| format!("    {line}")));
             lines.push("});".to_owned());
             return Some(lines);
+        }
+        if ty.generator_parts().is_some() {
+            // A generator is a node of the collection, which traces what its suspended body
+            // captured (see `generator_cycles.rs`).
+            return group
+                .contains(SUSPENDED)
+                .then(|| vec![format!("{value}.trace(__tsr_tracer);")]);
         }
         if let Some(mut inner) = ty.defined() {
             // `T | null | undefined` is matched in one pattern.
@@ -592,6 +615,15 @@ impl<'m> Emitter<'m> {
     /// hold objects or function values on a cycle through function values.
     pub(super) fn traced_capture(&self, ty: Scalar) -> bool {
         ty.traced()
+    }
+
+    /// The statements passing the handles a captured value of type `ty` (at `value`) holds
+    /// into hierarchies on a cycle through suspended computations, or None when it holds none
+    /// (or no hierarchy is on such a cycle): such values go in the frame of a promise
+    /// callback, an async function or a generator (see `__tsr_object::Frame`).
+    pub(super) fn frame_trace(&self, ty: Scalar, value: &str) -> Option<Vec<String>> {
+        let group = self.environments.suspended.borrow();
+        self.trace_value(ty, value, group.as_ref()?, &mut Vec::new(), 0)
     }
 
     /// The environment of a closure capturing `kept` (emitted name, type, borrowed): the

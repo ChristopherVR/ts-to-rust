@@ -359,3 +359,227 @@ test('reference cycles through promises are reclaimed', async t => {
   run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);
   assert.deepEqual(run(executable, []).split(/\r?\n/u), expected);
 });
+
+// Cycles through suspended computations: a tree node holding a generator suspended in its body
+// (which captured the node), a holder whose promise never settles while a `then` callback, a
+// `catch`/`finally` chain and an awaiting async function captured the holder, async generators
+// idle, suspended at a `yield` and awaiting their object's promise, objects a
+// FinalizationRegistry watches (its cleanups run as host tasks), cycles kept from outside, and a
+// promise a timer settles later, whose reactions then run on the objects they captured.
+const SUSPENDED_SOURCE = `
+class Node {
+  children: Node[] = [];
+  parent: Node | undefined;
+  walker: Generator<string> | undefined;
+  constructor(readonly label: string) {}
+  add(label: string): Node {
+    const child = new Node(label);
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+  *walk(): Generator<string> {
+    for (let i = 0; i < this.children.length; i++) yield this.children[i]!.label;
+  }
+}
+class Holder {
+  never = new Promise<number>(() => {});
+  seen = 0;
+  constructor(readonly id: number) {}
+  watch(): void {
+    this.never.then(v => { this.seen = v; });
+    this.never.catch(() => this.id).finally(() => { this.seen++; });
+  }
+  async wait(): Promise<number> { const v = await this.never; return v + this.seen; }
+}
+class Later {
+  value: Promise<number>;
+  seen = 0;
+  constructor() { this.value = new Promise<number>(resolve => { setTimeout(() => resolve(5), 1); }); }
+  watch(): void { this.value.then(v => { this.seen = v; }); }
+  async wait(): Promise<number> { return (await this.value) + this.seen; }
+}
+class Feed {
+  never = new Promise<number>(() => {});
+  stream: AsyncGenerator<number> | undefined;
+  constructor(readonly id: number) {}
+  async *items(): AsyncGenerator<number> {
+    yield this.id;
+    yield await this.never;
+  }
+}
+class Kept {
+  static node: Node | undefined;
+  static holder: Holder | undefined;
+}
+export function trees(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const root = new Node('r' + i);
+    root.add('a');
+    root.add('b');
+    root.walker = root.walk();
+    total += root.walker.next().value === 'a' ? 1 : 0;
+    const idle = new Node('idle');
+    idle.add('x');
+    idle.walker = idle.walk();
+  }
+  return total;
+}
+export async function feeds(n: number): Promise<number> {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const idle = new Feed(i);
+    idle.stream = idle.items();
+    const yielded = new Feed(i);
+    yielded.stream = yielded.items();
+    const first = await yielded.stream.next();
+    total += first.done ? 0 : first.value;
+    const waiting = new Feed(i);
+    waiting.stream = waiting.items();
+    await waiting.stream.next();
+    void waiting.stream.next();
+  }
+  return total;
+}
+export function holders(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const holder = new Holder(i);
+    holder.watch();
+    void holder.wait();
+    total += holder.seen;
+  }
+  return total;
+}
+class Count { n = 0; }
+class Cleanup {
+  static count: Count | undefined;
+  static registry: FinalizationRegistry<number> | undefined;
+}
+export function registered(n: number): void {
+  const count = new Count();
+  const registry = new FinalizationRegistry<number>(() => { count.n++; });
+  Cleanup.count = count;
+  Cleanup.registry = registry;
+  for (let i = 0; i < n; i++) {
+    const holder = new Holder(i);
+    holder.watch();
+    void holder.wait();
+    registry.register(holder, i);
+    const root = new Node('f');
+    root.add('a');
+    root.walker = root.walk();
+    root.walker.next();
+    registry.register(root, i);
+  }
+}
+export async function cleanups(): Promise<number> {
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  const cleaned = Cleanup.count?.n ?? -1;
+  Cleanup.count = undefined;
+  Cleanup.registry = undefined;
+  return cleaned;
+}
+export function keep(): void {
+  const root = new Node('kept');
+  root.add('first');
+  root.add('second');
+  root.walker = root.walk();
+  root.walker.next();
+  Kept.node = root;
+  const holder = new Holder(7);
+  holder.watch();
+  void holder.wait();
+  Kept.holder = holder;
+}
+export function kept(): string {
+  const walker = Kept.node?.walker;
+  if (!walker) return 'gone';
+  const step = walker.next();
+  return (step.done ? 'done' : step.value) + ' ' + (Kept.holder?.id ?? -1);
+}
+// A promise settled later (by a timer) keeps the cycle through its reactions alive while the
+// collections the loops below run go on; then its reactions run on the objects they captured.
+function startLater(): Promise<number> {
+  const later = new Later();
+  later.watch();
+  return later.wait();
+}
+export async function settled(): Promise<number> {
+  const done = startLater();
+  trees(3000);
+  holders(3000);
+  return await done;
+}
+export function forget(): void { Kept.node = undefined; Kept.holder = undefined; }
+`;
+
+const SUSPENDED_MAIN = `
+#[allow(dead_code, unused_imports)]
+mod generated;
+use generated::__tsr_object::{collect, live_objects};
+
+fn main() {
+    collect();
+    let base = live_objects();
+    println!("{}", generated::trees(3000.0).unwrap());
+    println!("{}", generated::holders(3000.0));
+    println!("{}", generated::feeds(1000.0).unwrap());
+    collect();
+    assert_eq!(live_objects(), base, "cycles through suspended generators and pending reactions are reclaimed");
+    generated::registered(200.0).unwrap();
+    collect();
+    println!("cleaned {}", generated::cleanups().unwrap());
+    assert_eq!(live_objects(), base, "registered cycles are reclaimed");
+    generated::keep().unwrap();
+    let kept = live_objects() - base;
+    generated::trees(1000.0).unwrap();
+    generated::holders(1000.0);
+    collect();
+    assert_eq!(live_objects() - base, kept, "reachable cycles survive");
+    println!("{}", String::from_utf16(&generated::kept().unwrap()).unwrap());
+    generated::forget();
+    collect();
+    assert_eq!(live_objects(), base, "released cycles are reclaimed");
+    println!("{}", generated::settled().unwrap());
+    collect();
+    assert_eq!(live_objects(), base, "settled cycles are reclaimed");
+    println!("ok");
+}
+`;
+
+test('reference cycles through suspended generators and pending reactions are reclaimed', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-suspended-cycles-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 240_000, windowsHide: true });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return result.stdout.trim();
+  };
+  writeFileSync(join(root, 'tsconfig.json'), TSCONFIG);
+  writeFileSync(join(root, 'entry.ts'), SUSPENDED_SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  // Node.js leaves when (and whether) it collects to its engine: every cleanup runs here.
+  const expected = [String(js.trees(3000)), String(js.holders(3000)), String(await js.feeds(1000)), 'cleaned 400'];
+  js.keep();
+  expected.push(js.kept(), String(await js.settled()), 'ok');
+  const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+  frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    ...(emitter ? ['--emitter', emitter] : [])]);
+  const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
+  // The values the suspended computations captured are in frames their holders trace.
+  assert.match(generated, /impl self::__tsr_object::Object for HolderTsrObject \{\n {4}const CYCLIC: bool = true;/u);
+  assert.match(generated, /__tsr_gen::Gen<.*?>>::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
+  assert.match(generated, /__tsr_agen::AsyncGen<.*?>>::new_traced\(__tsr_frame\.share\(\), move \|__tsr_co\|/u);
+  assert.match(generated, /__tsr_async::spawn_traced\(__tsr_frame\.share\(\), async move/u);
+  assert.match(generated, /\.then_traced\(/u);
+  writeFileSync(join(root, 'main.rs'), SUSPENDED_MAIN);
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);
+  assert.deepEqual(run(executable, []).split(/\r?\n/u), expected);
+});

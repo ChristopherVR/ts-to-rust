@@ -65,6 +65,13 @@ release workflow uses it as the GitHub release notes.
   kept, and `import(path)` namespaces and promises can be stored and returned.
   `JSON.stringify(ns)` takes a key list and indentation. Top-level `await` can wait for
   `setInterval`, `setImmediate` and `queueMicrotask` where Node's order is deterministic.
+- Reference cycles through pending promise reactions and suspended generators are collected: the
+  values a `then`, `catch` or `finally` callback, an async function, a generator or an async
+  generator captured are kept in a frame the collector traces through the pending promise, the
+  waiting async function or the generator object (`this.ready.then(() => this.render())`, an async method
+  awaiting a promise its object holds, a tree node holding a generator over its children), so
+  such cycles no longer leak when the promise never settles or the generator is abandoned, and
+  `FinalizationRegistry` cleanups run for them.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

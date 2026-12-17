@@ -160,15 +160,22 @@ impl Emitter<'_> {
                 owns,
             } => {
                 let promised = self.promise_of(*result)?;
-                let (prelude, mut inner, opening) = self.captures(body, scope, *owns, false)?;
+                let (prelude, mut inner, opening, framed) =
+                    self.framed_captures(body, scope, *owns, false, true)?;
                 let returns = if *adopt { promised } else { *result };
                 let text = self.body_text(body, &mut inner, returns, true, &opening)?;
                 let spawn = if *adopt { "spawn_promise" } else { "spawn" };
+                // A framed async function's task traces its frame while it waits.
+                let (spawn, frame) = if framed {
+                    (format!("{spawn}_traced"), "__tsr_frame.share(), ")
+                } else {
+                    (spawn.to_owned(), "")
+                };
                 (
                     promised,
                     wrap(
                         &prelude,
-                        format!("{ASYNC}::{spawn}(async move {{\n{text}}})"),
+                        format!("{ASYNC}::{spawn}({frame}async move {{\n{text}}})"),
                     ),
                 )
             }
@@ -379,28 +386,59 @@ impl Emitter<'_> {
                 if !adopting && returns != result {
                     return invalid("then callbacks return the derived promise's value");
                 }
+                let mut framed = false;
                 let on_fulfilled = match fulfilled {
-                    Some(callback) => self.detached(callback, scope, &[value], returns)?,
+                    Some(callback) => {
+                        let (text, frame) =
+                            self.detached_framed(callback, scope, &[value], returns, true)?;
+                        framed |= frame;
+                        (text, frame)
+                    }
                     None if value != result => {
                         return invalid("a missing fulfillment callback passes the value on");
                     }
-                    None if adopting => format!(
-                        "|value| ::core::result::Result::Ok({ASYNC}::Promise::direct(value))"
+                    None if adopting => (
+                        format!(
+                            "|value| ::core::result::Result::Ok({ASYNC}::Promise::direct(value))"
+                        ),
+                        false,
                     ),
-                    None => "::core::result::Result::Ok".to_owned(),
+                    None => ("::core::result::Result::Ok".to_owned(), false),
                 };
                 let on_rejected = match rejected {
                     Some(callback) => {
-                        self.detached(callback, scope, &[Scalar::error()], returns)?
+                        let (text, frame) = self.detached_framed(
+                            callback,
+                            scope,
+                            &[Scalar::error()],
+                            returns,
+                            true,
+                        )?;
+                        framed |= frame;
+                        (text, frame)
                     }
-                    None => "::core::result::Result::Err".to_owned(),
+                    None => ("::core::result::Result::Err".to_owned(), false),
                 };
                 let (receiver, _) = self.receiver(input, scope)?;
                 let method = if adopting { "then_promise" } else { "then" };
-                (
-                    *ty,
-                    format!("{receiver}.{method}({on_fulfilled}, {on_rejected})"),
-                )
+                // Callbacks holding frames: the pending promise traces them.
+                let call = if framed {
+                    let pair = |(text, frame): (String, bool)| {
+                        if frame {
+                            text
+                        } else {
+                            format!("(::core::option::Option::None, {text})")
+                        }
+                    };
+                    format!(
+                        "{receiver}.{method}_traced({}, {})",
+                        pair(on_fulfilled),
+                        pair(on_rejected)
+                    )
+                } else {
+                    format!("{receiver}.{method}({}, {})", on_fulfilled.0, on_rejected.0)
+                };
+                (*ty, call)
             }
             Expr::PromiseFinally { input, callback } => {
                 let ty = self.expression_type(input, scope)?;
@@ -415,8 +453,14 @@ impl Emitter<'_> {
                 } else {
                     "finally_value"
                 };
-                let callback = self.detached(callback, scope, &[], *result)?;
+                let (callback, framed) =
+                    self.detached_framed(callback, scope, &[], *result, true)?;
                 let (receiver, _) = self.receiver(input, scope)?;
+                let method = if framed {
+                    format!("{method}_traced")
+                } else {
+                    method.to_owned()
+                };
                 (ty, format!("{receiver}.{method}({callback})"))
             }
             Expr::PromiseCombine { op, ty, input } => {
@@ -744,6 +788,26 @@ impl Emitter<'_> {
         owns: bool,
         copy_bytes: bool,
     ) -> Result<(Vec<String>, Scopes, Vec<String>)> {
+        let (prelude, inner, opening, _) =
+            self.framed_captures(body, scope, owns, copy_bytes, false)?;
+        Ok((prelude, inner, opening))
+    }
+
+    /// `captures` of a body that suspends (a promise callback, an async function's or a
+    /// generator's body), with `framed`: the captured values that can hold objects on a cycle
+    /// through a suspended computation go in a frame (`__tsr_frame`, made last in the prelude)
+    /// that the body reads through a borrow, so the collector can trace them through what holds
+    /// the body. Returns whether there is a frame.
+    pub(super) fn framed_captures(
+        &self,
+        body: &[Stmt],
+        scope: &Scopes,
+        owns: bool,
+        copy_bytes: bool,
+        framed: bool,
+    ) -> Result<(Vec<String>, Scopes, Vec<String>, bool)> {
+        let mut frame_values = Vec::new();
+        let mut frame_trace = Vec::new();
         let mut used = crate::effects::used_names(body)
             .into_iter()
             .filter(|name| scope.get(name).is_some())
@@ -790,6 +854,28 @@ impl Emitter<'_> {
                 // Copied into the `move` block.
                 continue;
             }
+            let position = frame_values.len();
+            if framed
+                && let Some(lines) = self.frame_trace(local.ty, &format!("__tsr_frame.{position}"))
+            {
+                frame_values.push(if local.borrowed {
+                    format!("{emitted}.to_owned()")
+                } else {
+                    format!("{emitted}.clone()")
+                });
+                frame_trace.extend(lines);
+                opening.push(format!("let {emitted} = &__tsr_frame.get().{position};"));
+                inner.bind(
+                    name,
+                    Local {
+                        ty: local.ty,
+                        mutable: false,
+                        borrowed: true,
+                    },
+                    emitted,
+                )?;
+                continue;
+            }
             if local.ty.is_collection() || local.borrowed {
                 // A private copy, read through a borrow as the original was.
                 let copy = if local.borrowed {
@@ -813,7 +899,15 @@ impl Emitter<'_> {
                 prelude.push(format!("let {emitted} = {emitted}.clone();"));
             }
         }
-        Ok((prelude, inner, opening))
+        let has_frame = !frame_values.is_empty();
+        if has_frame {
+            let body: String = frame_trace.iter().map(|line| format!(" {line}")).collect();
+            prelude.push(format!(
+                "let __tsr_frame = self::__tsr_object::Frame::new(({},), |__tsr_frame, __tsr_tracer| {{{body} }});",
+                frame_values.join(", ")
+            ));
+        }
+        Ok((prelude, inner, opening, has_frame))
     }
 
     /// The statements of a body that runs on its own: an async block's, a callback's or an
@@ -889,6 +983,22 @@ impl Emitter<'_> {
         params: &[Scalar],
         returns: Scalar,
     ) -> Result<String> {
+        Ok(self
+            .detached_framed(callback, scope, params, returns, false)?
+            .0)
+    }
+
+    /// `detached` of a callback a pending promise holds, with `framed`: when it captures values
+    /// in a frame (see `framed_captures`), it is `(Some(frame), callback)`, and the bool is
+    /// true; the promise traces the frame.
+    fn detached_framed(
+        &self,
+        callback: &Expr,
+        scope: &Scopes,
+        params: &[Scalar],
+        returns: Scalar,
+        framed: bool,
+    ) -> Result<(String, bool)> {
         let Expr::Detached {
             params: declared,
             result,
@@ -900,7 +1010,8 @@ impl Emitter<'_> {
         if *result != returns || declared.len() > params.len() {
             return invalid("callback does not match its use");
         }
-        let (prelude, mut inner, opening) = self.captures(body, scope, false, false)?;
+        let (prelude, mut inner, opening, has_frame) =
+            self.framed_captures(body, scope, false, false, framed)?;
         let used = crate::effects::used_names(body);
         let mut signature = Vec::with_capacity(params.len());
         for (index, ty) in params.iter().enumerate() {
@@ -946,13 +1057,16 @@ impl Emitter<'_> {
         } else {
             returns.to_string()
         };
-        Ok(wrap(
-            &prelude,
-            format!(
-                "move |{}| -> ::core::result::Result<{returns}, {ERROR}> {{\n{text}}}",
-                signature.join(", ")
-            ),
-        ))
+        let closure = format!(
+            "move |{}| -> ::core::result::Result<{returns}, {ERROR}> {{\n{text}}}",
+            signature.join(", ")
+        );
+        let closure = if has_frame {
+            format!("(::core::option::Option::Some(__tsr_frame.weak()), {closure})")
+        } else {
+            closure
+        };
+        Ok((wrap(&prelude, closure), has_frame))
     }
 
     /// `new Promise((resolve, reject) => { body })`: the executor runs at once; a throw in it

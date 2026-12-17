@@ -196,14 +196,30 @@ pub mod __tsr_agen {
         }
     }
 
-    /// An async generator object, or another async iterator compiled as one: a shared handle.
-    pub struct AsyncGen<T, R = (), N = ()>(Arc<dyn Source<T, R, N>>);
+    /// An async generator object, or another async iterator compiled as one: a shared handle,
+    /// and the node the cycle collector sees for an async generator object.
+    pub struct AsyncGen<T, R = (), N = ()>(Arc<dyn Source<T, R, N>>, GenNode);
 
     impl<T, R, N> Clone for AsyncGen<T, R, N> {
         fn clone(&self) -> Self {
-            Self(self.0.clone())
+            Self(self.0.clone(), self.1.clone())
         }
     }
+
+    // @object-cycles
+
+    // @suspended-frames
+    /// What the cycle collector sees of an async generator object, and traces through its
+    /// suspended body: nothing unless the program has objects on reference cycles, which
+    /// replaces these with `async_generator_cycles.rs`.
+    #[derive(Clone, Default)]
+    struct GenNode;
+    type GenFrame = ::core::marker::PhantomData<()>;
+
+    fn generator_node<T, R, N>(_: &Arc<Generator<T, R, N>>) -> GenNode {
+        GenNode
+    }
+    // @suspended-frames-end
 
     /// Async generator objects compare by identity.
     impl<T, R, N> PartialEq for AsyncGen<T, R, N> {
@@ -230,21 +246,38 @@ pub mod __tsr_agen {
             B: FnOnce(Co<T, R, N>) -> F,
             F: Future<Output = Result<R, Error>> + Send + 'static,
         {
+            Self::of_generator(Self::generator(start))
+        }
+
+        /// An async generator object, before it is wrapped as a handle.
+        fn generator<B, F>(start: B) -> Arc<Generator<T, R, N>>
+        where
+            B: FnOnce(Co<T, R, N>) -> F,
+            F: Future<Output = Result<R, Error>> + Send + 'static,
+        {
             let channel = Arc::new(Mutex::new(Channel {
                 yielded: None,
                 resume: None,
                 forwarded: false,
             }));
             let body: Body<R> = Box::pin(start(Co(channel.clone())));
-            Self(Arc::new_cyclic(|this| Generator {
+            Arc::new_cyclic(|this| Generator {
                 machine: Mutex::new(Machine {
                     state: State::Start,
                     queue: VecDeque::new(),
                     body: Some(body),
+                    frame: Default::default(),
                 }),
                 channel,
                 this: this.clone(),
-            }))
+                buffered: ::core::sync::atomic::AtomicBool::new(false),
+                mark: ::core::sync::atomic::AtomicU32::new(0),
+            })
+        }
+
+        fn of_generator(generator: Arc<Generator<T, R, N>>) -> Self {
+            let node = generator_node(&generator);
+            Self(generator, node)
         }
 
         /// `next(value)`, `return(value)` or `throw(error)`: a promise of the iterator
@@ -300,12 +333,15 @@ pub mod __tsr_agen {
             throw: Option<Method<Error, U>>,
             map: fn(U) -> Step<T, R>,
         ) -> Self {
-            Self(Arc::new(Methods {
-                next,
-                ret,
-                throw,
-                map,
-            }))
+            Self(
+                Arc::new(Methods {
+                    next,
+                    ret,
+                    throw,
+                    map,
+                }),
+                Default::default(),
+            )
         }
 
         pub fn forwarded_return(&self) -> bool {
@@ -371,7 +407,7 @@ pub mod __tsr_agen {
                         settle(outcome.map(Step::Done));
                     }));
                 },
-            }))
+            }), Default::default())
         }
 
         /// Subscribe to a promised completion directly. Wrapping the promise as
@@ -399,7 +435,7 @@ pub mod __tsr_agen {
                         }));
                     }
                 },
-            }))
+            }), Default::default())
         }
     }
 
@@ -428,6 +464,8 @@ pub mod __tsr_agen {
         queue: VecDeque<Request<T, R, N>>,
         /// The body, out while it is being polled.
         body: Option<Body<R>>,
+        /// What the body holds that the cycle collector traces (dropped once it is done).
+        frame: GenFrame,
     }
 
     /// An async generator object.
@@ -435,6 +473,10 @@ pub mod __tsr_agen {
         machine: Mutex<Machine<T, R, N>>,
         channel: Arc<Mutex<Channel<T, R, N>>>,
         this: Weak<Self>,
+        /// Whether the generator is in a candidate buffer of the cycle collector.
+        buffered: ::core::sync::atomic::AtomicBool,
+        /// Its number plus one in the running collection, 0 outside one.
+        mark: ::core::sync::atomic::AtomicU32,
     }
 
     impl<T, R, N> Source<T, R, N> for Generator<T, R, N>
@@ -461,6 +503,7 @@ pub mod __tsr_agen {
                 State::Start | State::Completed => {
                     machine.state = State::Draining;
                     machine.body = None;
+                    machine.frame = Default::default();
                     drop(machine);
                     self.await_return();
                 }
@@ -502,6 +545,7 @@ pub mod __tsr_agen {
                     if matches!(machine.state, State::Start) {
                         machine.state = State::Completed;
                         machine.body = None;
+                        machine.frame = Default::default();
                     }
                     if matches!(machine.state, State::Completed) {
                         drop(machine);
@@ -585,12 +629,16 @@ pub mod __tsr_agen {
             let Some(this) = self.this.upgrade() else {
                 return;
             };
-            let waker = Waker::from(this);
+            let waker = Waker::from(this.clone());
             loop {
                 let Some(mut body) = lock(&self.machine).body.take() else {
                     return;
                 };
-                match body.as_mut().poll(&mut Context::from_waker(&waker)) {
+                // An `await` in the body holds the generator through the waker.
+                super::__tsr_async::enter_waiting(&this, &waker);
+                let polled = body.as_mut().poll(&mut Context::from_waker(&waker));
+                super::__tsr_async::leave_waiting();
+                match polled {
                     Poll::Pending => {
                         let yielded = lock(&self.channel).yielded.take();
                         let mut machine = lock(&self.machine);
@@ -622,7 +670,11 @@ pub mod __tsr_agen {
                         }
                     }
                     Poll::Ready(outcome) => {
-                        lock(&self.machine).state = State::Draining;
+                        {
+                            let mut machine = lock(&self.machine);
+                            machine.state = State::Draining;
+                            machine.frame = Default::default();
+                        }
                         self.complete_step(outcome.map(Step::Done));
                         self.drain_queue();
                         return;
