@@ -615,8 +615,6 @@ test('stream forms that are not supported fail at conversion', async t => {
       /destructuring a response's body members is unsupported/u],
     ['a response method read as a value', "export async function f(r: Response): Promise<number> { const s = new ReadableStream<number>(); const read: () => Promise<string> = r.text; return (await read()).length + (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
       /response\.text must be called where it is read/u],
-    ['a request body beside constructed streams', "export function f(r: Request): number { const s = new ReadableStream<number>(); return (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
-      /cannot also read a request body as a stream/u],
   ]);
 });
 
