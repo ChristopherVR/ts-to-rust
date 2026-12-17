@@ -454,6 +454,9 @@ pub(crate) enum UnionOp {
     Length,
     /// A member value (`type` is its member type's union) as the union `type`.
     Wrap,
+    /// A module namespace value (its module's number) as the namespace member of the union
+    /// `type` (a number would be its number member).
+    WrapModule,
     /// The member value of type `type` that TypeScript narrowed the union to (or that a type
     /// assertion names); any other member panics.
     Get,
@@ -1349,7 +1352,8 @@ pub(crate) enum Expr {
     Union {
         op: UnionOp,
         value: Box<Expr>,
-        #[serde(rename = "type")]
+        /// A member type (`module` is the namespace member) or, to wrap, the union.
+        #[serde(rename = "type", deserialize_with = "union_member")]
         ty: Scalar,
     },
     /// An object literal of a record type: every field, in declaration order.
@@ -2715,4 +2719,11 @@ pub(crate) enum TextSearch {
     EndsWith,
     Includes,
     IndexOf,
+}
+
+/// A union operation's type: `module` names the namespace member (see `Scalar::parse_member`).
+fn union_member<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Scalar, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    Scalar::parse_member(&text)
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown compiler type {text:?}")))
 }

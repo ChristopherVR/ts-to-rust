@@ -260,6 +260,9 @@ impl Emitter<'_> {
                     let inner = match member {
                         Scalar::F64 => JsonShape::Number,
                         Scalar::Bool => JsonShape::Bool,
+                        _ if member.is_module() => {
+                            return invalid("JSON.stringify of a union with a module namespace");
+                        }
                         _ => JsonShape::Text,
                     };
                     code.push_str(&format!("{}::{variant}({next}) => {{ ", super::union_path(ty)));

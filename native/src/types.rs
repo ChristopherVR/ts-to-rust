@@ -109,6 +109,10 @@ enum Def {
     WeakObject,
     /// A symbol or a handle to an object whose concrete type is erased.
     WeakKey,
+    /// A module namespace object as a member of a union with other values (`typeof ns |
+    /// number`): its module's number, like a lone namespace value (`module`, which is `f64`),
+    /// but a member of its own so the union tells it apart from a number.
+    Module,
 }
 
 /// The kinds of host platform values (see native/src/host/).
@@ -484,6 +488,27 @@ impl Scalar {
         Self::intern(Def::Symbol)
     }
 
+    /// The module namespace member of a union (see `Def::Module`).
+    pub(crate) fn module() -> Self {
+        Self::intern(Def::Module)
+    }
+
+    /// Whether this is the module namespace member of a union (checked without interning it,
+    /// so programs without one keep their type numbering).
+    pub(crate) fn is_module(self) -> bool {
+        matches!(self.def(), Def::Module)
+    }
+
+    /// A union member type as the IR names it: `module` is the namespace member (a lone
+    /// namespace value is `f64`).
+    pub(crate) fn parse_member(text: &str) -> Option<Self> {
+        if text == "module" {
+            Some(Self::module())
+        } else {
+            Self::parse(text)
+        }
+    }
+
     pub(crate) fn mixed_key() -> Self {
         Self::intern(Def::WeakKey)
     }
@@ -608,6 +633,15 @@ impl Scalar {
     /// Primitives can be combined with a Date, a typed array, or any combination of
     /// Buffer, numeric typed arrays and one ordinary array or class. Keep the traceable member last.
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
+        // A namespace alongside primitives (`typeof ns | number | string`).
+        if let Some(&module) = members.iter().find(|member| member.is_module()) {
+            let ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, module]
+                .into_iter()
+                .filter(|member| members.contains(member))
+                .collect();
+            let known = members.iter().all(|member| ordered.contains(member));
+            return (known && ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
+        }
         // A PromiseLike value: a promise or an instance of one of the thenable classes' roots.
         if let [promise, objects @ ..] = members
             && promise.promised().is_some()
@@ -801,6 +835,7 @@ impl Scalar {
             Self::Text => Some("String"),
             _ if member == Self::bigint() => Some("BigInt"),
             _ if member == Self::symbol() => Some("Symbol"),
+            _ if member.is_module() => Some("Module"),
             _ if member == Self::date() => Some("Date"),
             _ if member == Self::host(Host::Buffer) => Some("Buffer"),
             _ if member.element().is_some()
@@ -1198,6 +1233,7 @@ impl Scalar {
         !matches!(
             self.def(),
             Def::F64
+                | Def::Module
                 | Def::Bool
                 | Def::Bytes
                 | Def::DataView
@@ -1342,7 +1378,7 @@ impl Scalar {
                 } else if let Some(inner) = inner("union<") {
                     let members = split_top_level(inner)
                         .into_iter()
-                        .map(Self::parse)
+                        .map(Self::parse_member)
                         .collect::<Option<Vec<_>>>()?;
                     let union = Self::union(&members)?;
                     if union.union_members()?.len() != members.len() {
@@ -1395,7 +1431,7 @@ impl<'de> Deserialize<'de> for Scalar {
 impl fmt::Display for Scalar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.def() {
-            Def::F64 => f.write_str("f64"),
+            Def::F64 | Def::Module => f.write_str("f64"),
             Def::Bool => f.write_str("bool"),
             Def::Bytes | Def::DataView => f.write_str("&[::core::primitive::u8]"),
             Def::Text => f.write_str("::std::vec::Vec<::core::primitive::u16>"),

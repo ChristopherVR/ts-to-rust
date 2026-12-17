@@ -463,6 +463,74 @@ export function main(): string {
   'idx.ts': "const zero = 0, one = 1;\nexport { zero as '0', one as '1' };\nexport const x: string = 'x';\n",
 }, ['main']));
 
+// A namespace in a union with numbers, strings or booleans is the union's own namespace member,
+// told apart from a number by typeof, ===, truthiness and narrowing.
+test('namespaces in unions with other values', t => compareModules(t, {
+  'lib.ts': "export const label: string = 'lib';\nexport function f(n: number): number { return n + 1; }\n",
+  'other.ts': "export const label: string = 'other';\nexport function f(n: number): number { return n * 10; }\n",
+  'entry.ts': `import * as lib from './lib.js';
+import * as other from './other.js';
+type NS = typeof lib | typeof other;
+class Holder { value: NS | string | null = null; }
+function show(x: NS | number): string {
+  if (typeof x === 'number') return 'n' + x;
+  return x.label + x.f(2);
+}
+function maybe(x: NS | string | undefined): string {
+  if (x === undefined) return 'u';
+  if (typeof x === 'object') return 'o:' + x.label;
+  return 's:' + x;
+}
+function pick(n: number): NS | boolean | undefined {
+  return n === 0 ? lib : n === 1 ? other : n === 2 ? true : n === 3 ? false : undefined;
+}
+export function main(): string {
+  const all: Array<NS | number> = [lib, 1, other, 2.5, 0];
+  let out = all.map(show).join() + all.filter(x => typeof x === 'number').length;
+  out += maybe(lib) + maybe('q') + maybe(undefined) + maybe(other);
+  const y: NS | number = all[0]!;
+  out += (y === lib) + ',' + (y === other) + ',' + (y === 1) + ',' + typeof y;
+  for (const z of all) out += z ? 'T' : 'F';
+  for (let i = 0; i < 5; i++) {
+    const v = pick(i);
+    out += (v ? 'T' : 'F') + (v === undefined ? 'u' : typeof v) + (v === lib ? 'L' : '') + (v === true ? '!' : '');
+    if (typeof v === 'object') out += v.f(i);
+  }
+  const h = new Holder();
+  out += h.value === null ? 'null' : 'x';
+  h.value = other;
+  if (h.value !== null && typeof h.value !== 'string') out += h.value.label;
+  h.value = 'str';
+  if (typeof h.value === 'string') out += h.value.length;
+  return out;
+}
+`,
+}, ['main']));
+
+// Object.entries lists function exports as [name, function] pairs, and Object.values of
+// functions of one signature beside numbers, strings and booleans is a list of their union.
+test('namespace lists of functions beside other values', t => compareModules(t, {
+  'ops.ts': 'export function double(n: number): number { return n * 2; }\nexport function square(n: number): number { return n * n; }\nexport const inc = (n: number): number => n + 1;\n',
+  'lib.ts': "export const label: string = 'lib';\nexport function f(n: number): number { return n + 1; }\nexport const g = (n: number): number => n * 3;\nexport let count = 2;\nexport function bump(n: number): number { count += n; return count; }\n",
+  'entry.ts': `import * as ops from './ops.js';
+import * as lib from './lib.js';
+type Fn = (n: number) => number;
+function apply(v: string | number | Fn): string { return typeof v === 'function' ? 'fn' + v(2) : typeof v + v; }
+export function main(): string {
+  let out = '';
+  for (const [name, f] of Object.entries(ops)) out += name + '=' + f(3) + ';';
+  const pairs = Object.entries(ops);
+  out += pairs.length + pairs[1]![0] + pairs[2]![1](4);
+  const vs = Object.values(lib);
+  out += '|' + vs.length;
+  for (const v of vs) out += ',' + (typeof v === 'function' ? 'fn' + v(2) : typeof v + v);
+  for (const [k, v] of Object.entries(lib)) out += ';' + k + (typeof v === 'function' ? v(1) : v);
+  for (const v of vs) { if (typeof v !== 'function') out += v; }
+  return out + vs.map(apply).join('|') + apply(lib.f) + apply('s');
+}
+`,
+}, ['main']));
+
 // An immediate and a timer pending at once, where Node's loop fixes their order: set in a timer
 // callback (or the jobs after it), the immediate runs in the check phase that follows, after
 // the timers due in that phase and before the new timer; the immediates a check phase began
@@ -517,10 +585,22 @@ export function main(): string { const all = [lib]; return 'is ' + all[0]!; }` }
     ['an entry function returning a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { return lib.label; }
 export function get(): typeof lib { return lib; }` }, /an entry-point function cannot take or return a module namespace/u],
-    ['a namespace or a number in one value', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-function count(all: Array<typeof lib | number>): number { return all.length; }
-export function main(): string { return count([lib, 1]) + ''; }` },
+    ['a namespace or a Date in one value', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+function count(all: Array<typeof lib | Date>): number { return all.length; }
+export function main(): string { return count([lib, new Date(0)]) + ''; }` },
     /a module namespace and other values in one union/u],
+    ['a namespace or a number converted to a string', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return 'is ' + u; }` },
+    /converting a module namespace object to a string throws a TypeError/u],
+    ['a namespace or a number converted to a number', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return String(+u); }` },
+    /converting a module namespace object to a number throws a TypeError/u],
+    ['a namespace or a number loosely equal to a number', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return String(u == 1); }` },
+    /loose equality of a module namespace object with a number throws a TypeError/u],
+    ['JSON.stringify of a namespace or a number', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return JSON.stringify([u]); }` },
+    /JSON\.stringify of a module namespace in a union with other values is unsupported/u],
     ['a plain object where a namespace is expected', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string {
   const all = [lib];

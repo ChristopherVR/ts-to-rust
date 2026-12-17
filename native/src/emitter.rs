@@ -6555,9 +6555,17 @@ impl<'m> Emitter<'m> {
         ty: Scalar,
         scope: &Scopes,
     ) -> Result<(Scalar, String)> {
-        if op == UnionOp::Wrap {
+        if matches!(op, UnionOp::Wrap | UnionOp::WrapModule) {
             let value = self.owned_value(value, scope)?;
-            let Some(variant) = ty.union_variant(value.ty) else {
+            let member = if op == UnionOp::WrapModule {
+                if value.ty != Scalar::F64 {
+                    return invalid(format!("a module namespace is f64, got {}", value.ty));
+                }
+                Scalar::module()
+            } else {
+                value.ty
+            };
+            let Some(variant) = ty.union_variant(member) else {
                 return invalid(format!("{} is not a member of {ty}", value.ty));
             };
             // The payload may leave type parameters uninferred when a new union is
@@ -6619,7 +6627,7 @@ impl<'m> Emitter<'m> {
             }
         };
         Ok(match op {
-            UnionOp::Wrap => unreachable!("wrapping is rendered above"),
+            UnionOp::Wrap | UnionOp::WrapModule => unreachable!("wrapping is rendered above"),
             UnionOp::Length => {
                 let buffer = Scalar::host(crate::types::Host::Buffer);
                 if !members.iter().all(|member| {
@@ -6655,12 +6663,14 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("{ty} is not a member of {union_type}"));
                 };
                 (
-                    ty,
+                    // A namespace member is its module's number, as a lone namespace value.
+                    if ty.is_module() { Scalar::F64 } else { ty },
                     format!(
                         "match {subject} {{ {union}::{variant}(value) => {}, _ => ::core::panic!(\"value is not {}\") }}",
                         take("value", ty),
                         match ty {
                             Scalar::F64 => "a number",
+                            _ if ty.is_module() => "a module namespace object",
                             Scalar::Bool => "a boolean",
                             Scalar::Text => "a string",
                             _ if ty == Scalar::bigint() => "a bigint",
@@ -6680,8 +6690,9 @@ impl<'m> Emitter<'m> {
                 }) || members.last().is_some_and(|member| member.is_class())
                     || members.contains(&Scalar::host(crate::types::Host::Buffer))
                     || members.contains(&Scalar::date())
+                    || members.iter().any(|member| member.is_module())
                 {
-                    // (A Date converts to its local time string.)
+                    // (A Date converts to its local time string; a namespace throws.)
                     return invalid(format!("{union_type} has no string conversion"));
                 }
                 if members.contains(&Scalar::F64) {
@@ -11503,6 +11514,37 @@ fn union_module(output: &str) -> String {
         }
     }
     let mut module = UNION_MODULE.trim_end().trim_end_matches('}').to_owned();
+    // Unions with a module namespace member (`typeof ns | number`): the namespace is its
+    // module's number, compared by identity as numbers compare (never NaN).
+    let mut namespaced: Vec<_> = used
+        .iter()
+        .filter(|name| {
+            let parts: Vec<_> = name.split("Or").collect();
+            parts.contains(&"Module")
+                && parts
+                    .iter()
+                    .all(|part| matches!(*part, "Number" | "Boolean" | "String" | "Module"))
+        })
+        .collect();
+    namespaced.sort_unstable();
+    for name in namespaced {
+        let variants: String = name
+            .split("Or")
+            .map(|variant| {
+                let ty = if variant == "String" {
+                    "::std::vec::Vec<u16>"
+                } else if variant == "Boolean" {
+                    "bool"
+                } else {
+                    "f64"
+                };
+                format!("        {variant}({ty}),\n")
+            })
+            .collect();
+        module.push_str(&format!(
+            "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {name} {{\n{variants}    }}\n"
+        ));
+    }
     if dates {
         // Unions of primitives and a Date (`Date | string | number`), when the program has one;
         // the Date is the shared handle of self::__tsr_date::Date. (The comment written below

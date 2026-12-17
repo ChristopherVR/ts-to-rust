@@ -107,8 +107,10 @@ const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // most one ordinary array, optionally alongside numeric typed arrays and Buffer.
 // A class handle or a Date can accompany primitives on its own.
 const UNION_PRIMITIVES = ['f64', 'bool', 'text', 'bigint', 'symbol'];
-const UNION_ORDER = [...UNION_PRIMITIVES, 'date', 'host<buffer>',
+const UNION_ORDER = [...UNION_PRIMITIVES, 'module', 'date', 'host<buffer>',
   ...['u8', 'u8c', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].map(kind => `typed<${kind}>`)];
+// The members a union with a module namespace member (`typeof ns | number`) may have.
+const UNION_NAMESPACE = ['f64', 'bool', 'text', 'module'];
 // Split a type list at its top-level `;`.
 function splitTypes(inner) {
   const parts = [];
@@ -129,6 +131,10 @@ const callableHandle = type => ['date', 'regexp', 'host<buffer>'].includes(type)
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
+  // A module namespace (its module's number) alongside numbers, strings and booleans.
+  if (members.includes('module')) {
+    return members.length >= 2 && members.every(member => UNION_NAMESPACE.includes(member)) ? members : undefined;
+  }
   if (members.length >= 2 && promisedOf(members[0]) && members.slice(1).every(member => member.startsWith('class<'))) return members;
   if (members.some(member => member.startsWith('func<'))) {
     const extra = members.filter(member => !UNION_PRIMITIVES.includes(member));
@@ -148,6 +154,8 @@ const unionOf = type => {
   if (extra.length && (members.at(-1) !== extra[0] || !heldObject(extra[0]))) return undefined;
   return members;
 };
+// A namespace (a number at run time) is wrapped as the union's namespace member.
+const unionWrapOp = member => member === 'module' ? 'wrapmodule' : 'wrap';
 const unionType = members => {
   const order = members.some(member => member?.startsWith('func<')) ? UNION_PRIMITIVES : UNION_ORDER;
   return `union<${[...order.filter(member => members.includes(member)),
@@ -1629,7 +1637,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fields = [];
     for (const [index, element] of checker.getTypeArguments(type).entries()) {
       // A `void` element (`Promise.all([f(), g()])` of promises of nothing) holds `undefined`.
-      const field = element.flags === ts.TypeFlags.Void ? 'unit' : ownedType(element);
+      // A function element is an owned function value (`Object.entries` of a namespace's functions).
+      const field = element.flags === ts.TypeFlags.Void ? 'unit' : toFunc(ownedType(element));
       if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) return undefined;
       fields.push({ name: '_' + index, type: field });
     }
@@ -1910,10 +1919,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A namespace object is its module's number (see runtimeNamespace).
     const namespaces = !(type.flags & F.TypeParameter) && namespaceTypeModules(checker, modules, type);
     if (namespaces) {
-      if (namespaces.mixed || !runtimeNamespaceModules.length) return undefined;
+      if (!runtimeNamespaceModules.length) return undefined;
       const empty = type.isUnion() ? type.types.filter(part => part.flags & (F.Undefined | F.Null | F.Void)) : [];
-      if (empty.some(part => part.flags & F.Null) && empty.some(part => !(part.flags & F.Null))) return 'nullish<module>';
-      return empty.length ? optionalOf('module') : 'module';
+      let held = 'module';
+      if (namespaces.mixed) {
+        // With numbers, strings or booleans (`typeof ns | number`): a union whose namespace
+        // member is the module's number.
+        const members = new Set(type.types.filter(part => !empty.includes(part))
+          .map(part => namespaceTypeModules(checker, modules, part) ? 'module' : part.flags & F.BooleanLiteral ? 'bool' : valueType(part)));
+        held = unionType([...members]);
+        if (!unionOf(held)) return undefined;
+      }
+      if (empty.some(part => part.flags & F.Null) && empty.some(part => !(part.flags & F.Null))) return `nullish<${held}>`;
+      return empty.length ? optionalOf(held) : held;
     }
     if (type.flags & F.TypeParameter) {
       if (type.isThisType) {
@@ -2092,6 +2110,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             const union = unionType([callable, ...objects, ...others.filter(type => UNION_PRIMITIVES.includes(type))]);
             if (unionOf(union)) return empty ? optionalOf(union) : union;
           }
+        }
+      }
+      if (defined.length > 1 && defined.some(part => part.getCallSignatures().length)) {
+        // Functions of one compiled signature beside numbers, strings and booleans
+        // (`Object.values` of a namespace exporting both): a union holding an owned function.
+        const functions = defined.filter(part => part.flags & F.Object && part.getCallSignatures().length
+          && !part.getConstructSignatures().length && !checker.getPropertiesOfType(part).length);
+        const signatures = new Set(functions.map(part => valueType(part)));
+        const others = new Set(defined.filter(part => !functions.includes(part))
+          .map(part => part.flags & F.BooleanLiteral ? 'bool' : valueType(part)));
+        const [signature] = signatures;
+        const callable = signatures.size === 1 && hasFn(signature) && toFunc(signature);
+        if (callable && others.size && [...others].every(other => ['f64', 'bool', 'text'].includes(other))) {
+          const union = unionType([callable, ...others]);
+          if (unionOf(union)) return empty ? optionalOf(union) : union;
         }
       }
       if (defined.length > 1 && instances.every(Boolean)) {
@@ -2552,7 +2585,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A member flowing into a union (or an optional or nullable union). The union owns an
       // array member: a local moves in at its last use (JavaScript would share it).
       if ((elementOf(value.type) || typedOf(value.type)) && node) value = owned(value, node);
-      value = { type: union.type, ir: { kind: 'union', op: 'wrap', value: value.ir, type: union.type } };
+      value = { type: union.type, ir: { kind: 'union', op: unionWrapOp(value.type), value: value.ir, type: union.type } };
       if (value.type === target) return value.ir;
     } else if (union && unionOf(definedOf(value.type)) === undefined && union.members.includes(definedOf(value.type))) {
       // The optional chain owns a fresh array on its defined path. Transfer
@@ -2562,7 +2595,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (collection && node) value = owned(value, node);
       const name = '__tsr_chain' + chainCount++;
       value = { type: optionalOf(union.type), ir: { kind: 'optionalchain', input: value.ir, name,
-        then: { kind: 'union', op: 'wrap', value: { kind: collection ? 'move' : 'variable', name }, type: union.type } } };
+        then: { kind: 'union', op: unionWrapOp(member), value: { kind: collection ? 'move' : 'variable', name }, type: union.type } } };
       if (value.type === target) return value.ir;
     }
     // Rewrap each possible member, keeping undefined. A guard may have
@@ -2596,7 +2629,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const name = '__tsr_chain' + chainCount++;
       const held = { kind: 'variable', name };
-      const wrap = member => ({ kind: 'union', op: 'wrap', type: union.type,
+      const wrap = member => ({ kind: 'union', op: unionWrapOp(member), type: union.type,
         value: { kind: 'union', op: 'get', value: held, type: member } });
       const repacked = possible.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
         test: { kind: 'union', op: 'is', value: held, type: member }, yes: wrap(member), no: rest }), wrap(possible.at(-1)));
@@ -7401,6 +7434,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!isPure(uNode) || !isPure(nNode)) fail(node, 'loose equality of a union needs operands without side effects');
         const members = unionOf(definedOf(u.type) ?? u.type);
         if (members.includes('bigint')) fail(node, 'narrow a bigint union before loose equality with a number');
+        if (members.includes('module')) {
+          fail(node, 'loose equality of a module namespace object with a number throws a TypeError (it has no valueOf or toString); narrow the union or use ===');
+        }
         const held = definedOf(u.type) ? { kind: 'unwrap', value: u.ir } : u.ir;
         const number = member => {
           const get = { kind: 'union', op: 'get', value: held, type: member };
@@ -8931,6 +8967,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (irType === 'bool') return { t: 'bool' };
     if (irType === 'text') return { t: 'text' };
     if (irType === 'date') return { t: 'date' };
+    if (unionOf(irType)?.includes('module')) unsupported('a module namespace in a union with other values');
     if (unionOf(irType)) return { t: 'union' };
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
@@ -8997,7 +9034,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const members = unionOf(irType);
     if (members) {
       if (members.every(member => ['f64', 'bool', 'text', 'bigint', 'symbol'].includes(member))) return { t: 'union' };
-      unsupported('a union of objects');
+      unsupported(members.includes('module') ? 'a module namespace in a union with other values' : 'a union of objects');
     }
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
@@ -15453,6 +15490,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // ECMAScript ToString for the values string concatenation and templates accept.
   function toText(value, node, empty = undefined) {
+    // A union local TypeScript narrowed here (`if (typeof v !== 'function') s += v`): only
+    // the members it can hold are converted.
+    if (unionOf(value.type) && node && ts.isIdentifier(node)) {
+      const narrowed = valueType(checker.getTypeAtLocation(node));
+      const members = unionOf(value.type);
+      if (narrowed && narrowed !== value.type
+          && (unionOf(narrowed)?.every(member => members.includes(member)) || members.includes(narrowed))) {
+        value = { type: narrowed, ir: coerce(value, narrowed, node) };
+        if (value.type === 'text') return value.ir;
+      }
+    }
     if (value.type === 'text') return value.ir;
     if (value.type === 'date') return { kind: 'datecall', op: 'tostring', args: [value.ir] };
     if (value.type === 'host<buffer>') return host.bufferText(value);
@@ -15461,7 +15509,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === DYN) return dynamic.text(value);
     // A module namespace object has a null prototype and no toString or valueOf, so converting
     // one to a string throws a TypeError in Node.js (Object.prototype.toString.call gives its tag).
-    if ([value.type, definedOf(value.type), nullishOf(value.type)].includes('module')) {
+    if ([value.type, definedOf(value.type), nullishOf(value.type)].includes('module')
+        || unionOf(definedOf(value.type) ?? nullishOf(value.type) ?? value.type)?.includes('module')) {
       fail(node, 'converting a module namespace object to a string throws a TypeError (it has no toString); use Object.prototype.toString.call(ns) for its tag');
     }
     // A URL is its `href`, search parameters their serialization (their `toString`).
@@ -15865,6 +15914,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (unionOf(primitive.type)?.every(t => ['f64', 'text', 'bool', 'date'].includes(t))) {
       return { type: 'f64', ir: { kind: 'union', op: 'number', value: primitive.ir, type: 'f64' } };
+    }
+    if ([primitive.type, definedOf(primitive.type)].includes('module') || unionOf(definedOf(primitive.type) ?? primitive.type)?.includes('module')) {
+      fail(node, 'converting a module namespace object to a number throws a TypeError (it has no valueOf or toString)');
     }
     fail(node, 'unsupported numeric conversion of ' + primitive.type);
   }
@@ -17368,6 +17420,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // has a fixed layout, so a present field needs no synthetic Some/unwrap.
     if (!changes && ts.isBindingElement(target.parent) && importGroups.has(target.parent.parent.parent)
         && definedOf(declared) === value.type) declared = value.type;
+    // An owned function value (a tuple's function element) keeps its owned form.
+    if (fnOf(declared) && fnFromFunc(value.type) === declared) declared = value.type;
     const local = bindLocal(target, { type: declared, mutable: changes }, locals);
     return [{ kind: 'let', name: local.name, type: declared, mutable: changes, value: coerce(value, declared, target) }];
   }
