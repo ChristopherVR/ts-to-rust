@@ -54,47 +54,110 @@ for (const typed of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint1
 }
 `;
 
-// Timers for top-level await (only a graph with async modules has them): `setTimeout` on a
-// virtual clock, each timer firing once the promise jobs run out, as Node fires timers after
-// the jobs of the task that set them. Node orders pending timers by expiry: the time on its loop
-// clock when they were set (the same for all the timers one task sets) plus their delay. Timers
-// set by different tasks are only ordered when the later one's delay is at least the earlier
-// one's: otherwise their order depends on how long the code between them took, and the
-// evaluation fails. None may be pending when loading ends (Node would fire it among the
+// Timers for top-level await (only a graph with async modules has them): `setTimeout` and
+// `setInterval` on a virtual clock, each timer firing once the promise jobs run out, as Node fires
+// timers after the jobs of the task that set them. Node orders pending timers by expiry: the time
+// on its loop clock when they were set (the same for all the timers one task sets) plus their
+// delay. Timers set by different tasks are only ordered when the later one's delay is at least
+// the earlier one's: otherwise their order depends on how long the code between them took, and
+// the evaluation fails. An interval sets its next timer in the task that fired it.
+// `setImmediate` callbacks run in order, each after the promise jobs run out, while no timer is
+// pending: which of a timer and an immediate runs first depends on when the loop's timer phase
+// starts, so an immediate and a timer pending at once fail. `queueMicrotask` queues a job among
+// the promise jobs. None may be pending when loading ends (Node would run it among the
 // program's calls).
 const TIMERS = `
 {
   const pending = [];
+  const immediates = [];
   let task = 0;
   let tasks = 0;
   let base = 0;
   let order = 0;
-  globalThis.setTimeout = function setTimeout(callback, delay, ...args) {
-    if (typeof callback !== 'function') throw new TypeError('setTimeout needs a function');
+  let failure;
+  const RealPromise = Promise;
+  const MIXED = 'a timer and a setImmediate callback pending at once: which runs first depends on when Node\\'s loop reaches its timer phase';
+  function schedule(callback, delay, args, repeat, handle) {
+    if (typeof callback !== 'function') throw new TypeError('a timer needs a function');
     delay = Number(delay);
     if (!(delay >= 1 && delay <= 2147483647)) delay = 1;
+    if (immediates.length) throw new Error(MIXED);
     if (pending.some(timer => timer.task !== task && timer.delay > delay)) {
       throw new Error('a timer set while a longer timer of an earlier task is pending: Node orders them by how long the code between them took');
     }
-    const handle = Object.freeze({ __proto__: null });
-    pending.push({ handle, callback, args, delay, task, expiry: base + delay, order: order++ });
+    handle ??= Object.freeze({ __proto__: null });
+    pending.push({ handle, callback, args, delay, repeat, task, expiry: base + delay, order: order++ });
     return handle;
+  }
+  globalThis.setTimeout = function setTimeout(callback, delay, ...args) {
+    return schedule(callback, delay, args, false);
   };
-  globalThis.clearTimeout = function clearTimeout(handle) {
+  globalThis.setInterval = function setInterval(callback, delay, ...args) {
+    return schedule(callback, delay, args, true);
+  };
+  // clearTimeout and clearInterval cancel either kind, as in Node.
+  globalThis.clearTimeout = globalThis.clearInterval = function clearTimeout(handle) {
     const index = pending.findIndex(timer => timer.handle === handle);
     if (index >= 0) pending.splice(index, 1);
+    const running = pending.cleared;
+    if (running && running.handle === handle) running.stopped = true;
+  };
+  globalThis.setImmediate = function setImmediate(callback, ...args) {
+    if (typeof callback !== 'function') throw new TypeError('setImmediate needs a function');
+    if (pending.length) throw new Error(MIXED);
+    const handle = Object.freeze({ __proto__: null });
+    immediates.push({ handle, callback, args });
+    return handle;
+  };
+  globalThis.clearImmediate = function clearImmediate(handle) {
+    const index = immediates.findIndex(item => item.handle === handle);
+    if (index >= 0) immediates.splice(index, 1);
+  };
+  // A throwing microtask is an uncaught exception in Node: loading fails.
+  globalThis.queueMicrotask = function queueMicrotask(callback) {
+    if (typeof callback !== 'function') throw new TypeError('queueMicrotask needs a function');
+    RealPromise.resolve().then(() => {
+      try {
+        callback();
+      } catch (error) {
+        failure ??= { error };
+      }
+    });
+  };
+  const check = () => {
+    if (failure) throw failure.error;
   };
   Object.defineProperty(globalThis, '__tsr_timers', { value: {
     fire() {
+      check();
+      if (immediates.length) {
+        const item = immediates.shift();
+        task = ++tasks;
+        item.callback(...item.args);
+        return true;
+      }
       if (!pending.length) return false;
       pending.sort((a, b) => a.expiry - b.expiry || a.order - b.order);
       const timer = pending.shift();
       task = ++tasks;
       base = timer.expiry;
-      timer.callback(...timer.args);
+      if (!timer.repeat) {
+        timer.callback(...timer.args);
+        return true;
+      }
+      pending.cleared = timer;
+      try {
+        timer.callback(...timer.args);
+      } finally {
+        pending.cleared = undefined;
+      }
+      if (!timer.stopped) schedule(timer.callback, timer.delay, timer.args, true, timer.handle);
       return true;
     },
-    get pending() { return pending.length; },
+    get pending() {
+      check();
+      return pending.length + immediates.length;
+    },
   } });
 }
 `;
@@ -164,7 +227,7 @@ export function runModules(sources, links, entry, prelude = '', asyncFiles = [])
     // Each timer fires after the promise jobs run out (the context runs them after each call).
     while (!Object.hasOwn(state, 'error') && !state.done && vm.runInContext('__tsr_timers.fire()', context, { timeout: timeout() }));
     if (Object.hasOwn(state, 'error')) throw state.error;
-    if (!state.done) throw new Error('top-level await waits for something other than promise jobs and timers');
+    if (!state.done) throw new Error('top-level await waits for something other than promise jobs, timers and immediates (such as I/O, which compile-time evaluation cannot do: the program would see the files as they were when it was compiled)');
     if (vm.runInContext('__tsr_timers.pending', context)) {
       throw new Error('a timer is still pending when the modules finish loading: Node fires it among the program\'s calls');
     }

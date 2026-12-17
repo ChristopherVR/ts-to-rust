@@ -334,6 +334,114 @@ export function main(): string { return A + ' | ' + B + ' | ' + C + ' | ' + V + 
 `,
 }, ['main']));
 
+// With a key list or indentation, JSON.stringify writes the same live exports.
+test('JSON.stringify of a namespace with a key list or indentation', t => compareModules(t, {
+  'entry.ts': `import * as lib from './lib.js';
+import * as data from './data.js';
+export function main(): string {
+  const keys = ['b', 'sub', 'x', 'a'];
+  const both = [lib, data];
+  const before = JSON.stringify(data, keys, 1);
+  data.inc();
+  return JSON.stringify(lib, null, 2) + before + JSON.stringify(data, ['b', 'sub', 'x', 'a']) + JSON.stringify(data, undefined, '--')
+    + JSON.stringify(both[1]!, null, 0);
+}
+`,
+  'lib.ts': LIB,
+  'data.ts': "export const b = 'bee';\nexport let a = 1;\nexport function inc(): void { a++; }\nexport const list: number[] = [1, 2];\nexport * as sub from './sub.js';\nexport const z: boolean = true;\n",
+  'sub.ts': "export const x = 'X';\nexport const n: number = 4;\n",
+}, ['main']));
+
+// A stored import promise used any way (passed, raced, kept, aliased, grouped) is the one
+// promise of the import, fulfilling with the namespace when Node's loader settles it.
+test('stored import promises are values that fulfill with the namespace', t => compareModules(t, {
+  'entry.ts': `import * as lib from './lib.js';
+async function use(p: Promise<typeof lib>): Promise<string> { const m = await p; return m.label + (m === lib); }
+function keep(p: Promise<typeof import('./dyn.js')>, into: Promise<typeof import('./dyn.js')>[]): void { into.push(p); }
+export async function main(): Promise<string> {
+  const log: string[] = [];
+  const tick = (n: number): Promise<void> => n > 0 ? Promise.resolve().then(() => { log.push('t' + n); return tick(n - 1); }) : Promise.resolve();
+  const ticking = tick(16);
+  const pending = import('./dyn.js');
+  const kept: Promise<typeof import('./dyn.js')>[] = [];
+  keep(pending, kept);
+  pending.then(m => log.push('then:' + m.label));
+  const alias = Promise.resolve(pending);
+  const raced = Promise.race([pending, new Promise<never>(() => {})]).then(m => log.push('race:' + m.hits));
+  const m = await pending;
+  log.push('await:' + m.label + (alias === pending) + kept.length);
+  const [a, n] = await Promise.all([pending, 4]);
+  log.push('all:' + a.hit() + n + (await kept[0]!).hits);
+  const p = import('./lib.js');
+  const held = { p };
+  log.push(await use(p) + (await held.p).count);
+  await raced;
+  await ticking;
+  return log.join(' ');
+}
+`,
+  'lib.ts': LIB,
+  'dyn.ts': "export const label: string = 'dyn';\nexport let hits = 0;\nexport function hit(): number { return ++hits; }\n",
+}, ['main']));
+
+// What import(path) gives for a runtime path is the selected module's namespace: it can be
+// stored and returned, and so can the import's promise, typed as the candidate namespaces.
+test('import(path) namespaces and promises can be stored and returned', t => compareModules(t, {
+  'entry.ts': `import * as lib from './lib.js';
+import * as other from './other.js';
+type NS = typeof lib | typeof other;
+type Path = './lib.js' | './other.js';
+async function load(path: Path): Promise<NS> { const m = await import(path); return m; }
+function start(path: Path): Promise<NS> { return import(path); }
+async function pick(path: Path): Promise<string> {
+  const p = import(path);
+  const held: Promise<NS>[] = [p];
+  const m = await p;
+  const again = await held[0]!;
+  return \`\${m.label}\${again.count}\${again === m}\`;
+}
+export async function main(): Promise<string> {
+  const a = await load('./other.js');
+  const b = await load('./lib.js');
+  const all: NS[] = [a, b];
+  const started = await Promise.all([start('./other.js'), start('./lib.js')]);
+  return all.map(m => m.label).join() + (a === other) + (b === lib) + started.map(m => m.title).join() + (started[0] === a)
+    + await pick('./other.js') + await pick('./lib.js');
+}
+`,
+  'lib.ts': LIB,
+  'other.ts': OTHER,
+}, ['main']));
+
+// setInterval, setImmediate and queueMicrotask at load time, in Node's order: the interval
+// fires on the virtual clock, the microtask among b's promise jobs, the immediates in turn.
+test('top-level await can wait for intervals, immediates and microtasks', t => compareModules(t, {
+  'log.ts': 'export const order: string[] = [];\n',
+  'a.ts': `import { order } from './log.js';
+order.push('a1');
+await new Promise<void>(resolve => { let n = 0; const id = setInterval(() => { order.push('i' + ++n); if (n === 3) { clearInterval(id); resolve(); } }, 2); });
+order.push('a2');
+export const A: number = order.length;
+`,
+  'b.ts': `import { order } from './log.js';
+order.push('b');
+queueMicrotask(() => order.push('micro'));
+await Promise.resolve();
+order.push('b2');
+export const B: number = order.length;
+`,
+  'entry.ts': `import { A } from './a.js';
+import { B } from './b.js';
+import { order } from './log.js';
+await new Promise<void>(resolve => setImmediate(() => {
+  order.push('imm1');
+  queueMicrotask(() => order.push('m2'));
+  setImmediate(() => { order.push('imm2'); resolve(); });
+}));
+export function main(): string { return A + ' | ' + B + ' | ' + order.join(); }
+`,
+}, ['main']));
+
 test('namespace values and cycles that cannot be compiled exactly fail at conversion', t => {
   const lib = { 'lib.ts': LIB };
   const cycle = line => ({
@@ -373,8 +481,17 @@ export function main(): string {
 export function main(): string { const objs: { label: string }[] = [lib, { label: 'x' }]; return objs[0]!.label; }` }, /got module/u],
     ['Object.values of a namespace with functions', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { return String(Object.values(lib).length); }` }, /Object\.values of this module namespace|Object\.values of a module namespace with function/u],
-    ['JSON.stringify of a namespace with indentation', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { return JSON.stringify(lib, null, 2); }` }, /JSON\.stringify of a module namespace takes no replacer or indentation/u],
+    ['JSON.stringify of a namespace with a replacer function', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { return JSON.stringify(lib, (k, v) => v, 2); }` }, /JSON\.stringify of a module namespace with a replacer function is unsupported/u],
+    ['JSON.stringify of a namespace with an indentation that runs code', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+function gap(): number { lib.bump(); return 2; }
+export function main(): string { return JSON.stringify(lib, null, gap()); }` }, /must be a literal or a name: store it in a local first/u],
+    ['a top-level immediate and timer pending at once', {
+      'entry.ts': "await new Promise<void>(resolve => { setTimeout(resolve, 5); setImmediate(() => {}); });\nexport function main(): string { return 'x'; }\n",
+    }, /a timer and a setImmediate callback pending at once/u],
+    ['a top-level interval still running when the modules load', {
+      'entry.ts': "await new Promise<void>(resolve => { setInterval(() => {}, 5); resolve(); });\nexport function main(): string { return 'x'; }\n",
+    }, /a timer is still pending when the modules finish loading/u],
     ['top-level timers of different tasks in an order that depends on timing', {
       'a.ts': 'await new Promise<void>(resolve => setTimeout(resolve, 5));\nexport const A: number = 1;\n',
       'c.ts': 'await new Promise<void>(resolve => setTimeout(resolve, 3));\nawait new Promise<void>(resolve => setTimeout(resolve, 1));\nexport const C: number = 2;\n',

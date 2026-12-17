@@ -73,6 +73,34 @@ export async function constructed(): Promise<string> {
 `, ['fields', 'constructed']);
 });
 
+// The class may be generic, or derived without a constructor of its own (the implicit one
+// passes its arguments on).
+test('thenable field initializers in generic and derived classes', async t => {
+  await compareAwaited(t, LOG + `
+class Cell<T> {
+  constructor(public value: T) {}
+  ready = { then: (ok: (v: T) => void) => ok(this.value) };
+}
+class Base {
+  constructor(public log: Log, public n: number, public tag = 'b') { log.put('base' + n + tag); }
+}
+class Derived extends Base {
+  extra = 2;
+  done = { then: (ok: (v: string) => void) => { this.log.put('then'); ok(this.tag + (this.n + this.extra)); } };
+}
+export async function main(): Promise<string> {
+  const log = new Log();
+  const c = new Cell<string>('x');
+  c.value = 'y';
+  const n = new Cell(5);
+  const d = new Derived(log, 3);
+  d.n = 7;
+  const all = await Promise.all([d.done, new Derived(log, 1, 'q').done]);
+  return (await c.ready) + (await n.ready) + log.text + all.join(',') + await Promise.resolve(d.done);
+}
+`, ['main']);
+});
+
 test('a then function naming its own const reads the receiver', async t => {
   await compareAwaited(t, `
 const shared = { count: 2, then: (ok: (v: number) => void) => ok(shared.count * 10) };

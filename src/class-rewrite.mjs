@@ -229,7 +229,24 @@ function receiverLiteral(node, checker, fresh, sources, asSource, fail) {
       const early = constructor && (function returns(child) {
         return ts.isReturnStatement(child) || !ts.isFunctionLike(child) && !ts.isClassLike(child) && ts.forEachChild(child, returns);
       })(constructor.body);
-      if (owner.typeParameters?.length || early || !constructor && derived) return;
+      if (early) return;
+      // A derived class without a constructor gets one passing its arguments on, as the
+      // implicit one does: the base's single construct signature gives the parameters.
+      let implicit;
+      if (!constructor && derived) {
+        const extendsClause = owner.heritageClauses.find(clause => clause.token === K.ExtendsKeyword).types[0];
+        const signatures = checker.getTypeAtLocation(extendsClause.expression).getConstructSignatures();
+        if (signatures.length !== 1) return;
+        const parameters = signatures[0].getParameters().map((parameter, index) => {
+          const declaration = parameter.valueDeclaration;
+          const rest = declaration && ts.isParameter(declaration) && declaration.dotDotDotToken;
+          const optional = declaration && ts.isParameter(declaration) && (declaration.questionToken || declaration.initializer);
+          const name = '__tsr_base' + index;
+          const typeText = checker.typeToString(checker.getTypeOfSymbolAtLocation(parameter, extendsClause), owner, ts.TypeFormatFlags.NoTruncation);
+          return { text: `${rest ? '...' : ''}${name}${optional && !rest ? '?' : ''}: ${typeText}`, arg: (rest ? '...' : '') + name };
+        });
+        implicit = parameters;
+      }
       const name = field.name.getText();
       (function direct(child) {
         if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression) && child.expression.name.text === 'then') {
@@ -240,7 +257,7 @@ function receiverLiteral(node, checker, fresh, sources, asSource, fail) {
         }
         ts.forEachChild(child, direct);
       })(owner);
-      backReference = { owner, constructor, name };
+      backReference = { owner, constructor, name, implicit };
     }
   }
   const concise = ts.isBlock(statement.parent) || ts.isSourceFile(statement.parent) ? undefined : statement;
@@ -402,24 +419,30 @@ function receiverLiteral(node, checker, fresh, sources, asSource, fail) {
   const constructor = `constructor(${params.join(', ')}) { ${assignments.join(' ')} }`;
   let extra;
   if (backReference) {
-    const { owner, constructor, name: key } = backReference;
+    const { owner, constructor, name: key, implicit } = backReference;
     const set = `this.${key}.${outer}(this);`;
     extra = constructor ? { at: constructor.body.end - 1, text: ` ${set} ` }
+      : implicit ? { at: owner.members.pos, text: ` constructor(${implicit.map(p => p.text).join(', ')}) { super(${implicit.map(p => p.arg).join(', ')}); ${set} }` }
       : { at: owner.members.pos, text: ` constructor() { ${set} }` };
   }
-  return { name, start, concise, extra, moduleLevel: ts.isSourceFile(statement.parent), declaration: `${outer && !backReference ? `const ${outer}: ${outerType} = this;\n` : ''}${snapshots.join('\n')}class ${name} { ${declarations.join(' ')} ${constructor} ${methods.join('\n')} }\n`,
-    expression: `new ${name}(${args.join(', ')})` };
+  // A generic class's receiver takes the class's type parameters.
+  const generic = backReference?.owner.typeParameters?.length ? backReference.owner.typeParameters : undefined;
+  return { name, start, concise, extra, moduleLevel: ts.isSourceFile(statement.parent), declaration: `${outer && !backReference ? `const ${outer}: ${outerType} = this;\n` : ''}${snapshots.join('\n')}class ${name}${generic ? `<${generic.map(p => p.getText()).join(', ')}>` : ''} { ${declarations.join(' ')} ${constructor} ${methods.join('\n')} }\n`,
+    expression: `new ${name}${generic ? `<${generic.map(p => p.name.text).join(', ')}>` : ''}(${args.join(', ')})` };
 }
 
 // The method a promise-forwarding class `then` becomes (see `forwardingThen`). The compiler
 // finds it by this name (src/transpile.mjs, thenBinding).
 export const THEN_PROMISE = '__tsr_thenPromise';
 
-// A query builder's generic `then<R1, R2>(onfulfilled?, onrejected?)` whose body ends by
-// forwarding both parameters to a promise: `{ ...; return promise.then(onfulfilled, onrejected); }`.
-// Returns the promise expression's access, or undefined. The parameters may only appear there.
-function forwardingThen(member, checker, program) {
-  if (!ts.isMethodDeclaration(member) || member.name?.getText() !== 'then' || !member.typeParameters?.length
+// A query builder's `then(onfulfilled?, onrejected?)` (usually generic) whose body ends by
+// forwarding both parameters to a promise: `{ ...; return promise.then(onfulfilled, onrejected); }`,
+// or to `super.then` when the base class's then forwards. Returns `{ access, inspected }`: the
+// promise expression's access and the parameters the body otherwise only inspects (tests
+// whether they are functions, null or undefined), or undefined.
+// `superForwards(member)` tells whether `super.then` in the member's class is itself forwarding.
+function forwardingThen(member, checker, program, superForwards = () => false) {
+  if (!ts.isMethodDeclaration(member) || member.name?.getText() !== 'then'
       || !member.body || member.asteriskToken || member.modifiers?.some(mod => mod.kind === K.StaticKeyword
         || mod.kind === K.AsyncKeyword || mod.kind === K.AbstractKeyword)
       || !member.parameters.length || member.parameters.length > 2
@@ -428,22 +451,84 @@ function forwardingThen(member, checker, program) {
   const call = last && ts.isReturnStatement(last) && last.expression && ts.skipParentheses(last.expression);
   if (!call || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression) || call.questionDotToken
       || call.expression.questionDotToken || call.expression.name.text !== 'then') return;
+  const toSuper = call.expression.expression.kind === K.SuperKeyword;
   const symbol = checker.getTypeAtLocation(call.expression.expression).getSymbol();
-  if (symbol?.name !== 'Promise' || !symbol.declarations?.length
+  if (toSuper ? !superForwards(member) : symbol?.name !== 'Promise' || !symbol.declarations?.length
       || !symbol.declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return;
   const params = member.parameters.map(param => checker.getSymbolAtLocation(param.name));
   if (call.arguments.length !== params.length || call.arguments.some((arg, i) =>
     !ts.isIdentifier(arg) || checker.getSymbolAtLocation(arg) !== params[i])) return;
-  // No other use of the parameters, no earlier return and no arguments object.
+  // No other use of the parameters but tests, no earlier return and no arguments object.
   let plain = true;
+  const inspected = [];
   (function scan(node, inFunction, inPlainFunction) {
     if (!plain || call.arguments.includes(node)) return;
-    if (ts.isIdentifier(node) && (params.includes(checker.getSymbolAtLocation(node)) || node.text === 'arguments' && !inPlainFunction)) plain = false;
+    if (ts.isIdentifier(node) && params.includes(checker.getSymbolAtLocation(node))) {
+      const found = inspection(node, params.indexOf(checker.getSymbolAtLocation(node)) ? '__tsr_r' : '__tsr_f');
+      if (found) inspected.push(found);
+      else plain = false;
+    }
+    if (ts.isIdentifier(node) && node.text === 'arguments' && !inPlainFunction) plain = false;
     if (ts.isReturnStatement(node) && node !== last && !inFunction) plain = false;
     ts.forEachChild(node, child => scan(child, inFunction || ts.isFunctionLike(child),
       inPlainFunction || ts.isFunctionLike(child) && !ts.isArrowFunction(child)));
   })(member.body, false, false);
-  return plain ? call.expression : undefined;
+  return plain ? { access: call.expression, inspected } : undefined;
+}
+
+// A use of a callback parameter that only tells whether it is a function, null or undefined
+// (a condition, `typeof cb` or a comparison with null or undefined), as the replacement that
+// reads the callback's tag instead.
+function inspection(node, tag) {
+  const outer = node => {
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    return node;
+  };
+  // Where only the truth of a value counts.
+  const condition = node => {
+    const use = outer(node);
+    const parent = use.parent;
+    return ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken
+      || (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === use
+      || ts.isConditionalExpression(parent) && parent.condition === use || ts.isForStatement(parent) && parent.condition === use
+      || ts.isBinaryExpression(parent) && [K.AmpersandAmpersandToken, K.BarBarToken].includes(parent.operatorToken.kind) && condition(parent);
+  };
+  const at = (node, text) => ({ start: node.getStart(), end: node.end, text });
+  if (condition(node)) return at(node, `(${tag} === 2)`);
+  const use = outer(node);
+  const parent = use.parent;
+  if (ts.isTypeOfExpression(parent)) return at(parent, `(${tag} === 2 ? 'function' : ${tag} === 1 ? 'object' : 'undefined')`);
+  if (!ts.isBinaryExpression(parent)) return;
+  const other = ts.skipParentheses(parent.left === use ? parent.right : parent.left);
+  const empty = other.kind === K.NullKeyword ? 1 : ts.isIdentifier(other) && other.text === 'undefined'
+    || ts.isVoidExpression(other) && ts.isLiteralExpression(other.expression) ? 0 : undefined;
+  if (empty === undefined) return;
+  const op = parent.operatorToken.kind;
+  if (op === K.EqualsEqualsToken) return at(parent, `(${tag} !== 2)`);
+  if (op === K.ExclamationEqualsToken) return at(parent, `(${tag} === 2)`);
+  if (op === K.EqualsEqualsEqualsToken) return at(parent, `(${tag} === ${empty})`);
+  if (op === K.ExclamationEqualsEqualsToken) return at(parent, `(${tag} !== ${empty})`);
+}
+
+// The text from start to end with the replacements made.
+function spliced(text, start, end, replacements) {
+  let out = '';
+  for (const item of [...replacements].sort((a, b) => a.start - b.start)) {
+    out += text.slice(start, item.start) + item.text;
+    start = item.end;
+  }
+  return out + text.slice(start, end);
+}
+
+// What a promise-forwarding then is passed, as the number its promise method takes: 0 for
+// undefined, 1 for null, 2 for a function (await and promise resolution pass functions).
+function callbackTag(arg) {
+  if (!arg) return '0';
+  const bare = ts.skipParentheses(arg);
+  if (bare.kind === K.NullKeyword) return '1';
+  if (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare)) return '2';
+  const name = bare.getText();
+  return `(${name} === undefined ? 0 : ${name} === null ? 1 : 2)`;
 }
 
 // A call `receiver.then(a, b)` on such a class runs the body up to the promise and forwards the
@@ -454,20 +539,6 @@ const effectFree = arg => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg
 
 function forwardingThens(program, files, checker, edits, fail) {
   const classes = new Map();
-  for (const file of files) {
-    (function visit(node) {
-      if (ts.isClassLike(node)) {
-        const then = node.members.find(member => member.name?.getText() === 'then');
-        const access = then && !node.members.some(member => member.name?.getText() === THEN_PROMISE) && forwardingThen(then, checker, program);
-        if (access) {
-          if (!ts.isSourceFile(node.parent)) fail(then, 'a promise-forwarding then method must belong to a module-level class');
-          classes.set(checker.getTypeAtLocation(node).getSymbol(), { then, access });
-        }
-      }
-      ts.forEachChild(node, visit);
-    })(file);
-  }
-  if (!classes.size) return false;
   const forwarding = type => {
     for (let base = type; base; base = checker.getBaseTypes(base)[0]) {
       const info = classes.get(base.getSymbol());
@@ -475,13 +546,41 @@ function forwardingThens(program, files, checker, edits, fail) {
       if (!(base.flags & ts.TypeFlags.Object) || !(base.objectFlags & ts.ObjectFlags.ClassOrInterface)) return;
     }
   };
+  // A subclass's then that ends with `super.then(onfulfilled, onrejected)` forwards to the
+  // promise its base forwards to, so classes are found until no more are.
+  const superForwards = member => {
+    const base = checker.getBaseTypes(checker.getTypeAtLocation(member.parent))[0];
+    return Boolean(base && forwarding(base));
+  };
+  for (let found = true; found;) {
+    found = false;
+    for (const file of files) {
+      (function visit(node) {
+        if (ts.isClassLike(node) && !classes.has(checker.getTypeAtLocation(node).getSymbol())) {
+          const then = node.members.find(member => member.name?.getText() === 'then');
+          // A local class's then that is not generic stays an ordinary thenable method.
+          const info = then && !node.members.some(member => member.name?.getText() === THEN_PROMISE)
+            && (ts.isSourceFile(node.parent) || then.typeParameters?.length) && forwardingThen(then, checker, program, superForwards);
+          if (info) {
+            if (!ts.isSourceFile(node.parent)) fail(then, 'a promise-forwarding then method must belong to a module-level class');
+            classes.set(checker.getTypeAtLocation(node).getSymbol(), { then, ...info });
+            found = true;
+          }
+        }
+        ts.forEachChild(node, visit);
+      })(file);
+    }
+  }
+  if (!classes.size) return false;
   for (const file of files) {
     (function visit(node) {
       // A subclass replacing then would need its own forwarding body.
       if (ts.isClassLike(node) && !classes.has(checker.getTypeAtLocation(node).getSymbol())
           && node.members.some(member => member.name?.getText() === 'then')) {
         const base = checker.getBaseTypes(checker.getTypeAtLocation(node))[0];
-        if (base && forwarding(base)) fail(node, 'a subclass cannot override a promise-forwarding then method');
+        if (base && forwarding(base)) {
+          fail(node, 'a subclass can override a promise-forwarding then method only with another one (ending with super.then(onfulfilled, onrejected) or a promise\'s then)');
+        }
       }
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'then'
           && !node.questionDotToken && !node.expression.questionDotToken && node.expression.expression.kind !== K.SuperKeyword) {
@@ -493,18 +592,35 @@ function forwardingThens(program, files, checker, edits, fail) {
           if (!node.arguments.every(effectFree)) fail(node, 'a promise-forwarding then call needs function, name or null arguments');
           if (receiver.isUnion()) fail(node.expression.expression, 'narrow the receiver of a promise-forwarding then call first');
           const at = node.expression.expression.end;
-          edits.get(file).push({ start: at, end: at, text: `.${THEN_PROMISE}()` });
+          edits.get(file).push({ start: at, end: at, text: `.${THEN_PROMISE}(${callbackTag(node.arguments[0])}, ${callbackTag(node.arguments[1])})` });
         }
       }
       ts.forEachChild(node, visit);
     })(file);
   }
-  for (const { then, access } of classes.values()) {
+  let overrides = 0;
+  for (const { then, access, inspected } of classes.values()) {
     const file = then.getSourceFile();
     const at = then.getStart();
     // The method returns the promise the body forwards to; TypeScript infers its type.
     edits.get(file).push({ start: at, end: at,
-      text: `${THEN_PROMISE}() ${file.text.slice(then.body.getStart(), access.expression.end)}; }\n  `, order: -1 });
+      text: `${THEN_PROMISE}(__tsr_f: number, __tsr_r: number) { void __tsr_f; void __tsr_r; ${
+        spliced(file.text, then.body.getStart() + 1, access.expression.end, inspected)}${access.expression.kind === K.SuperKeyword ? `.${THEN_PROMISE}(__tsr_f, __tsr_r)` : ''}; }\n  `, order: -1 });
+    // A then that is not generic becomes one (its promise method is what runs), as the
+    // compiler instantiates generic methods only where they are called.
+    if (!then.typeParameters?.length) {
+      const at = then.name.end;
+      edits.get(file).push({ start: at, end: at, text: '<__TSR_T = never>' });
+    }
+    // An overriding then is only reached through its promise method, which overrides the
+    // base's: the method itself steps aside (the class still inherits a then for TypeScript).
+    const base = checker.getBaseTypes(checker.getTypeAtLocation(then.parent))[0];
+    if (base && forwarding(base)) {
+      edits.get(file).push({ start: then.name.getStart(), end: then.name.end, text: '__tsr_thenOverride' + overrides++ });
+      for (const modifier of then.modifiers ?? []) {
+        if (modifier.kind === K.OverrideKeyword) edits.get(file).push({ start: modifier.getStart(), end: modifier.end, text: '' });
+      }
+    }
   }
   return true;
 }
