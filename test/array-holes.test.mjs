@@ -130,7 +130,7 @@ export function liveFind(): string {
   const xs = [1, 2, 3, 4];
   const alias = xs;
   const seen: string[] = [];
-  const found = xs.find((x: number | undefined, i) => { if (i === 0) alias.length = 2; seen.push(String(x)); return false; });
+  const found = xs.find((x: number | undefined, i) => { if (i === 0) alias.length = Math.min(alias.length, 2); seen.push(String(x)); return false; });
   const idx = xs.findIndex((x: number | undefined, i) => { alias.push(9); return x === undefined; });
   const last = xs.findIndex((x: number | undefined, i) => { alias.shift(); return x === undefined; });
   return seen.join() + '|' + String(found) + '|' + String(idx) + '|' + String(last) + '|' + xs.join();
@@ -192,7 +192,7 @@ export function orderOf(): string {
   const seen: string[] = [];
   const at = (i: number): number => { seen.push('i' + i); return i; };
   const by = (n: number): number => { seen.push('v' + n); return n; };
-  a[at(1)]! += by(4);
+  a[at(1) >>> 0]! += by(4);
   a.length += by(1);
   return seen.join() + '|' + a.join() + '|' + String(a.length);
 }
@@ -448,6 +448,7 @@ test('sort and reverse of an array with holes kept or iterated as values', async
 // holes they are given: the callers' locals hold holes too.
 const CHANGED = `
 function grow(a: number[], n: number): void {
+  if (!Number.isInteger(n) || n < 0) return;
   a[a.length + n] = n;
   a.length += 1;
 }
@@ -540,5 +541,83 @@ test('writes past the end of arrays that cannot hold holes fail at conversion', 
     ['a length increment of a parameter given a field', 'class K { xs: string[] = []; }\nfunction f(a: string[]): void { a.length++; }\nexport function g(): string { const k = new K(); f(k.xs); return k.xs.join(); }',
       /f may leave holes in the array it changes/u],
     ['a length growth of a call result', 'function h(): number[] { return [1]; }\nexport function g(): string { const a = h(); a.length += 2; return a.join(); }', message],
+  ]);
+});
+
+// Element writes the program shows land inside the array or at its end keep the dense array.
+const INSIDE = `
+const TABLE = [0, 0, 0];
+function slot(): number { return 1; }
+class Grid {
+  cells: number[] = [0, 0, 0];
+  #live: boolean[] = [true, true];
+  clear(): void { for (let i = 0; i < this.cells.length; i++) this.cells[i] = 0; }
+  set(i: number, v: number): void { if (Number.isInteger(i) && i >= 0 && i <= this.cells.length) this.cells[i] = v; }
+  negate(v: number): void { const k = this.cells.indexOf(v); if (k !== -1) this.cells[k] = -v; }
+  count(): void { for (let i = this.cells.length - 1; i >= 0; i--) this.cells[i] = i * 10; }
+  drop(at: number): void { if (!Number.isInteger(at) || at < 0 || at >= this.#live.length) return; this.#live[at] = false; }
+  live(): string { return this.#live.join(); }
+  trim(): void { this.cells.length = Math.min(this.cells.length, 2); }
+}
+function doubled(n: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) { const v = i * 2; out[i] = v; }
+  return out;
+}
+function bump(xs: number[]): void { for (let i = 0; i < xs.length; i++) { const x = xs[i]!; if (x > 1) xs[i] = x + 100; } }
+export function inside(): string {
+  const g = new Grid();
+  g.set(1, 5); g.set(3, 7); g.set(9, 1); g.set(-1, 1); g.set(0.5, 1);
+  const before = g.cells.join();
+  g.negate(7); g.clear(); g.count(); g.drop(1); g.drop(5); g.trim();
+  const a = doubled(4);
+  bump(a);
+  const list: number[] = [];
+  list.push(3, 4);
+  list[1] = 9;
+  list[list.length] = 10;
+  const mark = list.length;
+  list.push(11, 12);
+  list.length = mark;
+  TABLE[slot()] = 5;
+  TABLE[3] = 6;
+  const grid = new Array<number>(3).fill(0);
+  for (let i = 0; i < 3; i++) grid[i] = i + 1;
+  return [before, g.cells.join(), g.live(), a.join(), list.join(), TABLE.join(), grid.join()].join(' ');
+}
+// A write the program does not show stays inside makes a local an array with holes.
+export function sparse(): string {
+  const xs: number[] = [];
+  for (let k = 0; k < 6; k += 2) xs[k] = k;
+  const ys = [1, 2];
+  let n = 0;
+  for (const s of ['a', 'bb', 'ccc']) n += s.length;
+  ys[n] = 9;
+  ys[Math.floor(n / 2)] = 4;
+  return [xs.length, xs.join(), String(1 in xs), JSON.stringify(ys), ys.length].join(' ');
+}
+`;
+
+test('element writes shown to stay inside the array keep it dense, and other writes give a local holes', async t => {
+  await compareStrings(t, INSIDE, ['inside', 'sparse']);
+});
+
+// A write that may land past the end of an array that cannot hold holes fails at conversion
+// (the dense array would otherwise panic where JavaScript leaves holes or sets a property).
+test('writes that may land past the end of arrays that cannot hold holes fail at conversion', async t => {
+  const message = /an element write whose index may be past the end of the array is unsupported/u;
+  await rejects(t, [
+    ['a field at a parameter index', 'class K { xs: number[] = []; put(i: number): void { this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); return k.xs.join(); }', message],
+    ['module data at a parameter index', 'const M: number[] = [];\nexport function g(i: number): string { M[i] = 1; return M.join(); }', message],
+    ['a guarded field write after a call of the program', 'class K { xs = [1, 2]; f(): void { this.xs = []; } put(i: number): void { if (Number.isInteger(i) && i >= 0 && i < this.xs.length) { this.f(); this.xs[i] = 1; } } }\nexport function g(): string { const k = new K(); k.put(1); return k.xs.join(); }', message],
+    ['a guarded write after a pop', 'export function g(a: number[]): string { for (let i = 0; i < a.length; i++) { a.pop(); a[i] = 1; } return a.join(); }', message],
+    ['a fraction', 'export function g(a: number[]): string { const i = a.length / 2; if (i < a.length) a[i] = 1; return a.join(); }', message],
+    ['a value read from another collection', 'export function g(rows: number[][]): string { const row = rows[0]; if (row) row[2] = 1; return rows.join(); }', message],
+    ['a length that may grow a field', 'class K { xs: number[] = []; size(n: number): void { this.xs.length = n; } }\nexport function g(): string { const k = new K(); k.size(3); return k.xs.join(); }',
+      /a length change that may grow the array or set an invalid length is unsupported/u],
+    ['a negative index of an array with holes', 'export function g(): string { const a: number[] = []; for (let i = 0; i < 3; i++) a[i - 1] = i; return a.join(); }',
+      /needs an element write whose index is an integer from 0/u],
+    ['a parameter index of an array with holes', 'export function g(i: number): string { const a: number[] = []; a[i] = 1; return a.join(); }',
+      /needs an element write whose index is an integer from 0/u],
   ]);
 });

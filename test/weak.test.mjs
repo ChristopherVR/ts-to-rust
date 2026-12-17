@@ -395,7 +395,7 @@ export function maps(): string {
   const counts = new WeakMap<Node, number[]>();
   counts.set(n, [1, 2]);
   const c = counts.get(n);
-  if (c) c[0] = 9;
+  if (c && c.length > 0) c[0] = 9;
   const tk = tags.get(p), sk = sets.get(n);
   return [String(m.size), tk ? [...tk.keys()].join() : '', sk ? [...sk].join() : '', String(counts.get(n)?.join())].join('|');
 }

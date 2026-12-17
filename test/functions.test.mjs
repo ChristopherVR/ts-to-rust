@@ -567,7 +567,8 @@ test('dict spreads, Object.freeze, method.bind, conditional capturing closures, 
     function groupAndPush(items: string[]): string {
       const buckets: string[][] = [];
       for (let i = 0; i < items.length; i++) {
-        (buckets[i % 2] ??= []).push(items[i]!);
+        const k = i % 2;
+        if (k <= buckets.length) (buckets[k] ??= []).push(items[i]!);
       }
       const flat: string[] = [];
       for (const b of buckets) flat.push(...b);

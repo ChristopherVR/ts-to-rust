@@ -312,9 +312,11 @@ pub(crate) enum Mutation {
     /// `array.copyWithin(target, start, end)` for ordinary and typed arrays.
     CopyWithin,
     /// `array[index] = value`: an index at the end appends; one beyond it, or one that is not
-    /// an array index, panics (JavaScript would make a hole or a plain property).
+    /// an array index, panics (JavaScript would make a hole or a plain property). The front end
+    /// emits only writes it shows stay inside or at the end (src/array-bounds.mjs).
     SetIndex,
-    /// `array.length = n`: removes the elements from `n`; a greater length (holes) panics.
+    /// `array.length = n`: removes the elements from `n`; a greater length (holes) panics. The
+    /// front end emits only lengths it shows do not grow the array.
     SetLength,
     /// `typed.set(source, offset?)` of a typed array: the source is copied out first (it may
     /// be the same array), then written from the offset.

@@ -412,7 +412,8 @@ export function callTargets(): string {
 export function nestedIndex(): string {
   const a = [10, 20, 30];
   const idx = [2, 0];
-  [a[idx[0]!], a[idx[1]!]] = [1, 2];
+  const i = idx[0]!, j = idx[1]!;
+  if (Number.isInteger(i) && i >= 0 && i < a.length && Number.isInteger(j) && j >= 0 && j < a.length) [a[i], a[j]] = [1, 2];
   return a.join(',');
 }
 export function objectTargets(): string {

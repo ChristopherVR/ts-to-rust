@@ -544,7 +544,9 @@ function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, g
     if (at === undefined) return false;
     this.#index.delete(key);
     this.#data.delete(key);
-    this.#live[at] = false;
+    // (at is always inside the array; the test shows that to the bounds check.)
+    const slot = at >>> 0;
+    if (slot < this.#live.length) this.#live[slot] = false;
     this.#compact();
     return true;
   }
@@ -677,7 +679,9 @@ function setClass(name, element, numeric, fill, optionalElement, operations) {
     const at = this.#index.get(value);
     if (at === undefined) return false;
     this.#index.delete(value);
-    this.#live[at] = false;
+    // (at is always inside the array; the test shows that to the bounds check.)
+    const slot = at >>> 0;
+    if (slot < this.#live.length) this.#live[slot] = false;
     this.#size--;
     this.#compact();
     return true;

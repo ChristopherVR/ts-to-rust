@@ -136,7 +136,7 @@ test('ordinary array fields support indexed replacement and append', async t => 
 class Row {
   cells: number[] = [5, 7];
   change(i: number): void {
-    this.cells[i] = (this.cells[i] ?? 0) + 1;
+    if (Number.isInteger(i) && i >= 0 && i <= this.cells.length) this.cells[i] = (this.cells[i] ?? 0) + 1;
   }
   reset(): number { this.cells = [0]; return 1; }
 }
@@ -146,14 +146,14 @@ export function trace(): string {
   const row = new Row();
   row.change(1);
   row.change(2);
-  row.cells[0] = 9;
+  if (row.cells.length > 0) row.cells[0] = 9;
   return row.cells.join('/');
 }`, ['trace']);
   await rejects(t, [
     ['a value that replaces the array', 'export function f(): void { const r = new Row(); r.cells[0] = r.reset(); }',
       /cannot replace the array/u],
     ['a caught write', 'export function f(): void { const r = new Row(); try { r.cells[5] = 1; } catch {} }',
-      /array element write inside a try/u],
+      /array element write inside a try|an element write whose index may be past the end/u],
   ], source);
 });
 

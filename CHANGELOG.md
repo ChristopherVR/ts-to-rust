@@ -5,6 +5,16 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- No element write panics at run time any more. A write at an index known only at run time
+  (`a[i] = x`) compiles to the dense array when the program shows it lands inside the array or at
+  its end: a test against the length (`for (let i = 0; i < a.length; i++)`, `if (i <= a.length)`, an
+  early exit), an `indexOf` result tested `>= 0`, an iteration index, an appending loop over a local
+  made `[]`, or a literal no greater than the length the array is made with or was pushed to. Other
+  such writes make a `const` or `let` local an array with holes, and fail at conversion on fields,
+  module data and other arrays, as do length changes that may grow such an array and writes of an
+  array with holes whose index may not be an integer from 0 (see
+  [Writes past the end](docs/language/arrays.md#writes-past-the-end)).
+
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C
