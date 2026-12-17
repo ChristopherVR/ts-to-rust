@@ -55703,7 +55703,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return null;
   }
-  function readOnlyUse(node) {
+  function caughtReadOnlyUse(node) {
     let child = node;
     while (typescript_default.isParenthesizedExpression(child.parent) || typescript_default.isNonNullExpression(child.parent)) child = child.parent;
     const parent = child.parent;
@@ -55712,10 +55712,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const called = typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent;
       if (!called) return parent.name.text === "length";
       if (parent.parent.arguments.some(typescript_default.isSpreadElement)) return false;
-      if (["at", "slice"].includes(parent.name.text)) return readOnlyUse(parent.parent);
+      if (["at", "slice"].includes(parent.name.text)) return caughtReadOnlyUse(parent.parent);
       return ["join", "includes", "indexOf", "lastIndexOf", "toString"].includes(parent.name.text);
     }
-    if (typescript_default.isElementAccessExpression(parent) && parent.expression === child && !written2(parent) && !(typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent)) return readOnlyUse(parent);
+    if (typescript_default.isElementAccessExpression(parent) && parent.expression === child && !written2(parent) && !(typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent)) return caughtReadOnlyUse(parent);
     if (typescript_default.isTemplateSpan(parent)) return true;
     if (typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K24.PlusToken) return true;
     return typescript_default.isCallExpression(parent) && parent.arguments[0] === child && (typescript_default.isIdentifier(parent.expression) && parent.expression.text === "String" && builtin(parent.expression) || typescript_default.isPropertyAccessExpression(parent.expression) && typescript_default.isIdentifier(parent.expression.expression) && builtin(parent.expression.expression) && (parent.expression.expression.text === "JSON" && parent.expression.name.text === "stringify" || parent.expression.expression.text === "Array" && parent.expression.name.text === "isArray"));
@@ -55873,7 +55873,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             then: { kind: "variable", name: result }
           } };
         }
-        return boxInstanceValue({ type: fn.result, ir: call }, key, node, readOnlyUse(node));
+        return boxInstanceValue({ type: fn.result, ir: call }, key, node, caughtReadOnlyUse(node));
       }, missing(data(held)).ir, true);
       if (!bound) return dispatched;
       const evaluated = wrapBindings(bindings, dispatched);
@@ -56049,14 +56049,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (member.kind === "accessor") {
         const fn = dispatch(member, "get");
         types.add(fn.result);
-        return boxInstanceValue({ type: fn.result, ir: { kind: "call", name: fn.name, args: [object] } }, key, node, readOnlyUse(node));
+        return boxInstanceValue({ type: fn.result, ir: { kind: "call", name: fn.name, args: [object] } }, key, node, caughtReadOnlyUse(node));
       }
       types.add(member.type);
       return boxInstanceValue(
         { type: member.type, ir: { kind: "load", target: { kind: "field", object, field: member.ir } } },
         key,
         node,
-        readOnlyUse(node)
+        caughtReadOnlyUse(node)
       );
     }, fallback.ir, true);
     const [only] = types;

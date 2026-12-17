@@ -19374,7 +19374,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Whether the value of `node` is only read where a copy cannot be told from the value itself:
   // its length or an element read, a method that neither changes it nor passes it on, or a
   // conversion to a string or JSON.
-  function readOnlyUse(node) {
+  function caughtReadOnlyUse(node) {
     let child = node;
     while (ts.isParenthesizedExpression(child.parent) || ts.isNonNullExpression(child.parent)) child = child.parent;
     const parent = child.parent;
@@ -19387,11 +19387,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!called) return parent.name.text === 'length';
       if (parent.parent.arguments.some(ts.isSpreadElement)) return false;
       // An element, or a new array holding the same elements, is read only as it is used.
-      if (['at', 'slice'].includes(parent.name.text)) return readOnlyUse(parent.parent);
+      if (['at', 'slice'].includes(parent.name.text)) return caughtReadOnlyUse(parent.parent);
       return ['join', 'includes', 'indexOf', 'lastIndexOf', 'toString'].includes(parent.name.text);
     }
     if (ts.isElementAccessExpression(parent) && parent.expression === child && !written(parent)
-        && !(ts.isCallExpression(parent.parent) && parent.parent.expression === parent)) return readOnlyUse(parent);
+        && !(ts.isCallExpression(parent.parent) && parent.parent.expression === parent)) return caughtReadOnlyUse(parent);
     if (ts.isTemplateSpan(parent)) return true;
     if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.PlusToken) return true;
     return ts.isCallExpression(parent) && parent.arguments[0] === child && (ts.isIdentifier(parent.expression)
@@ -19545,7 +19545,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return { type: DYN, ir: { kind: 'bind', name: result, value: { kind: 'dyn', op: 'undefined', args: [] }, effects: [call],
             then: { kind: 'variable', name: result } } };
         }
-        return boxInstanceValue({ type: fn.result, ir: call }, key, node, readOnlyUse(node));
+        return boxInstanceValue({ type: fn.result, ir: call }, key, node, caughtReadOnlyUse(node));
       }, missing(data(held)).ir, true);
       if (!bound) return dispatched;
       // Null and undefined throw on the read, before the arguments.
@@ -19765,11 +19765,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (member.kind === 'accessor') {
         const fn = dispatch(member, 'get');
         types.add(fn.result);
-        return boxInstanceValue({ type: fn.result, ir: { kind: 'call', name: fn.name, args: [object] } }, key, node, readOnlyUse(node));
+        return boxInstanceValue({ type: fn.result, ir: { kind: 'call', name: fn.name, args: [object] } }, key, node, caughtReadOnlyUse(node));
       }
       types.add(member.type);
       return boxInstanceValue({ type: member.type, ir: { kind: 'load', target: { kind: 'field', object, field: member.ir } } },
-        key, node, readOnlyUse(node));
+        key, node, caughtReadOnlyUse(node));
     }, fallback.ir, true);
     const [only] = types;
     // (A thrown primitive or function would read as undefined.)
