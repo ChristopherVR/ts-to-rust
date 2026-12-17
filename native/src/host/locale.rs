@@ -81,6 +81,15 @@ pub mod __tsr_host_locale {
     /// The default locale is not one the program was compiled for: stop rather than format
     /// the date or number differently from Node.js.
     pub fn unsupported(tag: &[u16]) -> Vec<u16> {
+        stop(tag)
+    }
+
+    /// `unsupported` where the result is a list of strings (`formatToParts`).
+    pub fn unsupported_list(tag: &[u16]) -> Vec<Vec<u16>> {
+        stop(tag)
+    }
+
+    fn stop(tag: &[u16]) -> ! {
         ::std::panic!(
             "Locale formatting without a locale was compiled for the en-US default locale, but the host's default locale is {:?}; pass a locale",
             String::from_utf16_lossy(tag)

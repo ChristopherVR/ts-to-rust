@@ -5585,7 +5585,13 @@ impl<'m> Emitter<'m> {
         use DateOp as D;
         let locale = matches!(
             op,
-            D::ToLocaleString | D::ToLocaleDateString | D::ToLocaleTimeString
+            D::ToLocaleString
+                | D::ToLocaleDateString
+                | D::ToLocaleTimeString
+                | D::FormatToParts
+                | D::NewFormatter
+                | D::FormatRange
+                | D::FormatRangeToParts
         );
         if !locale && format.is_some() {
             return invalid("only Date locale methods accept a format");
@@ -5601,7 +5607,7 @@ impl<'m> Emitter<'m> {
                 .join(", "))
         };
         let arity = match op {
-            D::Now | D::New => 0..=0,
+            D::Now | D::New | D::NewFormatter => 0..=0,
             D::Utc => 0..=7,
             D::NewLocal => 2..=7,
             D::GetYear
@@ -5636,7 +5642,9 @@ impl<'m> Emitter<'m> {
             | D::ToUtcString
             | D::ToLocaleString
             | D::ToLocaleDateString
-            | D::ToLocaleTimeString => 1..=1,
+            | D::ToLocaleTimeString
+            | D::FormatToParts => 1..=1,
+            D::FormatRange | D::FormatRangeToParts => 2..=2,
             D::ToJson => 1..=2,
             D::SetTime | D::SetUtcDate | D::SetUtcMilliseconds => 2..=2,
             D::SetUtcFullYear | D::SetUtcMinutes => 2..=4,
@@ -5663,16 +5671,30 @@ impl<'m> Emitter<'m> {
                 }
             }
             D::New => (Scalar::date(), format!("{module}::Date::current()")),
-            D::ToLocaleString | D::ToLocaleDateString | D::ToLocaleTimeString => {
-                use crate::ir::{CalendarKind, DatePart as P, DateZone};
-                let (receiver, ty) = self.receiver(&args[0], scope)?;
-                if ty != Scalar::date() {
-                    return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
-                }
+            D::ToLocaleString
+            | D::ToLocaleDateString
+            | D::ToLocaleTimeString
+            | D::FormatToParts
+            | D::NewFormatter
+            | D::FormatRange
+            | D::FormatRangeToParts => {
+                use crate::ir::{CalendarKind, DatePart as P, DateRangePart as R, DateZone};
+                let date_time = |arg: &Expr| -> Result<String> {
+                    let (receiver, ty) = self.receiver(arg, scope)?;
+                    if ty != Scalar::date() {
+                        return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
+                    }
+                    Ok(format!("{receiver}.time()"))
+                };
+                // A formatter value formats the time its function is given.
+                let time = if op == D::NewFormatter {
+                    "time".to_owned()
+                } else {
+                    date_time(&args[0])?
+                };
                 let Some(format) = format.filter(|f| !f.parts.is_empty()) else {
                     return invalid("Date locale methods require format parts");
                 };
-                let time = format!("{receiver}.time()");
                 let digits = format.digits.map_or_else(
                     || format!("{module}::LATIN_DIGITS"),
                     |digits| format!("&{digits:?}"),
@@ -5708,41 +5730,137 @@ impl<'m> Emitter<'m> {
                     DateZone::Fixed { .. } => return invalid("invalid Date time zone offset"),
                     DateZone::Named { id } => format!("|t| {LOCAL}::in_zone(t, {id:?})"),
                 };
-                let parts = format
-                    .parts
-                    .iter()
-                    .map(|part| {
-                        let value = match part {
-                            P::Literal { value } => format!("Literal({value:?})"),
-                            P::Number { field, two } => format!("{field:?}({two})"),
-                            P::Fraction { digits } if (1..=3).contains(digits) => {
-                                format!("Fraction({digits})")
+                let render = |parts: &[P]| -> Result<String> {
+                    Ok(parts
+                        .iter()
+                        .map(|part| {
+                            let value = match part {
+                                P::Literal { value } => format!("Literal({value:?})"),
+                                P::Number { field, two } => format!("{field:?}({two})"),
+                                P::Fraction { digits } if (1..=3).contains(digits) => {
+                                    format!("Fraction({digits})")
+                                }
+                                P::Fraction { .. } => {
+                                    return invalid("invalid Date fraction width");
+                                }
+                                P::Month { names } if names.len() == months => {
+                                    format!("MonthName(&{names:?})")
+                                }
+                                P::Month { .. } => return invalid("invalid Date month name count"),
+                                P::Weekday { names } => format!("Weekday(&{names:?})"),
+                                P::Period { names } => format!("Period(&{names:?})"),
+                                P::Flexible { names } => format!("Flexible(&{names:?})"),
+                                P::Offset {
+                                    labels,
+                                    long,
+                                    punctuation,
+                                } => {
+                                    let patterns = punctuation.as_ref().map_or_else(
+                                        || r#"[[":", "", ""]; 2]"#.to_owned(),
+                                        |patterns| format!("{patterns:?}"),
+                                    );
+                                    format!("Offset(&{labels:?}, {long}, &{patterns})")
+                                }
+                                P::Era { names } => format!("Era(&{names:?})"),
+                            };
+                            Ok(format!("{module}::Part::{value}"))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .join(", "))
+                };
+                let parts = render(&format.parts)?;
+                // The arguments of format_locale_range_parts after the two times.
+                let range_arguments = || -> Result<Option<String>> {
+                    let Some(ranges) = &format.ranges else {
+                        return Ok(None);
+                    };
+                    if ranges.templates.len() != 10 {
+                        return invalid("formatRange needs a range for each differing field");
+                    }
+                    let formats = ranges
+                        .formats
+                        .iter()
+                        .map(|f| {
+                            if f.types.len() != f.parts.len() {
+                                return invalid("formatRange needs a type for each part");
                             }
-                            P::Fraction { .. } => return invalid("invalid Date fraction width"),
-                            P::Month { names } if names.len() == months => {
-                                format!("MonthName(&{names:?})")
+                            Ok(format!("(&[{}], &{:?})", render(&f.parts)?, f.types))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .join(", ");
+                    let templates = ranges
+                        .templates
+                        .iter()
+                        .map(|template| {
+                            let items = template
+                                .iter()
+                                .map(|part| match part {
+                                    R::Literal { value, source } if *source < 3 => Ok(format!(
+                                        "{module}::RangePart::Literal({value:?}, {source})"
+                                    )),
+                                    R::Field {
+                                        format: index,
+                                        part,
+                                        source,
+                                    } if *source < 3
+                                        && ranges
+                                            .formats
+                                            .get(*index)
+                                            .is_some_and(|f| *part < f.parts.len()) =>
+                                    {
+                                        Ok(format!(
+                                            "{module}::RangePart::Field({index}, {part}, {source})"
+                                        ))
+                                    }
+                                    _ => invalid("invalid formatRange part"),
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            Ok(format!("&[{}]", items.join(", ")))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .join(", ");
+                    Ok(Some(format!(
+                        "{to_zone}, &[{formats}], {digits}, {calendar}, &[{templates}]"
+                    )))
+                };
+                if op == D::FormatRange || op == D::FormatRangeToParts {
+                    let Some(arguments) = range_arguments()? else {
+                        return invalid("formatRange needs range parts");
+                    };
+                    let end = date_time(&args[1])?;
+                    let call =
+                        format!("{module}::format_locale_range_parts({time}, {end}, {arguments})");
+                    return Ok(if op == D::FormatRange {
+                        (Scalar::Text, format!("{module}::join_range_parts(&{call})"))
+                    } else {
+                        (
+                            Scalar::array(Scalar::Text).expect("an array of strings"),
+                            call,
+                        )
+                    });
+                }
+                if op == D::FormatToParts || op == D::NewFormatter {
+                    if format.types.len() != format.parts.len() {
+                        return invalid("formatToParts needs a type for each part");
+                    }
+                    let types = &format.types;
+                    let call = format!(
+                        "{module}::format_locale_parts({time}, {to_zone}, &[{parts}], {digits}, {calendar}, &{types:?})"
+                    );
+                    if op == D::NewFormatter {
+                        let value = match range_arguments()? {
+                            Some(arguments) => format!(
+                                "self::__tsr_host_intl::DateTimeFormat::ranged(|time| {call}, |start, end| {module}::format_locale_range_parts(start, end, {arguments}))"
+                            ),
+                            None => {
+                                format!("self::__tsr_host_intl::DateTimeFormat::new(|time| {call})")
                             }
-                            P::Month { .. } => return invalid("invalid Date month name count"),
-                            P::Weekday { names } => format!("Weekday(&{names:?})"),
-                            P::Period { names } => format!("Period(&{names:?})"),
-                            P::Flexible { names } => format!("Flexible(&{names:?})"),
-                            P::Offset {
-                                labels,
-                                long,
-                                punctuation,
-                            } => {
-                                let patterns = punctuation.as_ref().map_or_else(
-                                    || r#"[[":", "", ""]; 2]"#.to_owned(),
-                                    |patterns| format!("{patterns:?}"),
-                                );
-                                format!("Offset(&{labels:?}, {long}, &{patterns})")
-                            }
-                            P::Era { names } => format!("Era(&{names:?})"),
                         };
-                        Ok(format!("{module}::Part::{value}"))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .join(", ");
+                        return Ok((Scalar::host(crate::types::Host::DateTimeFormat), value));
+                    }
+                    let ty = Scalar::array(Scalar::Text).expect("an array of strings");
+                    return Ok((ty, call));
+                }
                 (
                     Scalar::Text,
                     format!(

@@ -672,6 +672,43 @@ pub(crate) struct DateFormat {
     pub parts: Vec<DatePart>,
     pub digits: Option<[char; 10]>,
     pub calendar: Option<DateCalendar>,
+    /// `formatToParts`: the type of each part.
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// `formatRange`: the formats a range's fields come from and the range's parts for each
+    /// largest differing field.
+    #[serde(default)]
+    pub ranges: Option<DateRanges>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DateRanges {
+    pub formats: Vec<DateRangeFormat>,
+    pub templates: Vec<Vec<DateRangePart>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DateRangeFormat {
+    pub parts: Vec<DatePart>,
+    pub types: Vec<String>,
+}
+
+/// A part of a range: literal text, or a field of one of the formats; from the start (1), the
+/// end (2) or both (0).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum DateRangePart {
+    Literal {
+        value: String,
+        source: u8,
+    },
+    Field {
+        format: usize,
+        part: usize,
+        source: u8,
+    },
 }
 
 /// `Date` operations; the local-time ones read the host time zone
@@ -719,6 +756,14 @@ pub(crate) enum DateOp {
     ToLocaleString,
     ToLocaleDateString,
     ToLocaleTimeString,
+    /// `Intl.DateTimeFormat.prototype.formatToParts` of a valid Date: its parts as strings.
+    FormatToParts,
+    /// `new Intl.DateTimeFormat(...)` held as a value: a formatter of the format's parts.
+    NewFormatter,
+    /// `Intl.DateTimeFormat.prototype.formatRange` of two valid Dates.
+    FormatRange,
+    /// `formatRangeToParts` of two valid Dates: their parts as strings.
+    FormatRangeToParts,
     /// `new Date(year, month, ...)` in local time.
     NewLocal,
     GetYear,

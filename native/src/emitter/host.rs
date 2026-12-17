@@ -353,6 +353,22 @@ fn performance_entry() -> Scalar {
     Scalar::host(Host::PerformanceEntry)
 }
 
+fn number_format() -> Scalar {
+    Scalar::host(Host::NumberFormat)
+}
+
+fn plural_rules() -> Scalar {
+    Scalar::host(Host::PluralRules)
+}
+
+fn date_time_format() -> Scalar {
+    Scalar::host(Host::DateTimeFormat)
+}
+
+fn list_format() -> Scalar {
+    Scalar::host(Host::ListFormat)
+}
+
 fn performance_entries() -> Scalar {
     Scalar::array(performance_entry()).expect("an array of performance entries")
 }
@@ -1498,6 +1514,195 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "intl.numberFormatParts",
+        INTL,
+        "number_format_parts",
+        None,
+        [Number, Text],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.numberFormatNew",
+        INTL,
+        "NumberFormat::new",
+        None,
+        [Text],
+        Returns::Type(number_format),
+        false
+    ),
+    op!(
+        "intl.numberFormatWith",
+        INTL,
+        "number_format_with",
+        None,
+        [Number, Value(number_format)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.numberFormatPartsWith",
+        INTL,
+        "number_format_parts_with",
+        None,
+        [Number, Value(number_format)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.pluralRulesNew",
+        INTL,
+        "PluralRules::new",
+        None,
+        [Text],
+        Returns::Type(plural_rules),
+        false
+    ),
+    op!(
+        "intl.pluralSelectWith",
+        INTL,
+        "plural_select_with",
+        None,
+        [Number, Value(plural_rules)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.dateFormatWith",
+        INTL,
+        "date_format_with",
+        None,
+        [Number, Value(date_time_format)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.dateRangeWith",
+        INTL,
+        "date_range_with",
+        None,
+        [Number, Number, Value(date_time_format)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.dateRangePartsWith",
+        INTL,
+        "date_range_parts_with",
+        None,
+        [Number, Number, Value(date_time_format)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.datePartsWith",
+        INTL,
+        "date_parts_with",
+        None,
+        [Number, Value(date_time_format)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.unsupportedDateFormat",
+        INTL,
+        "unsupported_date_format",
+        None,
+        [Text],
+        Returns::Type(date_time_format),
+        false
+    ),
+    op!(
+        "intl.numberRange",
+        INTL,
+        "number_range",
+        None,
+        [Number, Number, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.numberRangeParts",
+        INTL,
+        "number_range_parts",
+        None,
+        [Number, Number, Text],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.numberRangeWith",
+        INTL,
+        "number_range_with",
+        None,
+        [Number, Number, Value(number_format)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.numberRangePartsWith",
+        INTL,
+        "number_range_parts_with",
+        None,
+        [Number, Number, Value(number_format)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.listFormat",
+        INTL,
+        "list_format",
+        None,
+        [Value(texts), Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.listFormatParts",
+        INTL,
+        "list_format_parts",
+        None,
+        [Value(texts), Text],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.listFormatNew",
+        INTL,
+        "ListFormat::new",
+        None,
+        [Text],
+        Returns::Type(list_format),
+        false
+    ),
+    op!(
+        "intl.listFormatWith",
+        INTL,
+        "list_format_with",
+        None,
+        [Value(texts), Value(list_format)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.listFormatPartsWith",
+        INTL,
+        "list_format_parts_with",
+        None,
+        [Value(texts), Value(list_format)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.partField",
+        INTL,
+        "part_field",
+        None,
+        [Bits, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
         "intl.relativeFormat",
         INTL,
         "relative_format",
@@ -1522,6 +1727,15 @@ const OPS: &[Op] = &[
         None,
         [Text],
         Returns::Type(text),
+        false
+    ),
+    op!(
+        "locale.unsupportedList",
+        LOCALE,
+        "unsupported_list",
+        None,
+        [Text],
+        Returns::Type(texts),
         false
     ),
     op!(

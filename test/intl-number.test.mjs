@@ -186,11 +186,11 @@ test('number formats that cannot be exact fail at conversion', async t => {
       /formats as "mille", which is not one run of digits/u],
     ['invalid literal', "export function f(x: number): string { return x.toLocaleString('en', { maximumFractionDigits: 101 }); }\n",
       /Invalid Number locale formatting options: maximumFractionDigits value is out of range/u],
-    ['formatToParts', "const f = new Intl.NumberFormat('en');\nexport function g(x: number): string { return f.formatToParts(x).map(p => p.value).join(''); }\n",
-      /Intl.NumberFormat.prototype.formatToParts is not supported/u],
+    ['relative time parts', "const f = new Intl.RelativeTimeFormat('en');\nexport function g(x: number): string { return f.formatToParts(x, 'day').map(p => p.value).join(''); }\n",
+      /Intl.RelativeTimeFormat.prototype.formatToParts is not supported/u],
     ['spelled-out relative time', "export function f(x: number): string { return new Intl.RelativeTimeFormat('ar').format(x, 'year'); }\n",
       /formats as "\u062e\u0644\u0627\u0644 \u0633\u0646\u0629 \u0648\u0627\u062d\u062f\u0629", which is not one run of digits/u],
-    ['as a value', "const f = new Intl.NumberFormat('en');\nexport function g(): Intl.NumberFormat { return f; }\n",
-      /unsupported result type: Intl\.NumberFormat: a formatter has no run-time value/u],
+    ['relative time as a value', "export function g(): Intl.RelativeTimeFormat { return new Intl.RelativeTimeFormat('en'); }\n",
+      /unsupported result type: Intl\.RelativeTimeFormat: a formatter has no run-time value/u],
   ]);
 });

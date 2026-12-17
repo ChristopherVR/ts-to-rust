@@ -763,16 +763,11 @@ export function choices(): string {
 
 test('Intl.DateTimeFormat outside format fails at conversion', async t => {
   await rejects(t, [
-    ['passed as a value', 'const f = new Intl.DateTimeFormat("en-US");\nexport function g(): string { return String(f); }', /receiver of format/u],
-    ['computed bound options', 'export function g(d: Date, z: "UTC" | "+01:00"): string { const f = new Intl.DateTimeFormat("en-US", { timeZone: z }); return f.format(d); }', /literal locales/u],
+    ['resolved options of a value', 'export function g(z: "UTC" | "+01:00"): string { const f = new Intl.DateTimeFormat("en-US", { timeZone: z }); return f.resolvedOptions().timeZone; }', /needs a const formatter with literal locales/u],
     ['choice that can be invalid', 'export function g(d: Date, z: "UTC" | "Mars/Base"): string { return new Intl.DateTimeFormat("en-US", { timeZone: z }).format(d); }', /valid for every choice/u],
-    ['formatToParts', 'export function g(d: Date): number { return new Intl.DateTimeFormat("en-US").formatToParts(d).length; }', /formatToParts is not supported/u],
     ['exported', 'export const f = new Intl.DateTimeFormat("en-US");', /cannot be exported/u],
+    ['Hebrew parts', 'export function g(d: Date): number { return new Intl.DateTimeFormat("he-u-ca-hebrew", { timeZone: "UTC" }).formatToParts(d).length; }', /formatToParts of the Hebrew calendar is unsupported/u],
     ['invalid option', 'const f = new Intl.DateTimeFormat("en-US", { timeZone: "Mars/Base" });\nexport function g(d: Date): string { return f.format(d); }', /Invalid Date locale options/u],
-    ['cached in a module Map', 'const cache = new Map<string, Intl.DateTimeFormat>();\nexport function g(d: Date): string { return String(cache.size) + d.getTime(); }', /value Intl\.DateTimeFormat: a formatter has no run-time value/u],
-    ['cached in a local Map', 'export function g(): number { const m = new Map<string, Intl.DateTimeFormat>(); m.set("a", new Intl.DateTimeFormat("en-US")); return m.size; }', /value Intl\.DateTimeFormat: a formatter has no run-time value/u],
-    ['returned', 'function make(): Intl.DateTimeFormat { return new Intl.DateTimeFormat("en-US"); }\nexport function g(d: Date): string { return make().format(d); }', /result type: Intl\.DateTimeFormat: a formatter has no run-time value/u],
-    ['number formats in an array', 'const list: Intl.NumberFormat[] = [];\nexport function g(): number { return list.length; }', /element Intl\.NumberFormat: a formatter has no run-time value/u],
   ]);
 });
 
