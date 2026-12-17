@@ -139,6 +139,7 @@ pub enum JsErrorTsrObject {
     DOMException {
         name: ::std::vec::Vec<::core::primitive::u16>,
         message: ::std::vec::Vec<::core::primitive::u16>,
+        tsr_own_message: bool,
     },
 }
 
@@ -162,6 +163,16 @@ impl JsErrorTsrObject {
     pub fn mut_message(&mut self) -> &mut ::std::vec::Vec<::core::primitive::u16> {
         match self {
             Self::DOMException { message, .. } => message,
+        }
+    }
+    pub fn ref_tsr_own_message(&self) -> &bool {
+        match self {
+            Self::DOMException { tsr_own_message, .. } => tsr_own_message,
+        }
+    }
+    pub fn mut_tsr_own_message(&mut self) -> &mut bool {
+        match self {
+            Self::DOMException { tsr_own_message, .. } => tsr_own_message,
         }
     }
 }
@@ -3922,8 +3933,10 @@ fn __tsr_m5_ends_with_error(value: &::core::option::Option<::std::vec::Vec<::cor
 fn dom_exception_new(message_or_code: ::core::option::Option<self::__tsr_union::NumberOrString>, name_or_message: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> JsError {
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;
+    let mut __tsr_field_tsru_ownu_message: bool;
     __tsr_field_name = ::std::vec![69, 114, 114, 111, 114];
     __tsr_field_message = ::std::vec![];
+    __tsr_field_tsru_ownu_message = false;
     __tsr_field_name = ::std::vec![68, 79, 77, 69, 120, 99, 101, 112, 116, 105, 111, 110];
     if __tsr_m5_is_valid_dom_exception_code(message_or_code.clone()) {
         __tsr_field_name = self::__tsr_array_ops::at(__TSR_M5_DOM_EXCEPTION_NAMES.as_slice(), match &message_or_code.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::Number(value) => *value, _ => ::core::panic!("value is not a number") }).expect("value is not undefined");
@@ -3932,7 +3945,7 @@ fn dom_exception_new(message_or_code: ::core::option::Option<self::__tsr_union::
         __tsr_field_message = match &message_or_code.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::String(value) => value.clone(), _ => ::core::panic!("value is not a string") };
         __tsr_field_name = if __tsr_m5_ends_with_error(name_or_message) { name_or_message.clone().expect("value is not undefined") } else { __TSR_M5_DOM_EXCEPTION_NAME.error.clone() };
     }
-    let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::DOMException { name: __tsr_field_name, message: __tsr_field_message });
+    let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::DOMException { name: __tsr_field_name, message: __tsr_field_message, tsr_own_message: __tsr_field_tsru_ownu_message });
     this
 }
 
@@ -4082,12 +4095,21 @@ pub mod __tsr_error {
         Object(::std::vec::Vec<(&'static str, Property)>),
     }
 
+    /// The own properties a program gave an error (`error.detail = 1`), in the order it added
+    /// them: dynamic values (`__tsr_dyn::Value`).
+    #[derive(Default)]
+    pub struct Added(::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>);
+
+    /// A value the program gave an error's property.
+    pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
     pub struct Error {
-        // Built-in errors with identical messages still have distinct identities.
-        identity: ::std::sync::Arc<()>,
+        // Built-in errors with identical messages still have distinct identities. Every copy
+        // shares the properties the program added.
+        identity: ::std::sync::Arc<Added>,
         pub name: ::std::vec::Vec<u16>,
         pub message: ::std::vec::Vec<u16>,
         pub value: ::core::option::Option<
@@ -4105,142 +4127,6 @@ pub mod __tsr_error {
 
     /// `util.inspect` of a thrown class instance.
     pub type Inspect = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
-
-    /// A property value `util.inspect` shows: already formatted, or a string it quotes.
-    pub enum Inspected {
-        Formatted(::std::vec::Vec<u16>),
-        Text(::std::vec::Vec<u16>),
-    }
-
-    /// `util.inspect` of an object of the class `name` whose own properties are `entries`
-    /// (primitives), with Node.js's default options: on one line when it fits the break length
-    /// (80), else one property per line.
-    pub fn inspect_object(name: &str, entries: ::std::vec::Vec<(&str, Inspected)>) -> ::std::vec::Vec<u16> {
-        let units = |text: &str| text.encode_utf16().collect::<::std::vec::Vec<u16>>();
-        let open = units(&::std::format!("{name} {{"));
-        if entries.is_empty() {
-            let mut out = open;
-            out.push(125);
-            return out;
-        }
-        let output: ::std::vec::Vec<::std::vec::Vec<u16>> = entries
-            .into_iter()
-            .map(|(key, value)| {
-                let identifier = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                let mut entry = if identifier { units(key) } else { inspect_quoted(&units(key)) };
-                entry.extend(units(": "));
-                match value {
-                    Inspected::Formatted(text) => entry.extend(text),
-                    Inspected::Text(text) => entry.extend(inspect_string(&text, 2)),
-                }
-                entry
-            })
-            .collect();
-        // `isBelowBreakLength` with `start = output.length + braces[0].length + 10`.
-        let mut total = 2 * output.len() + open.len() + 10;
-        let mut fits = total + output.len() <= 80;
-        for entry in &output {
-            total += entry.len();
-            fits &= total <= 80;
-        }
-        let mut out = open;
-        if fits && !output.iter().any(|entry| entry.contains(&10)) {
-            out.push(32);
-            for (index, entry) in output.iter().enumerate() {
-                if index > 0 {
-                    out.extend(units(", "));
-                }
-                out.extend_from_slice(entry);
-            }
-            out.extend(units(" }"));
-        } else {
-            for (index, entry) in output.iter().enumerate() {
-                out.extend(units(if index > 0 { ",
-  " } else { "
-  " }));
-                out.extend_from_slice(entry);
-            }
-            out.extend(units("
-}"));
-        }
-        out
-    }
-
-    /// `util.inspect` of a string property value at the indentation `indentation`: quoted and
-    /// escaped, split after its line breaks when it is long, and cut after 10000 characters.
-    fn inspect_string(text: &[u16], indentation: usize) -> ::std::vec::Vec<u16> {
-        const MAX: usize = 10_000;
-        let (text, more) = if text.len() > MAX { (&text[..MAX], text.len() - MAX) } else { (text, 0) };
-        let mut out = ::std::vec::Vec::new();
-        if text.len() > 16 && text.len() + indentation + 4 > 80 {
-            let joint: ::std::vec::Vec<u16> = ::std::format!(" +
-{}", " ".repeat(indentation + 2)).encode_utf16().collect();
-            let mut start = 0;
-            for (index, &unit) in text.iter().enumerate() {
-                if unit == 10 || index + 1 == text.len() {
-                    if start > 0 {
-                        out.extend_from_slice(&joint);
-                    }
-                    out.extend(inspect_quoted(&text[start..=index]));
-                    start = index + 1;
-                }
-            }
-        } else {
-            out = inspect_quoted(text);
-        }
-        if more > 0 {
-            out.extend(::std::format!("... {more} more character{}", if more > 1 { "s" } else { "" }).encode_utf16());
-        }
-        out
-    }
-
-    /// `strEscape`: single quotes unless the text has one (then double quotes, or backticks
-    /// when it also has a double quote), with control characters, the quote, backslashes and
-    /// lone surrogates escaped.
-    fn inspect_quoted(text: &[u16]) -> ::std::vec::Vec<u16> {
-        let has = |unit: u16| text.contains(&unit);
-        let quote = if !has(39) {
-            39
-        } else if !has(34) {
-            34
-        } else if !has(96) && !text.windows(2).any(|pair| pair == [36, 123]) {
-            96
-        } else {
-            39
-        };
-        let mut out = ::std::vec![quote];
-        for (index, &unit) in text.iter().enumerate() {
-            let lone = if (0xD800..0xDC00).contains(&unit) {
-                !text.get(index + 1).is_some_and(|next| (0xDC00..0xE000).contains(next))
-            } else if (0xDC00..0xE000).contains(&unit) {
-                index == 0 || !(0xD800..0xDC00).contains(&text[index - 1])
-            } else {
-                false
-            };
-            let escaped = match unit {
-                8 => ::std::string::String::from("\\b"),
-                9 => ::std::string::String::from("\\t"),
-                10 => ::std::string::String::from("\\n"),
-                12 => ::std::string::String::from("\\f"),
-                13 => ::std::string::String::from("\\r"),
-                92 => ::std::string::String::from("\\\\"),
-                _ if unit == quote => {
-                    out.extend([92, unit]);
-                    continue;
-                }
-                _ if unit < 32 || (127..160).contains(&unit) => ::std::format!("\\x{unit:02X}"),
-                _ if lone => ::std::format!("\\u{unit:x}"),
-                _ => {
-                    out.push(unit);
-                    continue;
-                }
-            };
-            out.extend(escaped.encode_utf16());
-        }
-        out.push(quote);
-        out
-    }
 
     impl Error {
         pub fn primitive(value: Primitive, text: ::std::vec::Vec<u16>) -> Self {
@@ -4307,7 +4193,7 @@ pub mod __tsr_error {
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: name.encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -4331,7 +4217,7 @@ pub mod __tsr_error {
 
         pub fn aggregate(errors: ::std::vec::Vec<Self>, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: "AggregateError".encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -4349,7 +4235,7 @@ pub mod __tsr_error {
         /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
         pub fn suppressed(error: Self, suppressed: Self, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: "SuppressedError".encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -4403,6 +4289,21 @@ pub mod __tsr_error {
             match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
                 ::core::option::Option::Some(coded) => &coded.properties,
                 ::core::option::Option::None => &[],
+            }
+        }
+
+        /// The properties the program added to the error, in order.
+        pub fn added(&self) -> ::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)> {
+            self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner).clone()
+        }
+
+        /// Sets the property `key` the program gives the error (replacing an earlier value in
+        /// place).
+        pub fn add(&self, key: &[u16], value: AddedValue) {
+            let mut added = self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            match added.iter_mut().find(|(name, _)| name.as_slice() == key) {
+                ::core::option::Option::Some((_, existing)) => *existing = value,
+                ::core::option::Option::None => added.push((key.to_vec(), value)),
             }
         }
 
@@ -4495,7 +4396,7 @@ pub mod __tsr_error {
                     // The class name `util.inspect` shows first.
                     let inspected = (self.inspect?)(self.instance.as_deref()?);
                     let text = ::std::string::String::from_utf16_lossy(&inspected);
-                    ::std::format!("\u{23}<{}>", text.split(" {").next()?)
+                    ::std::format!("\u{23}<{}>", text.split(' ').next()?)
                 }
                 ::core::option::Option::Some(Primitive::Function(_)) => return ::core::option::Option::None,
                 ::core::option::Option::Some(_) => ::std::string::String::from_utf16_lossy(&self.message),
@@ -4503,6 +4404,24 @@ pub mod __tsr_error {
             ::core::option::Option::Some(::std::format!(
                 "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."
             ))
+        }
+
+        /// What Node.js prints when nothing catches this error, between the throw site and its
+        /// version: `util.inspect` of a thrown object (see `Display`), and for a primitive its
+        /// text (nothing for a symbol) and a hint about `--trace-uncaught`.
+        pub fn uncaught_line(&self) -> ::std::string::String {
+            match self.reason() {
+                ::core::option::Option::None
+                | ::core::option::Option::Some(Primitive::Object(_) | Primitive::Function(_)) => ::std::format!("{self}"),
+                ::core::option::Option::Some(primitive) => {
+                    let text = if matches!(primitive, Primitive::Symbol(_)) {
+                        ::std::string::String::new()
+                    } else {
+                        ::std::string::String::from_utf16_lossy(&self.message)
+                    };
+                    ::std::format!("{text}\n(Use `node --trace-uncaught ...` to show where the exception was thrown)")
+                }
+            }
         }
 
         /// The error with `inspect` as the `util.inspect` of its thrown object.
@@ -4529,7 +4448,7 @@ pub mod __tsr_error {
             value: T,
         ) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name,
                 message,
                 value: ::core::option::Option::Some(::std::sync::Arc::new(value)),

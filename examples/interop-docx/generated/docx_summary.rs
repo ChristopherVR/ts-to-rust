@@ -38421,6 +38421,1400 @@ pub mod __tsr_host_fs {
     }
 
 }
+
+/// Console output and `node:util`'s `format` and `inspect`, embedded in generated code that
+/// uses them (see docs/language/host-apis.md).
+///
+/// The line is Node.js's `util.format` of the arguments: with more than one argument, the
+/// `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%c` and `%%` specifiers of a first string take
+/// the next arguments, and the rest follow, separated by spaces (other values shown by
+/// `util.inspect`). Values are `Value` trees the generated code builds from compiled values;
+/// `inspect` is a port of Node.js's `lib/internal/util/inspect.js` (MIT) for them: line
+/// breaking, `compact` grouping (entries measured in columns as ICU measures them), depth,
+/// circular references, holes, `sorted` and `showHidden`. Std only; the number and JSON
+/// conversions (and NFC, when text is measured) are the compiled program's own.
+pub mod __tsr_host_console {
+    #![allow(dead_code)]
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use ::std::io::Write;
+    use ::std::vec::Vec;
+
+    fn push(out: &mut Vec<u16>, text: &str) {
+        out.extend(text.encode_utf16());
+    }
+
+    /// `formatNumber`: `-0` keeps its sign.
+    fn number(out: &mut Vec<u16>, value: f64) {
+        if value == 0.0 && value.is_sign_negative() {
+            push(out, "-0");
+        } else {
+            out.extend(super::__tsr_int_ops::number_text(value));
+        }
+    }
+
+    /// `strEscape`: single quotes unless the text has one (then double quotes, or backticks
+    /// when it also has a double quote), with control characters, the quote, backslashes and
+    /// lone surrogates escaped.
+    fn escape(out: &mut Vec<u16>, text: &[u16]) {
+        let has = |unit: u16| text.contains(&unit);
+        let has_template = text.windows(2).any(|pair| pair == [36, 123]);
+        let quote = if !has(39) {
+            39
+        } else if !has(34) {
+            34
+        } else if !has(96) && !has_template {
+            96
+        } else {
+            39
+        };
+        out.push(quote);
+        let mut index = 0;
+        while index < text.len() {
+            let unit = text[index];
+            let lone = if (0xD800..0xDC00).contains(&unit) {
+                !text
+                    .get(index + 1)
+                    .is_some_and(|next| (0xDC00..0xE000).contains(next))
+            } else if (0xDC00..0xE000).contains(&unit) {
+                index == 0 || !(0xD800..0xDC00).contains(&text[index - 1])
+            } else {
+                false
+            };
+            match unit {
+                8 => push(out, "\\b"),
+                9 => push(out, "\\t"),
+                10 => push(out, "\\n"),
+                12 => push(out, "\\f"),
+                13 => push(out, "\\r"),
+                92 => push(out, "\\\\"),
+                _ if unit == quote => {
+                    out.push(92);
+                    out.push(unit);
+                }
+                _ if unit < 32 || (127..160).contains(&unit) => {
+                    push(out, &format!("\\x{unit:02X}"))
+                }
+                _ if lone => push(out, &format!("\\u{unit:x}")),
+                _ => out.push(unit),
+            }
+            index += 1;
+        }
+        out.push(quote);
+    }
+
+    /// A value `util.inspect` shows, built by generated code from a compiled value (see
+    /// `Emitter::inspect_value`). Console arguments are values too: only a string in the first
+    /// position is a format string.
+    pub enum Value {
+        Undefined,
+        Null,
+        Bool(bool),
+        Number(f64),
+        Text(Vec<u16>),
+        /// A bigint: its decimal digits, with its sign.
+        BigInt(Vec<u16>),
+        /// A symbol, as `Symbol.prototype.toString` writes it (`Symbol(description)`).
+        Symbol(Vec<u16>),
+        /// A `Date`: its time value and ISO string (`None` for an invalid date).
+        Date(f64, Option<Vec<u16>>),
+        /// An array: its elements, where `Hole` is a missing one (an array with holes).
+        Array(Vec<Value>),
+        /// A hole of an array (only an element of `Array`), shown in `<n empty items>`.
+        Hole,
+        /// A typed array: its constructor's name, element size in bytes and elements (numbers
+        /// or bigints).
+        Typed(&'static str, usize, Vec<Value>),
+        Object(Object),
+        Map(Vec<(Value, Value)>),
+        Set(Vec<Value>),
+        /// An object already open on the path from the inspected value to here (its `id`).
+        Circular(usize),
+    }
+
+    /// Console arguments: the values `util.format` takes.
+    pub type Arg = Value;
+
+    /// A plain object or a class instance.
+    pub struct Object {
+        /// The address of a class instance (an object with identity), else 0.
+        pub id: usize,
+        /// The class, or `None` for a plain object.
+        pub class: Option<&'static str>,
+        /// Own enumerable properties in JavaScript's order: key and value.
+        pub fields: Vec<(::std::borrow::Cow<'static, [u16]>, Value)>,
+        /// The accessors of the class's prototypes (`showHidden` shows them): name and kind
+        /// (1 a getter, 2 a setter, 3 both), nearest prototype first.
+        pub accessors: &'static [(&'static str, u8)],
+    }
+
+    /// The options of `util.inspect` compiled code supports.
+    #[derive(Clone, Copy)]
+    pub struct Options {
+        /// `Infinity` for `null`.
+        pub depth: f64,
+        /// `compact` as a number (`false` is 0); see `compact_all`.
+        pub compact: f64,
+        /// `compact: true`.
+        pub compact_all: bool,
+        pub break_length: f64,
+        pub sorted: bool,
+        pub show_hidden: bool,
+        /// `Infinity` for `null`.
+        pub max_array_length: f64,
+        /// `Infinity` for `null`.
+        pub max_string_length: f64,
+    }
+
+    /// `inspectDefaultOptions`.
+    pub const DEFAULTS: Options = Options {
+        depth: 2.0,
+        compact: 3.0,
+        compact_all: false,
+        break_length: 80.0,
+        sorted: false,
+        show_hidden: false,
+        max_array_length: 100.0,
+        max_string_length: 10_000.0,
+    };
+
+    /// The options Node.js prints an uncaught thrown value with (depth 5).
+    pub const UNCAUGHT: Options = Options {
+        depth: 5.0,
+        ..DEFAULTS
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Extras {
+        Object,
+        Array,
+    }
+
+    /// `inspect`'s context: the options, the current indentation, the objects open on the
+    /// path (`seen`) and those a circular reference named (`circular`, numbered from 1).
+    struct Ctx {
+        o: Options,
+        indentation: usize,
+        seen: Vec<usize>,
+        circular: Vec<usize>,
+        current_depth: usize,
+    }
+
+    /// `util.inspect(value, options)`.
+    pub fn inspect(value: &Value, options: Options) -> Vec<u16> {
+        let mut ctx = Ctx {
+            o: options,
+            indentation: 0,
+            seen: Vec::new(),
+            circular: Vec::new(),
+            current_depth: 0,
+        };
+        ctx.format_value(value, 0, false)
+    }
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn spaces(count: usize) -> Vec<u16> {
+        ::std::vec![32; count]
+    }
+
+    fn join(output: &[Vec<u16>], separator: &[u16]) -> Vec<u16> {
+        let mut out = Vec::new();
+        for (index, entry) in output.iter().enumerate() {
+            if index > 0 {
+                out.extend_from_slice(separator);
+            }
+            out.extend_from_slice(entry);
+        }
+        out
+    }
+
+    fn remaining_text(remaining: usize) -> Vec<u16> {
+        units(&format!(
+            "... {remaining} more item{}",
+            if remaining > 1 { "s" } else { "" }
+        ))
+    }
+
+    /// `keyStrRegExp`: `/^[a-zA-Z_][a-zA-Z_0-9]*$/`.
+    fn plain_key(key: &[u16]) -> bool {
+        let letter = |unit: u16| unit == 95 || (65..=90).contains(&unit) || (97..=122).contains(&unit);
+        key.first().is_some_and(|&first| letter(first))
+            && key.iter().all(|&unit| letter(unit) || (48..=57).contains(&unit))
+    }
+
+    /// The columns a string takes (`getStringWidth` without removing control characters):
+    /// ASCII control characters take none; from the first other character on, ICU's column
+    /// widths of the NFC form (`WIDTHS`).
+    fn width(text: &[u16]) -> usize {
+        let mut columns = 0;
+        for (index, &unit) in text.iter().enumerate() {
+            if unit >= 127 {
+                return columns + wide_columns(&nfc(&text[index..]));
+            }
+            if unit >= 32 {
+                columns += 1;
+            }
+        }
+        columns
+    }
+
+    /// The NFC form of `text`. The program carries normalization (and the `WIDTHS` table)
+    /// only when an inspected array may hold text that is not ASCII; otherwise no text
+    /// measured here has a character that normalization or the table would change.
+    fn nfc(text: &[u16]) -> ::std::borrow::Cow<'_, [u16]> {
+        if let Ok(text) = super::__tsr_normalize::checked(text, true, false) {
+            return ::std::borrow::Cow::Owned(text);
+        }
+        ::std::borrow::Cow::Borrowed(text)
+    }
+
+    /// The columns of text that is not ASCII (`getStringWidth` through ICU): a sum over its
+    /// code points.
+    fn wide_columns(text: &[u16]) -> usize {
+        ::core::char::decode_utf16(text.iter().copied())
+            .map(|point| {
+                let point = point.map_or(0xFFFD, u32::from);
+                match WIDTHS.binary_search_by(|&(first, last, _)| {
+                    if last < point {
+                        ::core::cmp::Ordering::Less
+                    } else if first > point {
+                        ::core::cmp::Ordering::Greater
+                    } else {
+                        ::core::cmp::Ordering::Equal
+                    }
+                }) {
+                    Ok(found) => usize::from(WIDTHS[found].2),
+                    Err(_) => 1,
+                }
+            })
+            .sum()
+    }
+
+    // @widths
+    /// Generated by scripts/string-widths.mjs with Node v24.14.1; do not edit.
+    /// `(first, last, columns)` of the code points that do not take one column, in order.
+    const WIDTHS: &[(u32, u32, u8)] = &[
+        (0x0, 0x1f, 0), (0x7f, 0x9f, 0), (0x300, 0x36f, 0), (0x483, 0x489, 0), (0x591, 0x5bd, 0), (0x5bf, 0x5bf, 0),
+        (0x5c1, 0x5c2, 0), (0x5c4, 0x5c5, 0), (0x5c7, 0x5c7, 0), (0x600, 0x605, 0), (0x610, 0x61a, 0), (0x61c, 0x61c, 0),
+        (0x64b, 0x65f, 0), (0x670, 0x670, 0), (0x6d6, 0x6dd, 0), (0x6df, 0x6e4, 0), (0x6e7, 0x6e8, 0), (0x6ea, 0x6ed, 0),
+        (0x70f, 0x70f, 0), (0x711, 0x711, 0), (0x730, 0x74a, 0), (0x7a6, 0x7b0, 0), (0x7eb, 0x7f3, 0), (0x7fd, 0x7fd, 0),
+        (0x816, 0x819, 0), (0x81b, 0x823, 0), (0x825, 0x827, 0), (0x829, 0x82d, 0), (0x859, 0x85b, 0), (0x890, 0x891, 0),
+        (0x897, 0x89f, 0), (0x8ca, 0x902, 0), (0x93a, 0x93a, 0), (0x93c, 0x93c, 0), (0x941, 0x948, 0), (0x94d, 0x94d, 0),
+        (0x951, 0x957, 0), (0x962, 0x963, 0), (0x981, 0x981, 0), (0x9bc, 0x9bc, 0), (0x9c1, 0x9c4, 0), (0x9cd, 0x9cd, 0),
+        (0x9e2, 0x9e3, 0), (0x9fe, 0x9fe, 0), (0xa01, 0xa02, 0), (0xa3c, 0xa3c, 0), (0xa41, 0xa42, 0), (0xa47, 0xa48, 0),
+        (0xa4b, 0xa4d, 0), (0xa51, 0xa51, 0), (0xa70, 0xa71, 0), (0xa75, 0xa75, 0), (0xa81, 0xa82, 0), (0xabc, 0xabc, 0),
+        (0xac1, 0xac5, 0), (0xac7, 0xac8, 0), (0xacd, 0xacd, 0), (0xae2, 0xae3, 0), (0xafa, 0xaff, 0), (0xb01, 0xb01, 0),
+        (0xb3c, 0xb3c, 0), (0xb3f, 0xb3f, 0), (0xb41, 0xb44, 0), (0xb4d, 0xb4d, 0), (0xb55, 0xb56, 0), (0xb62, 0xb63, 0),
+        (0xb82, 0xb82, 0), (0xbc0, 0xbc0, 0), (0xbcd, 0xbcd, 0), (0xc00, 0xc00, 0), (0xc04, 0xc04, 0), (0xc3c, 0xc3c, 0),
+        (0xc3e, 0xc40, 0), (0xc46, 0xc48, 0), (0xc4a, 0xc4d, 0), (0xc55, 0xc56, 0), (0xc62, 0xc63, 0), (0xc81, 0xc81, 0),
+        (0xcbc, 0xcbc, 0), (0xcbf, 0xcbf, 0), (0xcc6, 0xcc6, 0), (0xccc, 0xccd, 0), (0xce2, 0xce3, 0), (0xd00, 0xd01, 0),
+        (0xd3b, 0xd3c, 0), (0xd41, 0xd44, 0), (0xd4d, 0xd4d, 0), (0xd62, 0xd63, 0), (0xd81, 0xd81, 0), (0xdca, 0xdca, 0),
+        (0xdd2, 0xdd4, 0), (0xdd6, 0xdd6, 0), (0xe31, 0xe31, 0), (0xe34, 0xe3a, 0), (0xe47, 0xe4e, 0), (0xeb1, 0xeb1, 0),
+        (0xeb4, 0xebc, 0), (0xec8, 0xece, 0), (0xf18, 0xf19, 0), (0xf35, 0xf35, 0), (0xf37, 0xf37, 0), (0xf39, 0xf39, 0),
+        (0xf71, 0xf7e, 0), (0xf80, 0xf84, 0), (0xf86, 0xf87, 0), (0xf8d, 0xf97, 0), (0xf99, 0xfbc, 0), (0xfc6, 0xfc6, 0),
+        (0x102d, 0x1030, 0), (0x1032, 0x1037, 0), (0x1039, 0x103a, 0), (0x103d, 0x103e, 0), (0x1058, 0x1059, 0), (0x105e, 0x1060, 0),
+        (0x1071, 0x1074, 0), (0x1082, 0x1082, 0), (0x1085, 0x1086, 0), (0x108d, 0x108d, 0), (0x109d, 0x109d, 0), (0x1100, 0x115f, 2),
+        (0x135d, 0x135f, 0), (0x1712, 0x1714, 0), (0x1732, 0x1733, 0), (0x1752, 0x1753, 0), (0x1772, 0x1773, 0), (0x17b4, 0x17b5, 0),
+        (0x17b7, 0x17bd, 0), (0x17c6, 0x17c6, 0), (0x17c9, 0x17d3, 0), (0x17dd, 0x17dd, 0), (0x180b, 0x180f, 0), (0x1885, 0x1886, 0),
+        (0x18a9, 0x18a9, 0), (0x1920, 0x1922, 0), (0x1927, 0x1928, 0), (0x1932, 0x1932, 0), (0x1939, 0x193b, 0), (0x1a17, 0x1a18, 0),
+        (0x1a1b, 0x1a1b, 0), (0x1a56, 0x1a56, 0), (0x1a58, 0x1a5e, 0), (0x1a60, 0x1a60, 0), (0x1a62, 0x1a62, 0), (0x1a65, 0x1a6c, 0),
+        (0x1a73, 0x1a7c, 0), (0x1a7f, 0x1a7f, 0), (0x1ab0, 0x1add, 0), (0x1ae0, 0x1aeb, 0), (0x1b00, 0x1b03, 0), (0x1b34, 0x1b34, 0),
+        (0x1b36, 0x1b3a, 0), (0x1b3c, 0x1b3c, 0), (0x1b42, 0x1b42, 0), (0x1b6b, 0x1b73, 0), (0x1b80, 0x1b81, 0), (0x1ba2, 0x1ba5, 0),
+        (0x1ba8, 0x1ba9, 0), (0x1bab, 0x1bad, 0), (0x1be6, 0x1be6, 0), (0x1be8, 0x1be9, 0), (0x1bed, 0x1bed, 0), (0x1bef, 0x1bf1, 0),
+        (0x1c2c, 0x1c33, 0), (0x1c36, 0x1c37, 0), (0x1cd0, 0x1cd2, 0), (0x1cd4, 0x1ce0, 0), (0x1ce2, 0x1ce8, 0), (0x1ced, 0x1ced, 0),
+        (0x1cf4, 0x1cf4, 0), (0x1cf8, 0x1cf9, 0), (0x1dc0, 0x1dff, 0), (0x200b, 0x200f, 0), (0x202a, 0x202e, 0), (0x2060, 0x2064, 0),
+        (0x2066, 0x206f, 0), (0x20d0, 0x20f0, 0), (0x231a, 0x231b, 2), (0x2329, 0x232a, 2), (0x23e9, 0x23ec, 2), (0x23f0, 0x23f0, 2),
+        (0x23f3, 0x23f3, 2), (0x25fd, 0x25fe, 2), (0x2614, 0x2615, 2), (0x2630, 0x2637, 2), (0x2648, 0x2653, 2), (0x267f, 0x267f, 2),
+        (0x268a, 0x268f, 2), (0x2693, 0x2693, 2), (0x26a1, 0x26a1, 2), (0x26aa, 0x26ab, 2), (0x26bd, 0x26be, 2), (0x26c4, 0x26c5, 2),
+        (0x26ce, 0x26ce, 2), (0x26d4, 0x26d4, 2), (0x26ea, 0x26ea, 2), (0x26f2, 0x26f3, 2), (0x26f5, 0x26f5, 2), (0x26fa, 0x26fa, 2),
+        (0x26fd, 0x26fd, 2), (0x2705, 0x2705, 2), (0x270a, 0x270b, 2), (0x2728, 0x2728, 2), (0x274c, 0x274c, 2), (0x274e, 0x274e, 2),
+        (0x2753, 0x2755, 2), (0x2757, 0x2757, 2), (0x2795, 0x2797, 2), (0x27b0, 0x27b0, 2), (0x27bf, 0x27bf, 2), (0x2b1b, 0x2b1c, 2),
+        (0x2b50, 0x2b50, 2), (0x2b55, 0x2b55, 2), (0x2cef, 0x2cf1, 0), (0x2d7f, 0x2d7f, 0), (0x2de0, 0x2dff, 0), (0x2e80, 0x2e99, 2),
+        (0x2e9b, 0x2ef3, 2), (0x2f00, 0x2fd5, 2), (0x2ff0, 0x303e, 2), (0x3041, 0x3096, 2), (0x3099, 0x30ff, 2), (0x3105, 0x312f, 2),
+        (0x3131, 0x318e, 2), (0x3190, 0x31e5, 2), (0x31ef, 0x321e, 2), (0x3220, 0x3247, 2), (0x3250, 0xa48c, 2), (0xa490, 0xa4c6, 2),
+        (0xa66f, 0xa672, 0), (0xa674, 0xa67d, 0), (0xa69e, 0xa69f, 0), (0xa6f0, 0xa6f1, 0), (0xa802, 0xa802, 0), (0xa806, 0xa806, 0),
+        (0xa80b, 0xa80b, 0), (0xa825, 0xa826, 0), (0xa82c, 0xa82c, 0), (0xa8c4, 0xa8c5, 0), (0xa8e0, 0xa8f1, 0), (0xa8ff, 0xa8ff, 0),
+        (0xa926, 0xa92d, 0), (0xa947, 0xa951, 0), (0xa960, 0xa97c, 2), (0xa980, 0xa982, 0), (0xa9b3, 0xa9b3, 0), (0xa9b6, 0xa9b9, 0),
+        (0xa9bc, 0xa9bd, 0), (0xa9e5, 0xa9e5, 0), (0xaa29, 0xaa2e, 0), (0xaa31, 0xaa32, 0), (0xaa35, 0xaa36, 0), (0xaa43, 0xaa43, 0),
+        (0xaa4c, 0xaa4c, 0), (0xaa7c, 0xaa7c, 0), (0xaab0, 0xaab0, 0), (0xaab2, 0xaab4, 0), (0xaab7, 0xaab8, 0), (0xaabe, 0xaabf, 0),
+        (0xaac1, 0xaac1, 0), (0xaaec, 0xaaed, 0), (0xaaf6, 0xaaf6, 0), (0xabe5, 0xabe5, 0), (0xabe8, 0xabe8, 0), (0xabed, 0xabed, 0),
+        (0xac00, 0xd7a3, 2), (0xf900, 0xfaff, 2), (0xfb1e, 0xfb1e, 0), (0xfe00, 0xfe0f, 0), (0xfe10, 0xfe19, 2), (0xfe20, 0xfe2f, 0),
+        (0xfe30, 0xfe52, 2), (0xfe54, 0xfe66, 2), (0xfe68, 0xfe6b, 2), (0xfeff, 0xfeff, 0), (0xff01, 0xff60, 2), (0xffe0, 0xffe6, 2),
+        (0xfff9, 0xfffb, 0), (0x101fd, 0x101fd, 0), (0x102e0, 0x102e0, 0), (0x10376, 0x1037a, 0), (0x10a01, 0x10a03, 0), (0x10a05, 0x10a06, 0),
+        (0x10a0c, 0x10a0f, 0), (0x10a38, 0x10a3a, 0), (0x10a3f, 0x10a3f, 0), (0x10ae5, 0x10ae6, 0), (0x10d24, 0x10d27, 0), (0x10d69, 0x10d6d, 0),
+        (0x10eab, 0x10eac, 0), (0x10efa, 0x10eff, 0), (0x10f46, 0x10f50, 0), (0x10f82, 0x10f85, 0), (0x11001, 0x11001, 0), (0x11038, 0x11046, 0),
+        (0x11070, 0x11070, 0), (0x11073, 0x11074, 0), (0x1107f, 0x11081, 0), (0x110b3, 0x110b6, 0), (0x110b9, 0x110ba, 0), (0x110bd, 0x110bd, 0),
+        (0x110c2, 0x110c2, 0), (0x110cd, 0x110cd, 0), (0x11100, 0x11102, 0), (0x11127, 0x1112b, 0), (0x1112d, 0x11134, 0), (0x11173, 0x11173, 0),
+        (0x11180, 0x11181, 0), (0x111b6, 0x111be, 0), (0x111c9, 0x111cc, 0), (0x111cf, 0x111cf, 0), (0x1122f, 0x11231, 0), (0x11234, 0x11234, 0),
+        (0x11236, 0x11237, 0), (0x1123e, 0x1123e, 0), (0x11241, 0x11241, 0), (0x112df, 0x112df, 0), (0x112e3, 0x112ea, 0), (0x11300, 0x11301, 0),
+        (0x1133b, 0x1133c, 0), (0x11340, 0x11340, 0), (0x11366, 0x1136c, 0), (0x11370, 0x11374, 0), (0x113bb, 0x113c0, 0), (0x113ce, 0x113ce, 0),
+        (0x113d0, 0x113d0, 0), (0x113d2, 0x113d2, 0), (0x113e1, 0x113e2, 0), (0x11438, 0x1143f, 0), (0x11442, 0x11444, 0), (0x11446, 0x11446, 0),
+        (0x1145e, 0x1145e, 0), (0x114b3, 0x114b8, 0), (0x114ba, 0x114ba, 0), (0x114bf, 0x114c0, 0), (0x114c2, 0x114c3, 0), (0x115b2, 0x115b5, 0),
+        (0x115bc, 0x115bd, 0), (0x115bf, 0x115c0, 0), (0x115dc, 0x115dd, 0), (0x11633, 0x1163a, 0), (0x1163d, 0x1163d, 0), (0x1163f, 0x11640, 0),
+        (0x116ab, 0x116ab, 0), (0x116ad, 0x116ad, 0), (0x116b0, 0x116b5, 0), (0x116b7, 0x116b7, 0), (0x1171d, 0x1171d, 0), (0x1171f, 0x1171f, 0),
+        (0x11722, 0x11725, 0), (0x11727, 0x1172b, 0), (0x1182f, 0x11837, 0), (0x11839, 0x1183a, 0), (0x1193b, 0x1193c, 0), (0x1193e, 0x1193e, 0),
+        (0x11943, 0x11943, 0), (0x119d4, 0x119d7, 0), (0x119da, 0x119db, 0), (0x119e0, 0x119e0, 0), (0x11a01, 0x11a0a, 0), (0x11a33, 0x11a38, 0),
+        (0x11a3b, 0x11a3e, 0), (0x11a47, 0x11a47, 0), (0x11a51, 0x11a56, 0), (0x11a59, 0x11a5b, 0), (0x11a8a, 0x11a96, 0), (0x11a98, 0x11a99, 0),
+        (0x11b60, 0x11b60, 0), (0x11b62, 0x11b64, 0), (0x11b66, 0x11b66, 0), (0x11c30, 0x11c36, 0), (0x11c38, 0x11c3d, 0), (0x11c3f, 0x11c3f, 0),
+        (0x11c92, 0x11ca7, 0), (0x11caa, 0x11cb0, 0), (0x11cb2, 0x11cb3, 0), (0x11cb5, 0x11cb6, 0), (0x11d31, 0x11d36, 0), (0x11d3a, 0x11d3a, 0),
+        (0x11d3c, 0x11d3d, 0), (0x11d3f, 0x11d45, 0), (0x11d47, 0x11d47, 0), (0x11d90, 0x11d91, 0), (0x11d95, 0x11d95, 0), (0x11d97, 0x11d97, 0),
+        (0x11ef3, 0x11ef4, 0), (0x11f00, 0x11f01, 0), (0x11f36, 0x11f3a, 0), (0x11f40, 0x11f40, 0), (0x11f42, 0x11f42, 0), (0x11f5a, 0x11f5a, 0),
+        (0x13430, 0x13440, 0), (0x13447, 0x13455, 0), (0x1611e, 0x16129, 0), (0x1612d, 0x1612f, 0), (0x16af0, 0x16af4, 0), (0x16b30, 0x16b36, 0),
+        (0x16f4f, 0x16f4f, 0), (0x16f8f, 0x16f92, 0), (0x16fe0, 0x16fe4, 2), (0x16ff0, 0x16ff6, 2), (0x17000, 0x18cd5, 2), (0x18cff, 0x18d1e, 2),
+        (0x18d80, 0x18df2, 2), (0x1aff0, 0x1aff3, 2), (0x1aff5, 0x1affb, 2), (0x1affd, 0x1affe, 2), (0x1b000, 0x1b122, 2), (0x1b132, 0x1b132, 2),
+        (0x1b150, 0x1b152, 2), (0x1b155, 0x1b155, 2), (0x1b164, 0x1b167, 2), (0x1b170, 0x1b2fb, 2), (0x1bc9d, 0x1bc9e, 0), (0x1bca0, 0x1bca3, 0),
+        (0x1cf00, 0x1cf2d, 0), (0x1cf30, 0x1cf46, 0), (0x1d167, 0x1d169, 0), (0x1d173, 0x1d182, 0), (0x1d185, 0x1d18b, 0), (0x1d1aa, 0x1d1ad, 0),
+        (0x1d242, 0x1d244, 0), (0x1d300, 0x1d356, 2), (0x1d360, 0x1d376, 2), (0x1da00, 0x1da36, 0), (0x1da3b, 0x1da6c, 0), (0x1da75, 0x1da75, 0),
+        (0x1da84, 0x1da84, 0), (0x1da9b, 0x1da9f, 0), (0x1daa1, 0x1daaf, 0), (0x1e000, 0x1e006, 0), (0x1e008, 0x1e018, 0), (0x1e01b, 0x1e021, 0),
+        (0x1e023, 0x1e024, 0), (0x1e026, 0x1e02a, 0), (0x1e08f, 0x1e08f, 0), (0x1e130, 0x1e136, 0), (0x1e2ae, 0x1e2ae, 0), (0x1e2ec, 0x1e2ef, 0),
+        (0x1e4ec, 0x1e4ef, 0), (0x1e5ee, 0x1e5ef, 0), (0x1e6e3, 0x1e6e3, 0), (0x1e6e6, 0x1e6e6, 0), (0x1e6ee, 0x1e6ef, 0), (0x1e6f5, 0x1e6f5, 0),
+        (0x1e8d0, 0x1e8d6, 0), (0x1e944, 0x1e94a, 0), (0x1f004, 0x1f004, 2), (0x1f0cf, 0x1f0cf, 2), (0x1f18e, 0x1f18e, 2), (0x1f191, 0x1f19a, 2),
+        (0x1f1e6, 0x1f202, 2), (0x1f210, 0x1f23b, 2), (0x1f240, 0x1f248, 2), (0x1f250, 0x1f251, 2), (0x1f260, 0x1f265, 2), (0x1f300, 0x1f320, 2),
+        (0x1f32d, 0x1f335, 2), (0x1f337, 0x1f37c, 2), (0x1f37e, 0x1f393, 2), (0x1f3a0, 0x1f3ca, 2), (0x1f3cf, 0x1f3d3, 2), (0x1f3e0, 0x1f3f0, 2),
+        (0x1f3f4, 0x1f3f4, 2), (0x1f3f8, 0x1f43e, 2), (0x1f440, 0x1f440, 2), (0x1f442, 0x1f4fc, 2), (0x1f4ff, 0x1f53d, 2), (0x1f54b, 0x1f54e, 2),
+        (0x1f550, 0x1f567, 2), (0x1f57a, 0x1f57a, 2), (0x1f595, 0x1f596, 2), (0x1f5a4, 0x1f5a4, 2), (0x1f5fb, 0x1f64f, 2), (0x1f680, 0x1f6c5, 2),
+        (0x1f6cc, 0x1f6cc, 2), (0x1f6d0, 0x1f6d2, 2), (0x1f6d5, 0x1f6d8, 2), (0x1f6dc, 0x1f6df, 2), (0x1f6eb, 0x1f6ec, 2), (0x1f6f4, 0x1f6fc, 2),
+        (0x1f7e0, 0x1f7eb, 2), (0x1f7f0, 0x1f7f0, 2), (0x1f90c, 0x1f93a, 2), (0x1f93c, 0x1f945, 2), (0x1f947, 0x1f9ff, 2), (0x1fa70, 0x1fa7c, 2),
+        (0x1fa80, 0x1fa8a, 2), (0x1fa8e, 0x1fac6, 2), (0x1fac8, 0x1fac8, 2), (0x1facd, 0x1fadc, 2), (0x1fadf, 0x1faea, 2), (0x1faef, 0x1faf8, 2),
+        (0x20000, 0x2fffd, 2), (0x30000, 0x3fffd, 2), (0xe0001, 0xe0001, 0), (0xe0020, 0xe007f, 0), (0xe0100, 0xe01ef, 0),
+    ];
+    // @end-widths
+
+    impl Ctx {
+        fn compact_lines(&self) -> bool {
+            !self.o.compact_all
+        }
+
+        fn array_limit(&self, length: usize) -> usize {
+            let limit = self.o.max_array_length.max(0.0);
+            if limit >= length as f64 { length } else { limit as usize }
+        }
+
+        /// `formatValue`.
+        fn format_value(&mut self, value: &Value, recurse: usize, typed_array: bool) -> Vec<u16> {
+            let mut out = Vec::new();
+            match value {
+                Value::Undefined | Value::Hole => push(&mut out, "undefined"),
+                Value::Null => push(&mut out, "null"),
+                Value::Bool(value) => push(&mut out, if *value { "true" } else { "false" }),
+                Value::Number(value) => number(&mut out, *value),
+                Value::BigInt(digits) => {
+                    out.extend_from_slice(digits);
+                    out.push(110);
+                }
+                Value::Symbol(text) => out.extend_from_slice(text),
+                Value::Text(text) => out = self.format_string(text),
+                Value::Circular(id) => {
+                    let index = match self.circular.iter().position(|known| known == id) {
+                        Some(position) => position + 1,
+                        None => {
+                            self.circular.push(*id);
+                            self.circular.len()
+                        }
+                    };
+                    push(&mut out, &format!("[Circular *{index}]"));
+                }
+                _ => out = self.format_raw(value, recurse, typed_array),
+            }
+            out
+        }
+
+        /// `formatPrimitive` of a string: quoted, cut after `maxStringLength` characters, and
+        /// split after its line breaks when longer than the room left on the line.
+        fn format_string(&self, text: &[u16]) -> Vec<u16> {
+            let limit = self.o.max_string_length.max(0.0);
+            let (text, more) = if text.len() as f64 > limit {
+                let keep = limit as usize;
+                (&text[..keep], text.len() - keep)
+            } else {
+                (text, 0)
+            };
+            let mut out = Vec::new();
+            if self.compact_lines()
+                && text.len() > 16
+                && text.len() as f64 > self.o.break_length - self.indentation as f64 - 4.0
+            {
+                let mut joint = units(" +\n");
+                joint.extend(spaces(self.indentation + 2));
+                let mut start = 0;
+                for (index, &unit) in text.iter().enumerate() {
+                    if unit == 10 || index + 1 == text.len() {
+                        if start > 0 {
+                            out.extend_from_slice(&joint);
+                        }
+                        escape(&mut out, &text[start..=index]);
+                        start = index + 1;
+                    }
+                }
+            } else {
+                escape(&mut out, text);
+            }
+            if more > 0 {
+                push(
+                    &mut out,
+                    &format!(
+                        "... {more} more character{}",
+                        if more > 1 { "s" } else { "" }
+                    ),
+                );
+            }
+            out
+        }
+
+        /// `formatProperty` of an object's own property (`hidden` for one that is not
+        /// enumerable, shown in brackets).
+        fn format_property(&mut self, key: &[u16], value: &Value, recurse: usize, hidden: bool) -> Vec<u16> {
+            let diff = if self.o.compact_all { 3 } else { 2 };
+            self.indentation += diff;
+            let text = self.format_value(value, recurse, false);
+            let mut extra = units(" ");
+            if diff == 3 && self.o.break_length < width(&text) as f64 {
+                extra = units("\n");
+                extra.extend(spaces(self.indentation));
+            }
+            self.indentation -= diff;
+            self.named(key, hidden, &extra, text)
+        }
+
+        /// `name:extra value`, the name as `formatProperty` writes it.
+        fn named(&self, key: &[u16], hidden: bool, extra: &[u16], text: Vec<u16>) -> Vec<u16> {
+            let mut name = Vec::new();
+            if plain_key(key) {
+                if key == units("__proto__").as_slice() {
+                    push(&mut name, "['__proto__']");
+                } else {
+                    name.extend_from_slice(key);
+                }
+            } else {
+                escape(&mut name, key);
+            }
+            let mut out = Vec::new();
+            if hidden {
+                out.push(91);
+                out.extend(name);
+                out.push(93);
+            } else {
+                out.extend(name);
+            }
+            out.push(58);
+            out.extend_from_slice(extra);
+            out.extend(text);
+            out
+        }
+
+        /// `formatRaw`: an object, array, map, set, typed array or date.
+        fn format_raw(&mut self, value: &Value, mut recurse: usize, typed_array: bool) -> Vec<u16> {
+            let o = self.o;
+            let within = recurse as f64 <= o.depth;
+            let mut base = Vec::new();
+            let (name, mut open, close, extras): (Vec<u16>, Vec<u16>, &str, Extras) = match value {
+                Value::Array(items) => {
+                    if items.is_empty() && !o.show_hidden {
+                        return units("[]");
+                    }
+                    (units("Array"), units("["), "]", Extras::Array)
+                }
+                Value::Typed(name, _, items) => {
+                    let mut open = units(&format!("{name}({}) [", items.len()));
+                    if items.is_empty() && !o.show_hidden {
+                        open.push(93);
+                        return open;
+                    }
+                    (units(name), open, "]", Extras::Array)
+                }
+                Value::Set(items) => {
+                    let mut open = units(&format!("Set({}) {{", items.len()));
+                    if items.is_empty() {
+                        open.push(125);
+                        return open;
+                    }
+                    (units("Set"), open, "}", Extras::Object)
+                }
+                Value::Map(entries) => {
+                    let mut open = units(&format!("Map({}) {{", entries.len()));
+                    if entries.is_empty() {
+                        open.push(125);
+                        return open;
+                    }
+                    (units("Map"), open, "}", Extras::Object)
+                }
+                Value::Object(object) => {
+                    let name = units(object.class.unwrap_or("Object"));
+                    let shown = o.show_hidden && within && !object.accessors.is_empty();
+                    let open = match object.class {
+                        Some(class) => units(&format!("{class} {{")),
+                        None => units("{"),
+                    };
+                    if object.fields.is_empty() && !shown {
+                        let mut out = open;
+                        out.push(125);
+                        return out;
+                    }
+                    (name, open, "}", Extras::Object)
+                }
+                Value::Date(_, iso) => {
+                    return iso.clone().unwrap_or_else(|| units("Invalid Date"));
+                }
+                _ => return self.format_value(value, recurse, typed_array),
+            };
+            if !within {
+                let mut out = Vec::from([91]);
+                out.extend(name);
+                out.push(93);
+                return out;
+            }
+            recurse += 1;
+            let id = match value {
+                Value::Object(object) => object.id,
+                _ => 0,
+            };
+            self.seen.push(id);
+            self.current_depth = recurse;
+            let mut output = Vec::new();
+            let mut keys = 0;
+            match value {
+                Value::Array(items) => {
+                    // `formatArray` and `formatSpecialArray`: a run of holes is one entry, and
+                    // holes count toward `maxArrayLength` as entries.
+                    let max = self.array_limit(items.len());
+                    let empty = |count: usize| {
+                        units(&format!(
+                            "<{count} empty item{}>",
+                            if count > 1 { "s" } else { "" }
+                        ))
+                    };
+                    // The index after the last element or hole shown.
+                    let mut index = 0;
+                    for (position, item) in items.iter().enumerate() {
+                        if output.len() >= max {
+                            break;
+                        }
+                        if matches!(item, Value::Hole) {
+                            continue;
+                        }
+                        if position != index {
+                            output.push(empty(position - index));
+                            index = position;
+                            if output.len() == max {
+                                break;
+                            }
+                        }
+                        self.indentation += 2;
+                        let text = self.format_value(item, recurse, false);
+                        self.indentation -= 2;
+                        output.push(text);
+                        index += 1;
+                    }
+                    let remaining = items.len() - index;
+                    if output.len() != max {
+                        if remaining > 0 {
+                            output.push(empty(remaining));
+                        }
+                    } else if remaining > 0 {
+                        output.push(remaining_text(remaining));
+                    }
+                    if o.show_hidden {
+                        keys = 1;
+                        let length = Value::Number(items.len() as f64);
+                        let text = self.format_property(&units("length"), &length, recurse, true);
+                        output.push(text);
+                    }
+                }
+                Value::Typed(_, size, items) => {
+                    let shown = self.array_limit(items.len());
+                    for item in &items[..shown] {
+                        output.push(self.format_value(item, recurse, false));
+                    }
+                    if items.len() > shown {
+                        output.push(remaining_text(items.len() - shown));
+                    }
+                    if o.show_hidden {
+                        let length = items.len() as f64;
+                        let bytes = length * *size as f64;
+                        for (key, number) in [
+                            ("BYTES_PER_ELEMENT", *size as f64),
+                            ("length", length),
+                            ("byteLength", bytes),
+                            ("byteOffset", 0.0),
+                        ] {
+                            self.indentation += 2;
+                            let text = self.format_value(&Value::Number(number), recurse, true);
+                            self.indentation -= 2;
+                            output.push(self.named(&units(key), true, &units(" "), text));
+                        }
+                        let mut buffer = units("ArrayBuffer { [byteLength]: ");
+                        number(&mut buffer, bytes);
+                        push(&mut buffer, " }");
+                        output.push(self.named(&units("buffer"), true, &units(" "), buffer));
+                    }
+                }
+                Value::Set(items) => {
+                    let shown = self.array_limit(items.len());
+                    self.indentation += 2;
+                    for item in &items[..shown] {
+                        let text = self.format_value(item, recurse, false);
+                        output.push(text);
+                    }
+                    if items.len() > shown {
+                        output.push(remaining_text(items.len() - shown));
+                    }
+                    self.indentation -= 2;
+                }
+                Value::Map(entries) => {
+                    let shown = self.array_limit(entries.len());
+                    self.indentation += 2;
+                    for (key, item) in &entries[..shown] {
+                        let mut text = self.format_value(key, recurse, false);
+                        push(&mut text, " => ");
+                        text.extend(self.format_value(item, recurse, false));
+                        output.push(text);
+                    }
+                    if entries.len() > shown {
+                        output.push(remaining_text(entries.len() - shown));
+                    }
+                    self.indentation -= 2;
+                }
+                Value::Object(object) => {
+                    keys = object.fields.len();
+                    for (key, item) in &object.fields {
+                        let text = self.format_property(key, item, recurse, false);
+                        output.push(text);
+                    }
+                    if o.show_hidden && !object.accessors.is_empty() {
+                        for (key, kind) in object.accessors {
+                            let label = match kind {
+                                1 => "[Getter]",
+                                2 => "[Setter]",
+                                _ => "[Getter/Setter]",
+                            };
+                            output.push(self.named(&units(key), true, &units(" "), units(label)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if id != 0
+                && let Some(position) = self.circular.iter().position(|known| *known == id)
+            {
+                let reference = units(&format!("<ref *{}>", position + 1));
+                if o.compact_all {
+                    let mut braced = reference;
+                    braced.push(32);
+                    braced.extend(open);
+                    open = braced;
+                } else if base.is_empty() {
+                    base = reference;
+                } else {
+                    let mut joined = reference;
+                    joined.push(32);
+                    joined.extend(base);
+                    base = joined;
+                }
+            }
+            self.seen.pop();
+            if o.sorted {
+                if extras == Extras::Object {
+                    output.sort();
+                } else if keys > 1 {
+                    let start = output.len() - keys;
+                    output[start..].sort();
+                }
+            }
+            let numeric = |index: usize| match value {
+                Value::Array(items) => {
+                    matches!(items.get(index), Some(Value::Number(_) | Value::BigInt(_)))
+                }
+                Value::Typed(_, _, items) => index < items.len(),
+                _ => false,
+            };
+            self.reduce_to_single_string(output, &base, (&open, &units(close)), extras, recurse, &numeric)
+        }
+
+        /// `isBelowBreakLength`.
+        fn below_break_length(&self, output: &[Vec<u16>], start: usize, base: &[u16]) -> bool {
+            let mut total = output.len() + start;
+            if (total + output.len()) as f64 > self.o.break_length {
+                return false;
+            }
+            for entry in output {
+                total += entry.len();
+                if total as f64 > self.o.break_length {
+                    return false;
+                }
+            }
+            base.is_empty() || !base.contains(&10)
+        }
+
+        /// `reduceToSingleString`.
+        fn reduce_to_single_string(
+            &self,
+            mut output: Vec<Vec<u16>>,
+            base: &[u16],
+            braces: (&[u16], &[u16]),
+            extras: Extras,
+            recurse: usize,
+            numeric: &dyn Fn(usize) -> bool,
+        ) -> Vec<u16> {
+            let (open, close) = braces;
+            let mut out = Vec::new();
+            if !self.o.compact_all {
+                if self.o.compact >= 1.0 {
+                    let entries = output.len();
+                    if extras == Extras::Array && entries > 6 {
+                        output = self.group_array_elements(output, numeric);
+                    }
+                    if (self.current_depth.saturating_sub(recurse) as f64) < self.o.compact && entries == output.len() {
+                        let start = output.len() + self.indentation + open.len() + base.len() + 10;
+                        if self.below_break_length(&output, start, base) {
+                            let joined = join(&output, &units(", "));
+                            if !joined.contains(&10) {
+                                if !base.is_empty() {
+                                    out.extend_from_slice(base);
+                                    out.push(32);
+                                }
+                                out.extend_from_slice(open);
+                                out.push(32);
+                                out.extend(joined);
+                                out.push(32);
+                                out.extend_from_slice(close);
+                                return out;
+                            }
+                        }
+                    }
+                }
+                let mut indentation = units("\n");
+                indentation.extend(spaces(self.indentation));
+                if !base.is_empty() {
+                    out.extend_from_slice(base);
+                    out.push(32);
+                }
+                out.extend_from_slice(open);
+                out.extend_from_slice(&indentation);
+                push(&mut out, "  ");
+                let mut separator = units(",");
+                separator.extend_from_slice(&indentation);
+                push(&mut separator, "  ");
+                out.extend(join(&output, &separator));
+                out.extend_from_slice(&indentation);
+                out.extend_from_slice(close);
+                return out;
+            }
+            if self.below_break_length(&output, 0, base) {
+                out.extend_from_slice(open);
+                if !base.is_empty() {
+                    out.push(32);
+                    out.extend_from_slice(base);
+                }
+                out.push(32);
+                out.extend(join(&output, &units(", ")));
+                out.push(32);
+                out.extend_from_slice(close);
+                return out;
+            }
+            let indentation = spaces(self.indentation);
+            out.extend_from_slice(open);
+            if base.is_empty() && open.len() == 1 {
+                out.push(32);
+            } else {
+                if !base.is_empty() {
+                    out.push(32);
+                    out.extend_from_slice(base);
+                }
+                out.push(10);
+                out.extend_from_slice(&indentation);
+                push(&mut out, "  ");
+            }
+            let mut separator = units(",\n");
+            separator.extend_from_slice(&indentation);
+            push(&mut separator, "  ");
+            out.extend(join(&output, &separator));
+            out.push(32);
+            out.extend_from_slice(close);
+            out
+        }
+
+        /// `groupArrayElements`: entries in aligned columns when at least three fit side by
+        /// side; numbers and bigints are right-aligned, others left-aligned.
+        fn group_array_elements(&self, output: Vec<Vec<u16>>, numeric: &dyn Fn(usize) -> bool) -> Vec<Vec<u16>> {
+            let mut total = 0;
+            let mut max = 0;
+            let mut length = output.len();
+            if self.o.max_array_length < output.len() as f64 {
+                // The "... more items" entry is not grouped.
+                length -= 1;
+            }
+            let separator = 2;
+            let lengths: Vec<usize> = output[..length].iter().map(|entry| width(entry)).collect();
+            for &len in &lengths {
+                total += len + separator;
+                max = max.max(len);
+            }
+            let actual = max + separator;
+            let breaks = self.o.break_length;
+            let fits = ((actual * 3 + self.indentation) as f64) < breaks;
+            if !fits || !(total as f64 / actual as f64 > 5.0 || max <= 6) {
+                return output;
+            }
+            let bias = (actual as f64 - total as f64 / output.len() as f64).sqrt();
+            let biased = (actual as f64 - 3.0 - bias).max(1.0);
+            let columns = ((2.5 * biased * length as f64).sqrt() / biased)
+                .round()
+                .min(((breaks - self.indentation as f64) / actual as f64).floor())
+                .min(self.o.compact * 4.0)
+                .min(15.0);
+            if columns <= 1.0 {
+                return output;
+            }
+            let columns = columns as usize;
+            let widths: Vec<usize> = (0..columns)
+                .map(|column| {
+                    lengths.iter().skip(column).step_by(columns).copied().max().unwrap_or(0) + separator
+                })
+                .collect();
+            let start = (0..output.len()).all(numeric);
+            let pad = |text: &[u16], width: usize, start: bool| -> Vec<u16> {
+                let mut out = Vec::new();
+                let fill = width.saturating_sub(text.len());
+                if start {
+                    out.extend(spaces(fill));
+                    out.extend_from_slice(text);
+                } else {
+                    out.extend_from_slice(text);
+                    out.extend(spaces(fill));
+                }
+                out
+            };
+            let mut grouped = Vec::new();
+            let mut row = 0;
+            while row < length {
+                let end = (row + columns).min(length);
+                let mut line = Vec::new();
+                for index in row..end - 1 {
+                    let mut cell = output[index].clone();
+                    push(&mut cell, ", ");
+                    let padding = widths[index - row] + output[index].len() - lengths[index];
+                    line.extend(pad(&cell, padding, start));
+                }
+                let last = end - 1;
+                if start {
+                    let padding = (widths[last - row] + output[last].len()).saturating_sub(lengths[last] + separator);
+                    line.extend(pad(&output[last], padding, true));
+                } else {
+                    line.extend_from_slice(&output[last]);
+                }
+                grouped.push(line);
+                row += columns;
+            }
+            if length < output.len() {
+                grouped.push(output[length].clone());
+            }
+            grouped
+        }
+    }
+
+    /// `JSON.stringify(value)` (`%j`): `None` for a circular structure (`[Circular]`), else
+    /// the text, or `undefined` when nothing is written.
+    fn json(value: &Value) -> Option<Vec<u16>> {
+        let mut out = Vec::new();
+        match json_write(value, &mut out) {
+            Err(()) => None,
+            Ok(true) => Some(out),
+            Ok(false) => Some(units("undefined")),
+        }
+    }
+
+    /// Writes `value` as JSON: whether it wrote anything (`undefined` and symbols write
+    /// nothing), or `Err` for a circular structure.
+    fn json_write(value: &Value, out: &mut Vec<u16>) -> Result<bool, ()> {
+        match value {
+            Value::Undefined | Value::Hole | Value::Symbol(_) => return Ok(false),
+            Value::Null => push(out, "null"),
+            Value::Bool(value) => push(out, if *value { "true" } else { "false" }),
+            Value::Number(n) if n.is_finite() => out.extend(super::__tsr_int_ops::number_text(*n)),
+            Value::Number(_) => push(out, "null"),
+            Value::Text(text) => super::__tsr_text_ops::json_quote(out, text),
+            // The front end rejects bigints where `%j` may write them (JSON.stringify throws).
+            Value::BigInt(digits) => out.extend_from_slice(digits),
+            Value::Date(_, Some(iso)) => super::__tsr_text_ops::json_quote(out, iso),
+            Value::Date(_, None) => push(out, "null"),
+            Value::Array(items) => {
+                out.push(91);
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(44);
+                    }
+                    if !json_write(item, out)? {
+                        push(out, "null");
+                    }
+                }
+                out.push(93);
+            }
+            Value::Typed(_, _, items) => {
+                out.push(123);
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(44);
+                    }
+                    super::__tsr_text_ops::json_quote(out, &units(&index.to_string()));
+                    out.push(58);
+                    json_write(item, out)?;
+                }
+                out.push(125);
+            }
+            Value::Object(object) => {
+                out.push(123);
+                let mut first = true;
+                for (key, item) in &object.fields {
+                    let mark = out.len();
+                    if !first {
+                        out.push(44);
+                    }
+                    super::__tsr_text_ops::json_quote(out, key);
+                    out.push(58);
+                    if json_write(item, out)? {
+                        first = false;
+                    } else {
+                        out.truncate(mark);
+                    }
+                }
+                out.push(125);
+            }
+            Value::Map(_) | Value::Set(_) => push(out, "{}"),
+            Value::Circular(_) => return Err(()),
+        }
+        Ok(true)
+    }
+
+    /// `String(value)` of an object `%d`, `%i` and `%f` convert (an array's elements joined
+    /// by commas); `None` for a date, whose string depends on the time zone.
+    fn string_of(value: &Value) -> Option<Vec<u16>> {
+        Some(match value {
+            Value::Undefined | Value::Hole => units("undefined"),
+            Value::Null => units("null"),
+            Value::Bool(value) => units(if *value { "true" } else { "false" }),
+            Value::Number(n) => super::__tsr_int_ops::number_text(*n),
+            Value::Text(text) | Value::BigInt(text) | Value::Symbol(text) => text.clone(),
+            Value::Date(..) => return None,
+            Value::Array(items) | Value::Typed(_, _, items) => {
+                let mut out = Vec::new();
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(44);
+                    }
+                    if !matches!(item, Value::Undefined | Value::Null | Value::Hole) {
+                        out.extend(string_of(item)?);
+                    }
+                }
+                out
+            }
+            Value::Object(_) | Value::Circular(_) => units("[object Object]"),
+            Value::Map(_) => units("[object Map]"),
+            Value::Set(_) => units("[object Set]"),
+        })
+    }
+
+    /// A typed array console argument: its constructor's name and elements.
+    pub fn typed(name: &'static str, items: Vec<Value>) -> Value {
+        let size = match name {
+            "Int8Array" | "Uint8Array" | "Uint8ClampedArray" => 1,
+            "Int16Array" | "Uint16Array" | "Float16Array" => 2,
+            "Int32Array" | "Uint32Array" | "Float32Array" => 4,
+            _ => 8,
+        };
+        Value::Typed(name, size, items)
+    }
+
+    /// Numbers as elements of an inspected value.
+    pub fn numbers(values: impl Iterator<Item = f64>) -> Vec<Value> {
+        values.map(Value::Number).collect()
+    }
+
+    /// Bigints (their decimal digits) as elements of an inspected value.
+    pub fn bigints(values: impl Iterator<Item = Vec<u16>>) -> Vec<Value> {
+        values.map(Value::BigInt).collect()
+    }
+
+    pub fn argument<T>(value: T, wrap: fn(T) -> Arg) -> Arg {
+        wrap(value)
+    }
+
+    pub fn nullable<T>(value: Option<Option<T>>, wrap: fn(T) -> Arg) -> Arg {
+        match value {
+            Some(Some(value)) => wrap(value),
+            Some(None) => Arg::Null,
+            None => Arg::Undefined,
+        }
+    }
+
+    /// An argument `util.format` joins: a string as it is, other values as `util.inspect`
+    /// shows them with `options`.
+    fn shown(out: &mut Vec<u16>, value: &Arg, options: Options) {
+        match value {
+            Arg::Text(text) => out.extend_from_slice(text),
+            _ => out.extend(inspect(value, options)),
+        }
+    }
+
+    /// `%d`, `%i` (`parseInt`) and `%f` (`parseFloat`) of an argument.
+    fn numeric(value: &Arg, specifier: u16) -> f64 {
+        match value {
+            Arg::Symbol(_) => return f64::NAN,
+            Arg::Date(time, _) => return if specifier == 100 { *time } else { f64::NAN },
+            // `%f`: parseFloat of the digits (`%d` and `%i` show the bigint).
+            Arg::BigInt(digits) => return super::__tsr_text_ops::parse_float(digits),
+            _ => {}
+        }
+        if specifier == 100 {
+            return match value {
+                Arg::Text(text) => super::__tsr_text_ops::to_number(text),
+                Arg::Number(n) => *n,
+                Arg::Bool(b) => f64::from(*b),
+                Arg::Null => 0.0,
+                Arg::Undefined => f64::NAN,
+                _ => string_of(value).map_or(f64::NAN, |text| super::__tsr_text_ops::to_number(&text)),
+            };
+        }
+        // parseInt and parseFloat convert numbers to strings first. This
+        // removes the sign of -0 and may produce exponential notation.
+        let Some(text) = string_of(value) else {
+            return f64::NAN;
+        };
+        if specifier == 105 {
+            super::__tsr_text_ops::parse_int(&text, 0.0)
+        } else {
+            super::__tsr_text_ops::parse_float(&text)
+        }
+    }
+
+    /// `util.format(first, ...rest)`.
+    fn format(args: &[Arg]) -> Vec<u16> {
+        let mut out = Vec::new();
+        let Some((Arg::Text(first), rest)) = args.split_first() else {
+            for (index, value) in args.iter().enumerate() {
+                if index > 0 {
+                    out.push(32);
+                }
+                shown(&mut out, value, DEFAULTS);
+            }
+            return out;
+        };
+        if rest.is_empty() {
+            return first.to_vec();
+        }
+        let mut used = 0;
+        let mut last = 0;
+        let mut index = 0;
+        while index + 1 < first.len() {
+            if first[index] == 37 {
+                index += 1;
+                let next = first[index];
+                if used < rest.len() {
+                    let mut text = Vec::new();
+                    let value = &rest[used];
+                    match next {
+                        // 's': numbers and bigints as `formatNumber` writes them, objects
+                        // inspected to depth 0, other values as `String` converts them.
+                        115 => match value {
+                            Arg::Text(text_value) => text.extend_from_slice(text_value),
+                            // A typed array's `toString` is not a global's (`hasBuiltInToString`).
+                            Arg::Typed(..) => text.extend(string_of(value).unwrap_or_default()),
+                            Arg::Array(_)
+                            | Arg::Object(_)
+                            | Arg::Map(_)
+                            | Arg::Set(_)
+                            | Arg::Date(..)
+                            | Arg::Circular(_) => text.extend(inspect(
+                                value,
+                                Options {
+                                    depth: 0.0,
+                                    compact: 3.0,
+                                    compact_all: false,
+                                    ..DEFAULTS
+                                },
+                            )),
+                            _ => text.extend(inspect(value, DEFAULTS)),
+                        },
+                        // 'j': JSON.stringify (`undefined` gives undefined, shown as such)
+                        106 => match json(value) {
+                            Some(json) => text.extend(json),
+                            None => push(&mut text, "[Circular]"),
+                        },
+                        // 'd', 'i', 'f'
+                        100 | 105 | 102 => match value {
+                            Arg::BigInt(digits) if next != 102 => {
+                                text.extend_from_slice(digits);
+                                text.push(110);
+                            }
+                            _ => number(&mut text, numeric(value, next)),
+                        },
+                        // 'O'
+                        79 => text.extend(inspect(value, DEFAULTS)),
+                        // 'o'
+                        111 => text.extend(inspect(
+                            value,
+                            Options {
+                                show_hidden: true,
+                                depth: 4.0,
+                                ..DEFAULTS
+                            },
+                        )),
+                        // 'c': CSS, not shown
+                        99 => {}
+                        // '%'
+                        37 => {
+                            out.extend_from_slice(&first[last..index]);
+                            last = index + 1;
+                            index += 1;
+                            continue;
+                        }
+                        _ => {
+                            index += 1;
+                            continue;
+                        }
+                    }
+                    used += 1;
+                    if last != index - 1 {
+                        out.extend_from_slice(&first[last..index - 1]);
+                    }
+                    out.extend(text);
+                    last = index + 1;
+                } else if next == 37 {
+                    out.extend_from_slice(&first[last..index]);
+                    last = index + 1;
+                }
+            }
+            index += 1;
+        }
+        if last != 0 {
+            if last < first.len() {
+                out.extend_from_slice(&first[last..]);
+            }
+        } else {
+            out.extend_from_slice(first);
+        }
+        for value in &rest[used..] {
+            out.push(32);
+            shown(&mut out, value, DEFAULTS);
+        }
+        out
+    }
+
+    ::std::thread_local! {
+        static INDENT: ::std::cell::Cell<usize> = const { ::std::cell::Cell::new(0) };
+    }
+
+    fn line(text: Vec<u16>) -> Vec<u8> {
+        let text = ::std::string::String::from_utf16_lossy(&text);
+        let indent = INDENT.get();
+        if indent == 0 {
+            let mut line = text.into_bytes();
+            line.push(b'\n');
+            return line;
+        }
+        // A trailing newline starts an empty line which also gets a prefix.
+        let prefix = " ".repeat(indent);
+        let mut line = Vec::new();
+        for part in text.split('\n') {
+            line.extend_from_slice(prefix.as_bytes());
+            line.extend_from_slice(part.as_bytes());
+            line.push(b'\n');
+        }
+        line
+    }
+
+    pub fn group(args: &[Arg]) {
+        if !args.is_empty() {
+            log(args);
+        }
+        INDENT.set(INDENT.get() + 2);
+    }
+
+    pub fn group_end(_: &[Arg]) {
+        INDENT.set(INDENT.get().saturating_sub(2));
+    }
+
+    /// `util.format(...)`: the text `console.log` writes.
+    pub fn format_text(args: &[Arg]) -> Vec<u16> {
+        format(args)
+    }
+
+    /// `util.inspect(value)`: the text `console.dir` writes.
+    pub fn inspected(args: &[Arg]) -> Vec<u16> {
+        inspect(args.first().unwrap_or(&Arg::Undefined), DEFAULTS)
+    }
+
+    /// `util.inspect(value, options)`.
+    pub fn inspected_with(value: &Arg, options: Options) -> Vec<u16> {
+        inspect(value, options)
+    }
+
+    pub fn dir(args: &[Arg]) {
+        write_output(inspect(args.first().unwrap_or(&Arg::Undefined), DEFAULTS));
+    }
+
+    /// `console.dir(value, options)`.
+    pub fn dir_with(value: &Arg, options: Options) {
+        write_output(inspect(value, options));
+    }
+
+    /// `console.log(...)`: a line on standard output.
+    pub fn log(args: &[Arg]) {
+        write_output(format(args));
+    }
+
+    fn write_output(text: Vec<u16>) {
+        // `wasm32` has no standard output: the line goes to the host console.
+        #[cfg(target_arch = "wasm32")]
+        super::__tsr_js::write_line(&line(text), false);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut stdout = ::std::io::stdout().lock();
+            let _ = stdout.write_all(&line(text));
+            let _ = stdout.flush();
+        }
+    }
+
+    /// `console.error(...)`: a line on standard error.
+    pub fn error(args: &[Arg]) {
+        write_error(format(args));
+    }
+
+    // A leading spread can be empty. Only the fully expanded list tells
+    // us which argument is the condition.
+    pub fn assert_spread(args: &[Arg]) {
+        let condition = match args.first() {
+            Some(Arg::Bool(value)) => *value,
+            Some(Arg::Number(value)) => *value != 0.0 && !value.is_nan(),
+            Some(Arg::Text(value)) => !value.is_empty(),
+            Some(Arg::Symbol(_)) => true,
+            Some(Arg::BigInt(digits)) => digits.as_slice() != [48],
+            Some(
+                Arg::Array(_)
+                | Arg::Typed(..)
+                | Arg::Object(_)
+                | Arg::Map(_)
+                | Arg::Set(_)
+                | Arg::Date(..)
+                | Arg::Circular(_),
+            ) => true,
+            _ => false,
+        };
+        assert(condition, args.get(1..).unwrap_or_default());
+    }
+
+    pub fn assert(condition: bool, args: &[Arg]) {
+        if condition {
+            return;
+        }
+        let mut text = Vec::new();
+        push(&mut text, "Assertion failed");
+        match args.first() {
+            Some(Arg::Text(_)) => push(&mut text, ": "),
+            Some(_) => text.push(32),
+            None => {}
+        }
+        text.extend(format(args));
+        write_error(text);
+    }
+
+    fn write_error(text: Vec<u16>) {
+        #[cfg(target_arch = "wasm32")]
+        super::__tsr_js::write_line(&line(text), true);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = ::std::io::stderr().lock().write_all(&line(text));
+    }
+
+    static COUNTS: ::std::sync::OnceLock<
+        ::std::sync::Mutex<::std::collections::HashMap<Vec<u16>, u64>>,
+    > = ::std::sync::OnceLock::new();
+    static TIMERS: ::std::sync::OnceLock<
+        ::std::sync::Mutex<::std::collections::HashMap<Vec<u16>, ::std::time::Instant>>,
+    > = ::std::sync::OnceLock::new();
+
+    pub fn count(label: &[u16]) {
+        let map = COUNTS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let entry = guard.entry(label.to_vec()).or_insert(0);
+        *entry += 1;
+        let value = *entry;
+        drop(guard);
+        let mut text = label.to_vec();
+        push(&mut text, &format!(": {value}"));
+        write_output(text);
+    }
+
+    pub fn count_reset(label: &[u16]) {
+        let map = COUNTS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let existed = guard.remove(label).is_some();
+        drop(guard);
+        if !existed {
+            let mut text = Vec::new();
+            push(&mut text, "Count for '");
+            text.extend_from_slice(label);
+            push(&mut text, "' does not exist");
+            write_error(text);
+        }
+    }
+
+    pub fn time(label: &[u16]) {
+        let map = TIMERS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        if guard.contains_key(label) {
+            drop(guard);
+            let mut text = Vec::new();
+            push(&mut text, "Warning: Label '");
+            text.extend_from_slice(label);
+            push(&mut text, "' already exists for console.time()");
+            write_error(text);
+        } else {
+            guard.insert(label.to_vec(), ::std::time::Instant::now());
+        }
+    }
+
+    pub fn time_log(label: &[u16], args: &[Arg]) {
+        let map = TIMERS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let elapsed = guard.get(label).map(|start| start.elapsed().as_secs_f64() * 1000.0);
+        drop(guard);
+        let Some(ms) = elapsed else {
+            let mut text = Vec::new();
+            push(&mut text, "Warning: No such label '");
+            text.extend_from_slice(label);
+            push(&mut text, "' for console.timeLog()");
+            write_error(text);
+            return;
+        };
+        let mut text = label.to_vec();
+        push(&mut text, &format!(": {ms:.3}ms"));
+        if !args.is_empty() {
+            text.push(32);
+            text.extend(format(args));
+        }
+        write_output(text);
+    }
+
+    pub fn time_end(label: &[u16]) {
+        let map = TIMERS.get_or_init(|| ::std::sync::Mutex::new(::std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let elapsed = guard.remove(label).map(|start| start.elapsed().as_secs_f64() * 1000.0);
+        drop(guard);
+        let Some(ms) = elapsed else {
+            let mut text = Vec::new();
+            push(&mut text, "Warning: No such label '");
+            text.extend_from_slice(label);
+            push(&mut text, "' for console.timeEnd()");
+            write_error(text);
+            return;
+        };
+        let mut text = label.to_vec();
+        push(&mut text, &format!(": {ms:.3}ms"));
+        write_output(text);
+    }
+}
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 pub mod __tsr_dyn {
     //! Dynamically typed JavaScript values: what a program holds where TypeScript gives no
@@ -38812,6 +40206,67 @@ pub mod __tsr_dyn {
         reason.value.as_deref()?.downcast_ref::<Value>()
     }
 
+    // @uncaught-data
+    /// The console runtime's `util.inspect` tree of a thrown value, which an uncaught error
+    /// prints: `None` where Node.js would show more than it holds (a cycle, a symbol key, a
+    /// named array property, a `__proto__` key, a function or a caught error inside).
+    pub fn shown(value: &Value) -> Option<super::__tsr_host_console::Value> {
+        shown_in(value, &mut Vec::new())
+    }
+
+    fn shown_in(value: &Value, stack: &mut Vec<usize>) -> Option<super::__tsr_host_console::Value> {
+        use super::__tsr_host_console::{Object, Value as Shown};
+        Some(match value {
+            Value::Undefined => Shown::Undefined,
+            Value::Null => Shown::Null,
+            Value::Bool(value) => Shown::Bool(*value),
+            Value::Number(value) => Shown::Number(*value),
+            Value::Text(text) => Shown::Text(text.clone()),
+            Value::Array(items) => {
+                let address = Arc::as_ptr(items) as *const () as usize;
+                {
+                    let properties = read(&items.properties);
+                    if stack.contains(&address) || !properties.keys.is_empty() || !properties.symbols.is_empty() {
+                        return None;
+                    }
+                }
+                let slots: Vec<Option<Value>> = read(&items.slots).clone();
+                stack.push(address);
+                let shown = slots
+                    .iter()
+                    .map(|slot| match slot {
+                        Some(item) => shown_in(item, stack),
+                        None => Some(Shown::Hole),
+                    })
+                    .collect::<Option<Vec<_>>>();
+                stack.pop();
+                Shown::Array(shown?)
+            }
+            Value::Object(object) => {
+                let address = Arc::as_ptr(object) as *const () as usize;
+                let entries: Vec<(Vec<u16>, Value)> = {
+                    let object = read(object);
+                    if stack.contains(&address) || !object.symbols.is_empty() {
+                        return None;
+                    }
+                    object.order().into_iter().map(|at| (object.keys[at].clone(), object.values[at].clone())).collect()
+                };
+                if entries.iter().any(|(key, _)| *key == units("__proto__")) {
+                    return None;
+                }
+                stack.push(address);
+                let fields = entries
+                    .into_iter()
+                    .map(|(key, value)| Some((::std::borrow::Cow::Owned(key), shown_in(&value, stack)?)))
+                    .collect::<Option<Vec<_>>>();
+                stack.pop();
+                Shown::Object(Object { id: 0, class: None, fields: fields?, accessors: &[] })
+            }
+            Value::Function(_) | Value::Reason(_) => return None,
+        })
+    }
+    // @uncaught-data-end
+
     pub fn is_error(reason: &Thrown) -> bool {
         reason.reason().is_none() && data(reason).is_none()
     }
@@ -38849,11 +40304,33 @@ pub mod __tsr_dyn {
     }
 
     /// The own enumerable properties of a caught error (Node.js's `code`, `errno`, ...).
+    /// (Then the properties the program added; setting one it has keeps its place.)
     fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
         if reason.reason().is_some() {
             return Vec::new();
         }
-        reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect()
+        let mut properties: Vec<(Vec<u16>, Value)> =
+            reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect();
+        for (key, value) in added(reason) {
+            match properties.iter_mut().find(|(name, _)| *name == key) {
+                Some((_, existing)) => *existing = value,
+                None => properties.push((key, value)),
+            }
+        }
+        properties
+    }
+
+    /// The properties the program added to a caught error.
+    fn added(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
+        reason
+            .added()
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value.downcast_ref::<Value>()?.clone())))
+            .collect()
+    }
+
+    fn added_property(reason: &Thrown, key: &[u16]) -> Option<Value> {
+        added(reason).into_iter().find(|(name, _)| name.as_slice() == key).map(|(_, value)| value)
     }
 
     impl Value {
@@ -39170,6 +40647,7 @@ pub mod __tsr_dyn {
                         if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
+                        if let Some(value) = added_property(reason, key) { return Ok(value); }
                         if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
                     }
                 }
@@ -39228,6 +40706,26 @@ pub mod __tsr_dyn {
                         }
                         properties.insert(key, item);
                     }
+                }
+                // An error gains an own property (its name, message, stack, cause and errors, and a
+                // DOMException's members, are not set this way).
+                Self::Reason(reason)
+                    if reason.reason().is_none()
+                        && !reason.is_dom_exception()
+                        && !["name", "message", "stack", "cause", "errors", "__proto__"].iter().any(|name| is(key, name)) =>
+                {
+                    reason.add(key, Arc::new(item));
+                }
+                Self::Reason(reason) if matches!(reason.reason(), Some(super::__tsr_error::Primitive::BigInt | super::__tsr_error::Primitive::Symbol(_))) => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot create property '"),
+                        key,
+                        &units("' on "),
+                        &units(if matches!(reason.reason(), Some(super::__tsr_error::Primitive::BigInt)) { "bigint" } else { "symbol" }),
+                        &units(" '"),
+                        &self.primitive_text(),
+                        &units("'"),
+                    ])));
                 }
                 Self::Function(_) | Self::Reason(_) => unsupported("setting the property", key),
                 Self::Undefined | Self::Null => {
@@ -39310,7 +40808,8 @@ pub mod __tsr_dyn {
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
-                    || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some(),
+                    || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some()
+                    || added_property(reason, key).is_some(),
                 _ => {
                     return Err(type_error(joined(&[
                         &units("Cannot use 'in' operator to search for '"),
@@ -39339,7 +40838,7 @@ pub mod __tsr_dyn {
                 Self::Text(text) => self.text_own(text, key),
                 Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack")
                     || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()
-                    || reason.own_property(key).is_some()),
+                    || reason.own_property(key).is_some() || added_property(reason, key).is_some()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }
@@ -39991,7 +41490,7 @@ pub mod __tsr_dyn {
             };
             // A Node.js error serializes its own enumerable properties (`code`, `errno`, ...).
             let value = match &value {
-                Value::Reason(reason) if !reason.own_properties().is_empty() && reason.reason().is_none() => {
+                Value::Reason(reason) if !reason_properties(reason).is_empty() => {
                     Value::object(reason_properties(reason))
                 }
                 _ => value,
@@ -40617,12 +42116,21 @@ pub mod __tsr_error {
         Object(::std::vec::Vec<(&'static str, Property)>),
     }
 
+    /// The own properties a program gave an error (`error.detail = 1`), in the order it added
+    /// them: dynamic values (`__tsr_dyn::Value`).
+    #[derive(Default)]
+    pub struct Added(::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>);
+
+    /// A value the program gave an error's property.
+    pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
     pub struct Error {
-        // Built-in errors with identical messages still have distinct identities.
-        identity: ::std::sync::Arc<()>,
+        // Built-in errors with identical messages still have distinct identities. Every copy
+        // shares the properties the program added.
+        identity: ::std::sync::Arc<Added>,
         pub name: ::std::vec::Vec<u16>,
         pub message: ::std::vec::Vec<u16>,
         pub value: ::core::option::Option<
@@ -40640,142 +42148,6 @@ pub mod __tsr_error {
 
     /// `util.inspect` of a thrown class instance.
     pub type Inspect = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
-
-    /// A property value `util.inspect` shows: already formatted, or a string it quotes.
-    pub enum Inspected {
-        Formatted(::std::vec::Vec<u16>),
-        Text(::std::vec::Vec<u16>),
-    }
-
-    /// `util.inspect` of an object of the class `name` whose own properties are `entries`
-    /// (primitives), with Node.js's default options: on one line when it fits the break length
-    /// (80), else one property per line.
-    pub fn inspect_object(name: &str, entries: ::std::vec::Vec<(&str, Inspected)>) -> ::std::vec::Vec<u16> {
-        let units = |text: &str| text.encode_utf16().collect::<::std::vec::Vec<u16>>();
-        let open = units(&::std::format!("{name} {{"));
-        if entries.is_empty() {
-            let mut out = open;
-            out.push(125);
-            return out;
-        }
-        let output: ::std::vec::Vec<::std::vec::Vec<u16>> = entries
-            .into_iter()
-            .map(|(key, value)| {
-                let identifier = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                let mut entry = if identifier { units(key) } else { inspect_quoted(&units(key)) };
-                entry.extend(units(": "));
-                match value {
-                    Inspected::Formatted(text) => entry.extend(text),
-                    Inspected::Text(text) => entry.extend(inspect_string(&text, 2)),
-                }
-                entry
-            })
-            .collect();
-        // `isBelowBreakLength` with `start = output.length + braces[0].length + 10`.
-        let mut total = 2 * output.len() + open.len() + 10;
-        let mut fits = total + output.len() <= 80;
-        for entry in &output {
-            total += entry.len();
-            fits &= total <= 80;
-        }
-        let mut out = open;
-        if fits && !output.iter().any(|entry| entry.contains(&10)) {
-            out.push(32);
-            for (index, entry) in output.iter().enumerate() {
-                if index > 0 {
-                    out.extend(units(", "));
-                }
-                out.extend_from_slice(entry);
-            }
-            out.extend(units(" }"));
-        } else {
-            for (index, entry) in output.iter().enumerate() {
-                out.extend(units(if index > 0 { ",
-  " } else { "
-  " }));
-                out.extend_from_slice(entry);
-            }
-            out.extend(units("
-}"));
-        }
-        out
-    }
-
-    /// `util.inspect` of a string property value at the indentation `indentation`: quoted and
-    /// escaped, split after its line breaks when it is long, and cut after 10000 characters.
-    fn inspect_string(text: &[u16], indentation: usize) -> ::std::vec::Vec<u16> {
-        const MAX: usize = 10_000;
-        let (text, more) = if text.len() > MAX { (&text[..MAX], text.len() - MAX) } else { (text, 0) };
-        let mut out = ::std::vec::Vec::new();
-        if text.len() > 16 && text.len() + indentation + 4 > 80 {
-            let joint: ::std::vec::Vec<u16> = ::std::format!(" +
-{}", " ".repeat(indentation + 2)).encode_utf16().collect();
-            let mut start = 0;
-            for (index, &unit) in text.iter().enumerate() {
-                if unit == 10 || index + 1 == text.len() {
-                    if start > 0 {
-                        out.extend_from_slice(&joint);
-                    }
-                    out.extend(inspect_quoted(&text[start..=index]));
-                    start = index + 1;
-                }
-            }
-        } else {
-            out = inspect_quoted(text);
-        }
-        if more > 0 {
-            out.extend(::std::format!("... {more} more character{}", if more > 1 { "s" } else { "" }).encode_utf16());
-        }
-        out
-    }
-
-    /// `strEscape`: single quotes unless the text has one (then double quotes, or backticks
-    /// when it also has a double quote), with control characters, the quote, backslashes and
-    /// lone surrogates escaped.
-    fn inspect_quoted(text: &[u16]) -> ::std::vec::Vec<u16> {
-        let has = |unit: u16| text.contains(&unit);
-        let quote = if !has(39) {
-            39
-        } else if !has(34) {
-            34
-        } else if !has(96) && !text.windows(2).any(|pair| pair == [36, 123]) {
-            96
-        } else {
-            39
-        };
-        let mut out = ::std::vec![quote];
-        for (index, &unit) in text.iter().enumerate() {
-            let lone = if (0xD800..0xDC00).contains(&unit) {
-                !text.get(index + 1).is_some_and(|next| (0xDC00..0xE000).contains(next))
-            } else if (0xDC00..0xE000).contains(&unit) {
-                index == 0 || !(0xD800..0xDC00).contains(&text[index - 1])
-            } else {
-                false
-            };
-            let escaped = match unit {
-                8 => ::std::string::String::from("\\b"),
-                9 => ::std::string::String::from("\\t"),
-                10 => ::std::string::String::from("\\n"),
-                12 => ::std::string::String::from("\\f"),
-                13 => ::std::string::String::from("\\r"),
-                92 => ::std::string::String::from("\\\\"),
-                _ if unit == quote => {
-                    out.extend([92, unit]);
-                    continue;
-                }
-                _ if unit < 32 || (127..160).contains(&unit) => ::std::format!("\\x{unit:02X}"),
-                _ if lone => ::std::format!("\\u{unit:x}"),
-                _ => {
-                    out.push(unit);
-                    continue;
-                }
-            };
-            out.extend(escaped.encode_utf16());
-        }
-        out.push(quote);
-        out
-    }
 
     impl Error {
         pub fn primitive(value: Primitive, text: ::std::vec::Vec<u16>) -> Self {
@@ -40842,7 +42214,7 @@ pub mod __tsr_error {
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: name.encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -40866,7 +42238,7 @@ pub mod __tsr_error {
 
         pub fn aggregate(errors: ::std::vec::Vec<Self>, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: "AggregateError".encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -40884,7 +42256,7 @@ pub mod __tsr_error {
         /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
         pub fn suppressed(error: Self, suppressed: Self, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: "SuppressedError".encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -40938,6 +42310,21 @@ pub mod __tsr_error {
             match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
                 ::core::option::Option::Some(coded) => &coded.properties,
                 ::core::option::Option::None => &[],
+            }
+        }
+
+        /// The properties the program added to the error, in order.
+        pub fn added(&self) -> ::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)> {
+            self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner).clone()
+        }
+
+        /// Sets the property `key` the program gives the error (replacing an earlier value in
+        /// place).
+        pub fn add(&self, key: &[u16], value: AddedValue) {
+            let mut added = self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            match added.iter_mut().find(|(name, _)| name.as_slice() == key) {
+                ::core::option::Option::Some((_, existing)) => *existing = value,
+                ::core::option::Option::None => added.push((key.to_vec(), value)),
             }
         }
 
@@ -41034,7 +42421,7 @@ pub mod __tsr_error {
                     // The class name `util.inspect` shows first.
                     let inspected = (self.inspect?)(self.instance.as_deref()?);
                     let text = ::std::string::String::from_utf16_lossy(&inspected);
-                    ::std::format!("\u{23}<{}>", text.split(" {").next()?)
+                    ::std::format!("\u{23}<{}>", text.split(' ').next()?)
                 }
                 ::core::option::Option::Some(Primitive::Function(_)) => return ::core::option::Option::None,
                 ::core::option::Option::Some(_) => ::std::string::String::from_utf16_lossy(&self.message),
@@ -41042,6 +42429,27 @@ pub mod __tsr_error {
             ::core::option::Option::Some(::std::format!(
                 "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."
             ))
+        }
+
+        /// What Node.js prints when nothing catches this error, between the throw site and its
+        /// version: `util.inspect` of a thrown object (see `Display`), and for a primitive its
+        /// text (nothing for a symbol) and a hint about `--trace-uncaught`.
+        pub fn uncaught_line(&self) -> ::std::string::String {
+            if let Some(shown) = super::__tsr_dyn::data(self).and_then(super::__tsr_dyn::shown) {
+                return ::std::string::String::from_utf16_lossy(&super::__tsr_host_console::inspect(&shown, super::__tsr_host_console::UNCAUGHT));
+            }
+            match self.reason() {
+                ::core::option::Option::None
+                | ::core::option::Option::Some(Primitive::Object(_) | Primitive::Function(_)) => ::std::format!("{self}"),
+                ::core::option::Option::Some(primitive) => {
+                    let text = if matches!(primitive, Primitive::Symbol(_)) {
+                        ::std::string::String::new()
+                    } else {
+                        ::std::string::String::from_utf16_lossy(&self.message)
+                    };
+                    ::std::format!("{text}\n(Use `node --trace-uncaught ...` to show where the exception was thrown)")
+                }
+            }
         }
 
         /// The error with `inspect` as the `util.inspect` of its thrown object.
@@ -41068,7 +42476,7 @@ pub mod __tsr_error {
             value: T,
         ) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name,
                 message,
                 value: ::core::option::Option::Some(::std::sync::Arc::new(value)),
@@ -41697,7 +43105,7 @@ pub mod __tsr_async {
     /// (`cfg(test)`) it panics with that line instead, so a test harness reports it rather
     /// than exiting.
     fn uncaught(error: &Error) -> ! {
-        fatal(::std::format!("{error}"))
+        fatal(error.uncaught_line())
     }
 
     /// An unhandled rejection: Node.js's `UnhandledPromiseRejection` line for a reason that is
@@ -43682,6 +45090,214 @@ pub mod __tsr_async {
         }
     }
 }
+
+#[allow(dead_code)]
+pub mod __tsr_normalize {
+    //! `String.prototype.normalize`: the Unicode normalization forms over UTF-16 (a lone
+    //! surrogate is a character of its own, as in JavaScript), with the decompositions,
+    //! compositions and combining class order of `__tsr_normalize_unicode`, which is generated
+    //! from Node's own normalization.
+
+    use super::__tsr_normalize_unicode as data;
+    use ::std::collections::HashMap;
+    use ::std::sync::LazyLock;
+    use ::std::vec::Vec;
+
+    const S_BASE: u32 = 0xAC00;
+    const L_BASE: u32 = 0x1100;
+    const V_BASE: u32 = 0x1161;
+    const T_BASE: u32 = 0x11A7;
+    const L_COUNT: u32 = 19;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+    const N_COUNT: u32 = V_COUNT * T_COUNT;
+    const S_COUNT: u32 = L_COUNT * N_COUNT;
+
+    struct Tables {
+        classes: HashMap<u32, u8>,
+        canonical: HashMap<u32, Vec<u32>>,
+        compatibility: HashMap<u32, Vec<u32>>,
+        compositions: HashMap<(u32, u32), u32>,
+    }
+
+    fn number(text: &str) -> u32 {
+        u32::from_str_radix(text, 16).expect("normalization data")
+    }
+
+    fn entries(table: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
+        table
+            .split(';')
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.split_once(':').expect("normalization data"))
+    }
+
+    fn decompositions(table: &'static str) -> HashMap<u32, Vec<u32>> {
+        entries(table)
+            .map(|(point, parts)| (number(point), parts.split(',').map(number).collect()))
+            .collect()
+    }
+
+    static TABLES: LazyLock<Tables> = LazyLock::new(|| Tables {
+        classes: entries(data::CLASSES)
+            .map(|(point, rank)| {
+                let rank = u8::try_from(number(rank)).expect("normalization data");
+                (number(point), rank)
+            })
+            .collect(),
+        canonical: decompositions(data::CANONICAL),
+        compatibility: decompositions(data::COMPATIBILITY),
+        compositions: entries(data::COMPOSITIONS)
+            .map(|(pair, composite)| {
+                let (first, last) = pair.split_once(',').expect("normalization data");
+                ((number(first), number(last)), number(composite))
+            })
+            .collect(),
+    });
+
+    fn class(tables: &Tables, point: u32) -> u8 {
+        tables.classes.get(&point).copied().unwrap_or(0)
+    }
+
+    fn decompose(tables: &Tables, point: u32, compatibility: bool, out: &mut Vec<u32>) {
+        if (S_BASE..S_BASE + S_COUNT).contains(&point) {
+            let index = point - S_BASE;
+            out.push(L_BASE + index / N_COUNT);
+            out.push(V_BASE + (index % N_COUNT) / T_COUNT);
+            if !index.is_multiple_of(T_COUNT) {
+                out.push(T_BASE + index % T_COUNT);
+            }
+            return;
+        }
+        let parts = if compatibility {
+            tables
+                .compatibility
+                .get(&point)
+                .or_else(|| tables.canonical.get(&point))
+        } else {
+            tables.canonical.get(&point)
+        };
+        match parts {
+            Some(parts) => out.extend_from_slice(parts),
+            None => out.push(point),
+        }
+    }
+
+    fn compose(tables: &Tables, first: u32, last: u32) -> Option<u32> {
+        if (L_BASE..L_BASE + L_COUNT).contains(&first) && (V_BASE..V_BASE + V_COUNT).contains(&last)
+        {
+            return Some(S_BASE + ((first - L_BASE) * V_COUNT + (last - V_BASE)) * T_COUNT);
+        }
+        if (S_BASE..S_BASE + S_COUNT).contains(&first)
+            && (first - S_BASE).is_multiple_of(T_COUNT)
+            && (T_BASE + 1..T_BASE + T_COUNT).contains(&last)
+        {
+            return Some(first + (last - T_BASE));
+        }
+        tables.compositions.get(&(first, last)).copied()
+    }
+
+    /// V8's maximum string length.
+    const LIMIT: usize = 536_870_888;
+
+    /// `text.normalize(form)`: NFC (`compose`), NFD, NFKC (`compose` and `compatibility`) or
+    /// NFKD. A result longer than JavaScript strings can be is an uncaught RangeError.
+    pub fn normalize(text: &[u16], compose_parts: bool, compatibility: bool) -> Vec<u16> {
+        match checked(text, compose_parts, compatibility) {
+            Ok(out) => out,
+            Err(()) => super::__tsr_uncaught::fail(format_args!("RangeError: Invalid string length")),
+        }
+    }
+
+    /// `text.normalize(form)` with a runtime form name. Returns `Err(true)` when the form is
+    /// not one of NFC/NFD/NFKC/NFKD, and `Err(false)` when the result exceeds V8's string limit.
+    pub fn checked_form(text: &[u16], form: &[u16]) -> Result<Vec<u16>, bool> {
+        let (compose_parts, compatibility) = match form {
+            [78, 70, 67] => (true, false),
+            [78, 70, 68] => (false, false),
+            [78, 70, 75, 67] => (true, true),
+            [78, 70, 75, 68] => (false, true),
+            _ => return Err(true),
+        };
+        checked(text, compose_parts, compatibility).map_err(|()| false)
+    }
+
+    /// `normalize` with its RangeError as an error.
+    pub fn checked(text: &[u16], compose_parts: bool, compatibility: bool) -> Result<Vec<u16>, ()> {
+        let tables = &*TABLES;
+        let mut points = Vec::with_capacity(text.len());
+        for point in ::core::char::decode_utf16(text.iter().copied()) {
+            let point = match point {
+                Ok(c) => u32::from(c),
+                Err(error) => u32::from(error.unpaired_surrogate()),
+            };
+            decompose(tables, point, compatibility, &mut points);
+        }
+        // Canonical ordering: each run of non-starters stably sorted by combining class.
+        let mut start = 0;
+        while start < points.len() {
+            if class(tables, points[start]) == 0 {
+                start += 1;
+                continue;
+            }
+            let mut end = start;
+            while end < points.len() && class(tables, points[end]) != 0 {
+                end += 1;
+            }
+            points[start..end].sort_by_key(|point| class(tables, *point));
+            start = end;
+        }
+        if compose_parts {
+            let mut composed: Vec<u32> = Vec::with_capacity(points.len());
+            let mut starter: Option<usize> = None;
+            for point in points {
+                let point_class = class(tables, point);
+                if let Some(at) = starter {
+                    let blocked = composed.len() - 1 > at && {
+                        let last = class(tables, composed[composed.len() - 1]);
+                        last == 0 || last >= point_class
+                    };
+                    if !blocked && let Some(composite) = compose(tables, composed[at], point) {
+                        composed[at] = composite;
+                        continue;
+                    }
+                }
+                if point_class == 0 {
+                    starter = Some(composed.len());
+                }
+                composed.push(point);
+            }
+            points = composed;
+        }
+        let mut out = Vec::with_capacity(points.len());
+        for point in points {
+            match char::from_u32(point) {
+                Some(c) => out.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+                None => out.push(u16::try_from(point).expect("a lone surrogate")),
+            }
+        }
+        if out.len() > LIMIT {
+            return Err(());
+        }
+        Ok(out)
+    }
+}
+
+#[allow(dead_code, clippy::all, clippy::pedantic)]
+pub mod __tsr_normalize_unicode {
+    //! Generated by scripts/normalize-unicode.mjs with Node v24.14.1 (Unicode 17.0); do not edit.
+    //! Normalization data in hexadecimal, entries separated by `;`, sorted by code point
+    //! (Hangul syllables are composed and decomposed arithmetically).
+
+    /// Characters with a non-zero canonical combining class: `point:rank`, ranks ordered as
+    /// the classes are.
+    pub const CLASSES: &str = "334:1;335:1;336:1;337:1;338:1;1cd4:1;1ce2:1;1ce3:1;1ce4:1;1ce5:1;1ce6:1;1ce7:1;1ce8:1;20d2:1;20d3:1;20d8:1;20d9:1;20da:1;20e5:1;20e6:1;20ea:1;20eb:1;10a39:1;16af0:1;16af1:1;16af2:1;16af3:1;16af4:1;1bc9e:1;1d167:1;1d168:1;1d169:1;16ff0:2;16ff1:2;93c:3;9bc:3;a3c:3;abc:3;b3c:3;c3c:3;cbc:3;1037:3;1b34:3;1be6:3;1c37:3;a9b3:3;110ba:3;11173:3;111ca:3;11236:3;112e9:3;1133b:3;1133c:3;11446:3;114c3:3;115c0:3;116b7:3;1183a:3;11943:3;11d42:3;1e94a:3;3099:4;309a:4;94d:5;9cd:5;a4d:5;acd:5;b4d:5;bcd:5;c4d:5;ccd:5;d3b:5;d3c:5;d4d:5;dca:5;e3a:5;eba:5;f84:5;1039:5;103a:5;1714:5;1715:5;1734:5;17d2:5;1a60:5;1b44:5;1baa:5;1bab:5;1bf2:5;1bf3:5;2d7f:5;a806:5;a82c:5;a8c4:5;a953:5;a9c0:5;aaf6:5;abed:5;10a3f:5;11046:5;11070:5;1107f:5;110b9:5;11133:5;11134:5;111c0:5;11235:5;112ea:5;1134d:5;113ce:5;113cf:5;113d0:5;11442:5;114c2:5;115bf:5;1163f:5;116b6:5;1172b:5;11839:5;1193d:5;1193e:5;119e0:5;11a34:5;11a47:5;11a99:5;11c3f:5;11d44:5;11d45:5;11d97:5;11f41:5;11f42:5;1612f:5;5b0:6;5b1:7;5b2:8;5b3:9;5b4:a;5b5:b;5b6:c;5b7:d;5b8:e;5c7:e;5b9:f;5ba:f;5bb:10;5bc:11;5bd:12;5bf:13;5c1:14;5c2:15;fb1e:16;64b:17;8f0:17;64c:18;8f1:18;64d:19;8f2:19;618:1a;64e:1a;619:1b;64f:1b;61a:1c;650:1c;651:1d;652:1e;670:1f;711:20;c55:21;c56:22;e38:23;e39:23;e48:24;e49:24;e4a:24;e4b:24;eb8:25;eb9:25;ec8:26;ec9:26;eca:26;ecb:26;f71:27;f72:28;f7a:28;f7b:28;f7c:28;f7d:28;f80:28;f74:29;321:2a;322:2a;327:2a;328:2a;1dd0:2a;1dce:2b;31b:2c;f39:2c;1d165:2c;1d166:2c;1d16e:2c;1d16f:2c;1d170:2c;1d171:2c;1d172:2c;1dfa:2d;302a:2d;316:2e;317:2e;318:2e;319:2e;31c:2e;31d:2e;31e:2e;31f:2e;320:2e;323:2e;324:2e;325:2e;326:2e;329:2e;32a:2e;32b:2e;32c:2e;32d:2e;32e:2e;32f:2e;330:2e;331:2e;332:2e;333:2e;339:2e;33a:2e;33b:2e;33c:2e;347:2e;348:2e;349:2e;34d:2e;34e:2e;353:2e;354:2e;355:2e;356:2e;359:2e;35a:2e;591:2e;596:2e;59b:2e;5a2:2e;5a3:2e;5a4:2e;5a5:2e;5a6:2e;5a7:2e;5aa:2e;5c5:2e;655:2e;656:2e;65c:2e;65f:2e;6e3:2e;6ea:2e;6ed:2e;731:2e;734:2e;737:2e;738:2e;739:2e;73b:2e;73c:2e;73e:2e;742:2e;744:2e;746:2e;748:2e;7f2:2e;7fd:2e;859:2e;85a:2e;85b:2e;899:2e;89a:2e;89b:2e;8cf:2e;8d0:2e;8d1:2e;8d2:2e;8d3:2e;8e3:2e;8e6:2e;8e9:2e;8ed:2e;8ee:2e;8ef:2e;8f6:2e;8f9:2e;8fa:2e;952:2e;f18:2e;f19:2e;f35:2e;f37:2e;fc6:2e;108d:2e;193b:2e;1a18:2e;1a7f:2e;1ab5:2e;1ab6:2e;1ab7:2e;1ab8:2e;1ab9:2e;1aba:2e;1abd:2e;1abf:2e;1ac0:2e;1ac3:2e;1ac4:2e;1aca:2e;1add:2e;1ae6:2e;1b6c:2e;1cd5:2e;1cd6:2e;1cd7:2e;1cd8:2e;1cd9:2e;1cdc:2e;1cdd:2e;1cde:2e;1cdf:2e;1ced:2e;1dc2:2e;1dca:2e;1dcf:2e;1df9:2e;1dfd:2e;1dff:2e;20e8:2e;20ec:2e;20ed:2e;20ee:2e;20ef:2e;a92b:2e;a92c:2e;a92d:2e;aab4:2e;fe27:2e;fe28:2e;fe29:2e;fe2a:2e;fe2b:2e;fe2c:2e;fe2d:2e;101fd:2e;102e0:2e;10a0d:2e;10a3a:2e;10ae6:2e;10efa:2e;10efb:2e;10efd:2e;10efe:2e;10eff:2e;10f46:2e;10f47:2e;10f4b:2e;10f4d:2e;10f4e:2e;10f4f:2e;10f50:2e;10f83:2e;10f85:2e;1d17b:2e;1d17c:2e;1d17d:2e;1d17e:2e;1d17f:2e;1d180:2e;1d181:2e;1d182:2e;1d18a:2e;1d18b:2e;1e4ee:2e;1e5ef:2e;1e8d0:2e;1e8d1:2e;1e8d2:2e;1e8d3:2e;1e8d4:2e;1e8d5:2e;1e8d6:2e;59a:2f;5ad:2f;1939:2f;302d:2f;302e:30;302f:30;1d16d:31;5ae:32;18a9:32;1df7:32;1df8:32;302b:32;300:33;301:33;302:33;303:33;304:33;305:33;306:33;307:33;308:33;309:33;30a:33;30b:33;30c:33;30d:33;30e:33;30f:33;310:33;311:33;312:33;313:33;314:33;33d:33;33e:33;33f:33;342:33;346:33;34a:33;34b:33;34c:33;350:33;351:33;352:33;357:33;35b:33;363:33;364:33;365:33;366:33;367:33;368:33;369:33;36a:33;36b:33;36c:33;36d:33;36e:33;36f:33;483:33;484:33;485:33;486:33;487:33;592:33;593:33;594:33;595:33;597:33;598:33;599:33;59c:33;59d:33;59e:33;59f:33;5a0:33;5a1:33;5a8:33;5a9:33;5ab:33;5ac:33;5af:33;5c4:33;610:33;611:33;612:33;613:33;614:33;615:33;616:33;617:33;653:33;654:33;657:33;658:33;659:33;65a:33;65b:33;65d:33;65e:33;6d6:33;6d7:33;6d8:33;6d9:33;6da:33;6db:33;6dc:33;6df:33;6e0:33;6e1:33;6e2:33;6e4:33;6e7:33;6e8:33;6eb:33;6ec:33;730:33;732:33;733:33;735:33;736:33;73a:33;73d:33;73f:33;740:33;741:33;743:33;745:33;747:33;749:33;74a:33;7eb:33;7ec:33;7ed:33;7ee:33;7ef:33;7f0:33;7f1:33;7f3:33;816:33;817:33;818:33;819:33;81b:33;81c:33;81d:33;81e:33;81f:33;820:33;821:33;822:33;823:33;825:33;826:33;827:33;829:33;82a:33;82b:33;82c:33;82d:33;897:33;898:33;89c:33;89d:33;89e:33;89f:33;8ca:33;8cb:33;8cc:33;8cd:33;8ce:33;8d4:33;8d5:33;8d6:33;8d7:33;8d8:33;8d9:33;8da:33;8db:33;8dc:33;8dd:33;8de:33;8df:33;8e0:33;8e1:33;8e4:33;8e5:33;8e7:33;8e8:33;8ea:33;8eb:33;8ec:33;8f3:33;8f4:33;8f5:33;8f7:33;8f8:33;8fb:33;8fc:33;8fd:33;8fe:33;8ff:33;951:33;953:33;954:33;9fe:33;f82:33;f83:33;f86:33;f87:33;135d:33;135e:33;135f:33;17dd:33;193a:33;1a17:33;1a75:33;1a76:33;1a77:33;1a78:33;1a79:33;1a7a:33;1a7b:33;1a7c:33;1ab0:33;1ab1:33;1ab2:33;1ab3:33;1ab4:33;1abb:33;1abc:33;1ac1:33;1ac2:33;1ac5:33;1ac6:33;1ac7:33;1ac8:33;1ac9:33;1acb:33;1acc:33;1acd:33;1ace:33;1acf:33;1ad0:33;1ad1:33;1ad2:33;1ad3:33;1ad4:33;1ad5:33;1ad6:33;1ad7:33;1ad8:33;1ad9:33;1ada:33;1adb:33;1adc:33;1ae0:33;1ae1:33;1ae2:33;1ae3:33;1ae4:33;1ae5:33;1ae7:33;1ae8:33;1ae9:33;1aea:33;1b6b:33;1b6d:33;1b6e:33;1b6f:33;1b70:33;1b71:33;1b72:33;1b73:33;1cd0:33;1cd1:33;1cd2:33;1cda:33;1cdb:33;1ce0:33;1cf4:33;1cf8:33;1cf9:33;1dc0:33;1dc1:33;1dc3:33;1dc4:33;1dc5:33;1dc6:33;1dc7:33;1dc8:33;1dc9:33;1dcb:33;1dcc:33;1dd1:33;1dd2:33;1dd3:33;1dd4:33;1dd5:33;1dd6:33;1dd7:33;1dd8:33;1dd9:33;1dda:33;1ddb:33;1ddc:33;1ddd:33;1dde:33;1ddf:33;1de0:33;1de1:33;1de2:33;1de3:33;1de4:33;1de5:33;1de6:33;1de7:33;1de8:33;1de9:33;1dea:33;1deb:33;1dec:33;1ded:33;1dee:33;1def:33;1df0:33;1df1:33;1df2:33;1df3:33;1df4:33;1df5:33;1dfb:33;1dfe:33;20d0:33;20d1:33;20d4:33;20d5:33;20d6:33;20d7:33;20db:33;20dc:33;20e1:33;20e7:33;20e9:33;20f0:33;2cef:33;2cf0:33;2cf1:33;2de0:33;2de1:33;2de2:33;2de3:33;2de4:33;2de5:33;2de6:33;2de7:33;2de8:33;2de9:33;2dea:33;2deb:33;2dec:33;2ded:33;2dee:33;2def:33;2df0:33;2df1:33;2df2:33;2df3:33;2df4:33;2df5:33;2df6:33;2df7:33;2df8:33;2df9:33;2dfa:33;2dfb:33;2dfc:33;2dfd:33;2dfe:33;2dff:33;a66f:33;a674:33;a675:33;a676:33;a677:33;a678:33;a679:33;a67a:33;a67b:33;a67c:33;a67d:33;a69e:33;a69f:33;a6f0:33;a6f1:33;a8e0:33;a8e1:33;a8e2:33;a8e3:33;a8e4:33;a8e5:33;a8e6:33;a8e7:33;a8e8:33;a8e9:33;a8ea:33;a8eb:33;a8ec:33;a8ed:33;a8ee:33;a8ef:33;a8f0:33;a8f1:33;aab0:33;aab2:33;aab3:33;aab7:33;aab8:33;aabe:33;aabf:33;aac1:33;fe20:33;fe21:33;fe22:33;fe23:33;fe24:33;fe25:33;fe26:33;fe2e:33;fe2f:33;10376:33;10377:33;10378:33;10379:33;1037a:33;10a0f:33;10a38:33;10ae5:33;10d24:33;10d25:33;10d26:33;10d27:33;10d69:33;10d6a:33;10d6b:33;10d6c:33;10d6d:33;10eab:33;10eac:33;10f48:33;10f49:33;10f4a:33;10f4c:33;10f82:33;10f84:33;11100:33;11101:33;11102:33;11366:33;11367:33;11368:33;11369:33;1136a:33;1136b:33;1136c:33;11370:33;11371:33;11372:33;11373:33;11374:33;1145e:33;16b30:33;16b31:33;16b32:33;16b33:33;16b34:33;16b35:33;16b36:33;1d185:33;1d186:33;1d187:33;1d188:33;1d189:33;1d1aa:33;1d1ab:33;1d1ac:33;1d1ad:33;1d242:33;1d243:33;1d244:33;1e000:33;1e001:33;1e002:33;1e003:33;1e004:33;1e005:33;1e006:33;1e008:33;1e009:33;1e00a:33;1e00b:33;1e00c:33;1e00d:33;1e00e:33;1e00f:33;1e010:33;1e011:33;1e012:33;1e013:33;1e014:33;1e015:33;1e016:33;1e017:33;1e018:33;1e01b:33;1e01c:33;1e01d:33;1e01e:33;1e01f:33;1e020:33;1e021:33;1e023:33;1e024:33;1e026:33;1e027:33;1e028:33;1e029:33;1e02a:33;1e08f:33;1e130:33;1e131:33;1e132:33;1e133:33;1e134:33;1e135:33;1e136:33;1e2ae:33;1e2ec:33;1e2ed:33;1e2ee:33;1e2ef:33;1e4ef:33;1e5ee:33;1e6e3:33;1e6e6:33;1e6ee:33;1e6ef:33;1e6f5:33;1e944:33;1e945:33;1e946:33;1e947:33;1e948:33;1e949:33;315:34;31a:34;358:34;1df6:34;302c:34;1e4ec:34;1e4ed:34;35c:35;35f:35;362:35;1dfc:35;35d:36;35e:36;360:36;361:36;1aeb:36;1dcd:36;345:37";
+    /// Full canonical decompositions: `point:parts` (parts separated by `,`).
+    pub const CANONICAL: &str = "c0:41,300;c1:41,301;c2:41,302;c3:41,303;c4:41,308;c5:41,30a;c7:43,327;c8:45,300;c9:45,301;ca:45,302;cb:45,308;cc:49,300;cd:49,301;ce:49,302;cf:49,308;d1:4e,303;d2:4f,300;d3:4f,301;d4:4f,302;d5:4f,303;d6:4f,308;d9:55,300;da:55,301;db:55,302;dc:55,308;dd:59,301;e0:61,300;e1:61,301;e2:61,302;e3:61,303;e4:61,308;e5:61,30a;e7:63,327;e8:65,300;e9:65,301;ea:65,302;eb:65,308;ec:69,300;ed:69,301;ee:69,302;ef:69,308;f1:6e,303;f2:6f,300;f3:6f,301;f4:6f,302;f5:6f,303;f6:6f,308;f9:75,300;fa:75,301;fb:75,302;fc:75,308;fd:79,301;ff:79,308;100:41,304;101:61,304;102:41,306;103:61,306;104:41,328;105:61,328;106:43,301;107:63,301;108:43,302;109:63,302;10a:43,307;10b:63,307;10c:43,30c;10d:63,30c;10e:44,30c;10f:64,30c;112:45,304;113:65,304;114:45,306;115:65,306;116:45,307;117:65,307;118:45,328;119:65,328;11a:45,30c;11b:65,30c;11c:47,302;11d:67,302;11e:47,306;11f:67,306;120:47,307;121:67,307;122:47,327;123:67,327;124:48,302;125:68,302;128:49,303;129:69,303;12a:49,304;12b:69,304;12c:49,306;12d:69,306;12e:49,328;12f:69,328;130:49,307;134:4a,302;135:6a,302;136:4b,327;137:6b,327;139:4c,301;13a:6c,301;13b:4c,327;13c:6c,327;13d:4c,30c;13e:6c,30c;143:4e,301;144:6e,301;145:4e,327;146:6e,327;147:4e,30c;148:6e,30c;14c:4f,304;14d:6f,304;14e:4f,306;14f:6f,306;150:4f,30b;151:6f,30b;154:52,301;155:72,301;156:52,327;157:72,327;158:52,30c;159:72,30c;15a:53,301;15b:73,301;15c:53,302;15d:73,302;15e:53,327;15f:73,327;160:53,30c;161:73,30c;162:54,327;163:74,327;164:54,30c;165:74,30c;168:55,303;169:75,303;16a:55,304;16b:75,304;16c:55,306;16d:75,306;16e:55,30a;16f:75,30a;170:55,30b;171:75,30b;172:55,328;173:75,328;174:57,302;175:77,302;176:59,302;177:79,302;178:59,308;179:5a,301;17a:7a,301;17b:5a,307;17c:7a,307;17d:5a,30c;17e:7a,30c;1a0:4f,31b;1a1:6f,31b;1af:55,31b;1b0:75,31b;1cd:41,30c;1ce:61,30c;1cf:49,30c;1d0:69,30c;1d1:4f,30c;1d2:6f,30c;1d3:55,30c;1d4:75,30c;1d5:55,308,304;1d6:75,308,304;1d7:55,308,301;1d8:75,308,301;1d9:55,308,30c;1da:75,308,30c;1db:55,308,300;1dc:75,308,300;1de:41,308,304;1df:61,308,304;1e0:41,307,304;1e1:61,307,304;1e2:c6,304;1e3:e6,304;1e6:47,30c;1e7:67,30c;1e8:4b,30c;1e9:6b,30c;1ea:4f,328;1eb:6f,328;1ec:4f,328,304;1ed:6f,328,304;1ee:1b7,30c;1ef:292,30c;1f0:6a,30c;1f4:47,301;1f5:67,301;1f8:4e,300;1f9:6e,300;1fa:41,30a,301;1fb:61,30a,301;1fc:c6,301;1fd:e6,301;1fe:d8,301;1ff:f8,301;200:41,30f;201:61,30f;202:41,311;203:61,311;204:45,30f;205:65,30f;206:45,311;207:65,311;208:49,30f;209:69,30f;20a:49,311;20b:69,311;20c:4f,30f;20d:6f,30f;20e:4f,311;20f:6f,311;210:52,30f;211:72,30f;212:52,311;213:72,311;214:55,30f;215:75,30f;216:55,311;217:75,311;218:53,326;219:73,326;21a:54,326;21b:74,326;21e:48,30c;21f:68,30c;226:41,307;227:61,307;228:45,327;229:65,327;22a:4f,308,304;22b:6f,308,304;22c:4f,303,304;22d:6f,303,304;22e:4f,307;22f:6f,307;230:4f,307,304;231:6f,307,304;232:59,304;233:79,304;340:300;341:301;343:313;344:308,301;374:2b9;37e:3b;385:a8,301;386:391,301;387:b7;388:395,301;389:397,301;38a:399,301;38c:39f,301;38e:3a5,301;38f:3a9,301;390:3b9,308,301;3aa:399,308;3ab:3a5,308;3ac:3b1,301;3ad:3b5,301;3ae:3b7,301;3af:3b9,301;3b0:3c5,308,301;3ca:3b9,308;3cb:3c5,308;3cc:3bf,301;3cd:3c5,301;3ce:3c9,301;3d3:3d2,301;3d4:3d2,308;400:415,300;401:415,308;403:413,301;407:406,308;40c:41a,301;40d:418,300;40e:423,306;419:418,306;439:438,306;450:435,300;451:435,308;453:433,301;457:456,308;45c:43a,301;45d:438,300;45e:443,306;476:474,30f;477:475,30f;4c1:416,306;4c2:436,306;4d0:410,306;4d1:430,306;4d2:410,308;4d3:430,308;4d6:415,306;4d7:435,306;4da:4d8,308;4db:4d9,308;4dc:416,308;4dd:436,308;4de:417,308;4df:437,308;4e2:418,304;4e3:438,304;4e4:418,308;4e5:438,308;4e6:41e,308;4e7:43e,308;4ea:4e8,308;4eb:4e9,308;4ec:42d,308;4ed:44d,308;4ee:423,304;4ef:443,304;4f0:423,308;4f1:443,308;4f2:423,30b;4f3:443,30b;4f4:427,308;4f5:447,308;4f8:42b,308;4f9:44b,308;622:627,653;623:627,654;624:648,654;625:627,655;626:64a,654;6c0:6d5,654;6c2:6c1,654;6d3:6d2,654;929:928,93c;931:930,93c;934:933,93c;958:915,93c;959:916,93c;95a:917,93c;95b:91c,93c;95c:921,93c;95d:922,93c;95e:92b,93c;95f:92f,93c;9cb:9c7,9be;9cc:9c7,9d7;9dc:9a1,9bc;9dd:9a2,9bc;9df:9af,9bc;a33:a32,a3c;a36:a38,a3c;a59:a16,a3c;a5a:a17,a3c;a5b:a1c,a3c;a5e:a2b,a3c;b48:b47,b56;b4b:b47,b3e;b4c:b47,b57;b5c:b21,b3c;b5d:b22,b3c;b94:b92,bd7;bca:bc6,bbe;bcb:bc7,bbe;bcc:bc6,bd7;c48:c46,c56;cc0:cbf,cd5;cc7:cc6,cd5;cc8:cc6,cd6;cca:cc6,cc2;ccb:cc6,cc2,cd5;d4a:d46,d3e;d4b:d47,d3e;d4c:d46,d57;dda:dd9,dca;ddc:dd9,dcf;ddd:dd9,dcf,dca;dde:dd9,ddf;f43:f42,fb7;f4d:f4c,fb7;f52:f51,fb7;f57:f56,fb7;f5c:f5b,fb7;f69:f40,fb5;f73:f71,f72;f75:f71,f74;f76:fb2,f80;f78:fb3,f80;f81:f71,f80;f93:f92,fb7;f9d:f9c,fb7;fa2:fa1,fb7;fa7:fa6,fb7;fac:fab,fb7;fb9:f90,fb5;1026:1025,102e;1b06:1b05,1b35;1b08:1b07,1b35;1b0a:1b09,1b35;1b0c:1b0b,1b35;1b0e:1b0d,1b35;1b12:1b11,1b35;1b3b:1b3a,1b35;1b3d:1b3c,1b35;1b40:1b3e,1b35;1b41:1b3f,1b35;1b43:1b42,1b35;1e00:41,325;1e01:61,325;1e02:42,307;1e03:62,307;1e04:42,323;1e05:62,323;1e06:42,331;1e07:62,331;1e08:43,327,301;1e09:63,327,301;1e0a:44,307;1e0b:64,307;1e0c:44,323;1e0d:64,323;1e0e:44,331;1e0f:64,331;1e10:44,327;1e11:64,327;1e12:44,32d;1e13:64,32d;1e14:45,304,300;1e15:65,304,300;1e16:45,304,301;1e17:65,304,301;1e18:45,32d;1e19:65,32d;1e1a:45,330;1e1b:65,330;1e1c:45,327,306;1e1d:65,327,306;1e1e:46,307;1e1f:66,307;1e20:47,304;1e21:67,304;1e22:48,307;1e23:68,307;1e24:48,323;1e25:68,323;1e26:48,308;1e27:68,308;1e28:48,327;1e29:68,327;1e2a:48,32e;1e2b:68,32e;1e2c:49,330;1e2d:69,330;1e2e:49,308,301;1e2f:69,308,301;1e30:4b,301;1e31:6b,301;1e32:4b,323;1e33:6b,323;1e34:4b,331;1e35:6b,331;1e36:4c,323;1e37:6c,323;1e38:4c,323,304;1e39:6c,323,304;1e3a:4c,331;1e3b:6c,331;1e3c:4c,32d;1e3d:6c,32d;1e3e:4d,301;1e3f:6d,301;1e40:4d,307;1e41:6d,307;1e42:4d,323;1e43:6d,323;1e44:4e,307;1e45:6e,307;1e46:4e,323;1e47:6e,323;1e48:4e,331;1e49:6e,331;1e4a:4e,32d;1e4b:6e,32d;1e4c:4f,303,301;1e4d:6f,303,301;1e4e:4f,303,308;1e4f:6f,303,308;1e50:4f,304,300;1e51:6f,304,300;1e52:4f,304,301;1e53:6f,304,301;1e54:50,301;1e55:70,301;1e56:50,307;1e57:70,307;1e58:52,307;1e59:72,307;1e5a:52,323;1e5b:72,323;1e5c:52,323,304;1e5d:72,323,304;1e5e:52,331;1e5f:72,331;1e60:53,307;1e61:73,307;1e62:53,323;1e63:73,323;1e64:53,301,307;1e65:73,301,307;1e66:53,30c,307;1e67:73,30c,307;1e68:53,323,307;1e69:73,323,307;1e6a:54,307;1e6b:74,307;1e6c:54,323;1e6d:74,323;1e6e:54,331;1e6f:74,331;1e70:54,32d;1e71:74,32d;1e72:55,324;1e73:75,324;1e74:55,330;1e75:75,330;1e76:55,32d;1e77:75,32d;1e78:55,303,301;1e79:75,303,301;1e7a:55,304,308;1e7b:75,304,308;1e7c:56,303;1e7d:76,303;1e7e:56,323;1e7f:76,323;1e80:57,300;1e81:77,300;1e82:57,301;1e83:77,301;1e84:57,308;1e85:77,308;1e86:57,307;1e87:77,307;1e88:57,323;1e89:77,323;1e8a:58,307;1e8b:78,307;1e8c:58,308;1e8d:78,308;1e8e:59,307;1e8f:79,307;1e90:5a,302;1e91:7a,302;1e92:5a,323;1e93:7a,323;1e94:5a,331;1e95:7a,331;1e96:68,331;1e97:74,308;1e98:77,30a;1e99:79,30a;1e9b:17f,307;1ea0:41,323;1ea1:61,323;1ea2:41,309;1ea3:61,309;1ea4:41,302,301;1ea5:61,302,301;1ea6:41,302,300;1ea7:61,302,300;1ea8:41,302,309;1ea9:61,302,309;1eaa:41,302,303;1eab:61,302,303;1eac:41,323,302;1ead:61,323,302;1eae:41,306,301;1eaf:61,306,301;1eb0:41,306,300;1eb1:61,306,300;1eb2:41,306,309;1eb3:61,306,309;1eb4:41,306,303;1eb5:61,306,303;1eb6:41,323,306;1eb7:61,323,306;1eb8:45,323;1eb9:65,323;1eba:45,309;1ebb:65,309;1ebc:45,303;1ebd:65,303;1ebe:45,302,301;1ebf:65,302,301;1ec0:45,302,300;1ec1:65,302,300;1ec2:45,302,309;1ec3:65,302,309;1ec4:45,302,303;1ec5:65,302,303;1ec6:45,323,302;1ec7:65,323,302;1ec8:49,309;1ec9:69,309;1eca:49,323;1ecb:69,323;1ecc:4f,323;1ecd:6f,323;1ece:4f,309;1ecf:6f,309;1ed0:4f,302,301;1ed1:6f,302,301;1ed2:4f,302,300;1ed3:6f,302,300;1ed4:4f,302,309;1ed5:6f,302,309;1ed6:4f,302,303;1ed7:6f,302,303;1ed8:4f,323,302;1ed9:6f,323,302;1eda:4f,31b,301;1edb:6f,31b,301;1edc:4f,31b,300;1edd:6f,31b,300;1ede:4f,31b,309;1edf:6f,31b,309;1ee0:4f,31b,303;1ee1:6f,31b,303;1ee2:4f,31b,323;1ee3:6f,31b,323;1ee4:55,323;1ee5:75,323;1ee6:55,309;1ee7:75,309;1ee8:55,31b,301;1ee9:75,31b,301;1eea:55,31b,300;1eeb:75,31b,300;1eec:55,31b,309;1eed:75,31b,309;1eee:55,31b,303;1eef:75,31b,303;1ef0:55,31b,323;1ef1:75,31b,323;1ef2:59,300;1ef3:79,300;1ef4:59,323;1ef5:79,323;1ef6:59,309;1ef7:79,309;1ef8:59,303;1ef9:79,303;1f00:3b1,313;1f01:3b1,314;1f02:3b1,313,300;1f03:3b1,314,300;1f04:3b1,313,301;1f05:3b1,314,301;1f06:3b1,313,342;1f07:3b1,314,342;1f08:391,313;1f09:391,314;1f0a:391,313,300;1f0b:391,314,300;1f0c:391,313,301;1f0d:391,314,301;1f0e:391,313,342;1f0f:391,314,342;1f10:3b5,313;1f11:3b5,314;1f12:3b5,313,300;1f13:3b5,314,300;1f14:3b5,313,301;1f15:3b5,314,301;1f18:395,313;1f19:395,314;1f1a:395,313,300;1f1b:395,314,300;1f1c:395,313,301;1f1d:395,314,301;1f20:3b7,313;1f21:3b7,314;1f22:3b7,313,300;1f23:3b7,314,300;1f24:3b7,313,301;1f25:3b7,314,301;1f26:3b7,313,342;1f27:3b7,314,342;1f28:397,313;1f29:397,314;1f2a:397,313,300;1f2b:397,314,300;1f2c:397,313,301;1f2d:397,314,301;1f2e:397,313,342;1f2f:397,314,342;1f30:3b9,313;1f31:3b9,314;1f32:3b9,313,300;1f33:3b9,314,300;1f34:3b9,313,301;1f35:3b9,314,301;1f36:3b9,313,342;1f37:3b9,314,342;1f38:399,313;1f39:399,314;1f3a:399,313,300;1f3b:399,314,300;1f3c:399,313,301;1f3d:399,314,301;1f3e:399,313,342;1f3f:399,314,342;1f40:3bf,313;1f41:3bf,314;1f42:3bf,313,300;1f43:3bf,314,300;1f44:3bf,313,301;1f45:3bf,314,301;1f48:39f,313;1f49:39f,314;1f4a:39f,313,300;1f4b:39f,314,300;1f4c:39f,313,301;1f4d:39f,314,301;1f50:3c5,313;1f51:3c5,314;1f52:3c5,313,300;1f53:3c5,314,300;1f54:3c5,313,301;1f55:3c5,314,301;1f56:3c5,313,342;1f57:3c5,314,342;1f59:3a5,314;1f5b:3a5,314,300;1f5d:3a5,314,301;1f5f:3a5,314,342;1f60:3c9,313;1f61:3c9,314;1f62:3c9,313,300;1f63:3c9,314,300;1f64:3c9,313,301;1f65:3c9,314,301;1f66:3c9,313,342;1f67:3c9,314,342;1f68:3a9,313;1f69:3a9,314;1f6a:3a9,313,300;1f6b:3a9,314,300;1f6c:3a9,313,301;1f6d:3a9,314,301;1f6e:3a9,313,342;1f6f:3a9,314,342;1f70:3b1,300;1f71:3b1,301;1f72:3b5,300;1f73:3b5,301;1f74:3b7,300;1f75:3b7,301;1f76:3b9,300;1f77:3b9,301;1f78:3bf,300;1f79:3bf,301;1f7a:3c5,300;1f7b:3c5,301;1f7c:3c9,300;1f7d:3c9,301;1f80:3b1,313,345;1f81:3b1,314,345;1f82:3b1,313,300,345;1f83:3b1,314,300,345;1f84:3b1,313,301,345;1f85:3b1,314,301,345;1f86:3b1,313,342,345;1f87:3b1,314,342,345;1f88:391,313,345;1f89:391,314,345;1f8a:391,313,300,345;1f8b:391,314,300,345;1f8c:391,313,301,345;1f8d:391,314,301,345;1f8e:391,313,342,345;1f8f:391,314,342,345;1f90:3b7,313,345;1f91:3b7,314,345;1f92:3b7,313,300,345;1f93:3b7,314,300,345;1f94:3b7,313,301,345;1f95:3b7,314,301,345;1f96:3b7,313,342,345;1f97:3b7,314,342,345;1f98:397,313,345;1f99:397,314,345;1f9a:397,313,300,345;1f9b:397,314,300,345;1f9c:397,313,301,345;1f9d:397,314,301,345;1f9e:397,313,342,345;1f9f:397,314,342,345;1fa0:3c9,313,345;1fa1:3c9,314,345;1fa2:3c9,313,300,345;1fa3:3c9,314,300,345;1fa4:3c9,313,301,345;1fa5:3c9,314,301,345;1fa6:3c9,313,342,345;1fa7:3c9,314,342,345;1fa8:3a9,313,345;1fa9:3a9,314,345;1faa:3a9,313,300,345;1fab:3a9,314,300,345;1fac:3a9,313,301,345;1fad:3a9,314,301,345;1fae:3a9,313,342,345;1faf:3a9,314,342,345;1fb0:3b1,306;1fb1:3b1,304;1fb2:3b1,300,345;1fb3:3b1,345;1fb4:3b1,301,345;1fb6:3b1,342;1fb7:3b1,342,345;1fb8:391,306;1fb9:391,304;1fba:391,300;1fbb:391,301;1fbc:391,345;1fbe:3b9;1fc1:a8,342;1fc2:3b7,300,345;1fc3:3b7,345;1fc4:3b7,301,345;1fc6:3b7,342;1fc7:3b7,342,345;1fc8:395,300;1fc9:395,301;1fca:397,300;1fcb:397,301;1fcc:397,345;1fcd:1fbf,300;1fce:1fbf,301;1fcf:1fbf,342;1fd0:3b9,306;1fd1:3b9,304;1fd2:3b9,308,300;1fd3:3b9,308,301;1fd6:3b9,342;1fd7:3b9,308,342;1fd8:399,306;1fd9:399,304;1fda:399,300;1fdb:399,301;1fdd:1ffe,300;1fde:1ffe,301;1fdf:1ffe,342;1fe0:3c5,306;1fe1:3c5,304;1fe2:3c5,308,300;1fe3:3c5,308,301;1fe4:3c1,313;1fe5:3c1,314;1fe6:3c5,342;1fe7:3c5,308,342;1fe8:3a5,306;1fe9:3a5,304;1fea:3a5,300;1feb:3a5,301;1fec:3a1,314;1fed:a8,300;1fee:a8,301;1fef:60;1ff2:3c9,300,345;1ff3:3c9,345;1ff4:3c9,301,345;1ff6:3c9,342;1ff7:3c9,342,345;1ff8:39f,300;1ff9:39f,301;1ffa:3a9,300;1ffb:3a9,301;1ffc:3a9,345;1ffd:b4;2000:2002;2001:2003;2126:3a9;212a:4b;212b:41,30a;219a:2190,338;219b:2192,338;21ae:2194,338;21cd:21d0,338;21ce:21d4,338;21cf:21d2,338;2204:2203,338;2209:2208,338;220c:220b,338;2224:2223,338;2226:2225,338;2241:223c,338;2244:2243,338;2247:2245,338;2249:2248,338;2260:3d,338;2262:2261,338;226d:224d,338;226e:3c,338;226f:3e,338;2270:2264,338;2271:2265,338;2274:2272,338;2275:2273,338;2278:2276,338;2279:2277,338;2280:227a,338;2281:227b,338;2284:2282,338;2285:2283,338;2288:2286,338;2289:2287,338;22ac:22a2,338;22ad:22a8,338;22ae:22a9,338;22af:22ab,338;22e0:227c,338;22e1:227d,338;22e2:2291,338;22e3:2292,338;22ea:22b2,338;22eb:22b3,338;22ec:22b4,338;22ed:22b5,338;2329:3008;232a:3009;2adc:2add,338;304c:304b,3099;304e:304d,3099;3050:304f,3099;3052:3051,3099;3054:3053,3099;3056:3055,3099;3058:3057,3099;305a:3059,3099;305c:305b,3099;305e:305d,3099;3060:305f,3099;3062:3061,3099;3065:3064,3099;3067:3066,3099;3069:3068,3099;3070:306f,3099;3071:306f,309a;3073:3072,3099;3074:3072,309a;3076:3075,3099;3077:3075,309a;3079:3078,3099;307a:3078,309a;307c:307b,3099;307d:307b,309a;3094:3046,3099;309e:309d,3099;30ac:30ab,3099;30ae:30ad,3099;30b0:30af,3099;30b2:30b1,3099;30b4:30b3,3099;30b6:30b5,3099;30b8:30b7,3099;30ba:30b9,3099;30bc:30bb,3099;30be:30bd,3099;30c0:30bf,3099;30c2:30c1,3099;30c5:30c4,3099;30c7:30c6,3099;30c9:30c8,3099;30d0:30cf,3099;30d1:30cf,309a;30d3:30d2,3099;30d4:30d2,309a;30d6:30d5,3099;30d7:30d5,309a;30d9:30d8,3099;30da:30d8,309a;30dc:30db,3099;30dd:30db,309a;30f4:30a6,3099;30f7:30ef,3099;30f8:30f0,3099;30f9:30f1,3099;30fa:30f2,3099;30fe:30fd,3099;f900:8c48;f901:66f4;f902:8eca;f903:8cc8;f904:6ed1;f905:4e32;f906:53e5;f907:9f9c;f908:9f9c;f909:5951;f90a:91d1;f90b:5587;f90c:5948;f90d:61f6;f90e:7669;f90f:7f85;f910:863f;f911:87ba;f912:88f8;f913:908f;f914:6a02;f915:6d1b;f916:70d9;f917:73de;f918:843d;f919:916a;f91a:99f1;f91b:4e82;f91c:5375;f91d:6b04;f91e:721b;f91f:862d;f920:9e1e;f921:5d50;f922:6feb;f923:85cd;f924:8964;f925:62c9;f926:81d8;f927:881f;f928:5eca;f929:6717;f92a:6d6a;f92b:72fc;f92c:90ce;f92d:4f86;f92e:51b7;f92f:52de;f930:64c4;f931:6ad3;f932:7210;f933:76e7;f934:8001;f935:8606;f936:865c;f937:8def;f938:9732;f939:9b6f;f93a:9dfa;f93b:788c;f93c:797f;f93d:7da0;f93e:83c9;f93f:9304;f940:9e7f;f941:8ad6;f942:58df;f943:5f04;f944:7c60;f945:807e;f946:7262;f947:78ca;f948:8cc2;f949:96f7;f94a:58d8;f94b:5c62;f94c:6a13;f94d:6dda;f94e:6f0f;f94f:7d2f;f950:7e37;f951:964b;f952:52d2;f953:808b;f954:51dc;f955:51cc;f956:7a1c;f957:7dbe;f958:83f1;f959:9675;f95a:8b80;f95b:62cf;f95c:6a02;f95d:8afe;f95e:4e39;f95f:5be7;f960:6012;f961:7387;f962:7570;f963:5317;f964:78fb;f965:4fbf;f966:5fa9;f967:4e0d;f968:6ccc;f969:6578;f96a:7d22;f96b:53c3;f96c:585e;f96d:7701;f96e:8449;f96f:8aaa;f970:6bba;f971:8fb0;f972:6c88;f973:62fe;f974:82e5;f975:63a0;f976:7565;f977:4eae;f978:5169;f979:51c9;f97a:6881;f97b:7ce7;f97c:826f;f97d:8ad2;f97e:91cf;f97f:52f5;f980:5442;f981:5973;f982:5eec;f983:65c5;f984:6ffe;f985:792a;f986:95ad;f987:9a6a;f988:9e97;f989:9ece;f98a:529b;f98b:66c6;f98c:6b77;f98d:8f62;f98e:5e74;f98f:6190;f990:6200;f991:649a;f992:6f23;f993:7149;f994:7489;f995:79ca;f996:7df4;f997:806f;f998:8f26;f999:84ee;f99a:9023;f99b:934a;f99c:5217;f99d:52a3;f99e:54bd;f99f:70c8;f9a0:88c2;f9a1:8aaa;f9a2:5ec9;f9a3:5ff5;f9a4:637b;f9a5:6bae;f9a6:7c3e;f9a7:7375;f9a8:4ee4;f9a9:56f9;f9aa:5be7;f9ab:5dba;f9ac:601c;f9ad:73b2;f9ae:7469;f9af:7f9a;f9b0:8046;f9b1:9234;f9b2:96f6;f9b3:9748;f9b4:9818;f9b5:4f8b;f9b6:79ae;f9b7:91b4;f9b8:96b8;f9b9:60e1;f9ba:4e86;f9bb:50da;f9bc:5bee;f9bd:5c3f;f9be:6599;f9bf:6a02;f9c0:71ce;f9c1:7642;f9c2:84fc;f9c3:907c;f9c4:9f8d;f9c5:6688;f9c6:962e;f9c7:5289;f9c8:677b;f9c9:67f3;f9ca:6d41;f9cb:6e9c;f9cc:7409;f9cd:7559;f9ce:786b;f9cf:7d10;f9d0:985e;f9d1:516d;f9d2:622e;f9d3:9678;f9d4:502b;f9d5:5d19;f9d6:6dea;f9d7:8f2a;f9d8:5f8b;f9d9:6144;f9da:6817;f9db:7387;f9dc:9686;f9dd:5229;f9de:540f;f9df:5c65;f9e0:6613;f9e1:674e;f9e2:68a8;f9e3:6ce5;f9e4:7406;f9e5:75e2;f9e6:7f79;f9e7:88cf;f9e8:88e1;f9e9:91cc;f9ea:96e2;f9eb:533f;f9ec:6eba;f9ed:541d;f9ee:71d0;f9ef:7498;f9f0:85fa;f9f1:96a3;f9f2:9c57;f9f3:9e9f;f9f4:6797;f9f5:6dcb;f9f6:81e8;f9f7:7acb;f9f8:7b20;f9f9:7c92;f9fa:72c0;f9fb:7099;f9fc:8b58;f9fd:4ec0;f9fe:8336;f9ff:523a;fa00:5207;fa01:5ea6;fa02:62d3;fa03:7cd6;fa04:5b85;fa05:6d1e;fa06:66b4;fa07:8f3b;fa08:884c;fa09:964d;fa0a:898b;fa0b:5ed3;fa0c:5140;fa0d:55c0;fa10:585a;fa12:6674;fa15:51de;fa16:732a;fa17:76ca;fa18:793c;fa19:795e;fa1a:7965;fa1b:798f;fa1c:9756;fa1d:7cbe;fa1e:7fbd;fa20:8612;fa22:8af8;fa25:9038;fa26:90fd;fa2a:98ef;fa2b:98fc;fa2c:9928;fa2d:9db4;fa2e:90de;fa2f:96b7;fa30:4fae;fa31:50e7;fa32:514d;fa33:52c9;fa34:52e4;fa35:5351;fa36:559d;fa37:5606;fa38:5668;fa39:5840;fa3a:58a8;fa3b:5c64;fa3c:5c6e;fa3d:6094;fa3e:6168;fa3f:618e;fa40:61f2;fa41:654f;fa42:65e2;fa43:6691;fa44:6885;fa45:6d77;fa46:6e1a;fa47:6f22;fa48:716e;fa49:722b;fa4a:7422;fa4b:7891;fa4c:793e;fa4d:7949;fa4e:7948;fa4f:7950;fa50:7956;fa51:795d;fa52:798d;fa53:798e;fa54:7a40;fa55:7a81;fa56:7bc0;fa57:7df4;fa58:7e09;fa59:7e41;fa5a:7f72;fa5b:8005;fa5c:81ed;fa5d:8279;fa5e:8279;fa5f:8457;fa60:8910;fa61:8996;fa62:8b01;fa63:8b39;fa64:8cd3;fa65:8d08;fa66:8fb6;fa67:9038;fa68:96e3;fa69:97ff;fa6a:983b;fa6b:6075;fa6c:242ee;fa6d:8218;fa70:4e26;fa71:51b5;fa72:5168;fa73:4f80;fa74:5145;fa75:5180;fa76:52c7;fa77:52fa;fa78:559d;fa79:5555;fa7a:5599;fa7b:55e2;fa7c:585a;fa7d:58b3;fa7e:5944;fa7f:5954;fa80:5a62;fa81:5b28;fa82:5ed2;fa83:5ed9;fa84:5f69;fa85:5fad;fa86:60d8;fa87:614e;fa88:6108;fa89:618e;fa8a:6160;fa8b:61f2;fa8c:6234;fa8d:63c4;fa8e:641c;fa8f:6452;fa90:6556;fa91:6674;fa92:6717;fa93:671b;fa94:6756;fa95:6b79;fa96:6bba;fa97:6d41;fa98:6edb;fa99:6ecb;fa9a:6f22;fa9b:701e;fa9c:716e;fa9d:77a7;fa9e:7235;fa9f:72af;faa0:732a;faa1:7471;faa2:7506;faa3:753b;faa4:761d;faa5:761f;faa6:76ca;faa7:76db;faa8:76f4;faa9:774a;faaa:7740;faab:78cc;faac:7ab1;faad:7bc0;faae:7c7b;faaf:7d5b;fab0:7df4;fab1:7f3e;fab2:8005;fab3:8352;fab4:83ef;fab5:8779;fab6:8941;fab7:8986;fab8:8996;fab9:8abf;faba:8af8;fabb:8acb;fabc:8b01;fabd:8afe;fabe:8aed;fabf:8b39;fac0:8b8a;fac1:8d08;fac2:8f38;fac3:9072;fac4:9199;fac5:9276;fac6:967c;fac7:96e3;fac8:9756;fac9:97db;faca:97ff;facb:980b;facc:983b;facd:9b12;face:9f9c;facf:2284a;fad0:22844;fad1:233d5;fad2:3b9d;fad3:4018;fad4:4039;fad5:25249;fad6:25cd0;fad7:27ed3;fad8:9f43;fad9:9f8e;fb1d:5d9,5b4;fb1f:5f2,5b7;fb2a:5e9,5c1;fb2b:5e9,5c2;fb2c:5e9,5bc,5c1;fb2d:5e9,5bc,5c2;fb2e:5d0,5b7;fb2f:5d0,5b8;fb30:5d0,5bc;fb31:5d1,5bc;fb32:5d2,5bc;fb33:5d3,5bc;fb34:5d4,5bc;fb35:5d5,5bc;fb36:5d6,5bc;fb38:5d8,5bc;fb39:5d9,5bc;fb3a:5da,5bc;fb3b:5db,5bc;fb3c:5dc,5bc;fb3e:5de,5bc;fb40:5e0,5bc;fb41:5e1,5bc;fb43:5e3,5bc;fb44:5e4,5bc;fb46:5e6,5bc;fb47:5e7,5bc;fb48:5e8,5bc;fb49:5e9,5bc;fb4a:5ea,5bc;fb4b:5d5,5b9;fb4c:5d1,5bf;fb4d:5db,5bf;fb4e:5e4,5bf;105c9:105d2,307;105e4:105da,307;1109a:11099,110ba;1109c:1109b,110ba;110ab:110a5,110ba;1112e:11131,11127;1112f:11132,11127;1134b:11347,1133e;1134c:11347,11357;11383:11382,113c9;11385:11384,113bb;1138e:1138b,113c2;11391:11390,113c9;113c5:113c2,113c2;113c7:113c2,113b8;113c8:113c2,113c9;114bb:114b9,114ba;114bc:114b9,114b0;114be:114b9,114bd;115ba:115b8,115af;115bb:115b9,115af;11938:11935,11930;16121:1611e,1611e;16122:1611e,16129;16123:1611e,1611f;16124:16129,1611f;16125:1611e,16120;16126:1611e,1611e,1611f;16127:1611e,16129,1611f;16128:1611e,1611e,16120;16d68:16d67,16d67;16d69:16d63,16d67;16d6a:16d63,16d67,16d67;1d15e:1d157,1d165;1d15f:1d158,1d165;1d160:1d158,1d165,1d16e;1d161:1d158,1d165,1d16f;1d162:1d158,1d165,1d170;1d163:1d158,1d165,1d171;1d164:1d158,1d165,1d172;1d1bb:1d1b9,1d165;1d1bc:1d1ba,1d165;1d1bd:1d1b9,1d165,1d16e;1d1be:1d1ba,1d165,1d16e;1d1bf:1d1b9,1d165,1d16f;1d1c0:1d1ba,1d165,1d16f;2f800:4e3d;2f801:4e38;2f802:4e41;2f803:20122;2f804:4f60;2f805:4fae;2f806:4fbb;2f807:5002;2f808:507a;2f809:5099;2f80a:50e7;2f80b:50cf;2f80c:349e;2f80d:2063a;2f80e:514d;2f80f:5154;2f810:5164;2f811:5177;2f812:2051c;2f813:34b9;2f814:5167;2f815:518d;2f816:2054b;2f817:5197;2f818:51a4;2f819:4ecc;2f81a:51ac;2f81b:51b5;2f81c:291df;2f81d:51f5;2f81e:5203;2f81f:34df;2f820:523b;2f821:5246;2f822:5272;2f823:5277;2f824:3515;2f825:52c7;2f826:52c9;2f827:52e4;2f828:52fa;2f829:5305;2f82a:5306;2f82b:5317;2f82c:5349;2f82d:5351;2f82e:535a;2f82f:5373;2f830:537d;2f831:537f;2f832:537f;2f833:537f;2f834:20a2c;2f835:7070;2f836:53ca;2f837:53df;2f838:20b63;2f839:53eb;2f83a:53f1;2f83b:5406;2f83c:549e;2f83d:5438;2f83e:5448;2f83f:5468;2f840:54a2;2f841:54f6;2f842:5510;2f843:5553;2f844:5563;2f845:5584;2f846:5584;2f847:5599;2f848:55ab;2f849:55b3;2f84a:55c2;2f84b:5716;2f84c:5606;2f84d:5717;2f84e:5651;2f84f:5674;2f850:5207;2f851:58ee;2f852:57ce;2f853:57f4;2f854:580d;2f855:578b;2f856:5832;2f857:5831;2f858:58ac;2f859:214e4;2f85a:58f2;2f85b:58f7;2f85c:5906;2f85d:591a;2f85e:5922;2f85f:5962;2f860:216a8;2f861:216ea;2f862:59ec;2f863:5a1b;2f864:5a27;2f865:59d8;2f866:5a66;2f867:36ee;2f868:36fc;2f869:5b08;2f86a:5b3e;2f86b:5b3e;2f86c:219c8;2f86d:5bc3;2f86e:5bd8;2f86f:5be7;2f870:5bf3;2f871:21b18;2f872:5bff;2f873:5c06;2f874:5f53;2f875:5c22;2f876:3781;2f877:5c60;2f878:5c6e;2f879:5cc0;2f87a:5c8d;2f87b:21de4;2f87c:5d43;2f87d:21de6;2f87e:5d6e;2f87f:5d6b;2f880:5d7c;2f881:5de1;2f882:5de2;2f883:382f;2f884:5dfd;2f885:5e28;2f886:5e3d;2f887:5e69;2f888:3862;2f889:22183;2f88a:387c;2f88b:5eb0;2f88c:5eb3;2f88d:5eb6;2f88e:5eca;2f88f:2a392;2f890:5efe;2f891:22331;2f892:22331;2f893:8201;2f894:5f22;2f895:5f22;2f896:38c7;2f897:232b8;2f898:261da;2f899:5f62;2f89a:5f6b;2f89b:38e3;2f89c:5f9a;2f89d:5fcd;2f89e:5fd7;2f89f:5ff9;2f8a0:6081;2f8a1:393a;2f8a2:391c;2f8a3:6094;2f8a4:226d4;2f8a5:60c7;2f8a6:6148;2f8a7:614c;2f8a8:614e;2f8a9:614c;2f8aa:617a;2f8ab:618e;2f8ac:61b2;2f8ad:61a4;2f8ae:61af;2f8af:61de;2f8b0:61f2;2f8b1:61f6;2f8b2:6210;2f8b3:621b;2f8b4:625d;2f8b5:62b1;2f8b6:62d4;2f8b7:6350;2f8b8:22b0c;2f8b9:633d;2f8ba:62fc;2f8bb:6368;2f8bc:6383;2f8bd:63e4;2f8be:22bf1;2f8bf:6422;2f8c0:63c5;2f8c1:63a9;2f8c2:3a2e;2f8c3:6469;2f8c4:647e;2f8c5:649d;2f8c6:6477;2f8c7:3a6c;2f8c8:654f;2f8c9:656c;2f8ca:2300a;2f8cb:65e3;2f8cc:66f8;2f8cd:6649;2f8ce:3b19;2f8cf:6691;2f8d0:3b08;2f8d1:3ae4;2f8d2:5192;2f8d3:5195;2f8d4:6700;2f8d5:669c;2f8d6:80ad;2f8d7:43d9;2f8d8:6717;2f8d9:671b;2f8da:6721;2f8db:675e;2f8dc:6753;2f8dd:233c3;2f8de:3b49;2f8df:67fa;2f8e0:6785;2f8e1:6852;2f8e2:6885;2f8e3:2346d;2f8e4:688e;2f8e5:681f;2f8e6:6914;2f8e7:3b9d;2f8e8:6942;2f8e9:69a3;2f8ea:69ea;2f8eb:6aa8;2f8ec:236a3;2f8ed:6adb;2f8ee:3c18;2f8ef:6b21;2f8f0:238a7;2f8f1:6b54;2f8f2:3c4e;2f8f3:6b72;2f8f4:6b9f;2f8f5:6bba;2f8f6:6bbb;2f8f7:23a8d;2f8f8:21d0b;2f8f9:23afa;2f8fa:6c4e;2f8fb:23cbc;2f8fc:6cbf;2f8fd:6ccd;2f8fe:6c67;2f8ff:6d16;2f900:6d3e;2f901:6d77;2f902:6d41;2f903:6d69;2f904:6d78;2f905:6d85;2f906:23d1e;2f907:6d34;2f908:6e2f;2f909:6e6e;2f90a:3d33;2f90b:6ecb;2f90c:6ec7;2f90d:23ed1;2f90e:6df9;2f90f:6f6e;2f910:23f5e;2f911:23f8e;2f912:6fc6;2f913:7039;2f914:701e;2f915:701b;2f916:3d96;2f917:704a;2f918:707d;2f919:7077;2f91a:70ad;2f91b:20525;2f91c:7145;2f91d:24263;2f91e:719c;2f91f:243ab;2f920:7228;2f921:7235;2f922:7250;2f923:24608;2f924:7280;2f925:7295;2f926:24735;2f927:24814;2f928:737a;2f929:738b;2f92a:3eac;2f92b:73a5;2f92c:3eb8;2f92d:3eb8;2f92e:7447;2f92f:745c;2f930:7471;2f931:7485;2f932:74ca;2f933:3f1b;2f934:7524;2f935:24c36;2f936:753e;2f937:24c92;2f938:7570;2f939:2219f;2f93a:7610;2f93b:24fa1;2f93c:24fb8;2f93d:25044;2f93e:3ffc;2f93f:4008;2f940:76f4;2f941:250f3;2f942:250f2;2f943:25119;2f944:25133;2f945:771e;2f946:771f;2f947:771f;2f948:774a;2f949:4039;2f94a:778b;2f94b:4046;2f94c:4096;2f94d:2541d;2f94e:784e;2f94f:788c;2f950:78cc;2f951:40e3;2f952:25626;2f953:7956;2f954:2569a;2f955:256c5;2f956:798f;2f957:79eb;2f958:412f;2f959:7a40;2f95a:7a4a;2f95b:7a4f;2f95c:2597c;2f95d:25aa7;2f95e:25aa7;2f95f:7aee;2f960:4202;2f961:25bab;2f962:7bc6;2f963:7bc9;2f964:4227;2f965:25c80;2f966:7cd2;2f967:42a0;2f968:7ce8;2f969:7ce3;2f96a:7d00;2f96b:25f86;2f96c:7d63;2f96d:4301;2f96e:7dc7;2f96f:7e02;2f970:7e45;2f971:4334;2f972:26228;2f973:26247;2f974:4359;2f975:262d9;2f976:7f7a;2f977:2633e;2f978:7f95;2f979:7ffa;2f97a:8005;2f97b:264da;2f97c:26523;2f97d:8060;2f97e:265a8;2f97f:8070;2f980:2335f;2f981:43d5;2f982:80b2;2f983:8103;2f984:440b;2f985:813e;2f986:5ab5;2f987:267a7;2f988:267b5;2f989:23393;2f98a:2339c;2f98b:8201;2f98c:8204;2f98d:8f9e;2f98e:446b;2f98f:8291;2f990:828b;2f991:829d;2f992:52b3;2f993:82b1;2f994:82b3;2f995:82bd;2f996:82e6;2f997:26b3c;2f998:82e5;2f999:831d;2f99a:8363;2f99b:83ad;2f99c:8323;2f99d:83bd;2f99e:83e7;2f99f:8457;2f9a0:8353;2f9a1:83ca;2f9a2:83cc;2f9a3:83dc;2f9a4:26c36;2f9a5:26d6b;2f9a6:26cd5;2f9a7:452b;2f9a8:84f1;2f9a9:84f3;2f9aa:8516;2f9ab:273ca;2f9ac:8564;2f9ad:26f2c;2f9ae:455d;2f9af:4561;2f9b0:26fb1;2f9b1:270d2;2f9b2:456b;2f9b3:8650;2f9b4:865c;2f9b5:8667;2f9b6:8669;2f9b7:86a9;2f9b8:8688;2f9b9:870e;2f9ba:86e2;2f9bb:8779;2f9bc:8728;2f9bd:876b;2f9be:8786;2f9bf:45d7;2f9c0:87e1;2f9c1:8801;2f9c2:45f9;2f9c3:8860;2f9c4:8863;2f9c5:27667;2f9c6:88d7;2f9c7:88de;2f9c8:4635;2f9c9:88fa;2f9ca:34bb;2f9cb:278ae;2f9cc:27966;2f9cd:46be;2f9ce:46c7;2f9cf:8aa0;2f9d0:8aed;2f9d1:8b8a;2f9d2:8c55;2f9d3:27ca8;2f9d4:8cab;2f9d5:8cc1;2f9d6:8d1b;2f9d7:8d77;2f9d8:27f2f;2f9d9:20804;2f9da:8dcb;2f9db:8dbc;2f9dc:8df0;2f9dd:208de;2f9de:8ed4;2f9df:8f38;2f9e0:285d2;2f9e1:285ed;2f9e2:9094;2f9e3:90f1;2f9e4:9111;2f9e5:2872e;2f9e6:911b;2f9e7:9238;2f9e8:92d7;2f9e9:92d8;2f9ea:927c;2f9eb:93f9;2f9ec:9415;2f9ed:28bfa;2f9ee:958b;2f9ef:4995;2f9f0:95b7;2f9f1:28d77;2f9f2:49e6;2f9f3:96c3;2f9f4:5db2;2f9f5:9723;2f9f6:29145;2f9f7:2921a;2f9f8:4a6e;2f9f9:4a76;2f9fa:97e0;2f9fb:2940a;2f9fc:4ab2;2f9fd:29496;2f9fe:980b;2f9ff:980b;2fa00:9829;2fa01:295b6;2fa02:98e2;2fa03:4b33;2fa04:9929;2fa05:99a7;2fa06:99c2;2fa07:99fe;2fa08:4bce;2fa09:29b30;2fa0a:9b12;2fa0b:9c40;2fa0c:9cfd;2fa0d:4cce;2fa0e:4ced;2fa0f:9d67;2fa10:2a0ce;2fa11:4cf8;2fa12:2a105;2fa13:2a20e;2fa14:2a291;2fa15:9ebb;2fa16:4d56;2fa17:9ef9;2fa18:9efe;2fa19:9f05;2fa1a:9f0f;2fa1b:9f16;2fa1c:9f3b;2fa1d:2a600";
+    /// Full compatibility decompositions where they differ from the canonical ones.
+    pub const COMPATIBILITY: &str = "a0:20;a8:20,308;aa:61;af:20,304;b2:32;b3:33;b4:20,301;b5:3bc;b8:20,327;b9:31;ba:6f;bc:31,2044,34;bd:31,2044,32;be:33,2044,34;132:49,4a;133:69,6a;13f:4c,b7;140:6c,b7;149:2bc,6e;17f:73;1c4:44,5a,30c;1c5:44,7a,30c;1c6:64,7a,30c;1c7:4c,4a;1c8:4c,6a;1c9:6c,6a;1ca:4e,4a;1cb:4e,6a;1cc:6e,6a;1f1:44,5a;1f2:44,7a;1f3:64,7a;2b0:68;2b1:266;2b2:6a;2b3:72;2b4:279;2b5:27b;2b6:281;2b7:77;2b8:79;2d8:20,306;2d9:20,307;2da:20,30a;2db:20,328;2dc:20,303;2dd:20,30b;2e0:263;2e1:6c;2e2:73;2e3:78;2e4:295;37a:20,345;384:20,301;385:20,308,301;3d0:3b2;3d1:3b8;3d2:3a5;3d3:3a5,301;3d4:3a5,308;3d5:3c6;3d6:3c0;3f0:3ba;3f1:3c1;3f2:3c2;3f4:398;3f5:3b5;3f9:3a3;587:565,582;675:627,674;676:648,674;677:6c7,674;678:64a,674;e33:e4d,e32;eb3:ecd,eb2;edc:eab,e99;edd:eab,ea1;f0c:f0b;f77:fb2,f71,f80;f79:fb3,f71,f80;10fc:10dc;1d2c:41;1d2d:c6;1d2e:42;1d30:44;1d31:45;1d32:18e;1d33:47;1d34:48;1d35:49;1d36:4a;1d37:4b;1d38:4c;1d39:4d;1d3a:4e;1d3c:4f;1d3d:222;1d3e:50;1d3f:52;1d40:54;1d41:55;1d42:57;1d43:61;1d44:250;1d45:251;1d46:1d02;1d47:62;1d48:64;1d49:65;1d4a:259;1d4b:25b;1d4c:25c;1d4d:67;1d4f:6b;1d50:6d;1d51:14b;1d52:6f;1d53:254;1d54:1d16;1d55:1d17;1d56:70;1d57:74;1d58:75;1d59:1d1d;1d5a:26f;1d5b:76;1d5c:1d25;1d5d:3b2;1d5e:3b3;1d5f:3b4;1d60:3c6;1d61:3c7;1d62:69;1d63:72;1d64:75;1d65:76;1d66:3b2;1d67:3b3;1d68:3c1;1d69:3c6;1d6a:3c7;1d78:43d;1d9b:252;1d9c:63;1d9d:255;1d9e:f0;1d9f:25c;1da0:66;1da1:25f;1da2:261;1da3:265;1da4:268;1da5:269;1da6:26a;1da7:1d7b;1da8:29d;1da9:26d;1daa:1d85;1dab:29f;1dac:271;1dad:270;1dae:272;1daf:273;1db0:274;1db1:275;1db2:278;1db3:282;1db4:283;1db5:1ab;1db6:289;1db7:28a;1db8:1d1c;1db9:28b;1dba:28c;1dbb:7a;1dbc:290;1dbd:291;1dbe:292;1dbf:3b8;1e9a:61,2be;1e9b:73,307;1fbd:20,313;1fbf:20,313;1fc0:20,342;1fc1:20,308,342;1fcd:20,313,300;1fce:20,313,301;1fcf:20,313,342;1fdd:20,314,300;1fde:20,314,301;1fdf:20,314,342;1fed:20,308,300;1fee:20,308,301;1ffd:20,301;1ffe:20,314;2000:20;2001:20;2002:20;2003:20;2004:20;2005:20;2006:20;2007:20;2008:20;2009:20;200a:20;2011:2010;2017:20,333;2024:2e;2025:2e,2e;2026:2e,2e,2e;202f:20;2033:2032,2032;2034:2032,2032,2032;2036:2035,2035;2037:2035,2035,2035;203c:21,21;203e:20,305;2047:3f,3f;2048:3f,21;2049:21,3f;2057:2032,2032,2032,2032;205f:20;2070:30;2071:69;2074:34;2075:35;2076:36;2077:37;2078:38;2079:39;207a:2b;207b:2212;207c:3d;207d:28;207e:29;207f:6e;2080:30;2081:31;2082:32;2083:33;2084:34;2085:35;2086:36;2087:37;2088:38;2089:39;208a:2b;208b:2212;208c:3d;208d:28;208e:29;2090:61;2091:65;2092:6f;2093:78;2094:259;2095:68;2096:6b;2097:6c;2098:6d;2099:6e;209a:70;209b:73;209c:74;20a8:52,73;2100:61,2f,63;2101:61,2f,73;2102:43;2103:b0,43;2105:63,2f,6f;2106:63,2f,75;2107:190;2109:b0,46;210a:67;210b:48;210c:48;210d:48;210e:68;210f:127;2110:49;2111:49;2112:4c;2113:6c;2115:4e;2116:4e,6f;2119:50;211a:51;211b:52;211c:52;211d:52;2120:53,4d;2121:54,45,4c;2122:54,4d;2124:5a;2128:5a;212c:42;212d:43;212f:65;2130:45;2131:46;2133:4d;2134:6f;2135:5d0;2136:5d1;2137:5d2;2138:5d3;2139:69;213b:46,41,58;213c:3c0;213d:3b3;213e:393;213f:3a0;2140:2211;2145:44;2146:64;2147:65;2148:69;2149:6a;2150:31,2044,37;2151:31,2044,39;2152:31,2044,31,30;2153:31,2044,33;2154:32,2044,33;2155:31,2044,35;2156:32,2044,35;2157:33,2044,35;2158:34,2044,35;2159:31,2044,36;215a:35,2044,36;215b:31,2044,38;215c:33,2044,38;215d:35,2044,38;215e:37,2044,38;215f:31,2044;2160:49;2161:49,49;2162:49,49,49;2163:49,56;2164:56;2165:56,49;2166:56,49,49;2167:56,49,49,49;2168:49,58;2169:58;216a:58,49;216b:58,49,49;216c:4c;216d:43;216e:44;216f:4d;2170:69;2171:69,69;2172:69,69,69;2173:69,76;2174:76;2175:76,69;2176:76,69,69;2177:76,69,69,69;2178:69,78;2179:78;217a:78,69;217b:78,69,69;217c:6c;217d:63;217e:64;217f:6d;2189:30,2044,33;222c:222b,222b;222d:222b,222b,222b;222f:222e,222e;2230:222e,222e,222e;2460:31;2461:32;2462:33;2463:34;2464:35;2465:36;2466:37;2467:38;2468:39;2469:31,30;246a:31,31;246b:31,32;246c:31,33;246d:31,34;246e:31,35;246f:31,36;2470:31,37;2471:31,38;2472:31,39;2473:32,30;2474:28,31,29;2475:28,32,29;2476:28,33,29;2477:28,34,29;2478:28,35,29;2479:28,36,29;247a:28,37,29;247b:28,38,29;247c:28,39,29;247d:28,31,30,29;247e:28,31,31,29;247f:28,31,32,29;2480:28,31,33,29;2481:28,31,34,29;2482:28,31,35,29;2483:28,31,36,29;2484:28,31,37,29;2485:28,31,38,29;2486:28,31,39,29;2487:28,32,30,29;2488:31,2e;2489:32,2e;248a:33,2e;248b:34,2e;248c:35,2e;248d:36,2e;248e:37,2e;248f:38,2e;2490:39,2e;2491:31,30,2e;2492:31,31,2e;2493:31,32,2e;2494:31,33,2e;2495:31,34,2e;2496:31,35,2e;2497:31,36,2e;2498:31,37,2e;2499:31,38,2e;249a:31,39,2e;249b:32,30,2e;249c:28,61,29;249d:28,62,29;249e:28,63,29;249f:28,64,29;24a0:28,65,29;24a1:28,66,29;24a2:28,67,29;24a3:28,68,29;24a4:28,69,29;24a5:28,6a,29;24a6:28,6b,29;24a7:28,6c,29;24a8:28,6d,29;24a9:28,6e,29;24aa:28,6f,29;24ab:28,70,29;24ac:28,71,29;24ad:28,72,29;24ae:28,73,29;24af:28,74,29;24b0:28,75,29;24b1:28,76,29;24b2:28,77,29;24b3:28,78,29;24b4:28,79,29;24b5:28,7a,29;24b6:41;24b7:42;24b8:43;24b9:44;24ba:45;24bb:46;24bc:47;24bd:48;24be:49;24bf:4a;24c0:4b;24c1:4c;24c2:4d;24c3:4e;24c4:4f;24c5:50;24c6:51;24c7:52;24c8:53;24c9:54;24ca:55;24cb:56;24cc:57;24cd:58;24ce:59;24cf:5a;24d0:61;24d1:62;24d2:63;24d3:64;24d4:65;24d5:66;24d6:67;24d7:68;24d8:69;24d9:6a;24da:6b;24db:6c;24dc:6d;24dd:6e;24de:6f;24df:70;24e0:71;24e1:72;24e2:73;24e3:74;24e4:75;24e5:76;24e6:77;24e7:78;24e8:79;24e9:7a;24ea:30;2a0c:222b,222b,222b,222b;2a74:3a,3a,3d;2a75:3d,3d;2a76:3d,3d,3d;2c7c:6a;2c7d:56;2d6f:2d61;2e9f:6bcd;2ef3:9f9f;2f00:4e00;2f01:4e28;2f02:4e36;2f03:4e3f;2f04:4e59;2f05:4e85;2f06:4e8c;2f07:4ea0;2f08:4eba;2f09:513f;2f0a:5165;2f0b:516b;2f0c:5182;2f0d:5196;2f0e:51ab;2f0f:51e0;2f10:51f5;2f11:5200;2f12:529b;2f13:52f9;2f14:5315;2f15:531a;2f16:5338;2f17:5341;2f18:535c;2f19:5369;2f1a:5382;2f1b:53b6;2f1c:53c8;2f1d:53e3;2f1e:56d7;2f1f:571f;2f20:58eb;2f21:5902;2f22:590a;2f23:5915;2f24:5927;2f25:5973;2f26:5b50;2f27:5b80;2f28:5bf8;2f29:5c0f;2f2a:5c22;2f2b:5c38;2f2c:5c6e;2f2d:5c71;2f2e:5ddb;2f2f:5de5;2f30:5df1;2f31:5dfe;2f32:5e72;2f33:5e7a;2f34:5e7f;2f35:5ef4;2f36:5efe;2f37:5f0b;2f38:5f13;2f39:5f50;2f3a:5f61;2f3b:5f73;2f3c:5fc3;2f3d:6208;2f3e:6236;2f3f:624b;2f40:652f;2f41:6534;2f42:6587;2f43:6597;2f44:65a4;2f45:65b9;2f46:65e0;2f47:65e5;2f48:66f0;2f49:6708;2f4a:6728;2f4b:6b20;2f4c:6b62;2f4d:6b79;2f4e:6bb3;2f4f:6bcb;2f50:6bd4;2f51:6bdb;2f52:6c0f;2f53:6c14;2f54:6c34;2f55:706b;2f56:722a;2f57:7236;2f58:723b;2f59:723f;2f5a:7247;2f5b:7259;2f5c:725b;2f5d:72ac;2f5e:7384;2f5f:7389;2f60:74dc;2f61:74e6;2f62:7518;2f63:751f;2f64:7528;2f65:7530;2f66:758b;2f67:7592;2f68:7676;2f69:767d;2f6a:76ae;2f6b:76bf;2f6c:76ee;2f6d:77db;2f6e:77e2;2f6f:77f3;2f70:793a;2f71:79b8;2f72:79be;2f73:7a74;2f74:7acb;2f75:7af9;2f76:7c73;2f77:7cf8;2f78:7f36;2f79:7f51;2f7a:7f8a;2f7b:7fbd;2f7c:8001;2f7d:800c;2f7e:8012;2f7f:8033;2f80:807f;2f81:8089;2f82:81e3;2f83:81ea;2f84:81f3;2f85:81fc;2f86:820c;2f87:821b;2f88:821f;2f89:826e;2f8a:8272;2f8b:8278;2f8c:864d;2f8d:866b;2f8e:8840;2f8f:884c;2f90:8863;2f91:897e;2f92:898b;2f93:89d2;2f94:8a00;2f95:8c37;2f96:8c46;2f97:8c55;2f98:8c78;2f99:8c9d;2f9a:8d64;2f9b:8d70;2f9c:8db3;2f9d:8eab;2f9e:8eca;2f9f:8f9b;2fa0:8fb0;2fa1:8fb5;2fa2:9091;2fa3:9149;2fa4:91c6;2fa5:91cc;2fa6:91d1;2fa7:9577;2fa8:9580;2fa9:961c;2faa:96b6;2fab:96b9;2fac:96e8;2fad:9751;2fae:975e;2faf:9762;2fb0:9769;2fb1:97cb;2fb2:97ed;2fb3:97f3;2fb4:9801;2fb5:98a8;2fb6:98db;2fb7:98df;2fb8:9996;2fb9:9999;2fba:99ac;2fbb:9aa8;2fbc:9ad8;2fbd:9adf;2fbe:9b25;2fbf:9b2f;2fc0:9b32;2fc1:9b3c;2fc2:9b5a;2fc3:9ce5;2fc4:9e75;2fc5:9e7f;2fc6:9ea5;2fc7:9ebb;2fc8:9ec3;2fc9:9ecd;2fca:9ed1;2fcb:9ef9;2fcc:9efd;2fcd:9f0e;2fce:9f13;2fcf:9f20;2fd0:9f3b;2fd1:9f4a;2fd2:9f52;2fd3:9f8d;2fd4:9f9c;2fd5:9fa0;3000:20;3036:3012;3038:5341;3039:5344;303a:5345;309b:20,3099;309c:20,309a;309f:3088,308a;30ff:30b3,30c8;3131:1100;3132:1101;3133:11aa;3134:1102;3135:11ac;3136:11ad;3137:1103;3138:1104;3139:1105;313a:11b0;313b:11b1;313c:11b2;313d:11b3;313e:11b4;313f:11b5;3140:111a;3141:1106;3142:1107;3143:1108;3144:1121;3145:1109;3146:110a;3147:110b;3148:110c;3149:110d;314a:110e;314b:110f;314c:1110;314d:1111;314e:1112;314f:1161;3150:1162;3151:1163;3152:1164;3153:1165;3154:1166;3155:1167;3156:1168;3157:1169;3158:116a;3159:116b;315a:116c;315b:116d;315c:116e;315d:116f;315e:1170;315f:1171;3160:1172;3161:1173;3162:1174;3163:1175;3164:1160;3165:1114;3166:1115;3167:11c7;3168:11c8;3169:11cc;316a:11ce;316b:11d3;316c:11d7;316d:11d9;316e:111c;316f:11dd;3170:11df;3171:111d;3172:111e;3173:1120;3174:1122;3175:1123;3176:1127;3177:1129;3178:112b;3179:112c;317a:112d;317b:112e;317c:112f;317d:1132;317e:1136;317f:1140;3180:1147;3181:114c;3182:11f1;3183:11f2;3184:1157;3185:1158;3186:1159;3187:1184;3188:1185;3189:1188;318a:1191;318b:1192;318c:1194;318d:119e;318e:11a1;3192:4e00;3193:4e8c;3194:4e09;3195:56db;3196:4e0a;3197:4e2d;3198:4e0b;3199:7532;319a:4e59;319b:4e19;319c:4e01;319d:5929;319e:5730;319f:4eba;3200:28,1100,29;3201:28,1102,29;3202:28,1103,29;3203:28,1105,29;3204:28,1106,29;3205:28,1107,29;3206:28,1109,29;3207:28,110b,29;3208:28,110c,29;3209:28,110e,29;320a:28,110f,29;320b:28,1110,29;320c:28,1111,29;320d:28,1112,29;320e:28,1100,1161,29;320f:28,1102,1161,29;3210:28,1103,1161,29;3211:28,1105,1161,29;3212:28,1106,1161,29;3213:28,1107,1161,29;3214:28,1109,1161,29;3215:28,110b,1161,29;3216:28,110c,1161,29;3217:28,110e,1161,29;3218:28,110f,1161,29;3219:28,1110,1161,29;321a:28,1111,1161,29;321b:28,1112,1161,29;321c:28,110c,116e,29;321d:28,110b,1169,110c,1165,11ab,29;321e:28,110b,1169,1112,116e,29;3220:28,4e00,29;3221:28,4e8c,29;3222:28,4e09,29;3223:28,56db,29;3224:28,4e94,29;3225:28,516d,29;3226:28,4e03,29;3227:28,516b,29;3228:28,4e5d,29;3229:28,5341,29;322a:28,6708,29;322b:28,706b,29;322c:28,6c34,29;322d:28,6728,29;322e:28,91d1,29;322f:28,571f,29;3230:28,65e5,29;3231:28,682a,29;3232:28,6709,29;3233:28,793e,29;3234:28,540d,29;3235:28,7279,29;3236:28,8ca1,29;3237:28,795d,29;3238:28,52b4,29;3239:28,4ee3,29;323a:28,547c,29;323b:28,5b66,29;323c:28,76e3,29;323d:28,4f01,29;323e:28,8cc7,29;323f:28,5354,29;3240:28,796d,29;3241:28,4f11,29;3242:28,81ea,29;3243:28,81f3,29;3244:554f;3245:5e7c;3246:6587;3247:7b8f;3250:50,54,45;3251:32,31;3252:32,32;3253:32,33;3254:32,34;3255:32,35;3256:32,36;3257:32,37;3258:32,38;3259:32,39;325a:33,30;325b:33,31;325c:33,32;325d:33,33;325e:33,34;325f:33,35;3260:1100;3261:1102;3262:1103;3263:1105;3264:1106;3265:1107;3266:1109;3267:110b;3268:110c;3269:110e;326a:110f;326b:1110;326c:1111;326d:1112;326e:1100,1161;326f:1102,1161;3270:1103,1161;3271:1105,1161;3272:1106,1161;3273:1107,1161;3274:1109,1161;3275:110b,1161;3276:110c,1161;3277:110e,1161;3278:110f,1161;3279:1110,1161;327a:1111,1161;327b:1112,1161;327c:110e,1161,11b7,1100,1169;327d:110c,116e,110b,1174;327e:110b,116e;3280:4e00;3281:4e8c;3282:4e09;3283:56db;3284:4e94;3285:516d;3286:4e03;3287:516b;3288:4e5d;3289:5341;328a:6708;328b:706b;328c:6c34;328d:6728;328e:91d1;328f:571f;3290:65e5;3291:682a;3292:6709;3293:793e;3294:540d;3295:7279;3296:8ca1;3297:795d;3298:52b4;3299:79d8;329a:7537;329b:5973;329c:9069;329d:512a;329e:5370;329f:6ce8;32a0:9805;32a1:4f11;32a2:5199;32a3:6b63;32a4:4e0a;32a5:4e2d;32a6:4e0b;32a7:5de6;32a8:53f3;32a9:533b;32aa:5b97;32ab:5b66;32ac:76e3;32ad:4f01;32ae:8cc7;32af:5354;32b0:591c;32b1:33,36;32b2:33,37;32b3:33,38;32b4:33,39;32b5:34,30;32b6:34,31;32b7:34,32;32b8:34,33;32b9:34,34;32ba:34,35;32bb:34,36;32bc:34,37;32bd:34,38;32be:34,39;32bf:35,30;32c0:31,6708;32c1:32,6708;32c2:33,6708;32c3:34,6708;32c4:35,6708;32c5:36,6708;32c6:37,6708;32c7:38,6708;32c8:39,6708;32c9:31,30,6708;32ca:31,31,6708;32cb:31,32,6708;32cc:48,67;32cd:65,72,67;32ce:65,56;32cf:4c,54,44;32d0:30a2;32d1:30a4;32d2:30a6;32d3:30a8;32d4:30aa;32d5:30ab;32d6:30ad;32d7:30af;32d8:30b1;32d9:30b3;32da:30b5;32db:30b7;32dc:30b9;32dd:30bb;32de:30bd;32df:30bf;32e0:30c1;32e1:30c4;32e2:30c6;32e3:30c8;32e4:30ca;32e5:30cb;32e6:30cc;32e7:30cd;32e8:30ce;32e9:30cf;32ea:30d2;32eb:30d5;32ec:30d8;32ed:30db;32ee:30de;32ef:30df;32f0:30e0;32f1:30e1;32f2:30e2;32f3:30e4;32f4:30e6;32f5:30e8;32f6:30e9;32f7:30ea;32f8:30eb;32f9:30ec;32fa:30ed;32fb:30ef;32fc:30f0;32fd:30f1;32fe:30f2;32ff:4ee4,548c;3300:30a2,30cf,309a,30fc,30c8;3301:30a2,30eb,30d5,30a1;3302:30a2,30f3,30d8,309a,30a2;3303:30a2,30fc,30eb;3304:30a4,30cb,30f3,30af,3099;3305:30a4,30f3,30c1;3306:30a6,30a9,30f3;3307:30a8,30b9,30af,30fc,30c8,3099;3308:30a8,30fc,30ab,30fc;3309:30aa,30f3,30b9;330a:30aa,30fc,30e0;330b:30ab,30a4,30ea;330c:30ab,30e9,30c3,30c8;330d:30ab,30ed,30ea,30fc;330e:30ab,3099,30ed,30f3;330f:30ab,3099,30f3,30de;3310:30ad,3099,30ab,3099;3311:30ad,3099,30cb,30fc;3312:30ad,30e5,30ea,30fc;3313:30ad,3099,30eb,30bf,3099,30fc;3314:30ad,30ed;3315:30ad,30ed,30af,3099,30e9,30e0;3316:30ad,30ed,30e1,30fc,30c8,30eb;3317:30ad,30ed,30ef,30c3,30c8;3318:30af,3099,30e9,30e0;3319:30af,3099,30e9,30e0,30c8,30f3;331a:30af,30eb,30bb,3099,30a4,30ed;331b:30af,30ed,30fc,30cd;331c:30b1,30fc,30b9;331d:30b3,30eb,30ca;331e:30b3,30fc,30db,309a;331f:30b5,30a4,30af,30eb;3320:30b5,30f3,30c1,30fc,30e0;3321:30b7,30ea,30f3,30af,3099;3322:30bb,30f3,30c1;3323:30bb,30f3,30c8;3324:30bf,3099,30fc,30b9;3325:30c6,3099,30b7;3326:30c8,3099,30eb;3327:30c8,30f3;3328:30ca,30ce;3329:30ce,30c3,30c8;332a:30cf,30a4,30c4;332b:30cf,309a,30fc,30bb,30f3,30c8;332c:30cf,309a,30fc,30c4;332d:30cf,3099,30fc,30ec,30eb;332e:30d2,309a,30a2,30b9,30c8,30eb;332f:30d2,309a,30af,30eb;3330:30d2,309a,30b3;3331:30d2,3099,30eb;3332:30d5,30a1,30e9,30c3,30c8,3099;3333:30d5,30a3,30fc,30c8;3334:30d5,3099,30c3,30b7,30a7,30eb;3335:30d5,30e9,30f3;3336:30d8,30af,30bf,30fc,30eb;3337:30d8,309a,30bd;3338:30d8,309a,30cb,30d2;3339:30d8,30eb,30c4;333a:30d8,309a,30f3,30b9;333b:30d8,309a,30fc,30b7,3099;333c:30d8,3099,30fc,30bf;333d:30db,309a,30a4,30f3,30c8;333e:30db,3099,30eb,30c8;333f:30db,30f3;3340:30db,309a,30f3,30c8,3099;3341:30db,30fc,30eb;3342:30db,30fc,30f3;3343:30de,30a4,30af,30ed;3344:30de,30a4,30eb;3345:30de,30c3,30cf;3346:30de,30eb,30af;3347:30de,30f3,30b7,30e7,30f3;3348:30df,30af,30ed,30f3;3349:30df,30ea;334a:30df,30ea,30cf,3099,30fc,30eb;334b:30e1,30ab,3099;334c:30e1,30ab,3099,30c8,30f3;334d:30e1,30fc,30c8,30eb;334e:30e4,30fc,30c8,3099;334f:30e4,30fc,30eb;3350:30e6,30a2,30f3;3351:30ea,30c3,30c8,30eb;3352:30ea,30e9;3353:30eb,30d2,309a,30fc;3354:30eb,30fc,30d5,3099,30eb;3355:30ec,30e0;3356:30ec,30f3,30c8,30b1,3099,30f3;3357:30ef,30c3,30c8;3358:30,70b9;3359:31,70b9;335a:32,70b9;335b:33,70b9;335c:34,70b9;335d:35,70b9;335e:36,70b9;335f:37,70b9;3360:38,70b9;3361:39,70b9;3362:31,30,70b9;3363:31,31,70b9;3364:31,32,70b9;3365:31,33,70b9;3366:31,34,70b9;3367:31,35,70b9;3368:31,36,70b9;3369:31,37,70b9;336a:31,38,70b9;336b:31,39,70b9;336c:32,30,70b9;336d:32,31,70b9;336e:32,32,70b9;336f:32,33,70b9;3370:32,34,70b9;3371:68,50,61;3372:64,61;3373:41,55;3374:62,61,72;3375:6f,56;3376:70,63;3377:64,6d;3378:64,6d,32;3379:64,6d,33;337a:49,55;337b:5e73,6210;337c:662d,548c;337d:5927,6b63;337e:660e,6cbb;337f:682a,5f0f,4f1a,793e;3380:70,41;3381:6e,41;3382:3bc,41;3383:6d,41;3384:6b,41;3385:4b,42;3386:4d,42;3387:47,42;3388:63,61,6c;3389:6b,63,61,6c;338a:70,46;338b:6e,46;338c:3bc,46;338d:3bc,67;338e:6d,67;338f:6b,67;3390:48,7a;3391:6b,48,7a;3392:4d,48,7a;3393:47,48,7a;3394:54,48,7a;3395:3bc,6c;3396:6d,6c;3397:64,6c;3398:6b,6c;3399:66,6d;339a:6e,6d;339b:3bc,6d;339c:6d,6d;339d:63,6d;339e:6b,6d;339f:6d,6d,32;33a0:63,6d,32;33a1:6d,32;33a2:6b,6d,32;33a3:6d,6d,33;33a4:63,6d,33;33a5:6d,33;33a6:6b,6d,33;33a7:6d,2215,73;33a8:6d,2215,73,32;33a9:50,61;33aa:6b,50,61;33ab:4d,50,61;33ac:47,50,61;33ad:72,61,64;33ae:72,61,64,2215,73;33af:72,61,64,2215,73,32;33b0:70,73;33b1:6e,73;33b2:3bc,73;33b3:6d,73;33b4:70,56;33b5:6e,56;33b6:3bc,56;33b7:6d,56;33b8:6b,56;33b9:4d,56;33ba:70,57;33bb:6e,57;33bc:3bc,57;33bd:6d,57;33be:6b,57;33bf:4d,57;33c0:6b,3a9;33c1:4d,3a9;33c2:61,2e,6d,2e;33c3:42,71;33c4:63,63;33c5:63,64;33c6:43,2215,6b,67;33c7:43,6f,2e;33c8:64,42;33c9:47,79;33ca:68,61;33cb:48,50;33cc:69,6e;33cd:4b,4b;33ce:4b,4d;33cf:6b,74;33d0:6c,6d;33d1:6c,6e;33d2:6c,6f,67;33d3:6c,78;33d4:6d,62;33d5:6d,69,6c;33d6:6d,6f,6c;33d7:50,48;33d8:70,2e,6d,2e;33d9:50,50,4d;33da:50,52;33db:73,72;33dc:53,76;33dd:57,62;33de:56,2215,6d;33df:41,2215,6d;33e0:31,65e5;33e1:32,65e5;33e2:33,65e5;33e3:34,65e5;33e4:35,65e5;33e5:36,65e5;33e6:37,65e5;33e7:38,65e5;33e8:39,65e5;33e9:31,30,65e5;33ea:31,31,65e5;33eb:31,32,65e5;33ec:31,33,65e5;33ed:31,34,65e5;33ee:31,35,65e5;33ef:31,36,65e5;33f0:31,37,65e5;33f1:31,38,65e5;33f2:31,39,65e5;33f3:32,30,65e5;33f4:32,31,65e5;33f5:32,32,65e5;33f6:32,33,65e5;33f7:32,34,65e5;33f8:32,35,65e5;33f9:32,36,65e5;33fa:32,37,65e5;33fb:32,38,65e5;33fc:32,39,65e5;33fd:33,30,65e5;33fe:33,31,65e5;33ff:67,61,6c;a69c:44a;a69d:44c;a770:a76f;a7f1:53;a7f2:43;a7f3:46;a7f4:51;a7f8:126;a7f9:153;ab5c:a727;ab5d:ab37;ab5e:26b;ab5f:ab52;ab69:28d;fb00:66,66;fb01:66,69;fb02:66,6c;fb03:66,66,69;fb04:66,66,6c;fb05:73,74;fb06:73,74;fb13:574,576;fb14:574,565;fb15:574,56b;fb16:57e,576;fb17:574,56d;fb20:5e2;fb21:5d0;fb22:5d3;fb23:5d4;fb24:5db;fb25:5dc;fb26:5dd;fb27:5e8;fb28:5ea;fb29:2b;fb4f:5d0,5dc;fb50:671;fb51:671;fb52:67b;fb53:67b;fb54:67b;fb55:67b;fb56:67e;fb57:67e;fb58:67e;fb59:67e;fb5a:680;fb5b:680;fb5c:680;fb5d:680;fb5e:67a;fb5f:67a;fb60:67a;fb61:67a;fb62:67f;fb63:67f;fb64:67f;fb65:67f;fb66:679;fb67:679;fb68:679;fb69:679;fb6a:6a4;fb6b:6a4;fb6c:6a4;fb6d:6a4;fb6e:6a6;fb6f:6a6;fb70:6a6;fb71:6a6;fb72:684;fb73:684;fb74:684;fb75:684;fb76:683;fb77:683;fb78:683;fb79:683;fb7a:686;fb7b:686;fb7c:686;fb7d:686;fb7e:687;fb7f:687;fb80:687;fb81:687;fb82:68d;fb83:68d;fb84:68c;fb85:68c;fb86:68e;fb87:68e;fb88:688;fb89:688;fb8a:698;fb8b:698;fb8c:691;fb8d:691;fb8e:6a9;fb8f:6a9;fb90:6a9;fb91:6a9;fb92:6af;fb93:6af;fb94:6af;fb95:6af;fb96:6b3;fb97:6b3;fb98:6b3;fb99:6b3;fb9a:6b1;fb9b:6b1;fb9c:6b1;fb9d:6b1;fb9e:6ba;fb9f:6ba;fba0:6bb;fba1:6bb;fba2:6bb;fba3:6bb;fba4:6d5,654;fba5:6d5,654;fba6:6c1;fba7:6c1;fba8:6c1;fba9:6c1;fbaa:6be;fbab:6be;fbac:6be;fbad:6be;fbae:6d2;fbaf:6d2;fbb0:6d2,654;fbb1:6d2,654;fbd3:6ad;fbd4:6ad;fbd5:6ad;fbd6:6ad;fbd7:6c7;fbd8:6c7;fbd9:6c6;fbda:6c6;fbdb:6c8;fbdc:6c8;fbdd:6c7,674;fbde:6cb;fbdf:6cb;fbe0:6c5;fbe1:6c5;fbe2:6c9;fbe3:6c9;fbe4:6d0;fbe5:6d0;fbe6:6d0;fbe7:6d0;fbe8:649;fbe9:649;fbea:64a,654,627;fbeb:64a,654,627;fbec:64a,654,6d5;fbed:64a,654,6d5;fbee:64a,654,648;fbef:64a,654,648;fbf0:64a,654,6c7;fbf1:64a,654,6c7;fbf2:64a,654,6c6;fbf3:64a,654,6c6;fbf4:64a,654,6c8;fbf5:64a,654,6c8;fbf6:64a,654,6d0;fbf7:64a,654,6d0;fbf8:64a,654,6d0;fbf9:64a,654,649;fbfa:64a,654,649;fbfb:64a,654,649;fbfc:6cc;fbfd:6cc;fbfe:6cc;fbff:6cc;fc00:64a,654,62c;fc01:64a,654,62d;fc02:64a,654,645;fc03:64a,654,649;fc04:64a,654,64a;fc05:628,62c;fc06:628,62d;fc07:628,62e;fc08:628,645;fc09:628,649;fc0a:628,64a;fc0b:62a,62c;fc0c:62a,62d;fc0d:62a,62e;fc0e:62a,645;fc0f:62a,649;fc10:62a,64a;fc11:62b,62c;fc12:62b,645;fc13:62b,649;fc14:62b,64a;fc15:62c,62d;fc16:62c,645;fc17:62d,62c;fc18:62d,645;fc19:62e,62c;fc1a:62e,62d;fc1b:62e,645;fc1c:633,62c;fc1d:633,62d;fc1e:633,62e;fc1f:633,645;fc20:635,62d;fc21:635,645;fc22:636,62c;fc23:636,62d;fc24:636,62e;fc25:636,645;fc26:637,62d;fc27:637,645;fc28:638,645;fc29:639,62c;fc2a:639,645;fc2b:63a,62c;fc2c:63a,645;fc2d:641,62c;fc2e:641,62d;fc2f:641,62e;fc30:641,645;fc31:641,649;fc32:641,64a;fc33:642,62d;fc34:642,645;fc35:642,649;fc36:642,64a;fc37:643,627;fc38:643,62c;fc39:643,62d;fc3a:643,62e;fc3b:643,644;fc3c:643,645;fc3d:643,649;fc3e:643,64a;fc3f:644,62c;fc40:644,62d;fc41:644,62e;fc42:644,645;fc43:644,649;fc44:644,64a;fc45:645,62c;fc46:645,62d;fc47:645,62e;fc48:645,645;fc49:645,649;fc4a:645,64a;fc4b:646,62c;fc4c:646,62d;fc4d:646,62e;fc4e:646,645;fc4f:646,649;fc50:646,64a;fc51:647,62c;fc52:647,645;fc53:647,649;fc54:647,64a;fc55:64a,62c;fc56:64a,62d;fc57:64a,62e;fc58:64a,645;fc59:64a,649;fc5a:64a,64a;fc5b:630,670;fc5c:631,670;fc5d:649,670;fc5e:20,64c,651;fc5f:20,64d,651;fc60:20,64e,651;fc61:20,64f,651;fc62:20,650,651;fc63:20,651,670;fc64:64a,654,631;fc65:64a,654,632;fc66:64a,654,645;fc67:64a,654,646;fc68:64a,654,649;fc69:64a,654,64a;fc6a:628,631;fc6b:628,632;fc6c:628,645;fc6d:628,646;fc6e:628,649;fc6f:628,64a;fc70:62a,631;fc71:62a,632;fc72:62a,645;fc73:62a,646;fc74:62a,649;fc75:62a,64a;fc76:62b,631;fc77:62b,632;fc78:62b,645;fc79:62b,646;fc7a:62b,649;fc7b:62b,64a;fc7c:641,649;fc7d:641,64a;fc7e:642,649;fc7f:642,64a;fc80:643,627;fc81:643,644;fc82:643,645;fc83:643,649;fc84:643,64a;fc85:644,645;fc86:644,649;fc87:644,64a;fc88:645,627;fc89:645,645;fc8a:646,631;fc8b:646,632;fc8c:646,645;fc8d:646,646;fc8e:646,649;fc8f:646,64a;fc90:649,670;fc91:64a,631;fc92:64a,632;fc93:64a,645;fc94:64a,646;fc95:64a,649;fc96:64a,64a;fc97:64a,654,62c;fc98:64a,654,62d;fc99:64a,654,62e;fc9a:64a,654,645;fc9b:64a,654,647;fc9c:628,62c;fc9d:628,62d;fc9e:628,62e;fc9f:628,645;fca0:628,647;fca1:62a,62c;fca2:62a,62d;fca3:62a,62e;fca4:62a,645;fca5:62a,647;fca6:62b,645;fca7:62c,62d;fca8:62c,645;fca9:62d,62c;fcaa:62d,645;fcab:62e,62c;fcac:62e,645;fcad:633,62c;fcae:633,62d;fcaf:633,62e;fcb0:633,645;fcb1:635,62d;fcb2:635,62e;fcb3:635,645;fcb4:636,62c;fcb5:636,62d;fcb6:636,62e;fcb7:636,645;fcb8:637,62d;fcb9:638,645;fcba:639,62c;fcbb:639,645;fcbc:63a,62c;fcbd:63a,645;fcbe:641,62c;fcbf:641,62d;fcc0:641,62e;fcc1:641,645;fcc2:642,62d;fcc3:642,645;fcc4:643,62c;fcc5:643,62d;fcc6:643,62e;fcc7:643,644;fcc8:643,645;fcc9:644,62c;fcca:644,62d;fccb:644,62e;fccc:644,645;fccd:644,647;fcce:645,62c;fccf:645,62d;fcd0:645,62e;fcd1:645,645;fcd2:646,62c;fcd3:646,62d;fcd4:646,62e;fcd5:646,645;fcd6:646,647;fcd7:647,62c;fcd8:647,645;fcd9:647,670;fcda:64a,62c;fcdb:64a,62d;fcdc:64a,62e;fcdd:64a,645;fcde:64a,647;fcdf:64a,654,645;fce0:64a,654,647;fce1:628,645;fce2:628,647;fce3:62a,645;fce4:62a,647;fce5:62b,645;fce6:62b,647;fce7:633,645;fce8:633,647;fce9:634,645;fcea:634,647;fceb:643,644;fcec:643,645;fced:644,645;fcee:646,645;fcef:646,647;fcf0:64a,645;fcf1:64a,647;fcf2:640,64e,651;fcf3:640,64f,651;fcf4:640,650,651;fcf5:637,649;fcf6:637,64a;fcf7:639,649;fcf8:639,64a;fcf9:63a,649;fcfa:63a,64a;fcfb:633,649;fcfc:633,64a;fcfd:634,649;fcfe:634,64a;fcff:62d,649;fd00:62d,64a;fd01:62c,649;fd02:62c,64a;fd03:62e,649;fd04:62e,64a;fd05:635,649;fd06:635,64a;fd07:636,649;fd08:636,64a;fd09:634,62c;fd0a:634,62d;fd0b:634,62e;fd0c:634,645;fd0d:634,631;fd0e:633,631;fd0f:635,631;fd10:636,631;fd11:637,649;fd12:637,64a;fd13:639,649;fd14:639,64a;fd15:63a,649;fd16:63a,64a;fd17:633,649;fd18:633,64a;fd19:634,649;fd1a:634,64a;fd1b:62d,649;fd1c:62d,64a;fd1d:62c,649;fd1e:62c,64a;fd1f:62e,649;fd20:62e,64a;fd21:635,649;fd22:635,64a;fd23:636,649;fd24:636,64a;fd25:634,62c;fd26:634,62d;fd27:634,62e;fd28:634,645;fd29:634,631;fd2a:633,631;fd2b:635,631;fd2c:636,631;fd2d:634,62c;fd2e:634,62d;fd2f:634,62e;fd30:634,645;fd31:633,647;fd32:634,647;fd33:637,645;fd34:633,62c;fd35:633,62d;fd36:633,62e;fd37:634,62c;fd38:634,62d;fd39:634,62e;fd3a:637,645;fd3b:638,645;fd3c:627,64b;fd3d:627,64b;fd50:62a,62c,645;fd51:62a,62d,62c;fd52:62a,62d,62c;fd53:62a,62d,645;fd54:62a,62e,645;fd55:62a,645,62c;fd56:62a,645,62d;fd57:62a,645,62e;fd58:62c,645,62d;fd59:62c,645,62d;fd5a:62d,645,64a;fd5b:62d,645,649;fd5c:633,62d,62c;fd5d:633,62c,62d;fd5e:633,62c,649;fd5f:633,645,62d;fd60:633,645,62d;fd61:633,645,62c;fd62:633,645,645;fd63:633,645,645;fd64:635,62d,62d;fd65:635,62d,62d;fd66:635,645,645;fd67:634,62d,645;fd68:634,62d,645;fd69:634,62c,64a;fd6a:634,645,62e;fd6b:634,645,62e;fd6c:634,645,645;fd6d:634,645,645;fd6e:636,62d,649;fd6f:636,62e,645;fd70:636,62e,645;fd71:637,645,62d;fd72:637,645,62d;fd73:637,645,645;fd74:637,645,64a;fd75:639,62c,645;fd76:639,645,645;fd77:639,645,645;fd78:639,645,649;fd79:63a,645,645;fd7a:63a,645,64a;fd7b:63a,645,649;fd7c:641,62e,645;fd7d:641,62e,645;fd7e:642,645,62d;fd7f:642,645,645;fd80:644,62d,645;fd81:644,62d,64a;fd82:644,62d,649;fd83:644,62c,62c;fd84:644,62c,62c;fd85:644,62e,645;fd86:644,62e,645;fd87:644,645,62d;fd88:644,645,62d;fd89:645,62d,62c;fd8a:645,62d,645;fd8b:645,62d,64a;fd8c:645,62c,62d;fd8d:645,62c,645;fd8e:645,62e,62c;fd8f:645,62e,645;fd92:645,62c,62e;fd93:647,645,62c;fd94:647,645,645;fd95:646,62d,645;fd96:646,62d,649;fd97:646,62c,645;fd98:646,62c,645;fd99:646,62c,649;fd9a:646,645,64a;fd9b:646,645,649;fd9c:64a,645,645;fd9d:64a,645,645;fd9e:628,62e,64a;fd9f:62a,62c,64a;fda0:62a,62c,649;fda1:62a,62e,64a;fda2:62a,62e,649;fda3:62a,645,64a;fda4:62a,645,649;fda5:62c,645,64a;fda6:62c,62d,649;fda7:62c,645,649;fda8:633,62e,649;fda9:635,62d,64a;fdaa:634,62d,64a;fdab:636,62d,64a;fdac:644,62c,64a;fdad:644,645,64a;fdae:64a,62d,64a;fdaf:64a,62c,64a;fdb0:64a,645,64a;fdb1:645,645,64a;fdb2:642,645,64a;fdb3:646,62d,64a;fdb4:642,645,62d;fdb5:644,62d,645;fdb6:639,645,64a;fdb7:643,645,64a;fdb8:646,62c,62d;fdb9:645,62e,64a;fdba:644,62c,645;fdbb:643,645,645;fdbc:644,62c,645;fdbd:646,62c,62d;fdbe:62c,62d,64a;fdbf:62d,62c,64a;fdc0:645,62c,64a;fdc1:641,645,64a;fdc2:628,62d,64a;fdc3:643,645,645;fdc4:639,62c,645;fdc5:635,645,645;fdc6:633,62e,64a;fdc7:646,62c,64a;fdf0:635,644,6d2;fdf1:642,644,6d2;fdf2:627,644,644,647;fdf3:627,643,628,631;fdf4:645,62d,645,62f;fdf5:635,644,639,645;fdf6:631,633,648,644;fdf7:639,644,64a,647;fdf8:648,633,644,645;fdf9:635,644,649;fdfa:635,644,649,20,627,644,644,647,20,639,644,64a,647,20,648,633,644,645;fdfb:62c,644,20,62c,644,627,644,647;fdfc:631,6cc,627,644;fe10:2c;fe11:3001;fe12:3002;fe13:3a;fe14:3b;fe15:21;fe16:3f;fe17:3016;fe18:3017;fe19:2e,2e,2e;fe30:2e,2e;fe31:2014;fe32:2013;fe33:5f;fe34:5f;fe35:28;fe36:29;fe37:7b;fe38:7d;fe39:3014;fe3a:3015;fe3b:3010;fe3c:3011;fe3d:300a;fe3e:300b;fe3f:3008;fe40:3009;fe41:300c;fe42:300d;fe43:300e;fe44:300f;fe47:5b;fe48:5d;fe49:20,305;fe4a:20,305;fe4b:20,305;fe4c:20,305;fe4d:5f;fe4e:5f;fe4f:5f;fe50:2c;fe51:3001;fe52:2e;fe54:3b;fe55:3a;fe56:3f;fe57:21;fe58:2014;fe59:28;fe5a:29;fe5b:7b;fe5c:7d;fe5d:3014;fe5e:3015;fe5f:23;fe60:26;fe61:2a;fe62:2b;fe63:2d;fe64:3c;fe65:3e;fe66:3d;fe68:5c;fe69:24;fe6a:25;fe6b:40;fe70:20,64b;fe71:640,64b;fe72:20,64c;fe74:20,64d;fe76:20,64e;fe77:640,64e;fe78:20,64f;fe79:640,64f;fe7a:20,650;fe7b:640,650;fe7c:20,651;fe7d:640,651;fe7e:20,652;fe7f:640,652;fe80:621;fe81:627,653;fe82:627,653;fe83:627,654;fe84:627,654;fe85:648,654;fe86:648,654;fe87:627,655;fe88:627,655;fe89:64a,654;fe8a:64a,654;fe8b:64a,654;fe8c:64a,654;fe8d:627;fe8e:627;fe8f:628;fe90:628;fe91:628;fe92:628;fe93:629;fe94:629;fe95:62a;fe96:62a;fe97:62a;fe98:62a;fe99:62b;fe9a:62b;fe9b:62b;fe9c:62b;fe9d:62c;fe9e:62c;fe9f:62c;fea0:62c;fea1:62d;fea2:62d;fea3:62d;fea4:62d;fea5:62e;fea6:62e;fea7:62e;fea8:62e;fea9:62f;feaa:62f;feab:630;feac:630;fead:631;feae:631;feaf:632;feb0:632;feb1:633;feb2:633;feb3:633;feb4:633;feb5:634;feb6:634;feb7:634;feb8:634;feb9:635;feba:635;febb:635;febc:635;febd:636;febe:636;febf:636;fec0:636;fec1:637;fec2:637;fec3:637;fec4:637;fec5:638;fec6:638;fec7:638;fec8:638;fec9:639;feca:639;fecb:639;fecc:639;fecd:63a;fece:63a;fecf:63a;fed0:63a;fed1:641;fed2:641;fed3:641;fed4:641;fed5:642;fed6:642;fed7:642;fed8:642;fed9:643;feda:643;fedb:643;fedc:643;fedd:644;fede:644;fedf:644;fee0:644;fee1:645;fee2:645;fee3:645;fee4:645;fee5:646;fee6:646;fee7:646;fee8:646;fee9:647;feea:647;feeb:647;feec:647;feed:648;feee:648;feef:649;fef0:649;fef1:64a;fef2:64a;fef3:64a;fef4:64a;fef5:644,627,653;fef6:644,627,653;fef7:644,627,654;fef8:644,627,654;fef9:644,627,655;fefa:644,627,655;fefb:644,627;fefc:644,627;ff01:21;ff02:22;ff03:23;ff04:24;ff05:25;ff06:26;ff07:27;ff08:28;ff09:29;ff0a:2a;ff0b:2b;ff0c:2c;ff0d:2d;ff0e:2e;ff0f:2f;ff10:30;ff11:31;ff12:32;ff13:33;ff14:34;ff15:35;ff16:36;ff17:37;ff18:38;ff19:39;ff1a:3a;ff1b:3b;ff1c:3c;ff1d:3d;ff1e:3e;ff1f:3f;ff20:40;ff21:41;ff22:42;ff23:43;ff24:44;ff25:45;ff26:46;ff27:47;ff28:48;ff29:49;ff2a:4a;ff2b:4b;ff2c:4c;ff2d:4d;ff2e:4e;ff2f:4f;ff30:50;ff31:51;ff32:52;ff33:53;ff34:54;ff35:55;ff36:56;ff37:57;ff38:58;ff39:59;ff3a:5a;ff3b:5b;ff3c:5c;ff3d:5d;ff3e:5e;ff3f:5f;ff40:60;ff41:61;ff42:62;ff43:63;ff44:64;ff45:65;ff46:66;ff47:67;ff48:68;ff49:69;ff4a:6a;ff4b:6b;ff4c:6c;ff4d:6d;ff4e:6e;ff4f:6f;ff50:70;ff51:71;ff52:72;ff53:73;ff54:74;ff55:75;ff56:76;ff57:77;ff58:78;ff59:79;ff5a:7a;ff5b:7b;ff5c:7c;ff5d:7d;ff5e:7e;ff5f:2985;ff60:2986;ff61:3002;ff62:300c;ff63:300d;ff64:3001;ff65:30fb;ff66:30f2;ff67:30a1;ff68:30a3;ff69:30a5;ff6a:30a7;ff6b:30a9;ff6c:30e3;ff6d:30e5;ff6e:30e7;ff6f:30c3;ff70:30fc;ff71:30a2;ff72:30a4;ff73:30a6;ff74:30a8;ff75:30aa;ff76:30ab;ff77:30ad;ff78:30af;ff79:30b1;ff7a:30b3;ff7b:30b5;ff7c:30b7;ff7d:30b9;ff7e:30bb;ff7f:30bd;ff80:30bf;ff81:30c1;ff82:30c4;ff83:30c6;ff84:30c8;ff85:30ca;ff86:30cb;ff87:30cc;ff88:30cd;ff89:30ce;ff8a:30cf;ff8b:30d2;ff8c:30d5;ff8d:30d8;ff8e:30db;ff8f:30de;ff90:30df;ff91:30e0;ff92:30e1;ff93:30e2;ff94:30e4;ff95:30e6;ff96:30e8;ff97:30e9;ff98:30ea;ff99:30eb;ff9a:30ec;ff9b:30ed;ff9c:30ef;ff9d:30f3;ff9e:3099;ff9f:309a;ffa0:1160;ffa1:1100;ffa2:1101;ffa3:11aa;ffa4:1102;ffa5:11ac;ffa6:11ad;ffa7:1103;ffa8:1104;ffa9:1105;ffaa:11b0;ffab:11b1;ffac:11b2;ffad:11b3;ffae:11b4;ffaf:11b5;ffb0:111a;ffb1:1106;ffb2:1107;ffb3:1108;ffb4:1121;ffb5:1109;ffb6:110a;ffb7:110b;ffb8:110c;ffb9:110d;ffba:110e;ffbb:110f;ffbc:1110;ffbd:1111;ffbe:1112;ffc2:1161;ffc3:1162;ffc4:1163;ffc5:1164;ffc6:1165;ffc7:1166;ffca:1167;ffcb:1168;ffcc:1169;ffcd:116a;ffce:116b;ffcf:116c;ffd2:116d;ffd3:116e;ffd4:116f;ffd5:1170;ffd6:1171;ffd7:1172;ffda:1173;ffdb:1174;ffdc:1175;ffe0:a2;ffe1:a3;ffe2:ac;ffe3:20,304;ffe4:a6;ffe5:a5;ffe6:20a9;ffe8:2502;ffe9:2190;ffea:2191;ffeb:2192;ffec:2193;ffed:25a0;ffee:25cb;10781:2d0;10782:2d1;10783:e6;10784:299;10785:253;10787:2a3;10788:ab66;10789:2a5;1078a:2a4;1078b:256;1078c:257;1078d:1d91;1078e:258;1078f:25e;10790:2a9;10791:264;10792:262;10793:260;10794:29b;10795:127;10796:29c;10797:267;10798:284;10799:2aa;1079a:2ab;1079b:26c;1079c:1df04;1079d:a78e;1079e:26e;1079f:1df05;107a0:28e;107a1:1df06;107a2:f8;107a3:276;107a4:277;107a5:71;107a6:27a;107a7:1df08;107a8:27d;107a9:27e;107aa:280;107ab:2a8;107ac:2a6;107ad:ab67;107ae:2a7;107af:288;107b0:2c71;107b2:28f;107b3:2a1;107b4:2a2;107b5:298;107b6:1c0;107b7:1c1;107b8:1c2;107b9:1df0a;107ba:1df1e;1ccd6:41;1ccd7:42;1ccd8:43;1ccd9:44;1ccda:45;1ccdb:46;1ccdc:47;1ccdd:48;1ccde:49;1ccdf:4a;1cce0:4b;1cce1:4c;1cce2:4d;1cce3:4e;1cce4:4f;1cce5:50;1cce6:51;1cce7:52;1cce8:53;1cce9:54;1ccea:55;1cceb:56;1ccec:57;1cced:58;1ccee:59;1ccef:5a;1ccf0:30;1ccf1:31;1ccf2:32;1ccf3:33;1ccf4:34;1ccf5:35;1ccf6:36;1ccf7:37;1ccf8:38;1ccf9:39;1d400:41;1d401:42;1d402:43;1d403:44;1d404:45;1d405:46;1d406:47;1d407:48;1d408:49;1d409:4a;1d40a:4b;1d40b:4c;1d40c:4d;1d40d:4e;1d40e:4f;1d40f:50;1d410:51;1d411:52;1d412:53;1d413:54;1d414:55;1d415:56;1d416:57;1d417:58;1d418:59;1d419:5a;1d41a:61;1d41b:62;1d41c:63;1d41d:64;1d41e:65;1d41f:66;1d420:67;1d421:68;1d422:69;1d423:6a;1d424:6b;1d425:6c;1d426:6d;1d427:6e;1d428:6f;1d429:70;1d42a:71;1d42b:72;1d42c:73;1d42d:74;1d42e:75;1d42f:76;1d430:77;1d431:78;1d432:79;1d433:7a;1d434:41;1d435:42;1d436:43;1d437:44;1d438:45;1d439:46;1d43a:47;1d43b:48;1d43c:49;1d43d:4a;1d43e:4b;1d43f:4c;1d440:4d;1d441:4e;1d442:4f;1d443:50;1d444:51;1d445:52;1d446:53;1d447:54;1d448:55;1d449:56;1d44a:57;1d44b:58;1d44c:59;1d44d:5a;1d44e:61;1d44f:62;1d450:63;1d451:64;1d452:65;1d453:66;1d454:67;1d456:69;1d457:6a;1d458:6b;1d459:6c;1d45a:6d;1d45b:6e;1d45c:6f;1d45d:70;1d45e:71;1d45f:72;1d460:73;1d461:74;1d462:75;1d463:76;1d464:77;1d465:78;1d466:79;1d467:7a;1d468:41;1d469:42;1d46a:43;1d46b:44;1d46c:45;1d46d:46;1d46e:47;1d46f:48;1d470:49;1d471:4a;1d472:4b;1d473:4c;1d474:4d;1d475:4e;1d476:4f;1d477:50;1d478:51;1d479:52;1d47a:53;1d47b:54;1d47c:55;1d47d:56;1d47e:57;1d47f:58;1d480:59;1d481:5a;1d482:61;1d483:62;1d484:63;1d485:64;1d486:65;1d487:66;1d488:67;1d489:68;1d48a:69;1d48b:6a;1d48c:6b;1d48d:6c;1d48e:6d;1d48f:6e;1d490:6f;1d491:70;1d492:71;1d493:72;1d494:73;1d495:74;1d496:75;1d497:76;1d498:77;1d499:78;1d49a:79;1d49b:7a;1d49c:41;1d49e:43;1d49f:44;1d4a2:47;1d4a5:4a;1d4a6:4b;1d4a9:4e;1d4aa:4f;1d4ab:50;1d4ac:51;1d4ae:53;1d4af:54;1d4b0:55;1d4b1:56;1d4b2:57;1d4b3:58;1d4b4:59;1d4b5:5a;1d4b6:61;1d4b7:62;1d4b8:63;1d4b9:64;1d4bb:66;1d4bd:68;1d4be:69;1d4bf:6a;1d4c0:6b;1d4c1:6c;1d4c2:6d;1d4c3:6e;1d4c5:70;1d4c6:71;1d4c7:72;1d4c8:73;1d4c9:74;1d4ca:75;1d4cb:76;1d4cc:77;1d4cd:78;1d4ce:79;1d4cf:7a;1d4d0:41;1d4d1:42;1d4d2:43;1d4d3:44;1d4d4:45;1d4d5:46;1d4d6:47;1d4d7:48;1d4d8:49;1d4d9:4a;1d4da:4b;1d4db:4c;1d4dc:4d;1d4dd:4e;1d4de:4f;1d4df:50;1d4e0:51;1d4e1:52;1d4e2:53;1d4e3:54;1d4e4:55;1d4e5:56;1d4e6:57;1d4e7:58;1d4e8:59;1d4e9:5a;1d4ea:61;1d4eb:62;1d4ec:63;1d4ed:64;1d4ee:65;1d4ef:66;1d4f0:67;1d4f1:68;1d4f2:69;1d4f3:6a;1d4f4:6b;1d4f5:6c;1d4f6:6d;1d4f7:6e;1d4f8:6f;1d4f9:70;1d4fa:71;1d4fb:72;1d4fc:73;1d4fd:74;1d4fe:75;1d4ff:76;1d500:77;1d501:78;1d502:79;1d503:7a;1d504:41;1d505:42;1d507:44;1d508:45;1d509:46;1d50a:47;1d50d:4a;1d50e:4b;1d50f:4c;1d510:4d;1d511:4e;1d512:4f;1d513:50;1d514:51;1d516:53;1d517:54;1d518:55;1d519:56;1d51a:57;1d51b:58;1d51c:59;1d51e:61;1d51f:62;1d520:63;1d521:64;1d522:65;1d523:66;1d524:67;1d525:68;1d526:69;1d527:6a;1d528:6b;1d529:6c;1d52a:6d;1d52b:6e;1d52c:6f;1d52d:70;1d52e:71;1d52f:72;1d530:73;1d531:74;1d532:75;1d533:76;1d534:77;1d535:78;1d536:79;1d537:7a;1d538:41;1d539:42;1d53b:44;1d53c:45;1d53d:46;1d53e:47;1d540:49;1d541:4a;1d542:4b;1d543:4c;1d544:4d;1d546:4f;1d54a:53;1d54b:54;1d54c:55;1d54d:56;1d54e:57;1d54f:58;1d550:59;1d552:61;1d553:62;1d554:63;1d555:64;1d556:65;1d557:66;1d558:67;1d559:68;1d55a:69;1d55b:6a;1d55c:6b;1d55d:6c;1d55e:6d;1d55f:6e;1d560:6f;1d561:70;1d562:71;1d563:72;1d564:73;1d565:74;1d566:75;1d567:76;1d568:77;1d569:78;1d56a:79;1d56b:7a;1d56c:41;1d56d:42;1d56e:43;1d56f:44;1d570:45;1d571:46;1d572:47;1d573:48;1d574:49;1d575:4a;1d576:4b;1d577:4c;1d578:4d;1d579:4e;1d57a:4f;1d57b:50;1d57c:51;1d57d:52;1d57e:53;1d57f:54;1d580:55;1d581:56;1d582:57;1d583:58;1d584:59;1d585:5a;1d586:61;1d587:62;1d588:63;1d589:64;1d58a:65;1d58b:66;1d58c:67;1d58d:68;1d58e:69;1d58f:6a;1d590:6b;1d591:6c;1d592:6d;1d593:6e;1d594:6f;1d595:70;1d596:71;1d597:72;1d598:73;1d599:74;1d59a:75;1d59b:76;1d59c:77;1d59d:78;1d59e:79;1d59f:7a;1d5a0:41;1d5a1:42;1d5a2:43;1d5a3:44;1d5a4:45;1d5a5:46;1d5a6:47;1d5a7:48;1d5a8:49;1d5a9:4a;1d5aa:4b;1d5ab:4c;1d5ac:4d;1d5ad:4e;1d5ae:4f;1d5af:50;1d5b0:51;1d5b1:52;1d5b2:53;1d5b3:54;1d5b4:55;1d5b5:56;1d5b6:57;1d5b7:58;1d5b8:59;1d5b9:5a;1d5ba:61;1d5bb:62;1d5bc:63;1d5bd:64;1d5be:65;1d5bf:66;1d5c0:67;1d5c1:68;1d5c2:69;1d5c3:6a;1d5c4:6b;1d5c5:6c;1d5c6:6d;1d5c7:6e;1d5c8:6f;1d5c9:70;1d5ca:71;1d5cb:72;1d5cc:73;1d5cd:74;1d5ce:75;1d5cf:76;1d5d0:77;1d5d1:78;1d5d2:79;1d5d3:7a;1d5d4:41;1d5d5:42;1d5d6:43;1d5d7:44;1d5d8:45;1d5d9:46;1d5da:47;1d5db:48;1d5dc:49;1d5dd:4a;1d5de:4b;1d5df:4c;1d5e0:4d;1d5e1:4e;1d5e2:4f;1d5e3:50;1d5e4:51;1d5e5:52;1d5e6:53;1d5e7:54;1d5e8:55;1d5e9:56;1d5ea:57;1d5eb:58;1d5ec:59;1d5ed:5a;1d5ee:61;1d5ef:62;1d5f0:63;1d5f1:64;1d5f2:65;1d5f3:66;1d5f4:67;1d5f5:68;1d5f6:69;1d5f7:6a;1d5f8:6b;1d5f9:6c;1d5fa:6d;1d5fb:6e;1d5fc:6f;1d5fd:70;1d5fe:71;1d5ff:72;1d600:73;1d601:74;1d602:75;1d603:76;1d604:77;1d605:78;1d606:79;1d607:7a;1d608:41;1d609:42;1d60a:43;1d60b:44;1d60c:45;1d60d:46;1d60e:47;1d60f:48;1d610:49;1d611:4a;1d612:4b;1d613:4c;1d614:4d;1d615:4e;1d616:4f;1d617:50;1d618:51;1d619:52;1d61a:53;1d61b:54;1d61c:55;1d61d:56;1d61e:57;1d61f:58;1d620:59;1d621:5a;1d622:61;1d623:62;1d624:63;1d625:64;1d626:65;1d627:66;1d628:67;1d629:68;1d62a:69;1d62b:6a;1d62c:6b;1d62d:6c;1d62e:6d;1d62f:6e;1d630:6f;1d631:70;1d632:71;1d633:72;1d634:73;1d635:74;1d636:75;1d637:76;1d638:77;1d639:78;1d63a:79;1d63b:7a;1d63c:41;1d63d:42;1d63e:43;1d63f:44;1d640:45;1d641:46;1d642:47;1d643:48;1d644:49;1d645:4a;1d646:4b;1d647:4c;1d648:4d;1d649:4e;1d64a:4f;1d64b:50;1d64c:51;1d64d:52;1d64e:53;1d64f:54;1d650:55;1d651:56;1d652:57;1d653:58;1d654:59;1d655:5a;1d656:61;1d657:62;1d658:63;1d659:64;1d65a:65;1d65b:66;1d65c:67;1d65d:68;1d65e:69;1d65f:6a;1d660:6b;1d661:6c;1d662:6d;1d663:6e;1d664:6f;1d665:70;1d666:71;1d667:72;1d668:73;1d669:74;1d66a:75;1d66b:76;1d66c:77;1d66d:78;1d66e:79;1d66f:7a;1d670:41;1d671:42;1d672:43;1d673:44;1d674:45;1d675:46;1d676:47;1d677:48;1d678:49;1d679:4a;1d67a:4b;1d67b:4c;1d67c:4d;1d67d:4e;1d67e:4f;1d67f:50;1d680:51;1d681:52;1d682:53;1d683:54;1d684:55;1d685:56;1d686:57;1d687:58;1d688:59;1d689:5a;1d68a:61;1d68b:62;1d68c:63;1d68d:64;1d68e:65;1d68f:66;1d690:67;1d691:68;1d692:69;1d693:6a;1d694:6b;1d695:6c;1d696:6d;1d697:6e;1d698:6f;1d699:70;1d69a:71;1d69b:72;1d69c:73;1d69d:74;1d69e:75;1d69f:76;1d6a0:77;1d6a1:78;1d6a2:79;1d6a3:7a;1d6a4:131;1d6a5:237;1d6a8:391;1d6a9:392;1d6aa:393;1d6ab:394;1d6ac:395;1d6ad:396;1d6ae:397;1d6af:398;1d6b0:399;1d6b1:39a;1d6b2:39b;1d6b3:39c;1d6b4:39d;1d6b5:39e;1d6b6:39f;1d6b7:3a0;1d6b8:3a1;1d6b9:398;1d6ba:3a3;1d6bb:3a4;1d6bc:3a5;1d6bd:3a6;1d6be:3a7;1d6bf:3a8;1d6c0:3a9;1d6c1:2207;1d6c2:3b1;1d6c3:3b2;1d6c4:3b3;1d6c5:3b4;1d6c6:3b5;1d6c7:3b6;1d6c8:3b7;1d6c9:3b8;1d6ca:3b9;1d6cb:3ba;1d6cc:3bb;1d6cd:3bc;1d6ce:3bd;1d6cf:3be;1d6d0:3bf;1d6d1:3c0;1d6d2:3c1;1d6d3:3c2;1d6d4:3c3;1d6d5:3c4;1d6d6:3c5;1d6d7:3c6;1d6d8:3c7;1d6d9:3c8;1d6da:3c9;1d6db:2202;1d6dc:3b5;1d6dd:3b8;1d6de:3ba;1d6df:3c6;1d6e0:3c1;1d6e1:3c0;1d6e2:391;1d6e3:392;1d6e4:393;1d6e5:394;1d6e6:395;1d6e7:396;1d6e8:397;1d6e9:398;1d6ea:399;1d6eb:39a;1d6ec:39b;1d6ed:39c;1d6ee:39d;1d6ef:39e;1d6f0:39f;1d6f1:3a0;1d6f2:3a1;1d6f3:398;1d6f4:3a3;1d6f5:3a4;1d6f6:3a5;1d6f7:3a6;1d6f8:3a7;1d6f9:3a8;1d6fa:3a9;1d6fb:2207;1d6fc:3b1;1d6fd:3b2;1d6fe:3b3;1d6ff:3b4;1d700:3b5;1d701:3b6;1d702:3b7;1d703:3b8;1d704:3b9;1d705:3ba;1d706:3bb;1d707:3bc;1d708:3bd;1d709:3be;1d70a:3bf;1d70b:3c0;1d70c:3c1;1d70d:3c2;1d70e:3c3;1d70f:3c4;1d710:3c5;1d711:3c6;1d712:3c7;1d713:3c8;1d714:3c9;1d715:2202;1d716:3b5;1d717:3b8;1d718:3ba;1d719:3c6;1d71a:3c1;1d71b:3c0;1d71c:391;1d71d:392;1d71e:393;1d71f:394;1d720:395;1d721:396;1d722:397;1d723:398;1d724:399;1d725:39a;1d726:39b;1d727:39c;1d728:39d;1d729:39e;1d72a:39f;1d72b:3a0;1d72c:3a1;1d72d:398;1d72e:3a3;1d72f:3a4;1d730:3a5;1d731:3a6;1d732:3a7;1d733:3a8;1d734:3a9;1d735:2207;1d736:3b1;1d737:3b2;1d738:3b3;1d739:3b4;1d73a:3b5;1d73b:3b6;1d73c:3b7;1d73d:3b8;1d73e:3b9;1d73f:3ba;1d740:3bb;1d741:3bc;1d742:3bd;1d743:3be;1d744:3bf;1d745:3c0;1d746:3c1;1d747:3c2;1d748:3c3;1d749:3c4;1d74a:3c5;1d74b:3c6;1d74c:3c7;1d74d:3c8;1d74e:3c9;1d74f:2202;1d750:3b5;1d751:3b8;1d752:3ba;1d753:3c6;1d754:3c1;1d755:3c0;1d756:391;1d757:392;1d758:393;1d759:394;1d75a:395;1d75b:396;1d75c:397;1d75d:398;1d75e:399;1d75f:39a;1d760:39b;1d761:39c;1d762:39d;1d763:39e;1d764:39f;1d765:3a0;1d766:3a1;1d767:398;1d768:3a3;1d769:3a4;1d76a:3a5;1d76b:3a6;1d76c:3a7;1d76d:3a8;1d76e:3a9;1d76f:2207;1d770:3b1;1d771:3b2;1d772:3b3;1d773:3b4;1d774:3b5;1d775:3b6;1d776:3b7;1d777:3b8;1d778:3b9;1d779:3ba;1d77a:3bb;1d77b:3bc;1d77c:3bd;1d77d:3be;1d77e:3bf;1d77f:3c0;1d780:3c1;1d781:3c2;1d782:3c3;1d783:3c4;1d784:3c5;1d785:3c6;1d786:3c7;1d787:3c8;1d788:3c9;1d789:2202;1d78a:3b5;1d78b:3b8;1d78c:3ba;1d78d:3c6;1d78e:3c1;1d78f:3c0;1d790:391;1d791:392;1d792:393;1d793:394;1d794:395;1d795:396;1d796:397;1d797:398;1d798:399;1d799:39a;1d79a:39b;1d79b:39c;1d79c:39d;1d79d:39e;1d79e:39f;1d79f:3a0;1d7a0:3a1;1d7a1:398;1d7a2:3a3;1d7a3:3a4;1d7a4:3a5;1d7a5:3a6;1d7a6:3a7;1d7a7:3a8;1d7a8:3a9;1d7a9:2207;1d7aa:3b1;1d7ab:3b2;1d7ac:3b3;1d7ad:3b4;1d7ae:3b5;1d7af:3b6;1d7b0:3b7;1d7b1:3b8;1d7b2:3b9;1d7b3:3ba;1d7b4:3bb;1d7b5:3bc;1d7b6:3bd;1d7b7:3be;1d7b8:3bf;1d7b9:3c0;1d7ba:3c1;1d7bb:3c2;1d7bc:3c3;1d7bd:3c4;1d7be:3c5;1d7bf:3c6;1d7c0:3c7;1d7c1:3c8;1d7c2:3c9;1d7c3:2202;1d7c4:3b5;1d7c5:3b8;1d7c6:3ba;1d7c7:3c6;1d7c8:3c1;1d7c9:3c0;1d7ca:3dc;1d7cb:3dd;1d7ce:30;1d7cf:31;1d7d0:32;1d7d1:33;1d7d2:34;1d7d3:35;1d7d4:36;1d7d5:37;1d7d6:38;1d7d7:39;1d7d8:30;1d7d9:31;1d7da:32;1d7db:33;1d7dc:34;1d7dd:35;1d7de:36;1d7df:37;1d7e0:38;1d7e1:39;1d7e2:30;1d7e3:31;1d7e4:32;1d7e5:33;1d7e6:34;1d7e7:35;1d7e8:36;1d7e9:37;1d7ea:38;1d7eb:39;1d7ec:30;1d7ed:31;1d7ee:32;1d7ef:33;1d7f0:34;1d7f1:35;1d7f2:36;1d7f3:37;1d7f4:38;1d7f5:39;1d7f6:30;1d7f7:31;1d7f8:32;1d7f9:33;1d7fa:34;1d7fb:35;1d7fc:36;1d7fd:37;1d7fe:38;1d7ff:39;1e030:430;1e031:431;1e032:432;1e033:433;1e034:434;1e035:435;1e036:436;1e037:437;1e038:438;1e039:43a;1e03a:43b;1e03b:43c;1e03c:43e;1e03d:43f;1e03e:440;1e03f:441;1e040:442;1e041:443;1e042:444;1e043:445;1e044:446;1e045:447;1e046:448;1e047:44b;1e048:44d;1e049:44e;1e04a:a689;1e04b:4d9;1e04c:456;1e04d:458;1e04e:4e9;1e04f:4af;1e050:4cf;1e051:430;1e052:431;1e053:432;1e054:433;1e055:434;1e056:435;1e057:436;1e058:437;1e059:438;1e05a:43a;1e05b:43b;1e05c:43e;1e05d:43f;1e05e:441;1e05f:443;1e060:444;1e061:445;1e062:446;1e063:447;1e064:448;1e065:44a;1e066:44b;1e067:491;1e068:456;1e069:455;1e06a:45f;1e06b:4ab;1e06c:a651;1e06d:4b1;1ee00:627;1ee01:628;1ee02:62c;1ee03:62f;1ee05:648;1ee06:632;1ee07:62d;1ee08:637;1ee09:64a;1ee0a:643;1ee0b:644;1ee0c:645;1ee0d:646;1ee0e:633;1ee0f:639;1ee10:641;1ee11:635;1ee12:642;1ee13:631;1ee14:634;1ee15:62a;1ee16:62b;1ee17:62e;1ee18:630;1ee19:636;1ee1a:638;1ee1b:63a;1ee1c:66e;1ee1d:6ba;1ee1e:6a1;1ee1f:66f;1ee21:628;1ee22:62c;1ee24:647;1ee27:62d;1ee29:64a;1ee2a:643;1ee2b:644;1ee2c:645;1ee2d:646;1ee2e:633;1ee2f:639;1ee30:641;1ee31:635;1ee32:642;1ee34:634;1ee35:62a;1ee36:62b;1ee37:62e;1ee39:636;1ee3b:63a;1ee42:62c;1ee47:62d;1ee49:64a;1ee4b:644;1ee4d:646;1ee4e:633;1ee4f:639;1ee51:635;1ee52:642;1ee54:634;1ee57:62e;1ee59:636;1ee5b:63a;1ee5d:6ba;1ee5f:66f;1ee61:628;1ee62:62c;1ee64:647;1ee67:62d;1ee68:637;1ee69:64a;1ee6a:643;1ee6c:645;1ee6d:646;1ee6e:633;1ee6f:639;1ee70:641;1ee71:635;1ee72:642;1ee74:634;1ee75:62a;1ee76:62b;1ee77:62e;1ee79:636;1ee7a:638;1ee7b:63a;1ee7c:66e;1ee7e:6a1;1ee80:627;1ee81:628;1ee82:62c;1ee83:62f;1ee84:647;1ee85:648;1ee86:632;1ee87:62d;1ee88:637;1ee89:64a;1ee8b:644;1ee8c:645;1ee8d:646;1ee8e:633;1ee8f:639;1ee90:641;1ee91:635;1ee92:642;1ee93:631;1ee94:634;1ee95:62a;1ee96:62b;1ee97:62e;1ee98:630;1ee99:636;1ee9a:638;1ee9b:63a;1eea1:628;1eea2:62c;1eea3:62f;1eea5:648;1eea6:632;1eea7:62d;1eea8:637;1eea9:64a;1eeab:644;1eeac:645;1eead:646;1eeae:633;1eeaf:639;1eeb0:641;1eeb1:635;1eeb2:642;1eeb3:631;1eeb4:634;1eeb5:62a;1eeb6:62b;1eeb7:62e;1eeb8:630;1eeb9:636;1eeba:638;1eebb:63a;1f100:30,2e;1f101:30,2c;1f102:31,2c;1f103:32,2c;1f104:33,2c;1f105:34,2c;1f106:35,2c;1f107:36,2c;1f108:37,2c;1f109:38,2c;1f10a:39,2c;1f110:28,41,29;1f111:28,42,29;1f112:28,43,29;1f113:28,44,29;1f114:28,45,29;1f115:28,46,29;1f116:28,47,29;1f117:28,48,29;1f118:28,49,29;1f119:28,4a,29;1f11a:28,4b,29;1f11b:28,4c,29;1f11c:28,4d,29;1f11d:28,4e,29;1f11e:28,4f,29;1f11f:28,50,29;1f120:28,51,29;1f121:28,52,29;1f122:28,53,29;1f123:28,54,29;1f124:28,55,29;1f125:28,56,29;1f126:28,57,29;1f127:28,58,29;1f128:28,59,29;1f129:28,5a,29;1f12a:3014,53,3015;1f12b:43;1f12c:52;1f12d:43,44;1f12e:57,5a;1f130:41;1f131:42;1f132:43;1f133:44;1f134:45;1f135:46;1f136:47;1f137:48;1f138:49;1f139:4a;1f13a:4b;1f13b:4c;1f13c:4d;1f13d:4e;1f13e:4f;1f13f:50;1f140:51;1f141:52;1f142:53;1f143:54;1f144:55;1f145:56;1f146:57;1f147:58;1f148:59;1f149:5a;1f14a:48,56;1f14b:4d,56;1f14c:53,44;1f14d:53,53;1f14e:50,50,56;1f14f:57,43;1f16a:4d,43;1f16b:4d,44;1f16c:4d,52;1f190:44,4a;1f200:307b,304b;1f201:30b3,30b3;1f202:30b5;1f210:624b;1f211:5b57;1f212:53cc;1f213:30c6,3099;1f214:4e8c;1f215:591a;1f216:89e3;1f217:5929;1f218:4ea4;1f219:6620;1f21a:7121;1f21b:6599;1f21c:524d;1f21d:5f8c;1f21e:518d;1f21f:65b0;1f220:521d;1f221:7d42;1f222:751f;1f223:8ca9;1f224:58f0;1f225:5439;1f226:6f14;1f227:6295;1f228:6355;1f229:4e00;1f22a:4e09;1f22b:904a;1f22c:5de6;1f22d:4e2d;1f22e:53f3;1f22f:6307;1f230:8d70;1f231:6253;1f232:7981;1f233:7a7a;1f234:5408;1f235:6e80;1f236:6709;1f237:6708;1f238:7533;1f239:5272;1f23a:55b6;1f23b:914d;1f240:3014,672c,3015;1f241:3014,4e09,3015;1f242:3014,4e8c,3015;1f243:3014,5b89,3015;1f244:3014,70b9,3015;1f245:3014,6253,3015;1f246:3014,76d7,3015;1f247:3014,52dd,3015;1f248:3014,6557,3015;1f250:5f97;1f251:53ef;1fbf0:30;1fbf1:31;1fbf2:32;1fbf3:33;1fbf4:34;1fbf5:35;1fbf6:36;1fbf7:37;1fbf8:38;1fbf9:39";
+    /// Primary composites: `first,last:composite`, sorted by the pair.
+    pub const COMPOSITIONS: &str = "3c,338:226e;3d,338:2260;3e,338:226f;41,300:c0;41,301:c1;41,302:c2;41,303:c3;41,304:100;41,306:102;41,307:226;41,308:c4;41,309:1ea2;41,30a:c5;41,30c:1cd;41,30f:200;41,311:202;41,323:1ea0;41,325:1e00;41,328:104;42,307:1e02;42,323:1e04;42,331:1e06;43,301:106;43,302:108;43,307:10a;43,30c:10c;43,327:c7;44,307:1e0a;44,30c:10e;44,323:1e0c;44,327:1e10;44,32d:1e12;44,331:1e0e;45,300:c8;45,301:c9;45,302:ca;45,303:1ebc;45,304:112;45,306:114;45,307:116;45,308:cb;45,309:1eba;45,30c:11a;45,30f:204;45,311:206;45,323:1eb8;45,327:228;45,328:118;45,32d:1e18;45,330:1e1a;46,307:1e1e;47,301:1f4;47,302:11c;47,304:1e20;47,306:11e;47,307:120;47,30c:1e6;47,327:122;48,302:124;48,307:1e22;48,308:1e26;48,30c:21e;48,323:1e24;48,327:1e28;48,32e:1e2a;49,300:cc;49,301:cd;49,302:ce;49,303:128;49,304:12a;49,306:12c;49,307:130;49,308:cf;49,309:1ec8;49,30c:1cf;49,30f:208;49,311:20a;49,323:1eca;49,328:12e;49,330:1e2c;4a,302:134;4b,301:1e30;4b,30c:1e8;4b,323:1e32;4b,327:136;4b,331:1e34;4c,301:139;4c,30c:13d;4c,323:1e36;4c,327:13b;4c,32d:1e3c;4c,331:1e3a;4d,301:1e3e;4d,307:1e40;4d,323:1e42;4e,300:1f8;4e,301:143;4e,303:d1;4e,307:1e44;4e,30c:147;4e,323:1e46;4e,327:145;4e,32d:1e4a;4e,331:1e48;4f,300:d2;4f,301:d3;4f,302:d4;4f,303:d5;4f,304:14c;4f,306:14e;4f,307:22e;4f,308:d6;4f,309:1ece;4f,30b:150;4f,30c:1d1;4f,30f:20c;4f,311:20e;4f,31b:1a0;4f,323:1ecc;4f,328:1ea;50,301:1e54;50,307:1e56;52,301:154;52,307:1e58;52,30c:158;52,30f:210;52,311:212;52,323:1e5a;52,327:156;52,331:1e5e;53,301:15a;53,302:15c;53,307:1e60;53,30c:160;53,323:1e62;53,326:218;53,327:15e;54,307:1e6a;54,30c:164;54,323:1e6c;54,326:21a;54,327:162;54,32d:1e70;54,331:1e6e;55,300:d9;55,301:da;55,302:db;55,303:168;55,304:16a;55,306:16c;55,308:dc;55,309:1ee6;55,30a:16e;55,30b:170;55,30c:1d3;55,30f:214;55,311:216;55,31b:1af;55,323:1ee4;55,324:1e72;55,328:172;55,32d:1e76;55,330:1e74;56,303:1e7c;56,323:1e7e;57,300:1e80;57,301:1e82;57,302:174;57,307:1e86;57,308:1e84;57,323:1e88;58,307:1e8a;58,308:1e8c;59,300:1ef2;59,301:dd;59,302:176;59,303:1ef8;59,304:232;59,307:1e8e;59,308:178;59,309:1ef6;59,323:1ef4;5a,301:179;5a,302:1e90;5a,307:17b;5a,30c:17d;5a,323:1e92;5a,331:1e94;61,300:e0;61,301:e1;61,302:e2;61,303:e3;61,304:101;61,306:103;61,307:227;61,308:e4;61,309:1ea3;61,30a:e5;61,30c:1ce;61,30f:201;61,311:203;61,323:1ea1;61,325:1e01;61,328:105;62,307:1e03;62,323:1e05;62,331:1e07;63,301:107;63,302:109;63,307:10b;63,30c:10d;63,327:e7;64,307:1e0b;64,30c:10f;64,323:1e0d;64,327:1e11;64,32d:1e13;64,331:1e0f;65,300:e8;65,301:e9;65,302:ea;65,303:1ebd;65,304:113;65,306:115;65,307:117;65,308:eb;65,309:1ebb;65,30c:11b;65,30f:205;65,311:207;65,323:1eb9;65,327:229;65,328:119;65,32d:1e19;65,330:1e1b;66,307:1e1f;67,301:1f5;67,302:11d;67,304:1e21;67,306:11f;67,307:121;67,30c:1e7;67,327:123;68,302:125;68,307:1e23;68,308:1e27;68,30c:21f;68,323:1e25;68,327:1e29;68,32e:1e2b;68,331:1e96;69,300:ec;69,301:ed;69,302:ee;69,303:129;69,304:12b;69,306:12d;69,308:ef;69,309:1ec9;69,30c:1d0;69,30f:209;69,311:20b;69,323:1ecb;69,328:12f;69,330:1e2d;6a,302:135;6a,30c:1f0;6b,301:1e31;6b,30c:1e9;6b,323:1e33;6b,327:137;6b,331:1e35;6c,301:13a;6c,30c:13e;6c,323:1e37;6c,327:13c;6c,32d:1e3d;6c,331:1e3b;6d,301:1e3f;6d,307:1e41;6d,323:1e43;6e,300:1f9;6e,301:144;6e,303:f1;6e,307:1e45;6e,30c:148;6e,323:1e47;6e,327:146;6e,32d:1e4b;6e,331:1e49;6f,300:f2;6f,301:f3;6f,302:f4;6f,303:f5;6f,304:14d;6f,306:14f;6f,307:22f;6f,308:f6;6f,309:1ecf;6f,30b:151;6f,30c:1d2;6f,30f:20d;6f,311:20f;6f,31b:1a1;6f,323:1ecd;6f,328:1eb;70,301:1e55;70,307:1e57;72,301:155;72,307:1e59;72,30c:159;72,30f:211;72,311:213;72,323:1e5b;72,327:157;72,331:1e5f;73,301:15b;73,302:15d;73,307:1e61;73,30c:161;73,323:1e63;73,326:219;73,327:15f;74,307:1e6b;74,308:1e97;74,30c:165;74,323:1e6d;74,326:21b;74,327:163;74,32d:1e71;74,331:1e6f;75,300:f9;75,301:fa;75,302:fb;75,303:169;75,304:16b;75,306:16d;75,308:fc;75,309:1ee7;75,30a:16f;75,30b:171;75,30c:1d4;75,30f:215;75,311:217;75,31b:1b0;75,323:1ee5;75,324:1e73;75,328:173;75,32d:1e77;75,330:1e75;76,303:1e7d;76,323:1e7f;77,300:1e81;77,301:1e83;77,302:175;77,307:1e87;77,308:1e85;77,30a:1e98;77,323:1e89;78,307:1e8b;78,308:1e8d;79,300:1ef3;79,301:fd;79,302:177;79,303:1ef9;79,304:233;79,307:1e8f;79,308:ff;79,309:1ef7;79,30a:1e99;79,323:1ef5;7a,301:17a;7a,302:1e91;7a,307:17c;7a,30c:17e;7a,323:1e93;7a,331:1e95;a8,300:1fed;a8,301:385;a8,342:1fc1;c2,300:1ea6;c2,301:1ea4;c2,303:1eaa;c2,309:1ea8;c4,304:1de;c5,301:1fa;c6,301:1fc;c6,304:1e2;c7,301:1e08;ca,300:1ec0;ca,301:1ebe;ca,303:1ec4;ca,309:1ec2;cf,301:1e2e;d4,300:1ed2;d4,301:1ed0;d4,303:1ed6;d4,309:1ed4;d5,301:1e4c;d5,304:22c;d5,308:1e4e;d6,304:22a;d8,301:1fe;dc,300:1db;dc,301:1d7;dc,304:1d5;dc,30c:1d9;e2,300:1ea7;e2,301:1ea5;e2,303:1eab;e2,309:1ea9;e4,304:1df;e5,301:1fb;e6,301:1fd;e6,304:1e3;e7,301:1e09;ea,300:1ec1;ea,301:1ebf;ea,303:1ec5;ea,309:1ec3;ef,301:1e2f;f4,300:1ed3;f4,301:1ed1;f4,303:1ed7;f4,309:1ed5;f5,301:1e4d;f5,304:22d;f5,308:1e4f;f6,304:22b;f8,301:1ff;fc,300:1dc;fc,301:1d8;fc,304:1d6;fc,30c:1da;102,300:1eb0;102,301:1eae;102,303:1eb4;102,309:1eb2;103,300:1eb1;103,301:1eaf;103,303:1eb5;103,309:1eb3;112,300:1e14;112,301:1e16;113,300:1e15;113,301:1e17;14c,300:1e50;14c,301:1e52;14d,300:1e51;14d,301:1e53;15a,307:1e64;15b,307:1e65;160,307:1e66;161,307:1e67;168,301:1e78;169,301:1e79;16a,308:1e7a;16b,308:1e7b;17f,307:1e9b;1a0,300:1edc;1a0,301:1eda;1a0,303:1ee0;1a0,309:1ede;1a0,323:1ee2;1a1,300:1edd;1a1,301:1edb;1a1,303:1ee1;1a1,309:1edf;1a1,323:1ee3;1af,300:1eea;1af,301:1ee8;1af,303:1eee;1af,309:1eec;1af,323:1ef0;1b0,300:1eeb;1b0,301:1ee9;1b0,303:1eef;1b0,309:1eed;1b0,323:1ef1;1b7,30c:1ee;1ea,304:1ec;1eb,304:1ed;226,304:1e0;227,304:1e1;228,306:1e1c;229,306:1e1d;22e,304:230;22f,304:231;292,30c:1ef;391,300:1fba;391,301:386;391,304:1fb9;391,306:1fb8;391,313:1f08;391,314:1f09;391,345:1fbc;395,300:1fc8;395,301:388;395,313:1f18;395,314:1f19;397,300:1fca;397,301:389;397,313:1f28;397,314:1f29;397,345:1fcc;399,300:1fda;399,301:38a;399,304:1fd9;399,306:1fd8;399,308:3aa;399,313:1f38;399,314:1f39;39f,300:1ff8;39f,301:38c;39f,313:1f48;39f,314:1f49;3a1,314:1fec;3a5,300:1fea;3a5,301:38e;3a5,304:1fe9;3a5,306:1fe8;3a5,308:3ab;3a5,314:1f59;3a9,300:1ffa;3a9,301:38f;3a9,313:1f68;3a9,314:1f69;3a9,345:1ffc;3ac,345:1fb4;3ae,345:1fc4;3b1,300:1f70;3b1,301:3ac;3b1,304:1fb1;3b1,306:1fb0;3b1,313:1f00;3b1,314:1f01;3b1,342:1fb6;3b1,345:1fb3;3b5,300:1f72;3b5,301:3ad;3b5,313:1f10;3b5,314:1f11;3b7,300:1f74;3b7,301:3ae;3b7,313:1f20;3b7,314:1f21;3b7,342:1fc6;3b7,345:1fc3;3b9,300:1f76;3b9,301:3af;3b9,304:1fd1;3b9,306:1fd0;3b9,308:3ca;3b9,313:1f30;3b9,314:1f31;3b9,342:1fd6;3bf,300:1f78;3bf,301:3cc;3bf,313:1f40;3bf,314:1f41;3c1,313:1fe4;3c1,314:1fe5;3c5,300:1f7a;3c5,301:3cd;3c5,304:1fe1;3c5,306:1fe0;3c5,308:3cb;3c5,313:1f50;3c5,314:1f51;3c5,342:1fe6;3c9,300:1f7c;3c9,301:3ce;3c9,313:1f60;3c9,314:1f61;3c9,342:1ff6;3c9,345:1ff3;3ca,300:1fd2;3ca,301:390;3ca,342:1fd7;3cb,300:1fe2;3cb,301:3b0;3cb,342:1fe7;3ce,345:1ff4;3d2,301:3d3;3d2,308:3d4;406,308:407;410,306:4d0;410,308:4d2;413,301:403;415,300:400;415,306:4d6;415,308:401;416,306:4c1;416,308:4dc;417,308:4de;418,300:40d;418,304:4e2;418,306:419;418,308:4e4;41a,301:40c;41e,308:4e6;423,304:4ee;423,306:40e;423,308:4f0;423,30b:4f2;427,308:4f4;42b,308:4f8;42d,308:4ec;430,306:4d1;430,308:4d3;433,301:453;435,300:450;435,306:4d7;435,308:451;436,306:4c2;436,308:4dd;437,308:4df;438,300:45d;438,304:4e3;438,306:439;438,308:4e5;43a,301:45c;43e,308:4e7;443,304:4ef;443,306:45e;443,308:4f1;443,30b:4f3;447,308:4f5;44b,308:4f9;44d,308:4ed;456,308:457;474,30f:476;475,30f:477;4d8,308:4da;4d9,308:4db;4e8,308:4ea;4e9,308:4eb;627,653:622;627,654:623;627,655:625;648,654:624;64a,654:626;6c1,654:6c2;6d2,654:6d3;6d5,654:6c0;928,93c:929;930,93c:931;933,93c:934;9c7,9be:9cb;9c7,9d7:9cc;b47,b3e:b4b;b47,b56:b48;b47,b57:b4c;b92,bd7:b94;bc6,bbe:bca;bc6,bd7:bcc;bc7,bbe:bcb;c46,c56:c48;cbf,cd5:cc0;cc6,cc2:cca;cc6,cd5:cc7;cc6,cd6:cc8;cca,cd5:ccb;d46,d3e:d4a;d46,d57:d4c;d47,d3e:d4b;dd9,dca:dda;dd9,dcf:ddc;dd9,ddf:dde;ddc,dca:ddd;1025,102e:1026;1b05,1b35:1b06;1b07,1b35:1b08;1b09,1b35:1b0a;1b0b,1b35:1b0c;1b0d,1b35:1b0e;1b11,1b35:1b12;1b3a,1b35:1b3b;1b3c,1b35:1b3d;1b3e,1b35:1b40;1b3f,1b35:1b41;1b42,1b35:1b43;1e36,304:1e38;1e37,304:1e39;1e5a,304:1e5c;1e5b,304:1e5d;1e62,307:1e68;1e63,307:1e69;1ea0,302:1eac;1ea0,306:1eb6;1ea1,302:1ead;1ea1,306:1eb7;1eb8,302:1ec6;1eb9,302:1ec7;1ecc,302:1ed8;1ecd,302:1ed9;1f00,300:1f02;1f00,301:1f04;1f00,342:1f06;1f00,345:1f80;1f01,300:1f03;1f01,301:1f05;1f01,342:1f07;1f01,345:1f81;1f02,345:1f82;1f03,345:1f83;1f04,345:1f84;1f05,345:1f85;1f06,345:1f86;1f07,345:1f87;1f08,300:1f0a;1f08,301:1f0c;1f08,342:1f0e;1f08,345:1f88;1f09,300:1f0b;1f09,301:1f0d;1f09,342:1f0f;1f09,345:1f89;1f0a,345:1f8a;1f0b,345:1f8b;1f0c,345:1f8c;1f0d,345:1f8d;1f0e,345:1f8e;1f0f,345:1f8f;1f10,300:1f12;1f10,301:1f14;1f11,300:1f13;1f11,301:1f15;1f18,300:1f1a;1f18,301:1f1c;1f19,300:1f1b;1f19,301:1f1d;1f20,300:1f22;1f20,301:1f24;1f20,342:1f26;1f20,345:1f90;1f21,300:1f23;1f21,301:1f25;1f21,342:1f27;1f21,345:1f91;1f22,345:1f92;1f23,345:1f93;1f24,345:1f94;1f25,345:1f95;1f26,345:1f96;1f27,345:1f97;1f28,300:1f2a;1f28,301:1f2c;1f28,342:1f2e;1f28,345:1f98;1f29,300:1f2b;1f29,301:1f2d;1f29,342:1f2f;1f29,345:1f99;1f2a,345:1f9a;1f2b,345:1f9b;1f2c,345:1f9c;1f2d,345:1f9d;1f2e,345:1f9e;1f2f,345:1f9f;1f30,300:1f32;1f30,301:1f34;1f30,342:1f36;1f31,300:1f33;1f31,301:1f35;1f31,342:1f37;1f38,300:1f3a;1f38,301:1f3c;1f38,342:1f3e;1f39,300:1f3b;1f39,301:1f3d;1f39,342:1f3f;1f40,300:1f42;1f40,301:1f44;1f41,300:1f43;1f41,301:1f45;1f48,300:1f4a;1f48,301:1f4c;1f49,300:1f4b;1f49,301:1f4d;1f50,300:1f52;1f50,301:1f54;1f50,342:1f56;1f51,300:1f53;1f51,301:1f55;1f51,342:1f57;1f59,300:1f5b;1f59,301:1f5d;1f59,342:1f5f;1f60,300:1f62;1f60,301:1f64;1f60,342:1f66;1f60,345:1fa0;1f61,300:1f63;1f61,301:1f65;1f61,342:1f67;1f61,345:1fa1;1f62,345:1fa2;1f63,345:1fa3;1f64,345:1fa4;1f65,345:1fa5;1f66,345:1fa6;1f67,345:1fa7;1f68,300:1f6a;1f68,301:1f6c;1f68,342:1f6e;1f68,345:1fa8;1f69,300:1f6b;1f69,301:1f6d;1f69,342:1f6f;1f69,345:1fa9;1f6a,345:1faa;1f6b,345:1fab;1f6c,345:1fac;1f6d,345:1fad;1f6e,345:1fae;1f6f,345:1faf;1f70,345:1fb2;1f74,345:1fc2;1f7c,345:1ff2;1fb6,345:1fb7;1fbf,300:1fcd;1fbf,301:1fce;1fbf,342:1fcf;1fc6,345:1fc7;1ff6,345:1ff7;1ffe,300:1fdd;1ffe,301:1fde;1ffe,342:1fdf;2190,338:219a;2192,338:219b;2194,338:21ae;21d0,338:21cd;21d2,338:21cf;21d4,338:21ce;2203,338:2204;2208,338:2209;220b,338:220c;2223,338:2224;2225,338:2226;223c,338:2241;2243,338:2244;2245,338:2247;2248,338:2249;224d,338:226d;2261,338:2262;2264,338:2270;2265,338:2271;2272,338:2274;2273,338:2275;2276,338:2278;2277,338:2279;227a,338:2280;227b,338:2281;227c,338:22e0;227d,338:22e1;2282,338:2284;2283,338:2285;2286,338:2288;2287,338:2289;2291,338:22e2;2292,338:22e3;22a2,338:22ac;22a8,338:22ad;22a9,338:22ae;22ab,338:22af;22b2,338:22ea;22b3,338:22eb;22b4,338:22ec;22b5,338:22ed;3046,3099:3094;304b,3099:304c;304d,3099:304e;304f,3099:3050;3051,3099:3052;3053,3099:3054;3055,3099:3056;3057,3099:3058;3059,3099:305a;305b,3099:305c;305d,3099:305e;305f,3099:3060;3061,3099:3062;3064,3099:3065;3066,3099:3067;3068,3099:3069;306f,3099:3070;306f,309a:3071;3072,3099:3073;3072,309a:3074;3075,3099:3076;3075,309a:3077;3078,3099:3079;3078,309a:307a;307b,3099:307c;307b,309a:307d;309d,3099:309e;30a6,3099:30f4;30ab,3099:30ac;30ad,3099:30ae;30af,3099:30b0;30b1,3099:30b2;30b3,3099:30b4;30b5,3099:30b6;30b7,3099:30b8;30b9,3099:30ba;30bb,3099:30bc;30bd,3099:30be;30bf,3099:30c0;30c1,3099:30c2;30c4,3099:30c5;30c6,3099:30c7;30c8,3099:30c9;30cf,3099:30d0;30cf,309a:30d1;30d2,3099:30d3;30d2,309a:30d4;30d5,3099:30d6;30d5,309a:30d7;30d8,3099:30d9;30d8,309a:30da;30db,3099:30dc;30db,309a:30dd;30ef,3099:30f7;30f0,3099:30f8;30f1,3099:30f9;30f2,3099:30fa;30fd,3099:30fe;105d2,307:105c9;105da,307:105e4;11099,110ba:1109a;1109b,110ba:1109c;110a5,110ba:110ab;11131,11127:1112e;11132,11127:1112f;11347,1133e:1134b;11347,11357:1134c;11382,113c9:11383;11384,113bb:11385;1138b,113c2:1138e;11390,113c9:11391;113c2,113b8:113c7;113c2,113c2:113c5;113c2,113c9:113c8;114b9,114b0:114bc;114b9,114ba:114bb;114b9,114bd:114be;115b8,115af:115ba;115b9,115af:115bb;11935,11930:11938;1611e,1611e:16121;1611e,1611f:16123;1611e,16120:16125;1611e,16129:16122;16121,1611f:16126;16121,16120:16128;16122,1611f:16127;16129,1611f:16124;16d63,16d67:16d69;16d67,16d67:16d68;16d69,16d67:16d6a";
+}
 mod __tsr_text_ops {
     use ::std::vec::Vec;
 
@@ -43722,6 +45338,104 @@ mod __tsr_text_ops {
                 | 0x3000
                 | 0xFEFF
         )
+    }
+
+    /// `parseInt(text, radix)`.
+    pub(super) fn parse_int(text: &[u16], radix: f64) -> f64 {
+        let mut i = 0;
+        while i < text.len() && is_space(text[i]) {
+            i += 1;
+        }
+        let mut sign = 1.0;
+        if i < text.len() && (text[i] == u16::from(b'-') || text[i] == u16::from(b'+')) {
+            if text[i] == u16::from(b'-') {
+                sign = -1.0;
+            }
+            i += 1;
+        }
+        let radix = if radix.is_finite() {
+            radix.trunc().rem_euclid(4_294_967_296.0) as u32 as i32
+        } else {
+            0
+        };
+        let mut radix = radix as u32;
+        let mut strip_prefix = true;
+        if radix != 0 {
+            if !(2..=36).contains(&radix) {
+                return f64::NAN;
+            }
+            if radix != 16 {
+                strip_prefix = false;
+            }
+        } else {
+            radix = 10;
+        }
+        if strip_prefix
+            && i + 1 < text.len()
+            && text[i] == u16::from(b'0')
+            && (text[i + 1] == u16::from(b'x') || text[i + 1] == u16::from(b'X'))
+        {
+            i += 2;
+            radix = 16;
+        }
+        let digits: Vec<u32> = text[i..]
+            .iter()
+            .map_while(|&unit| ::core::char::from_u32(u32::from(unit))?.to_digit(radix))
+            .collect();
+        if digits.is_empty() {
+            return f64::NAN;
+        }
+        let value = if radix == 10 {
+            // Decimal digits convert with correct rounding, as engines do.
+            let text: ::std::string::String = digits
+                .iter()
+                .map(|digit| char::from(b'0' + *digit as u8))
+                .collect();
+            text.parse::<f64>().expect("decimal digits parse")
+        } else if !radix.is_power_of_two() {
+            // The specification allows an approximation here; V8 multiplies and adds in parts
+            // that keep the multiplier within 32 bits, then folds each part into a double.
+            let mut result = 0.0_f64;
+            let mut index = 0;
+            while index < digits.len() {
+                let (mut part, mut multiplier) = (0_u32, 1_u32);
+                while index < digits.len() {
+                    let next = multiplier * radix;
+                    if next > u32::MAX / 36 {
+                        break;
+                    }
+                    part = part * radix + digits[index];
+                    multiplier = next;
+                    index += 1;
+                }
+                result = result * f64::from(multiplier) + f64::from(part);
+            }
+            result
+        } else {
+            // Exact accumulation, rounded once at the end.
+            let mut exact: u128 = 0;
+            let mut overflow = false;
+            for &digit in &digits {
+                match exact
+                    .checked_mul(u128::from(radix))
+                    .and_then(|value| value.checked_add(u128::from(digit)))
+                {
+                    Some(value) => exact = value,
+                    None => {
+                        overflow = true;
+                        break;
+                    }
+                }
+            }
+            if overflow {
+                digits
+                    .iter()
+                    .fold(0.0, |value, digit| value * f64::from(radix) + f64::from(*digit))
+            } else {
+                exact as f64
+            }
+        };
+        sign * value
     }
 
     /// `Number(text)`: ECMAScript StringToNumber. Surrounding white space is ignored, the
@@ -43832,6 +45546,67 @@ mod __tsr_text_ops {
             .ok()
             .and_then(|literal| literal.parse::<f64>().ok())
             .unwrap_or(f64::NAN)
+    }
+
+    /// `parseFloat(text)`: the longest prefix that is a decimal literal.
+    pub(super) fn parse_float(text: &[u16]) -> f64 {
+        let mut i = 0;
+        while i < text.len() && is_space(text[i]) {
+            i += 1;
+        }
+        let rest: ::std::string::String = text[i..]
+            .iter()
+            .map_while(|&unit| {
+                let c = ::core::char::from_u32(u32::from(unit))?;
+                c.is_ascii().then_some(c)
+            })
+            .collect();
+        let bytes = rest.as_bytes();
+        let mut end = 0;
+        if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+            end += 1;
+        }
+        if rest[end..].starts_with("Infinity") {
+            return if bytes.first() == Some(&b'-') {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        let digits_from = end;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        let mut mantissa_digits = end - digits_from;
+        if end < bytes.len() && bytes[end] == b'.' {
+            let dot = end;
+            end += 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            mantissa_digits += end - dot - 1;
+            if end - dot == 1 && mantissa_digits == 0 {
+                end = dot;
+            }
+        }
+        if mantissa_digits == 0 {
+            return f64::NAN;
+        }
+        if end < bytes.len() && (bytes[end] == b'e' || bytes[end] == b'E') {
+            let mut exponent_end = end + 1;
+            if exponent_end < bytes.len() && (bytes[exponent_end] == b'+' || bytes[exponent_end] == b'-') {
+                exponent_end += 1;
+            }
+            let digits = exponent_end;
+            while exponent_end < bytes.len() && bytes[exponent_end].is_ascii_digit() {
+                exponent_end += 1;
+            }
+            if exponent_end > digits {
+                end = exponent_end;
+            }
+        }
+        let literal = rest[..end].trim_end_matches('.');
+        literal.parse::<f64>().unwrap_or(f64::NAN)
     }
 
     /// JSON.stringify's QuoteJSONString: `"` and `\` escaped, the short escapes and `\u00XX`
@@ -43963,4 +45738,25 @@ mod __tsr_array_ops {
 
 }
 mod __tsr_typed_ops {
+}
+
+/// Uncaught built-in errors, embedded in generated code whose runtimes raise them.
+pub mod __tsr_uncaught {
+    /// A built-in error (such as the `RangeError` of `repeat` with a negative count) where no
+    /// `catch` can observe it: the program has no `try` statement and no async code. It ends
+    /// the program as Node.js reports an uncaught error: the error's `name: message` line on
+    /// standard error (ending with CRLF on Windows, as Node.js's does) and exit code 1. A test
+    /// build (`cfg(test)`) or a `wasm32` instance panics with that line instead.
+    #[cold]
+    #[inline(never)]
+    pub fn fail(line: ::core::fmt::Arguments<'_>) -> ! {
+        #[cfg(any(test, target_arch = "wasm32"))]
+        ::std::panic!("{line}");
+        #[cfg(not(any(test, target_arch = "wasm32")))]
+        {
+            let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
+            ::std::eprint!("{line}{end}");
+            ::std::process::exit(1)
+        }
+    }
 }
