@@ -23,6 +23,7 @@ import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
+import { createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { IntlUnsupported, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec } from './intl.mjs';
 
@@ -491,11 +492,22 @@ export function analyzeSource(source, program, project, options = {}) {
   // Whether the program throws or rejects with primitives, known once a claimed Error read
   // (`(e as Error).message`) was lowered before the first such throw.
   let primitiveReasons = false;
+  // Typed array kinds (`typed<f32>`, `typed<view>` for DataView) whose values are views of
+  // shared ArrayBuffers (src/buffer-views.mjs), asked for by earlier lowerings.
+  const viewKinds = new Set();
   for (;;) {
     try {
       return analyzeSharing(source, program, project, options, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews,
-        instanceReasons, primitiveReasons);
+        instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
+      const views = error?.viewKinds?.filter(kind => !viewKinds.has(kind));
+      if (views?.length) {
+        if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`views ${views.join(', ')}: ${error.message}`);
+        // The owned model's ArrayBuffer idioms are Uint8Arrays and DataViews over its bytes: with
+        // ArrayBuffers as handles, both kinds are views as well.
+        for (const kind of [...views, 'typed<u8>', 'typed<view>']) viewKinds.add(kind);
+        continue;
+      }
       if (error === PRIMITIVE_REASONS && !primitiveReasons) {
         primitiveReasons = true;
         continue;
@@ -559,7 +571,7 @@ function failShared(node, kind, message) {
 }
 
 function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {},
-  sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons) {
+  sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
   let primitiveSeen = primitiveReasons;
@@ -637,6 +649,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
         : { kind: 'variable', name: local.name } };
     } });
+  // Views of ArrayBuffers that typed arrays of several kinds share (src/buffer-views.mjs).
+  const views = createBufferViews({ ts, checker, fail, viewKinds, isDefaultLibrary,
+    expression: (node, locals) => expression(node, locals), builtin: identifier => builtin(identifier),
+    ownedTyped: (node, locals) => newTyped(node, locals), coerce: (value, target, node) => coerce(value, target, node),
+    condition: (node, locals) => condition(node, locals) });
   // Dynamically typed values (src/dynamic.mjs).
   const dynamic = createDynamic({ checker, fail, expression: (node, locals) => expression(node, locals),
     reasonView, plainLink: node => plainLinks.has(node), dynamicThis: () => currentThis?.type === DYN,
@@ -1944,6 +1961,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const parts = new Set(type.types.map(part => valueType(part)));
       if (parts.size === 1 && [...parts][0] && hasFn([...parts][0])) return [...parts][0];
     }
+    const viewed = views.valueType(type);
+    if (viewed) return viewed;
     if (dynamic.isDynamic(type)) return DYN;
     const handle = interop.valueType(type) ?? host.valueType(type);
     if (handle) return handle;
@@ -2417,6 +2436,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { kind: 'errorobject', value: value.ir };
       }
     }
+    const viewed = views.coerce(value, target, node);
+    if (viewed) return viewed;
     const hosted = host.coerce(value, target, node);
     if (hosted) return hosted;
     if ((definedOf(target) ?? target) === 'weakkey'
@@ -5485,6 +5506,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // built-in) is read from its handle: under its lock where the emitter can, else a copy, exact
   // while nothing changes it (as for a collection field). Other values as they are.
   function readShared(value, node) {
+    if (viewKinds.size) {
+      const copied = views.snapshot(value, node);
+      if (copied !== value) return copied;
+    }
     const info = sharedCollections.size ? sharedCollectionOf(value.type) : undefined;
     if (!info) return value;
     const target = liveTarget(node, info.items);
@@ -5883,7 +5908,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (callee.name.text === 'concat') return true;
       const own = valueType(checker.getTypeAtLocation(node));
       const argument = sharedCollectionOf(definedOf(own) ?? own);
-      if (!argument || !typedOf(argument.sharedCollection)) return false;
+      // A view of a shared buffer, or the buffer, is read like a shared typed array.
+      const viewed = viewKinds.size && (viewKindOf(own) || own === 'host<arraybuffer>');
+      if (!viewed && (!argument || !typedOf(argument.sharedCollection))) return false;
       if (['getRandomValues', 'encodeInto', 'read', 'readInto', 'push', 'unshift', 'splice', 'fill',
           'indexOf', 'lastIndexOf', 'includes', 'add', 'has', 'delete'].includes(callee.name.text)) return false;
       if (callee.name.text === 'set') {
@@ -5933,6 +5960,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let superArgumentCount;
   function lowerExpression(node, locals) {
     if (indexedViews.has(node)) return dynamic.dataReason(node, locals);
+    const viewed = views.expression(node, locals);
+    if (viewed) return viewed;
     if (namespaceValues.arguments.has(node)) return { type: 'f64', ir: namespaceId(node, locals) };
     const formatted = dateTimeFormatExpression(node, locals);
     if (formatted) return formatted;
@@ -7047,7 +7076,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // The whole buffer of an owned Uint8Array is exactly its bytes.
         const input = expression(args[0].expression, locals);
         if (typedOf(input.type) && input.type !== 'typed<u8>') {
-          fail(node, 'new DataView(x.buffer) of a typed array other than a Uint8Array is unsupported: its elements are not kept as bytes a DataView could share');
+          views.request(node, [typedOf(input.type), 'view'],
+            'new DataView(x.buffer) of a typed array other than a Uint8Array needs both kinds to be views of a shared buffer');
         }
         if (input.type !== 'typed<u8>') fail(node, 'new DataView(x.buffer) requires an owned Uint8Array (a borrowed one may be a window of a larger buffer)');
         return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: input.ir } } };
@@ -9718,7 +9748,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (definedOf(value)) fail(node, 'arrays of optional values are unsupported');
       return { type: arrayOf(value), ir: { kind: 'mapvalues', input } };
     }
-    const type = unshared(valueType(typeAt(node)));
+    const held = unshared(valueType(typeAt(node)));
+    // A view of a shared buffer iterates a copy of its elements (see `views.snapshot`).
+    const type = viewKindOf(held) && viewKindOf(held) !== 'view' ? `typed<${viewKindOf(held)}>` : held;
     if (classOf(type)) {
       const iterator = classIterator(expression(node, locals), node);
       return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: 'gendrain', input: iterator.ir } };
@@ -10644,8 +10676,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // for the methods that only read them: the callback reads a copy, which it cannot tell
       // apart while nothing changes the typed array. `map` and `filter` make a new typed array
       // of the same kind from the results.
-      const typed = (['some', 'every', 'find', 'findindex', 'findlast', 'findlastindex', 'foreach', 'reduce', 'reduceright', 'map', 'filter'].includes(op))
+      const held = (['some', 'every', 'find', 'findindex', 'findlast', 'findlastindex', 'foreach', 'reduce', 'reduceright', 'map', 'filter'].includes(op))
         && safeValueType(receiverType);
+      // A view of a shared buffer is read as a copy of its elements (see `views.snapshot`).
+      const typed = viewKindOf(held) ? `typed<${viewKindOf(held)}>` : held;
       if (typed !== 'bytes' && !numericTyped(typed) && !bigTyped(typed)) return undefined;
       if (op === 'map' || op === 'filter') typedMap = typed === 'bytes' ? 'typed<u8>' : typed;
       const callbackNode = stripParens(node.arguments[0] ?? node);
@@ -12517,7 +12551,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     // The receiver is read (a shared handle's collection under its lock, or a copy).
-    const readType = unshared(receiverType);
+    // A view of a shared buffer is read as a copy of its elements (see `views.snapshot`).
+    const readType = viewKindOf(receiverType) ? `typed<${viewKindOf(receiverType)}>` : unshared(receiverType);
     if (name === 'slice' && node.arguments.length <= 2 && (readType === 'bytes' || numericTyped(readType) || bigTyped(readType))) {
       // A copy: a borrowed Uint8Array's window copied out, or an owned typed array's slice.
       const input = expression(target.expression, locals);
@@ -15454,6 +15489,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // ECMAScript ToString for the values string concatenation and templates accept.
   function toText(value, node, empty = undefined) {
     if (value.type === 'text') return value.ir;
+    // A view of a shared buffer converts as a copy of its elements (see `views.snapshot`).
+    if (viewKindOf(value.type) && node) {
+      const copied = views.snapshot(value, node);
+      if (copied !== value) return toText(copied, node, empty);
+    }
     if (value.type === 'date') return { kind: 'datecall', op: 'tostring', args: [value.ir] };
     if (value.type === 'host<buffer>') return host.bufferText(value);
     if (value.type === 'host<blob>') return { kind: 'bind', name: '__tsr_blob' + chainCount++, value: value.ir,
@@ -16783,6 +16823,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(node, 'new Uint8Array(x.buffer, x.byteOffset) needs x to be a const local holding the result of a function '
           + 'whose every return is buf.subarray(0, end) or a whole new array, of buffers that start at their first byte');
       }
+      if (isArrayBuffer(checker.getTypeAtLocation(args[0])) || views.kindOfType(checker.getTypeAtLocation(args[0])) === 'buffer') {
+        views.request(node, [typedOf(type)], 'a typed array over part of an ArrayBuffer needs its kind to be a view of a shared buffer');
+      }
       fail(node, 'typed arrays over a shared buffer (offset and length arguments) are unsupported');
     }
     if (!args.length) return { type, ir: { kind: 'typednew', type, length: { kind: 'literal', type: 'f64', value: '0' } } };
@@ -16801,7 +16844,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (isArrayBuffer(checker.getTypeAtLocation(args[0]))) {
       // A Uint8Array over a whole ArrayBuffer shares its bytes: a borrowed buffer is viewed in
       // place, an owned one is given to the array (a fresh buffer, or a local at its last use).
-      if (type !== 'typed<u8>') fail(node, 'only a Uint8Array can view an ArrayBuffer');
+      if (type !== 'typed<u8>') {
+        views.request(node, [typedOf(type)], 'a typed array other than a Uint8Array over an ArrayBuffer needs its kind to be a view of a shared buffer');
+      }
       const buffer = expression(args[0], locals);
       if (buffer.type === 'bytes') return buffer;
       if (buffer.type !== 'typed<u8>') fail(args[0], 'expected an ArrayBuffer');
@@ -17949,6 +17994,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let expr = sharedLiteral ? dynamic.dataReason(stripAssertions(decl.initializer), locals)
         : reasonBindings.has(decl) ? dynamic.dataReason(stripParens(decl.initializer), locals) : expression(decl.initializer, locals);
       if (indexedView && expr.type !== DYN) expr = dynamic.box(expr, decl.initializer);
+      // A new typed array of a kind whose values are views of shared buffers is held as one.
+      if (viewKinds.size && typedOf(expr.type) && ts.isIdentifier(decl.name)) {
+        const declared = valueType(checker.getTypeAtLocation(decl.name));
+        if (viewKindOf(declared)) expr = { type: declared, ir: coerce(expr, declared, decl.initializer) };
+      }
       // Collection bindings otherwise take the source array's storage before
       // the dynamic destination type is considered.
       if (decl.type && elementOf(expr.type) && valueType(checker.getTypeAtLocation(decl.name)) === DYN
@@ -18350,6 +18400,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (caughtWrite) return [{ kind: 'expr', value: caughtWrite.ir }];
     const dynamicUpdate = dynamic.update(update, locals);
     if (dynamicUpdate) return dynamicUpdate;
+    const viewUpdate = views.statement(update, locals);
+    if (viewUpdate) return [{ kind: 'expr', value: viewUpdate.ir }];
     const byteUpdate = host.bufferUpdate(update, locals);
     if (byteUpdate) return [{ kind: 'expr', value: byteUpdate.ir }];
     if ((ts.isPostfixUnaryExpression(update) || ts.isPrefixUnaryExpression(update))
