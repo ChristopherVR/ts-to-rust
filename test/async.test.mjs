@@ -3896,7 +3896,7 @@ export async function trace(): Promise<string> {
   log.put('count' + feed.n);
   const failed = delegate(new Feed(log, true)).next();
   log.put('requested');
-  try { await failed; } catch (e) { log.put(String((e as Error).message)); }
+  try { await failed; } catch (e) { log.put((e as Error).message); }
   return log.text;
 }
 `, ['trace']);
@@ -3946,7 +3946,7 @@ export async function trace(): Promise<string> {
   await 0;
   log.put('tick');
   log.put(String((await first).value));
-  try { await last; } catch (e) { log.put(String((e as Error).message)); }
+  try { await last; } catch (e) { log.put((e as Error).message); }
   const failed = delegate(log);
   await failed.next();
   const rejected = failed.throw('fail');

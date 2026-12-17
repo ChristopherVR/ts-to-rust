@@ -23,6 +23,7 @@ import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
+import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { IntlUnsupported, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec } from './intl.mjs';
 
@@ -532,6 +533,8 @@ export function analyzeSource(source, program, project, options = {}) {
 }
 
 const MAX_SHARED_KINDS = 64;
+// What reaches each catch clause and rejection handler, by program (src/catch-reach.mjs).
+const catchReaches = new WeakMap();
 // The mark of thrown functions among the member names of thrown objects.
 const FUNCTION_REASONS = '@@function';
 // The mark of a thrown class hierarchy (followed by its root's name) among those names.
@@ -6075,7 +6078,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (reason) {
         // An unguarded reason can be a primitive. Its display text isn't a JS property.
         const unknown = checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
-        if (instanceReasons && instanceReadBypass !== node) {
+        if (instanceReasons && instanceReadBypass !== node && reasonsReaching(node.expression) & INSTANCE_REACHES) {
           // A thrown class instance has `name` and `message` only as its own members: an unguarded
           // read is undefined, unless a thrown class declares the member, and an assertion to
           // Error claims a string. A reason narrowed by `instanceof Error` is an Error.
@@ -19276,6 +19279,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       .sort((a, b) => depth(b) - depth(a));
   }
 
+  // What may reach the catch clause or rejection handler that declares the binding `node` names
+  // (under parentheses, `!` and assertions): kinds of reasons other than Errors (see
+  // src/catch-reach.mjs), all of them for a binding the analysis does not follow.
+  function reasonsReaching(node) {
+    for (;;) {
+      node = stripParens(node);
+      if (ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
+      else break;
+    }
+    const all = PRIMITIVE_REACHES | DATA_REACHES | INSTANCE_REACHES;
+    if (!ts.isIdentifier(node) || units || !program?.getSourceFiles) return all;
+    // The lowering restarts with the same program (see `analyzeSource`): one analysis serves each run.
+    if (!catchReaches.has(program)) catchReaches.set(program, createCatchReach({ checker, program, isDefaultLibrary }));
+    return catchReaches.get(program).reaching(checker.getSymbolAtLocation(node)?.valueDeclaration);
+  }
+
   // Whether the program may throw or reject with a value that is not an object (a primitive or a
   // function): a `throw`, or a call of a function named `reject`, `throw` or `abort`, whose value's
   // type does not rule one out, or a use of a function named `reject` other than a call. A rethrow
@@ -19665,6 +19684,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     if (!reason) return undefined;
+    // Only Errors reach this handler: the read is the string, whatever the rest of the program throws.
+    if (!(reasonsReaching(base) & (PRIMITIVE_REACHES | DATA_REACHES))) return undefined;
     if (!primitiveSeen && !dataReasons) {
       claimedTextRead = true;
       return undefined;
@@ -19711,6 +19732,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return undefined;
     const reason = unnarrowedReason(node.expression, locals);
     if (!reason) return undefined;
+    // No thrown class instance or function reaches this handler: read the value as before.
+    const reaching = reasonsReaching(node.expression);
+    if (!(reaching & INSTANCE_REACHES)) return undefined;
     const key = staticReadKey(node);
     if (key === undefined) fail(node, INSTANCE_READ);
     let site = node;
@@ -19774,7 +19798,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const [only] = types;
     // (A thrown primitive or function would read as undefined.)
     const definedType = types.size === 1 && ['text', 'f64', 'bool'].includes(only) && !instanceReasons.has(FUNCTION_REASONS)
-      && !mayThrowPrimitives() ? only : undefined;
+      && (!(reaching & PRIMITIVE_REACHES) || !mayThrowPrimitives()) ? only : undefined;
     return { type: DYN, instanceRead: true, ...definedType ? { definedType } : {}, ir };
   }
 
@@ -20046,7 +20070,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A read caughtInstanceRead lowers (`e.key` of an unnarrowed reason, or a read of one).
   function instanceReadable(node, locals) {
     if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
-    if (unnarrowedReason(node.expression, locals)) return !['cause', 'errors', 'stack'].includes(staticReadKey(node));
+    if (unnarrowedReason(node.expression, locals)) {
+      return !['cause', 'errors', 'stack'].includes(staticReadKey(node)) && Boolean(reasonsReaching(node.expression) & INSTANCE_REACHES);
+    }
     return instanceReadable(stripParens(node.expression), locals);
   }
 
