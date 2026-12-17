@@ -358,8 +358,6 @@ export async function piped(): Promise<string> {
 
 test('stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
-    ['CompressionStream', "export function f(): ReadableStream<Uint8Array> { return new CompressionStream('gzip').readable; }",
-      /CompressionStream is unsupported/u],
     ['a BYOB reader', "export function f(): void { const s = new ReadableStream<number>(); s.getReader({ mode: 'byob' }); }",
       /BYOB readers and requests are unsupported/u],
     ['a BYOB request', "export function f(): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes', pull(c) { c.byobRequest?.respond(0); } }); }",

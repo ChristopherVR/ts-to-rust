@@ -167,9 +167,11 @@ export async function matchesNodeIn(t, source, envs) {
   space.write('show.cjs', SHOW_JS(exports));
   success(space.compile());
   const runs = runRust(space.read('generated.rs'), dependencies(space), exports, space.root, envs);
-  envs.forEach((env, index) => {
-    const node = success(run(process.execPath, ['show.cjs'], { cwd: space.root, env: withEnv(env) }));
-    assert.equal(success(runs[index]), node, JSON.stringify(env));
+  // Each run's stderr and Node.js's, for tests that compare them.
+  space.stderrs = envs.map((env, index) => {
+    const nodeRun = run(process.execPath, ['show.cjs'], { cwd: space.root, env: withEnv(env) });
+    assert.equal(success(runs[index]), success(nodeRun), JSON.stringify(env));
+    return { env, stderr: runs[index].stderr, nodeStderr: nodeRun.stderr };
   });
   return space;
 }

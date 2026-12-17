@@ -120,8 +120,9 @@ pub mod __tsr_async {
         /// A fresh job for a completed timeout whose handle may be refreshed.
         restart: ::std::collections::HashMap<u64, (f64, Restart)>,
         rejected: Vec<Arc<dyn Tracked>>,
-        /// Timer warnings, written on the next tick as Node.js's `process.emitWarning` does.
-        warnings: Vec<String>,
+        /// Timer warnings (the warning's name and message), written on the next tick as
+        /// Node.js's `process.emitWarning` does.
+        warnings: Vec<(&'static str, String)>,
         /// Host operations in the order they started, each completed by a job that settles its
         /// promise (see `host_ready` and `host_thread`).
         host: VecDeque<Arc<HostSlot>>,
@@ -1300,10 +1301,10 @@ pub mod __tsr_async {
         };
         if let Some((kind, text)) = warning {
             let message = ::std::format!(
-                "{kind}: {} {text}\nTimeout duration was set to 1.",
+                "{} {text}\nTimeout duration was set to 1.",
                 number_text(delay)
             );
-            with_loop(|state| state.warnings.push(message));
+            with_loop(|state| state.warnings.push((kind, message)));
         }
         1.0
     }
@@ -1345,37 +1346,134 @@ pub mod __tsr_async {
         ::std::format!("{sign}{body}")
     }
 
-    /// Queues a process warning (`Kind: message`), written on the next tick as Node.js's
-    /// `process.emitWarning` writes it.
-    pub fn emit_warning(message: String) {
-        with_loop(|state| state.warnings.push(message));
+    /// Queues a process warning of the kind `name` (`ExperimentalWarning`, ...), written on the
+    /// next tick as Node.js's `process.emitWarning` writes it (see `write_warning`).
+    pub fn emit_warning(name: &'static str, message: String) {
+        with_loop(|state| state.warnings.push((name, message)));
     }
 
-    /// Writes the pending timer warnings to stderr as `(program:pid) Kind: message` (Node.js
-    /// writes `(node:pid)` and, after the first, a hint about its `--trace-warnings` flag).
+    /// Writes the pending warnings to stderr (see `write_warning`).
     fn flush_warnings() {
         let warnings = with_loop(|state| ::core::mem::take(&mut state.warnings));
-        if warnings.is_empty() {
-            return;
+        for (name, message) in warnings {
+            write_warning(None, name, &message);
         }
-        // A `wasm32` program has no process: its warnings go to the host console.
+    }
+
+    /// The Node.js options in `NODE_OPTIONS` that decide whether a warning is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn node_option(option: &str) -> bool {
+        ::std::env::var("NODE_OPTIONS")
+            .is_ok_and(|options| options.split_whitespace().any(|token| token == option))
+    }
+
+    /// Whether Node.js would write the warning `name` (with `code`): not under `--no-warnings`
+    /// (or `NODE_NO_WARNINGS=1`), `--disable-warning` of its code or name, or for a deprecation
+    /// `--no-deprecation`, given in `NODE_OPTIONS`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn warning_shown(code: Option<&str>, name: &str) -> bool {
+        if ::std::env::var("NODE_NO_WARNINGS").is_ok_and(|value| value == "1")
+            || node_option("--no-warnings")
+            || (name == "DeprecationWarning" && node_option("--no-deprecation"))
+        {
+            return false;
+        }
+        let disabled = ::std::env::var("NODE_OPTIONS").unwrap_or_default();
+        let mut tokens = disabled.split_whitespace();
+        while let Some(token) = tokens.next() {
+            let value = match token.strip_prefix("--disable-warning") {
+                Some("") => tokens.next().unwrap_or(""),
+                Some(rest) => rest.strip_prefix('=').unwrap_or("\u{0}"),
+                None => continue,
+            };
+            if value == name || code.is_some_and(|code| code == value) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The `--trace-warnings` (or `--trace-deprecation`) hint was written: Node.js writes it
+    /// after the first warning only.
+    static HINT_SHOWN: AtomicBool = AtomicBool::new(false);
+
+    /// Writes a process warning as Node.js's default `warning` listener does:
+    /// `(node:<pid>) [<code>] <name>: <message>`, the first one followed by the hint about the
+    /// flag that traces it. A `wasm32` program has no process: its warnings go to the host
+    /// console as `(program) <name>: <message>`.
+    fn write_warning(code: Option<&str>, name: &str, message: &str) {
+        let text = if message.is_empty() {
+            String::from(name)
+        } else {
+            ::std::format!("{name}: {message}")
+        };
         #[cfg(target_arch = "wasm32")]
-        for warning in warnings {
-            super::__tsr_js::write_line(::std::format!("(program) {warning}").as_bytes(), true);
+        {
+            let _ = code;
+            super::__tsr_js::write_line(::std::format!("(program) {text}").as_bytes(), true);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let program = ::std::env::current_exe()
-                .ok()
-                .and_then(|path| {
-                    path.file_stem()
-                        .map(|stem| stem.to_string_lossy().into_owned())
-                })
-                .unwrap_or_else(|| "program".into());
-            let pid = ::std::process::id();
-            for warning in warnings {
-                ::std::eprintln!("({program}:{pid}) {warning}");
+            if !warning_shown(code, name) {
+                return;
             }
+            let pid = ::std::process::id();
+            let mut line = match code.filter(|code| !code.is_empty()) {
+                Some(code) => ::std::format!("(node:{pid}) [{code}] {text}"),
+                None => ::std::format!("(node:{pid}) {text}"),
+            };
+            if !HINT_SHOWN.swap(true, Ordering::Relaxed) {
+                let flag = if name == "DeprecationWarning" {
+                    "--trace-deprecation"
+                } else {
+                    "--trace-warnings"
+                };
+                line.push_str(&::std::format!(
+                    "\n(Use `node {flag} ...` to show where the warning was created)"
+                ));
+            }
+            ::std::eprintln!("{line}");
+        }
+    }
+
+    /// The deprecated functions that have warned, by the front end's number for each
+    /// `util.deprecate` call, and the deprecation codes warned about.
+    static DEPRECATED: Mutex<(
+        ::std::collections::BTreeSet<u32>,
+        ::std::collections::BTreeSet<Vec<u16>>,
+    )> = Mutex::new((
+        ::std::collections::BTreeSet::new(),
+        ::std::collections::BTreeSet::new(),
+    ));
+
+    /// A call of a function `util.deprecate` wrapped (number `id`): Node.js's
+    /// `getDeprecationWarningEmitter`. The first call of each wrapper emits the warning, unless
+    /// one with the same code already did (or `--no-deprecation` is given); `process.emitWarning`
+    /// writes it in a `process.nextTick` callback (at once when no event loop runs).
+    pub fn deprecation_warning(id: u32, has_code: u32, message: &[u16], code: &[u16]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if node_option("--no-deprecation") {
+            return;
+        }
+        {
+            let mut warned = lock(&DEPRECATED);
+            if !warned.0.insert(id) {
+                return;
+            }
+            if has_code != 0 && !warned.1.insert(code.to_vec()) {
+                return;
+            }
+        }
+        let message = String::from_utf16_lossy(message);
+        let code = (has_code != 0).then(|| String::from_utf16_lossy(code));
+        let write = move || write_warning(code.as_deref(), "DeprecationWarning", &message);
+        if with_loop(|state| state.running) {
+            next_tick(move || {
+                write();
+                Ok(())
+            });
+        } else {
+            write();
         }
     }
 

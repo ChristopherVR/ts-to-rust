@@ -78,6 +78,15 @@ release workflow uses it as the GitHub release notes.
   `islamic-umalqura` calendar, `formatToParts` with the Hebrew calendar and Coptic eras, and date
   options that spread records or choose between object literals with a condition. These failed
   at conversion before.
+- `node:zlib` compression (`deflateSync`, `deflateRawSync`, `gzipSync` and their callback forms,
+  with `level`, `windowBits`, `memLevel` and `strategy`) and `CompressionStream('gzip' |
+  'deflate' | 'deflate-raw')` now compile, byte for byte Node.js's output: the runtime ports the
+  deflate of Node.js's bundled Chromium zlib, whose output no longer depends on the processor.
+  `util.deprecate` of a declared function now compiles, writing Node.js's warning on the next
+  tick once per wrapper or code; timer warnings now print `(node:<pid>)` and Node.js's
+  `--trace-warnings` hint. Brotli compression, `Intl.Collator`, `Intl.Segmenter` and file I/O
+  in top-level `await` still fail at conversion; the docs give the measurements against Node.js.
+
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

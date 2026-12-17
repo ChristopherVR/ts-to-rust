@@ -1844,3 +1844,49 @@ class __TsrDecompressionStream {
     return this._transform.writable;
   }
 }
+
+// `CompressionStream`: Node.js's zlib stream with default options behind a readable and a
+// writable side, as `DecompressionStream`. The deflater (native/src/host/zlib.rs) compresses each
+// write in Node.js's passes, so the chunks are Node.js's.
+declare function __tsrDeflaterOpen(format: number): number;
+declare function __tsrDeflaterWrite(deflater: number, chunk: Uint8Array): number;
+declare function __tsrDeflaterFinish(deflater: number): number;
+declare function __tsrDeflaterChunk(deflater: number): Uint8Array;
+declare function __tsrDeflaterClose(deflater: number): void;
+
+async function __tsrDeflaterWriteChunk(deflater: number, chunk: Uint8Array,
+    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
+  await __tsrInflaterTurn();
+  const count = __tsrDeflaterWrite(deflater, chunk);
+  for (let i = 0; i < count; i++) controller.enqueue(__tsrDeflaterChunk(deflater));
+}
+
+async function __tsrDeflaterFlush(deflater: number,
+    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
+  await __tsrInflaterTurn();
+  const count = __tsrDeflaterFinish(deflater);
+  for (let i = 0; i < count; i++) controller.enqueue(__tsrDeflaterChunk(deflater));
+  __tsrDeflaterClose(deflater);
+}
+
+class __TsrCompressionStream {
+  _transform: __TsrTransformStream<Uint8Array, Uint8Array>;
+  constructor(format: number) {
+    const deflater = __tsrDeflaterOpen(format);
+    this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({
+      transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
+        __tsrDeflaterWriteChunk(deflater, chunk.slice(), controller),
+      flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
+        __tsrDeflaterFlush(deflater, controller),
+      cancelSync: (reason: unknown): void => { __tsrDeflaterClose(deflater); },
+    }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });
+  }
+
+  get readable(): __TsrReadableStream<Uint8Array> {
+    return this._transform.readable;
+  }
+
+  get writable(): __TsrWritableStream<Uint8Array> {
+    return this._transform.writable;
+  }
+}

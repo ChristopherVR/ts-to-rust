@@ -158,6 +158,16 @@ const MILESTONES = ['nodeStart', 'v8Start', 'environment', 'loopStart', 'loopExi
 const ZLIB_DECOMPRESSIONS = new Map([['inflateSync', 0], ['inflateRawSync', 1], ['gunzipSync', 2], ['unzipSync', 3]]);
 // Their callback forms (`brotliDecompress` has a runtime of its own).
 const ZLIB_CALLBACKS = new Map([['inflate', 0], ['inflateRaw', 1], ['gunzip', 2], ['unzip', 3], ['brotliDecompress', undefined]]);
+// The compressions of node:zlib and their callback forms, by the mode the runtime takes.
+const ZLIB_COMPRESSIONS = new Map([['deflateSync', 0], ['deflateRawSync', 1], ['gzipSync', 2]]);
+const ZLIB_COMPRESSION_CALLBACKS = new Map([['deflate', 0], ['deflateRaw', 1], ['gzip', 2]]);
+// The options of a compression: Node.js's range and default for each.
+const ZLIB_OPTIONS = { level: [-1, 9, -1], windowBits: [8, 15, 15], memLevel: [1, 9, 8], strategy: [0, 4, 0] };
+// node:zlib's `constants` an option may name.
+const ZLIB_CONSTANTS = { Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
+  Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0, Z_MIN_WINDOWBITS: 8,
+  Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15, Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
+  Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1 };
 // The digests of node:crypto, by the index the runtime (native/src/host/node_crypto.rs) takes,
 // and the names OpenSSL (so Node.js) knows each by, matched without regard to case.
 const NODE_DIGESTS = [
@@ -1389,6 +1399,11 @@ export function createHost(ctx) {
     ['__tsrInflaterFinish', ['zlib.inflaterFinish', ['f64'], 'f64']],
     ['__tsrInflaterChunk', ['zlib.inflaterChunk', ['f64'], 'typed<u8>']],
     ['__tsrInflaterClose', ['zlib.inflaterClose', ['f64'], 'void']],
+    ['__tsrDeflaterOpen', ['zlib.deflaterOpen', ['f64'], 'f64']],
+    ['__tsrDeflaterWrite', ['zlib.deflaterWrite', ['f64', 'bytes'], 'f64']],
+    ['__tsrDeflaterFinish', ['zlib.deflaterFinish', ['f64'], 'f64']],
+    ['__tsrDeflaterChunk', ['zlib.deflaterChunk', ['f64'], 'typed<u8>']],
+    ['__tsrDeflaterClose', ['zlib.deflaterClose', ['f64'], 'void']],
   ]);
   function inflaterCall(node, locals) {
     if (!ts.isIdentifier(node.expression) || !INFLATER_OPS.has(node.expression.text)) return undefined;
@@ -1431,10 +1446,76 @@ export function createHost(ctx) {
       const value = args[1] ? lower(args[1], locals, 'f64', 'the starting value') : bits(0);
       return host('zlib.crc32', [data(args[0]), value], 'f64');
     }
-    if (/^(deflate|deflateRaw|gzip|brotliCompress|zstdCompress)(Sync)?$|^create(Deflate|DeflateRaw|Gzip|BrotliCompress)$/u.test(name)) {
-      fail(node, `${name} of node:zlib is not supported: Node.js's compressed bytes come from its own zlib build and cannot be reproduced`);
+    if (ZLIB_COMPRESSIONS.has(name)) {
+      if (args.length !== 1 && args.length !== 2) fail(node, `${name} takes the data and optional options`);
+      const mode = ZLIB_COMPRESSIONS.get(name);
+      return host('zlib.compress', [bits(zlibOptions(args[1], mode, name)), data(args[0])], 'host<buffer>');
+    }
+    if (ZLIB_COMPRESSION_CALLBACKS.has(name)) {
+      if (args.length !== 2 && args.length !== 3) fail(node, `${name} takes the data, optional options and a callback`);
+      const mode = ZLIB_COMPRESSION_CALLBACKS.get(name);
+      const options = bits(zlibOptions(args.length === 3 ? args[1] : undefined, mode, name));
+      const input = data(args[0]);
+      const callback = zlibCallback(args.at(-1), locals, name);
+      return host('zlib.compressCallback' + (callback.optional ? 'Optional' : ''), [options, input, callback.ir], 'void');
+    }
+    if (/^(brotliCompress|zstdCompress)(Sync)?$|^create(BrotliCompress|ZstdCompress)$/u.test(name)) {
+      fail(node, `${name} of node:zlib is not supported: Node.js compresses with its bundled C library, and no Rust port produces its bytes (the brotli crate 8.0.4 matched Node.js's Brotli 1.2.0 on 110 of 200 inputs)`);
+    }
+    if (/^create(Deflate|DeflateRaw|Gzip)$/u.test(name)) {
+      fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${name.slice(6, 7).toLowerCase() + name.slice(7)}Sync, its callback form or CompressionStream`);
     }
     fail(node, `${name} of node:zlib is not supported by the host layer`);
+  }
+
+  // The options of a compression (`{ level: 9 }`): an object literal whose properties are
+  // `level`, `windowBits`, `memLevel` and `strategy`, each a number literal or one of
+  // node:zlib's `constants`, in Node.js's range; packed for the runtime (native/src/host/zlib.rs).
+  function zlibOptions(arg, mode, name) {
+    const values = Object.fromEntries(Object.entries(ZLIB_OPTIONS).map(([key, [, , fallback]]) => [key, fallback]));
+    if (arg) {
+      const bare = strip(arg);
+      if (!ts.isObjectLiteralExpression(bare)) {
+        fail(arg, `the options of ${name} must be an object literal of level, windowBits, memLevel and strategy`);
+      }
+      for (const prop of bare.properties) {
+        const key = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : undefined;
+        if (!ts.isPropertyAssignment(prop) || !key || !Object.hasOwn(ZLIB_OPTIONS, key)) {
+          fail(prop, `${name} supports the options level, windowBits, memLevel and strategy`);
+        }
+        const value = zlibOptionValue(prop.initializer);
+        if (value === undefined) {
+          fail(prop.initializer, `the ${key} option of ${name} must be a number literal or a node:zlib constant`);
+        }
+        const [min, max] = ZLIB_OPTIONS[key];
+        const low = key === 'windowBits' && mode === 2 ? 9 : min;
+        if (!Number.isInteger(value) || value < low || value > max) {
+          fail(prop.initializer, `the ${key} option of ${name} must be an integer from ${low} to ${max} (Node.js throws a RangeError)`);
+        }
+        values[key] = value;
+      }
+    }
+    // zlib's default level is 6; Node.js's raw deflate widens an 8-bit window to 9 bits.
+    const level = values.level === -1 ? 6 : values.level;
+    const windowBits = mode === 1 && values.windowBits === 8 ? 9 : values.windowBits;
+    return mode | level << 2 | windowBits << 6 | values.memLevel << 10 | values.strategy << 14;
+  }
+  function zlibOptionValue(expr) {
+    const bare = strip(expr);
+    if (ts.isNumericLiteral(bare)) return Number(bare.text);
+    if (ts.isPrefixUnaryExpression(bare) && bare.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(bare.operand)) {
+      return -Number(bare.operand.text);
+    }
+    if (ts.isPropertyAccessExpression(bare) && Object.hasOwn(ZLIB_CONSTANTS, bare.name.text)) {
+      const owner = bare.expression;
+      const isConstants = ts.isPropertyAccessExpression(owner) ? owner.name.text === 'constants'
+        : ts.isIdentifier(owner) && owner.text === 'constants';
+      const declaration = checker.getSymbolAtLocation(bare)?.declarations?.[0];
+      if (isConstants && declaration && /[\\/]@types[\\/]node[\\/]|[\\/]host-node\.d\.ts$/u.test(declaration.getSourceFile().fileName)) {
+        return ZLIB_CONSTANTS[bare.name.text];
+      }
+    }
+    return undefined;
   }
 
   // `performance.mark(...)`, `measure`, `getEntries`, `getEntriesByName`, `getEntriesByType`,
@@ -2974,6 +3055,8 @@ export function createHost(ctx) {
       if (inflater) return inflater;
       const formatted = utilFormatCall(node, locals);
       if (formatted) return formatted;
+      const deprecation = deprecationCall(node, locals);
+      if (deprecation) return deprecation;
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
     }
@@ -3769,6 +3852,18 @@ export function createHost(ctx) {
     if (inspect && node.arguments.some(ts.isSpreadElement)) fail(node, 'util.inspect takes a single primitive value');
     const args = consoleArguments([...node.arguments], locals, inspect ? 'util.inspect' : 'util.format', inspect ? { formatFree: true } : undefined);
     return host(inspect ? 'console.inspect' : 'console.format', args, 'text');
+  }
+
+  // A call of a wrapper `util.deprecate` made, which src/node-util.mjs rewrites to a call of the
+  // ambient `__tsrDeprecationWarning(id, hasCode, message, code)` with literals.
+  function deprecationCall(node, locals) {
+    if (!ts.isIdentifier(node.expression) || node.expression.text !== '__tsrDeprecationWarning') return undefined;
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
+        || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
+    const [id, hasCode, message, code] = node.arguments;
+    return host('util.deprecationWarning', [bits(Number(id.text)), bits(hasCode.kind === ts.SyntaxKind.TrueKeyword ? 1 : 0),
+      lower(message, locals, 'text', 'the deprecation message'), lower(code, locals, 'text', 'the deprecation code')], 'void');
   }
 
   // `new DOMException(message?, name?)`: the error's name and message, or undefined for another

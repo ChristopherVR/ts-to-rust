@@ -2911,10 +2911,10 @@ export async function lists(): Promise<string> {
   const rust = runRust(root, run, ['    println!("{}", show(generated::lists()));']);
   assert.equal(rust.status, 0, rust.stderr);
   assert.equal(rust.stdout.trim(), node.stdout.trim());
-  const warnings = text => text.split(/\r?\n/u).filter(line => line && !line.startsWith('(Use `node --trace-warnings'))
-    .map(line => line.replace(/^\((?:node|main):\d+\) /u, '(pid) '));
+  // Node.js's text, the hint after the first warning included; only the process id differs.
+  const warnings = text => text.split(/\r?\n/u).filter(line => line).map(line => line.replace(/^\(node:\d+\) /u, '(node:pid) '));
   assert.deepEqual(warnings(rust.stderr), warnings(node.stderr));
-  assert.equal(warnings(node.stderr).length, 8);
+  assert.equal(warnings(node.stderr).length, 9);
 });
 
 // --virtual-clock: timers do not wait, in the same order; performance.now and Date.now see the

@@ -521,6 +521,42 @@ declare module 'node:zlib' {
   export function unzip(buffer: InputType, callback: CompressCallback): void;
   export function brotliDecompress(buffer: InputType, callback: CompressCallback): void;
   export function crc32(data: string | Uint8Array, value?: number): number;
+  /** The options of a compression (literals or `constants`, see docs/language/host-apis.md). */
+  interface ZlibOptions {
+    level?: number;
+    windowBits?: number;
+    memLevel?: number;
+    strategy?: number;
+  }
+  export function deflateSync(buffer: InputType, options?: ZlibOptions): Buffer;
+  export function deflateRawSync(buffer: InputType, options?: ZlibOptions): Buffer;
+  export function gzipSync(buffer: InputType, options?: ZlibOptions): Buffer;
+  export function deflate(buffer: InputType, callback: CompressCallback): void;
+  export function deflate(buffer: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  export function deflateRaw(buffer: InputType, callback: CompressCallback): void;
+  export function deflateRaw(buffer: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  export function gzip(buffer: InputType, callback: CompressCallback): void;
+  export function gzip(buffer: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  export namespace constants {
+    const Z_NO_COMPRESSION: number;
+    const Z_BEST_SPEED: number;
+    const Z_BEST_COMPRESSION: number;
+    const Z_DEFAULT_COMPRESSION: number;
+    const Z_FILTERED: number;
+    const Z_HUFFMAN_ONLY: number;
+    const Z_RLE: number;
+    const Z_FIXED: number;
+    const Z_DEFAULT_STRATEGY: number;
+    const Z_MIN_WINDOWBITS: number;
+    const Z_MAX_WINDOWBITS: number;
+    const Z_DEFAULT_WINDOWBITS: number;
+    const Z_MIN_MEMLEVEL: number;
+    const Z_MAX_MEMLEVEL: number;
+    const Z_DEFAULT_MEMLEVEL: number;
+    const Z_MIN_LEVEL: number;
+    const Z_MAX_LEVEL: number;
+    const Z_DEFAULT_LEVEL: number;
+  }
 }
 
 declare module 'zlib' {

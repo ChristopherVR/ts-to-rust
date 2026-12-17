@@ -512,8 +512,8 @@ pub mod __tsr_host_crypto {
         };
         if !WARNED[index].swap(true, ::core::sync::atomic::Ordering::Relaxed) {
             let known = EXPERIMENTAL[index];
-            super::__tsr_async::emit_warning(::std::format!(
-                "ExperimentalWarning: The {known} Web Crypto API algorithm is an experimental feature and might change at any time"
+            super::__tsr_async::emit_warning("ExperimentalWarning", ::std::format!(
+                "The {known} Web Crypto API algorithm is an experimental feature and might change at any time"
             ));
         }
         use ::sha3::Digest;

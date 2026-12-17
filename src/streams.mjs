@@ -20,7 +20,7 @@
 // other than new Uint8Arrays, sources of the standard library's types (`UnderlyingDefaultSource`,
 // which do not say which callbacks return promises), callbacks of object literals that use
 // `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
-// Maps and sync generators, transferring streams, `CompressionStream`, and a program that also
+// Maps and sync generators, transferring streams, `CompressionStream('brotli')`, and a program that also
 // reads fetch bodies as streams (`response.body` is the host's own stream).
 import { readFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
@@ -47,6 +47,7 @@ const NAMES = new Map([
   ['StreamPipeOptions', '__TsrPipeOptions'],
   ['ReadableWritablePair', '__TsrReadableWritablePair'],
   ['DecompressionStream', '__TsrDecompressionStream'],
+  ['CompressionStream', '__TsrCompressionStream'],
 ]);
 // Stream types the runtime does not have.
 const UNSUPPORTED = new Map([
@@ -57,7 +58,6 @@ const UNSUPPORTED = new Map([
   ['UnderlyingByteSource', 'the standard library\'s UnderlyingByteSource type does not say which callbacks return promises; write the byte source in the ReadableStream constructor call'],
   ['UnderlyingSink', 'the standard library\'s UnderlyingSink type does not say which callbacks return promises; give the sink its own type (a class or an object type) or write it in the WritableStream constructor call'],
   ['Transformer', 'the standard library\'s Transformer type does not say which callbacks return promises; give the transformer its own type (a class or an object type) or write it in the TransformStream constructor call'],
-  ['CompressionStream', 'CompressionStream is unsupported: Node.js compresses with its own zlib build, whose output no Rust crate reproduces (see the Compression section of docs/language/host-apis.md)'],
 ]);
 // The members the runtime provides, by the standard library interface.
 const MEMBERS = {
@@ -71,6 +71,7 @@ const MEMBERS = {
   TransformStream: ['readable', 'writable'],
   TransformStreamDefaultController: ['desiredSize', 'enqueue', 'error', 'terminate'],
   DecompressionStream: ['readable', 'writable'],
+  CompressionStream: ['readable', 'writable'],
 };
 // The callbacks of each kind of underlying object.
 const CALLBACKS = {
@@ -572,7 +573,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
         if (from && !(name === 'ReadableStream' && parent.name.text === 'from' && ts.isCallExpression(parent.parent))) {
           fail(parent, `${name}.${parent.name.text} is unsupported`);
         }
-        if (constructed && !['ReadableStream', 'WritableStream', 'TransformStream', 'DecompressionStream'].includes(name)) {
+        if (constructed && !['ReadableStream', 'WritableStream', 'TransformStream', 'DecompressionStream', 'CompressionStream'].includes(name)) {
           fail(parent, `new ${name}(...) is unsupported`);
         }
         if (!constructed && !from) replace(node, NAMES.get(name));
@@ -637,9 +638,9 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
         for (const arg of args) ts.forEachChild(arg, visit);
         return;
       }
-      if (name === 'DecompressionStream') {
+      if (name === 'DecompressionStream' || name === 'CompressionStream') {
         const [format] = args;
-        const message = 'DecompressionStream takes a format that is \'gzip\', \'deflate\' or \'deflate-raw\' (a literal, or a string of a union of them)';
+        const message = `${name} takes a format that is 'gzip', 'deflate' or 'deflate-raw' (a literal, or a string of a union of them)`;
         if (!format || ts.isSpreadElement(format) || args.length > 1) fail(format ?? node, message);
         replace(node.expression, NAMES.get(name));
         if (ts.isStringLiteralLike(format)) {
@@ -716,9 +717,9 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
           // A transform stream (not a `{ readable, writable }` literal): its two sides.
           const pair = call.arguments[0];
           if (owner === 'ReadableStream' && member === 'pipeThrough' && pair
-              && ['TransformStream', 'DecompressionStream'].includes(interfaceOf(checker.getTypeAtLocation(pair)))) {
+              && ['TransformStream', 'DecompressionStream', 'CompressionStream'].includes(interfaceOf(checker.getTypeAtLocation(pair)))) {
             replace(node.name, '_pipeThroughStream');
-            if (interfaceOf(checker.getTypeAtLocation(pair)) === 'DecompressionStream') insert(pair.end, '._transform');
+            if (interfaceOf(checker.getTypeAtLocation(pair)) !== 'TransformStream') insert(pair.end, '._transform');
           }
           if (owner === 'ReadableStream' && member === 'values' && call.arguments[0]) {
             const options = call.arguments[0];

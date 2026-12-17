@@ -2912,6 +2912,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "util.deprecationWarning",
+        ASYNC,
+        "deprecation_warning",
+        None,
+        [Bits, Bits, Text, Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
         "timerRef",
         ASYNC,
         "timer_ref",
@@ -3043,6 +3052,78 @@ const OPS: &[Op] = &[
         "brotli_callback_optional",
         Some("host_brotli_callback"),
         [Bytes, Value(zlib_optional_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.compress",
+        ZLIB,
+        "compress",
+        Some("host_zlib_deflate"),
+        [Bits, Bytes],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "zlib.compressCallback",
+        ZLIB,
+        "compress_callback",
+        Some("host_zlib_compress_callback"),
+        [Bits, Bytes, Value(zlib_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.compressCallbackOptional",
+        ZLIB,
+        "compress_callback_optional",
+        Some("host_zlib_compress_callback"),
+        [Bits, Bytes, Value(zlib_optional_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.deflaterOpen",
+        ZLIB,
+        "deflater_open",
+        Some("host_zlib_deflater"),
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.deflaterWrite",
+        ZLIB,
+        "deflater_write",
+        Some("host_zlib_deflater"),
+        [Number, Bytes],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.deflaterFinish",
+        ZLIB,
+        "deflater_finish",
+        Some("host_zlib_deflater"),
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.deflaterChunk",
+        ZLIB,
+        "deflater_chunk",
+        Some("host_zlib_deflater"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.deflaterClose",
+        ZLIB,
+        "deflater_close",
+        Some("host_zlib_deflater"),
+        [Number],
         Returns::Type(void),
         false
     ),
@@ -5756,6 +5837,10 @@ impl Emitter<'_> {
                     self.require_helpers(&["host_zlib_inflate", "host_zlib_callback"]);
                 }
                 "host_zlib_inflater" => self.require_helpers(&["host_zlib_inflate"]),
+                "host_zlib_compress_callback" => {
+                    self.require_helpers(&["host_zlib_deflate", "host_zlib_callback"]);
+                }
+                "host_zlib_deflater" => self.require_helpers(&["host_zlib_deflate"]),
                 "host_brotli_callback" => {
                     self.require_helpers(&["host_brotli", "host_zlib_callback"])
                 }
