@@ -332,9 +332,13 @@ export function mapped(): string {
 });
 
 test('Math mapper recognition keeps shadowed methods and other callback signatures separate', async t => {
+  // A shadowed Math is the program's object: its method is called, not Math.round.
+  await compareStrings(t, `
+class Ops { round(n: number): number { return n + 1; } }
+function f(Math: Ops): number[] { return [1.4, 2].map(Math.round); }
+export function shadowed(): string { return f(new Ops()).join(); }
+`, ['shadowed']);
   await rejects(t, [
-    ['shadowed Math', 'class Ops { round(n: number): number { return n + 1; } }\n'
-      + 'export function f(Math: Ops): number[] { return [1].map(Math.round); }', /a callback must be/u],
     ['a string element', '// @ts-expect-error Math.abs expects a number\n'
       + 'export function f(): number[] { return ["2"].map(Math.abs); }', /a callback must be/u],
   ]);
