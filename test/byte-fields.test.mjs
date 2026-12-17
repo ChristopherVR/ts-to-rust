@@ -152,9 +152,14 @@ export function trace(): string {
   await rejects(t, [
     ['a value that replaces the array', 'export function f(): void { const r = new Row(); r.cells[0] = r.reset(); }',
       /cannot replace the array/u],
-    ['a caught write', 'export function f(): void { const r = new Row(); try { r.cells[5] = 1; } catch {} }',
-      /array element write inside a try|an element write whose index may be past the end/u],
   ], source);
+  // A write past the end of a field gives it holes, as in Node.js, inside a try block too.
+  await compareStrings(t, source + `
+export function caught(): string {
+  const r = new Row();
+  try { r.cells[5] = 1; } catch {}
+  return JSON.stringify(r.cells) + ' ' + String(r.cells.length) + ' ' + String(3 in r.cells) + ' ' + String(5 in r.cells);
+}`, ['caught']);
 });
 
 test('kept bytes share writes through locals, windows, DataViews and borrowed parameters', async t => {

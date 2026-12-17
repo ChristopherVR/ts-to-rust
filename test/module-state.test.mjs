@@ -315,7 +315,7 @@ test('mutable module state fails closed where sharing or timing would differ', a
     ['iterating across a sort', 'const events = ["b", "a"];\nfunction reorder(): void { events.sort(); }\n'
       + 'export function f(): string { let s = ""; for (const e of events) { s += e; reorder(); } return s; }', /surrounding statement may change/u],
     ['an array write that might create holes in a caught block', 'const xs = [1];\n'
-      + 'export function f(i: number): void { try { xs[i] = 2; } catch {} }', /array element write inside a try|an element write whose index may be past the end/u],
+      + 'export function f(i: number): void { try { xs[i] = 2; } catch {} }', /array element write inside a try|an element write whose index may be past the end|needs an element write whose index is an integer from 0/u],
     ['iterating across a postfix update', 'const xs = [1, 2];\nfunction g(): void { xs[1]!++; }\n'
       + 'export function f(): number { let n = 0; for (const x of xs) { n += x; g(); } return n; }', /surrounding statement may change/u],
     ['iterating across a compound update', 'const xs = [1, 2];\nfunction g(): void { xs[1]! **= 2; }\n'
