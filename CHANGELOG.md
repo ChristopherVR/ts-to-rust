@@ -3,6 +3,22 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.111
+
+- Format, regenerate the examples and the front-end bundle (2a3f07f)
+- Merge branch 'worktree-agent-a98dc4d2ffb8b61f6' into integrate-unsupported (cf116a7)
+- Merge branch 'worktree-agent-a3d67ae915c0aea2e' into integrate-unsupported (b5e7946)
+- Merge branch 'worktree-agent-a76bff7ce2c256f5a' into integrate-unsupported (a40435b)
+- Merge branch 'worktree-agent-a6c0529bb9b8a669f' into integrate-unsupported (a1853b8)
+- Type caught values by what can reach each catch clause and handler (35e3cf1)
+- Pass arrays with holes to and from functions, and sort them as values (3343cab)
+- Test combinators over thenables, build crate-using modules in the string harness, document (52c800f)
+- Compile valid TypeScript that Clippy rejected or conversion broke on (f699921)
+- Hold a namespace in a union with numbers, strings and booleans (025fb38)
+- Match Node.js for run-time compression formats, SHA3 hashes and .map(String) over unions (43cf2c3)
+
+Built from main commit 2a3f07f34412c0997f68c8cc92744623a8425258.
+
 ## Unreleased
 
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
