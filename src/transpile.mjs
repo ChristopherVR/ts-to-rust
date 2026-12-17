@@ -665,7 +665,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     isShared: type => sharedCollections.has(type), coerce: (value, target, node) => coerce(value, target, node),
     owned: (value, node) => owned(value, node), expression: (node, locals) => expression(node, locals),
     reassigned: name => reassigned(name), bindLocal: (node, value, locals) => bindLocal(node, value, locals),
-    mapReadsLive: call => mapReadsLive(call) });
+    mapReadsLive: call => mapReadsLive(call), entrySource: () => source, sourceFiles: () => [...modules.keys()] });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
     importGroupReads, staticModules, asyncStatements, valueImports } = discoverModules(source,
@@ -3802,6 +3802,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         defaults.push(false);
         return 'f64';
       }
+      // A parameter given an array that may have holes (src/holes.mjs).
+      const holey = holes.parameterType(parameter);
+      if (holey) {
+        defaults.push(false);
+        return holey;
+      }
       const allowed = [K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword, K.ReadonlyKeyword];
       if (parameter.modifiers?.length && !(propertyModifiers && parameter.modifiers.every(modifier => allowed.includes(modifier.kind)))
           || parameter.dotDotDotToken && (index !== implementation.parameters.length - 1 || parameter.questionToken)
@@ -3835,8 +3841,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const returned = signature && checker.getReturnTypeOfSignature(signature);
     // A function that never returns (`never`: it always throws or loops forever) has an
     // uninhabited result, `Infallible`.
-    let result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : returned.flags & ts.TypeFlags.Never ? 'never'
-      : ownedType(returned));
+    let result = holes.resultType(implementation) ?? (returned && (returned.flags & ts.TypeFlags.Void ? 'void'
+      : returned.flags & ts.TypeFlags.Never ? 'never' : ownedType(returned)));
     if (!result || nullishOf(result) && hasFn(result)) result = promises.getterResult(implementation, returned) ?? result;
     if (fnOf(definedOf(result) ?? result) && (ts.isGetAccessorDeclaration(implementation) || returnsOwnedFunction(implementation))) {
       // A function returning a closure that captures its locals (or a stored function value):
@@ -7774,6 +7780,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           yes: yes.type === 'error' ? yes.ir : undef, no: no.type === 'error' ? no.ir : undef } };
       }
       let type = valueType(checker.getTypeAtLocation(node));
+      // An array that may have holes in one arm (src/holes.mjs): both arms hold holes.
+      const holey = [yes.type, no.type].find(arm => definedOf(elementOf(arm)) && [yes.type, no.type].includes(arrayOf(definedOf(elementOf(arm)))));
+      if (holey && holes.holeyValue(node)) type = holey;
       if (!type) {
         // `t ? 'one' : []` is typed `"one" | never[]`; the contextual type names the array.
         const contextual = checker.getContextualType(node);
@@ -10622,7 +10631,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // (the sorted array moves out of it).
       const moved = !statement && local && elementOf(local.type) && !local.parameter && !local.loopBorrow && !local.cell
         && lastUse(receiver, node);
-      if (!moved && (!statement || !local || !elementOf(local.type))) {
+      if (!moved && (!statement || !local || !elementOf(local.type)) && !local?.holes) {
         failShared(node, shareableKind(local?.type ?? valueType(receiverType)), `${target.name.text} changes the array in place and returns it (JavaScript would share it); use a copy such as [...items].${target.name.text}(), or change a local array as a statement`);
       }
       if (local.parameter || local.loopBorrow) failShared(receiver, shareableKind(local.type), 'only a local array the function owns can be sorted in place');
@@ -10636,13 +10645,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         })(arg);
       }
       if (local.holes) {
-        if (reverse) fail(node, 'reverse of an array that may have holes is unsupported');
+        // (src/holes.mjs lets a value be read only at once: `a.sort().join()`.)
+        if (reverse) return statement ? { type: 'void', statements: holes.reverse(local, true) } : { type: local.type, ir: holes.reverse(local, false) };
         const element = definedOf(elementOf(local.type));
         if (!node.arguments.length && !['text', 'f64', 'bool'].includes(element)) {
           fail(node, 'sort without a comparator compares strings; supported for string, number and boolean arrays');
         }
         const compare = node.arguments.length
           ? type => lowerCallback(node.arguments[0], locals, { element: type, result: 'f64', owner: 'sort' }) : undefined;
+        if (!statement) return { type: local.type, ir: holes.sortValue(local, compare, node) };
         return { type: 'void', statements: holes.sort(local, compare, node) };
       }
       input = { type: local.type, ir: { kind: moved ? 'move' : 'variable', name: local.name } };
@@ -12598,13 +12609,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `includes` compares with SameValueZero (NaN is found), `indexOf` and `lastIndexOf` with
       // `===`. The array is read after the argument is evaluated, as in JavaScript.
       const input = expression(target.expression, locals);
-      if (holes.holeyInput(target.expression, locals)) {
+      // `a.sort().indexOf(x)` of an array that may have holes: the sorted copy, made first.
+      const receiver = stripParens(target.expression);
+      const sorted = ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression)
+        && ['sort', 'reverse'].includes(receiver.expression.name.text) && holes.holeyInput(receiver.expression.expression, locals);
+      if (holes.holeyInput(target.expression, locals) || sorted) {
         const element = definedOf(elementOf(input.type));
+        const held = sorted ? { type: input.type, ir: { kind: 'variable', name: '__tsr_sorted' + chainCount++ } } : input;
         const needle = expression(node.arguments[0], locals);
         if (needle.type !== element) fail(node.arguments[0], `${name} needs a ${element} argument`);
-        const found = holes.search(name, input, needle, searchStart());
+        const found = holes.search(name, held, needle, searchStart());
         if (found === 'unsupported') fail(node, name + ' of an array that may have holes searches numbers, strings or booleans');
-        return found;
+        return sorted ? { type: found.type, ir: { kind: 'bind', name: held.ir.name, value: input.ir, then: found.ir } } : found;
       }
       const element = elementOf(input.type);
       if (!collectionKeys.has(element) && element !== 'bigint') fail(node, name + ' searches arrays of numbers, strings, booleans, bigints or symbols');
@@ -25533,7 +25549,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const changes = mutatedParams.get(implementation)?.has(index)
         && isCollection(fn.params[index]);
-      const binding = bindLocal(param.name, { type: fn.params[index], parameter: true, changes }, locals);
+      const holey = holes.parameterHoles(param);
+      const binding = bindLocal(param.name, { type: fn.params[index], parameter: true, changes, ...(holey ? { holes: holey } : {}) }, locals);
       if (changes) changingParams.add(checker.getSymbolAtLocation(param.name));
       return changes ? { name: binding.name, type: binding.type, mutable: true } : { name: binding.name, type: binding.type };
     });
