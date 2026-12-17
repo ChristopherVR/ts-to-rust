@@ -991,6 +991,9 @@ pub(crate) struct Record {
 pub(crate) struct InspectClass {
     pub class: String,
     pub label: String,
+    /// Its `[Symbol.toStringTag]` (a getter returning a constant string).
+    #[serde(default)]
+    pub tag: Option<String>,
     pub fields: Vec<InspectField>,
 }
 
@@ -1000,6 +1003,9 @@ pub(crate) struct InspectClass {
 pub(crate) struct InspectField {
     pub key: String,
     pub field: String,
+    /// An optional field whose empty value is `null` (not `undefined`).
+    #[serde(default)]
+    pub null: bool,
 }
 
 #[derive(Debug, Deserialize)]
