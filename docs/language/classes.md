@@ -55,7 +55,7 @@ A static initialization block on a module-level class runs while the modules loa
 
 ## Construction
 
-Constructors build the fields of the whole chain as locals (base constructor bodies run inline, as `super(...)` does) and create the object at the end, or before the first statement of the class's own constructor that uses `this` other than to read and assign fields; that needs every field assigned first.
+Constructors build the fields of the whole chain as locals (base constructor bodies run inline, as `super(...)` does) and create the object at the end, or before the first statement of the class's own constructor that uses `this` other than to read and assign fields; that needs every field assigned first. An arrow function in a statement that uses `this` counts as such a use (`p.then(v => { this.x = v; })` may run after the constructor returns, so it writes the object), unless it is passed straight to an array method that calls it at once (`items.forEach(i => { this.total += i; })`) or to `forEach` of a `Map` or `Set`.
 
 A constructor whose `this` escapes before every field is assigned (xmldom's `Document` stores `this.ownerDocument = this` first) creates the object at that point with placeholder values (`0`, `false`, `''`, empty arrays) in the fields still unassigned. That is exact only when no one can see a placeholder, so the compiler proves it: until each such field is assigned, `this` may only be stored into one of its own fields, read through fields already assigned, or have fields assigned. Calls taking `this`, closures over it, reads of unassigned fields and reads of the object back through the field holding it fail at conversion.
 

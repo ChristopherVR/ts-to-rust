@@ -33,7 +33,7 @@ The catch binding (`unknown` or `any`) supports:
 - `Array.isArray(e)` and `JSON.stringify(e)` for data
 - the same reads of a thrown [class instance](#class-instances-and-functions), without narrowing first
 - `String(e)`, template and `+` conversion (`Error.prototype.toString`);
-- assertions to `Error` such as `(e as Error).message`;
+- assertions to `Error` such as `(e as Error).message` (see below for programs that throw primitives);
 - `typeof e`, strict equality with a primitive, [loose equality](dynamic-values.md#narrowing) with a dynamic value, string, number, boolean, `null` or `undefined`, and operations on strings, numbers, booleans, bigints or symbols after a `typeof` check;
 - `e instanceof Error` (false for a primitive), `Error.isError(e)`, `e instanceof TypeError` and the other built-in error constructors;
 - `e instanceof C` for classes extending `Error`, narrowing `e` to the thrown object, so its fields and methods can be used;
@@ -41,6 +41,8 @@ The catch binding (`unknown` or `any`) supports:
 - `throw e`, which rethrows the same error.
 
 Check `e instanceof Error` before reading its fields if the code can throw a primitive. Name and message are read from the thrown object, so changes after the throw are seen.
+
+`(e as Error).message` and `(e as Error).name`, and `err.message` and `err.name` of a rejection handler's parameter declared `Error` (`.catch((err: Error) => ...)`), claim a string, but in JavaScript they are `undefined` when the caught value is a primitive (`throw 'x'`, `Promise.reject(42)`), and the object's own property when it is thrown data (`throw { message: 'm' }`). In a program that throws or rejects with a primitive or data anywhere, these reads give exactly that: they work in `String(...)`, a template, `+` or `+=` on a string, `===` and `!==` with a value other than `undefined` or `null`, and where the value is kept as `unknown`. Using the read as a string (calling a method on it, storing it in a `string`, returning it as one, comparing it with `undefined`) fails at conversion, because a `string` cannot hold `undefined`; narrow the value with `instanceof Error` first. A program whose every reason is an `Error` reads the message as a string, as before.
 
 ```ts
 function describe(n: number): string {

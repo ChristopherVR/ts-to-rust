@@ -12,6 +12,7 @@ For a union like `number | string | Uint8Array | null | undefined`, both `typeof
 - Prefix and postfix increments and decrements of mutable number locals can supply values to expressions. The prefix form yields the new value and the postfix form yields the old one.
 - Compound assignments on number and bigint locals and `+=` on string locals produce the stored value. In `const next = x += f()`, the addition uses the value of `x` from before `f()` ran, even if the call changes `x`.
 - A `for` initializer declares locals or assigns existing ones, and its update is a comma list of such standalone updates; `continue` still runs the update, as in JavaScript.
+- The comma operator as a value (`const x = (log('a'), f())`, `while ((n++, n < 3))`, `k => (note(k), k * 2)`) runs each operand in order and gives the last one's value.
 - Generated loops use labels only when the body needs them, so they build with warnings denied.
 - Chained assignments `a = b = v` (`v` evaluated once) and `const x = (o.f = v)`.
 - `let x: T;` without an initializer declares a number, boolean, string or record local that TypeScript proves is assigned before it is read (a Rust `let mut x: T;`); when `T` admits `undefined` it starts as `undefined`, also an optional array or tuple (`let last: [number, number] | undefined;`). Other collections and function values still need an initializer.
