@@ -621,3 +621,162 @@ test('writes that may land past the end of arrays that cannot hold holes fail at
       /needs an element write whose index is an integer from 0/u],
   ]);
 });
+
+// Writes counted from the end of an array known not to be empty, remainders by its length, and
+// length decrements of an array known long enough keep it dense.
+const FROM_END = `
+function lastAfterPush(): string {
+  const a: number[] = [];
+  a.push(1);
+  a[a.length - 1] = 5;
+  a.push(2, 3);
+  a[a.length - 3] = 7;
+  return a.join();
+}
+function lastGuarded(a: number[]): string {
+  if (a.length > 0) a[a.length - 1] = 5;
+  if (a.length) a[a.length - 1]! += 1;
+  if (a.length >= 2) a[a.length - 2] = 9;
+  return a.join();
+}
+function lastAfterExit(a: number[]): string {
+  if (a.length === 0) return 'empty';
+  a[a.length - 1] = 5;
+  return a.join();
+}
+function mirrored(a: number[]): string {
+  for (let i = 0; i < a.length; i++) a[a.length - 1 - i] = i * 10;
+  return a.join();
+}
+function ring(): string {
+  const buf = [0, 0, 0];
+  for (let i = 0; i < 10; i++) buf[i % buf.length] = i;
+  const next = [0, 0, 0, 0];
+  let head = 0;
+  for (let i = 0; i < 10; i++) {
+    next[(head + 1) % next.length] = i;
+    head = (head + 1) % next.length;
+  }
+  return buf.join() + ' ' + next.join() + ' ' + head;
+}
+class Ring {
+  #buf: number[];
+  #head = 0;
+  constructor(n: number) { this.#buf = new Array<number>(n).fill(0); }
+  push(x: number): void {
+    if (this.#buf.length === 0) return;
+    this.#buf[this.#head % this.#buf.length] = x;
+    this.#head++;
+  }
+  all(): string { return this.#buf.join(); }
+}
+class Queue {
+  private items: number[];
+  private head = 0;
+  private count = 0;
+  constructor(n: number) { this.items = new Array<number>(n).fill(0); }
+  add(x: number): void {
+    if (this.items.length > 0) {
+      this.items[(this.head + this.count) % this.items.length] = x;
+      this.count++;
+    }
+  }
+  all(): string { return this.items.join(); }
+}
+function rings(): string {
+  const r = new Ring(3);
+  for (let i = 0; i < 7; i++) r.push(i);
+  const empty = new Ring(0);
+  empty.push(1);
+  const q = new Queue(4);
+  for (let i = 0; i < 6; i++) q.add(i * 2);
+  return r.all() + '|' + empty.all() + '|' + q.all();
+}
+class Stack {
+  xs = [1, 2, 3];
+  drop(): void { if (this.xs.length > 0) this.xs.length--; }
+  cut(): void { if (this.xs.length >= 2) this.xs.length -= 2; }
+  top(v: number): void { if (this.xs.length !== 0) this.xs[this.xs.length - 1] = v; }
+}
+function lengths(a: number[]): string {
+  const s = new Stack();
+  s.drop();
+  s.top(8);
+  const one = s.xs.join();
+  s.cut();
+  s.drop();
+  s.top(4);
+  if (a.length > 0) a.length = a.length - 1;
+  return one + '/' + s.xs.join() + '/' + a.join();
+}
+function truncated(a: number[], n: number): string {
+  if (Number.isInteger(n) && n >= 0 && n < a.length) a.length = n;
+  return a.join();
+}
+// Every call passes an integer from 0, so the test against the length suffices.
+function set(xs: number[], i: number): void { if (i < xs.length) xs[i] = 1; }
+function params(): string {
+  const a = [0, 0, 0];
+  set(a, 1);
+  set(a, 5);
+  set(a, 3);
+  for (let k = 0; k < 2; k++) set(a, k * 2);
+  return a.join();
+}
+function nullish(): string {
+  const a: (number | undefined)[] = [1, undefined];
+  if (a.length > 0) a[a.length - 1] ??= 3;
+  return a.join();
+}
+function grid(): string {
+  const g = [[0, 0], [0, 0, 0]];
+  for (let y = 0; y < g.length; y++) for (let x = 0; x < g[y]!.length; x++) g[y]![x] = x + y * 10;
+  return g.map(row => row.join()).join('|');
+}
+function ensure(a: number[], i: number): string {
+  if (!Number.isInteger(i) || i < 0) return '';
+  while (a.length <= i) a.push(0);
+  a[i] = 1;
+  return a.join();
+}
+export function fromEnd(): string {
+  return [lastAfterPush(), lastGuarded([1, 2, 3]), lastGuarded([4]), lastGuarded([]), lastAfterExit([]), lastAfterExit([1, 2]),
+    mirrored([1, 2, 3, 4]), ring(), rings(), lengths([1, 2]), lengths([]), truncated([1, 2, 3], 1), truncated([1], 4), params(),
+    nullish(), grid(), ensure([1], 3), ensure([1, 2], 0)].join(' ; ');
+}
+`;
+
+test('writes from the end, remainders by the length and length decrements shown in bounds keep arrays dense', async t => {
+  await compareStrings(t, FROM_END, ['fromEnd']);
+});
+
+// A literal index counted from the pushes before it, where the test around the write pops:
+// the local takes holes.
+test('a pop in the test around a write undoes the length counted before it', async t => {
+  await compareStrings(t, `export function poppedInTest(): string {
+  const a: number[] = [5];
+  a.push(1);
+  if (a.pop()! > 0 && a.pop()! > 0) a[1] = 2;
+  return JSON.stringify(a) + ' ' + a.length;
+}`, ['poppedInTest']);
+});
+
+test('writes from the end, remainders and decrements not shown in bounds fail at conversion', async t => {
+  const message = /an element write whose index may be past the end of the array is unsupported/u;
+  const length = /a length change that may grow the array or set an invalid length is unsupported/u;
+  await rejects(t, [
+    ['from the end of an array that may be too short', 'export function g(a: number[]): string { if (a.length >= 1) a[a.length - 2] = 5; return a.join(); }', message],
+    ['from the end of an array that may be empty', 'export function g(a: number[]): string { a[a.length - 1] = 5; return a.join(); }', message],
+    ['from the end after a pop', 'export function g(a: number[]): string { if (a.length > 0) { a.pop(); a[a.length - 1] = 5; } return a.join(); }', message],
+    ['a remainder by the length of an array that may be empty', 'export function g(buf: number[]): string { for (let i = 0; i < 10; i++) buf[i % buf.length] = i; return buf.join(); }', message],
+    ['a remainder of a value that may be negative', 'export function g(buf: number[], i: number): string { if (buf.length > 0 && Number.isInteger(i)) buf[i % buf.length] = 1; return buf.join(); }', message],
+    ['a decrement of an array that may be empty', 'export function g(a: number[]): string { a.length--; return a.join(); }', length],
+    ['a subtraction larger than the length shown', 'export function g(a: number[]): string { if (a.length > 0) a.length -= 2; return a.join(); }', length],
+    ['a fraction a caller passes', 'function set(xs: number[], i: number): void { if (i < xs.length) xs[i] = 1; }\nexport function g(): string { const a = [1, 2, 3]; set(a, 1.5); return a.join(); }',
+      /needs an element write whose index is an integer from 0/u],
+    ['an index an exported function takes', 'export function set(xs: number[], i: number): void { if (i < xs.length) xs[i] = 1; }', message],
+    ['a value that may be NaN past an early exit', 'export function g(a: number[], o: { length: number }): string { const i = o.length; if (i >= a.length || i < 0) return \'\'; a[i] = 1; return a.join(); }', message],
+    ['a row of a grid the loop reorders', 'export function g(grid: number[][]): string { for (let y = 0; y < grid.length; y++) for (let x = 0; x < grid[y]!.length; x++) { grid.reverse(); grid[y]![x] = 1; } return String(grid.length); }', message],
+    ['a row replaced after the test', 'export function g(grid: number[][], y: number): string { if (Number.isInteger(y) && y >= 0 && y < grid.length && grid[y]!.length > 0) { grid[y] = []; grid[y]![grid[y]!.length - 1] = 1; } return String(grid.length); }', message],
+  ]);
+});

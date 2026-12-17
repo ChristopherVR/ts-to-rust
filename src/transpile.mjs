@@ -6424,6 +6424,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isPropertyAccessExpression(parent) && parent.expression === at) {
       if (parent.name.text === 'length' && ts.isBinaryExpression(parent.parent)
           && ts.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent) return false;
+      if (parent.name.text === 'length' && (ts.isPrefixUnaryExpression(parent.parent) || ts.isPostfixUnaryExpression(parent.parent))
+          && (parent.parent.operator === K.PlusPlusToken || parent.parent.operator === K.MinusMinusToken)) return false;
       if (sharedCollections.has('typed<view>') && ts.isCallExpression(parent.parent)
           && typeAt(at).symbol?.name === 'DataView') return false;
       return !CHANGING_METHODS.has(parent.name.text);
@@ -20104,6 +20106,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (kind && numericTyped(kind)) {
       failShared(bare, kind, 'writing an element of a typed array read from another value changes the one it holds; JavaScript shares it');
     }
+    // `grid[y][x] = v`: the row is the one the outer array holds.
+    if (kind && elementOf(kind) && ts.isElementAccessExpression(bare)) {
+      failShared(bare, kind, 'writing an element of an array read from another array changes the one it holds; JavaScript shares it');
+    }
   }
 
   // Whether `node` is the value a `return` gives (through parentheses, assertions and the
@@ -25165,6 +25171,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const info = sharedCollections.size ? handleAt(receiver, locals) : undefined;
         if (info && elementOf(info.sharedCollection)) {
           const value = coerce(expression(update.right, locals), 'f64', update.right);
+          return [{ kind: 'expr', value: { kind: 'mutate', target: handle(receiver), op: 'setlength', args: [value] } }];
+        }
+        const kind = !info && shareableKind(safeValueType(typeAt(receiver)));
+        if (kind && elementOf(kind)) failShared(receiver, kind, 'setting array length is supported on shared arrays');
+      }
+    }
+    // `list.length--` and `list.length -= k` as statements (src/array-bounds.mjs shows they
+    // keep a valid length): `list.length = list.length - k`, the length read before `k`.
+    const decrement = (ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update)) && update.operator === K.MinusMinusToken;
+    if (decrement || ts.isBinaryExpression(update) && update.operatorToken.kind === K.MinusEqualsToken) {
+      const left = stripParens(decrement ? update.operand : update.left);
+      if (ts.isPropertyAccessExpression(left) && !q(left) && left.name.text === 'length' && !arrayClassAt(stripParens(left.expression))) {
+        const receiver = stripParens(left.expression);
+        const info = sharedCollections.size ? handleAt(receiver, locals) : undefined;
+        // (The receiver, a name or a property of one, is read twice.)
+        const plain = node => ts.isIdentifier(node) || node.kind === K.ThisKeyword
+          || ts.isPropertyAccessExpression(node) && !q(node) && plain(stripParens(node.expression));
+        if (info && elementOf(info.sharedCollection) && plain(receiver)) {
+          const current = { kind: 'arraylength', input: { kind: 'load', target: handle(receiver) } };
+          const by = decrement ? { kind: 'literal', type: 'f64', value: '1' } : coerce(expression(update.right, locals), 'f64', update.right);
+          const value = { kind: 'binary', op: '-', left: current, right: by };
           return [{ kind: 'expr', value: { kind: 'mutate', target: handle(receiver), op: 'setlength', args: [value] } }];
         }
         const kind = !info && shareableKind(safeValueType(typeAt(receiver)));

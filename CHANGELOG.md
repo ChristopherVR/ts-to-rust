@@ -12,6 +12,16 @@ release workflow uses it as the GitHub release notes.
   `JSON.stringify` writes a namespace held in an array, a record or a union, also with a key
   list or indentation.
 - Overloads may return a member of the union their implementation returns (`function parse(x: string): number; function parse(x: number): string;` over `number | string`), a smaller union of its members, or the type without `undefined`: calls they type narrow the result, as `as` does. A conditional expression as a statement (`ready ? start() : queue.push(job);`) runs as `if`/`else`, and a destructuring assignment of an existing array in a conditional place compiles when its value is not read (`flag && ([a, b] = xs);`). Static fields and `this`-free static methods of a class extending Promise can be read and called through a class extending it. Printing an `Error` and `Atomics.waitAsync` still fail at conversion, now with messages that say why (the stack trace holds the file's path and Node.js's own line numbers; a wait's timeout order depends on Node.js's start-up time).
+- More array writes are shown to stay inside their array, so they compile instead of failing at
+  conversion: `a[a.length - 1] = x` and `a[a.length - k]` where the array is known to have `k`
+  elements (after `push`, inside `if (a.length > 0)` or a loop over it, past
+  `if (a.length === 0) return;`), `a[a.length - 1 - i]`, ring buffers (`buf[i % buf.length]`
+  inside `if (buf.length > 0)`, with `#private` or `private` counter fields), `a.length--`,
+  `a.length -= k` and `a.length = n` of fields and parameters known long enough, indexes a
+  function's callers always pass as integers from 0, `while (a.length <= i) a.push(0)` before
+  `a[i] = x`, and `grid[y][x] = v` tested against `grid[y].length`. A literal index counted from
+  earlier `push` statements no longer ignores a `pop` in the test around the write (it panicked),
+  and an early exit such as `if (i >= a.length) return;` no longer lets a NaN index through.
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).
