@@ -334,7 +334,9 @@ function isCommonJsEntry(source, options) {
   return options.module === ts.ModuleKind.CommonJS;
 }
 
-export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], target = 'node' } = {}) {
+// `onChecked(program, errors)`, if given, is called once TypeScript has checked the program as
+// written, before any rewriting or lowering (the playground times the stages with it).
+export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], target = 'node', onChecked } = {}) {
   if (target !== 'node' && target !== 'browser') throw new Error(`--target ${target}: the target is node or browser`);
   checkInteropPackages(interopPackages);
   const both = interopPackages.find(name => compilePackages.includes(name));
@@ -413,6 +415,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     source = program.getSourceFile(input);
     diagnostics = errorsOf(program);
   }
+  onChecked?.(program, diagnostics.length);
   if (diagnostics.length) {
     const note = diagnostic => dom && diagnostic.file && lowered.consumers.has(resolve(diagnostic.file.fileName))
       ? ` (lib.dom's node types name the ${XMLDOM} classes compiled from source, whose members the program must use as they are typed)` : '';

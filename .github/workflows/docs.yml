@@ -5,6 +5,18 @@ on:
     paths:
       - 'docs/**'
       - '.github/workflows/docs.yml'
+      # The playground runs the compiler: the front end, the emitter and the examples it offers.
+      - 'src/**'
+      - 'native/src/**'
+      - 'native/wasm/**'
+      - 'scripts/build-playground.mjs'
+      - 'scripts/bundle-frontend.mjs'
+      - 'scripts/playground/**'
+      - 'examples/*/ts/**'
+      - 'examples/*/tsconfig.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'package-lock.json'
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,7 +26,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: docs
@@ -26,8 +38,18 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22
+          node-version: 24.14.1
           package-manager-cache: false
+      # The playground (docs/playground.md): the emitter built for WebAssembly and the front end
+      # bundled for the browser, written to docs/public/playground/ (scripts/build-playground.mjs).
+      - run: rustup show active-toolchain
+        working-directory: .
+      - run: rustup target add wasm32-unknown-unknown
+        working-directory: .
+      - run: npm ci --ignore-scripts
+        working-directory: .
+      - run: node scripts/build-playground.mjs
+        working-directory: .
       - run: npm ci --ignore-scripts
       - run: npm run docs:build
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5

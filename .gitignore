@@ -2,3 +2,6 @@ node_modules/
 /target/
 /docs/.vitepress/dist/
 /docs/.vitepress/cache/
+# Built by scripts/build-playground.mjs (the docs workflow builds them).
+/docs/public/playground/
+/docs/.vitepress/theme/playground/build.json

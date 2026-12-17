@@ -50,11 +50,20 @@ export function convert({ input, output, project, emitter, allowPackages, compil
   if (virtualClock) ir.virtualclock = true;
   const rust = emitNative(ir, emitter);
   const target = resolve(output);
-  // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it:
-  // the `// Cargo dependency:` lines after its first line.
+  // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it.
   const dependencies = target.replace(/\.rs$/u, '.deps.toml');
-  // A line naming a target (`// Cargo dependency (wasm32): ...`, `(not wasm32)`) is a
-  // dependency of those targets only.
+  const manifest = cargoDependencies(rust, basename(target));
+  if (manifest) writeAtomically(dependencies, manifest);
+  else if (existsSync(dependencies)) unlinkSync(dependencies);
+  writeAtomically(target, rust);
+  return rust;
+}
+
+// The `.deps.toml` of a generated module named `name`: the Cargo dependencies its
+// `// Cargo dependency:` lines (after its first line) name, or undefined when it has none. A
+// line naming a target (`// Cargo dependency (wasm32): ...`, `(not wasm32)`) is a dependency
+// of those targets only.
+export function cargoDependencies(rust, name) {
   const header = [];
   const wasm = [];
   const native = [];
@@ -63,15 +72,10 @@ export function convert({ input, output, project, emitter, allowPackages, compil
     if (!match) break;
     (match[1] === 'wasm32' ? wasm : match[1] ? native : header).push(match[2]);
   }
-  if (header.length || wasm.length || native.length) {
-    const sections = [];
-    if (header.length) sections.push(`[dependencies]\n${header.join('\n')}\n`);
-    if (native.length) sections.push(`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]\n${native.join('\n')}\n`);
-    if (wasm.length) sections.push(`[target.'cfg(target_arch = "wasm32")'.dependencies]\n${wasm.join('\n')}\n`);
-    writeAtomically(dependencies, `# Cargo dependencies of ${basename(target)}.\n${sections.join('\n')}`);
-  } else if (existsSync(dependencies)) {
-    unlinkSync(dependencies);
-  }
-  writeAtomically(target, rust);
-  return rust;
+  if (!header.length && !wasm.length && !native.length) return undefined;
+  const sections = [];
+  if (header.length) sections.push(`[dependencies]\n${header.join('\n')}\n`);
+  if (native.length) sections.push(`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]\n${native.join('\n')}\n`);
+  if (wasm.length) sections.push(`[target.'cfg(target_arch = "wasm32")'.dependencies]\n${wasm.join('\n')}\n`);
+  return `# Cargo dependencies of ${name}.\n${sections.join('\n')}`;
 }

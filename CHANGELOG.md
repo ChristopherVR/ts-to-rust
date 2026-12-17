@@ -70,6 +70,19 @@ release workflow uses it as the GitHub release notes.
   entry updates give values in the same places (`String(row[k]!++)`). Module-level `var`, `let`
   patterns and top-level destructuring statements become module state, and a function's `var`
   that closures read only after an assignment no longer needs an initializer.
+- The documentation site has a [playground](https://christophervr.github.io/ts-to-rust/playground):
+  it converts a snippet, several files with relative imports, or an uploaded folder (with its
+  `tsconfig.json`) in the browser, with the real front end bundled for a Web Worker and the
+  native emitter built for WebAssembly (`native/wasm/`, built by
+  `scripts/build-playground.mjs`). It shows each stage: the files TypeScript checked, the IR, the
+  Rust with its embedded runtimes folded, the `.deps.toml`, the time each stage took, and a
+  rejected program's diagnostic at its position in the editor. Share links carry the files in
+  the URL's hash. npm packages, compile-time evaluation of module data and
+  `import.meta.resolve` fail closed there with the reason. How it works and the playground
+  page explain the pipeline with a diagram.
+- The Tree-sitter project graph (`ts-to-rust-graph`) and its dependencies are behind the
+  `graph` Cargo feature, on by default; the emitter library builds without it.
+
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

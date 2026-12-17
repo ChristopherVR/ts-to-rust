@@ -46,12 +46,20 @@ path = "native/src/main.rs"
 [[bin]]
 name = "ts-to-rust-graph"
 path = "native/src/project_graph_main.rs"
+required-features = ["graph"]
+
+# `graph`: the Tree-sitter project graph (`ts-to-rust-graph`), whose C parser does not build for
+# wasm32-unknown-unknown. The emitter library needs none of it (see native/wasm/, the emitter
+# built for the documentation site's playground).
+[features]
+default = ["graph"]
+graph = ["dep:globset", "dep:jsonc-parser", "dep:tree-sitter", "dep:tree-sitter-typescript"]
 
 [dependencies]
-globset = { version = "=0.4.22", default-features = false }
-jsonc-parser = { version = "=0.34.2", features = ["serde"] }
-tree-sitter = "=0.25.10"
-tree-sitter-typescript = "=0.23.2"
+globset = { version = "=0.4.22", default-features = false, optional = true }
+jsonc-parser = { version = "=0.34.2", features = ["serde"], optional = true }
+tree-sitter = { version = "=0.25.10", optional = true }
+tree-sitter-typescript = { version = "=0.23.2", optional = true }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 
@@ -65,3 +73,4 @@ path = "native/tests/backend.rs"
 [[test]]
 name = "project_graph"
 path = "native/tests/project_graph.rs"
+required-features = ["graph"]
