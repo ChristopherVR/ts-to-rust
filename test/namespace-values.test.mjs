@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
@@ -612,6 +612,171 @@ export function main(): string {
 `,
 }, ['main']));
 
+// A namespace that may be both null and undefined converts to "undefined", "null" or throws.
+test('converting a namespace that may be null or undefined', t => compareModules(t, {
+  'lib.ts': "export const label: string = 'lib';\n",
+  'entry.ts': `import * as lib from './lib.js';
+type NS = typeof lib;
+function pick(n: number): NS | number | null | undefined { if (n === 0) return lib; if (n === 1) return 2; if (n === 2) return null; return undefined; }
+function only(n: number): NS | null | undefined { if (n === 0) return lib; if (n === 2) return null; return undefined; }
+function attempt(f: () => string): string {
+  try { return f(); } catch (e) { return e instanceof TypeError ? '[' + e.name + ': ' + e.message + ']' : '[other]'; }
+}
+export function main(): string {
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    const u = pick(i);
+    const o = only(i);
+    out += attempt(() => 'u' + u) + attempt(() => String(Number(u))) + attempt(() => \`\${u}\`);
+    out += attempt(() => 'o' + o) + attempt(() => String(Number(o))) + attempt(() => \`\${o}|\`);
+  }
+  return out;
+}
+`,
+}, ['main']));
+
+// Each namespace in a value is written by a generated function from its module's number; with
+// a key list or indentation the compact text is read back and written again.
+test('JSON.stringify of values holding namespaces', t => compareModules(t, {
+  'lib.ts': "export const label: string = 'lib';\nexport let count = 0;\nexport function bump(): void { count++; }\n",
+  'other.ts': `export const label: string = 'other';
+export let count = 5;
+export const list: number[] = [1, 2];
+export let maybe: string | undefined;
+export function setMaybe(): void { maybe = 'm'; }
+export * as inner from './lib.js';
+`,
+  'entry.ts': `import * as lib from './lib.js';
+import * as other from './other.js';
+type NS = typeof lib | typeof other;
+function pick(n: number): NS | number | string { if (n === 0) return lib; if (n === 1) return 2; if (n === 2) return other; return 's'; }
+export function main(): string {
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    const u = pick(i);
+    out += JSON.stringify(u) + '|' + JSON.stringify([u, 1]) + '|' + JSON.stringify({ u, k: i }) + '\\n';
+  }
+  const all: NS[] = [lib, other];
+  lib.bump();
+  out += JSON.stringify(all) + JSON.stringify(all, null, 2) + JSON.stringify({ all, n: 1 }, ['all', 'label', 'count']);
+  other.setMaybe();
+  const keys = ['label'];
+  out += JSON.stringify(pick(0), keys, '--') + JSON.stringify(pick(1), null, 1) + JSON.stringify([pick(2), pick(3)], null, '\\t');
+  const maybe: NS | undefined = [lib, undefined][0];
+  return out + JSON.stringify([maybe, other.inner]);
+}
+`,
+}, ['main']));
+
+test('namespaces in unions with Dates, bigints and several classes', t => compareModules(t, {
+  'lib.ts': LIB,
+  'other.ts': OTHER,
+  'entry.ts': `import * as lib from './lib.js';
+import * as other from './other.js';
+type NS = typeof lib | typeof other;
+class A { constructor(public n: number) {} }
+class B { constructor(public s: string) {} }
+function kind(v: NS | A | B | number): string {
+  if (typeof v === 'number') return 'num' + v;
+  if (v instanceof A) return 'A' + v.n;
+  if (v instanceof B) return 'B' + v.s;
+  return 'ns:' + v.label + (v === lib) + typeof v;
+}
+function dated(v: NS | Date | string): string {
+  if (v instanceof Date) return 'date' + v.getTime();
+  if (typeof v === 'string') return 'str' + v;
+  return 'ns' + v.label + typeof v;
+}
+function big(v: NS | bigint | boolean): string {
+  if (typeof v === 'bigint') return 'big' + v + typeof v;
+  if (typeof v === 'boolean') return 'bool' + v;
+  return 'ns' + v.label;
+}
+export function main(): string {
+  const a = new A(1);
+  const xs: Array<NS | A | B | number> = [lib, a, new B('b'), 3, other];
+  const ds: Array<NS | Date | string> = [new Date(5), 's', other];
+  const bs: Array<NS | bigint | boolean> = [10n, true, lib];
+  let out = xs.map(kind).join() + '|' + ds.map(dated).join() + '|' + bs.map(big).join();
+  out += '|' + (xs[0] === lib) + (xs[1] === a) + (xs[1] === xs[1]) + (xs[4] === other) + (xs[0] === xs[4]) + (bs[0] === 10n) + (ds[2] === other);
+  return out + '|' + xs.filter(x => x).length + typeof xs[2] + typeof bs[0] + typeof ds[0];
+}
+`,
+}, ['main']));
+
+// Entry-point functions take and return namespaces as the generated `Namespace` enum. Each
+// call is a JavaScript function given the program and its namespaces (by variant name), and the
+// Rust expression (a `String`) that makes the same call; both print the same line.
+async function compareEntry(t, modules, calls) {
+  const { root, run, write, compile } = workspace(t, 'ts-rust-namespace-');
+  mkdirSync(join(root, 'js'));
+  write('js/package.json', '{ "type": "module" }');
+  for (const [path, text] of Object.entries(modules)) {
+    mkdirSync(dirname(join(root, 'js', path)), { recursive: true });
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    write(path, text);
+    const js = ts.transpileModule(text, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
+    writeFileSync(join(root, 'js', path.replace(/\.ts$/u, '.js')), js.outputText);
+  }
+  const load = path => import(pathToFileURL(join(root, 'js', path)).href);
+  const program = await load('entry.js');
+  const namespaces = {};
+  for (const path of Object.keys(modules)) {
+    const name = path.replace(/\.ts$/u, '').split(/[^A-Za-z0-9]+/u).map(word => word[0].toUpperCase() + word.slice(1)).join('');
+    namespaces[name] = await load(path.replace(/\.ts$/u, '.js'));
+  }
+  const nameOf = ns => ns === undefined ? 'None' : Object.keys(namespaces).find(name => namespaces[name] === ns);
+  const expected = [];
+  for (const [js] of calls) {
+    try {
+      expected.push(js(program, namespaces, nameOf));
+    } catch (error) {
+      expected.push('throws ' + error);
+    }
+  }
+  success(compile());
+  write('main.rs', [
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'use generated::Namespace;',
+    'fn text(units: Vec<u16>) -> String { String::from_utf16_lossy(&units) }',
+    'fn name(ns: Option<Namespace>) -> String { ns.map_or(String::from("None"), |ns| format!("{ns:?}")) }',
+    'fn main() {',
+    ...calls.map(([, rust]) => `    println!("{}", ${rust});`),
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
+}
+
+test('entry-point functions take and return namespaces as the Namespace enum', t => compareEntry(t, {
+  'lib.ts': LIB,
+  'other.ts': OTHER,
+  'util/extra-tools.ts': "export const label: string = 'extra';\nexport const size: number = 3;\n",
+  'entry.ts': `import * as lib from './lib.js';
+import * as other from './other.js';
+import * as extra from './util/extra-tools.js';
+type NS = typeof lib | typeof other;
+export function describe(m: NS, n: number): string { m.bump(); return m.label + m.count + ':' + m.default(n) + ':' + (m === lib); }
+export function pick(n: number): NS { return n === 0 ? lib : other; }
+export function maybe(m: NS | undefined, n: number): NS | undefined { return m ?? (n > 0 ? lib : undefined); }
+export function optional(n: number, m?: typeof extra): string { return m ? m.label + m.size * n : 'none'; }
+export function all(): Array<NS | typeof extra> { return [other, extra, lib]; }
+export function checked(m: typeof lib): string { if (m.count > 3) throw new Error('too many: ' + m.count); return m.title; }
+`,
+}, [
+  [(p, ns) => p.describe(ns.Lib, 2), 'text(generated::describe(Namespace::Lib, 2.0))'],
+  [(p, ns) => p.describe(ns.Other, 2), 'text(generated::describe(Namespace::Other, 2.0))'],
+  [(p, ns, name) => name(p.pick(0)) + name(p.pick(1)), 'name(Some(generated::pick(0.0))) + &name(Some(generated::pick(1.0)))'],
+  [(p, ns, name) => name(p.maybe(undefined, 1)) + name(p.maybe(undefined, 0)) + name(p.maybe(ns.Other, 0)),
+    'name(generated::maybe(None, 1.0)) + &name(generated::maybe(None, 0.0)) + &name(generated::maybe(Some(Namespace::Other), 0.0))'],
+  [(p, ns) => p.optional(2, ns.UtilExtraTools) + p.optional(2), 'text(generated::optional(2.0, Some(Namespace::UtilExtraTools))) + &text(generated::optional(2.0, None))'],
+  [(p, ns, name) => p.all().map(name).join(), 'generated::all().iter().map(|ns| format!("{ns:?}")).collect::<Vec<_>>().join(",")'],
+  [(p, ns) => p.checked(ns.Lib), 'generated::checked(Namespace::Lib).map_or_else(|error| format!("throws {error}"), text)'],
+  [(p, ns) => p.checked(ns.Other), 'generated::checked(Namespace::Other).map_or_else(|error| format!("throws {error}"), text)'],
+]));
+
 test('namespace values and cycles that cannot be compiled exactly fail at conversion', t => {
   const lib = { 'lib.ts': LIB };
   const cycle = line => ({
@@ -623,33 +788,40 @@ test('namespace values and cycles that cannot be compiled exactly fail at conver
     ['a namespace and a plain object for one parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 function f(m: { label: string }): string { return m.label; }
 export function main(): string { return f(lib) + f({ label: 'x' }); }` }, /this parameter takes a module namespace at another call/u],
-    ['an exported entry function taking a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function f(m: typeof lib): string { return m.label; }
-export function main(): string { return f(lib); }` }, /an entry-point function cannot take a module namespace/u],
+    ['an exported entry function taking a namespace for a structural parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function f(m: { label: string }): string { return m.label; }
+export function main(): string { return f(lib); }` }, /an entry-point function cannot take a module namespace for a structural parameter type/u],
+    ['an exported async function returning a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export async function get(): Promise<typeof lib> { return lib; }` }, /an exported async function cannot take or return a module namespace/u],
+    ['an exported function taking an array of namespaces', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function count(all: readonly (typeof lib)[]): number { return all.length; }
+export function main(): string { return String(count([lib])); }` }, /an entry-point function parameter can hold a module namespace only as a namespace type or an optional one/u],
     ['a namespace function used as a value with a structural parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 function f(m: { label: string }): string { return m.label; }
 export function main(): string { const g = [f][0]!; return f(lib) + g(lib); }` }, /must be called directly, not used as a value/u],
     ['a reassigned structural namespace parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 function f(m: { label: string }): string { m = lib; return m.label; }
 export function main(): string { return f(lib); }` }, /cannot be reassigned/u],
-    ['an entry function returning a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+    ['an entry function returning a record holding a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { return lib.label; }
-export function get(): typeof lib { return lib; }` }, /an entry-point function cannot take or return a module namespace/u],
-    ['a namespace or a Date in one value', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-function count(all: Array<typeof lib | Date>): number { return all.length; }
-export function main(): string { return count([lib, new Date(0)]) + ''; }` },
-    /a module namespace and other values in one union/u],
+export function get(): { m: typeof lib } { return { m: lib }; }` }, /an entry-point function can return a module namespace only as a namespace type/u],
+    ['a namespace or a Date converted to a string', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const all: Array<typeof lib | Date> = [lib, new Date(0)]; return 'is ' + all[1]!; }` },
+    /converting a union of a module namespace and a class instance, array, Date or bigint to a primitive is unsupported/u],
+    ['JSON.stringify of a namespace or a Date', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const all: Array<typeof lib | Date> = [lib, new Date(0)]; return JSON.stringify(all); }` },
+    /JSON\.stringify of a module namespace in a union with a class instance, array, Date or bigint is unsupported/u],
     ['a namespace or a record in one value', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 function count(all: Array<typeof lib | { n: number }>): number { return all.length; }
 export function main(): string { return count([lib, { n: 1 }]) + ''; }` },
     /a module namespace and other values in one union/u],
-    ['JSON.stringify of a namespace or a number', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return JSON.stringify([u]); }` },
-    /JSON\.stringify of a module namespace in a union with other values is unsupported/u],
+    ['JSON.stringify of a namespace or a number with a replacer function', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return JSON.stringify([u], (k, v) => v); }` },
+    /JSON\.stringify of a value holding a module namespace with a replacer function is unsupported/u],
     ['a namespace or a class instance converted to a string', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 class Box { toString(): string { return 'box'; } }
 export function main(): string { const all: Array<typeof lib | Box> = [lib, new Box()]; return 'is ' + all[1]!; }` },
-    /converting a union of a module namespace and a class instance or array to a primitive is unsupported/u],
+    /converting a union of a module namespace and a class instance, array, Date or bigint to a primitive is unsupported/u],
     ['a plain object where a namespace is expected', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string {
   const all = [lib];

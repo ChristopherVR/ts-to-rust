@@ -35,6 +35,7 @@ Exported functions get a snake_case Rust name, and a `pub use` re-export under t
 | Exported async function | a synchronous `fn f(..) -> Result<T, Error>` that runs the event loop to completion |
 | Function-typed parameter | `&mut dyn FnMut(..) -> R` |
 | Returned closure | an owned function value: a `Func` newtype over `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, called as `(f.0)()` |
+| Module namespace (`typeof lib`) | the generated `Namespace` enum (see [Module namespaces](#module-namespaces)); `Option<Namespace>` when it may be `undefined`, and `Vec<Namespace>` for an array result |
 
 An example, using the `counter` and an async function: the TypeScript compiles to `generated.rs`, which a Rust program uses as a module.
 
@@ -62,6 +63,38 @@ fn main() {
     println!("{}", (next.0)().unwrap());                 // 2
     println!("{}", generated::delayed(21.0).unwrap());   // 42, after 10 ms
 }
+```
+
+:::
+
+## Module namespaces
+
+An exported function can take or return a module namespace object (`import * as lib`). The module then has a public enum with one variant per module whose namespace the program uses as a value, named after its path from the entry module's folder (`lib.ts` is `Lib`, `util/text.ts` is `UtilText`):
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Namespace {
+    Lib,
+    UtilText,
+}
+```
+
+A parameter typed `typeof lib` (or a union of namespace types) takes a `Namespace`, an optional one (`typeof lib | undefined`, or `m?: typeof lib`) an `Option<Namespace>`. A result is a `Namespace`, an `Option<Namespace>` or, for an array of namespaces, a `Vec<Namespace>`. The function works on the module itself, with its live bindings, as a JavaScript caller passing the namespace would. Passing a module whose namespace the parameter's type does not allow (TypeScript's assignability, so a module with the same exports is allowed) panics with a message naming the type. Other places for a namespace in an entry point's signature (an array parameter, a record or tuple field, an async function's result) fail at conversion.
+
+::: code-group
+
+```ts [generated.ts]
+import * as lib from './lib.js';
+import * as other from './other.js';
+
+export function describe(m: typeof lib | typeof other): string { return m.label; }
+export function pick(n: number): typeof lib | typeof other { return n === 0 ? lib : other; }
+```
+
+```rust [main.rs]
+use generated::Namespace;
+println!("{}", String::from_utf16_lossy(&generated::describe(Namespace::Other)));
+assert_eq!(generated::pick(0.0), Namespace::Lib);
 ```
 
 :::

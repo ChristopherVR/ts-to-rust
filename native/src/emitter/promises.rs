@@ -32,6 +32,13 @@ pub(super) struct PromiseState {
 /// Exported functions that return a promise get a public wrapper that runs the program to
 /// completion (`__tsr_async::run`); the promise-returning function becomes private, under a
 /// fresh name that every call site uses.
+impl PromiseState {
+    /// Whether an exported function is emitted privately behind a promise wrapper.
+    pub(super) fn wraps(&self, name: &str) -> bool {
+        self.exports.contains_key(name)
+    }
+}
+
 pub(super) fn exported_promises<'m>(
     module: &'m Module,
     emitted: &mut HashMap<&'m str, String>,
@@ -68,7 +75,7 @@ impl Emitter<'_> {
     }
 
     pub(super) fn function_visibility(&self, name: &str, exported: bool) -> &'static str {
-        visibility(exported && !self.wrapped_export(name))
+        visibility(exported && !self.wrapped_export(name) && !self.namespace_export(name))
     }
 
     /// The public wrapper of an exported function returning a promise: it runs the program

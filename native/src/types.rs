@@ -720,19 +720,28 @@ impl Scalar {
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
         // A namespace alongside primitives (`typeof ns | number | string`) and at most one array
         // or class handle, kept last.
+        // Or alongside a Date, a bigint, or several classes (no array then).
         if let Some(&module) = members.iter().find(|member| member.is_module()) {
-            let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, module]
-                .into_iter()
-                .filter(|member| members.contains(member))
-                .collect();
+            let mut ordered: Vec<Self> = [
+                Self::F64,
+                Self::Bool,
+                Self::Text,
+                Self::bigint(),
+                module,
+                Self::date(),
+            ]
+            .into_iter()
+            .filter(|member| members.contains(member))
+            .collect();
             let rest: Vec<Self> = members
                 .iter()
                 .copied()
                 .filter(|member| !ordered.contains(member))
                 .collect();
+            let plain = !ordered.contains(&Self::bigint()) && !ordered.contains(&Self::date());
             match rest.as_slice() {
                 [] => {}
-                [object] => {
+                [object] if plain => {
                     match object.def() {
                         Def::Array(element)
                             if !matches!(element.def(), Def::Fn(..) | Def::Func(..)) => {}
@@ -740,6 +749,16 @@ impl Scalar {
                         _ => return None,
                     }
                     ordered.push(*object);
+                }
+                classes
+                    if !ordered.contains(&Self::date())
+                        && classes.iter().all(|ty| ty.is_class())
+                        && classes
+                            .iter()
+                            .enumerate()
+                            .all(|(index, ty)| !classes[..index].contains(ty)) =>
+                {
+                    ordered.extend_from_slice(classes);
                 }
                 _ => return None,
             }
