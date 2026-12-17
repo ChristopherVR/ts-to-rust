@@ -4272,6 +4272,12 @@ pub mod __tsr_error {
             Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged: true, properties })
         }
 
+        /// As `coded`, with a string that does not show the code (Node.js's WebIDL errors).
+        pub fn coded_plain(name: &str, code: &str, message: ::std::vec::Vec<u16>) -> Self {
+            let properties = ::std::vec![("code", Property::Text(code.encode_utf16().collect()))];
+            Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged: false, properties })
+        }
+
         /// One of Node.js's errors with a code and the own properties `properties` (`code`
         /// among them); `tagged` shows the code in its `toString` (`SystemError [ERR_FS_EISDIR]: ...`).
         pub fn system(
