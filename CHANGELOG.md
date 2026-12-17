@@ -3,6 +3,20 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.112
+
+- Format, regenerate the examples and the front-end bundle (45b9266)
+- Merge branch 'worktree-agent-a3d12fa335a945ce4' into integrate-unsupported (39f2548)
+- Merge branch 'worktree-agent-ad447ee5d738f8a72' into integrate-unsupported (3a6e8f7)
+- Merge branch 'worktree-agent-ae62535bd1c5c94cb' into integrate-unsupported (1103f43)
+- Document Promise subclasses, class keys and mixin identity; test mixin names (8281e52)
+- Reclaim cycles through suspended locals and promise combinators (90f3a68)
+- Compile classes extending Promise with Node.js's constructions and jobs (3192d9c)
+- Share ArrayBuffers between typed arrays of several kinds (ee5c2ec)
+- Key Maps and Sets by class instances and classes; name mixin classes as JavaScript does (9cd2987)
+
+Built from main commit 45b926671f0a4ac54f4f284f478459c0c39c023d.
+
 ## Unreleased
 
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
