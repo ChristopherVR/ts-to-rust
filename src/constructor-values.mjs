@@ -374,6 +374,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   // `const C = flag ? Dog : Cat`, `for (const c of [Dog, Cat])`): the type each class value
   // gets there. The holder is then declared with that type, written with the generated classes.
   const inferredHolders = new Map();
+  const keyedNews = new Map();
   const inferredType = (expression, nested = false, register = true) => {
     let outer = expression;
     while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
@@ -428,15 +429,6 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   const typeNodes = new Map();
   const valueSites = new Map();
   const printedSites = new Map();
-  // Map keys and Set elements compare objects by identity, which compiled Maps and Sets do not
-  // support for any object: classes are no exception (WeakMap and WeakSet keys work).
-  const unkeyed = (name, node) => {
-    const symbol = aliased(checker.getSymbolAtLocation(name));
-    const declarations = symbol?.declarations ?? [];
-    if (['Map', 'ReadonlyMap', 'Set', 'ReadonlySet'].includes(symbol?.name) && declarations.length && declarations.every(isLibrary)) {
-      fail(node, `classes as ${symbol.name.replace('Readonly', '')} ${symbol.name.endsWith('Map') ? 'keys' : 'elements'} are unsupported: compiled Maps and Sets key by value, not by object identity (key them by the class's name, or use a WeakMap or WeakSet)`);
-    }
-  };
   const isGlobal = (node, name) => {
     if (!ts.isIdentifier(node) || node.text !== name) return false;
     const declarations = checker.getSymbolAtLocation(node)?.declarations ?? [];
@@ -521,21 +513,26 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       if (excluded.has(node)) return;
       if (ts.isTypeParameterDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isImportDeclaration(node)
           || ts.isExportDeclaration(node) || ts.isHeritageClause(node)) return;
-      if ((ts.isConstructorTypeNode(node) || ts.isTypeQueryNode(node) || ts.isTypeReferenceNode(node) || ts.isTypeLiteralNode(node))
+      // A union of classes written out (`typeof Dog | typeof Cat`) is one type, as an inferred one is.
+      const classUnion = ts.isUnionTypeNode(node) && node.types.every(ts.isTypeQueryNode);
+      if ((ts.isConstructorTypeNode(node) || ts.isTypeQueryNode(node) || ts.isTypeReferenceNode(node) || ts.isTypeLiteralNode(node) || classUnion)
           && isValueTypePosition(node)) {
         const family = familyOf(checker.getTypeFromTypeNode(node), node);
         if (family) {
-          const holder = node.parent;
-          if (ts.isTypeReferenceNode(holder) && holder.typeArguments?.[0] === node) unkeyed(holder.typeName, node);
           typeNodes.set(node, family);
           any = true;
           return;
         }
       }
-      if (ts.isNewExpression(node) && (isGlobal(node.expression, 'Map') || isGlobal(node.expression, 'Set'))) {
+      // `new Set([Dog, Cat])`: the type arguments TypeScript infers, written with the generated
+      // classes (inferred from the objects standing for the classes, they would be their union).
+      if (ts.isNewExpression(node) && !node.typeArguments && (isGlobal(node.expression, 'Map') || isGlobal(node.expression, 'Set'))) {
         const type = checker.getTypeAtLocation(node);
-        const key = type.flags & ts.TypeFlags.Object && type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type)[0] : undefined;
-        if (key && familyOf(key, node, true)) unkeyed(node.expression, node);
+        const parts = type.flags & ts.TypeFlags.Object && type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
+        if (parts.some(part => familyOf(part, node, true))) {
+          keyedNews.set(node, parts);
+          any = true;
+        }
       }
       if (ts.isClassExpression(node) && !isExcluded(node) && ts.findAncestor(node.parent, ts.isFunctionLike)) {
         // `return class { ... }` from a function declared to return a constructor type.
@@ -576,6 +573,17 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
             any = true;
           }
           return;
+        }
+        // A module-level const holding the class a call made (a mixin application) is a class
+        // once src/mixins.mjs has written it, after this rewrite: it cannot be a class value.
+        const declaration = ts.isIdentifier(node) && aliased(checker.getSymbolAtLocation(node))?.valueDeclaration;
+        if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+            && ts.isCallExpression(declaration.initializer) && ts.isSourceFile(declaration.parent?.parent?.parent)
+            && checker.getTypeAtLocation(node).getConstructSignatures().length) {
+          const family = contextFamily(node);
+          if (family && typeof family === 'object') {
+            fail(node, `${node.text} holds the class a mixin call made, and passing or storing it as a class value is unsupported (use it with new, instanceof, extends, === or .name)`);
+          }
         }
       }
       ts.forEachChild(node, visit);
@@ -622,6 +630,11 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   };
   const rewrite = (file, node) => {
     const emit = child => emitNode(child, grand => rewrite(file, grand));
+    if (keyedNews.has(node)) {
+      const parts = keyedNews.get(node).map(part => familyOf(part, node, true) ? holderTypeText(part, file, node)
+        : checker.typeToString(part, node, ts.TypeFormatFlags.NoTruncation));
+      return `new ${node.expression.getText(file)}<${parts.join(', ')}>(${(node.arguments ?? []).map(emit).join(', ')})`;
+    }
     if (inferredHolders.has(node)) {
       const type = holderTypeText(inferredHolders.get(node), file, node);
       if (ts.isVariableDeclaration(node)) return `${node.name.getText(file)}: ${type} = ${emit(node.initializer)}`;

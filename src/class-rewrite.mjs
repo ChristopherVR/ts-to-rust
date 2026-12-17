@@ -674,7 +674,7 @@ function forwardingThens(program, files, checker, edits, fail) {
   return true;
 }
 
-export function rewriteClasses(program, entry, host, fail, originals, instanceHooks = new Map()) {
+export function rewriteClasses(program, entry, host, fail, originals, instanceHooks = new Map(), classNames = new Map()) {
   const checker = program.getTypeChecker();
   const files = projectModules(program, checker, entry);
   const found = { decorators: false, mixins: false };
@@ -736,7 +736,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   if (util && lowerNodeUtil({ program, checker, files, fail, edits })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
-    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
   // Classes used as constructor values become objects of generated classes (src/constructor-values.mjs).
   // The rewrite is plain TypeScript with the same behavior, which the modules loading at compile
@@ -747,21 +747,21 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
       if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
     }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
-    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
   if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util) return undefined;
   // Streams the program constructs are classes of a runtime compiled with it (src/streams.mjs).
   if (streams && lowerStreams({ program, checker, files, fail, edits })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
-    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
   // Classes extending Map or Set extend a generated class instead; the rest of the rewrite sees
   // ordinary classes.
   if (builtins && lowerBuiltinSubclasses({ program, checker, files, entry, fail, edits, fresh })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
-    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
   const replaced = new Set();
   const wrapped = new Set();
@@ -792,7 +792,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
       if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
     }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
-    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
   if (!found.decorators && !found.mixins) return undefined;
   const importer = createImporter({ checker, files, entry, edits, fresh, fail });
@@ -811,12 +811,12 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, decoratorNodes, erased });
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
-    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
   // Class decorators the mixin lowering replaces by subclasses, and the new names of the classes
   // they decorate.
   const replacements = { decorators: new Set(), names: new Map() };
-  lowerMixins({ program, checker, entry, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements, instanceHooks });
+  lowerMixins({ program, checker, entry, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements, instanceHooks, classNames });
   if (found.decorators) {
     lowerDecorators({ program, checker, entry, files, fail, edits, runtimeNodes, decoratorNodes, generatedNames, evaluationExtras, importer, fresh,
       replacements });

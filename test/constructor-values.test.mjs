@@ -272,6 +272,72 @@ export function f(): string {
 `, ['f']);
 });
 
+test('classes as Map keys and Set elements match JavaScript', async t => {
+  await compareStrings(t, `class Animal { constructor(public name: string) {} }
+class Dog extends Animal { bark = 1; }
+class Cat extends Animal { purr = 2; }
+class A { a = 1; }
+class B { b = 1; }
+type Kind = new (name: string) => Animal;
+class Census {
+  counts = new Map<Kind, number>();
+  count(c: Kind): number { const n = (this.counts.get(c) ?? 0) + 1; this.counts.set(c, n); return n; }
+}
+export function f(): string {
+  const m = new Map<Kind, number>();
+  m.set(Dog, 1); m.set(Cat, 2); m.set(Dog, 3);
+  const out: string[] = [];
+  for (const [k, v] of m) out.push(k.name + '=' + v + ':' + new k('x').name);
+  m.delete(Dog);
+  m.set(Dog, 9);
+  out.push([...m.keys()].map(k => k.name).join('+'), String(m.get(Cat)), String(m.has(Animal)));
+  const census = new Census();
+  census.count(Cat); census.count(Dog); census.count(Cat);
+  census.counts.forEach((n, k) => out.push(k.name + n));
+  return out.join(' ');
+}
+export function g(): string {
+  const s = new Set([A, B, A]);
+  const names: string[] = [];
+  for (const c of s) names.push(c.name);
+  const typed = new Set<typeof A | typeof B>([B]);
+  const both: (typeof A | typeof B)[] = [A, B];
+  return [String(s.size), String(s.has(A)), names.join(','), String(typed.has(A)), String(typed.has(B)), both[1]!.name].join(' ');
+}
+`, ['f', 'g']);
+});
+
+test('class instances as Map keys and Set elements match JavaScript', async t => {
+  await compareStrings(t, `class Point { constructor(public x: number) {} }
+class Graph {
+  edges = new Map<Point, Point[]>();
+  seen = new Set<Point>();
+  link(a: Point, b: Point): void {
+    const list = this.edges.get(a) ?? [];
+    list.push(b);
+    this.edges.set(a, list);
+    this.seen.add(a); this.seen.add(b);
+  }
+}
+export function f(): string {
+  const a = new Point(1), b = new Point(2), twin = new Point(1);
+  const g = new Graph();
+  g.link(a, b); g.link(b, a); g.link(a, twin);
+  const out: string[] = [];
+  for (const [from, to] of g.edges) out.push(from.x + '>' + to.map(p => p.x).join(','));
+  out.push(String(g.seen.size), String(g.edges.has(twin)), String(g.seen.has(twin)));
+  const m = new Map<Point, string>([[a, 'a'], [b, 'b']]);
+  const got = m.get(b);
+  b.x = 20;
+  out.push(got ?? '?', [...m.keys()].map(p => p.x).join(','), Array.from(new Set([a, b, a])).map(p => p.x).join(','));
+  const copy = new Map(m);
+  copy.delete(a);
+  out.push(String(m.size), String(copy.size));
+  return out.join(' ');
+}
+`, ['f']);
+});
+
 test('constructor values in modules that import each other match JavaScript', async t => {
   const modules = {
     'a.ts': `import { make, B } from './b';
@@ -327,10 +393,10 @@ test('constructor values fail closed where they would differ', async t => {
       /constructed with \(\) here and with \(number\) elsewhere/u],
     ['typeof a generic class', 'class Box<T> { v: T[] = []; }\nfunction make(c: typeof Box): number { return new c<number>().v.length; }\nexport function f(): number { return make(Box); }',
       /a generic class as a value of its own type \(typeof Box\)/u],
-    ['classes as Set elements', 'class A { a = 1; }\nclass B { b = 1; }\nexport function f(): number { const s = new Set([A, B]); return s.size; }',
-      /classes as Set elements are unsupported/u],
-    ['classes as Map keys', 'class A {}\nexport function f(): number { const m = new Map<new () => A, number>(); m.set(A, 1); return m.size; }',
-      /classes as Map keys are unsupported/u],
+    ['class in a Map printed', 'class A {}\nexport function f(): void { const m = new Map<new () => A, number>([[A, 1]]); console.log(m); }',
+      /console output and util.inspect of a class inside another value are unsupported/u],
+    ['mixin application passed as a class value', 'type C = new (...args: any[]) => object;\nfunction M<B extends C>(Base: B) { return class extends Base { m = 1; }; }\nclass U { u = 1; }\nconst A = M(U);\nfunction make(c: new () => U): U { return new c(); }\nexport function f(): number { return make(A).u; }',
+      /A holds the class a mixin call made, and passing or storing it as a class value is unsupported/u],
     ['static read through a union', 'class A { static k = 1; a = 1; }\nclass B { static k = 2; b = 1; }\nexport function f(): number { let t = 0; for (const c of [A, B]) t += c.k; return t; }',
       /has no member k/u],
     ['Promise subclass', 'class P<T> extends Promise<T> {}\nexport async function f(): Promise<number> { return await new P<number>(r => r(1)); }',

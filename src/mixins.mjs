@@ -87,7 +87,7 @@ function pureArgument(node, checker) {
   return false;
 }
 
-export function lowerMixins({ program, checker, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements, instanceHooks }) {
+export function lowerMixins({ program, checker, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements, instanceHooks, classNames = new Map() }) {
   // Whether a function is used as a decorator (`@f` or `@f(...)`) anywhere.
   let decorators;
   const decorates = symbol => {
@@ -379,6 +379,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
         substitutions.set(checker.getSymbolAtLocation(parameter.name), text);
       });
       const className = given ?? fresh(`${mixin.name}${baseText.replace(/[^A-Za-z0-9]/gu, '')}`);
+      named(file, className, mixin);
       classes.push(classText(mixin, application, baseText, substitutions, className));
       names.push(className);
       return className;
@@ -487,6 +488,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
         }
         const last = index === order.length - 1;
         const className = last ? name : fresh(`${name}_${item.mixin.name}`);
+        named(file, className, item.mixin);
         let text = classText(item.mixin, item.decorator, base, substitutions, className, baseType);
         if (last) text = text.slice(0, -1) + shadowedStatics(node, baseName, replacing.map(entry => entry.mixin.classNode)) + '}';
         texts.push((last ? exportPrefix : '') + text);
@@ -512,6 +514,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       }
       for (const item of replacing) replacements.decorators.add(item.decorator);
       replacements.names.set(node, baseName);
+      classNames.set(`${file.fileName}\0${baseName}`, isAnonymousDefault ? 'default' : name);
     }
     for (const factory of usedFactories) {
       if (badFactories.has(factory)) continue;
@@ -557,6 +560,12 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
           : checker.typeToString(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(member)), member, ts.TypeFormatFlags.NoTruncation);
         return `  static ${member.name.text}: ${type} = ${baseName}.${member.name.text};\n`;
       }).join('');
+  }
+
+  // A class written for a mixin's class has the name JavaScript gives that class: its own name,
+  // or '' for an anonymous class expression (a call result names no class).
+  function named(file, className, mixin) {
+    classNames.set(`${file.fileName}\0${className}`, mixin.classNode.name?.text ?? '');
   }
 
   function extra(file, text) {

@@ -426,7 +426,8 @@ impl Scalar {
             | Def::Cell(inner)
             | Def::Promise(inner)
             | Def::Resolver(inner) => inner.traced(),
-            Def::Map(_, value) => value.traced(),
+            Def::Map(key, value) => key.traced() || value.traced(),
+            Def::Set(key) => key.traced(),
             Def::Union(members) => members.iter().any(|member| member.traced()),
             _ => false,
         }
@@ -940,7 +941,8 @@ impl Scalar {
     }
 
     fn is_map_key(self) -> bool {
-        matches!(self, Self::F64 | Self::Bool | Self::Text) || matches!(self.def(), Def::Symbol)
+        matches!(self, Self::F64 | Self::Bool | Self::Text)
+            || matches!(self.def(), Def::Symbol | Def::Class(_))
     }
 
     /// A `Map` with keys compared using SameValueZero.
