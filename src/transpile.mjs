@@ -19,6 +19,7 @@ import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
+import { createHoles } from './holes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
@@ -595,6 +596,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
+  // Local arrays with holes (src/holes.mjs).
+  const holes = createHoles({ checker, fail, stripParens: node => stripParens(node), elementOf, definedOf, nullishOf, optionalOf,
+    arrayOf, builtin: identifier => builtin(identifier), valueType: type => valueType(type), unshared: type => unshared(type),
+    stripAssertions: node => stripAssertions(node), filledArray: node => filledArray(node),
+    isShared: type => sharedCollections.has(type), coerce: (value, target, node) => coerce(value, target, node),
+    owned: (value, node) => owned(value, node), expression: (node, locals) => expression(node, locals),
+    reassigned: name => reassigned(name), bindLocal: (node, value, locals) => bindLocal(node, value, locals),
+    mapReadsLive: call => mapReadsLive(call) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
     importGroupReads, staticModules, asyncStatements, valueImports } = discoverModules(source,
@@ -5282,15 +5291,47 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const method = !target && elementOf(info.items.type) && ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node
         && ['map', 'find', 'findIndex', 'findLast', 'findLastIndex'].includes(node.parent.name.text) ? node.parent.name.text : undefined;
       if (method) {
-        fail(node, `${method} of a shared array its callback may change cannot read it live: JavaScript would `
-          + (method === 'map' ? 'leave holes in the result for elements removed meanwhile' : 'pass undefined for elements removed meanwhile')
-          + '; copy the array first (`[...items]`) or change it after the call');
+        // `map` leaves holes for elements removed meanwhile: its result must be a local that
+        // can hold them (src/holes.mjs). The find family passes `undefined` for them: its
+        // callback's element parameter must accept it.
+        const call = node.parent.parent;
+        const callback = ts.isCallExpression(call) && call.expression === node.parent && call.arguments.length === 1 && stripParens(call.arguments[0]);
+        const element = callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) && callback.parameters[0];
+        const allowed = method === 'map' ? holes.liveMap(call)
+          : callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) && !elementOf(info.items.type).startsWith('optional')
+            && (!element || ts.isIdentifier(element.name) && checker.getTypeAtLocation(element.name).isUnion()
+              && checker.getTypeAtLocation(element.name).types.some(part => part.flags & ts.TypeFlags.Undefined));
+        if (!allowed) {
+          fail(node, `${method} of a shared array its callback may change cannot read it live: JavaScript would `
+            + (method === 'map' ? 'leave holes in the result for elements removed meanwhile (bind the result to a local const to keep them)'
+              : 'pass undefined for elements removed meanwhile (type the element parameter `T | undefined` to accept it)')
+            + '; copy the array first (`[...items]`) or change it after the call');
+        }
+        liveLoops.set(call, value);
+        return consumeShared(value, info);
       }
       if (!target) throw error;
       live = true;
     }
     if (target && (live || liveLoops.has(target))) liveLoops.set(target, value);
     return consumeShared(value, info);
+  }
+
+  // Whether `items.map(callback)` reads a shared array its callback may change (see readShared),
+  // which leaves holes in its result for the elements removed meanwhile.
+  function mapReadsLive(call) {
+    const receiver = stripParens(call.expression.expression);
+    const info = sharedCollections.size ? sharedCollectionOf(safeValueType(typeAt(receiver))) : undefined;
+    if (!info || !elementOf(info.items.type)) return false;
+    try {
+      const confined = confinedHandle(receiver);
+      if (confined) confinedStaleCheck(receiver, confined);
+      else staleCheck(receiver, info.items);
+      return false;
+    } catch (error) {
+      if (!String(error?.message).includes('reading a shared collection copies it')) throw error;
+      return true;
+    }
   }
 
   // The `for...of` loop or callback method call that reads the shared collection at `node`
@@ -7414,6 +7455,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       if (logical.has(operator)) return pair(left, right, 'bool', logical.get(operator));
+      const holeHas = operator === K.InKeyword && holes.has(node.right, node.left, locals);
+      if (holeHas) return holeHas;
       // `index in list` of an array-like class: whether the index storage has the index.
       const indexed = operator === K.InKeyword && left.type === 'f64' && objectOf(right.type)
         && indexFieldOf(classAtValue(node.right));
@@ -7827,6 +7870,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             ir: { kind: 'text' + name.toLowerCase(),
               input: input.ir, args: args.map(arg => arg.ir) } };
         }
+      }
+      if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression) && target.expression.text === 'Object'
+          && builtin(target.expression) && target.name.text === 'hasOwn' && node.arguments.length === 2) {
+        const held = holes.has(node.arguments[0], node.arguments[1], locals);
+        if (held) return held;
       }
       const owns = ownPropertyTest(node, locals);
       if (owns) return owns;
@@ -10145,6 +10193,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ts.forEachChild(child, scan);
         })(arg);
       }
+      if (local.holes) {
+        if (reverse) fail(node, 'reverse of an array that may have holes is unsupported');
+        const element = definedOf(elementOf(local.type));
+        if (!node.arguments.length && !['text', 'f64', 'bool'].includes(element)) {
+          fail(node, 'sort without a comparator compares strings; supported for string, number and boolean arrays');
+        }
+        const compare = node.arguments.length
+          ? type => lowerCallback(node.arguments[0], locals, { element: type, result: 'f64', owner: 'sort' }) : undefined;
+        return { type: 'void', statements: holes.sort(local, compare, node) };
+      }
       input = { type: local.type, ir: { kind: moved ? 'move' : 'variable', name: local.name } };
     } else if (ts.isArrayLiteralExpression(receiver) || ts.isCallExpression(receiver)) {
       input = expression(receiver, locals);
@@ -10241,26 +10299,67 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const result = typedMap && op === 'map' ? (bigTyped(typedMap) ? 'bigint' : 'f64') : op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : reduce ? callType
       : op === 'foreach' ? 'optionalnumber' : 'bool';
     if (!result) fail(node, 'unsupported callback result');
+    // An array that may have holes (src/holes.mjs): the methods that skip them.
+    const holey = holes.holeyInput(target.expression, locals);
+    if (holey) {
+      const fn = stripParens(node.arguments[0]);
+      const params = ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) ? fn.parameters : [];
+      if (params.length > (reduce ? 3 : 2)) fail(params[reduce ? 3 : 2], 'a callback of an array that may have holes cannot take the array as an argument');
+      const first = params[reduce ? 1 : 0];
+      const type = first && ts.isIdentifier(first.name) && checker.getTypeAtLocation(first.name);
+      if (['find', 'findindex', 'findlast', 'findlastindex'].includes(op) && first
+          && !(type?.isUnion() && type.types.some(part => part.flags & ts.TypeFlags.Undefined))) {
+        fail(first, `${target.name.text} visits the holes of an array as undefined: type its element parameter \`T | undefined\``);
+      }
+      const lower = (elementType, resultType) => {
+        const made = lowerCallback(node.arguments[0], locals, { element: elementType, result: resultType, reduce, ownerType: input.type,
+          truthy: resultType === 'bool' && op !== 'map' && !reduce && op !== 'flatmap', void: op === 'foreach', spread: op === 'flatmap' });
+        if (made.other) fail(node.arguments[0], 'a callback of an array that may have holes cannot take the array as an argument');
+        return made;
+      };
+      const made = holes.callbackMethod(op, holey, input, lower, { callType, resultType: result, node,
+        initial: () => coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]) });
+      if (made) return made;
+    }
     // A variadic Math callback sees the array itself as its last argument.
     // Bind a computed receiver once, before evaluating a reducer's seed.
     const bindings = [];
     const variadic = (extrema.has(math) || math === 'hypot') && element === 'f64';
     if (variadic && input.ir.kind !== 'variable') input = bindMathValue(input, bindings);
     const snapshot = input.ir.kind === 'dyn' && input.ir.op === 'snapshot';
-    const callback = lowerCallback(node.arguments[0], locals, { element, result, reduce, source: input.ir,
-      ownerType: isArrayish(receiverType) && !snapshot ? input.type : undefined,
+    // A live find reads each element when its turn comes: `undefined` once removed.
+    const liveFind = liveLoops.has(node) && ['find', 'findindex', 'findlast', 'findlastindex'].includes(op);
+    const callback = lowerCallback(node.arguments[0], locals, { element: liveFind ? optionalOf(element) : element, result, reduce, source: input.ir,
+      // A callback reading a shared array live sees the array itself (its handle) as its third argument.
+      ownerType: liveLoops.get(node)?.type ?? (isArrayish(receiverType) && !snapshot ? input.type : undefined),
       truthy: result === 'bool' && op !== 'map' && !reduce && op !== 'flatmap', void: op === 'foreach',
       spread: op === 'flatmap' });
+    if (holey && callback.other) fail(node.arguments[0], 'a callback of an array that may have holes cannot take the array as an argument');
     const live = liveLoops.get(node);
     if (live) {
       // A shared array the callback may change: the length is read once and each element when
       // its turn comes, skipping indices past the current end, as JavaScript's methods do.
       liveLoops.delete(node);
-      if (callback.other) fail(node.arguments[0], 'a callback that changes the shared array it iterates cannot take the array as an argument');
+      if (callback.other) {
+        // The array argument is the handle the loop reads, named by a local the callback
+        // cannot assign: each step reads it again, as JavaScript's callback reads its array.
+        const receiver = stripParens(target.expression);
+        const owner = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
+        if (live.ir.kind !== 'variable' || !owner || owner.name !== live.ir.name || owner.reassignable || owner.cell) {
+          fail(node.arguments[0], 'a callback that changes the shared array it iterates can take the array as an argument only when a const local names it');
+        }
+        if (JSON.stringify(callback.body).includes(JSON.stringify(callback.other))) {
+          callback.body.unshift({ kind: 'let', name: callback.other, type: live.type, mutable: false, value: live.ir });
+        }
+        delete callback.other;
+      }
       const ir = { kind: op === 'foreach' ? 'foreach' : 'arraycallback', input: consumeShared(live).ir, callback, live: true };
       if (op === 'foreach') return { type: 'void', ir };
       ir.op = op;
       if (reduce) ir.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
+      // A live map leaves holes for the indices the array no longer has.
+      if (op === 'map') return { type: arrayOf(optionalOf(result)), ir };
+      if (op === 'find' || op === 'findlast') return { type: optionalOf(element), ir };
       return { type: callType, ir };
     }
     if (op === 'foreach') return { type: 'void', ir: { kind: 'foreach', input: input.ir, callback } };
@@ -12046,6 +12145,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `includes` compares with SameValueZero (NaN is found), `indexOf` and `lastIndexOf` with
       // `===`. The array is read after the argument is evaluated, as in JavaScript.
       const input = expression(target.expression, locals);
+      if (holes.holeyInput(target.expression, locals)) {
+        if (node.arguments.length !== 1) fail(node, `${name} of an array that may have holes takes no start index`);
+        const element = definedOf(elementOf(input.type));
+        const needle = expression(node.arguments[0], locals);
+        if (needle.type !== element) fail(node.arguments[0], `${name} needs a ${element} argument`);
+        const found = holes.search(name, input, needle);
+        if (found === 'unsupported') fail(node, name + ' of an array that may have holes searches numbers, strings or booleans');
+        return found;
+      }
       const element = elementOf(input.type);
       if (!collectionKeys.has(element) && element !== 'bigint') fail(node, name + ' searches arrays of numbers, strings, booleans, bigints or symbols');
       const needle = expression(node.arguments[0], locals);
@@ -16549,6 +16657,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return tuplePattern(decl.name, value, false, locals, importGroups.get(decl).slots);
       }
       if (!mutable && namespaceAlias(decl)) return [];
+      if (holes.declared(decl)) return holes.declaration(decl, locals, mutable);
       // A local naming a module kept as JavaScript has no value of its own; its members are
       // read through the package engine. `await import(...)` still waits one job.
       const jsModule = !mutable && interop.localModule(decl);
@@ -17202,7 +17311,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return statements;
       }
     }
-    const changed = interop.update(update, locals) ?? symbolDictionaryUpdate(update, locals)
+    const changed = holes.update(update, locals) ?? interop.update(update, locals) ?? symbolDictionaryUpdate(update, locals)
       ?? symbolEntryCompound(update, locals, statement)
       ?? sharedUpdate(update, locals) ?? classUpdate(update, locals)
       ?? stateUpdate(update, locals);
@@ -17253,6 +17362,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isCallExpression(update)) {
       const sorted = sortCall(update, locals, true);
+      if (sorted?.statements) return sorted.statements;
       if (sorted) {
         if (sorted.ir.input.kind !== 'variable') fail(update, 'reordering a fresh array as a statement has no effect');
         return [{ kind: 'expr', value: sorted.ir }];
@@ -17424,6 +17534,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (op === '>>>=') fail(left, 'bigints have no unsigned right shift');
     }
     changeableLocal(left.expression, 'element write', locals);
+    if (local.holes) {
+      if (op !== '=' || !right) fail(left, 'an element of an array that may have holes supports only `=` writes (a hole reads as undefined)');
+      // An index that is not an array index panics, which a catch clause could otherwise observe.
+      if (insideCaughtBlock(left)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
+      for (const part of [left.argumentExpression, right]) {
+        (function scan(node) {
+          if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && isWriteSite(node, local)) {
+            fail(node, 'the array an element write changes cannot also change in its index or value');
+          }
+          ts.forEachChild(node, scan);
+        })(part);
+      }
+      return holes.write(left, right, local, locals);
+    }
     if (tupleOf(local.type)) fail(left, 'tuples cannot change');
     const index = expression(left.argumentExpression, locals);
     if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');

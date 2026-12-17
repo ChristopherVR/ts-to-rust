@@ -1570,6 +1570,10 @@ pub(crate) enum Expr {
         callback: Option<Box<Callback>>,
         #[serde(default)]
         reverse: bool,
+        /// Every optional element is defined (the elements of an array with holes, without
+        /// them): the comparator sees each one.
+        #[serde(default)]
+        defined: bool,
     },
     /// The arguments of `items.push(...)` are collected before inserting them.
     ArrayPush {

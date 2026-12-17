@@ -28,7 +28,7 @@ JavaScript reference identity must never become observable with copies: where a 
 
 - Array literals and spreads (`[a, ...xs]`), `.length`, destructuring.
 - `Array.of(a, ...xs, b)` creates a new array, retaining references to the supplied objects. A single numeric argument is an element, so `Array.of(3)` produces `[3]`.
-- Element writes `xs[i] = value` (inside the array or just past its end; other indexes would leave holes or set properties, and panic).
+- Element writes `xs[i] = value` (inside the array or just past its end; other indexes panic, unless the array is one that may have [holes](#holes)).
 - `push`, `pop`, `splice` and `slice` on local arrays and array parameters. `push` returns the new length. `splice` takes relative and clamped positions and returns the removed items. Both `push(...items)` and `splice(start, deleteCount, ...items)` accept spread insertions. All arguments run before insertion. A spread captures the items at that point, even if a later argument changes the source array.
 - `join` of string, number, boolean and [Date](dates.md#strings-with-time-zone-names) arrays. A missing or `undefined` separator defaults to a comma. The separator is evaluated before reading the elements and formatting dates. Missing or null strings, numbers and booleans produce empty fields.
 - `at(index)`: an integer index (truncated; NaN is 0) counted from the end when negative, `undefined` outside the array (also on typed arrays).
@@ -37,10 +37,10 @@ JavaScript reference identity must never become observable with copies: where a 
 - `includes(x, fromIndex?)` uses SameValueZero, so it finds NaN and treats `-0` and `0` as equal. `indexOf(x, fromIndex?)` and `lastIndexOf(x, fromIndex?)` use strict equality. All three search arrays of numbers, strings, booleans and symbols. Negative indices count from the end. Omitting the index starts `lastIndexOf` at the end, while explicitly passing `undefined` starts at zero.
 - `for (const x of xs)` (also over a `Uint8Array`, and over a string by code point, as are `[...text]` and `Array.from(text)`: a surrogate pair is one element, a lone surrogate its own).
 - The callback methods `map`, `filter`, `some`, `every`, `find`, `findIndex`, `findLast`, `findLastIndex`, `reduce`, `reduceRight`, `flatMap` and `forEach`. A callback parameter (other than `reduce`/`reduceRight`'s accumulator) may be a destructuring pattern, unpacked at the start of the body as a `const` declaration would be: `forEach(([key, value], i) => ...)` over tuples or arrays, `map(({ x, y: why }) => ...)` over records; the same holds for `sort` comparators. Nested patterns and defaults fail at conversion, as in declarations, and so do patterns in async callbacks.
-- Array callbacks can read their source array as the third argument, or the fourth for `reduce`. For example, `xs.filter((x, i, all) => i === 0 || x !== all[i - 1])` removes consecutive duplicates. Changing the array during iteration fails at conversion. Typed arrays and dynamic snapshots do not expose this argument.
+- Array callbacks can read their source array as the third argument, or the fourth for `reduce`. For example, `xs.filter((x, i, all) => i === 0 || x !== all[i - 1])` removes consecutive duplicates. A callback that changes the array it iterates reads it [live](sharing.md#representation); typed arrays and dynamic snapshots do not expose this argument.
 - A named mapper can take `unknown` or a direct type parameter, as in `function identity<T>(item: T): T { return item; }`. The compiler specializes it for each element type used in `items.map(identity)`. A type parameter appearing only inside another type still needs an explicit call in an arrow function.
 - `Array.from({ length }, (_, index) => ...)` (the element parameter must go unused) and `new Array(length).fill(value)` of numbers, booleans or strings build arrays, including in module data. Invalid lengths raise a catchable `RangeError` before the fill argument or mapping callback runs. `Array.from` truncates fractions and treats a negative length or NaN as zero.
-- `const items: T[] = new Array(n)` (or `Array(n)`) directly followed by `for (let i = 0; i < n; i++) { ...; items[i] = value; }`, where `n` is a number literal, a name or `name.length`, the write is the last statement of the loop, nothing else in the loop uses `items` or changes `i` or the array behind `n`, and there is no `break` or `continue`: the array is never seen with holes, so it is built element by element. Other uses of `new Array(n)` fail at conversion (holes are not modelled).
+- `const items: T[] = new Array(n)` (or `Array(n)`) directly followed by `for (let i = 0; i < n; i++) { ...; items[i] = value; }`, where `n` is a number literal, a name or `name.length`, the write is the last statement of the loop, nothing else in the loop uses `items` or changes `i` or the array behind `n`, and there is no `break` or `continue`: the array is never seen with holes, so it is built element by element. Other uses of `new Array(n)` make an array with [holes](#holes).
 - `[...x]` and `Array.from(x)` of arrays, Sets, Maps, their keys, values or entries, and typed arrays.
 - `Array.from(x, (value, index) => ...)` accepts arrays, strings (by code point), Sets, Maps, their keys, values or entries, typed arrays, `URLSearchParams`, synchronous generators and supported custom iterators. Each iterator step runs just before its mapper call. If the mapper throws, the iterator's `return()` runs when present and the original error propagates.
 - A mapping function that changes the array it reads, or that names a Set, Map or typed array it reads (those are read from a copy), fails at conversion. A `thisArg` is unsupported.
@@ -65,6 +65,24 @@ With `noUncheckedIndexedAccess` off, an element or key read is typed as defined,
 For `(T | null)[]`, an indexed read, `at`, `find` or `pop` can return either a stored `null` or `undefined` when there is no element. For example, `[null].at(0)` returns `null` and `[null].at(1)` returns `undefined`. Reading the result of `shift()` or `pop()` on an initialized array field preserves this distinction too.
 
 Arrays of `T | undefined` and `T | null | undefined` elements (such as `NodeList.filter` results in compiled packages): element reads, `pop` and `find` flatten the missing-element and stored-`undefined` cases, which read the same in JavaScript; `join` writes `null`/`undefined` as empty strings; sorting them and destructuring fail at conversion.
+
+## Holes
+
+A local array the program may leave with holes is held as a `Vec<Option<T>>` whose `None` elements are the holes; every other array keeps the dense representation. An array may have holes when it is declared with `const` or `let` in a function and made by:
+
+- an array literal with elisions (`[1, , 3]`);
+- `new Array(n)` or `Array(n)` without a fill (an invalid length throws a catchable `RangeError`);
+- or, later, a write past its end (`a[a.length + 2] = x`, or a literal index beyond a literal's length), `a.length = n` (truncating, or growing with holes; a length that is not a whole number below 2^32 throws `RangeError: Invalid array length`), or `delete a[i]`;
+- the `map` of such an array (which keeps the holes), or a `map` over a shared array its callback changes (see [Sharing](sharing.md#representation)).
+
+As in JavaScript, a hole reads as `undefined` (`a[i]`, `at`, `pop`, `for...of`, `keys`, `entries`, spreads, `Array.from`, `find`, `findIndex`), `join` writes it as an empty string and `JSON.stringify` as `null`, and `i in a` and `Object.hasOwn(a, i)` are false for it. `forEach`, `map` (whose result keeps the hole), `filter`, `some`, `every`, `reduce`, `reduceRight`, `flatMap`, `indexOf` and `lastIndexOf` skip holes; `includes` reads them as `undefined`; `sort` (as a statement, with or without a comparator) never passes a hole to the comparator and moves the holes after the sorted elements. `push` and `pop` work as on other arrays. A write of an index that is not an array index (`a[-1] = x`) panics, as it would set a property.
+
+The analysis keeps this exact by confining such an array to where it is declared:
+
+- Its elements cannot be stored `undefined` (a literal with holes is typed `(T | undefined)[]`; storing `undefined` would make a hole and `undefined` indistinguishable), nor `null`-able.
+- It can be indexed, measured, iterated (`for...of`), spread, given to `Array.from` or `JSON.stringify`, tested with `in` and `Object.hasOwn`, and used with the methods above and `slice`; passing it to a function, storing, returning or assigning it again fails at conversion. Element writes, `delete` and `length` assignments are statements; compound element writes (`a[i] += 1`) and `length` updates other than `=` fail at conversion.
+- The find family visits holes as `undefined`, so its callback's element parameter must accept `undefined` (`(x: number | undefined) => ...`, as it is for a literal with holes); a callback cannot take the array itself as an argument.
+- `console.log` and `String` of such an array are unsupported, as for other arrays.
 
 ## Arrays in fields and closures
 

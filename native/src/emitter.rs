@@ -3708,6 +3708,20 @@ impl<'m> Emitter<'m> {
                     }),
                 )
             }
+            // A live `map` (the callback may change the shared array) leaves a hole (`None`)
+            // for each index the array no longer has, as JavaScript's `HasProperty` check does.
+            CallbackOp::Map if live => {
+                let Some(array) = Scalar::optional(result).and_then(Scalar::array) else {
+                    return invalid("map callback result cannot be stored in an array with holes");
+                };
+                (
+                    format!("let mut {out}: {array} = ::std::vec::Vec::new();"),
+                    array,
+                    Box::new(move |value: &str, _: &str| {
+                        format!("{out}.push(::core::option::Option::Some({value}));")
+                    }),
+                )
+            }
             CallbackOp::Map | CallbackOp::FromIterator => {
                 let Some(array) = Scalar::array(result) else {
                     return invalid("map callback result cannot be stored in an array");
@@ -3805,6 +3819,9 @@ impl<'m> Emitter<'m> {
                 needs(Scalar::Bool)?;
                 let nullable =
                     matches!(op, CallbackOp::FindNullable | CallbackOp::FindLastNullable);
+                if nullable && live {
+                    return invalid("a live find reads removed elements as undefined");
+                }
                 let result = if nullable {
                     ty.element().and_then(Scalar::optional)
                 } else {
@@ -3813,8 +3830,9 @@ impl<'m> Emitter<'m> {
                 let Some(optional) = result else {
                     return invalid("find requires an array");
                 };
-                // An optional element is the result itself (a found `undefined` is `undefined`).
-                let wrap = nullable || !ty.flattens_element();
+                // An optional element is the result itself (a found `undefined` is `undefined`),
+                // as is the element a live find reads (`undefined` once removed).
+                let wrap = !live && (nullable || !ty.flattens_element());
                 (
                     format!("let mut {out}: {optional} = ::core::option::Option::None;"),
                     optional,
@@ -3956,13 +3974,14 @@ impl<'m> Emitter<'m> {
         input: &Expr,
         callback: Option<&Callback>,
         reverse: bool,
+        defined: bool,
         scope: &Scopes,
     ) -> Result<(Scalar, String)> {
         let ty = self.expression_type(input, scope)?;
         let Some(element) = ty.element() else {
             return invalid("sort requires an array");
         };
-        if ty.flattens_element() && !reverse {
+        if ty.flattens_element() && !reverse && !(defined && callback.is_some()) {
             // JavaScript sorts `undefined` elements after all others without calling the
             // comparator on them.
             return invalid("sorting optional elements is unsupported");
@@ -5230,6 +5249,28 @@ impl<'m> Emitter<'m> {
         let Some(element) = (if mapping { ty.yielded() } else { ty.element() }) else {
             return invalid("array callback methods require an array");
         };
+        // A live find reads each element when its turn comes: `undefined` once removed.
+        let live_find = live_handle
+            && matches!(
+                op,
+                Some(
+                    CallbackOp::Find
+                        | CallbackOp::FindIndex
+                        | CallbackOp::FindLast
+                        | CallbackOp::FindLastIndex
+                )
+            );
+        let element = if live_find {
+            if ty.flattens_element() {
+                return invalid("a live find over optional elements is unsupported");
+            }
+            let Some(optional) = Scalar::optional(element) else {
+                return invalid("a live find needs an element type that can be undefined");
+            };
+            optional
+        } else {
+            element
+        };
         if let Expr::Variable { name } = input
             && pushes(&callback.body, name)
         {
@@ -5503,8 +5544,19 @@ impl<'m> Emitter<'m> {
             } else {
                 slot.clone()
             };
+            let read = if live_find {
+                format!("let {slot} = {live}.with(|o| o.ref_{field}().get({position}).cloned());")
+            } else if op == Some(CallbackOp::Map) {
+                format!(
+                    "let ::core::option::Option::Some({slot}) = {live}.with(|o| o.ref_{field}().get({position}).cloned()) else {{ __tsr_out_{label}.push(::core::option::Option::None); continue; }};"
+                )
+            } else {
+                format!(
+                    "let ::core::option::Option::Some({slot}) = {live}.with(|o| o.ref_{field}().get({position}).cloned()) else {{ continue; }};"
+                )
+            };
             text = format!(
-                "let {length} = {live}.with(|o| o.ref_{field}().len());\n{pad}for {position} in {range} {{\n{pad2}let ::core::option::Option::Some({slot}) = {live}.with(|o| o.ref_{field}().get({position}).cloned()) else {{ continue; }};\n{pad2}let {item} = {element_ref};\n"
+                "let {length} = {live}.with(|o| o.ref_{field}().len());\n{pad}for {position} in {range} {{\n{pad2}{read}\n{pad2}let {item} = {element_ref};\n"
             );
         }
         for line in &prologue {
@@ -8579,7 +8631,8 @@ impl<'m> Emitter<'m> {
                 input,
                 callback,
                 reverse,
-            } => self.array_sort(input, callback.as_deref(), *reverse, scope)?,
+                defined,
+            } => self.array_sort(input, callback.as_deref(), *reverse, *defined, scope)?,
             Expr::ArrayPop { name, nullable } => {
                 let Some(local) = scope.get(name).filter(|local| local.mutable) else {
                     return invalid(format!("pop requires a mutable array: {name}"));
@@ -9179,7 +9232,9 @@ impl<'m> Emitter<'m> {
                 let Some(element) = ty.element() else {
                     return invalid("Array.fill requires an array type");
                 };
-                if !matches!(element, Scalar::F64 | Scalar::Bool | Scalar::Text) {
+                // `new Array(n)` of an array that may have holes fills it with holes (`None`).
+                let holes = element.defined().is_some();
+                if !holes && !matches!(element, Scalar::F64 | Scalar::Bool | Scalar::Text) {
                     return invalid("Array.fill requires numbers, booleans or strings");
                 }
                 let length = self.array_length(length, false, scope)?;
