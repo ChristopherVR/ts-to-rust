@@ -178,6 +178,8 @@ pub mod __tsr_gen {
 
     struct Inner<T, R, N> {
         state: State<R>,
+        /// What the suspended body holds that the cycle collector traces.
+        frame: GenFrame,
         channel: Arc<Mutex<Channel<T, R, N>>>,
         /// An iterator written by hand: its `next()` and `return()` methods, called for each
         /// request (it has no state of its own: it is never done, and never running).
@@ -185,7 +187,47 @@ pub mod __tsr_gen {
     }
 
     /// A generator object: a shared handle, so copies alias one generator.
-    pub struct Gen<T, R = (), N = ()>(Arc<Mutex<Inner<T, R, N>>>);
+    pub struct Gen<T, R = (), N = ()>(Arc<Shared<T, R, N>>);
+
+    /// A generator's state, and what the cycle collector keeps about it (see
+    /// `generator_cycles.rs`): a generator reached from a traced value is a node of the graph
+    /// the collector scans, which follows the values its suspended body captured.
+    struct Shared<T, R, N> {
+        inner: Mutex<Inner<T, R, N>>,
+        /// Whether the generator is in a candidate buffer.
+        buffered: ::core::sync::atomic::AtomicBool,
+        /// Its number plus one in the running collection, 0 outside one.
+        mark: ::core::sync::atomic::AtomicU32,
+        /// Buffers the generator as a candidate when a handle to it is dropped while others
+        /// remain; set once the generator has been traced.
+        rebuffer: ::std::sync::OnceLock<Rebuffer<T, R, N>>,
+    }
+
+    type Rebuffer<T, R, N> = fn(&Arc<Shared<T, R, N>>);
+
+    impl<T, R, N> ::core::ops::Deref for Shared<T, R, N> {
+        type Target = Mutex<Inner<T, R, N>>;
+        fn deref(&self) -> &Mutex<Inner<T, R, N>> {
+            &self.inner
+        }
+    }
+
+    fn shared<T, R, N>(inner: Inner<T, R, N>) -> Arc<Shared<T, R, N>> {
+        Arc::new(Shared {
+            inner: Mutex::new(inner),
+            buffered: ::core::sync::atomic::AtomicBool::new(false),
+            mark: ::core::sync::atomic::AtomicU32::new(0),
+            rebuffer: ::std::sync::OnceLock::new(),
+        })
+    }
+
+    // @object-cycles
+
+    // @suspended-frames
+    /// What the cycle collector traces through a suspended body: nothing unless the program
+    /// has objects on reference cycles, which replaces this with `generator_cycles.rs`.
+    type GenFrame = ::core::marker::PhantomData<()>;
+    // @suspended-frames-end
 
     // Array.from closes the iterator if the mapper throws, preserving the
     // mapper error even when the iterator's return method also fails.
@@ -241,11 +283,12 @@ pub mod __tsr_gen {
                 forwarded: false,
             }));
             let body: Body<R> = Box::pin(start(Co(channel.clone())));
-            Self(Arc::new(Mutex::new(Inner {
+            Self(shared(Inner {
                 state: State::Start(body),
+                frame: Default::default(),
                 channel,
                 methods: None,
-            })))
+            }))
         }
 
         /// An iterator literal with its own `next()` and optional `return()` and `throw()`.
@@ -254,15 +297,16 @@ pub mod __tsr_gen {
             ret: Option<Method<R, T, R>>,
             throw: Option<Method<Error, T, R>>,
         ) -> Self {
-            Self(Arc::new(Mutex::new(Inner {
+            Self(shared(Inner {
                 state: State::Done,
+                frame: Default::default(),
                 channel: Arc::new(Mutex::new(Channel {
                     yielded: None,
                     resume: None,
                     forwarded: false,
                 })),
                 methods: Some((next, ret, throw)),
-            })))
+            }))
         }
 
         // A running generator holds its lock. Only generators have a running
@@ -406,6 +450,16 @@ pub mod __tsr_gen {
                     ));
                 }
             };
+            let step = Self::run_body(&mut inner, how);
+            if matches!(inner.state, State::Done) {
+                // A done generator keeps nothing its body captured.
+                inner.frame = Default::default();
+            }
+            step
+        }
+
+        /// Resumes the body of a generator that is not running, under its lock.
+        fn run_body(inner: &mut Inner<T, R, N>, how: Resume<N, R>) -> Result<Step<T, R>, Error> {
             let mut body = match (::core::mem::replace(&mut inner.state, State::Done), how) {
                 (State::Done | State::Start(_), Resume::Return(value)) => {
                     // `return()` before the body starts completes it without running it.

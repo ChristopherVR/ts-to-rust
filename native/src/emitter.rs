@@ -742,7 +742,7 @@ impl<'m> Emitter<'m> {
             // Promises a traced value holds are nodes of the cycle collector when the program
             // has one (see `promise_cycles.rs`).
             runtime = if emitter.output.borrow().contains("pub mod __tsr_object {") {
-                runtime
+                without_region(&runtime, "    // @suspended-frames\n", "    // @suspended-frames-end\n")
                     .replacen(
                         "    type Hook<T> = ::core::marker::PhantomData<fn(&T)>;\n",
                         "    type Hook<T> = Option<fn(&T, &mut super::__tsr_object::Tracer)>;\n",
@@ -779,10 +779,20 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the generator runtime");
             }
             emitter.output.borrow_mut().push('\n');
-            emitter
-                .output
-                .borrow_mut()
-                .push_str(include_str!("generator_runtime.rs"));
+            let runtime = include_str!("generator_runtime.rs");
+            // Generator objects a traced value holds are nodes of the cycle collector when the
+            // program has one (see `generator_cycles.rs`).
+            let runtime = if emitter.output.borrow().contains("pub mod __tsr_object {") {
+                without_region(runtime, "    // @suspended-frames\n", "    // @suspended-frames-end\n")
+                    .replacen(
+                        "    // @object-cycles\n",
+                        include_str!("generator_cycles.rs"),
+                        1,
+                    )
+            } else {
+                runtime.replacen("    // @object-cycles\n", "", 1)
+            };
+            emitter.output.borrow_mut().push_str(&runtime);
         }
         if emitter.output.borrow().contains("self::__tsr_normalize::") {
             if emitter.uses_global_name("__tsr_normalize")
@@ -12209,6 +12219,17 @@ fn breaks(body: &[Stmt]) -> bool {
     loop_control(body, |statement| {
         matches!(statement, Stmt::Break | Stmt::GenStep { .. })
     })
+}
+
+/// `text` without the lines from `start` through `end` (a runtime's default definitions that
+/// another file replaces).
+fn without_region(text: &str, start: &str, end: &str) -> String {
+    match (text.find(start), text.find(end)) {
+        (Some(from), Some(to)) if from <= to => {
+            format!("{}{}", &text[..from], &text[to + end.len()..])
+        }
+        _ => text.to_owned(),
+    }
 }
 
 fn visibility(exported: bool) -> &'static str {
