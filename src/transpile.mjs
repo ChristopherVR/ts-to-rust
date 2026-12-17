@@ -676,7 +676,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const views = createBufferViews({ ts, checker, fail, viewKinds, isDefaultLibrary,
     expression: (node, locals) => expression(node, locals), builtin: identifier => builtin(identifier),
     ownedTyped: (node, locals) => newTyped(node, locals), coerce: (value, target, node) => coerce(value, target, node),
-    condition: (node, locals) => condition(node, locals) });
+    condition: (node, locals) => condition(node, locals), insideCaughtBlock: node => insideCaughtBlock(node),
+    bigintOperation: (op, left, right) => bigintOperation(op, left, right),
+    sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
   // Dynamically typed values (src/dynamic.mjs).
   const dynamic = createDynamic({ checker, fail, expression: (node, locals) => expression(node, locals),
     reasonView, plainLink: node => plainLinks.has(node), dynamicThis: () => currentThis?.type === DYN,
@@ -7676,6 +7678,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
         }
         if (left.type === 'bytes' || right.type === 'bytes') fail(node, 'Uint8Array identity is not supported');
+        // A view of a shared buffer, or the buffer, compared with one of the same kind that may
+        // be undefined (`h.views[0] === first`): both sides optional, compared by identity.
+        const handleType = type => definedOf(type) ?? type;
+        if (left.type !== right.type && handleType(left.type) === handleType(right.type)
+            && (viewKindOf(handleType(left.type)) || handleType(left.type) === 'host<arraybuffer>')) {
+          const type = definedOf(left.type) ? left.type : right.type;
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+            left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
+        }
         if (handleOf(left.type) && handleOf(right.type) && left.type !== right.type) {
           // Object identity, one side possibly undefined.
           const type = definedOf(left.type) ? left.type : right.type;
@@ -10815,7 +10826,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression)) root = stripParens(root.expression.expression);
       const symbol = ts.isIdentifier(root) && checker.getSymbolAtLocation(root);
       if (!symbol && !typedMap) fail(target.expression, 'a typed array callback method needs the array held by a name');
-      for (const arg of node.arguments) {
+      // A view of a shared buffer is a handle: its callback may use it (see `views.snapshot`).
+      const viewed = viewKindOf(held);
+      for (const arg of viewed ? [] : node.arguments) {
         (function scan(child) {
           if (symbol && ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
             fail(child, 'a typed array callback cannot use the array it iterates');
@@ -10823,7 +10836,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ts.forEachChild(child, scan);
         })(arg);
       }
-      input = { type: arrayOf(bigTyped(typed) ? 'bigint' : 'f64'), ir: { kind: 'typedtoarray', input: expression(target.expression, locals).ir } };
+      const elements = expression(target.expression, locals);
+      // A view read live gives its elements one at a time (`views.live`).
+      input = { type: arrayOf(bigTyped(typed) ? 'bigint' : 'f64'), ir: elements.ir.kind === 'host' && elements.ir.op.startsWith('views.live:')
+        ? elements.ir : { kind: 'typedtoarray', input: elements.ir } };
     } else input = readShared(expression(target.expression, locals), target.expression);
     const element = elementOf(input.type);
     if (!element) fail(target.expression, 'array callback methods require an array of supported values');
@@ -16074,6 +16090,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       if (tags.has(type)) return word(tags.get(type));
+      // A buffer handle of a program with views (src/buffer-views.mjs): shared or not.
+      if (type === 'host<arraybuffer>') {
+        return { kind: 'conditional', test: { kind: 'host', op: 'views.is_shared', args: [ir] },
+          yes: word('SharedArrayBuffer'), no: word('ArrayBuffer') };
+      }
+      if (viewKindOf(type)) {
+        const kind = viewKindOf(type);
+        return word(kind === 'view' ? 'DataView' : [...TYPED_ARRAYS].find(([, typed]) => typed === kind)[0]);
+      }
       if (nullishOf(type)) return { kind: 'conditional', test: { kind: 'isundefined', value: ir, negate: false },
         yes: word('Undefined'), no: { kind: 'conditional', test: { kind: 'nullish', op: 'isnull', value: ir },
           yes: word('Null'), no: tagOf(nullishOf(type), { kind: 'unwrap', value: { kind: 'unwrap', value: ir } }) } };
@@ -17012,6 +17037,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = node.arguments ?? [];
     if (bigTyped(type)) {
       // A length, an array of bigints or a typed array of the same kind (copied).
+      if (args.some(arg => !ts.isSpreadElement(arg) && views.kindOfType(checker.getTypeAtLocation(arg)) === 'buffer')) {
+        views.request(node, [typedOf(type)], `a ${node.expression.text} over an ArrayBuffer needs its kind to be a view of a shared buffer`);
+      }
       if (args.length > 1) fail(node, 'typed arrays over a shared buffer (offset and length arguments) are unsupported');
       if (!args.length) return { type, ir: { kind: 'typednew', type, length: { kind: 'literal', type: 'f64', value: '0' } } };
       if (ts.isSpreadElement(args[0])) fail(args[0], 'spread arguments are unsupported');
@@ -21004,6 +21032,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         }
         let input = expression(iteratedNode, locals);
+        const viewLoop = !node.awaitModifier && !arrayMethod && !pattern && !fields && views.forOf(node, input);
+        if (viewLoop) {
+          // A view of a shared buffer, read live (see `views.forOf`): from the handle evaluated
+          // once, each step compares the index with the view's length then and reads the element.
+          const bodyScope = new Map(locals);
+          const local = bindLocal(list.declarations[0].name, { type: viewLoop.element, mutable: scope === ts.NodeFlags.Let }, bodyScope);
+          const handle = { kind: 'variable', name: '__tsr_live' + forOfEntries++ };
+          const index = { kind: 'variable', name: '__tsr_index' + forOfEntries++ };
+          const body = lowerList(ts.isBlock(node.statement) ? node.statement.statements : [node.statement], bodyScope, result, true);
+          generators.checkSuspendedLoop(node, input.ir);
+          return [
+            { kind: 'let', name: handle.name, type: input.type, mutable: false, value: viewLoop.start },
+            { kind: 'let', name: index.name, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
+            { kind: 'while', test: { kind: 'binary', op: '<', left: index, right: viewLoop.length(handle) }, body: [
+              { kind: 'let', name: local.name, type: viewLoop.element, mutable: scope === ts.NodeFlags.Let, value: viewLoop.at(handle, index) },
+              { kind: 'assign', name: index.name, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } },
+              ...body,
+            ] },
+          ];
+        }
         if (input.type === 'host<urlsearchparams>') input = generators.paramsIterator(input);
         // `for await` over an async iterator written by hand: its own next() and return().
         const source = node.awaitModifier && asyncClassIterator(input, node.expression);

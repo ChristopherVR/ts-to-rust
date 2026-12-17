@@ -5408,7 +5408,11 @@ impl<'m> Emitter<'m> {
         } else {
             None
         };
+        // A view of a shared buffer the callback may write: each element read when its turn
+        // comes (see `live_view`).
+        let view_live = self.live_view(input, scope, label)?;
         let live = live_handle
+            || view_live.is_some()
             || matches!(
                 input,
                 Expr::Dyn {
@@ -5441,7 +5445,9 @@ impl<'m> Emitter<'m> {
         } else {
             None
         };
-        let receiver = if let Some((prelude, handle, _)) = &live_source {
+        let receiver = if let Some((receiver, _)) = &view_live {
+            receiver.clone()
+        } else if let Some((prelude, handle, _)) = &live_source {
             let mut lines = prelude.clone();
             lines.push(format!("let __tsr_live_{label} = {handle};"));
             lines.join(" ")
@@ -5544,6 +5550,15 @@ impl<'m> Emitter<'m> {
         let pad2 = "    ".repeat(depth + 2);
         let (pattern, iterator) = if live_source.is_some() {
             (item.clone(), String::new())
+        } else if let Some((_, elements)) = &view_live {
+            // Each element is a new value: an owned one (a bigint) is lent as the others are.
+            if element.is_owned() {
+                let value = format!("{item}_value");
+                prologue.insert(0, format!("let {item} = &{value};"));
+                (value, elements.clone())
+            } else {
+                (item.clone(), elements.clone())
+            }
         } else if mapping {
             let source = self.expression(input, scope)?.rust;
             let step = format!("__tsr_step_{label}");
