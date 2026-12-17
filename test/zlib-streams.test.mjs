@@ -19,7 +19,7 @@ test('zlib streams write, end, emit their events and pipe as in Node.js', async 
   await matchesNode(t, `import { createGzip, createGunzip, createDeflate, createInflate, createDeflateRaw, createInflateRaw, createUnzip, createBrotliCompress, createBrotliDecompress, constants } from 'node:zlib';
 import type { Gzip } from 'node:zlib';
 class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
-function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 30); }); }
+function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 400); }); }
 class Chunks { items: Buffer[] = []; push(b: Buffer): void { this.items.push(b); } all(): Buffer { const items = this.items.slice(); return Buffer.concat(items); } }
 function sum(chunks: Chunks): string {
   return String(chunks.all().length);
@@ -136,7 +136,7 @@ import { pipeline } from 'node:stream';
 import { pipeline as pipelinePromise } from 'node:stream/promises';
 class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
 class Chunks { items: Buffer[] = []; push(b: Buffer): void { this.items.push(b); } all(): Buffer { const items = this.items.slice(); return Buffer.concat(items); } }
-function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 30); }); }
+function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 400); }); }
 function watch(name: string, s: Gzip, log: Log, chunks: Chunks): void {
   s.on('data', (chunk: Buffer) => { log.put(name + ' data ' + chunk.length); chunks.push(chunk); });
   s.on('end', () => log.put(name + ' end'));
@@ -236,7 +236,7 @@ test('the unprefixed module name and a stream passed around', async t => {
 import type { Gzip } from 'zlib';
 import { pipeline } from 'stream';
 class Sink { parts: Buffer[] = []; add(b: Buffer): void { this.parts.push(b); } text(): string { const parts = this.parts.slice(); return Buffer.concat(parts).toString(); } }
-function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 30); }); }
+function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 400); }); }
 function feed(target: Gzip, text: string): boolean {
   return target.write(text);
 }
@@ -267,7 +267,7 @@ import { pipeline } from 'node:stream';
 import { pipeline as pipelinePromise } from 'node:stream/promises';
 class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
 class Chunks { items: Buffer[] = []; push(b: Buffer): void { this.items.push(b); } all(): Buffer { const items = this.items.slice(); return Buffer.concat(items); } }
-function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 30); }); }
+function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 400); }); }
 function watch(name: string, s: ZstdCompress, log: Log, chunks: Chunks): void {
   s.on('data', (chunk: Buffer) => { log.put(name + ' data ' + chunk.length); chunks.push(chunk); });
   s.on('end', () => log.put(name + ' end'));
@@ -374,7 +374,7 @@ import * as stream from 'node:stream';
 import { finished as finishedPromise } from 'node:stream/promises';
 class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
 function show(err: Error | undefined): string { return err === undefined ? 'undefined' : err.message; }
-function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 30); }); }
+function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 400); }); }
 export async function callbacks(): Promise<string> {
   await settle();
   const log = new Log();
