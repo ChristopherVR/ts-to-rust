@@ -319,6 +319,63 @@ pub mod __tsr_js {
             id: u64,
             result: Result<Value, Thrown>,
         },
+        /// Read, write or list the properties of held value `id`, a value the package threw
+        /// that stays in JavaScript (see `JsReason`).
+        Foreign {
+            id: u64,
+            op: ForeignOp,
+            reply: mpsc::Sender<Reply>,
+        },
+    }
+
+    /// What `Msg::Foreign` does: a property's value and an assigned value travel as the data of
+    /// an error (a primitive, plain data, or a further held value).
+    enum ForeignOp {
+        Get(Vec<u16>),
+        Set(Vec<u16>, Thrown),
+        Has(Vec<u16>, bool),
+        Delete(Vec<u16>),
+        Keys,
+        Entries,
+    }
+
+    /// A caught value's property read, write or own enumerable entries, run in JavaScript when
+    /// the package threw it and it is not plain data (getters and setters run there, as in
+    /// Node.js); `None` for every other caught value.
+    fn foreign(reason: &Thrown, op: ForeignOp) -> Option<Result<Data, Thrown>> {
+        let JsReason(object) = reason.instance_object::<JsReason>()?;
+        let id = object.id();
+        Some(exchange(|reply| Msg::Foreign { id, op, reply }, &mut []).map(|value| match value {
+            Value::Reason(thrown) => data::reason_value(&thrown),
+            _ => Data::Undefined,
+        }))
+    }
+
+    fn foreign_get(reason: &Thrown, key: &[u16]) -> Option<Result<Data, Thrown>> {
+        foreign(reason, ForeignOp::Get(key.to_vec()))
+    }
+
+    fn foreign_set(reason: &Thrown, key: &[u16], item: &Data) -> Option<Result<(), Thrown>> {
+        foreign(reason, ForeignOp::Set(key.to_vec(), data::into_reason(item.clone()))).map(|result| result.map(|_| ()))
+    }
+
+    fn foreign_has(reason: &Thrown, key: &[u16], own: bool) -> Option<Result<bool, Thrown>> {
+        foreign(reason, ForeignOp::Has(key.to_vec(), own)).map(|result| result.map(|found| matches!(found, Data::Bool(true))))
+    }
+
+    fn foreign_delete(reason: &Thrown, key: &[u16]) -> Option<Result<bool, Thrown>> {
+        foreign(reason, ForeignOp::Delete(key.to_vec())).map(|result| result.map(|done| matches!(done, Data::Bool(true))))
+    }
+
+    fn foreign_keys(reason: &Thrown) -> Option<Result<Vec<Vec<u16>>, Thrown>> {
+        foreign(reason, ForeignOp::Keys).map(|result| Ok(result?.entries()?.into_iter().map(|(_, key)| key.as_text()).collect()))
+    }
+
+    fn foreign_entries(reason: &Thrown) -> Option<Result<Vec<(Vec<u16>, Data)>, Thrown>> {
+        foreign(reason, ForeignOp::Entries).map(|result| {
+            let flat: Vec<Data> = result?.entries()?.into_iter().map(|(_, item)| item).collect();
+            Ok(flat.chunks_exact(2).map(|pair| (pair[0].as_text(), pair[1].clone())).collect())
+        })
     }
 
     enum Reply {
@@ -366,6 +423,14 @@ pub mod __tsr_js {
 
     /// Starts the JavaScript thread on first use.
     pub fn start(bundle: &'static Bundle) {
+        let _ = data::FOREIGN.set(data::Foreign {
+            get: foreign_get,
+            set: foreign_set,
+            entries: foreign_entries,
+            keys: foreign_keys,
+            has: foreign_has,
+            delete: foreign_delete,
+        });
         ENGINE.get_or_init(|| {
             let (sender, receiver) = mpsc::channel();
             ::std::thread::Builder::new()
@@ -756,6 +821,11 @@ pub mod __tsr_js {
     },
     programReasonKey: value => programKeys.get(value),
     hasOwn: (object, key) => Object.prototype.hasOwnProperty.call(object, key),
+    readKey: (object, key) => object[key],
+    writeKey(object, key, value) { 'use strict'; object[key] = value; },
+    hasKey: (object, key, own) => own ? Object.hasOwn(object, key) : key in object,
+    deleteKey(object, key) { 'use strict'; return delete object[key]; },
+    ownKeys: object => Object.keys(object),
     // Read descriptors, never getters. Each object gets one row even if it
     // occurs in several properties or points back to an ancestor.
     reasonGraph(roots, maxLength) {
@@ -1615,6 +1685,7 @@ pub mod __tsr_js {
                     self.method::<()>("lifecycle", (event,)).map_err(|e| self.thrown(e))?;
                     if event == "beforeExit" { self.drain() } else { Ok(Value::Undefined) }
                 }),
+                Msg::Foreign { id, op, reply } => self.respond(&reply, || self.foreign(id, op)),
                 Msg::Task { id, reply } => self.respond(&reply, || {
                     self.method::<()>("runTask", (id as f64,))
                         .map(|()| Value::Undefined)
@@ -1629,6 +1700,49 @@ pub mod __tsr_js {
                         Err(thrown) => (false, self.error_value(thrown)),
                     };
                     let _ = self.method::<()>("resolveRust", (id as f64, ok, value));
+                }
+            }
+        }
+
+        /// `Msg::Foreign` on the JavaScript thread.
+        fn foreign(&self, id: u64, op: ForeignOp) -> Result<Value, Thrown> {
+            let object: q::Value = self.method("get", (id as f64,)).map_err(|e| self.thrown(e))?;
+            let carried = |value: Data| Value::Reason(Arc::new(data::into_reason(value)));
+            match op {
+                ForeignOp::Get(key) => {
+                    let key = self.string(key).map_err(|e| self.thrown(e))?;
+                    let value: q::Value = self.method("readKey", (object, key)).map_err(|e| self.thrown(e))?;
+                    Ok(carried(data::reason_value(&self.describe(value))))
+                }
+                ForeignOp::Set(key, item) => {
+                    let key = self.string(key).map_err(|e| self.thrown(e))?;
+                    let item = self.write_data(Some(&data::reason_value(&item))).map_err(|e| self.thrown(e))?;
+                    self.method::<()>("writeKey", (object, key, item)).map_err(|e| self.thrown(e))?;
+                    Ok(Value::Undefined)
+                }
+                ForeignOp::Has(key, own) => {
+                    let key = self.string(key).map_err(|e| self.thrown(e))?;
+                    let found: bool = self.method("hasKey", (object, key, own)).map_err(|e| self.thrown(e))?;
+                    Ok(carried(Data::Bool(found)))
+                }
+                ForeignOp::Delete(key) => {
+                    let key = self.string(key).map_err(|e| self.thrown(e))?;
+                    let done: bool = self.method("deleteKey", (object, key)).map_err(|e| self.thrown(e))?;
+                    Ok(carried(Data::Bool(done)))
+                }
+                ForeignOp::Keys => {
+                    let keys: Vec<q::Value> = self.method("ownKeys", (object,)).map_err(|e| self.thrown(e))?;
+                    let keys = keys.iter().map(|key| self.units(key).map(Data::Text)).collect::<Result<Vec<_>, _>>()?;
+                    Ok(carried(Data::array(keys)))
+                }
+                ForeignOp::Entries => {
+                    let flat: Vec<q::Value> = self.method("entries", (object,)).map_err(|e| self.thrown(e))?;
+                    let mut items = Vec::with_capacity(flat.len());
+                    for pair in flat.chunks_exact(2) {
+                        items.push(Data::Text(self.units(&pair[0])?));
+                        items.push(data::reason_value(&self.describe(pair[1].clone())));
+                    }
+                    Ok(carried(Data::array(items)))
                 }
             }
         }
