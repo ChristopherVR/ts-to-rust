@@ -146,11 +146,6 @@ const data = { codes: [7], msg: 'bad' };
 function fail(): void { throw { ...data }; }
 export function run(): string { try { fail(); return 'no'; } catch (e) { return JSON.stringify(e); } }`,
     /the module's record data cannot become a dynamically typed value/],
-    ['an optional chain past a caught method call', `
-class Bag { list(): number[] { return [1]; } }
-function f(): void { throw new Bag(); }
-export function run(): string { try { f(); return 'no'; } catch (e: any) { return \`\${e?.list().length}\`; } }`,
-    /reading properties of a caught value that may be an object of a class not extending Error or a function is unsupported; narrow it with instanceof first/],
   ]);
 });
 

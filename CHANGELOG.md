@@ -5,6 +5,18 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- More common TypeScript compiles and matches Node.js: `const { done, value } = await reader.read()`
+  (also of `response.body`) and other destructuring of a call's result whose fields hold arrays,
+  typed arrays, Maps or Sets; `String(x)`, templates and `join` of arrays, of optional arrays and of
+  arrays mixing numbers, strings and booleans (`[n, n, text].join(' ')`); `===` between a host
+  object or class instance that may be `undefined` and a defined one; a function given to a local
+  declared as a union (`const one: string | Fn = n => n - 1`); `Boolean(x)` of any value a
+  condition takes; `new X();` as a statement; `PromiseLike<T>` results in a program with no
+  thenable class (a promise); `p["x"]` of a class instance (as `p.x`); `e?.method().x` of an unnarrowed caught value;
+  and destructuring assignments used as values in the right operand of `&&`, `||` or `??`, a branch
+  of `?:`, a loop condition or after a call, which now run in place. Changing a collection
+  destructured from a record, and destructuring an existing array there, fail at conversion with a
+  message that says why.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`

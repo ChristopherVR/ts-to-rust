@@ -1378,7 +1378,10 @@ impl<'a> Effects<'a> {
                 }
                 self.expression(input);
             }
-            Expr::Variable { name } | Expr::Move { name } | Expr::Copy { name } => {
+            Expr::Variable { name }
+            | Expr::Move { name }
+            | Expr::Copy { name }
+            | Expr::MoveField { name, .. } => {
                 self.names.insert(name);
                 *self.reads.entry(name).or_default() += 1;
             }
