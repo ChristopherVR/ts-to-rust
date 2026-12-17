@@ -4365,3 +4365,40 @@ export async function caught(): Promise<string> {
 }
 `, ['caught']);
 });
+
+// `await p` of a `Promise<T> | undefined` (or `| null`) awaits the promise when it is set, so a
+// rejection throws into the catch clause; otherwise it gives the empty value. Either takes one job.
+test('awaiting an optional promise awaits it when it is set', async t => {
+  await compareAwaited(t, `
+const log: string[] = [];
+class Kept {
+  static failed?: Promise<void>;
+  static value?: Promise<number>;
+}
+function tick(name: string): void { queueMicrotask(() => log.push(name)); }
+async function step(label: string, p: Promise<number> | undefined): Promise<void> {
+  tick(label + ' t1');
+  Promise.resolve().then(() => log.push(label + ' a')).then(() => log.push(label + ' b')).then(() => log.push(label + ' c'));
+  const v = await p;
+  log.push(label + ' got ' + String(v));
+}
+export async function optional(): Promise<string> {
+  try { await Kept.failed; log.push('undefined passes'); } catch (e) { log.push('caught ' + String(e)); }
+  Kept.failed = Promise.reject(new Error('bad'));
+  try { await Kept.failed; log.push('not caught'); } catch (e) { log.push('caught ' + (e as Error).message); }
+  Kept.value = Promise.resolve(7);
+  const v = await Kept.value;
+  log.push('value ' + String(v));
+  await step('def', Promise.resolve(3));
+  await step('undef', undefined);
+  return log.join(',');
+}
+class K { static p: Promise<number> | null = null; }
+export async function nulls(): Promise<string> {
+  const a = await K.p;
+  K.p = Promise.resolve(2);
+  const b = await K.p;
+  return String(a) + ' ' + String(b);
+}
+`, ['optional', 'nulls']);
+});

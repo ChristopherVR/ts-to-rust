@@ -782,7 +782,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Async functions and promises (see src/promises.mjs).
   const implicitReasons = [];
   const promises = createPromiseLowering({
-    ownedType, notePrimitiveReason,
+    ownedType, notePrimitiveReason, optionalOf,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
     // The roots of the program classes a PromiseLike value may hold, as `{ type, instance }`.

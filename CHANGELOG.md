@@ -14,7 +14,9 @@ release workflow uses it as the GitHub release notes.
   takes a `DataView`. `class X<T> extends Promise<T>` works as `X<undefined>` and `X<void>`.
   `instanceof` of a generic class with static members, and class values beside node:util calls,
   compile. A conversion error in a member of a class extending Promise, or in code generated
-  for a class value, points at that member or class instead of the start of the file.
+  for a class value, points at that member or class instead of the start of the file. `await p` of a
+  `Promise<T> | undefined` awaits the promise when it is set (a rejection throws into the catch
+  clause) instead of passing the promise on as a value.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`

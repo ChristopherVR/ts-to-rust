@@ -1445,6 +1445,20 @@ export function createPromiseLowering(ctx) {
       const operand = ctx.stripParens(node.expression);
       const settled = settleUnion(value, node, true);
       if (settled) return settled;
+      // `await p` of a `Promise<T> | undefined`: the promise when it is set, else `undefined` (one
+      // job either way, as for a promise or a plain value).
+      const held = promisedOf(ctx.definedOf(value.type) ?? '');
+      if (held) {
+        const name = ctx.receiverName();
+        const input = { kind: 'variable', name };
+        const awaited = { kind: 'await', value: { kind: 'unwrap', value: input }, fresh: false };
+        const type = held === 'void' ? 'void' : ctx.optionalOf(held);
+        const empty = held === 'void' ? { kind: 'await', value: { kind: 'void' }, fresh: true }
+          : { kind: 'await', value: { kind: 'undefined', type }, fresh: true };
+        return { type, ir: { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
+          test: { kind: 'isundefined', value: input, negate: false }, yes: empty,
+          no: held === 'void' ? awaited : { kind: 'some', value: awaited } } } };
+      }
       const inner = promisedOf(value.type);
       const fresh = assimilated.has(value)
         || !(ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand));
