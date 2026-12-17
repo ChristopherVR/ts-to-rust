@@ -1419,8 +1419,47 @@ export function createHost(ctx) {
     ['__tsrBrotliEncoderFinish', ['zlib.brotliEncoderFinish', ['f64'], 'f64']],
     ['__tsrBrotliEncoderChunk', ['zlib.brotliEncoderChunk', ['f64'], 'typed<u8>']],
     ['__tsrBrotliEncoderClose', ['zlib.brotliEncoderClose', ['f64'], 'void']],
+    // The handles of node:zlib's stream classes (src/node-streams-runtime.ts).
+    ['__tsrZlibHandleWrite', ['zlib.zlibHandleWrite', ['f64', 'f64', 'bytes', 'f64'], 'f64']],
+    ['__tsrZlibHandleOutput', ['zlib.zlibHandleOutput', ['f64'], 'typed<u8>']],
+    ['__tsrZlibHandleError', ['zlib.zlibHandleError', ['f64'], 'error']],
+    ['__tsrZlibHandleClose', ['zlib.zlibHandleClose', ['f64'], 'void']],
+    ['__tsrBrotliHandleWrite', ['zlib.brotliHandleWrite', ['f64', 'f64', 'bytes', 'f64'], 'f64']],
+    ['__tsrBrotliHandleOutput', ['zlib.brotliHandleOutput', ['f64'], 'typed<u8>']],
+    ['__tsrBrotliHandleError', ['zlib.brotliHandleError', ['f64'], 'error']],
+    ['__tsrBrotliHandleClose', ['zlib.brotliHandleClose', ['f64'], 'void']],
   ]);
+  // `__tsrZlibStreamOpen(mode, options)`, which src/node-streams.mjs writes for
+  // `createGzip(options)` and the other stream classes: the handle of Node.js's mode (1 DEFLATE
+  // to 9 BROTLI_ENCODE), with the options packed as the synchronous forms pack them.
+  function zlibStreamOpen(node) {
+    if (!ts.isIdentifier(node.expression) || node.expression.text !== '__tsrZlibStreamOpen') return undefined;
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body) return undefined;
+    const [modeArg, optionsArg, nameArg] = node.arguments;
+    const mode = Number(strip(modeArg).text);
+    const name = strip(nameArg).text;
+    const options = optionsArg && !ctx.isUndefined(strip(optionsArg)) ? optionsArg : undefined;
+    if (mode >= 8) {
+      if (mode === 8 && options) fail(options, `the options of ${name} are unsupported`);
+      const [packed, sizeHint] = mode === 9 ? brotliOptions(options, name) : [0, 0];
+      return host('zlib.brotliHandleOpen', [bits(mode), bits(packed), bits(sizeHint)], 'f64');
+    }
+    const compressing = mode === 1 || mode === 3 || mode === 5;
+    if (!compressing && options) fail(options, `the options of ${name} are unsupported`);
+    const packed = compressing ? zlibOptions(options, { 1: 0, 3: 2, 5: 1 }[mode], name) : 0;
+    return host('zlib.zlibHandleOpen', [bits(mode), bits(packed), bits(0)], 'f64');
+  }
+
   function inflaterCall(node, locals) {
+    const opened = zlibStreamOpen(node);
+    if (opened) return opened;
+    if (ts.isIdentifier(node.expression) && node.expression.text === '__tsrZlibHandleTurn' && node.arguments.length === 1) {
+      const declaration = checker.getResolvedSignature(node)?.declaration;
+      if (declaration && ts.isFunctionDeclaration(declaration) && !declaration.body) {
+        return host('zlib.handleTurn', [abortListener(node.arguments[0], locals)], 'void');
+      }
+    }
     if (!ts.isIdentifier(node.expression) || !INFLATER_OPS.has(node.expression.text)) return undefined;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body

@@ -133,6 +133,8 @@ pub mod __tsr_async {
         host: VecDeque<Arc<HostSlot>>,
         /// `setImmediate` callbacks (Node.js's check phase), with their ids.
         immediates: VecDeque<(u64, Job)>,
+        /// Whether the loop is running host tasks (Node.js's poll phase).
+        polling: bool,
         /// A job queue this loop shares with another engine (see `attach`), and the jobs it
         /// holds for this loop by id.
         external: Option<Arc<dyn External>>,
@@ -389,6 +391,24 @@ pub mod __tsr_async {
                 uncaught(&error);
             }
         })) as f64
+    }
+
+    /// A callback that work done on Node.js's thread pool runs when it completes: it runs in a
+    /// host task (the poll phase) and an error it throws is uncaught.
+    /// Work queued from a host task completes in the next turn's poll phase, after this turn's
+    /// immediates.
+    pub fn host_callback(callback: impl FnOnce() -> Result<(), Error> + Send + 'static) {
+        let (promise, done) = host_pending::<()>();
+        promise.observe(move |_| {
+            if let Err(error) = callback() {
+                uncaught(&error);
+            }
+        });
+        if with_loop(|state| state.polling) {
+            set_immediate(Box::new(move || done.done(Ok(()))));
+        } else {
+            done.done(Ok(()));
+        }
     }
 
     /// `clearImmediate(handle)` in compiled code, of a handle that may be `undefined`; an id of
@@ -2075,6 +2095,7 @@ pub mod __tsr_async {
                 }
             }
             // Poll phase: host operations that have finished, in the order they started.
+            with_loop(|state| state.polling = true);
             while oldest_host().is_some_and(|slot| slot.finished()) {
                 if let Some(job) = next_host_task() {
                     job();
@@ -2084,6 +2105,7 @@ pub mod __tsr_async {
                     break;
                 }
             }
+            with_loop(|state| state.polling = false);
             if yield_requested() {
                 continue;
             }

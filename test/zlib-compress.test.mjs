@@ -5,7 +5,8 @@
 // Brotli compression (a port of the encoder of Node.js's bundled Brotli) must give Node.js's bytes
 // for every quality and parameter, through brotliCompressSync, brotliCompress and
 // CompressionStream('brotli'); scripts/brotli-compare.mjs checks far more inputs than these.
-// zlib's stream classes and Zstandard compression still fail at conversion.
+// Zstandard compression still fails at conversion; test/zlib-streams.test.mjs covers the stream
+// classes.
 import { test } from 'node:test';
 import { matchesNode } from './support/host.mjs';
 import { rejects } from './support/compare.mjs';
@@ -405,8 +406,6 @@ export async function piped(): Promise<string> {
 
 test('compression forms that are not supported fail at conversion', async t => {
   await rejects(t, [
-    ['a Brotli stream class', "import { createBrotliCompress } from 'node:zlib'; export function f(): void { createBrotliCompress(); }",
-      /createBrotliCompress/u],
     ['a Brotli quality known at run time', "import { brotliCompressSync, constants } from 'node:zlib'; export function f(quality: number): number { return brotliCompressSync('x', { params: { [constants.BROTLI_PARAM_QUALITY]: quality } }).length; }",
       /Brotli parameter's value must be a number or boolean literal/u],
     ['a Brotli parameter Node.js does not know', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { params: { 9: 1 } }).length; }",
@@ -425,8 +424,6 @@ test('compression forms that are not supported fail at conversion', async t => {
       /level, windowBits, memLevel and strategy|number literal/u],
     ['a dictionary', "import { deflateSync } from 'node:zlib'; export function f(): number { return deflateSync('x', { dictionary: Buffer.from('x') } as {}).length; }",
       /object literal|supports the options/u],
-    ['a zlib stream', "import { createDeflate } from 'node:zlib'; export function f(): void { createDeflate(); }",
-      /createDeflate/u],
     ['a CompressionStream format outside the formats', "export function f(format: 'gzip' | 'zip'): void {\n  // @ts-ignore Node.js's format\n  new CompressionStream(format);\n}",
       /CompressionStream takes a format/u],
   ]);

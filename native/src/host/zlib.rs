@@ -11996,6 +11996,172 @@ pub mod __tsr_host_zlib {
     }
     // @end-helper
 
+    // @helper host_brotli_handle
+    /// The handles of node:zlib's Brotli stream classes (`createBrotliCompress()`,
+    /// `createBrotliDecompress()`; see src/node-streams-runtime.ts), by number: Node.js's
+    /// `BrotliEncoderContext` and `BrotliDecoderContext`, called once per pass as the zlib
+    /// handles are (`zlib_handle_write`). Modes 8 (decode) and 9 (encode). The encoder's bytes do
+    /// not depend on how its output is taken, so it encodes a write at its first pass and hands
+    /// the bytes out pass by pass.
+    enum BrotliCoder {
+        Decode(
+            ::std::boxed::Box<
+                ::brotli_decompressor::BrotliState<
+                    ::brotli_decompressor::StandardAlloc,
+                    ::brotli_decompressor::StandardAlloc,
+                    ::brotli_decompressor::StandardAlloc,
+                >,
+            >,
+        ),
+        Encode {
+            encoder: ::std::boxed::Box<brotli_encoder::Encoder>,
+            pending: Vec<u8>,
+            at: usize,
+        },
+    }
+
+    struct BrotliHandle {
+        coder: BrotliCoder,
+        out: Vec<u8>,
+        error: Option<Error>,
+    }
+
+    static BROTLI_HANDLES: ::std::sync::Mutex<::std::collections::BTreeMap<u64, BrotliHandle>> =
+        ::std::sync::Mutex::new(::std::collections::BTreeMap::new());
+    static NEXT_BROTLI_HANDLE: ::std::sync::atomic::AtomicU64 =
+        ::std::sync::atomic::AtomicU64::new(1);
+
+    fn brotli_handles()
+    -> ::std::sync::MutexGuard<'static, ::std::collections::BTreeMap<u64, BrotliHandle>> {
+        BROTLI_HANDLES
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    /// A handle for `mode`; the encoder takes the front end's packed parameters and size hint
+    /// (see `brotli_encoder_for`).
+    pub fn brotli_handle_open(mode: f64, options: f64, size_hint: f64) -> f64 {
+        use ::brotli_decompressor::{BrotliState, StandardAlloc};
+        let coder = if mode == 9.0 {
+            BrotliCoder::Encode {
+                encoder: ::std::boxed::Box::new(brotli_encoder_for(options as u32, size_hint as u32)),
+                pending: Vec::new(),
+                at: 0,
+            }
+        } else {
+            BrotliCoder::Decode(::std::boxed::Box::new(BrotliState::new_strict(
+                StandardAlloc::default(),
+                StandardAlloc::default(),
+                StandardAlloc::default(),
+            )))
+        };
+        let id = NEXT_BROTLI_HANDLE.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
+        let handle = BrotliHandle {
+            coder,
+            out: Vec::new(),
+            error: None,
+        };
+        brotli_handles().insert(id, handle);
+        id as f64
+    }
+
+    /// One pass (`flush`: Node.js's operation, 0 `BROTLI_OPERATION_PROCESS` or 2
+    /// `BROTLI_OPERATION_FINISH`, plus 16 for a later pass of the same write): the input left, or
+    /// -1 when the pass failed. A decoding error is `Decompression failed` with the decoder's
+    /// code; a stream still waiting for input when it finishes `unexpected end of file`.
+    pub fn brotli_handle_write(id: f64, flush: f64, input: &[u8], avail_out: f64) -> f64 {
+        use ::brotli_decompressor::{BrotliDecompressStream, BrotliResult};
+        let mut all = brotli_handles();
+        let Some(handle) = all.get_mut(&(id as u64)) else {
+            return -1.0;
+        };
+        let later = flush >= 16.0;
+        let op = flush as u32 & 15;
+        let avail_out = avail_out as usize;
+        match &mut handle.coder {
+            BrotliCoder::Encode {
+                encoder,
+                pending,
+                at,
+            } => {
+                if !later {
+                    pending.clear();
+                    *at = 0;
+                    encoder
+                        .compress_stream(op, input, pending)
+                        .then_some(())
+                        .expect("an encoder with parameters the front end checked");
+                }
+                let have = avail_out.min(pending.len() - *at);
+                handle.out = pending[*at..*at + have].to_vec();
+                *at += have;
+                0.0
+            }
+            BrotliCoder::Decode(state) => {
+                let mut available_in = input.len();
+                let mut input_offset = 0;
+                let mut total_out = 0;
+                let mut out = ::std::vec![0u8; avail_out];
+                let mut available_out = avail_out;
+                let mut output_offset = 0;
+                let result = BrotliDecompressStream(
+                    &mut available_in,
+                    &mut input_offset,
+                    input,
+                    &mut available_out,
+                    &mut output_offset,
+                    &mut out,
+                    &mut total_out,
+                    state,
+                );
+                if let BrotliResult::ResultFailure = result {
+                    let error = state.error_code;
+                    let name = ::std::format!("{error:?}");
+                    let code = ::std::format!(
+                        "ERR_{}",
+                        name.strip_prefix("BROTLI_DECODER").unwrap_or(&name)
+                    );
+                    handle.error = Some(coded_failure(
+                        "Decompression failed",
+                        f64::from(error as i32),
+                        &code,
+                    ));
+                    return -1.0;
+                }
+                if op == brotli_encoder::OPERATION_FINISH
+                    && matches!(result, BrotliResult::NeedsMoreInput)
+                {
+                    handle.error = Some(failure("unexpected end of file"));
+                    return -1.0;
+                }
+                out.truncate(output_offset);
+                handle.out = out;
+                available_in as f64
+            }
+        }
+    }
+
+    /// The bytes the last pass produced.
+    pub fn brotli_handle_output(id: f64) -> Vec<u8> {
+        brotli_handles()
+            .get_mut(&(id as u64))
+            .map(|handle| ::std::mem::take(&mut handle.out))
+            .unwrap_or_default()
+    }
+
+    /// The error of the last pass.
+    pub fn brotli_handle_error(id: f64) -> Error {
+        brotli_handles()
+            .get_mut(&(id as u64))
+            .and_then(|handle| handle.error.take())
+            .unwrap_or_else(|| failure("Decompression failed"))
+    }
+
+    pub fn brotli_handle_close(id: f64) {
+        brotli_handles().remove(&(id as u64));
+    }
+    // @end-helper
+
     // @helper host_zlib_deflate
     /// Node.js's zlib compressor: a port of the deflate in Node.js's bundled zlib, Chromium's fork
     /// of zlib 1.3.1 (`deps/zlib`, `process.versions.zlib` `1.3.1-e00f703`), so the compressed
@@ -13943,6 +14109,237 @@ pub mod __tsr_host_zlib {
 
     pub fn deflater_close(id: f64) {
         deflaters().remove(&(id as u64));
+    }
+    // @end-helper
+
+    // @helper host_zlib_handle
+    /// The handles of node:zlib's stream classes (`createGzip()`, `createInflate()`, ...; see
+    /// src/node-streams-runtime.ts), by number: Node.js's `ZlibContext`, which the stream calls
+    /// once per pass (`handle.write`). A pass runs zlib over the input with room for `avail_out`
+    /// bytes and the stream's flush, as Node.js's thread pool does; the stream then reads the
+    /// bytes it produced (`zlib_handle_output`) or, when the pass failed (`CheckError()`), its
+    /// error (`zlib_handle_error`). Node.js's modes: 1 DEFLATE, 2 INFLATE, 3 GZIP, 4 GUNZIP,
+    /// 5 DEFLATERAW, 6 INFLATERAW, 7 UNZIP.
+    enum ZlibCoder {
+        Inflate {
+            decoder: ::flate2::Decompress,
+            /// `INFLATE`, `GUNZIP` or `INFLATE_RAW`; `UNZIP` until its first bytes decide.
+            mode: u32,
+            /// UNZIP's first byte, when it was the first gzip magic byte and came alone.
+            pending: Vec<u8>,
+            ended: bool,
+        },
+        Deflate(::std::boxed::Box<deflater::Deflater>),
+    }
+
+    struct ZlibHandle {
+        coder: ZlibCoder,
+        out: Vec<u8>,
+        error: Option<Error>,
+    }
+
+    static ZLIB_HANDLES: ::std::sync::Mutex<::std::collections::BTreeMap<u64, ZlibHandle>> =
+        ::std::sync::Mutex::new(::std::collections::BTreeMap::new());
+    static NEXT_ZLIB_HANDLE: ::std::sync::atomic::AtomicU64 =
+        ::std::sync::atomic::AtomicU64::new(1);
+
+    fn zlib_handles()
+    -> ::std::sync::MutexGuard<'static, ::std::collections::BTreeMap<u64, ZlibHandle>> {
+        ZLIB_HANDLES
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    /// A handle for `mode`; a compressing one takes the front end's packed options (see
+    /// `deflater_for`, whose mode bits this sets).
+    pub fn zlib_handle_open(mode: f64, options: f64, _size_hint: f64) -> f64 {
+        let options = options as u32 & !3;
+        let coder = match mode as u32 {
+            1 => ZlibCoder::Deflate(deflater_for(options)),
+            3 => ZlibCoder::Deflate(deflater_for(options | 2)),
+            5 => ZlibCoder::Deflate(deflater_for(options | 1)),
+            mode => {
+                let mode = match mode {
+                    4 => GUNZIP,
+                    6 => INFLATE_RAW,
+                    7 => UNZIP,
+                    _ => INFLATE,
+                };
+                ZlibCoder::Inflate {
+                    decoder: decoder(if mode == UNZIP { INFLATE } else { mode }),
+                    mode,
+                    pending: Vec::new(),
+                    ended: false,
+                }
+            }
+        };
+        let id = NEXT_ZLIB_HANDLE.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
+        let handle = ZlibHandle {
+            coder,
+            out: Vec::new(),
+            error: None,
+        };
+        zlib_handles().insert(id, handle);
+        id as f64
+    }
+
+    /// One inflating pass: the bytes produced, and the input left (`Err` when it failed).
+    fn inflate_pass(
+        decoder: &mut ::flate2::Decompress,
+        mode: u32,
+        ended: &mut bool,
+        input: &[u8],
+        finish: bool,
+        avail_out: usize,
+    ) -> Result<(Vec<u8>, usize), Error> {
+        let flush = if finish {
+            ::flate2::FlushDecompress::Finish
+        } else {
+            ::flate2::FlushDecompress::None
+        };
+        let mut out = ::std::vec![0u8; avail_out];
+        let mut produced = 0;
+        let mut rest = input;
+        loop {
+            if *ended {
+                // Node.js's gunzip starts another member within the pass when bytes follow the
+                // end of one and the first is not zero.
+                if mode == GUNZIP && rest.first().is_some_and(|&byte| byte != 0) {
+                    *decoder = self::decoder(GUNZIP);
+                    *ended = false;
+                } else {
+                    break;
+                }
+            }
+            let read = decoder.total_in();
+            let written = decoder.total_out();
+            let status = match decoder.decompress(rest, &mut out[produced..], flush) {
+                Ok(status) => status,
+                Err(error) if error.needs_dictionary().is_some() => {
+                    return Err(failure("Missing dictionary"));
+                }
+                Err(error) => return Err(failure(error.message().unwrap_or("Zlib error"))),
+            };
+            let consumed = usize::try_from(decoder.total_in() - read).expect("a consumed length");
+            produced += usize::try_from(decoder.total_out() - written).expect("a produced length");
+            rest = &rest[consumed..];
+            if status != ::flate2::Status::StreamEnd {
+                // `Z_OK` or `Z_BUF_ERROR`: with room left, the finishing pass found the stream
+                // cut short.
+                if finish && produced < avail_out {
+                    return Err(failure("unexpected end of file"));
+                }
+                break;
+            }
+            *ended = true;
+            if produced == avail_out {
+                break;
+            }
+        }
+        out.truncate(produced);
+        Ok((out, rest.len()))
+    }
+
+    /// One pass (`flush`: Node.js's flush flag, 0 or `Z_FINISH`, plus 16 for a later pass of the
+    /// same write): the input left, or -1 when the pass failed.
+    pub fn zlib_handle_write(id: f64, flush: f64, input: &[u8], avail_out: f64) -> f64 {
+        let mut all = zlib_handles();
+        let Some(handle) = all.get_mut(&(id as u64)) else {
+            return -1.0;
+        };
+        let flush = flush as i32 & 15;
+        let avail_out = avail_out as usize;
+        match &mut handle.coder {
+            ZlibCoder::Deflate(state) => {
+                let mut out = ::std::vec![0u8; avail_out];
+                let mut io = deflater::Io {
+                    input,
+                    next_in: 0,
+                    output: &mut out,
+                    next_out: 0,
+                };
+                state.deflate(&mut io, flush);
+                let (next_in, next_out) = (io.next_in, io.next_out);
+                out.truncate(next_out);
+                handle.out = out;
+                (input.len() - next_in) as f64
+            }
+            ZlibCoder::Inflate {
+                decoder,
+                mode,
+                pending,
+                ended,
+            } => {
+                let finish = flush == deflater::Z_FINISH;
+                let mut joined;
+                let mut data = input;
+                if *mode == UNZIP {
+                    // Node.js's UNZIP reads the gzip magic bytes, across writes, to decide.
+                    joined = ::std::mem::take(pending);
+                    joined.extend_from_slice(input);
+                    data = &joined;
+                    match data {
+                        [] => {}
+                        [0x1F] => {
+                            *pending = joined;
+                            if finish {
+                                handle.error = Some(failure("unexpected end of file"));
+                                return -1.0;
+                            }
+                            handle.out = Vec::new();
+                            return 0.0;
+                        }
+                        [0x1F, 0x8B, ..] => {
+                            *mode = GUNZIP;
+                            *decoder = self::decoder(GUNZIP);
+                        }
+                        _ => *mode = INFLATE,
+                    }
+                }
+                match inflate_pass(decoder, *mode, ended, data, finish, avail_out) {
+                    Ok((out, left)) => {
+                        handle.out = out;
+                        left.min(input.len()) as f64
+                    }
+                    Err(error) => {
+                        handle.error = Some(error);
+                        -1.0
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bytes the last pass produced.
+    pub fn zlib_handle_output(id: f64) -> Vec<u8> {
+        zlib_handles()
+            .get_mut(&(id as u64))
+            .map(|handle| ::std::mem::take(&mut handle.out))
+            .unwrap_or_default()
+    }
+
+    /// The error of the last pass.
+    pub fn zlib_handle_error(id: f64) -> Error {
+        zlib_handles()
+            .get_mut(&(id as u64))
+            .and_then(|handle| handle.error.take())
+            .unwrap_or_else(|| failure("Zlib error"))
+    }
+
+    pub fn zlib_handle_close(id: f64) {
+        zlib_handles().remove(&(id as u64));
+    }
+
+    /// The completion of a pass of a stream's handle: Node.js runs it on the thread pool, and
+    /// its callback runs in a host task (the poll phase) once it is done.
+    pub fn handle_turn(
+        callback: super::__tsr_func::Func<dyn Fn() -> Result<(), Error> + Send + Sync>,
+    ) {
+        // The closure holds the whole function value (its environment too), not just field 0.
+        super::__tsr_async::host_callback(move || {
+            let callback = &callback;
+            (callback.0)()
+        });
     }
     // @end-helper
 

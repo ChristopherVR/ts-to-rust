@@ -548,6 +548,58 @@ declare module 'node:zlib' {
   export function brotliCompress(buffer: InputType, callback: CompressCallback): void;
   export function brotliCompress(buffer: InputType, options: BrotliOptions, callback: CompressCallback): void;
   export namespace brotliCompress { function __promisify__(buffer: InputType, options?: BrotliOptions): Promise<Buffer>; }
+  /** A stream of the classes below (see docs/language/host-apis.md#nodezlib). */
+  export interface ZlibStream {
+    write(chunk: string | Uint8Array, callback?: (error: Error | null) => void): boolean;
+    end(callback?: (error: Error | null) => void): this;
+    end(chunk: string | Uint8Array | null, callback?: (error: Error | null) => void): this;
+    on(event: 'data', listener: (chunk: Buffer) => void): this;
+    on(event: 'error', listener: (error: Error) => void): this;
+    on(event: 'end' | 'finish' | 'close' | 'drain' | 'pause' | 'resume', listener: () => void): this;
+    once(event: 'data', listener: (chunk: Buffer) => void): this;
+    once(event: 'error', listener: (error: Error) => void): this;
+    once(event: 'end' | 'finish' | 'close' | 'drain' | 'pause' | 'resume', listener: () => void): this;
+    addListener(event: 'data', listener: (chunk: Buffer) => void): this;
+    addListener(event: 'error', listener: (error: Error) => void): this;
+    addListener(event: 'end' | 'finish' | 'close' | 'drain' | 'pause' | 'resume', listener: () => void): this;
+    pipe<T extends ZlibStream>(destination: T): T;
+    unpipe(): this;
+    pause(): this;
+    resume(): this;
+    isPaused(): boolean;
+    destroy(error?: Error): this;
+    close(callback?: (error: Error | null) => void): void;
+    readonly destroyed: boolean;
+    readonly closed: boolean;
+    readonly readable: boolean;
+    readonly writable: boolean;
+    readonly readableEnded: boolean;
+    readonly readableFlowing: boolean | null;
+    readonly readableLength: number;
+    readonly writableEnded: boolean;
+    readonly writableFinished: boolean;
+    readonly writableLength: number;
+    readonly writableNeedDrain: boolean;
+    readonly bytesWritten: number;
+  }
+  export interface Gzip extends ZlibStream {}
+  export interface Gunzip extends ZlibStream {}
+  export interface Deflate extends ZlibStream {}
+  export interface Inflate extends ZlibStream {}
+  export interface DeflateRaw extends ZlibStream {}
+  export interface InflateRaw extends ZlibStream {}
+  export interface Unzip extends ZlibStream {}
+  export interface BrotliCompress extends ZlibStream {}
+  export interface BrotliDecompress extends ZlibStream {}
+  export function createGzip(options?: ZlibOptions): Gzip;
+  export function createGunzip(): Gunzip;
+  export function createDeflate(options?: ZlibOptions): Deflate;
+  export function createInflate(): Inflate;
+  export function createDeflateRaw(options?: ZlibOptions): DeflateRaw;
+  export function createInflateRaw(): InflateRaw;
+  export function createUnzip(): Unzip;
+  export function createBrotliCompress(options?: BrotliOptions): BrotliCompress;
+  export function createBrotliDecompress(): BrotliDecompress;
   export namespace constants {
     const Z_NO_COMPRESSION: number;
     const Z_BEST_SPEED: number;
@@ -598,6 +650,25 @@ declare module 'node:zlib' {
 
 declare module 'zlib' {
   export * from 'node:zlib';
+}
+
+declare module 'node:stream' {
+  import type { ZlibStream } from 'node:zlib';
+  /** `pipeline` of node:zlib streams (see docs/language/host-apis.md#nodezlib). */
+  export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[], (error: Error | null) => void]): ZlibStream;
+}
+
+declare module 'stream' {
+  export * from 'node:stream';
+}
+
+declare module 'node:stream/promises' {
+  import type { ZlibStream } from 'node:zlib';
+  export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[]]): Promise<void>;
+}
+
+declare module 'stream/promises' {
+  export * from 'node:stream/promises';
 }
 
 declare namespace TsrNodeUtil {

@@ -14,6 +14,7 @@ import { hasBuiltinSubclasses, lowerBuiltinSubclasses } from './builtin-subclass
 import { hasPromiseSubclasses, lowerPromiseSubclasses } from './promise-subclasses.mjs';
 import { hasStreams, lowerStreams } from './streams.mjs';
 import { hasNodeUtil, lowerNodeUtil } from './node-util.mjs';
+import { hasNodeStreams, lowerNodeStreams } from './node-streams.mjs';
 import { lowerConstructorValues } from './constructor-values.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits, blank } from './source-edits.mjs';
@@ -714,8 +715,9 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   const thens = [...files].some(file => /\bthen\b/u.test(file.text));
   const streams = [...files].some(file => hasStreams(file.text));
   const util = [...files].some(file => hasNodeUtil(file.text));
+  const nodeStreams = [...files].some(file => hasNodeStreams(file.text));
   const classValues = [...files].some(file => /\bclass\b/u.test(file.text));
-  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util && !classValues) return undefined;
+  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util && !nodeStreams && !classValues) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -735,6 +737,12 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   };
   // node:util's functions become plain TypeScript (src/node-util.mjs).
   if (util && lowerNodeUtil({ program, checker, files, fail, edits })) {
+    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
+  }
+  // node:zlib's stream classes become a runtime compiled with the program (src/node-streams.mjs).
+  if (nodeStreams && lowerNodeStreams({ program, checker, files, fail, edits })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
