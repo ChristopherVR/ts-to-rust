@@ -113,8 +113,9 @@ export async function unzipBoth(): Promise<string> {
     s.on('end', () => log.put(chunks.all().toString()));
     s.write(data.slice(0, 1));
     s.end(data.slice(1));
+    // One at a time: two streams' thread-pool passes finish in either order in Node.js.
+    await settle();
   }
-  await settle();
   const deflate = createDeflate();
   const parts = new Chunks();
   deflate.on('data', (chunk: Buffer) => parts.push(chunk));
