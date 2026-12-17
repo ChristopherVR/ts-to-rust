@@ -82,6 +82,17 @@ release workflow uses it as the GitHub release notes.
   including for `crypto.getRandomValues`; `x.set(x.subarray(...))` reads its source first, and
   `for...of` over a typed array the body changes reads the current element at each step.
   `bigint[]` supports `join`, `indexOf` and `includes`.
+- Core language forms that failed at conversion now compile, matching Node: destructuring
+  assignments to existing names, fields and elements (`[a, b] = [b, a]`, `({ x, y } = point)`,
+  nested patterns, defaults, rest, as a statement, a declaration's value, a returned value or a
+  `for` loop update), `for...of`/`for...in` heads assigning an existing target (`for (x of xs)`,
+  `for (this.cur of xs)`, `for ([k, v] of map)`), function-scoped `var` (hoisting,
+  redeclaration, reads after the declaring block, closures in a loop sharing one binding,
+  `undefined` before assignment through a closure), and symbol index entry updates used as
+  values (`const old = row[k]!++`, `x = (row[k]! += 2)`). Function values stored by a library
+  method (`fns.push(() => i)`) share the locals they capture. `for (const _ of [1, 2, 3])` no
+  longer emits Rust that fails Clippy's `unnecessary_to_owned`, and a `for...of` binding the
+  body never reads is `_`.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend
