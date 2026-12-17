@@ -3195,7 +3195,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
     }
     if (!declaration || (!inlined && ts.isParameter(declaration))) {
-      fail(node, 'a borrowed array parameter cannot be stored in a value; build a local array');
+      failShared(node, shareableKind(value.type), 'a borrowed array parameter cannot be stored in a value; build a local array');
     }
     const closure = closureStack.at(-1);
     if (closure && !(declaration.pos >= closure.pos && declaration.end <= closure.end)) {

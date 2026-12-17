@@ -35,7 +35,7 @@ const K = ts.SyntaxKind;
 const INNER = '#tsr_p';
 const NOOP = '() => {}';
 const PROMISE_STATICS = new Set(['all', 'allSettled', 'any', 'race', 'withResolvers', 'try']);
-const COMBINATORS = new Set(['any', 'race']);
+const COMBINATORS = new Set(['all', 'allSettled', 'any', 'race']);
 
 export function hasPromiseSubclasses(text) {
   return /\bextends\s+Promise\b|\b__tsr_derive\b/u.test(text);
@@ -64,7 +64,8 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
             && member.name && ts.isIdentifier(member.name) && member.name.text === '__tsr_derive')) {
           // A class this rewrite wrote: TypeScript typed the results of then, catch and finally
           // as built-in promises, so a call on one of them is found once they have the class's type.
-          classes.set(checker.getSymbolAtLocation(node.name), { node, file, written: true, speciesPromise: false,
+          const speciesPromise = node.members.some(member => member.name && ts.isIdentifier(member.name) && member.name.text === '__tsr_species');
+          classes.set(checker.getSymbolAtLocation(node.name), { node, file, written: true, speciesPromise,
             typeParameter: node.typeParameters[0].name.text, statics: new Set() });
         }
       }
@@ -72,6 +73,31 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     })(file);
   }
   if (!classes.size) return false;
+  // Classes extending those classes, parents before children.
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const file of files) {
+      (function visit(node) {
+        if (ts.isClassLike(node)) {
+          const heritage = extendsClause(node);
+          const parent = heritage && classes.get(aliased(checker.getSymbolAtLocation(heritage.expression)));
+          const symbol = node.name && checker.getSymbolAtLocation(node.name);
+          if (parent && !parent.written && !(symbol && classes.has(symbol))) {
+            const name = parent.node.name.text;
+            if (!ts.isClassDeclaration(node) || !node.name || !ts.isSourceFile(node.parent)) {
+              fail(heritage, `a class extending ${name}, a class extending Promise, must be a named class declared at module level`);
+            }
+            if (file !== parent.file) {
+              fail(heritage, `a class extending ${name}, a class extending Promise, must be declared in the module that declares ${name}`);
+            }
+            classes.set(symbol, { node, heritage, file, parent });
+            grew = true;
+          }
+        }
+        ts.forEachChild(node, visit);
+      })(file);
+    }
+  }
   const classOfType = type => {
     if (!type) return undefined;
     const symbol = type.symbol ?? type.aliasSymbol;
@@ -82,28 +108,37 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     if (type.isUnion() || type.isIntersection()) return type.types.some(mentions);
     return false;
   };
+  // The class and the classes it extends, from the one extending Promise down.
+  const chainOf = info => info.parent ? [...chainOf(info.parent), info] : [info];
+  const extendsInfo = (info, ancestor) => Boolean(info) && (info === ancestor || extendsInfo(info.parent, ancestor));
 
   for (const info of classes.values()) {
     if (info.written) continue;
-    const { node, heritage } = info;
+    const { node, heritage, parent: parentInfo } = info;
     const name = node.name.text;
     const parameter = node.typeParameters?.length === 1 ? node.typeParameters[0] : undefined;
     const argument = heritage.typeArguments?.length === 1 ? heritage.typeArguments[0] : undefined;
+    const base = parentInfo ? parentInfo.node.name.text : 'Promise';
     if (!node.typeParameters && argument) {
       // `class N extends Promise<number>`: then constructs N for whatever value its callbacks
       // return, so the class is written generic in its value, `N<__TSR_T = number>`, and `N`
       // still names the objects holding numbers.
       info.valueDefault = argument.getText(info.file);
+    } else if (!node.typeParameters && !heritage.typeArguments && parentInfo?.valueDefault) {
+      // `class M extends N` of a class N naming its value type holds the same type.
+      info.valueDefault = parentInfo.valueDefault;
     } else if (!parameter || parameter.default || !argument || !ts.isTypeReferenceNode(argument) || argument.typeArguments
         || !ts.isIdentifier(argument.typeName) || argument.typeName.text !== parameter.name.text) {
-      fail(heritage, `${name} must be generic in its value, as class ${name}<T> extends Promise<T>, or name one value type, as class ${name} extends Promise<number>: its then constructs ${name} for the value its callbacks return`);
+      fail(heritage, `${name} must be generic in its value, as class ${name}<T> extends ${base}<T>, or name one value type, as class ${name} extends ${base}<number>: its then constructs ${name} for the value its callbacks return`);
     }
     if (node.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword || ts.isDecorator(modifier))) {
       fail(node.name, `an abstract or decorated class extending Promise is unsupported`);
     }
     info.typeParameter = info.valueDefault ? '__TSR_T' : parameter.name.text;
     info.statics = new Set();
-    info.speciesPromise = false;
+    // The species: the class itself unless a getter (or one the class inherits) names another.
+    info.speciesPromise = parentInfo ? parentInfo.speciesPromise : false;
+    info.speciesClass = parentInfo && parentInfo.speciesClass !== parentInfo ? parentInfo.speciesClass : info;
     for (const member of node.members) {
       const key = member.name && (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name) ? member.name.text : undefined);
       const isStatic = member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
@@ -114,13 +149,21 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         if (species && isStatic && ts.isGetAccessorDeclaration(member)) {
           const statements = member.body?.statements ?? [];
           const returned = statements.length === 1 && ts.isReturnStatement(statements[0]) && statements[0].expression;
+          const named = returned && ts.isIdentifier(returned) && classes.get(aliased(checker.getSymbolAtLocation(returned)));
           if (returned && isPromise(returned)) {
             info.speciesPromise = true;
+            info.speciesClass = info;
+            info.species = member;
+            continue;
+          }
+          if (named && extendsInfo(info, named)) {
+            info.speciesPromise = false;
+            info.speciesClass = named;
             info.species = member;
             continue;
           }
         }
-        fail(member.name, `${name}: computed members other than static get [Symbol.species]() { return Promise; } are unsupported in a class extending Promise`);
+        fail(member.name, `${name}: computed members other than static get [Symbol.species]() { return Promise; } (or a class ${name} is or extends) are unsupported in a class extending Promise`);
       }
       if (key && (['then', 'catch', 'finally'].includes(key) && !isStatic || /^#?__tsr/u.test(key) || key === INNER)) {
         fail(member.name, `${name}: overriding ${key} of Promise is unsupported`);
@@ -136,6 +179,21 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         })(member.initializer);
         if (!ts.isIdentifier(member.name)) fail(member.name, `${name}: fields of a class extending Promise need plain names`);
       }
+      if (parentInfo) {
+        // The class is written with the members of the classes it extends (see classText).
+        if (key && key.startsWith('#') && chainOf(parentInfo).some(ancestor => ancestor.node.members.some(other => other.name?.getText() === key))) {
+          fail(member.name, `${name}: a private name of a class it extends (${key}) is unsupported`);
+        }
+        (function visit(child) {
+          if (child.kind === K.SuperKeyword && !(ts.isCallExpression(child.parent) && child.parent.expression === child)) {
+            fail(child, `${name}: super members in a class extending ${base}, a class extending Promise, are unsupported`);
+          }
+          ts.forEachChild(child, visit);
+        })(member);
+      }
+    }
+    if (parentInfo && info.speciesPromise !== parentInfo.speciesPromise) {
+      fail(info.species ?? node.name, `${name}: a species that is Promise in one of ${name} and ${base} but not the other is unsupported`);
     }
     const ctor = node.members.find(ts.isConstructorDeclaration);
     if (ctor) {
@@ -170,6 +228,15 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         if (!ts.isFunctionLike(child) || ts.isArrowFunction(child)) ts.forEachChild(child, visit);
       })(statement));
       info.ctor = { ctor, executor: executor.name.text, at };
+    }
+    if (parentInfo) {
+      // The constructors and field initializers of the classes it extends run in this class's
+      // constructor body: a declaration in one could hide a name another uses.
+      const declaring = chainOf(info).find(level => level.ctor?.ctor.body.statements.some(statement => ts.isVariableStatement(statement)
+        || ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)));
+      if (declaring) {
+        fail(declaring.ctor.ctor, `${name}: declarations in the constructor of ${declaring.node.name.text}, which ${name} is or extends, are unsupported (the constructors of a class extending a class that extends Promise run in one body)`);
+      }
     }
   }
 
@@ -224,14 +291,9 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
   const callRewrites = [];
   for (const file of files) {
     (function visit(node) {
-      if (ts.isHeritageClause(node)) {
-        // A class extending a class that extends Promise.
-        const type = node.types[0] && checker.getTypeAtLocation(node.types[0].expression);
-        const symbol = node.types[0] && aliased(checker.getSymbolAtLocation(node.types[0].expression));
-        if (node.token === K.ExtendsKeyword && symbol && classes.has(symbol)) {
-          fail(node, `extending ${symbol.name}, a class extending Promise, is unsupported`);
-        }
-        void type;
+      if (ts.isHeritageClause(node) && node.token === K.ImplementsKeyword) {
+        const symbol = node.types.map(type => aliased(checker.getSymbolAtLocation(type.expression))).find(symbol => classes.has(symbol));
+        if (symbol) fail(node, `implementing ${symbol.name}, a class extending Promise, is unsupported`);
       }
       if (ts.isNewExpression(node)) {
         const symbol = aliased(checker.getSymbolAtLocation(node.expression));
@@ -241,7 +303,13 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
       }
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword && isPromise(node.right)
           && mentions(checker.getTypeAtLocation(node.left))) {
-        fail(node, 'instanceof Promise of an object of a class extending Promise is unsupported: the object is not a compiled promise');
+        // Every object of the class is a promise: the test is true. A value that may also be
+        // something else would need the test at run time.
+        if (!classOfType(checker.getTypeAtLocation(node.left))) {
+          fail(node, 'instanceof Promise of a value that may be an object of a class extending Promise is unsupported (narrow it first)');
+        }
+        const left = node.left;
+        callRewrites.push({ node, text: emit => stableReceiver(left) ? 'true' : `(${emit(left)}, true)` });
       }
       if (ts.isExpression(node) && !ts.isTypeNode(node) && classOfType(checker.getTypeAtLocation(node))) {
         // Where a built-in Promise is expected, an object of the class cannot go.
@@ -249,9 +317,24 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
         const contextual = !ts.isPropertyAccessExpression(outer.parent) && checker.getContextualType(outer);
         const parts = contextual ? (contextual.isUnion() ? contextual.types : [contextual]) : [];
+        const own = classOfType(checker.getTypeAtLocation(node));
         if (parts.some(part => part.symbol?.name === 'Promise' && libraryOnly(part.symbol))
             && !parts.some(part => classOfType(part))) {
-          fail(node, `an object of ${classOfType(checker.getTypeAtLocation(node)).node.name.text}, a class extending Promise, cannot be given where a Promise is expected: it is not a compiled promise (type it as the class or as PromiseLike)`);
+          fail(node, `an object of ${own.node.name.text}, a class extending Promise, cannot be given where a Promise is expected: it is not a compiled promise (type it as the class or as PromiseLike)`);
+        }
+        // A class extending another is written with that class's members, not as its subclass.
+        const ancestor = parts.map(classOfType).find(other => other && other !== own && extendsInfo(own, other));
+        if (ancestor && !parts.some(part => classOfType(part) === own)) {
+          fail(node, `an object of ${own.node.name.text} cannot be given where a ${ancestor.node.name.text} is expected (both extend Promise; type it as ${own.node.name.text} or as PromiseLike)`);
+        }
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword) {
+        // `sub instanceof Task` of an object of a class extending Task: true.
+        const own = classOfType(checker.getTypeAtLocation(node.left));
+        const right = classes.get(aliased(checker.getSymbolAtLocation(node.right)));
+        if (own && right && own !== right && extendsInfo(own, right)) {
+          const left = node.left;
+          callRewrites.push({ node, text: emit => stableReceiver(left) ? 'true' : `(${emit(left)}, true)` });
         }
       }
       if (ts.isPropertyAccessExpression(node) && !ts.isPrivateIdentifier(node.name)) {
@@ -259,20 +342,28 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         // Static members of Promise read through the class.
         const owner = aliased(checker.getSymbolAtLocation(node.expression));
         const info = owner && classes.get(owner);
+        if (info && ts.isIdentifier(node.expression) && info.parent) {
+          const declaration = checker.getSymbolAtLocation(node.name)?.declarations?.[0];
+          const declaredIn = declaration && classes.get(declaration.parent?.name && checker.getSymbolAtLocation(declaration.parent.name));
+          if (declaredIn && declaredIn !== info && !info.written) {
+            fail(node, `${owner.name}.${key}: static members of ${declaredIn.node.name.text} read through ${owner.name} are unsupported (use ${declaredIn.node.name.text}.${key})`);
+          }
+        }
         if (info && ts.isIdentifier(node.expression)) {
           if (PROMISE_STATICS.has(key) || ['resolve', 'reject'].includes(key)) {
             const call = node.parent;
-            if (!['resolve', 'reject', 'all', 'allSettled'].includes(key) && !COMBINATORS.has(key) || !ts.isCallExpression(call) || call.expression !== node
-                || call.arguments.length > 1 || call.arguments.some(ts.isSpreadElement) || COMBINATORS.has(key) && call.arguments.length !== 1) {
-              fail(node, `${owner.name}.${key} is unsupported (only ${owner.name}.resolve(value), ${owner.name}.reject(reason) and ${owner.name}.any and race of an array are)`);
+            if (!ts.isCallExpression(call) || call.expression !== node || call.arguments.some(ts.isSpreadElement)
+                || (key === 'try' ? !call.arguments.length : key === 'withResolvers' ? call.arguments.length : call.arguments.length > 1)
+                || COMBINATORS.has(key) && call.arguments.length !== 1) {
+              fail(node, `${owner.name}.${key} is unsupported (only calls are: ${owner.name}.resolve(value), ${owner.name}.reject(reason), ${owner.name}.withResolvers(), ${owner.name}.try(callback, ...args), and all, allSettled, any and race of an array)`);
             }
-            if (['all', 'allSettled'].includes(key)) {
-              fail(node, `${owner.name}.${key} is unsupported: its result is an object of ${owner.name} holding an array, which the class's constructor cannot pass through its executor (use Promise.${key})`);
-            }
-            if (COMBINATORS.has(key) && !info.written) {
+            if (key === 'withResolvers') {
+              if (!info.written) callRewrites.push(withResolversRewrite(call, info));
+            } else if (key === 'try') {
+              if (!info.written) callRewrites.push(tryRewrite(call, info));
+            } else if (COMBINATORS.has(key) && !info.written) {
               // Before this rewrite TypeScript types the objects then, catch, finally, resolve and
               // reject make as built-in promises: the call is written once they have the class's type.
-              if (info.speciesPromise) fail(node, `${owner.name}.${key} of a class whose species is Promise is unsupported`);
             } else if (COMBINATORS.has(key)) {
               const combinator = combinatorCall(call, info, key);
               const helper = `__tsr_${info.node.name.text}_${key}_${helpers.length}`;
@@ -282,6 +373,9 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
               // PromiseResolve returns an object of the class itself.
               callRewrites.push({ node: call, text: emit => emit(call.arguments[0]) });
             } else {
+              if (call.arguments[0] && mentions(checker.getTypeAtLocation(call.arguments[0]))) {
+                fail(call.arguments[0], `${owner.name}.${key} of an object of another class extending Promise is unsupported`);
+              }
               const value = promisedText(call, node);
               info.statics.add(key);
               callRewrites.push({ node: call, text: emit => `__tsr_${info.node.name.text}_${key}<${value}>(${call.arguments.map(emit).join(', ')})` });
@@ -304,6 +398,77 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
       }
       ts.forEachChild(node, visit);
     })(file);
+  }
+
+  // `const { promise, resolve, reject } = C.withResolvers<V>()`: NewPromiseCapability(C)
+  // constructs the class, whose object holds the promise the resolving functions settle. The
+  // declaration takes the functions of a built-in capability and gives the promise to a new
+  // object of the class, constructed (as the call constructs it) before anything else runs.
+  function withResolversRewrite(call, info) {
+    const name = info.node.name.text;
+    const declaration = call.parent;
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== call || !ts.isObjectBindingPattern(declaration.name)
+        || declaration.type) {
+      fail(call, `${name}.withResolvers() must initialize a destructuring declaration without a type (const { promise, resolve, reject } = ${name}.withResolvers<T>())`);
+    }
+    const type = checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(call), 'promise');
+    const value = type && checker.getTypeArguments(type)?.[0];
+    if (!value) fail(call, 'the value type of this promise is unknown');
+    const valueText = checker.typeToString(value, call, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
+    const inner = `__tsr_capability_${helpers.length + callRewrites.length}`;
+    let promiseName;
+    const elements = declaration.name.elements.map(element => {
+      const key = element.propertyName ?? element.name;
+      const text = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined;
+      if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name) || !['promise', 'resolve', 'reject'].includes(text)) {
+        fail(element, `${name}.withResolvers(): bind only promise, resolve and reject, each to a name`);
+      }
+      if (text !== 'promise') return element.getText();
+      if (promiseName) fail(element, `${name}.withResolvers(): bind promise once`);
+      promiseName = element.name.text;
+      return `promise: ${inner}`;
+    });
+    if (!promiseName) elements.push(`promise: ${inner}`);
+    const made = `new ${name}<${valueText}>(${NOOP}).__tsr_adopt(${inner})`;
+    return { node: declaration, text: () => `{ ${elements.join(', ')} } = Promise.withResolvers<${valueText}>(), `
+      + `${promiseName ?? `__tsr_made_${inner}`} = ${made}` };
+  }
+
+  // `C.try(callback, ...args)`: NewPromiseCapability(C) constructs the class, then the callback
+  // runs and its result (or throw) settles the object's promise, as Promise.try settles its own.
+  // The arguments are evaluated before the class is constructed, so they must be values whose
+  // evaluation nothing can change: functions written there, literals and consts.
+  function tryRewrite(call, info) {
+    const name = info.node.name.text;
+    for (const argument of call.arguments) {
+      let bare = argument;
+      while (ts.isParenthesizedExpression(bare) || ts.isAsExpression(bare) || ts.isNonNullExpression(bare)) bare = bare.expression;
+      const symbol = ts.isIdentifier(bare) && checker.getSymbolAtLocation(bare);
+      const declaration = symbol && aliased(symbol)?.valueDeclaration;
+      const constant = declaration && (ts.isFunctionDeclaration(declaration)
+        || ts.isVariableDeclaration(declaration) && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const
+        || ts.isParameter(declaration) && !isAssigned(symbol, declaration));
+      if (!(ts.isArrowFunction(bare) || ts.isFunctionExpression(bare) || ts.isLiteralExpression(bare)
+          || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(bare.kind) || constant)) {
+        fail(argument, `the arguments of ${name}.try must be functions, literals or consts (the call constructs ${name} before the callback runs; keep the value in a const first)`);
+      }
+    }
+    const value = promisedText(call, call.expression);
+    return { node: call, text: emit => `new ${name}<${value}>(${NOOP}).__tsr_adopt(Promise.try(${call.arguments.map(emit).join(', ')}))` };
+  }
+
+  function isAssigned(symbol, declaration) {
+    const body = ts.findAncestor(declaration, ts.isFunctionLike);
+    let assigned = false;
+    (function visit(child) {
+      if (assigned) return;
+      if ((ts.isBinaryExpression(child) && child.operatorToken.kind >= K.FirstAssignment && child.operatorToken.kind <= K.LastAssignment
+          && ts.isIdentifier(child.left) && checker.getSymbolAtLocation(child.left) === symbol)
+          || ((ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child)) && ts.isIdentifier(child.operand)
+            && checker.getSymbolAtLocation(child.operand) === symbol)) assigned = true;
+      ts.forEachChild(child, visit);
+    })(body ?? declaration.getSourceFile());
+    return assigned;
   }
 
   // ---- Rewrite.
@@ -401,11 +566,14 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     const name = info.node.name.text;
     const result = { all: `${value}[]`, allSettled: `PromiseSettledResult<${value}>[]`, any: value, race: value }[key];
     const input = kind === 'own' ? `readonly ${name}<${value}>[]` : kind === 'promises' ? `readonly Promise<${value}>[]` : `readonly ${value}[]`;
+    // With Promise as the species, each item's then makes a built-in promise (nothing to see).
+    const derive = info.speciesPromise ? [] : [kind === 'own' ? 'const derived = item.__tsr_derive<V>();' : `const derived = new ${name}<V>(${NOOP});`, 'void derived;'];
+    const resolved = [`const resolved = new ${name}<V>(${NOOP});`, 'void resolved;'];
     const each = {
-      own: 'const derived = item.__tsr_derive<V>();\n    void derived;\n    inners.push(item.__tsr_inner());',
-      promises: `const resolved = new ${name}<V>(${NOOP});\n    const wrapped = new Promise<V>(resolve => resolve(item));\n    const derived = new ${name}<V>(${NOOP});\n    void resolved;\n    void derived;\n    inners.push(wrapped);`,
-      values: `const resolved = new ${name}<V>(${NOOP});\n    const derived = new ${name}<V>(${NOOP});\n    void resolved;\n    void derived;\n    inners.push(item);`,
-    }[kind].replaceAll('<V>', `<${value}>`);
+      own: [...derive, 'inners.push(item.__tsr_inner());'],
+      promises: [...resolved, 'const wrapped = new Promise<V>(resolve => resolve(item));', ...derive, 'inners.push(wrapped);'],
+      values: [...resolved, ...derive, 'inners.push(item);'],
+    }[kind].join('\n    ').replaceAll('<V>', `<${value}>`);
     return `\nfunction ${helper}(items: ${input}): ${name}<${result}> {\n  const made = new ${name}<${result}>(${NOOP});\n`
       + `  const inners: ${kind === 'values' ? value : `Promise<${value}>`}[] = [];\n  for (const item of items) {\n    ${each}\n  }\n`
       + `  return made.__tsr_adopt(Promise.${key}(inners));\n}\n`;
@@ -415,61 +583,91 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     const { node, file } = info;
     const name = node.name.text;
     const T = info.typeParameter;
+    const species = info.speciesClass.node.name.text;
     const executorType = `(resolve: (value: ${T}) => void, reject: (reason: unknown) => void) => void`;
     const modifiers = (node.modifiers ?? []).map(modifier => modifier.getText(file)).join(' ');
     const implemented = (node.heritageClauses ?? []).filter(clause => clause.token === K.ImplementsKeyword)
       .map(clause => emitNode(clause, rewrite)).join(' ');
+    // A class extending another class extending Promise is written with the members of the
+    // classes it extends (generic members cannot be overridden in a class hierarchy, and then
+    // constructs the class for any value type): a member hides the ancestors' members of its name,
+    // as in JavaScript, and each class's field initializers run after its constructor's super call.
+    const chain = chainOf(info);
+    const memberKey = member => member.name && !ts.isComputedPropertyName(member.name) ? member.name.getText() : undefined;
+    const isStatic = member => member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
     const members = [];
-    const fieldInits = [];
-    for (const member of node.members) {
-      if (member === info.species) continue;
-      if (ts.isConstructorDeclaration(member)) continue;
-      const isStatic = member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
-      if (ts.isPropertyDeclaration(member) && !isStatic && member.initializer) {
-        // Initialized after the promise is made, as after super(executor).
-        const type = member.type ? member.type.getText(file)
-          : checker.typeToString(checker.getTypeAtLocation(member.name), member, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
-        const prefix = (member.modifiers ?? []).map(modifier => modifier.getText(file)).join(' ');
-        const optional = member.questionToken ? '?' : member.exclamationToken ? '!' : '';
-        members.push([{ text: `${prefix ? prefix + ' ' : ''}${member.name.text}${optional}: ${type};`, origin: member.getStart(file) }]);
-        fieldInits.push(`this.${member.name.text} = ${emitNode(member.initializer, rewrite)};`);
-        continue;
+    const fieldInits = chain.map(() => []);
+    const declared = new Set();
+    chain.forEach((level, depth) => {
+      for (const member of level.node.members) {
+        if (member === level.species || ts.isConstructorDeclaration(member) || ts.isClassStaticBlockDeclaration(member) && level !== info) continue;
+        if (level !== info && isStatic(member)) continue;
+        const key = memberKey(member);
+        // Hidden by a member of a class below.
+        const hidden = key && chain.slice(depth + 1).some(lower => lower.node.members.some(other => memberKey(other) === key && !isStatic(other)
+          && !ts.isConstructorDeclaration(other)));
+        if (ts.isPropertyDeclaration(member) && !isStatic(member) && member.initializer) {
+          // Initialized after the promise is made, as after super(executor).
+          fieldInits[depth].push(`this.${member.name.text} = ${emitNode(member.initializer, rewrite)};`);
+          if (hidden || declared.has(key)) continue;
+          declared.add(key);
+          const type = member.type ? member.type.getText(level.file)
+            : checker.typeToString(checker.getTypeAtLocation(member.name), member, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
+          const prefix = (member.modifiers ?? []).filter(modifier => modifier.kind !== K.OverrideKeyword).map(modifier => modifier.getText(level.file)).join(' ');
+          const optional = member.questionToken ? '?' : member.exclamationToken ? '!' : '';
+          members.push([{ text: `${prefix ? prefix + ' ' : ''}${member.name.text}${optional}: ${type};`, origin: member.getStart(level.file) }]);
+          continue;
+        }
+        if (hidden) continue;
+        if (ts.isPropertyDeclaration(member) && !isStatic(member)) {
+          if (declared.has(key)) continue;
+          declared.add(key);
+        }
+        // `override` names a member of a class the written class no longer extends.
+        members.push(emitParts(member, child => child === member ? undefined
+          : child.kind === K.OverrideKeyword && child.parent === member ? '' : rewrite(child)));
       }
-      members.push(emitParts(member, child => child === member ? undefined : rewrite(child)));
-    }
+    });
     const executorName = info.ctor?.executor ?? '__tsr_executor';
     const make = `this.${INNER} = new Promise<${T}>((resolve, reject) => { ${executorName}(value => resolve(value), reason => reject(reason)); });`;
-    let ctorText;
-    if (info.ctor) {
-      const { ctor, executor, at } = info.ctor;
-      const statements = ctor.body.statements.map(statement => emitNode(statement, rewrite));
-      const before = statements.slice(0, at);
-      const after = statements.slice(at + 1);
-      ctorText = `constructor(${executor}: ${executorType}) {\n    ${[...before, make, ...fieldInits, ...after].join('\n    ')}\n  }`;
-    } else {
-      ctorText = `constructor(__tsr_executor: ${executorType}) {\n    ${[make, ...fieldInits].join('\n    ')}\n  }`;
+    // The constructors, nested from the class extending Promise down: each one's statements
+    // before super(executor) run before the one it extends, the rest once that has returned (in
+    // one body: the checks above keep their declarations apart).
+    let text = [make];
+    for (let depth = 0; depth < chain.length; depth++) {
+      const ctor = chain[depth].ctor;
+      const statements = ctor ? ctor.ctor.body.statements.map(statement => emitNode(statement, rewrite)) : [];
+      const before = ctor ? statements.slice(0, ctor.at) : [];
+      const after = ctor ? statements.slice(ctor.at + 1) : [];
+      const level = [...before, ...text, ...fieldInits[depth], ...after];
+      text = level;
     }
-    const species = info.speciesPromise ? '' : `const made = new ${name}<${T}>(${NOOP}); void made;\n    `;
+    const ctorText = `constructor(${executorName}: ${executorType}) {\n    ${text.join('\n    ')}\n  }`;
+    const made = info.speciesPromise ? '' : `const made = new ${species}<${T}>(${NOOP}); void made;\n    `;
     // Generic members are compiled only where they are called.
     const generated = [
       `${INNER}: Promise<${T}>;`,
       ctorText,
       // await, async returns, resolving functions and combinators call this in a job.
-      `then<__TSR_R1 = ${T}, __TSR_R2 = never>(onfulfilled?: ((value: ${T}) => __TSR_R1 | PromiseLike<__TSR_R1>) | null, onrejected?: ((reason: any) => __TSR_R2 | PromiseLike<__TSR_R2>) | null): PromiseLike<__TSR_R1 | __TSR_R2> {\n    ${species}return this.${INNER}.then(onfulfilled, onrejected);\n  }`,
+      `then<__TSR_R1 = ${T}, __TSR_R2 = never>(onfulfilled?: ((value: ${T}) => __TSR_R1 | PromiseLike<__TSR_R1>) | null, onrejected?: ((reason: any) => __TSR_R2 | PromiseLike<__TSR_R2>) | null): PromiseLike<__TSR_R1 | __TSR_R2> {\n    ${made}return this.${INNER}.then(onfulfilled, onrejected);\n  }`,
       `get [Symbol.toStringTag](): string { return 'Promise'; }`,
       `__tsr_inner(): Promise<${T}> { return this.${INNER}; }`,
+      `__tsr_derive<__TSR_U>(): ${species}<__TSR_U> { return new ${species}<__TSR_U>(${NOOP}); }`,
+      `__tsr_adopt(promise: Promise<${T}>): ${name}<${T}> { this.${INNER} = promise; return this; }`,
     ];
-    if (!info.speciesPromise) {
+    if (info.speciesPromise) {
+      // Marks the class for the rewrite of the written program: then, catch and finally make
+      // built-in promises.
+      generated.push('__tsr_species(): void {}');
+    } else {
       generated.push(
         // Typed as Promise's, for the calls the rewrite finds once results have the class's type.
         `catch<__TSR_R = never>(onrejected?: ((reason: any) => __TSR_R | PromiseLike<__TSR_R>) | null): Promise<${T} | __TSR_R> { return this.${INNER}.catch(onrejected); }`,
         `finally<__TSR_X = never>(onfinally?: (() => void) | null): Promise<${T}> { return this.${INNER}.finally(onfinally); }`,
-        `__tsr_derive<__TSR_U>(): ${name}<__TSR_U> { return new ${name}<__TSR_U>(${NOOP}); }`,
-        `__tsr_adopt(promise: Promise<${T}>): ${name}<${T}> { this.${INNER} = promise; return this; }`,
-        `__tsr_then<__TSR_U>(onfulfilled: (value: ${T}) => __TSR_U): ${name}<__TSR_U> {\n    const next = new ${name}<__TSR_U>(${NOOP});\n    next.${INNER} = this.${INNER}.then(value => onfulfilled(value));\n    return next;\n  }`,
+        `__tsr_then<__TSR_U>(onfulfilled: (value: ${T}) => __TSR_U): ${species}<__TSR_U> {\n    return new ${species}<__TSR_U>(${NOOP}).__tsr_adopt(this.${INNER}.then(value => onfulfilled(value)));\n  }`,
         // PromiseResolve(C, undefined) in thenFinally and catchFinally (its value, which only the
         // object's then sees, is never read).
-        `__tsr_resolved<__TSR_X>(): ${name}<boolean> {\n    const made = new ${name}<boolean>(${NOOP});\n    made.${INNER} = Promise.resolve(true);\n    return made;\n  }`);
+        `__tsr_resolved<__TSR_X>(): ${species}<boolean> {\n    return new ${species}<boolean>(${NOOP}).__tsr_adopt(Promise.resolve(true));\n  }`);
     }
     const parameters = info.valueDefault ? `__TSR_T = ${info.valueDefault}` : node.typeParameters[0].getText(file);
     const head = `${modifiers ? modifiers + ' ' : ''}class ${name}<${parameters}>${implemented ? ' ' + implemented : ''} {\n  ${generated.join('\n  ')}`;
