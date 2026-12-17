@@ -317,6 +317,166 @@ export async function rejected(): Promise<string> {
 `, ['converted', 'live', 'rejected']);
 });
 
+test('the own properties of caught Error subclass objects are the ones their constructors define', async t => {
+  await compareStrings(t, `
+class AppError extends Error {
+  constructor(message: string, public code: number) { super(message); this.name = 'AppError'; }
+}
+class Plain extends Error { detail = 'd'; }
+class Named extends Error { override name = 'Named'; extra = 1; }
+class Bare extends Error {
+  constructor() { super(); this.message = 'bare'; this.name = 'Bare'; }
+}
+class Deep extends AppError { level = 2; constructor() { super('deep', 3); this.message = 'changed'; } }
+
+function fail(n: number): string {
+  if (n === 0) throw new AppError('app', 9);
+  if (n === 1) throw new Plain('p');
+  if (n === 2) throw 'text';
+  if (n === 3) throw new RangeError('r');
+  if (n === 4) throw new Named('n');
+  if (n === 5) throw new Bare();
+  if (n === 7) throw new Deep();
+  if (n === 8) throw { a: 1 };
+  return 'ok';
+}
+
+export function run(): string {
+  const out: string[] = [];
+  for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+    try {
+      out.push(fail(n));
+    } catch (e: any) {
+      out.push(JSON.stringify(e), JSON.stringify(Object.keys(e)), JSON.stringify(Object.values(e)), String(Object.hasOwn(e, 'stack')),
+        String(Object.hasOwn(e, 'cause')), String(Object.hasOwn(e, 'name')));
+    }
+  }
+  return out.join(' ');
+}
+`, ['run']);
+});
+
+test('caught Error subclass objects enumerate beside thrown objects of other classes', async t => {
+  await compareStrings(t, `
+class AppError extends Error {
+  constructor(message: string, public code: number) { super(message); this.name = 'AppError'; }
+}
+class Failure { constructor(public status: number) {} }
+
+function fail(n: number): string {
+  if (n === 0) throw new AppError('app', 9);
+  if (n === 1) throw new Failure(4);
+  if (n === 2) throw new Error('plain');
+  return 'ok';
+}
+
+export function run(): string {
+  const out: string[] = [];
+  for (const n of [0, 1, 2, 3]) {
+    try {
+      out.push(fail(n));
+    } catch (e) {
+      out.push(JSON.stringify(e), JSON.stringify(Object.entries(e as any)));
+    }
+  }
+  return out.join(' ');
+}
+`, ['run']);
+});
+
+test('constructor, in and method calls of a caught value that is not narrowed dispatch over the thrown classes', async t => {
+  await compareStrings(t, `
+class HttpFailure {
+  constructor(public status: number, public detail: string) {}
+  describe(): string { return this.status + ' ' + this.detail; }
+  bump(by: number): void { this.status += by; }
+  get shout(): string { return this.detail.toUpperCase(); }
+}
+class NotFound extends HttpFailure {
+  constructor(public path: string) { super(404, 'missing'); }
+  override describe(): string { return 'nf ' + this.path; }
+}
+class Other { tag = 'other'; }
+class AppError extends Error {
+  constructor(message: string, public code: number) { super(message); this.name = 'AppError'; }
+  describe(): string { return 'app ' + this.code; }
+}
+
+function fail(n: number): string {
+  if (n === 0) throw new HttpFailure(500, 'boom');
+  if (n === 1) throw new NotFound('/x');
+  if (n === 2) throw new Other();
+  if (n === 3) throw new AppError('a', 7);
+  if (n === 4) throw new TypeError('t');
+  if (n === 5) throw 'text';
+  if (n === 6) throw { a: 1 };
+  if (n === 7) throw [1, 2];
+  if (n === 8) throw 42;
+  return 'ok';
+}
+
+export function ctor(): string {
+  const out: string[] = [];
+  for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+    try {
+      out.push(fail(n));
+    } catch (e: any) {
+      out.push(String(e.constructor.name), String(e.constructor === HttpFailure), String(e.constructor === NotFound),
+        String(e.constructor === Object), String(e.constructor === TypeError), String(e.constructor !== Error),
+        typeof e === 'object' && e !== null ? [String('detail' in e), String('describe' in e), String('toString' in e), String('message' in e), String('nope' in e)].join('/') : '-');
+    }
+  }
+  return out.join(',');
+}
+
+export function calls(): string {
+  const out: string[] = [];
+  for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+    try {
+      out.push(fail(n));
+    } catch (e: any) {
+      try {
+        out.push(String(e.describe()));
+        e.bump(1);
+        out.push(String(e.status));
+      } catch (inner) {
+        out.push(String(inner));
+      }
+    }
+  }
+  return out.join(',');
+}
+`, ['ctor', 'calls']);
+});
+
+test('the constructor of a caught value is its class or its built-in constructor', async t => {
+  await compareStrings(t, `
+class AppError extends Error { constructor(m: string) { super(m); this.name = 'AppError'; } }
+function fail(n: number): string {
+  if (n === 0) throw new AppError('a');
+  if (n === 1) throw new RangeError('r');
+  if (n === 2) throw null;
+  if (n === 3) throw 1n;
+  return 'ok';
+}
+export function run(): string {
+  const out: string[] = [];
+  for (const n of [0, 1, 2, 3, 4]) {
+    try {
+      out.push(fail(n));
+    } catch (e: any) {
+      try {
+        out.push(String(e.constructor.name), String(e.constructor === AppError), String(e.constructor === RangeError), String(e.constructor === Object));
+      } catch (inner) {
+        out.push(String(inner));
+      }
+    }
+  }
+  return out.join(',');
+}
+`, ['run']);
+});
+
 test('reads of thrown objects that cannot be exact fail at conversion', async t => {
   await rejects(t, [
     ['a method read', `
@@ -325,12 +485,20 @@ export function run(): string {
   try { throw new Failure(); } catch (e: any) { return String(e.describe); }
 }
 `, /reading describe of a caught value that may be an object of a class with a method of that name is unsupported/u],
-    ['a method call', `
-class Failure { describe(): string { return 'x'; } }
+    ['a method call with an argument that has effects', `
+class Failure { describe(n: number): string { return 'x' + n; } }
+class Other {}
+function next(): number { return 1; }
+export function run(n: number): string {
+  try { if (n) throw new Other(); throw new Failure(); } catch (e: any) { return String(e.describe(next())); }
+}
+`, /calling describe of a caught value that may lack that method is unsupported with arguments other than names and literals/u],
+    ['a method call leaving out an optional argument', `
+class Failure { describe(n?: number): string { return 'x' + n; } }
 export function run(): string {
   try { throw new Failure(); } catch (e: any) { return String(e.describe()); }
 }
-`, /reading properties of a caught value that may be an object of a class not extending Error or a function is unsupported/u],
+`, /calling describe of a caught value is unsupported unless every argument of the method is given/u],
     ['a write', `
 class Failure { code = 1; }
 export function run(): string {
@@ -361,13 +529,25 @@ export function run(): string {
   try { throw new Failure(); } catch (e: any) { return String(e.constructor); }
 }
 `, /reading constructor of a caught value .* \(an inherited Object.prototype member\)/u],
-    ['enumerating with Error subclasses', `
+    ['Object.hasOwn(e, "message") of an Error subclass built without a known message', `
 class AppError extends Error { code = 1; }
-class Failure { code = 1; }
-export function run(n: number): string {
-  try { if (n) throw new AppError('x'); throw new Failure(); } catch (e) { return JSON.stringify(e); }
+export function run(): string {
+  try { throw new AppError('x'); } catch (e: any) { return String(Object.hasOwn(e, 'message')); }
 }
-`, /enumerating the properties of a caught value is unsupported in a program with classes extending Error/u],
+`, /whether it has its own message depends on how it is constructed/u],
+    ['enumerating an Error subclass that sets its name in a method', `
+class AppError extends Error { rename(): void { this.name = 'Renamed'; } }
+export function run(): string {
+  try { throw new AppError('x'); } catch (e) { return JSON.stringify(e); }
+}
+`, /name is assigned outside its constructor's statements/u],
+    ['comparing the constructor with a value that is not a constructor', `
+class Failure {}
+const marker = { kind: 'marker' };
+export function run(): string {
+  try { throw new Failure(); } catch (e: any) { return String(e.constructor === marker); }
+}
+`, /the constructor of a caught value can only be compared with a class or a built-in constructor/u],
     ['adding an object converting itself to a number', `
 class Valued { valueOf(): number { return 1; } }
 export function run(): string {
@@ -543,6 +723,48 @@ export async function ${name}(): Promise<string> {
     const rust = run(executable, []);
     assert.equal(rust.status, 1);
     assert.equal(rust.stderr, inspected + (process.platform === 'win32' ? '\r\n' : '\n'));
+  }
+});
+
+test('unhandled rejections with reasons that are not Errors print the first line of the error Node.js reports', async t => {
+  const cases = {
+    text: "'bad \"news\"'",
+    number: '42',
+    nothing: 'undefined',
+    empty: 'null',
+    big: '10n',
+    data: '{ a: 1 }',
+    list: '[1, 2]',
+    instance: 'new Failure(1)',
+    error: "new RangeError('r')",
+  };
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', `
+class Failure { constructor(public code: number) {} }
+${Object.entries(cases).map(([name, reason]) => `
+export async function ${name}(): Promise<string> {
+  void Promise.reject(${reason});
+  await new Promise<void>(resolve => setTimeout(resolve, 20));
+  return 'done';
+}`).join('\n')}
+`);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true, platform: 'node',
+    format: 'cjs', logLevel: 'silent' });
+  success(compile());
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  for (const name of Object.keys(cases)) {
+    write('node-main.cjs', `require('./bundle.cjs').${name}().then(v => console.log(v));`);
+    const node = run(process.execPath, ['node-main.cjs']);
+    assert.equal(node.status, 1);
+    // The stack's first line follows the throw site's caret line and a blank line.
+    const line = /\^\r?\n\r?\n(?:\[)?(.*?)(?:\] \{)?\r?\n/u.exec(node.stderr)?.[1];
+    assert.ok(line, node.stderr);
+    write('main.rs', ['#[allow(dead_code, unused_imports)]', 'mod generated;',
+      `fn main() { let _ = generated::${name}(); }`].join('\n'));
+    success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+    const rust = run(executable, []);
+    assert.equal(rust.status, 1);
+    assert.equal(rust.stderr, line + (process.platform === 'win32' ? '\r\n' : '\n'), name);
   }
 });
 

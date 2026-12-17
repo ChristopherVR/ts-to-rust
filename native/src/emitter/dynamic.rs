@@ -21,6 +21,8 @@ pub(super) fn throws(op: DynOp) -> bool {
             | D::HasOwnProperty
             | D::CallToString
             | D::ConstructorIs
+            | D::ConstructorName
+            | D::CallMissing
             | D::Keys
             | D::Iterate
             | D::LooseEquals
@@ -167,6 +169,7 @@ impl Emitter<'_> {
             | D::Or
             | D::And
             | D::Done
+            | D::CallMissing
             | D::Item => 2..=2,
             D::Set | D::SetAt => 3..=3,
             _ => 1..=1,
@@ -324,6 +327,22 @@ impl Emitter<'_> {
                     format!(
                         "{}.call_to_string({})",
                         receiver()?,
+                        Self::callee_text(name)
+                    ),
+                    propagate,
+                ),
+            ),
+            D::ConstructorName => (
+                value,
+                self.dyn_throwing(format!("{}.constructor_name()", receiver()?), propagate),
+            ),
+            D::CallMissing => (
+                value,
+                self.dyn_throwing(
+                    format!(
+                        "{}.call_missing({}, {})",
+                        receiver()?,
+                        text(1)?,
                         Self::callee_text(name)
                     ),
                     propagate,

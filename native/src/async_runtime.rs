@@ -432,12 +432,24 @@ pub mod __tsr_async {
     /// (`cfg(test)`) it panics with that line instead, so a test harness reports it rather
     /// than exiting.
     fn uncaught(error: &Error) -> ! {
+        fatal(::std::format!("{error}"))
+    }
+
+    /// An unhandled rejection: Node.js's `UnhandledPromiseRejection` line for a reason that is
+    /// not an Error (see `Error::rejection_line`), else the error's own line.
+    fn unhandled_rejection(error: &Error) -> ! {
+        match error.rejection_line() {
+            ::core::option::Option::Some(line) => fatal(line),
+            ::core::option::Option::None => uncaught(error),
+        }
+    }
+
+    fn fatal(line: ::std::string::String) -> ! {
         #[cfg(test)]
-        ::std::panic!("{error}");
+        ::std::panic!("{line}");
         #[cfg(all(not(test), target_arch = "wasm32"))]
         {
             flush_warnings();
-            let line = ::std::format!("{error}");
             super::__tsr_js::write_line(line.as_bytes(), true);
             ::std::panic!("{line}")
         }
@@ -447,7 +459,7 @@ pub mod __tsr_async {
             // Node.js ends the lines of a fatal error with CRLF on Windows (an inspected object
             // can have several).
             let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
-            let text = ::std::format!("{error}").replace('\n', end);
+            let text = line.replace('\n', end);
             ::std::eprint!("{text}{end}");
             ::std::process::exit(1)
         }
@@ -1650,7 +1662,7 @@ pub mod __tsr_async {
         let rejected = with_loop(|state| ::core::mem::take(&mut state.rejected));
         for promise in rejected {
             if let Some(error) = promise.unhandled() {
-                uncaught(&error);
+                unhandled_rejection(&error);
             }
         }
         // @weak-checkpoint

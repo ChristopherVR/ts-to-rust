@@ -1021,7 +1021,7 @@ export function createDynamic(ctx) {
   }
 
   return { boxable, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
-    dataReason,
+    dataReason, calleeText,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
     text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };
 }

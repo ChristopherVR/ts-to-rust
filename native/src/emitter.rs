@@ -592,10 +592,20 @@ impl<'m> Emitter<'m> {
             } else {
                 ""
             };
-            emitter
-                .output
-                .borrow_mut()
-                .push_str(&ERROR_MODULE.replace("__TSR_DATA_DISPLAY__\n", display));
+            let rejection = if emitter.data_reasons {
+                r#"                    if let Some(data) = super::__tsr_dyn::data(self) {
+                        let reason = if data.is_array() { "[object Array]" } else { "\u{23}<Object>" };
+                        return ::core::option::Option::Some(::std::format!("UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."));
+                    }
+"#
+            } else {
+                ""
+            };
+            emitter.output.borrow_mut().push_str(
+                &ERROR_MODULE
+                    .replace("__TSR_DATA_DISPLAY__\n", display)
+                    .replace("__TSR_DATA_REJECTION__\n", rejection),
+            );
             // Only a fatal decoder fails (the error type exists only then).
             if let Some(decode) = emitter
                 .decode_helper
@@ -11469,9 +11479,23 @@ pub mod __tsr_error {
     // DOMException accepts arbitrary names, including the names of built-in errors.
     struct DomException;
 
-    // The code of one of Node.js's internal errors (`ERR_INVALID_STATE`), which its `toString`
-    // shows after the name: `TypeError [ERR_INVALID_STATE]: Invalid state: ...`.
-    struct NodeCode(&'static str);
+    /// The code of one of Node.js's errors and its own enumerable properties, in Node.js's
+    /// order: an internal error's `code` (`ERR_INVALID_STATE`, which its `toString` shows after
+    /// the name: `TypeError [ERR_INVALID_STATE]: Invalid state: ...`), or a system error's
+    /// `errno`, `code`, `syscall`, `path` and `dest` (whose `toString` is `Error: <message>`).
+    struct NodeCode {
+        code: ::std::string::String,
+        tagged: bool,
+        properties: ::std::vec::Vec<(&'static str, Property)>,
+    }
+
+    /// An own property value of one of Node.js's errors.
+    #[derive(Clone)]
+    pub enum Property {
+        Text(::std::vec::Vec<u16>),
+        Number(f64),
+        Object(::std::vec::Vec<(&'static str, Property)>),
+    }
 
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
@@ -11772,8 +11796,34 @@ pub mod __tsr_error {
         }
 
         /// One of Node.js's internal errors: a built-in error with a code.
-        pub fn coded(name: &str, code: &'static str, message: ::std::vec::Vec<u16>) -> Self {
-            Self::object(name.encode_utf16().collect(), message, NodeCode(code))
+        pub fn coded(name: &str, code: &str, message: ::std::vec::Vec<u16>) -> Self {
+            let properties = ::std::vec![("code", Property::Text(code.encode_utf16().collect()))];
+            Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged: true, properties })
+        }
+
+        /// One of Node.js's errors with a code and the own properties `properties` (`code`
+        /// among them); `tagged` shows the code in its `toString` (`SystemError [ERR_FS_EISDIR]: ...`).
+        pub fn system(
+            name: &str,
+            message: ::std::vec::Vec<u16>,
+            code: &str,
+            tagged: bool,
+            properties: ::std::vec::Vec<(&'static str, Property)>,
+        ) -> Self {
+            Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged, properties })
+        }
+
+        /// The own enumerable properties of one of Node.js's errors (`code`, `errno`, ...).
+        pub fn own_properties(&self) -> &[(&'static str, Property)] {
+            match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
+                ::core::option::Option::Some(coded) => &coded.properties,
+                ::core::option::Option::None => &[],
+            }
+        }
+
+        /// The own property `key` of one of Node.js's errors.
+        pub fn own_property(&self, key: &[u16]) -> ::core::option::Option<&Property> {
+            self.own_properties().iter().find(|(name, _)| name.encode_utf16().eq(key.iter().copied())).map(|(_, value)| value)
         }
 
         /// An error a built-in constructor made (Node.js's internal errors included).
@@ -11784,13 +11834,13 @@ pub mod __tsr_error {
         /// `String(error)`: `Error.prototype.toString`, or Node.js's for an internal error.
         pub fn to_text(&self) -> ::std::vec::Vec<u16> {
             match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
-                ::core::option::Option::Some(NodeCode(code)) => {
+                ::core::option::Option::Some(NodeCode { code, tagged: true, .. }) => {
                     let mut text = self.name.clone();
                     text.extend(::std::format!(" [{code}]: ").encode_utf16());
                     text.extend_from_slice(&self.message);
                     text
                 }
-                ::core::option::Option::None => text(&self.name, &self.message),
+                _ => text(&self.name, &self.message),
             }
         }
 
@@ -11845,6 +11895,30 @@ pub mod __tsr_error {
             let mut error = Self::primitive(Primitive::Function(identity), "[Function]".encode_utf16().collect());
             error.instance = ::core::option::Option::Some(::std::sync::Arc::new(value));
             error
+        }
+
+        /// The first line Node.js prints for an unhandled rejection with this reason: `None` for an
+        /// Error (whose own line it prints) or a function, else Node.js's `UnhandledPromiseRejection`
+        /// naming the reason as its `noSideEffectsToString` does (the string itself, `#<Object>`,
+        /// `[object Array]`, or `#<Failure>` for an object of the class `Failure`).
+        pub fn rejection_line(&self) -> ::core::option::Option<::std::string::String> {
+            let reason = match self.reason() {
+                ::core::option::Option::None => {
+__TSR_DATA_REJECTION__
+                    return ::core::option::Option::None;
+                }
+                ::core::option::Option::Some(Primitive::Object(_)) => {
+                    // The class name `util.inspect` shows first.
+                    let inspected = (self.inspect?)(self.instance.as_deref()?);
+                    let text = ::std::string::String::from_utf16_lossy(&inspected);
+                    ::std::format!("\u{23}<{}>", text.split(" {").next()?)
+                }
+                ::core::option::Option::Some(Primitive::Function(_)) => return ::core::option::Option::None,
+                ::core::option::Option::Some(_) => ::std::string::String::from_utf16_lossy(&self.message),
+            };
+            ::core::option::Option::Some(::std::format!(
+                "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."
+            ))
         }
 
         /// The error with `inspect` as the `util.inspect` of its thrown object.

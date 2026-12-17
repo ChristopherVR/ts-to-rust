@@ -413,6 +413,26 @@ pub mod __tsr_dyn {
         }
     }
 
+    /// A Node.js error's own property value (`error.code`, `error.errno`, ...).
+    fn reason_property(property: &super::__tsr_error::Property) -> Value {
+        use super::__tsr_error::Property;
+        match property {
+            Property::Text(text) => Value::Text(text.clone()),
+            Property::Number(number) => Value::Number(*number),
+            Property::Object(entries) => {
+                Value::object(entries.iter().map(|(key, value)| (units(key), reason_property(value))).collect())
+            }
+        }
+    }
+
+    /// The own enumerable properties of a caught error (Node.js's `code`, `errno`, ...).
+    fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
+        if reason.reason().is_some() {
+            return Vec::new();
+        }
+        reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect()
+    }
+
     impl Value {
         pub fn reason_field(&self, name: &str) -> Option<Vec<u16>> {
             match self.get(&units(name)).ok()? {
@@ -727,6 +747,7 @@ pub mod __tsr_dyn {
                         if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
+                        if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
                     }
                 }
                 Self::Function(row) => {
@@ -866,7 +887,7 @@ pub mod __tsr_dyn {
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
-                    || is(key, "code") && reason.is_dom_exception(),
+                    || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some(),
                 _ => {
                     return Err(type_error(joined(&[
                         &units("Cannot use 'in' operator to search for '"),
@@ -894,7 +915,8 @@ pub mod __tsr_dyn {
                 }
                 Self::Text(text) => self.text_own(text, key),
                 Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack")
-                    || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()),
+                    || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()
+                    || reason.own_property(key).is_some()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }
@@ -950,6 +972,46 @@ pub mod __tsr_dyn {
         }
 
         /// `value.constructor === Object` (`Array`, `String`, `Number`, `Boolean`).
+        /// `value.constructor.name`: the name of the built-in constructor of a caught value that
+        /// is not an object of a compiled class (Node.js's for its errors), or of an object's
+        /// own `constructor` property.
+        pub fn constructor_name(&self) -> Result<Value, Thrown> {
+            use super::__tsr_error::Primitive;
+            let constructor = units("constructor");
+            let name = match self {
+                Self::Undefined | Self::Null => return self.get(&constructor),
+                Self::Object(object) => match read(object).get(&constructor).cloned() {
+                    Some(own) => return own.get(&units("name")),
+                    None => "Object",
+                },
+                Self::Array(array) => match read(&array.properties).get(&constructor).cloned() {
+                    Some(own) => return own.get(&units("name")),
+                    None => "Array",
+                },
+                Self::Text(_) => "String",
+                Self::Number(_) => "Number",
+                Self::Bool(_) => "Boolean",
+                Self::Function(_) => "Function",
+                Self::Reason(reason) => match reason.reason() {
+                    Some(Primitive::BigInt) => "BigInt",
+                    Some(Primitive::Symbol(_)) => "Symbol",
+                    None if reason.is_dom_exception() => "DOMException",
+                    None => return Ok(Value::Text(reason.name.clone())),
+                    Some(_) => panic!("the constructor of this caught value is not modelled"),
+                },
+            };
+            Ok(Value::Text(units(name)))
+        }
+
+        /// `value[key]()` where the front end knows the property is no compiled method: the
+        /// `TypeError` V8 throws (`e.describe is not a function`), after reading the property.
+        pub fn call_missing(&self, key: &[u16], callee: Option<&str>) -> Result<Value, Thrown> {
+            match self.get(key)? {
+                Value::Function(_) => panic!("calling the built-in method {:?} of a caught value is unsupported", lossy(key)),
+                _ => Err(not_function(callee)),
+            }
+        }
+
         pub fn constructor_is(&self, name: &str) -> Result<bool, Thrown> {
             // A function's constructor is `Function`, none of the names compared with.
             if let Self::Function(_) = self {
@@ -1001,7 +1063,8 @@ pub mod __tsr_dyn {
                     .map(|(index, &unit)| (number_text(index as f64), Value::Text(::std::vec![unit])))
                     .collect(),
                 Self::Undefined | Self::Null => return Err(not_object()),
-                Self::Bool(_) | Self::Number(_) | Self::Function(_) | Self::Reason(_) => Vec::new(),
+                Self::Reason(reason) => reason_properties(reason),
+                Self::Bool(_) | Self::Number(_) | Self::Function(_) => Vec::new(),
             })
         }
 
@@ -1502,6 +1565,13 @@ pub mod __tsr_dyn {
             let value = match self.replacer.as_mut() {
                 Some(replacer) => replacer(holder.clone(), &key.text(), value)?,
                 None => value,
+            };
+            // A Node.js error serializes its own enumerable properties (`code`, `errno`, ...).
+            let value = match &value {
+                Value::Reason(reason) if !reason.own_properties().is_empty() && reason.reason().is_none() => {
+                    Value::object(reason_properties(reason))
+                }
+                _ => value,
             };
             match &value {
                 Value::Undefined | Value::Function(_) => return Ok(false),

@@ -15,8 +15,24 @@ pub mod __tsr_host_zlib {
     use super::__tsr_host_node_buffer::{self as buffer, Buffer};
     use ::std::vec::Vec;
 
+    /// Node.js's zlib error: zlib's message, with zlib's error number and its name as `errno`
+    /// and `code`.
+    fn coded_failure(message: &str, errno: f64, code: &str) -> Error {
+        use super::__tsr_error::Property;
+        let properties = ::std::vec![
+            ("errno", Property::Number(errno)),
+            ("code", Property::Text(code.encode_utf16().collect())),
+        ];
+        Error::system("Error", message.encode_utf16().collect(), code, false, properties)
+    }
+
+    /// A damaged stream (`Z_DATA_ERROR`), or one that needs a preset dictionary (`Z_NEED_DICT`).
     fn failure(message: &str) -> Error {
-        Error::new("Error", message.encode_utf16().collect())
+        match message {
+            "Missing dictionary" => coded_failure(message, 2.0, "Z_NEED_DICT"),
+            "unexpected end of file" => coded_failure(message, -5.0, "Z_BUF_ERROR"),
+            _ => coded_failure(message, -3.0, "Z_DATA_ERROR"),
+        }
     }
 
     /// Node.js's asynchronous decompressions write the whole input to a stream, which works on
@@ -377,7 +393,12 @@ pub mod __tsr_host_zlib {
             );
             out.extend_from_slice(&chunk[..output_offset]);
             if let BrotliResult::ResultFailure = result {
-                return (Err(failure("Decompression failed")), count);
+                // Node.js's code is `ERR_` and the decoder's name of the error
+                // (`_ERROR_FORMAT_PADDING_2`), its errno the decoder's number.
+                let error = state.error_code;
+                let name = ::std::format!("{error:?}");
+                let code = ::std::format!("ERR_{}", name.strip_prefix("BROTLI_DECODER").unwrap_or(&name));
+                return (Err(coded_failure("Decompression failed", f64::from(error as i32), &code)), count);
             }
             // A full chunk: Node.js makes another pass.
             if available_out == 0 {
@@ -443,8 +464,9 @@ pub mod __tsr_host_zlib {
     /// `crc32(data, value)`: the CRC-32 of the bytes, continuing from `value`.
     pub fn crc32(data: &[u8], value: f64) -> Result<f64, Error> {
         if value.fract() != 0.0 || value.is_nan() || value.is_infinite() {
-            return Err(Error::new(
+            return Err(Error::coded(
                 "RangeError",
+                "ERR_OUT_OF_RANGE",
                 ::std::format!(
                     "The value of \"value\" is out of range. It must be an integer. Received {}",
                     received(value)
@@ -454,8 +476,9 @@ pub mod __tsr_host_zlib {
             ));
         }
         if !(0.0..=4_294_967_295.0).contains(&value) {
-            return Err(Error::new(
+            return Err(Error::coded(
                 "RangeError",
+                "ERR_OUT_OF_RANGE",
                 ::std::format!(
                     "The value of \"value\" is out of range. It must be >= 0 && <= 4294967295. Received {}",
                     received(value)
