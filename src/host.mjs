@@ -4232,8 +4232,13 @@ export function createHost(ctx) {
     if (node.expression.text === '__tsrSameObject') {
       const [left, right] = node.arguments.map(arg => ctx.expression(arg, locals));
       const shared = type => /^class</u.test(type) || ctx.sharedRecord(type);
-      if (shared(left.type) && shared(right.type)) return { type: 'bool', ir: { kind: 'binary', op: '===', left: left.ir, right: right.ir } };
-      return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
+      for (const side of [left, right]) {
+        if (shared(side.type)) continue;
+        // An array, dictionary, Map or Set is a value until the program shares its kind.
+        ctx.failShared(node, ctx.shareableKind(side.type),
+          'util.isDeepStrictEqual compares these objects by identity (as Node.js does once a comparison has met a cycle); objects of this type have no identity in compiled code');
+      }
+      return { type: 'bool', ir: { kind: 'binary', op: '===', left: left.ir, right: right.ir } };
     }
     if (node.expression.text === '__tsrDeepCycles') {
       return host('util.deepCycles', [lower(node.arguments[0], locals, 'bool', 'the flag')], 'bool');

@@ -1116,20 +1116,8 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
         body.push('return true;');
         const inner = `${name}_body`;
         emit(inner, body);
-        // Class instances and records have identity. Arrays, dictionaries, Maps and Sets are
-        // values in compiled code (a field read copies one, aliasing one is rejected), so one is
-        // never reached twice and the memo does not record them: no `===`, no pair stack, no
-        // set membership, but the steps through `handleCycles` (a, b, then c and d) are the same.
-        if (kind !== 'class' && kind !== 'record') {
-          emit(name, [...before,
-            'if (m.mode === 0) return !m.cycle && ' + `${inner}(a, b, m);`,
-            'if (!m.started) {', '  m.started = true;', '  m.aKind = -1;', '  m.bKind = -1;', `  return ${inner}(a, b, m);`, '}',
-            'if (!m.inSet) {', '  if (!m.deep) {', '    m.cKind = -1;', '    m.dKind = -1;', '    m.deep = true;',
-            `    const result = ${inner}(a, b, m);`, '    m.deep = false;', '    return result;', '  }', '  m.inSet = true;',
-            `  __tsr_deep_seed${suffix}(m);`, '}',
-            `return ${inner}(a, b, m);`]);
-          return name;
-        }
+        // Every object here has identity: class instances, and records and collections of a kind
+        // the program shares (`__tsrSameObject` makes it share them).
         const kx = identity(kind, tx);
         const ky = identity(kind, ty);
         const stack = memo.stacks.length;

@@ -529,6 +529,36 @@ export function keyOrder(): string {
 `);
 });
 
+// After the switch to memos, an object reached twice answers from the memo: the records and
+// arrays here are shared so that they keep their identity.
+test('isDeepStrictEqual after Node.js has met a cycle compares objects reached twice by identity', async t => {
+  await matchesNode(t, `import { isDeepStrictEqual } from 'node:util';
+type L = { v: number; next: L | null };
+type S = { inner: { x: number } };
+type P = { p: S; q: S };
+type A = { p: number[][]; q: number[][] };
+export function f(): string {
+  const out: boolean[] = [];
+  const mk = (): P => { const s: S = { inner: { x: 1 } }; return { p: s, q: s }; };
+  const s: S = { inner: { x: 1 } };
+  const t: S = { inner: { x: 1 } };
+  const u: S = { inner: { x: 1 } };
+  const before = isDeepStrictEqual({ p: s, q: s } as P, { p: t, q: u } as P);
+  const arr = [[1]];
+  const beforeA = isDeepStrictEqual({ p: arr, q: arr } as A, { p: [[1]], q: [[1]] } as A);
+  const a: L = { v: 1, next: null };
+  a.next = a;
+  const b: L = { v: 1, next: null };
+  b.next = b;
+  out.push(before, beforeA, isDeepStrictEqual(a, b));
+  out.push(isDeepStrictEqual({ p: s, q: s } as P, { p: t, q: u } as P));
+  out.push(isDeepStrictEqual({ p: arr, q: arr } as A, { p: [[1]], q: [[1]] } as A));
+  out.push(isDeepStrictEqual(mk(), mk()));
+  return out.join(',');
+}
+`);
+});
+
 test('util.callbackify calls back from process.nextTick as Node.js does', async t => {
   await matchesNode(t, `import { callbackify } from 'node:util';
 import * as util from 'util';

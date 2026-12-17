@@ -675,7 +675,11 @@ impl Emitter<'_> {
                 let index = self.view_number(&args[1], scope)?;
                 let value = self.view_element(kind, &args[2], scope)?;
                 let timeout = self.view_number(&args[3], scope)?;
-                let function = if kind.is_bigint() { "wait_bits" } else { "wait" };
+                let function = if kind.is_bigint() {
+                    "wait_bits"
+                } else {
+                    "wait"
+                };
                 (
                     Scalar::Text,
                     format!("{module}::{function}({handle}, {index}, {value}, {timeout})"),

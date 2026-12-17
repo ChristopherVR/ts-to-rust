@@ -22,8 +22,8 @@
 // shared ArrayBuffers (docs/language/bytes.md#shared-arraybuffers), and its byte streams take
 // any Uint8Array chunk.
 //
-// Fails at conversion: BYOB reads into typed arrays other than Uint8Array and DataView, byte
-// stream chunks other than new Uint8Arrays (without the BYOB part), sources of the standard library's types (`UnderlyingDefaultSource`,
+// Fails at conversion: BYOB reads into Buffers, byte stream chunks other than new Uint8Arrays
+// (without the BYOB part), sources of the standard library's types (`UnderlyingDefaultSource`,
 // which do not say which callbacks return promises), callbacks of object literals that use
 // `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
 // Maps, sync generators, streams and objects of a class with an iterator method, transferring
@@ -51,6 +51,9 @@ const withoutByob = text => text.replace(/^[ \t]*\/\/ @byob-begin\n[\s\S]*?^[ \t
   .replace(/^[^\n]*\/\/ @byob\n/gmu, '');
 // The runtime with it, without the marks.
 const withByob = text => text.replace(/^[ \t]*\/\/ @byob-(?:begin|end)\n/gmu, '').replace(/ \/\/ @byob$/gmu, '');
+// The typed arrays a BYOB reader may read into besides Uint8Array, by element size.
+const ELEMENT_SIZES = new Map([['Int8Array', 1], ['Uint8ClampedArray', 1], ['Int16Array', 2], ['Uint16Array', 2], ['Float16Array', 2],
+  ['Int32Array', 4], ['Uint32Array', 4], ['Float32Array', 4], ['Float64Array', 8], ['BigInt64Array', 8], ['BigUint64Array', 8]]);
 // The members of Response the rewrite sends through the fetch body runtime, and its function
 // for each (a method is called on the response the function gives back).
 const BODY_MEMBERS = new Map([
@@ -258,6 +261,8 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   // Whether the program uses the runtime's BYOB part: BYOB readers or requests,
   // autoAllocateChunkSize, or a tee of a stream of Uint8Arrays beside byte streams.
   let byob = false;
+  // The typed array kinds other than Uint8Array that BYOB readers read into, by element size.
+  const readViews = new Map();
   for (const file of files) {
     if (byob || file.isDeclarationFile) continue;
     (function visit(node) {
@@ -349,6 +354,14 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   for (const file of users) lowerFile(file);
   let runtime = fullRuntime.replace('__TsrReadableStreamDefaultController<Uint8Array>;', `__TsrReadableStreamDefaultController<${byteChunk}>;`);
   if (bodies) runtime = runtime.replace('type __TsrBodyChunk = Uint8Array<ArrayBuffer>;\n', '').replaceAll('__TsrBodyChunk', bodyChunk);
+  // BYOB reads into other typed arrays: the Uint8Array read with the kind's constructor and
+  // element size.
+  if (readViews.size) {
+    const read = /^ {2}async read\(view: Uint8Array[\s\S]*?^ {4}return deferred\.promise;\n {2}\}\n/mu.exec(runtime)[0];
+    const methods = [...readViews].map(([kind, size]) => read.replace('async read(', `async _read${kind}(`)
+      .replaceAll('Uint8Array', kind).replace('viewByteLength, 1, min', `viewByteLength, ${size}, min`)).join('\n');
+    runtime = runtime.replace(read, `${read}\n${methods}`);
+  }
   // A BYOB read that is done gives the empty view (the library's ReadableStreamReadDoneResult).
   if (byob) {
     runtime = runtime.replace('type __TsrReadResult<T> = { value: T; done: false } | { value: undefined; done: true };',
@@ -1043,10 +1056,14 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
             const viewType = view && checker.getTypeAtLocation(view);
             const kind = viewType?.symbol && libraryOnly(program, viewType.symbol) ? viewType.symbol.name : undefined;
             if (kind === 'DataView' && member === 'read') replace(node.name, '_readDataView');
-            else if (kind === 'DataView') {
+            else if (member === 'read' && ELEMENT_SIZES.has(kind)) {
+              // Node.js fills whole elements and gives a view of the reader's kind.
+              readViews.set(kind, ELEMENT_SIZES.get(kind));
+              replace(node.name, `_read${kind}`);
+            } else if (kind === 'DataView') {
               fail(view, 'respondWithNewView takes a Uint8Array (a DataView, which Node.js\'s errors show with its buffer, is unsupported)');
             } else if (kind !== 'Uint8Array') {
-              fail(view ?? call, `${member} takes a Uint8Array${member === 'read' ? ' or a DataView' : ''}: views of other kinds (${kind ?? checker.typeToString(viewType)}) are unsupported in byte streams`);
+              fail(view ?? call, `${member} takes a ${member === 'read' ? 'typed array (not a Buffer) or a DataView' : 'Uint8Array'}: views of other kinds (${kind ?? checker.typeToString(viewType)}) are unsupported in byte streams`);
             }
           }
           if (owner === 'ReadableByteStreamController' && member === 'enqueue' && call.arguments[0]) enqueuedChunk(call.arguments[0]);

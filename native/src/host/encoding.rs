@@ -5,8 +5,10 @@
 /// lowercasing and trimming ASCII whitespace). UTF-8 and UTF-16 decode as WHATWG specifies, the
 /// single-byte encodings by WHATWG's index tables (which Node.js uses too). GBK and gb18030
 /// decode with `encoding_rs` (WHATWG's decoder, whose output Node.js's ICU matches) in a decoder
-/// made from a literal label (the `host_legacy_text` fragment). The other multi-byte encodings
-/// Node.js decodes with ICU (Shift_JIS, Big5, ...) are not provided: a decoder for one panics
+/// made from a literal label (the `host_legacy_text` fragment). Shift_JIS, EUC-JP, Big5, EUC-KR
+/// and ISO-2022-JP, which Node.js decodes with ICU's own converters, decode by tables the front
+/// end derives from Node.js (the `host_table_text` fragment; ISO-2022-JP runs a port of ICU's
+/// converter over its table); a decoder made for one from a label computed at run time panics
 /// rather than decoding differently. The tables below are generated from Node.js's own
 /// (`test/host-platform.test.mjs` checks them). Std only, but for that fragment.
 pub mod __tsr_host_encoding {
@@ -24,10 +26,10 @@ pub mod __tsr_host_encoding {
         ignore_bom: bool,
         stream: ::std::sync::Arc<::std::sync::Mutex<Stream>>,
         /// How a GBK or gb18030 decoder decodes (from the `host_legacy_text` fragment), or a
-        /// Shift_JIS, EUC-JP, Big5 or EUC-KR decoder (the `host_table_text` fragment).
+        /// Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder (the `host_table_text` fragment).
         legacy: Option<LegacyChunk>,
-        /// The decoding table of a Shift_JIS, EUC-JP, Big5 or EUC-KR decoder, which the front end
-        /// derived from Node.js's own decoder (src/legacy-text.mjs).
+        /// The decoding table of a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder, which
+        /// the front end derived from Node.js's own decoder (src/legacy-text.mjs).
         table: Option<::std::sync::Arc<[u16]>>,
     }
 

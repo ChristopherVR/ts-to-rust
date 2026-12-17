@@ -920,8 +920,8 @@ function __tsrGroupArrayElements(output: string[], more: boolean): string[] {
   return tmp;
 }
 
-// A pull-into descriptor. `kind` is its view constructor: 0 for Uint8Array, 1 for DataView
-// (both of element size 1).
+// A pull-into descriptor, of a view whose elements are `elementSize` bytes (1 for a Uint8Array
+// or a DataView).
 class __TsrPullIntoDescriptor {
   buffer: ArrayBuffer;
   bufferByteLength: number;
@@ -929,17 +929,16 @@ class __TsrPullIntoDescriptor {
   byteLength: number;
   bytesFilled = 0;
   minimumFill: number;
-  elementSize = 1;
-  kind: number;
+  elementSize: number;
   type: 'default' | 'byob' | 'none';
   constructor(buffer: ArrayBuffer, bufferByteLength: number, byteOffset: number, byteLength: number, minimumFill: number,
-      kind: number, type: 'default' | 'byob' | 'none') {
+      elementSize: number, type: 'default' | 'byob' | 'none') {
     this.buffer = buffer;
     this.bufferByteLength = bufferByteLength;
     this.byteOffset = byteOffset;
     this.byteLength = byteLength;
     this.minimumFill = minimumFill;
-    this.kind = kind;
+    this.elementSize = elementSize;
     this.type = type;
   }
 }
@@ -961,12 +960,12 @@ class __TsrFilledView {
   buffer: ArrayBuffer;
   byteOffset: number;
   length: number;
-  kind: number;
-  constructor(buffer: ArrayBuffer, byteOffset: number, length: number, kind: number) {
+  elementSize: number;
+  constructor(buffer: ArrayBuffer, byteOffset: number, length: number, elementSize: number) {
     this.buffer = buffer;
     this.byteOffset = byteOffset;
     this.length = length;
-    this.kind = kind;
+    this.elementSize = elementSize;
   }
 }
 
@@ -1022,12 +1021,12 @@ class __TsrReadableStreamBYOBRequest {
 // reader (the stream's reader for every algorithm).
 class __TsrReadableStreamBYOBReader {
   _attached: () => boolean;
-  _readInto: (buffer: ArrayBuffer, byteOffset: number, byteLength: number, kind: number, min: number,
+  _readInto: (buffer: ArrayBuffer, byteOffset: number, byteLength: number, elementSize: number, min: number,
     request: __TsrReadIntoRequest) => void;
   _release: () => void;
   _closed: () => Promise<void>;
   _cancel: (reason: unknown) => Promise<void>;
-  constructor(attached: () => boolean, readInto: (buffer: ArrayBuffer, byteOffset: number, byteLength: number, kind: number,
+  constructor(attached: () => boolean, readInto: (buffer: ArrayBuffer, byteOffset: number, byteLength: number, elementSize: number,
       min: number, request: __TsrReadIntoRequest) => void, release: () => void, closed: () => Promise<void>,
       cancel: (reason: unknown) => Promise<void>) {
     this._attached = attached;
@@ -1049,7 +1048,7 @@ class __TsrReadableStreamBYOBReader {
     if (min > view.length) throw __tsrError_ERR_OUT_OF_RANGE('options.min', '<= view.length', min);
     if (!this._attached()) throw __tsrStateError('The reader is not attached to a stream');
     const deferred = new __TsrDeferred<__TsrReadResult<Uint8Array<ArrayBuffer>>>();
-    this._readInto(viewBuffer, view.byteOffset, viewByteLength, 0, min, new __TsrReadIntoRequest(
+    this._readInto(viewBuffer, view.byteOffset, viewByteLength, 1, min, new __TsrReadIntoRequest(
       (filled: __TsrFilledView) => deferred.resolve({ value: new Uint8Array(filled.buffer, filled.byteOffset, filled.length), done: false }),
       (filled: __TsrFilledView | undefined) => deferred.resolve({
         value: filled === undefined ? undefined : new Uint8Array(filled.buffer, filled.byteOffset, filled.length), done: true }),
@@ -1110,8 +1109,8 @@ function __tsrGetBYOBReader<T>(stream: __TsrReadableStream<T>): __TsrReadableStr
   const holder = new __TsrHolder<__TsrReadableStreamDefaultReader<T>>(__tsrNewBYOBReader<T>(stream));
   return new __TsrReadableStreamBYOBReader(
     (): boolean => holder.value._stream !== undefined,
-    (buffer: ArrayBuffer, byteOffset: number, byteLength: number, kind: number, min: number, request: __TsrReadIntoRequest): void => {
-      __tsrReadableStreamBYOBReaderRead<T>(holder.value, buffer, byteOffset, byteLength, kind, min, request);
+    (buffer: ArrayBuffer, byteOffset: number, byteLength: number, elementSize: number, min: number, request: __TsrReadIntoRequest): void => {
+      __tsrReadableStreamBYOBReaderRead<T>(holder.value, buffer, byteOffset, byteLength, elementSize, min, request);
     },
     (): void => {
       if (holder.value._stream !== undefined) __tsrReadableStreamBYOBReaderRelease<T>(holder.value);
@@ -1150,7 +1149,7 @@ function __tsrReadableStreamBYOBReaderErrorReadIntoRequests<T>(reader: __TsrRead
 }
 
 function __tsrReadableStreamBYOBReaderRead<T>(reader: __TsrReadableStreamDefaultReader<T>, buffer: ArrayBuffer, byteOffset: number,
-    byteLength: number, kind: number, min: number, request: __TsrReadIntoRequest): void {
+    byteLength: number, elementSize: number, min: number, request: __TsrReadIntoRequest): void {
   const stream = reader._stream;
   if (stream === undefined) return;
   stream._disturbed = true;
@@ -1158,7 +1157,7 @@ function __tsrReadableStreamBYOBReaderRead<T>(reader: __TsrReadableStreamDefault
     request.error(stream._storedError);
     return;
   }
-  __tsrReadableByteStreamControllerPullInto<T>(stream._controller, buffer, byteOffset, byteLength, kind, min, request);
+  __tsrReadableByteStreamControllerPullInto<T>(stream._controller, buffer, byteOffset, byteLength, elementSize, min, request);
 }
 
 function __tsrReadableStreamHasDefaultReader<T>(stream: __TsrReadableStream<T>): boolean {
@@ -1205,7 +1204,7 @@ function __tsrReadableByteStreamControllerConvertPullIntoDescriptor(desc: __TsrP
   const elementSize = desc.elementSize;
   if (bytesFilled > byteLength) throw __tsrError_ERR_INVALID_STATE_2('The buffer size is invalid');
   const transferredBuffer = buffer.transfer();
-  return new __TsrFilledView(transferredBuffer, byteOffset, bytesFilled / elementSize, desc.kind);
+  return new __TsrFilledView(transferredBuffer, byteOffset, bytesFilled / elementSize, desc.elementSize);
 }
 
 // The controller's byobRequest getter.
@@ -1317,10 +1316,9 @@ function __tsrReadableByteStreamControllerHandleQueueDrain<T>(controller: __TsrR
 }
 
 function __tsrReadableByteStreamControllerPullInto<T>(controller: __TsrReadableStreamDefaultController<T>, buffer: ArrayBuffer,
-    byteOffset: number, byteLength: number, kind: number, min: number, readIntoRequest: __TsrReadIntoRequest): void {
+    byteOffset: number, byteLength: number, elementSize: number, min: number, readIntoRequest: __TsrReadIntoRequest): void {
   const closeRequested = controller._closeRequested;
   const stream = controller._stream;
-  const elementSize = 1;
   const minimumFill = min * elementSize;
   const bufferByteLength = buffer.byteLength;
   let transferredBuffer: ArrayBuffer | undefined = undefined;
@@ -1330,14 +1328,14 @@ function __tsrReadableByteStreamControllerPullInto<T>(controller: __TsrReadableS
     readIntoRequest.error(error);
     return;
   }
-  const desc = new __TsrPullIntoDescriptor(transferredBuffer!, bufferByteLength, byteOffset, byteLength, minimumFill, kind, 'byob');
+  const desc = new __TsrPullIntoDescriptor(transferredBuffer!, bufferByteLength, byteOffset, byteLength, minimumFill, elementSize, 'byob');
   if (controller._pendingPullIntos.length) {
     controller._pendingPullIntos.push(desc);
     __tsrReadableStreamAddReadIntoRequest<T>(stream, readIntoRequest);
     return;
   }
   if (stream._state === 'closed') {
-    readIntoRequest.close(new __TsrFilledView(desc.buffer, byteOffset, 0, kind));
+    readIntoRequest.close(new __TsrFilledView(desc.buffer, byteOffset, 0, elementSize));
     return;
   }
   if (controller._queueTotalSize) {
@@ -1635,7 +1633,7 @@ function __tsrReadableByteStreamControllerPullSteps<T>(controller: __TsrReadable
   const autoAllocateChunkSize = controller._autoAllocateChunkSize;
   if (autoAllocateChunkSize !== undefined) {
     const buffer = new ArrayBuffer(autoAllocateChunkSize);
-    controller._pendingPullIntos.push(new __TsrPullIntoDescriptor(buffer, autoAllocateChunkSize, 0, autoAllocateChunkSize, 1, 0, 'default'));
+    controller._pendingPullIntos.push(new __TsrPullIntoDescriptor(buffer, autoAllocateChunkSize, 0, autoAllocateChunkSize, 1, 1, 'default'));
   }
   stream._reader!._readRequests.push(readRequest);
   __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller);
@@ -1760,7 +1758,7 @@ class __TsrByteTee<T> {
       this.forwardReaderError(this.reader);
     }
     const tee: __TsrByteTee<T> = this;
-    __tsrReadableStreamBYOBReaderRead<T>(this.reader, view.buffer, view.byteOffset, view.byteLength, 0, 1, new __TsrReadIntoRequest(
+    __tsrReadableStreamBYOBReaderRead<T>(this.reader, view.buffer, view.byteOffset, view.byteLength, 1, 1, new __TsrReadIntoRequest(
       (chunk: __TsrFilledView) => queueMicrotask(() => tee.byobChunk(chunk, forBranch2)),
       (chunk: __TsrFilledView | undefined) => tee.byobClose(chunk, forBranch2),
       () => {
