@@ -133,24 +133,33 @@ impl Emitter<'_> {
                 }
                 format!("{VALUE}::Date({var}.time(), {var}.to_json())")
             }
-            InspectShape::Union => {
+            InspectShape::Union { members: shapes } => {
                 let Some(members) = ty.union_members() else {
                     return invalid("inspect union shape over a non-union");
                 };
+                if !shapes.is_empty() && shapes.len() != members.len() {
+                    return invalid("an inspected union's shapes do not match its members");
+                }
                 let mut arms = Vec::new();
-                for member in members {
+                for (index, member) in members.into_iter().enumerate() {
                     let Some(variant) = ty.union_variant(member) else {
                         return invalid("unsupported union member");
                     };
-                    let inner = match member {
-                        Scalar::F64 => InspectShape::Number,
-                        Scalar::Bool => InspectShape::Bool,
-                        Scalar::Text => InspectShape::Text,
-                        _ if member == Scalar::bigint() => InspectShape::Bigint,
-                        _ if member == Scalar::symbol() => InspectShape::Symbol,
-                        _ => return invalid("an inspected union holds primitives"),
+                    let primitive;
+                    let inner = if let Some(shape) = shapes.get(index) {
+                        shape
+                    } else {
+                        primitive = match member {
+                            Scalar::F64 => InspectShape::Number,
+                            Scalar::Bool => InspectShape::Bool,
+                            Scalar::Text => InspectShape::Text,
+                            _ if member == Scalar::bigint() => InspectShape::Bigint,
+                            _ if member == Scalar::symbol() => InspectShape::Symbol,
+                            _ => return invalid("an inspected union holds primitives"),
+                        };
+                        &primitive
                     };
-                    let built = self.inspect_build(&inner, member, &next, depth + 1)?;
+                    let built = self.inspect_build(inner, member, &next, depth + 1)?;
                     arms.push(format!(
                         "{}::{variant}({next}) => {{ let {next}: &{} = {next}; {built} }}",
                         super::union_path(ty),
@@ -306,7 +315,15 @@ impl Emitter<'_> {
             | InspectShape::Bigint
             | InspectShape::Date
             | InspectShape::Typed { .. } => {}
-            InspectShape::Text | InspectShape::Symbol | InspectShape::Union => *text = true,
+            InspectShape::Text | InspectShape::Symbol => *text = true,
+            InspectShape::Union { members } => {
+                if members.is_empty() {
+                    *text = true;
+                }
+                for member in members {
+                    self.inspect_scan(member, seen, list, text);
+                }
+            }
             InspectShape::Opt { v, .. } | InspectShape::Set { v } => {
                 self.inspect_scan(v, seen, list, text);
             }

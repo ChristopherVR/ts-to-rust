@@ -372,8 +372,10 @@ test('stream forms that are not supported fail at conversion', async t => {
       /tee of a stream of Uint8Array in a program with byte streams/u],
     ['a source of the standard library type', "const source: UnderlyingDefaultSource<number> = {};\nexport function f(): ReadableStream<number> { return new ReadableStream<number>(source); }",
       /UnderlyingDefaultSource type does not say which callbacks return promises/u],
-    ['an optional callback of a source built elsewhere', "class S { pull?: (c: ReadableStreamDefaultController<number>) => void; }\nexport function f(): ReadableStream<number> { return new ReadableStream<number>(new S()); }",
-      /must not be optional/u],
+    ['an optional method of a source built elsewhere', "interface S { pull?(c: ReadableStreamDefaultController<number>): void; }\nexport function f(s: S): ReadableStream<number> { return new ReadableStream<number>(s); }",
+      /is an optional method/u],
+    ['a source of a union of object types', "type S = { pull: (c: ReadableStreamDefaultController<number>) => void } | { start: (c: ReadableStreamDefaultController<number>) => void };\nexport function f(s: S): ReadableStream<number> { return new ReadableStream<number>(s); }",
+      /or a union of classes/u],
     ['a stream of any', "export function f(): ReadableStream { return new ReadableStream(); }", /a stream of any is unsupported/u],
     ['a callback using this', "export function f(): ReadableStream<number> { return new ReadableStream<number>({ start() { console.log(this); } }); }",
       /cannot use this/u],
@@ -684,8 +686,14 @@ export async function others(): Promise<string> {
   // Iterables whose iterator Node.js gets by running program code, and generators returning
   // promises, fail at conversion.
   for (const [label, source, expected] of [
-    ['a class iterable', `class Bag { *[Symbol.iterator](): Generator<number> { yield 1; } }
-export async function f(): Promise<number> { let n = 0; for await (const v of ReadableStream.from(new Bag())) n += v; return n; }`, /ReadableStream.from takes an async generator, an array/u],
+    ['a class iterable giving its own sync iterator', `class It { next(): IteratorResult<number, undefined> { return { done: true, value: undefined }; } }
+class Bag { [Symbol.iterator](): It { return new It(); } }
+export async function f(): Promise<number> { let n = 0; for await (const v of ReadableStream.from<number>(new Bag() as unknown as Iterable<number>)) n += v; return n; }`, /ReadableStream.from of this iterable is unsupported/u],
+    ['a class whose iterator method gives its own sync iterator', `class It { next(): IteratorResult<number, undefined> { return { done: true, value: undefined }; } [Symbol.iterator](): It { return this; } }
+class Bag { [Symbol.iterator](): It { return new It(); } }
+export async function f(): Promise<number> { let n = 0; for await (const v of ReadableStream.from<number>(new Bag())) n += v; return n; }`, /must give a generator/u],
+    ['a class generator that may return anything', `class Bag { *[Symbol.iterator](): Generator<number> { yield 1; } }
+export async function f(): Promise<number> { let n = 0; for await (const v of ReadableStream.from(new Bag())) n += v; return n; }`, /may return a promise/u],
     ['a generator returning a promise', `function* g(): Generator<number, Promise<number>, undefined> { yield 1; return Promise.resolve(2); }
 export async function f(): Promise<number> { let n = 0; for await (const v of ReadableStream.from(g())) n += v; return n; }`, /may return a promise/u],
   ]) {
@@ -810,6 +818,132 @@ export async function piped(): Promise<string> {
     .pipeThrough(new TransformStream<Uint8Array, number>({ transform(chunk, c) { for (let i = 0; i < chunk.length; i++) c.enqueue(chunk[i]! * 2); } }));
   for await (const v of doubled) log.put('d' + String(v));
   return log.text();
+}
+`);
+});
+
+test('ReadableStream.from of class iterables and of streams settles in Node.js job order', async t => {
+  // Node.js gets the iterator at once (running the class's method), then pulls with its next
+  // and cancels with its return, given the reason.
+  const typeRoots = fileURLToPath(new URL('../node_modules/@types', import.meta.url));
+  const tsconfig = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true,
+    target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib: ['ES2022'], types: ['node'], typeRoots: [typeRoots] }, include: ['*.ts'] });
+  await matchesNode(t, `const log: string[] = [];
+function ticker(n: number): void { let p: Promise<void> = Promise.resolve(); for (let i = 0; i < n; i++) { const k = i; p = p.then(() => { log.push('t' + String(k)); }); } }
+class Countdown {
+  constructor(private n: number) {}
+  async *[Symbol.asyncIterator](): AsyncGenerator<number, void, undefined> {
+    log.push('gen start');
+    try { while (this.n > 0) yield this.n--; } finally { log.push('gen finally'); }
+  }
+}
+class Letters {
+  *[Symbol.iterator](): Generator<string, void, undefined> { log.push('letters start'); yield 'a'; yield 'b'; }
+}
+class Ticker {
+  i = 0;
+  async next(): Promise<IteratorResult<number, undefined>> {
+    log.push('next ' + String(this.i));
+    if (this.i < 3) return { done: false, value: this.i++ };
+    return { done: true, value: undefined };
+  }
+  async return(value?: unknown): Promise<IteratorResult<number, undefined>> { log.push('return ' + String(value)); return { done: true, value: undefined }; }
+}
+class Ticks {
+  [Symbol.asyncIterator](): Ticker { log.push('make ticker'); return new Ticker(); }
+}
+class Bare {
+  async next(): Promise<IteratorResult<number, undefined>> { log.push('bare next'); return { done: false, value: 1 }; }
+}
+class BareTicks {
+  [Symbol.asyncIterator](): Bare { return new Bare(); }
+}
+async function drain<T>(stream: ReadableStream<T>): Promise<string> {
+  const out: string[] = [];
+  const reader = stream.getReader();
+  for (;;) { const r = await reader.read(); if (r.done) break; out.push(String(r.value)); }
+  return out.join(',');
+}
+export async function run(): Promise<string> {
+  const a = ReadableStream.from<number>(new Countdown(3));
+  log.push('made a');
+  const b = ReadableStream.from<string>(new Letters());
+  log.push('made b');
+  const c = ReadableStream.from<number>(new Ticks());
+  log.push('made c');
+  ticker(30);
+  log.push(await drain(a), await drain(b), await drain(c));
+  const d = ReadableStream.from<number>(new Ticks());
+  const rd = d.getReader();
+  log.push('first ' + String((await rd.read()).value));
+  await rd.cancel('stop');
+  log.push('cancelled');
+  const e = ReadableStream.from<number>(new BareTicks()).getReader();
+  log.push('bare ' + String((await e.read()).value));
+  await e.cancel('x');
+  log.push('bare cancelled');
+  const inner = ReadableStream.from<number>(new Countdown(2));
+  const outer = ReadableStream.from<number>(inner);
+  log.push('inner locked ' + String(inner.locked));
+  const ro = outer.getReader();
+  log.push('outer ' + String((await ro.read()).value));
+  ticker(10);
+  await ro.cancel('why');
+  log.push('done');
+  return log.join('|');
+}
+`, undefined, { 'tsconfig.json': tsconfig });
+});
+
+test('sources, sinks and transformers with optional callbacks or of a union of classes', async t => {
+  // An optional callback the object lacks is Node.js's no-op; one it has is read once.
+  await matchesNode(t, `const log: string[] = [];
+function ticker(n: number): void { let p: Promise<void> = Promise.resolve(); for (let i = 0; i < n; i++) { const k = i; p = p.then(() => { log.push('t' + String(k)); }); } }
+interface Source { start?: (c: ReadableStreamDefaultController<number>) => void; pull?: (c: ReadableStreamDefaultController<number>) => Promise<void>; }
+function makeSource(n: number): Source {
+  if (n === 0) return {};
+  let i = 0;
+  return { pull: async (c: ReadableStreamDefaultController<number>): Promise<void> => { log.push('pull ' + String(i)); if (i < n) c.enqueue(i++); else c.close(); } };
+}
+class Counter {
+  i = 0;
+  pull(c: ReadableStreamDefaultController<number>): void { log.push('counter pull'); if (this.i < 2) c.enqueue(this.i++); else c.close(); }
+}
+class Fixed {
+  start(c: ReadableStreamDefaultController<number>): void { c.enqueue(7); c.close(); }
+}
+interface Sink { write?: (chunk: string) => void; close?: () => Promise<void>; }
+interface Doubler { transform?: (chunk: number, c: TransformStreamDefaultController<number>) => void; }
+async function drain(stream: ReadableStream<number>): Promise<void> {
+  const reader = stream.getReader();
+  for (;;) { const r = await reader.read(); if (r.done) break; log.push('v' + String(r.value)); }
+}
+export async function run(): Promise<string> {
+  ticker(40);
+  await drain(new ReadableStream<number>(makeSource(2)));
+  const empty = new ReadableStream<number>(makeSource(0));
+  empty.getReader().read().then(() => log.push('never'));
+  await new Promise<void>(resolve => setTimeout(resolve, 1));
+  log.push('empty waits');
+  for (const n of [0, 1]) {
+    const src: Counter | Fixed = n === 0 ? new Counter() : new Fixed();
+    await drain(new ReadableStream<number>(src));
+  }
+  const sinks: Sink[] = [{ write: (chunk: string): void => { log.push('w ' + chunk); } }, { close: async (): Promise<void> => { log.push('closing'); } }];
+  for (const sink of sinks) {
+    const w = new WritableStream<string>(sink).getWriter();
+    await w.write('a');
+    await w.close();
+  }
+  const doublers: Doubler[] = [{ transform: (chunk: number, c: TransformStreamDefaultController<number>): void => { c.enqueue(chunk * 2); } }, {}];
+  for (const d of doublers) {
+    const t = new TransformStream<number, number>(d);
+    const w = t.writable.getWriter();
+    w.write(5);
+    w.close();
+    await drain(t.readable);
+  }
+  return log.join('|');
 }
 `);
 });

@@ -4054,11 +4054,16 @@ export function createHost(ctx) {
 
   // A call of a wrapper `util.deprecate` made, which src/node-util.mjs rewrites to a call of the
   // ambient `__tsrDeprecationWarning(id, hasCode, message, code)` with literals.
+  // Also `__tsrUnsupported(message)`, which node-util writes where Node.js would do what
+  // compiled code cannot reproduce: a panic with the message.
   function deprecationCall(node, locals) {
-    if (!ts.isIdentifier(node.expression) || node.expression.text !== '__tsrDeprecationWarning') return undefined;
+    if (!ts.isIdentifier(node.expression) || !['__tsrDeprecationWarning', '__tsrUnsupported'].includes(node.expression.text)) return undefined;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
+    if (node.expression.text === '__tsrUnsupported') {
+      return host('util.unsupported', [lower(node.arguments[0], locals, 'text', 'the message')], 'void');
+    }
     const [id, hasCode, message, code] = node.arguments;
     return host('util.deprecationWarning', [bits(Number(id.text)), bits(hasCode.kind === ts.SyntaxKind.TrueKeyword ? 1 : 0),
       lower(message, locals, 'text', 'the deprecation message'), lower(code, locals, 'text', 'the deprecation code')], 'void');

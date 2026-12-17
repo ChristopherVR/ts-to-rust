@@ -1206,7 +1206,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function symbolAccess(node) {
     if (!ts.isElementAccessExpression(node)) return undefined;
     const key = stripParens(node.argumentExpression);
-    const classHook = wellKnownSymbol(key) && ['toPrimitive', 'hasInstance', 'dispose', 'asyncDispose'].includes(key.name.text)
+    const classHook = wellKnownSymbol(key) && ['toPrimitive', 'hasInstance', 'dispose', 'asyncDispose', 'iterator', 'asyncIterator'].includes(key.name.text)
       && checker.getNonNullableType(checker.getTypeAtLocation(node.expression)).symbol?.flags & ts.SymbolFlags.Class;
     const name = wellKnownSymbol(key) && (classHook || STRING_PROTOCOLS.has(key.name.text))
       ? WELL_KNOWN_KEYS.get(key.name.text) : symbolField(key);
@@ -9117,8 +9117,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (irType === 'date') return { t: 'date' };
     const members = unionOf(irType);
     if (members) {
-      if (members.every(member => ['f64', 'bool', 'text', 'bigint', 'symbol'].includes(member))) return { t: 'union' };
-      unsupported(members.includes('module') ? 'a module namespace in a union with other values' : 'a union of objects');
+      const primitive = { f64: 'number', bool: 'bool', text: 'text', bigint: 'bigint', symbol: 'symbol' };
+      if (members.every(member => Object.hasOwn(primitive, member))) return { t: 'union' };
+      if (members.includes('module')) unsupported('a module namespace in a union with other values');
+      // A union holding objects: each member shown by its own shape, the object members by the
+      // one part of the TypeScript union each stands for.
+      const parts = (type.isUnion() ? type.types : [type])
+        .filter(part => !(part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)));
+      const memberOf = part => part.flags & ts.TypeFlags.BooleanLiteral ? 'bool' : heldMember(valueType(part));
+      return { t: 'union', members: members.map(member => {
+        if (Object.hasOwn(primitive, member)) return { t: primitive[member] };
+        const matching = parts.filter(part => memberOf(part) === member);
+        if (matching.length !== 1 || member.startsWith('func<') || promisedOf(member)) unsupported('this union');
+        return inspectShape(matching[0], member, node);
+      }) };
     }
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
@@ -9244,6 +9256,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (current.t === 'typed' && /^Big/u.test(current.name)) found.json ??= 'a BigInt64Array or BigUint64Array';
       if (inArray && (current.t === 'date' || current.t === 'symbol')) found.number ??= `an array holding a ${current.t}`;
       if (current.t === 'union' && inArray) found.number ??= 'an array holding a union';
+      for (const member of current.members ?? []) convert(member, top, inArray);
       if (current.v && current.t !== 'map' && current.t !== 'set' && current.t !== 'dict') convert(current.v, top && current.t === 'opt', inArray && ['opt', 'hole'].includes(current.t) || current.t === 'array');
       if (current.t === 'map') { convert(current.k, false, false); convert(current.v, false, false); }
       if (current.t === 'set' || current.t === 'dict') convert(current.v, false, false);
