@@ -451,6 +451,12 @@ export function createBufferViews(ctx) {
 
   function expression(node, locals) {
     cloneShared(node);
+    // `Atomics.isLockFree(size)` reads no view, so it needs none in the program.
+    if (!enabled && ts.isCallExpression(node) && ts.isPropertyAccessExpression(strip(node.expression)) && !node.questionDotToken) {
+      const callee = strip(node.expression);
+      if (callee.name.text === 'isLockFree' && ts.isIdentifier(callee.expression) && callee.expression.text === 'Atomics'
+          && ctx.builtin(callee.expression)) return atomics(node, locals);
+    }
     if (!enabled) {
       trigger(node);
       return undefined;

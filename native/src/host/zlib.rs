@@ -14657,9 +14657,13 @@ pub mod __tsr_host_zlib {
             params,
             pledged,
             input,
-            move |outcome| match outcome {
-                Ok(bytes) => (callback.0)(None, buffer::from_bytes(bytes)),
-                Err(error) => (callback.0)(Some(error), buffer::from_bytes(Vec::new())),
+            move |outcome| {
+                // The whole callback, not only its function: its environment must stay alive.
+                let callback = &callback;
+                match outcome {
+                    Ok(bytes) => (callback.0)(None, buffer::from_bytes(bytes)),
+                    Err(error) => (callback.0)(Some(error), buffer::from_bytes(Vec::new())),
+                }
             },
         )
     }
@@ -14676,9 +14680,13 @@ pub mod __tsr_host_zlib {
             params,
             pledged,
             input,
-            move |outcome| match outcome {
-                Ok(bytes) => (callback.0)(None, Some(buffer::from_bytes(bytes))),
-                Err(error) => (callback.0)(Some(error), None),
+            move |outcome| {
+                // The whole callback, not only its function: its environment must stay alive.
+                let callback = &callback;
+                match outcome {
+                    Ok(bytes) => (callback.0)(None, Some(buffer::from_bytes(bytes))),
+                    Err(error) => (callback.0)(Some(error), None),
+                }
             },
         )
     }
@@ -14694,9 +14702,13 @@ pub mod __tsr_host_zlib {
             params,
             -1.0,
             input,
-            move |outcome| match outcome {
-                Ok(bytes) => (callback.0)(None, buffer::from_bytes(bytes)),
-                Err(error) => (callback.0)(Some(error), buffer::from_bytes(Vec::new())),
+            move |outcome| {
+                // The whole callback, not only its function: its environment must stay alive.
+                let callback = &callback;
+                match outcome {
+                    Ok(bytes) => (callback.0)(None, buffer::from_bytes(bytes)),
+                    Err(error) => (callback.0)(Some(error), buffer::from_bytes(Vec::new())),
+                }
             },
         )
     }
@@ -14712,9 +14724,13 @@ pub mod __tsr_host_zlib {
             params,
             -1.0,
             input,
-            move |outcome| match outcome {
-                Ok(bytes) => (callback.0)(None, Some(buffer::from_bytes(bytes))),
-                Err(error) => (callback.0)(Some(error), None),
+            move |outcome| {
+                // The whole callback, not only its function: its environment must stay alive.
+                let callback = &callback;
+                match outcome {
+                    Ok(bytes) => (callback.0)(None, Some(buffer::from_bytes(bytes))),
+                    Err(error) => (callback.0)(Some(error), None),
+                }
             },
         )
     }

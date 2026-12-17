@@ -838,8 +838,20 @@ export function createDynamic(ctx) {
     return { type: 'bool', ir: equal ? ir : { kind: 'unary', op: '!', value: ir } };
   }
 
+  // A write of an Error's own `name`, `message`, `stack`, `cause` or `errors` (`e.message = 'y'`):
+  // the compiled Error keeps them as values of its own, which every copy of it holds, so the
+  // write could not reach the other references JavaScript shares the object with.
+  const ERROR_OWN = new Set(['name', 'message', 'stack', 'cause', 'errors']);
+  function errorOwnWrite(target) {
+    const key = ts.isPropertyAccessExpression(target) ? target.name.text
+      : ts.isStringLiteralLike(ctx.stripParens(target.argumentExpression)) ? ctx.stripParens(target.argumentExpression).text : undefined;
+    if (!ERROR_OWN.has(key) || ctx.valueType(checker.getTypeAtLocation(target.expression)) !== 'error') return;
+    fail(target, `writing an Error's ${key} is unsupported (the compiled Error holds its ${key} as a value, so other references to it would not see the change); make a new Error`);
+  }
+
   // Helper to evaluate receiver and (for element access) key once for an assignment/update.
   function withTarget(target, locals, build) {
+    errorOwnWrite(target);
     const receiver = lower(target.expression, locals);
     if (receiver.type !== DYN) return undefined;
     const key = keyOf(target, locals);
@@ -975,6 +987,7 @@ export function createDynamic(ctx) {
         return undefined;
       }
       if (target.questionDotToken || target.flags & ts.NodeFlags.OptionalChain) fail(target, 'an optional chain cannot be assigned');
+      errorOwnWrite(target);
       const receiver = lower(target.expression, locals);
       if (receiver.type !== DYN) return undefined;
       const key = keyOf(target, locals);

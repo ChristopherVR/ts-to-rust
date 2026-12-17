@@ -105,6 +105,8 @@ An optional function field narrowed by a check (`if (options.label) options.labe
 
 Arrows, function expressions and module functions become owned values when stored or returned; `a || b` and `c ? f : g` of function values are owned when either side is. An owned value is lent to a function-typed parameter (`twice(q.assign, 1)` wraps it in a closure), called as `this.assign(x)`, `f(x)`, `f?.(x)` or `(f || g)(x)`, and `typeof f === 'function'` tests whether an optional one is set.
 
+`f === g` and `f !== g` compile when both sides name a function the program declares (a `function` declaration, or a `const` initialized with an arrow or function expression): the same declaration is the same function. Other comparisons of function values fail at conversion, because each use of a function as a value makes a new owned value.
+
 ### Methods as callbacks
 
 A method can be passed without its object, as a callback to an array method (`map`, `forEach`, `filter`, `sort`, ...), `then`, `catch`, `finally`, `replace` or a function of the program:
@@ -122,7 +124,7 @@ JavaScript reads the method once and calls it with `this` undefined. This works 
 - global functions (`parseInt`, `parseFloat`, `encodeURIComponent`, ...) and static methods of `Math`, `JSON`, `Number`, `Object`, `Array`, `String`, `Date`, `Reflect`, `BigInt` and `Symbol`;
 - a class's method, static or not, an object literal's method, and an object literal's or class's property holding an arrow function, when it does not use `this`, `super` or `arguments`.
 
-The callback gets the arguments the caller passes, up to the method's own parameters. The object must be `this`, a constant, or a name the program never assigns, and nothing may assign the method.
+The callback gets the arguments the caller passes, up to the method's own parameters. Nothing may assign the method. Any other object (`report(new Intl.Collator(locale).compare)`, `call(make().greet)`) is evaluated once, where the method is passed, as JavaScript reads the method there; its type must be one the module can name (not a class declared in a function).
 
 Passed to a built-in caller (an array method, `then`, `catch`, `finally`, `replace`, `Array.from`, ...), these throw the `TypeError` Node.js throws, when the caller calls them:
 

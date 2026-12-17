@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
-use ts_to_rust::{MAX_INPUT_BYTES, compile};
+use ts_to_rust::{MAX_INPUT_BYTES, compile_nested};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut message = Vec::new();
@@ -8,7 +8,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .lock()
         .take(MAX_INPUT_BYTES as u64 + 1)
         .read_to_end(&mut message)?;
-    let output = compile(&message)?;
+    let output = compile_nested(&message)?;
     io::stdout().lock().write_all(output.as_bytes())?;
     Ok(())
 }

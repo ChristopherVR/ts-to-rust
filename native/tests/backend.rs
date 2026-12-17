@@ -86,6 +86,24 @@ fn protocol_requires_a_known_version_and_has_no_raw_code_node() {
 }
 
 #[test]
+fn deeply_nested_ir_compiles_up_to_its_depth_limit() {
+    // A choice among a few hundred cases (a union of Intl locales) nests deeper than
+    // serde_json's default limit of 128.
+    let nested = |depth: usize| {
+        let mut value = number("1.0");
+        for _ in 0..depth {
+            value = json!({"kind": "group", "value": value});
+        }
+        module(vec![return_value(value)]).to_string()
+    };
+    assert!(ts_to_rust::emit(&nested(400)).is_ok());
+    let error = ts_to_rust::emit(&nested(ts_to_rust::MAX_IR_DEPTH + 10))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("levels deep"), "{error}");
+}
+
+#[test]
 fn invalid_lexical_values_and_identifiers_fail_without_source() {
     for malformed in [
         "",

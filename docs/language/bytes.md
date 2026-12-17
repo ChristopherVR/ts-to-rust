@@ -44,6 +44,7 @@ All ten numeric typed array kinds can appear together. For example, a parameter 
 - `new Int32Array(n).fill(value)` (any typed array) as a value: a new array of the value converted to the element type.
 - `some`, `every`, `find`, `findIndex`, `reduce` and `forEach` over a typed array (or its `subarray`) held by a name, as over a number array; the callback may not use that array.
 - `[...bytes]` and `Array.from(bytes)` of a `Uint8Array`, `Uint32Array` or `Int32Array` give a number array.
+- `keys()`, `values()` and `entries()` of a typed array (any kind, bigint arrays too) spread, go to `Array.from`, drive `for...of` and are iterators: the indexes, the elements as numbers or bigints, and `[index, element]` pairs.
 - `map` and `filter` make a new typed array of the same kind (the callback may take the element and index, not the array). `String(x)` and templates join the elements with commas; `console.log(x)` shows the array as `util.inspect` does.
 - `x.set(x)` and `x.set(x.subarray(...))` read the source in full before writing, as JavaScript does when source and target share a buffer.
 - `for (const e of x)` over a typed array local the body changes (or a view of it) reads the current element at each step, as JavaScript's iterator does (a typed array's length never changes).
@@ -148,7 +149,7 @@ Spreads, templates and `String(x)` read the view where they stand, so a later wr
 
 A compiled program has one thread, so a `SharedArrayBuffer` is an ArrayBuffer that is never detached. It is not resized but grown: `new SharedArrayBuffer(n, { maxByteLength })`, `grow`, `growable`, `maxByteLength`. `slice` gives a new `SharedArrayBuffer`. Typed arrays and DataViews over it behave as over an ArrayBuffer.
 
-`Atomics.load`, `store`, `add`, `sub`, `and`, `or`, `xor`, `exchange` and `compareExchange` work on integer typed arrays over either kind of buffer. With no other thread, each one is the plain read and write, which is exact. They check the view and the index as Node.js does (`Invalid atomic access index`). `store` returns its value as an integer, and the others return the old element. `Atomics.notify` returns 0, because no thread waits. `Atomics.isLockFree(n)` is true for 1, 2, 4 and 8. These fail at conversion:
+`Atomics.load`, `store`, `add`, `sub`, `and`, `or`, `xor`, `exchange` and `compareExchange` work on integer typed arrays over either kind of buffer. With no other thread, each one is the plain read and write, which is exact. They check the view and the index as Node.js does (`Invalid atomic access index`). `store` returns its value as an integer, and the others return the old element. `Atomics.notify` returns 0, because no thread waits. `Atomics.isLockFree(n)` is true for 1, 2, 4 and 8, also in a program with no typed array over a buffer. These fail at conversion:
 
 - `Atomics.wait` and `waitAsync`. With one thread, a wait could only time out or never end.
 - `structuredClone` of a `SharedArrayBuffer`, which shares its memory with the clone.

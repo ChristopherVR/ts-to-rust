@@ -32,6 +32,11 @@ pub const IR_VERSION: u32 = 1;
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 /// The stack [`emit`] gives the emitter: expressions nest as deeply as the source does.
 pub const EMITTER_STACK_BYTES: usize = 256 * 1024 * 1024;
+/// How deeply the IR's JSON arrays and objects may nest for [`compile_nested`] and [`emit`].
+/// Deeper than `serde_json`'s default limit of 128: a choice among many cases (a union of a few
+/// hundred `Intl` locales) is a chain of conditionals, one level deeper for each case. An
+/// [`EMITTER_STACK_BYTES`] stack holds this, also in a debug build.
+pub const MAX_IR_DEPTH: usize = 1024;
 
 /// Why IR could not be turned into Rust.
 #[derive(Debug)]
@@ -88,7 +93,7 @@ pub fn emit(ir_json: &str) -> Result<String, CompileError> {
         match std::thread::Builder::new()
             .name("ts-to-rust-emitter".into())
             .stack_size(EMITTER_STACK_BYTES)
-            .spawn_scoped(scope, || compile(ir_json.as_bytes()))
+            .spawn_scoped(scope, || compile_nested(ir_json.as_bytes()))
         {
             Ok(thread) => thread
                 .join()
@@ -99,17 +104,72 @@ pub fn emit(ir_json: &str) -> Result<String, CompileError> {
     })
 }
 
+/// The deepest nesting of arrays and objects in JSON text (outside strings).
+fn json_depth(input: &[u8]) -> usize {
+    let (mut depth, mut deepest, mut string, mut escaped) = (0usize, 0usize, false, false);
+    for &byte in input {
+        if string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// Validates a versioned IR module and emits native Rust source without evaluating it, on the
-/// calling thread (see [`emit`] for the stack it may need).
+/// calling thread (see [`emit`] for the stack it may need). The IR may nest 128 levels, as
+/// `serde_json` allows by default; [`compile_nested`] takes deeper IR on a larger stack.
 ///
 /// # Errors
 ///
 /// Returns an error on oversized, malformed, unsupported or semantically invalid IR.
 pub fn compile(input: &[u8]) -> Result<String, CompileError> {
+    compile_at_depth(input, false)
+}
+
+/// As [`compile`], for IR nested up to [`MAX_IR_DEPTH`] levels, on a thread with an
+/// [`EMITTER_STACK_BYTES`] stack ([`emit`] makes one).
+///
+/// # Errors
+///
+/// Returns an error on oversized, malformed, unsupported or semantically invalid IR.
+pub fn compile_nested(input: &[u8]) -> Result<String, CompileError> {
+    compile_at_depth(input, true)
+}
+
+fn compile_at_depth(input: &[u8], nested: bool) -> Result<String, CompileError> {
     if input.len() > MAX_INPUT_BYTES {
         return Err(CompileError::InputTooLarge);
     }
-    let module: ir::Module = serde_json::from_slice(input).map_err(CompileError::InvalidInput)?;
+    let mut deserializer = serde_json::Deserializer::from_slice(input);
+    if nested {
+        let depth = json_depth(input);
+        if depth > MAX_IR_DEPTH {
+            return Err(CompileError::InvalidIr(format!(
+                "the IR nests {depth} levels deep, more than {MAX_IR_DEPTH}"
+            )));
+        }
+        // The depth is bounded above instead.
+        deserializer.disable_recursion_limit();
+    }
+    let module: ir::Module =
+        serde::Deserialize::deserialize(&mut deserializer).map_err(CompileError::InvalidInput)?;
+    deserializer.end().map_err(CompileError::InvalidInput)?;
     if module.version != IR_VERSION {
         return Err(CompileError::UnsupportedVersion(module.version));
     }
