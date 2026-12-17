@@ -78,6 +78,13 @@ impl Emitter<'_> {
         scope: &Scopes,
         expected: Option<Scalar>,
     ) -> Result<(String, Scalar)> {
+        // A borrowed local (a `for...of` element) or a narrowed optional place
+        // (`x.as_ref().expect(..)`) is already a reference.
+        let reference = match arg {
+            Expr::Variable { name } => scope.get(name).is_some_and(|local| local.borrowed),
+            Expr::Unwrap { .. } => self.place(arg, scope)?.is_some(),
+            _ => false,
+        };
         let (rust, ty) = self.receiver(arg, scope)?;
         if let Some(expected) = expected
             && ty != expected
@@ -89,7 +96,7 @@ impl Emitter<'_> {
                 "views argument requires a buffer or view, got {ty}"
             ));
         }
-        Ok((format!("&{rust}"), ty))
+        Ok((if reference { rust } else { format!("&{rust}") }, ty))
     }
 
     fn view_number(&self, arg: &Expr, scope: &Scopes) -> Result<String> {

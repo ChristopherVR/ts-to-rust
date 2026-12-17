@@ -490,12 +490,13 @@ export function createPromiseLowering(ctx) {
   // The streams runtime (src/streams-runtime.ts) makes Node.js's internal errors in functions
   // named for their code (`__tsrError_ERR_INVALID_STATE`): the error they build has that code,
   // shown in its string (`TypeError [ERR_INVALID_STATE]: ...`). One built in a function named
-  // `__tsrPlainError_<code>` has the code without showing it, as Node.js's WebIDL errors.
+  // `__tsrPlainError_<code>` has the code without showing it, as Node.js's WebIDL errors. A
+  // numbered suffix (`__tsrError_ERR_INVALID_STATE_2`) tells apart functions of one code.
   // Returns [plain, code], or undefined.
   function nodeErrorCode(node) {
     let top = node;
     while (top.parent && !ts.isSourceFile(top.parent)) top = top.parent;
-    const match = ts.isFunctionDeclaration(top) && /^__tsr(Plain)?Error_(ERR_[A-Z_]+)$/u.exec(top.name?.text ?? '');
+    const match = ts.isFunctionDeclaration(top) && /^__tsr(Plain)?Error_(ERR_[A-Z_]+?)(?:_\d+)?$/u.exec(top.name?.text ?? '');
     return match ? [Boolean(match[1]), match[2]] : undefined;
   }
 

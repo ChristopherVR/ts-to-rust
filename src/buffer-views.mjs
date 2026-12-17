@@ -176,7 +176,10 @@ export function createBufferViews(ctx) {
         else {
           const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
           const declarations = symbol?.declarations ?? [];
-          if (!declarations.length || declarations.some(decl => !ctx.isDefaultLibrary(decl.getSourceFile()))) found = true;
+          // Host functions that the compiler's runtimes declare (`__tsrInflaterWrite`) run no
+          // program code.
+          const hostFunction = decl => ts.isFunctionDeclaration(decl) && !decl.body && /^__tsr/u.test(decl.name?.text ?? '');
+          if (!declarations.length || declarations.some(decl => !ctx.isDefaultLibrary(decl.getSourceFile()) && !hostFunction(decl))) found = true;
         }
       }
       // A closure's body counts too: a callback the statement passes may run in it.
