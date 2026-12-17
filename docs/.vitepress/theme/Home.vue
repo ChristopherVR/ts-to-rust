@@ -47,7 +47,8 @@ const guides = [
         </div>
       </section>
       <div class="caption">
-        <p>Try it with <a :href="withBase('/getting-started#convert-a-file')">your first file</a> or explore
+        <p>Try it in the <a :href="withBase('/playground')">playground</a>, with
+          <a :href="withBase('/getting-started#convert-a-file')">your first file</a>, or explore
           <a :href="withBase('/examples')">complete examples</a>.</p>
       </div>
 

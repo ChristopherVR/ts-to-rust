@@ -1,0 +1,29 @@
+# The native emitter (the `ts_to_rust` library) as a WebAssembly module, for the playground on
+# the documentation site: the page's Worker hands it IR and reads back Rust. Built by
+# `node scripts/build-playground.mjs` for wasm32-unknown-unknown; not published. A crate of its
+# own so the main crate keeps `unsafe_code = "forbid"`: the few exports here are its only FFI.
+[package]
+name = "ts-to-rust-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.0"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+ts-to-rust = { path = "../..", default-features = false }
+
+[profile.release]
+# A sixth smaller than opt-level 3 (most of the module is the runtime source it embeds), and as fast.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

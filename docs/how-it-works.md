@@ -6,6 +6,10 @@ title: How it works
 
 ## The pipeline
 
+<PipelineDiagram />
+
+With the package lanes and the native frontend:
+
 ```mermaid
 flowchart LR
     subgraph Node["Node.js front end (src/)"]

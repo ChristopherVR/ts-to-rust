@@ -13,6 +13,21 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 export const bundlePath = fileURLToPath(new URL('../native/frontend/ts-to-rust.mjs', import.meta.url));
 const typescriptShim = fileURLToPath(new URL('bundle/typescript.mjs', import.meta.url));
 
+// The streams runtime (src/streams-runtime.ts) is source text the front end adds to programs:
+// a bundle carries it inline, as neither the installed binary nor the playground has src/.
+export const inlineStreamsRuntime = {
+  name: 'inline-streams-runtime',
+  setup(builder) {
+    builder.onLoad({ filter: /[\\/]src[\\/]streams\.mjs$/ }, ({ path }) => {
+      const source = readFileSync(path, 'utf8');
+      const load = "readFileSync(new URL('./streams-runtime.ts', import.meta.url), 'utf8')";
+      if (!source.includes(load)) throw new Error('src/streams.mjs no longer loads its runtime as expected');
+      const runtime = readFileSync(new URL('../src/streams-runtime.ts', import.meta.url), 'utf8');
+      return { contents: source.replace(load, JSON.stringify(runtime)), loader: 'js' };
+    });
+  },
+};
+
 export async function bundleFrontEnd() {
   const result = await build({
     absWorkingDir: root,
@@ -30,20 +45,7 @@ export async function bundleFrontEnd() {
       setup(builder) {
         builder.onResolve({ filter: /^typescript$/ }, () => ({ path: typescriptShim }));
       },
-    }, {
-      // The streams runtime (src/streams-runtime.ts) is source text the front end adds to
-      // programs: the bundle carries it inline, as the installed binary has no src/ beside it.
-      name: 'inline-streams-runtime',
-      setup(builder) {
-        builder.onLoad({ filter: /[\\/]src[\\/]streams\.mjs$/ }, ({ path }) => {
-          const source = readFileSync(path, 'utf8');
-          const load = "readFileSync(new URL('./streams-runtime.ts', import.meta.url), 'utf8')";
-          if (!source.includes(load)) throw new Error('src/streams.mjs no longer loads its runtime as expected');
-          const runtime = readFileSync(new URL('../src/streams-runtime.ts', import.meta.url), 'utf8');
-          return { contents: source.replace(load, JSON.stringify(runtime)), loader: 'js' };
-        });
-      },
-    }],
+    }, inlineStreamsRuntime],
   });
   return result.outputFiles[0].text;
 }

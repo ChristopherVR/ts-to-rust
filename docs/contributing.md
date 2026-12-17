@@ -16,6 +16,8 @@ title: Contributing and testing
 | `test/*.test.mjs` | Node test files (`node:test`), one per feature area. |
 | `test/support/` | Shared harnesses: `compare.mjs` (compile with esbuild and with ts-to-rust, run both, compare), `host.mjs`, `interop.mjs`, and `front-end.mjs` (runs the command line for a test). |
 | `test/fixtures/` | TypeScript fixtures (signal quantization, finance and eligibility rules, SHA digests, dates, xmldom parts), plus small JavaScript packages for the JavaScript lane and interop tests. |
+| `native/wasm/` | The emitter built for WebAssembly, for the site's playground: a small `cdylib` over the `ts_to_rust` library without its `graph` feature (Tree-sitter does not build for `wasm32-unknown-unknown`). Its few exports are the only `unsafe` code, outside the main crate. |
+| `scripts/playground/` | The front end's browser build for the playground: an in-memory file system with `ts.sys` over it, stand-ins for the Node.js modules `src/` imports, the WebAssembly emitter's caller, and the engine and Worker. `scripts/build-playground.mjs` builds it. |
 | `docs/` | This site. |
 
 ## Running the tests
@@ -56,6 +58,15 @@ Tests compile emitted Rust and compare its behavior with Node's, across signal q
 4. Require identical output, line by line.
 
 Rejection tests (`rejects`) require each unsupported case to fail with a given message and to leave earlier output in place. Other tests check deterministic output, bundler parity (esbuild, webpack and Vite builds of the same fixtures; see [Module resolution](modules/resolution.md#what-the-tests-prove)), compile-time evaluation against what Node builds, and interop results against Node running the real package.
+
+## The documentation site
+
+```sh
+node scripts/build-playground.mjs   # the playground's compiler, into docs/public/playground/
+cd docs && npm ci && npm run docs:build
+```
+
+`scripts/build-playground.mjs` builds the emitter for `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`; on Windows in a shell with the MSVC environment, for the build scripts), bundles the front end and TypeScript for the browser, and collects TypeScript's library files. None of it is committed; the [docs workflow](https://github.com/ChristopherVR/ts-to-rust/blob/main/.github/workflows/docs.yml) builds it before the site. Without it the site still builds, and the playground says it is not built. `test/playground.test.mjs` runs the built engine without Node.js's globals and requires the examples it offers to convert exactly as the command line converted them.
 
 ## Continuous integration
 

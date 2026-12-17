@@ -90,3 +90,7 @@
   html { scroll-behavior: auto !important; }
   *, *::before, *::after { transition: none !important; }
 }
+/* The playground page: no sidebar or outline, and the width of the window for its two panes. */
+.pg-page .VPDoc .container,
+.pg-page .VPDoc .content,
+.pg-page .VPDoc .content-container { max-width: 1440px !important; }

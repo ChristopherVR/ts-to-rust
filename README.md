@@ -9,6 +9,7 @@
 
 [**Documentation**](https://christophervr.github.io/ts-to-rust/) ·
 [Quick start](#quick-start) ·
+[Playground](https://christophervr.github.io/ts-to-rust/playground) ·
 [Examples](#examples) ·
 [Language support](https://christophervr.github.io/ts-to-rust/language/) ·
 [Contributing](https://christophervr.github.io/ts-to-rust/contributing)
@@ -113,6 +114,7 @@ node examples/run.mjs inventory xml-build --verify
 ## Documentation
 
 - [How it works](https://christophervr.github.io/ts-to-rust/how-it-works) follows a program from type checking to Rust source.
+- The [playground](https://christophervr.github.io/ts-to-rust/playground) converts TypeScript in the browser and shows each stage's output.
 - [Language support](https://christophervr.github.io/ts-to-rust/language/) and [limitations](https://christophervr.github.io/ts-to-rust/limitations) cover supported constructs and differences from Node.js.
 - [Modules and packages](https://christophervr.github.io/ts-to-rust/modules/) explains how imports and dependencies are resolved.
 - [Configuration](https://christophervr.github.io/ts-to-rust/configuration) lists CLI flags and project options.

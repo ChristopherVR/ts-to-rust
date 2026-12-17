@@ -26,6 +26,13 @@ std::fs::write("module.rs", rust)?;
 
 The emitter validates the IR and never evaluates it. Output is deterministic: the same IR gives byte-identical Rust.
 
+The default `graph` feature adds the Tree-sitter project graph behind `ts-to-rust-graph` (see [Native frontend and discovery](native-frontend.md)) and its dependencies, which the library does not use. Without it the crate builds for more targets, `wasm32-unknown-unknown` included (the [playground](playground.md) runs the emitter that way):
+
+```toml
+[dependencies]
+ts-to-rust = { version = "0.1", default-features = false }
+```
+
 ## Getting IR
 
 The IR is the JSON the front end writes to the emitter's standard input. To keep it, point `--emitter` at a program that saves its standard input and then runs the real emitter (`ts-to-rust emit`, which reads IR on standard input and writes Rust to standard output). The IR format is internal: it changes with the compiler, and only IR from the same release of `ts-to-rust` is guaranteed to be accepted.

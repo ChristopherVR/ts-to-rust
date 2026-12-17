@@ -13,6 +13,9 @@ export default defineConfig({
   // package.json, node_modules and the build output are not pages.
   srcExclude: ['**/node_modules/**', 'README.md'],
 
+  // The playground offers the repository's examples (examples/*/ts), outside docs/.
+  vite: { server: { fs: { allow: ['..'] } } },
+
   markdown: {
     config(md) {
       // ```mermaid fences render client-side through the <Mermaid> component.
@@ -32,6 +35,7 @@ export default defineConfig({
     nav: [
       { text: 'Guide', link: '/getting-started' },
       { text: 'Examples', link: '/examples' },
+      { text: 'Playground', link: '/playground' },
       { text: 'Language', link: '/language/' },
       { text: 'Reference', link: '/configuration' },
     ],
@@ -43,6 +47,7 @@ export default defineConfig({
           { text: 'Getting started', link: '/getting-started' },
           { text: 'How it works', link: '/how-it-works' },
           { text: 'Examples', link: '/examples' },
+          { text: 'Playground', link: '/playground' },
           { text: 'Performance', link: '/performance' },
         ],
       },

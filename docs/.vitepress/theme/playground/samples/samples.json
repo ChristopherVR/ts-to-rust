@@ -1,0 +1,15 @@
+{
+  "samples": [
+    { "name": "snippet", "title": "Snippet: records, classes, strings", "entry": "main.ts", "expect": "rust" },
+    { "name": "modules", "title": "Two modules: a relative import", "entry": "main.ts", "expect": "rust" },
+    { "name": "rejected", "title": "Rejected: fail closed at the source", "entry": "main.ts", "expect": "rejected" },
+    { "name": "type-error", "title": "Type error: TypeScript checks first", "entry": "main.ts", "expect": "rejected" }
+  ],
+  "examples": [
+    { "name": "text-stats", "title": "Example: text statistics (Map, regex, sort)" },
+    { "name": "inventory", "title": "Example: inventory (classes, Error subclasses, dates)" },
+    { "name": "checksums", "title": "Example: checksums (CRC-32, Uint8Array, base64)" },
+    { "name": "async-pipeline", "title": "Example: async pipeline (promises, timers)" },
+    { "name": "parallel", "title": "Example: Mandelbrot renderer (numeric loops)" }
+  ]
+}
