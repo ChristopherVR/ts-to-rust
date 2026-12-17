@@ -132,7 +132,7 @@ A crate only `wasm32` needs is listed as `// Cargo dependency (wasm32): ...` and
 wasm-bindgen = "=0.2.130"
 ```
 
-Copy the `[dependencies]` entries into your crate's `Cargo.toml` (they are exact, so your `Cargo.lock` resolves them to the versions the compiler was tested with). A module that needs no crate has no such lines, and a stale `entry.deps.toml` is removed. In interop mode, QuickJS is C, built by the `cc` crate, so a C compiler must be available (on Windows, the MSVC environment); the JavaScript engine starts on its own thread on first use.
+Copy the `[dependencies]` entries into your crate's `Cargo.toml` (they are exact, so your `Cargo.lock` resolves them to the versions the compiler was tested with). A module that needs no crate has no such lines, and a stale `entry.deps.toml` is removed. Two kinds of program build C code, so a C compiler must be available for them (on Windows, MSVC, which the `cc` crate finds through Visual Studio's installer; on Linux and macOS, `cc`): in interop mode, QuickJS, built by the `cc` crate, whose JavaScript engine starts on its own thread on first use; and a program that uses Zstandard (`zstdCompressSync` and the other `node:zlib` Zstandard functions), whose `zstd-sys` crate builds Node.js's zstd library. Their `wasm32` builds compile no C: Zstandard calls Node.js's own `node:zlib` there.
 
 Host operations that run on other threads deliver their results through the event loop of the thread that runs the program, so the module stays `Send + Sync` and needs no async runtime crate.
 

@@ -13499,6 +13499,614 @@ pub mod __tsr_host_zlib {
     }
     // @end-helper
 
+    // @helper host_zstd
+    /// Node.js's Zstandard (`zstdCompressSync`, `zstdDecompressSync`): Node.js's bundled zstd
+    /// 1.5.7 (`process.versions.zstd`), the same C library built by zstd-sys with Node.js's
+    /// options (multithreading, no legacy formats, no assembly), driven as Node.js drives it.
+    /// On `wasm32` it is Node.js's own `node:zlib`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod zstd_codec {
+        use ::std::vec::Vec;
+        use ::zstd_safe::zstd_sys::ZSTD_EndDirective as End;
+        use ::zstd_safe::{CCtx, CParameter as P, DCtx, DParameter, InBuffer, OutBuffer};
+
+        /// Node.js's output chunk.
+        const CHUNK: usize = 16_384;
+
+        /// Why a compression or decompression failed: a parameter the library refused (Node.js
+        /// throws `Setting parameter failed` when it builds the stream), or the library's error
+        /// code.
+        pub enum Failure {
+            Parameter,
+            Zstd(usize),
+        }
+
+        /// A compressor with Node.js's parameters, set as Node.js sets them: the pledged size
+        /// first, then each parameter in the order of its key, as the `int` Node.js passes (the
+        /// front end leaves out 0xFFFFFFFF, which Node.js skips). zstd-safe takes some parameters
+        /// as enums or booleans, so their values are checked here as the C library checks them.
+        fn compressor(params: &[(i32, i32)], pledged: f64) -> Result<CCtx<'static>, Failure> {
+            use ::zstd_safe::{FrameFormat, Strategy as S};
+            let mut cctx = CCtx::create();
+            if pledged >= 0.0 {
+                cctx.set_pledged_src_size(Some(pledged as u64))
+                    .map_err(|_| Failure::Parameter)?;
+            }
+            for &(key, value) in params {
+                let number = value as u32;
+                let param = match key {
+                    10 => match value {
+                        0 => Some(P::Format(FrameFormat::One)),
+                        1 => Some(P::Format(FrameFormat::Magicless)),
+                        _ => None,
+                    },
+                    100 => Some(P::CompressionLevel(value)),
+                    101 => Some(P::WindowLog(number)),
+                    102 => Some(P::HashLog(number)),
+                    103 => Some(P::ChainLog(number)),
+                    104 => Some(P::SearchLog(number)),
+                    105 => Some(P::MinMatch(number)),
+                    106 => Some(P::TargetLength(number)),
+                    // 0 is the default strategy (the value a new context has).
+                    107 => match value {
+                        0 => continue,
+                        1 => Some(P::Strategy(S::ZSTD_fast)),
+                        2 => Some(P::Strategy(S::ZSTD_dfast)),
+                        3 => Some(P::Strategy(S::ZSTD_greedy)),
+                        4 => Some(P::Strategy(S::ZSTD_lazy)),
+                        5 => Some(P::Strategy(S::ZSTD_lazy2)),
+                        6 => Some(P::Strategy(S::ZSTD_btlazy2)),
+                        7 => Some(P::Strategy(S::ZSTD_btopt)),
+                        8 => Some(P::Strategy(S::ZSTD_btultra)),
+                        9 => Some(P::Strategy(S::ZSTD_btultra2)),
+                        _ => None,
+                    },
+                    130 => Some(P::TargetCBlockSize(number)),
+                    // 0 is automatic, 1 on (the front end rejects 2, off).
+                    160 => match value {
+                        0 | 1 => Some(P::EnableLongDistanceMatching(value == 1)),
+                        _ => None,
+                    },
+                    161 => Some(P::LdmHashLog(number)),
+                    162 => Some(P::LdmMinMatch(number)),
+                    163 => Some(P::LdmBucketSizeLog(number)),
+                    164 => Some(P::LdmHashRateLog(number)),
+                    200 => Some(P::ContentSizeFlag(value != 0)),
+                    201 => Some(P::ChecksumFlag(value != 0)),
+                    202 => Some(P::DictIdFlag(value != 0)),
+                    400 => Some(P::NbWorkers(number)),
+                    401 => Some(P::JobSize(number)),
+                    402 => Some(P::OverlapSizeLog(number)),
+                    _ => None,
+                };
+                match param {
+                    Some(param) if cctx.set_parameter(param).is_ok() => {}
+                    _ => return Err(Failure::Parameter),
+                }
+            }
+            Ok(cctx)
+        }
+
+        /// A decompressor: `ZSTD_d_windowLogMax` (100) is its only parameter.
+        fn decompressor(params: &[(i32, i32)]) -> Result<DCtx<'static>, Failure> {
+            let mut dctx = DCtx::create();
+            for &(key, value) in params {
+                let set = key == 100
+                    && dctx
+                        .set_parameter(DParameter::WindowLogMax(value as u32))
+                        .is_ok();
+                if !set {
+                    return Err(Failure::Parameter);
+                }
+            }
+            Ok(dctx)
+        }
+
+        /// One pass of the library: `ZSTD_compressStream2` or `ZSTD_decompressStream`.
+        type Step<'a> =
+            dyn FnMut(&mut OutBuffer<'_, [u8]>, &mut InBuffer<'_>) -> Result<usize, usize> + 'a;
+
+        /// One write of Node.js's stream: passes, each giving the library the input left and
+        /// the room left in the 16 KiB output chunk (replaced once full), until a pass leaves
+        /// room. Returns the outcome, the number of passes and whether input is left.
+        fn write(
+            step: &mut Step<'_>,
+            offset: &mut usize,
+            input: &[u8],
+            out: &mut Vec<u8>,
+        ) -> (Result<(), Failure>, usize, bool) {
+            let mut rest = input;
+            let mut passes = 0;
+            let mut chunk = ::std::vec![0u8; CHUNK];
+            loop {
+                passes += 1;
+                let room = CHUNK - *offset;
+                let (result, read, made) = {
+                    let mut source = InBuffer::around(rest);
+                    let mut target = OutBuffer::around(&mut chunk[..room]);
+                    let result = step(&mut target, &mut source);
+                    (result, source.pos(), target.pos())
+                };
+                out.extend_from_slice(&chunk[..made]);
+                rest = &rest[read..];
+                *offset += made;
+                if let Err(code) = result {
+                    return (Err(Failure::Zstd(code)), passes, false);
+                }
+                let left = room - made;
+                if left == 0 || *offset >= CHUNK {
+                    *offset = 0;
+                }
+                if left > 0 {
+                    return (Ok(()), passes, !rest.is_empty());
+                }
+            }
+        }
+
+        /// Compression: `zstdCompressSync` writes the input once with `ZSTD_e_end`
+        /// (`finish_at_once`); `zstdCompress` writes it with `ZSTD_e_continue` and then ends the
+        /// frame with an empty `ZSTD_e_end` write. The bytes, and the number of passes.
+        pub fn compress(
+            params: &[(i32, i32)],
+            pledged: f64,
+            input: &[u8],
+            finish_at_once: bool,
+        ) -> (Result<Vec<u8>, Failure>, usize) {
+            let mut cctx = match compressor(params, pledged) {
+                Ok(cctx) => cctx,
+                Err(failure) => return (Err(failure), 0),
+            };
+            let mut out = Vec::new();
+            let mut offset = 0;
+            let first = if finish_at_once {
+                End::ZSTD_e_end
+            } else {
+                End::ZSTD_e_continue
+            };
+            let mut step = |target: &mut OutBuffer<'_, [u8]>, source: &mut InBuffer<'_>, end| {
+                cctx.compress_stream2(target, source, end)
+            };
+            let (result, passes, _) = write(
+                &mut |target, source| step(target, source, first),
+                &mut offset,
+                input,
+                &mut out,
+            );
+            if finish_at_once || result.is_err() {
+                return (result.map(|()| out), passes);
+            }
+            let end = End::ZSTD_e_end;
+            let (result, more, _) = write(
+                &mut |target, source| step(target, source, end),
+                &mut offset,
+                &[],
+                &mut out,
+            );
+            (result.map(|()| out), passes + more)
+        }
+
+        /// Decompression: the input in one write, then (for `zstdDecompress`, `finishing`) an
+        /// empty write that ends the stream, unless input was left over, which ends Node.js's
+        /// stream early. The library stops at the end of a frame, so the bytes after one frame
+        /// are ignored unless a full output chunk sends Node.js back for another pass; a frame
+        /// cut short gives the bytes decoded so far, without an error.
+        pub fn decompress(
+            params: &[(i32, i32)],
+            input: &[u8],
+            finishing: bool,
+        ) -> (Result<Vec<u8>, Failure>, usize) {
+            let mut dctx = match decompressor(params) {
+                Ok(dctx) => dctx,
+                Err(failure) => return (Err(failure), 0),
+            };
+            let mut out = Vec::new();
+            let mut offset = 0;
+            let mut step = |target: &mut OutBuffer<'_, [u8]>, source: &mut InBuffer<'_>| {
+                dctx.decompress_stream(target, source)
+            };
+            let (result, passes, left) = write(&mut step, &mut offset, input, &mut out);
+            if !finishing || left || result.is_err() {
+                return (result.map(|()| out), passes);
+            }
+            let (result, more, _) = write(&mut step, &mut offset, &[], &mut out);
+            (result.map(|()| out), passes + more)
+        }
+
+        /// The library's message for an error code.
+        pub fn message(code: usize) -> &'static str {
+            ::zstd_safe::get_error_name(code)
+        }
+    }
+
+    /// Node.js's names of zstd's error codes (`ZstdStrerror` in src/node_zlib.cc).
+    const ZSTD_ERRORS: [(usize, &str); 28] = [
+        (0, "ZSTD_error_no_error"),
+        (1, "ZSTD_error_GENERIC"),
+        (10, "ZSTD_error_prefix_unknown"),
+        (12, "ZSTD_error_version_unsupported"),
+        (14, "ZSTD_error_frameParameter_unsupported"),
+        (16, "ZSTD_error_frameParameter_windowTooLarge"),
+        (20, "ZSTD_error_corruption_detected"),
+        (22, "ZSTD_error_checksum_wrong"),
+        (24, "ZSTD_error_literals_headerWrong"),
+        (30, "ZSTD_error_dictionary_corrupted"),
+        (32, "ZSTD_error_dictionary_wrong"),
+        (34, "ZSTD_error_dictionaryCreation_failed"),
+        (40, "ZSTD_error_parameter_unsupported"),
+        (41, "ZSTD_error_parameter_combination_unsupported"),
+        (42, "ZSTD_error_parameter_outOfBound"),
+        (44, "ZSTD_error_tableLog_tooLarge"),
+        (46, "ZSTD_error_maxSymbolValue_tooLarge"),
+        (48, "ZSTD_error_maxSymbolValue_tooSmall"),
+        (50, "ZSTD_error_stabilityCondition_notRespected"),
+        (60, "ZSTD_error_stage_wrong"),
+        (62, "ZSTD_error_init_missing"),
+        (64, "ZSTD_error_memory_allocation"),
+        (66, "ZSTD_error_workSpace_tooSmall"),
+        (70, "ZSTD_error_dstSize_tooSmall"),
+        (72, "ZSTD_error_srcSize_wrong"),
+        (74, "ZSTD_error_dstBuffer_null"),
+        (80, "ZSTD_error_noForwardProgress_destFull"),
+        (82, "ZSTD_error_noForwardProgress_inputEmpty"),
+    ];
+
+    /// The error Node.js throws (or passes to the callback) for a failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn zstd_failure(failure: zstd_codec::Failure) -> Error {
+        match failure {
+            zstd_codec::Failure::Parameter => Error::coded_plain(
+                "Error",
+                "ERR_ZLIB_INITIALIZATION_FAILED",
+                "Setting parameter failed".encode_utf16().collect(),
+            ),
+            zstd_codec::Failure::Zstd(code) => {
+                // `ZSTD_getErrorCode`: the code is the negated enum value.
+                let errno = code.wrapping_neg();
+                let name = ZSTD_ERRORS
+                    .iter()
+                    .find(|(number, _)| *number == errno)
+                    .map_or("ZSTD_error_GENERIC", |(_, name)| name);
+                coded_failure(zstd_codec::message(code), errno as f64, name)
+            }
+        }
+    }
+
+    /// The outcome of a native run, with errors made Node.js's.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn zstd_outcome(
+        outcome: (Result<Vec<u8>, zstd_codec::Failure>, usize),
+    ) -> (Result<Vec<u8>, Error>, usize) {
+        (outcome.0.map_err(zstd_failure), outcome.1)
+    }
+
+    /// `zstdCompressSync(data, { params, pledgedSrcSize })`: the parameters as (key, value)
+    /// pairs, the pledged size (-1 for none).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn zstd_compress(
+        params: &[(i32, i32)],
+        pledged: f64,
+        input: &[u8],
+    ) -> Result<Buffer, Error> {
+        zstd_outcome(zstd_codec::compress(params, pledged, input, true))
+            .0
+            .map(buffer::from_bytes)
+    }
+
+    /// `zstdDecompressSync(data, { params })`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn zstd_decompress(params: &[(i32, i32)], input: &[u8]) -> Result<Buffer, Error> {
+        zstd_outcome(zstd_codec::decompress(params, input, false))
+            .0
+            .map(buffer::from_bytes)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn zstd_compress(
+        params: &[(i32, i32)],
+        pledged: f64,
+        input: &[u8],
+    ) -> Result<Buffer, Error> {
+        zstd_node::call("zstdCompressSync", params, pledged, input).map(buffer::from_bytes)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn zstd_decompress(params: &[(i32, i32)], input: &[u8]) -> Result<Buffer, Error> {
+        zstd_node::call("zstdDecompressSync", params, -1.0, input).map(buffer::from_bytes)
+    }
+
+    /// On `wasm32`, Node.js's own `node:zlib`, found with `process.getBuiltinModule`; elsewhere
+    /// (a browser) a call stops the instance with a panic that says so.
+    #[cfg(target_arch = "wasm32")]
+    mod zstd_node {
+        use super::Error;
+        use ::js_sys::{Function, Object, Reflect, Uint8Array};
+        use ::std::string::String;
+        use ::std::vec::Vec;
+        use ::wasm_bindgen::{JsCast, JsValue};
+
+        ::std::thread_local! {
+            static ZLIB: JsValue = builtin();
+        }
+
+        fn builtin() -> JsValue {
+            let global = ::js_sys::global();
+            let get = |object: &JsValue, key: &str| {
+                Reflect::get(object, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
+            };
+            let process = get(&global, "process");
+            let loader = if process.is_object() {
+                get(&process, "getBuiltinModule")
+            } else {
+                JsValue::UNDEFINED
+            };
+            loader
+                .dyn_ref::<Function>()
+                .and_then(|loader| loader.call1(&process, &JsValue::from_str("node:zlib")).ok())
+                .filter(JsValue::is_object)
+                .unwrap_or_else(|| {
+                    ::std::panic!(
+                        "Error: Zstandard on wasm32 needs a Node.js host (process.getBuiltinModule('node:zlib'))"
+                    )
+                })
+        }
+
+        /// `{ params, pledgedSrcSize }`, each value as the uint32 Node.js stores.
+        fn options(params: &[(i32, i32)], pledged: f64) -> JsValue {
+            let table = Object::new();
+            for &(key, value) in params {
+                let _ = Reflect::set(&table, &JsValue::from(key), &JsValue::from(value as u32));
+            }
+            let options = Object::new();
+            let _ = Reflect::set(&options, &JsValue::from_str("params"), &table);
+            if pledged >= 0.0 {
+                let _ = Reflect::set(
+                    &options,
+                    &JsValue::from_str("pledgedSrcSize"),
+                    &JsValue::from(pledged),
+                );
+            }
+            options.into()
+        }
+
+        /// The Error Node.js threw, with its name, message, `errno` and `code`.
+        pub fn thrown(error: &JsValue) -> Error {
+            use super::super::__tsr_error::Property;
+            let field = |key: &str| {
+                Reflect::get(error, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
+            };
+            let name = field("name")
+                .as_string()
+                .unwrap_or_else(|| String::from("Error"));
+            let message: Vec<u16> = field("message")
+                .as_string()
+                .unwrap_or_default()
+                .encode_utf16()
+                .collect();
+            let Some(code) = field("code").as_string() else {
+                return Error::new(&name, message);
+            };
+            let Some(errno) = field("errno").as_f64() else {
+                // Node.js's internal errors show their code in the name unless they come from C++.
+                return if code.starts_with("ERR_ZLIB") {
+                    Error::coded_plain(&name, &code, message)
+                } else {
+                    Error::coded(&name, &code, message)
+                };
+            };
+            let properties = ::std::vec![
+                ("errno", Property::Number(errno)),
+                ("code", Property::Text(code.encode_utf16().collect())),
+            ];
+            Error::system(&name, message, &code, false, properties)
+        }
+
+        fn function(name: &str) -> (JsValue, Function) {
+            ZLIB.with(|zlib| {
+                let function = Reflect::get(zlib, &JsValue::from_str(name))
+                    .ok()
+                    .and_then(|function| function.dyn_into::<Function>().ok())
+                    .unwrap_or_else(|| ::std::panic!("Error: node:zlib has no {name}"));
+                (zlib.clone(), function)
+            })
+        }
+
+        /// `zlib[name](data, options)`.
+        pub fn call(
+            name: &str,
+            params: &[(i32, i32)],
+            pledged: f64,
+            input: &[u8],
+        ) -> Result<Vec<u8>, Error> {
+            let (zlib, function) = function(name);
+            let data: JsValue = Uint8Array::from(input).into();
+            function
+                .call2(&zlib, &data, &options(params, pledged))
+                .map(|result| Uint8Array::new(&result).to_vec())
+                .map_err(|error| thrown(&error))
+        }
+
+        /// `zlib[name](data, options, callback)`: a parameter error is thrown at once, as
+        /// Node.js throws it; the outcome completes the returned host operation.
+        pub fn start(
+            name: &str,
+            params: &[(i32, i32)],
+            pledged: f64,
+            input: &[u8],
+        ) -> Result<super::super::__tsr_async::Promise<Vec<u8>>, Error> {
+            use ::wasm_bindgen::closure::Closure;
+            let (zlib, function) = function(name);
+            let data: JsValue = Uint8Array::from(input).into();
+            let (promise, done) = super::super::__tsr_async::host_pending::<Vec<u8>>();
+            let callback = Closure::once(move |error: JsValue, result: JsValue| {
+                if error.is_null() || error.is_undefined() {
+                    done.done(Ok(Uint8Array::new(&result).to_vec()));
+                } else {
+                    done.done(Err(thrown(&error)));
+                }
+            });
+            let started =
+                function.call3(&zlib, &data, &options(params, pledged), callback.as_ref());
+            started.map_err(|error| thrown(&error))?;
+            callback.forget();
+            Ok(promise)
+        }
+    }
+    // @end-helper
+
+    // @helper host_zstd_callback
+    /// `zstdCompress(data, options, callback)`: a parameter error throws at once, as Node.js's
+    /// constructor throws it; otherwise the callback runs after Node.js's passes (see
+    /// `schedule`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn zstd_compress_callback(
+        params: &[(i32, i32)],
+        pledged: f64,
+        input: &[u8],
+        callback: Callback,
+    ) -> Result<(), Error> {
+        let outcome = zstd_started(zstd_codec::compress(params, pledged, input, false))?;
+        call_back(outcome, callback);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn zstd_compress_callback_optional(
+        params: &[(i32, i32)],
+        pledged: f64,
+        input: &[u8],
+        callback: OptionalCallback,
+    ) -> Result<(), Error> {
+        let outcome = zstd_started(zstd_codec::compress(params, pledged, input, false))?;
+        call_back_optional(outcome, callback);
+        Ok(())
+    }
+
+    /// `zstdDecompress(data, options, callback)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn zstd_decompress_callback(
+        params: &[(i32, i32)],
+        input: &[u8],
+        callback: Callback,
+    ) -> Result<(), Error> {
+        let outcome = zstd_started(zstd_codec::decompress(params, input, true))?;
+        call_back(outcome, callback);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn zstd_decompress_callback_optional(
+        params: &[(i32, i32)],
+        input: &[u8],
+        callback: OptionalCallback,
+    ) -> Result<(), Error> {
+        let outcome = zstd_started(zstd_codec::decompress(params, input, true))?;
+        call_back_optional(outcome, callback);
+        Ok(())
+    }
+
+    /// A parameter failure thrown at once; any other outcome for the callback.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn zstd_started(
+        outcome: (Result<Vec<u8>, zstd_codec::Failure>, usize),
+    ) -> Result<(Result<Vec<u8>, Error>, usize), Error> {
+        match outcome {
+            (Err(zstd_codec::Failure::Parameter), _) => {
+                Err(zstd_failure(zstd_codec::Failure::Parameter))
+            }
+            outcome => Ok(zstd_outcome(outcome)),
+        }
+    }
+
+    /// On `wasm32`, Node.js's own callback form runs the work; the callback runs in a
+    /// `process.nextTick` callback once it completes.
+    #[cfg(target_arch = "wasm32")]
+    fn zstd_node_callback(
+        name: &str,
+        params: &[(i32, i32)],
+        pledged: f64,
+        input: &[u8],
+        deliver: impl FnOnce(Result<Vec<u8>, Error>) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        let promise = zstd_node::start(name, params, pledged, input)?;
+        promise.observe(move |outcome| super::__tsr_async::next_tick(move || deliver(outcome)));
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn zstd_compress_callback(
+        params: &[(i32, i32)],
+        pledged: f64,
+        input: &[u8],
+        callback: Callback,
+    ) -> Result<(), Error> {
+        zstd_node_callback(
+            "zstdCompress",
+            params,
+            pledged,
+            input,
+            move |outcome| match outcome {
+                Ok(bytes) => (callback.0)(None, buffer::from_bytes(bytes)),
+                Err(error) => (callback.0)(Some(error), buffer::from_bytes(Vec::new())),
+            },
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn zstd_compress_callback_optional(
+        params: &[(i32, i32)],
+        pledged: f64,
+        input: &[u8],
+        callback: OptionalCallback,
+    ) -> Result<(), Error> {
+        zstd_node_callback(
+            "zstdCompress",
+            params,
+            pledged,
+            input,
+            move |outcome| match outcome {
+                Ok(bytes) => (callback.0)(None, Some(buffer::from_bytes(bytes))),
+                Err(error) => (callback.0)(Some(error), None),
+            },
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn zstd_decompress_callback(
+        params: &[(i32, i32)],
+        input: &[u8],
+        callback: Callback,
+    ) -> Result<(), Error> {
+        zstd_node_callback(
+            "zstdDecompress",
+            params,
+            -1.0,
+            input,
+            move |outcome| match outcome {
+                Ok(bytes) => (callback.0)(None, buffer::from_bytes(bytes)),
+                Err(error) => (callback.0)(Some(error), buffer::from_bytes(Vec::new())),
+            },
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn zstd_decompress_callback_optional(
+        params: &[(i32, i32)],
+        input: &[u8],
+        callback: OptionalCallback,
+    ) -> Result<(), Error> {
+        zstd_node_callback(
+            "zstdDecompress",
+            params,
+            -1.0,
+            input,
+            move |outcome| match outcome {
+                Ok(bytes) => (callback.0)(None, Some(buffer::from_bytes(bytes))),
+                Err(error) => (callback.0)(Some(error), None),
+            },
+        )
+    }
+    // @end-helper
+
     /// The UTF-8 bytes of a string (a lone surrogate is U+FFFD).
     pub fn utf8(text: &[u16]) -> Vec<u8> {
         ::std::string::String::from_utf16_lossy(text).into_bytes()

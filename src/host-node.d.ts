@@ -544,6 +544,17 @@ declare module 'node:zlib' {
   export function brotliCompressSync(buffer: InputType, options?: BrotliOptions): Buffer;
   export function brotliCompress(buffer: InputType, callback: CompressCallback): void;
   export function brotliCompress(buffer: InputType, options: BrotliOptions, callback: CompressCallback): void;
+  /** The options of Zstandard: its parameters, keyed by `constants.ZSTD_c_*` or `constants.ZSTD_d_*`. */
+  interface ZstdOptions {
+    params?: { [key: number]: boolean | number };
+    pledgedSrcSize?: number;
+  }
+  export function zstdCompressSync(buffer: InputType, options?: ZstdOptions): Buffer;
+  export function zstdCompress(buffer: InputType, callback: CompressCallback): void;
+  export function zstdCompress(buffer: InputType, options: ZstdOptions, callback: CompressCallback): void;
+  export function zstdDecompressSync(buffer: InputType, options?: ZstdOptions): Buffer;
+  export function zstdDecompress(buffer: InputType, callback: CompressCallback): void;
+  export function zstdDecompress(buffer: InputType, options: ZstdOptions, callback: CompressCallback): void;
   export namespace constants {
     const Z_NO_COMPRESSION: number;
     const Z_BEST_SPEED: number;
@@ -589,6 +600,39 @@ declare module 'node:zlib' {
     const BROTLI_PARAM_LARGE_WINDOW: number;
     const BROTLI_PARAM_NPOSTFIX: number;
     const BROTLI_PARAM_NDIRECT: number;
+    const ZSTD_e_continue: number;
+    const ZSTD_e_flush: number;
+    const ZSTD_e_end: number;
+    const ZSTD_fast: number;
+    const ZSTD_dfast: number;
+    const ZSTD_greedy: number;
+    const ZSTD_lazy: number;
+    const ZSTD_lazy2: number;
+    const ZSTD_btlazy2: number;
+    const ZSTD_btopt: number;
+    const ZSTD_btultra: number;
+    const ZSTD_btultra2: number;
+    const ZSTD_c_compressionLevel: number;
+    const ZSTD_c_windowLog: number;
+    const ZSTD_c_hashLog: number;
+    const ZSTD_c_chainLog: number;
+    const ZSTD_c_searchLog: number;
+    const ZSTD_c_minMatch: number;
+    const ZSTD_c_targetLength: number;
+    const ZSTD_c_strategy: number;
+    const ZSTD_c_enableLongDistanceMatching: number;
+    const ZSTD_c_ldmHashLog: number;
+    const ZSTD_c_ldmMinMatch: number;
+    const ZSTD_c_ldmBucketSizeLog: number;
+    const ZSTD_c_ldmHashRateLog: number;
+    const ZSTD_c_contentSizeFlag: number;
+    const ZSTD_c_checksumFlag: number;
+    const ZSTD_c_dictIDFlag: number;
+    const ZSTD_c_nbWorkers: number;
+    const ZSTD_c_jobSize: number;
+    const ZSTD_c_overlapLog: number;
+    const ZSTD_d_windowLogMax: number;
+    const ZSTD_CLEVEL_DEFAULT: number;
   }
 }
 

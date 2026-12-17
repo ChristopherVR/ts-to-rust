@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
+  compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
+  library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C
+  compiler to build. Parameters are literals or constants, checked by zstd at run time as in
+  Node.js. `scripts/zstd-compare.mjs` checks them against Node.js on generated inputs. On `wasm32`
+  they call Node.js's own `node:zlib`. The Zstandard stream classes still fail at conversion.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`

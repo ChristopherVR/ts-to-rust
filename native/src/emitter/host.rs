@@ -62,6 +62,9 @@ enum Param {
     /// Web Crypto key usages: a literal of their codes as decimal digits (`0` for none),
     /// passed as a `&[u8]` of the codes in order.
     Usages,
+    /// Integer pairs the front end computed (Zstandard parameters): a literal `key:value`
+    /// list joined with `;` (`-` for none), passed as a `&[(i32, i32)]`.
+    Pairs,
 }
 
 /// What an operation returns.
@@ -507,6 +510,17 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                 Some("host_brotli_encode"),
                 &[r#"brotli-decompressor = "=6.4.2""#],
             ),
+            // Node.js's zstd, the C library, built as Node.js builds it; on `wasm32`, Node.js's
+            // own `node:zlib`.
+            (
+                Some("host_zstd"),
+                &[
+                    r#"native:zstd-safe = { version = "=7.2.4", default-features = false, features = ["std", "experimental", "zstdmt", "no_asm"] }"#,
+                    r#"native:zstd-sys = { version = "=2.0.16", default-features = false }"#,
+                    r#"wasm32:js-sys = "=0.3.107""#,
+                    r#"wasm32:wasm-bindgen = "=0.2.130""#,
+                ],
+            ),
         ],
     ),
     (
@@ -675,7 +689,7 @@ macro_rules! op {
     };
 }
 
-use Param::{Bits, Bool, Bytes, DataView, Number, Text, TypedBytes, Usages, Value};
+use Param::{Bits, Bool, Bytes, DataView, Number, Pairs, Text, TypedBytes, Usages, Value};
 
 const OPS: &[Op] = &[
     op!(
@@ -3141,6 +3155,60 @@ const OPS: &[Op] = &[
         [Number],
         Returns::Type(void),
         false
+    ),
+    op!(
+        "zlib.zstdCompress",
+        ZLIB,
+        "zstd_compress",
+        Some("host_zstd"),
+        [Pairs, Number, Bytes],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "zlib.zstdDecompress",
+        ZLIB,
+        "zstd_decompress",
+        Some("host_zstd"),
+        [Pairs, Bytes],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "zlib.zstdCompressCallback",
+        ZLIB,
+        "zstd_compress_callback",
+        Some("host_zstd_callback"),
+        [Pairs, Number, Bytes, Value(zlib_callback)],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "zlib.zstdCompressCallbackOptional",
+        ZLIB,
+        "zstd_compress_callback_optional",
+        Some("host_zstd_callback"),
+        [Pairs, Number, Bytes, Value(zlib_optional_callback)],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "zlib.zstdDecompressCallback",
+        ZLIB,
+        "zstd_decompress_callback",
+        Some("host_zstd_callback"),
+        [Pairs, Bytes, Value(zlib_callback)],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "zlib.zstdDecompressCallbackOptional",
+        ZLIB,
+        "zstd_decompress_callback_optional",
+        Some("host_zstd_callback"),
+        [Pairs, Bytes, Value(zlib_optional_callback)],
+        Returns::Type(void),
+        true
     ),
     op!(
         "zlib.compress",
@@ -5889,6 +5957,22 @@ impl Emitter<'_> {
                 }
                 _ => invalid("host operation requires an integer literal"),
             },
+            Param::Pairs => {
+                let Expr::Literal { value, .. } = arg else {
+                    return invalid("host operation requires a literal of integer pairs");
+                };
+                let mut pairs = Vec::new();
+                for pair in value.split(';').filter(|pair| *pair != "-") {
+                    let parsed = pair.split_once(':').and_then(|(key, value)| {
+                        Some((key.parse::<i32>().ok()?, value.parse::<i32>().ok()?))
+                    });
+                    let Some((key, value)) = parsed else {
+                        return invalid("host operation requires a literal of integer pairs");
+                    };
+                    pairs.push(format!("({key}_i32, {value}_i32)"));
+                }
+                Ok(format!("&[{}]", pairs.join(", ")))
+            }
         }
     }
 
@@ -5941,6 +6025,7 @@ impl Emitter<'_> {
                     self.require_helpers(&["host_brotli_encode", "host_zlib_callback"])
                 }
                 "host_brotli_encoder" => self.require_helpers(&["host_brotli_encode"]),
+                "host_zstd_callback" => self.require_helpers(&["host_zstd", "host_zlib_callback"]),
                 // Entries sort with the runtime of `Array.prototype.sort`.
                 "host_performance_entries" => {
                     self.require_helpers(&["array_timsort"]);

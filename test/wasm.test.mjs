@@ -272,6 +272,36 @@ export async function main(): Promise<string> {
 `, 'main', { browser: false });
 });
 
+// Zstandard on wasm32 is Node.js's own node:zlib (zstd is C, which the wasm32 build does not
+// compile), so bytes, errors and parameter checks are Node.js's.
+test('wasm32: node:zlib Zstandard uses the Node.js host', async t => {
+  await compareWasm(t, `
+import { zstdCompressSync, zstdDecompressSync, zstdCompress, zstdDecompress, constants } from 'node:zlib';
+
+export async function main(): Promise<string> {
+  const packed = zstdCompressSync('hello hello hello', { params: { [constants.ZSTD_c_compressionLevel]: 19, [constants.ZSTD_c_checksumFlag]: true } });
+  console.log(packed.toString('hex'), zstdDecompressSync(packed).toString());
+  try {
+    zstdDecompressSync(Buffer.from('not zstd'));
+  } catch (e: any) {
+    console.log(String(e.name), String(e.message), String(e.code), String(e.errno));
+  }
+  try {
+    zstdCompressSync('x', { params: { [constants.ZSTD_c_windowLog]: 5 } });
+  } catch (e: any) {
+    console.log(String(e.name), String(e.message), String(e.code));
+  }
+  const streamed = await new Promise<string>(resolve => zstdCompress('hello hello hello', (error, result) => {
+    resolve(error === null ? result.toString('hex') : error.message);
+  }));
+  const failed = await new Promise<string>(resolve => zstdDecompress(Buffer.from('nope nope'), (error, result?: Buffer) => {
+    resolve(error ? error.message + ' ' + String(result === undefined) : 'none');
+  }));
+  return streamed + ' ' + failed;
+}
+`, 'main', { browser: false });
+});
+
 test('wasm32: --target browser rejects node:fs, since a page has no file system', t => {
   const space = workspace(t, ['--target', 'browser']);
   space.write('entry.ts', `import { readFileSync } from 'node:fs';

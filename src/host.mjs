@@ -176,6 +176,17 @@ const BROTLI_CONSTANTS = { BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 
   BROTLI_DEFAULT_WINDOW: 22, BROTLI_PARAM_LGBLOCK: 3, BROTLI_MIN_INPUT_BLOCK_BITS: 16, BROTLI_MAX_INPUT_BLOCK_BITS: 24,
   BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: 4, BROTLI_PARAM_SIZE_HINT: 5, BROTLI_PARAM_LARGE_WINDOW: 6,
   BROTLI_PARAM_NPOSTFIX: 7, BROTLI_PARAM_NDIRECT: 8 };
+// node:zlib's Zstandard `constants` a parameter's key or value may name.
+const ZSTD_CONSTANTS = { ZSTD_e_continue: 0, ZSTD_e_flush: 1, ZSTD_e_end: 2, ZSTD_fast: 1, ZSTD_dfast: 2,
+  ZSTD_greedy: 3, ZSTD_lazy: 4, ZSTD_lazy2: 5, ZSTD_btlazy2: 6, ZSTD_btopt: 7, ZSTD_btultra: 8, ZSTD_btultra2: 9,
+  ZSTD_c_compressionLevel: 100, ZSTD_c_windowLog: 101, ZSTD_c_hashLog: 102, ZSTD_c_chainLog: 103, ZSTD_c_searchLog: 104,
+  ZSTD_c_minMatch: 105, ZSTD_c_targetLength: 106, ZSTD_c_strategy: 107, ZSTD_c_enableLongDistanceMatching: 160,
+  ZSTD_c_ldmHashLog: 161, ZSTD_c_ldmMinMatch: 162, ZSTD_c_ldmBucketSizeLog: 163, ZSTD_c_ldmHashRateLog: 164,
+  ZSTD_c_contentSizeFlag: 200, ZSTD_c_checksumFlag: 201, ZSTD_c_dictIDFlag: 202, ZSTD_c_nbWorkers: 400,
+  ZSTD_c_jobSize: 401, ZSTD_c_overlapLog: 402, ZSTD_d_windowLogMax: 100, ZSTD_CLEVEL_DEFAULT: 3 };
+// The Zstandard functions of node:zlib: whether each compresses, and whether it takes a callback.
+const ZSTD_FUNCTIONS = new Map([['zstdCompressSync', [true, false]], ['zstdCompress', [true, true]],
+  ['zstdDecompressSync', [false, false]], ['zstdDecompress', [false, true]]]);
 // The digests of node:crypto, by the index the runtime (native/src/host/node_crypto.rs) takes,
 // and the names OpenSSL (so Node.js) knows each by, matched without regard to case.
 const NODE_DIGESTS = [
@@ -1481,8 +1492,9 @@ export function createHost(ctx) {
       const callback = zlibCallback(args.at(-1), locals, name);
       return host('zlib.brotliCompressCallback' + (callback.optional ? 'Optional' : ''), [bits(options), bits(sizeHint), input, callback.ir], 'void');
     }
-    if (/^zstdCompress(Sync)?$|^createZstdCompress$/u.test(name)) {
-      fail(node, `${name} of node:zlib is not supported: Node.js compresses with its bundled zstd 1.5.7, which no Rust port reproduces`);
+    if (ZSTD_FUNCTIONS.has(name)) return zstdCall(node, name, locals, data);
+    if (name === 'createZstdCompress' || name === 'createZstdDecompress') {
+      fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${name.slice(6, 7).toLowerCase() + name.slice(7)}Sync or its callback form`);
     }
     if (/^create(Deflate|DeflateRaw|Gzip|BrotliCompress)$/u.test(name)) {
       const sync = name === 'createBrotliCompress' ? 'brotliCompress' : name.slice(6, 7).toLowerCase() + name.slice(7);
@@ -1490,6 +1502,102 @@ export function createHost(ctx) {
       fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${sync}Sync, its callback form or ${stream}`);
     }
     fail(node, `${name} of node:zlib is not supported by the host layer`);
+  }
+
+  // `zstdCompressSync(data, options)`, `zstdDecompressSync` and their callback forms: Node.js's
+  // zstd, the C library (native/src/host/zlib.rs). The options are written out (see zstdOptions).
+  function zstdCall(node, name, locals, data) {
+    const args = node.arguments;
+    const [compress, callback] = ZSTD_FUNCTIONS.get(name);
+    // On wasm32 it is Node.js's own node:zlib, which a page does not have.
+    if (ctx.browser) fail(node, `${name} of node:zlib is not available with --target browser: on wasm32 Zstandard runs on Node.js's own node:zlib`);
+    if (callback ? args.length !== 2 && args.length !== 3 : args.length !== 1 && args.length !== 2) {
+      fail(node, `${name} takes the data${callback ? ', optional options and a callback' : ' and optional options'}`);
+    }
+    const options = callback ? (args.length === 3 ? args[1] : undefined) : args[1];
+    const [pairs, pledged] = zstdOptions(options, name, compress);
+    const params = { kind: 'literal', type: 'f64', value: pairs.map(([key, value]) => `${key}:${value}`).join(';') || '-' };
+    const head = compress ? [params, bits(pledged)] : [params];
+    const op = compress ? 'zlib.zstdCompress' : 'zlib.zstdDecompress';
+    const input = data(args[0]);
+    if (!callback) return host(op, [...head, input], 'host<buffer>');
+    const fn = zlibCallback(args.at(-1), locals, name);
+    return host(op + 'Callback' + (fn.optional ? 'Optional' : ''), [...head, input, fn.ir], 'void');
+  }
+
+  // The options of a Zstandard function (`{ params: { [constants.ZSTD_c_compressionLevel]: 19 } }`):
+  // an object literal of `params`, whose keys are parameter numbers (number or string literals,
+  // or node:zlib's `constants`) and whose values are number or boolean literals or constants, and
+  // `pledgedSrcSize`, a non-negative number literal. Node.js stores each value as a uint32 and
+  // skips 0xFFFFFFFF (so a level of -1 is the default level 3); the library then checks it, at run
+  // time. Keys Node.js rejects fail here. Returns the (key, value) pairs in the order of their keys,
+  // each value as the C `int` Node.js passes, and the pledged size (-1 for none).
+  function zstdOptions(arg, name, compress) {
+    const raw = new Map();
+    let pledged = -1;
+    const maxParam = compress ? 402 : 100;
+    if (arg) {
+      const bare = strip(arg);
+      if (!ts.isObjectLiteralExpression(bare)) fail(arg, `the options of ${name} must be an object literal of params and pledgedSrcSize`);
+      const constants = { ...ZLIB_CONSTANTS, ...ZSTD_CONSTANTS };
+      for (const prop of bare.properties) {
+        const key = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : undefined;
+        if (!ts.isPropertyAssignment(prop) || (key !== 'params' && key !== 'pledgedSrcSize')) {
+          fail(prop, `${name} supports the options params and pledgedSrcSize (chunkSize, flush, dictionary and the other options change how Node.js runs the stream)`);
+        }
+        if (key === 'pledgedSrcSize') {
+          const value = zlibOptionValue(prop.initializer, {});
+          if (value === undefined) fail(prop.initializer, `the pledgedSrcSize of ${name} must be a number literal`);
+          if (value < 0) fail(prop.initializer, `the pledgedSrcSize of ${name} may not be negative (Node.js throws ERR_INVALID_ARG_VALUE)`);
+          if (!(value <= Number.MAX_SAFE_INTEGER)) fail(prop.initializer, `the pledgedSrcSize of ${name} must be at most 2^53 - 1`);
+          // V8's IntegerValue truncates a fraction.
+          pledged = Math.trunc(value);
+          continue;
+        }
+        const params = strip(prop.initializer);
+        if (!ts.isObjectLiteralExpression(params)) fail(prop.initializer, `the params of ${name} must be an object literal`);
+        const texts = new Map();
+        for (const param of params.properties) {
+          if (!ts.isPropertyAssignment(param)) fail(param, `the params of ${name} must be properties whose values are written out`);
+          const text = zstdParamKey(param.name, constants);
+          if (text === undefined) {
+            fail(param.name, `a zstd parameter's key must be a number literal, a string literal or a node:zlib constant (constants.ZSTD_c_compressionLevel)`);
+          }
+          const init = strip(param.initializer);
+          const value = init.kind === ts.SyntaxKind.TrueKeyword ? 1 : init.kind === ts.SyntaxKind.FalseKeyword ? 0
+            : zlibOptionValue(init, constants);
+          if (value === undefined) {
+            fail(param.initializer, `a zstd parameter's value must be a number or boolean literal or a node:zlib constant (Node.js throws ERR_INVALID_ARG_TYPE for other types)`);
+          }
+          // A later property with the same key replaces the earlier one, as in the object.
+          texts.set(text, [param.name, value]);
+        }
+        for (const [text, [at, value]] of texts) {
+          const key = +text;
+          if (!Number.isInteger(key) || key < 0 || key > maxParam || raw.has(key)) {
+            fail(at, `${text} is not a valid zstd parameter (Node.js throws ERR_ZSTD_INVALID_PARAM)`);
+          }
+          raw.set(key, value >>> 0);
+        }
+      }
+    }
+    const pairs = [...raw].filter(([, value]) => value !== 0xFFFFFFFF).sort(([a], [b]) => a - b).map(([key, value]) => [key, value | 0]);
+    if (compress && pairs.some(([key, value]) => key === 160 && value === 2)) {
+      fail(arg, 'ZSTD_c_enableLongDistanceMatching 2 (off) is unsupported: the zstd-safe crate passes it only as 0 or 1');
+    }
+    return [pairs, pledged];
+  }
+  // The text of a zstd parameter's key, as Node.js's `Object.keys` gives it.
+  function zstdParamKey(name, constants) {
+    if (ts.isNumericLiteral(name)) return String(Number(name.text));
+    if (ts.isStringLiteral(name)) return name.text;
+    if (ts.isComputedPropertyName(name)) {
+      const value = zlibOptionValue(name.expression, constants);
+      if (value !== undefined) return String(value);
+      const bare = strip(name.expression);
+      if (ts.isStringLiteralLike(bare)) return bare.text;
+    }
+    return undefined;
   }
 
   // The options of a compression (`{ level: 9 }`): an object literal whose properties are
