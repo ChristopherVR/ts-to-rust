@@ -21940,7 +21940,7 @@ function findNamespaceParameters({ checker, modules, source, namespaceImports, d
     if (fn.typeParameters?.length) refuse(fn, fn, "a generic function cannot take a module namespace; give the parameter a concrete type");
     if (symbol.declarations.length !== 1) fail3(fn, "an overloaded function cannot take a module namespace");
     if (entryExports.has(symbol)) {
-      fail3(fn, "an entry-point function cannot take a module namespace: Rust callers have no namespace to pass");
+      refuse(fn, fn, "an entry-point function cannot take a module namespace for a structural parameter type: type it as a namespace (typeof lib), so Rust callers can pass one");
     }
     for (const module of modules.keys()) {
       (function scan(node) {
@@ -22040,13 +22040,32 @@ function namespaceTypeModules(checker, modules, type) {
   if (!found.every(Boolean)) return { mixed: true };
   return { modules: found, nullable: found.length !== parts.length };
 }
-function findRuntimeNamespaces({ checker, modules, namespaceImports, dynamicImports, dynamicExportUses, canonical }) {
+function findRuntimeNamespaces({ checker, modules, source, namespaceImports, dynamicImports, dynamicExportUses, canonical }) {
   const moduleOf = (symbol) => symbol?.declarations?.find((decl) => typescript_default.isSourceFile(decl) && modules.has(decl));
   const commonJs = (file) => file.fileName.endsWith(".cts") || file.symbol?.exports?.has("export=");
   const escaping = /* @__PURE__ */ new Set();
   const add = (file) => {
     if (file && !commonJs(file)) escaping.add(file);
   };
+  const entryModule = source && (checker.getSymbolAtLocation(source) ?? source.symbol);
+  const signatureNamespaces = (type, seen = /* @__PURE__ */ new Set()) => {
+    if (!type || seen.has(type)) return;
+    seen.add(type);
+    const held = namespaceTypeModules(checker, modules, type);
+    if (held?.modules) held.modules.forEach(add);
+    if (type.isUnion()) type.types.forEach((part) => signatureNamespaces(part, seen));
+    else if (type.flags & typescript_default.TypeFlags.Object && type.objectFlags & typescript_default.ObjectFlags.Reference) {
+      checker.getTypeArguments(type).forEach((part) => signatureNamespaces(part, seen));
+    }
+  };
+  for (const symbol of entryModule ? checker.getExportsOfModule(entryModule) : []) {
+    const declaration = canonical(symbol)?.valueDeclaration;
+    if (!declaration || !typescript_default.isFunctionDeclaration(declaration) || declaration.getSourceFile() !== source) continue;
+    const signature2 = checker.getSignatureFromDeclaration(declaration);
+    if (!signature2) continue;
+    signature2.parameters.forEach((parameter) => signatureNamespaces(checker.getTypeOfSymbol(parameter)));
+    signatureNamespaces(checker.getReturnTypeOfSignature(signature2));
+  }
   for (const entry of dynamicImports.values()) {
     for (const choice of entry.choices ?? [entry]) add(choice.target);
   }
@@ -45147,7 +45166,11 @@ var unionOf = (type) => {
   const members = splitTypes(type.slice(6, -1));
   if (members.includes("module")) {
     const extra2 = members.filter((member) => !UNION_NAMESPACE.includes(member));
-    return members.length >= 2 && extra2.length <= 1 && (!extra2.length || members.at(-1) === extra2[0] && heldObject(extra2[0]) && !recordOf(extra2[0])) ? members : void 0;
+    if (members.length < 2) return void 0;
+    if (extra2.length <= 1 && (!extra2.length || members.at(-1) === extra2[0] && heldObject(extra2[0]) && !recordOf(extra2[0]))) return members;
+    const objects = extra2.filter((member) => member !== "date" && member !== "bigint");
+    const classes = objects.every((member) => /^class<[^<>]*>$/u.test(member));
+    return classes && !(objects.length && extra2.includes("date")) && new Set(members).size === members.length ? members : void 0;
   }
   if (members.length >= 2 && promisedOf(members[0]) && members.slice(1).every((member) => member.startsWith("class<"))) return members;
   if (members.some((member) => member.startsWith("func<"))) {
@@ -45719,7 +45742,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   );
   const namespaceAliases = /* @__PURE__ */ new Map();
   const namespaceValues = findNamespaceParameters({ checker, modules, source, namespaceImports, dynamicExportUses, canonical, fail: fail2 });
-  const runtimeNamespaceModules = findRuntimeNamespaces({ checker, modules, namespaceImports, dynamicImports, dynamicExportUses, canonical });
+  const runtimeNamespaceModules = findRuntimeNamespaces({ checker, modules, source, namespaceImports, dynamicImports, dynamicExportUses, canonical });
+  const entryNamespaces = [];
   const hasImportChoices = [...dynamicImports.values()].some((entry) => entry.choices) || namespaceValues.parameters.size > 0 || runtimeNamespaceModules.length > 0;
   let namespaceTypeAt = (node) => checker.getTypeAtLocation(node);
   const runtimeKeys = /* @__PURE__ */ new Map();
@@ -48739,16 +48763,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       declaration: implementation
     };
     const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters.some((parameter) => checker.getTypeAtLocation(parameter).flags & typescript_default.TypeFlags.Unknown || objectParameter(checker.getTypeAtLocation(parameter)));
-    if (exported && module === source && runtimeNamespaceModules.length) {
-      const signature2 = checker.getSignatureFromDeclaration(implementation);
-      if (signature2 && [
-        ...signature2.parameters.map((parameter) => checker.getTypeOfSymbol(parameter)),
-        checker.getReturnTypeOfSignature(signature2)
-      ].some((type) => mentionsNamespace(type))) {
-        fail2(implementation, "an entry-point function cannot take or return a module namespace: Rust callers have no namespace to pass or receive");
-      }
+    const signature2 = exported && module === source && runtimeNamespaceModules.length && checker.getSignatureFromDeclaration(implementation);
+    const namespaced = signature2 && [
+      ...signature2.parameters.map((parameter) => checker.getTypeOfSymbol(parameter)),
+      checker.getReturnTypeOfSignature(signature2)
+    ].some((type) => mentionsNamespace(type));
+    if (namespaced && generic) {
+      fail2(implementation, "a generic entry-point function cannot take or return a module namespace: give its parameters concrete types");
     }
     const binding = generic ? { ...base, generic: true, instances: /* @__PURE__ */ new Map() } : { ...base, ...signatureOf(implementation) };
+    if (namespaced) entryNamespaces.push(namespaceEntry(implementation, binding));
     if (nameNode) declare(nameNode, binding, funcs);
     else funcs.set(defaultSymbol, binding);
     callables.set(owner, { binding, implementation });
@@ -49573,6 +49597,47 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type.symbol?.declarations?.some((decl) => isDefaultLibrary(decl.getSourceFile()))) return false;
     return checker.getPropertiesOfType(type).some((property2) => mentionsNamespace(checker.getTypeOfSymbol(property2), seen));
   }
+  function namespaceEntry(implementation, binding) {
+    const name = implementation.name?.text ?? "default";
+    if (promises.isAsync(implementation)) {
+      fail2(implementation, "an exported async function cannot take or return a module namespace: Rust callers receive its settled value, which has no namespace form yet");
+    }
+    const holds = (type) => type === "module" || definedOf(type) === "module";
+    const params = implementation.parameters.map((parameter, index) => {
+      const declared = checker.getTypeAtLocation(parameter);
+      if (!mentionsNamespace(declared)) return null;
+      const type = binding.params[index];
+      if (!holds(type) || parameter.initializer || parameter.dotDotDotToken) {
+        fail2(parameter, "an entry-point function parameter can hold a module namespace only as a namespace type or an optional one (typeof lib, typeof lib | undefined), without a default: Rust callers pass the generated Namespace enum");
+      }
+      const allowed = checker.getNonNullableType(declared);
+      const ids = runtimeNamespaceModules.filter((file) => checker.isTypeAssignableTo(checker.getTypeOfSymbol(file.symbol), allowed)).map((file) => modules.get(file));
+      return { kind: type === "module" ? "one" : "optional", modules: ids, type: parameter.type?.getText() ?? checker.typeToString(declared) };
+    });
+    const result = binding.result;
+    const returned2 = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(implementation));
+    let kind = null;
+    if (mentionsNamespace(returned2)) {
+      kind = result === "module" ? "one" : definedOf(result) === "module" ? "optional" : elementOf(result) === "module" && !tupleOf(result) ? "array" : void 0;
+      if (!kind) {
+        fail2(implementation.type ?? implementation, "an entry-point function can return a module namespace only as a namespace type, an optional one or an array of them: Rust callers receive the generated Namespace enum");
+      }
+    }
+    return { name, params, result: kind };
+  }
+  function namespaceVariants() {
+    const used = /* @__PURE__ */ new Set();
+    const base = dirname13(source.fileName);
+    return runtimeNamespaceModules.map((file) => {
+      const path = file.fileName.startsWith(base + "/") ? file.fileName.slice(base.length + 1) : file.fileName.split("/").pop();
+      let name = path.replace(/\.[cm]?tsx?$/u, "").replace(/\.d$/u, "").split(/[^A-Za-z0-9]+/u).filter(Boolean).map((word) => word[0].toUpperCase() + word.slice(1)).join("") || "Module";
+      if (/^[0-9]/u.test(name)) name = "M" + name;
+      const stem = name;
+      for (let count = 2; used.has(name) || name === "Self"; count++) name = stem + count;
+      used.add(name);
+      return { id: modules.get(file), name };
+    });
+  }
   function runtimeNamespace(node) {
     if (!runtimeNamespaceModules.length || typescript_default.isCallExpression(node) && dynamicImports.has(node) || awaitedImport(node)) return void 0;
     let type = namespaceTypeAt(node);
@@ -49927,7 +49992,95 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return { type: "text", ir: ir2 };
   }
-  function namespaceCompactJson(module, valueNode, locals) {
+  function holdsNamespaceShape(type, seen = /* @__PURE__ */ new Set()) {
+    if (!type || seen.has(type)) return false;
+    seen.add(type);
+    if (type === "module" || unionOf(type)?.includes("module")) return true;
+    const inner = definedOf(type) ?? nullishOf(type) ?? elementOf(type) ?? dictOf(type);
+    if (inner) return holdsNamespaceShape(inner, seen);
+    if (tupleOf(type)) return tupleOf(type).some((field) => holdsNamespaceShape(field.type, seen));
+    if (recordOf(type) && !sharedRecordOf(type)) return recordFields(type).some((field) => holdsNamespaceShape(field.type, seen));
+    return false;
+  }
+  function namespaceValueJson(node, valueNode, value, locals) {
+    const [, replacer, space] = node.arguments;
+    const replacing = replacer && !isUndefined(replacer);
+    const spacing = space && !isUndefined(space);
+    if (replacing) {
+      const bare = stripParens3(replacer);
+      if (typescript_default.isArrowFunction(bare) || typescript_default.isFunctionExpression(bare) || checker.getTypeAtLocation(replacer).getCallSignatures().length) {
+        fail2(replacer, "JSON.stringify of a value holding a module namespace with a replacer function is unsupported: the function would receive the namespace object and its function exports; pass a key list instead");
+      }
+    }
+    const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
+    if (shape.t === "opt" && !shape.null) {
+      fail2(valueNode, "JSON.stringify of a value that may be undefined returns undefined, not a string; test it first");
+    }
+    const compact = { type: "text", ir: jsonWriter(value.ir, shape) };
+    if (!replacing && !spacing) return compact;
+    if (spacing && !replacing) {
+      const indexName = (name) => /^(?:0|[1-9][0-9]*)$/u.test(name) && Number(name) < 2 ** 32 - 1;
+      const seen = /* @__PURE__ */ new Set();
+      const check = (symbol) => {
+        if (seen.has(symbol)) return;
+        seen.add(symbol);
+        const names = namespaceExports(symbol).map((entry) => entry.name);
+        const plain = [...names.filter(indexName).sort((a, b) => Number(a) - Number(b)), ...names.filter((name) => !indexName(name))];
+        if (names.some((name, index) => plain[index] !== name)) {
+          fail2(node, "JSON.stringify with indentation of a value holding a module namespace with array index exports is unsupported (a plain object lists such keys first, in numeric order)");
+        }
+        for (const entry of namespaceExports(symbol)) {
+          const read = namespaceExportRead(entry, valueNode);
+          if (read.module) check(read.module);
+        }
+      };
+      for (const helper of namespaceJsonHelpers.values()) helper.choices.forEach((choice) => check(choice.symbol));
+    }
+    for (const arg of [replacing && replacer, spacing && space]) {
+      if (arg && !isPure(arg) && !(typescript_default.isArrayLiteralExpression(stripParens3(arg)) && stripParens3(arg).elements.every(isPure))) {
+        fail2(arg, "a JSON.stringify argument after a value holding a module namespace must be a literal or a name: store it in a local first");
+      }
+    }
+    const ir2 = jsonWriter(dynamic.parse(compact).ir, { t: "dyn" });
+    if (replacing) {
+      const keys = expression(replacer, locals);
+      if (keys.type !== DYN && !elementOf(keys.type)) fail2(replacer, "a JSON.stringify replacer must be a function expression or an array");
+      ir2.keys = dynamic.box(keys, replacer).ir;
+    }
+    if (spacing) {
+      const gap = expression(space, locals);
+      if (gap.type !== "f64" && gap.type !== "text") fail2(space, "JSON.stringify space must be a number or a string");
+      ir2.space = gap.ir;
+      ir2.spacetext = gap.type === "text";
+    }
+    return { type: "text", ir: ir2 };
+  }
+  const namespaceJsonHelpers = /* @__PURE__ */ new Map();
+  function namespaceJsonHelper(type, node) {
+    const parts = (type.isUnion() ? type.types : [type]).filter((part) => namespaceTypeModules(checker, modules, part)?.modules);
+    const choices = runtimeNamespaceModules.filter((file) => parts.some((part) => checker.isTypeAssignableTo(checker.getTypeOfSymbol(file.symbol), part)));
+    if (!choices.length) fail2(node, "JSON.stringify of a module namespace whose modules the compiler cannot tell is unsupported; type it as a namespace (typeof lib)");
+    const key = choices.map((file) => modules.get(file)).join(",");
+    if (!namespaceJsonHelpers.has(key)) {
+      namespaceJsonHelpers.set(key, {
+        name: "__tsr_namespace_json" + namespaceJsonHelpers.size,
+        node,
+        emitted: false,
+        choices: choices.map((target) => ({ target, symbol: target.symbol, specifier: { text: target.fileName.split(/[\\/]/u).pop() } }))
+      });
+    }
+    return namespaceJsonHelpers.get(key).name;
+  }
+  function emitNamespaceJson() {
+    for (let pending = [...namespaceJsonHelpers.values()].filter((helper) => !helper.emitted); pending.length; pending = [...namespaceJsonHelpers.values()].filter((helper) => !helper.emitted)) {
+      for (const helper of pending) {
+        helper.emitted = true;
+        const value = namespaceCompactJson({ choices: helper.choices }, helper.node, /* @__PURE__ */ new Map(), { kind: "variable", name: "namespace" });
+        emitFunction(helper.name, [{ name: "namespace", type: "f64" }], "text", [{ kind: "return", value: value.ir }]);
+      }
+    }
+  }
+  function namespaceCompactJson(module, valueNode, locals, key) {
     const concat = (parts) => parts.reduce((left, right) => ({ kind: "textconcat", left, right }));
     function write(symbol) {
       const parts = [];
@@ -49935,8 +50088,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const entry of namespaceExports(symbol)) {
         const read = namespaceExportRead(entry, valueNode);
         if (read.callable) continue;
-        const key = JSON.stringify(entry.name) + ":";
-        const separator = written2 === TRUE ? textUnits("," + key) : written2 === FALSE ? textUnits(key) : { kind: "conditional", test: written2, yes: textUnits("," + key), no: textUnits(key) };
+        const key2 = JSON.stringify(entry.name) + ":";
+        const separator = written2 === TRUE ? textUnits("," + key2) : written2 === FALSE ? textUnits(key2) : { kind: "conditional", test: written2, yes: textUnits("," + key2), no: textUnits(key2) };
         if (read.module) {
           parts.push(separator, write(read.module));
           written2 = TRUE;
@@ -49965,7 +50118,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!module.choices) return { type: "text", ir: write(module) };
     return { type: "text", ir: selectImport(
       module.choices,
-      namespaceId(valueNode, locals),
+      key ?? namespaceId(valueNode, locals),
       (item) => moduleId(item.target),
       (item) => write(item.symbol)
     ) };
@@ -53073,6 +53226,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } };
     }
     const replacing = replacer && !isUndefined(replacer);
+    if (holdsNamespaceShape(value.type)) return namespaceValueJson(node, valueNode, value, locals);
     if (replacing) value = dynamic.box(value, valueNode);
     const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
     if (shape.t === "opt" && !shape.null) {
@@ -53298,7 +53452,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (irType === "bool") return { t: "bool" };
     if (irType === "text") return { t: "text" };
     if (irType === "date") return { t: "date" };
-    if (unionOf(irType)?.includes("module")) unsupported3("a module namespace in a union with other values");
+    if (irType === "module") return { t: "module", helper: namespaceJsonHelper(type, node) };
+    if (unionOf(irType)?.includes("module")) {
+      if (unionOf(irType).some((member) => !UNION_NAMESPACE.includes(member))) {
+        unsupported3("a module namespace in a union with a class instance, array, Date or bigint");
+      }
+      return { t: "union", namespace: namespaceJsonHelper(type, node) };
+    }
     if (unionOf(irType)) return { t: "union" };
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
@@ -59824,7 +59984,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function namespaceConversion(value, type, convert2, node) {
     if (unionOf(value.type)?.some((member) => !["module", "f64", "bool", "text"].includes(member))) {
-      fail2(node, "converting a union of a module namespace and a class instance or array to a primitive is unsupported; narrow it first");
+      fail2(node, "converting a union of a module namespace and a class instance, array, Date or bigint to a primitive is unsupported; narrow it first");
     }
     const name = "__tsr_converted" + chainCount++;
     const held = { kind: "variable", name };
@@ -59843,15 +60003,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return { kind: "bind", name, value: value.ir, effects: [], then };
   }
-  function optionalNamespaceConversion(value, convert2, missing) {
+  function optionalNamespaceConversion(value, convert2, missing, nullValue) {
     const name = "__tsr_converted" + chainCount++;
     const held = { kind: "variable", name };
-    const defined = { type: definedOf(value.type), ir: { kind: "unwrap", value: held } };
+    const inner = nullishOf(value.type);
+    const defined = { type: inner ? optionalOf2(inner) : definedOf(value.type), ir: { kind: "unwrap", value: held } };
     return { kind: "bind", name, value: value.ir, effects: [], then: {
       kind: "conditional",
       test: { kind: "isundefined", value: held, negate: false },
       yes: missing,
-      no: convert2(defined)
+      no: inner ? optionalNamespaceConversion(defined, convert2, nullValue) : convert2(defined)
     } };
   }
   function toText(value, node, empty = void 0) {
@@ -59878,7 +60039,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     if (value.type === DYN) return dynamic.text(value);
     if (holdsNamespace(value.type)) {
-      if (nullishOf(value.type)) fail2(node, "converting a module namespace that may be null or undefined to a string is unsupported");
+      const text2 = (units2) => ({ kind: "textliteral", units: Array.from(units2, (char) => char.charCodeAt(0)) });
+      if (nullishOf(value.type)) {
+        return optionalNamespaceConversion(value, (member) => toText(member, node), text2("undefined"), text2("null"));
+      }
       if (definedOf(value.type)) {
         const declared = checker.getTypeAtLocation(node);
         empty ??= (declared.isUnion() ? declared.types : [declared]).some((part) => part.flags & typescript_default.TypeFlags.Null) ? "null" : "undefined";
@@ -60293,7 +60457,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const inner = nullishOf(type);
     const defined = inner ? optionalOf2(inner) : definedOf(type);
     if (defined && holdsNamespace(type)) {
-      if (inner) fail2(node, "converting a module namespace that may be null or undefined to a number is unsupported");
+      if (inner) {
+        return { type: "f64", ir: optionalNamespaceConversion(value, (member) => toNumber(member, node).ir, numberIr("f64", "NaN"), numberIr("f64", "0")) };
+      }
       const declared = typeAt(node);
       const nullable = empty === "null" || declared.isUnion() && declared.types.some((t) => t.flags & typescript_default.TypeFlags.Null);
       return { type: "f64", ir: optionalNamespaceConversion(value, (member) => toNumber(member, node).ir, numberIr("f64", nullable ? "0" : "NaN")) };
@@ -69621,6 +69787,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return void 0;
   }
+  currentFunction = void 0;
+  emitNamespaceJson();
   const emittedData = /* @__PURE__ */ new Set();
   for (let changed = true; changed; ) {
     changed = false;
@@ -69751,6 +69919,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ...!exposed.size ? { typeonly: true } : {},
     ...isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {},
     ...environment.length ? { environment } : {},
+    ...entryNamespaces.length ? { namespaces: { variants: namespaceVariants(), exports: entryNamespaces } } : {},
     ...icuData.payloads.length || icuData.segmenters.length ? { icu: icuData } : {}
   };
   if (interopIr && sharedCollections.size && [...JSON.stringify(interopIr).matchAll(/class<([A-Za-z0-9]+)>/gu)].some((match) => sharedCollectionByName.has(match[1]))) {
