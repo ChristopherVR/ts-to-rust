@@ -53,6 +53,9 @@ const FUNCTIONS: &str = "<functions>";
 /// the values they captured) any object.
 const SUSPENDED: &str = "<suspended>";
 
+/// The console runtime's `util.inspect` tree (native/src/host/console.rs).
+const CONSOLE_VALUE: &str = "self::__tsr_host_console::Value";
+
 impl<'m> Emitter<'m> {
     /// Validates the class table: unique names, known bases without cycles, field types, and
     /// a Rust name for every field that is unique within its hierarchy.
@@ -1697,18 +1700,20 @@ impl<'m> Emitter<'m> {
     }
 
     /// The `util.inspect` of a thrown object of the hierarchy `root` (a closure converting to
-    /// `__tsr_error::Inspect`); `None` when a class or field is not described or has a type it
+    /// `__tsr_error::Inspect`), laid out by the console runtime's `inspect` with the options
+    /// of an uncaught value; `None` when a class or field is not described or has a type it
     /// cannot show.
     fn inspect_closure(&self, root: &str, classes: &[InspectClass]) -> Result<Option<String>> {
-        let Some(shown) = self.inspect_object_tree(root, "__tsr_object", classes, 0)? else {
+        let Some(value) = self.inspect_object_tree(root, "__tsr_object", classes, 0)? else {
             return Ok(None);
         };
+        self.require_console()?;
         Ok(Some(format!(
-            "|__tsr_value| __tsr_value.downcast_ref::<{root}>().map_or_else(::std::vec::Vec::new, |__tsr_object| self::__tsr_error::inspect_shown(&{shown}))"
+            "|__tsr_value| __tsr_value.downcast_ref::<{root}>().map_or_else(::std::vec::Vec::new, |__tsr_object| self::__tsr_host_console::inspect(&{value}, self::__tsr_host_console::UNCAUGHT))"
         )))
     }
 
-    /// A `__tsr_error::Shown` of the object `value` (a reference to a handle of the hierarchy
+    /// A console `Value` of the object `value` (a reference to a handle of the hierarchy
     /// `root`): one arm per concrete class, with its own fields.
     fn inspect_object_tree(
         &self,
@@ -1721,7 +1726,6 @@ impl<'m> Emitter<'m> {
         if depth > 16 {
             return Ok(None);
         }
-        let units = |text: &str| format!("{text:?}.encode_utf16().collect()");
         let mut arms = Vec::new();
         for variant in self.variants(root) {
             let Some(class) = classes.iter().find(|class| class.class == variant) else {
@@ -1747,10 +1751,9 @@ impl<'m> Emitter<'m> {
                     let Some(present) = self.inspect_tree(inner, &some, classes, depth + 1)? else {
                         return Ok(None);
                     };
-                    let empty = if field.null { "null" } else { "undefined" };
+                    let empty = if field.null { "Null" } else { "Undefined" };
                     format!(
-                        "match {local} {{ ::core::option::Option::Some({some}) => {present}, ::core::option::Option::None => self::__tsr_error::Shown::Plain({}) }}",
-                        units(empty)
+                        "match {local} {{ ::core::option::Option::Some({some}) => {present}, ::core::option::Option::None => {CONSOLE_VALUE}::{empty} }}"
                     )
                 } else {
                     let Some(shown) = self.inspect_tree(declared.ty, &local, classes, depth + 1)?
@@ -1759,7 +1762,10 @@ impl<'m> Emitter<'m> {
                     };
                     shown
                 };
-                entries.push(format!("({}, {shown})", units(&field.key)));
+                entries.push(format!(
+                    "({}, {shown})",
+                    super::inspect::key_text(&field.key)
+                ));
             }
             let pattern = if bindings.is_empty() {
                 format!("{root}TsrObject::{variant} {{ .. }}")
@@ -1784,8 +1790,7 @@ impl<'m> Emitter<'m> {
                 }
             }
             arms.push(format!(
-                "{pattern} => self::__tsr_error::Shown::Object({}, ::std::vec![{}])",
-                units(&prefix),
+                "{pattern} => {CONSOLE_VALUE}::Object(self::__tsr_host_console::Object {{ id: 0, class: ::core::option::Option::Some({prefix:?}), fields: ::std::vec![{}], accessors: &[] }})",
                 entries.join(", ")
             ));
         }
@@ -1795,7 +1800,7 @@ impl<'m> Emitter<'m> {
         )))
     }
 
-    /// A `__tsr_error::Shown` of `value`, a reference to a value of the type `ty`.
+    /// A console `Value` of `value`, a reference to a value of the type `ty`.
     fn inspect_tree(
         &self,
         ty: Scalar,
@@ -1803,22 +1808,10 @@ impl<'m> Emitter<'m> {
         classes: &[InspectClass],
         depth: usize,
     ) -> Result<Option<String>> {
-        let units = |text: &str| format!("{text:?}.encode_utf16().collect()");
         Ok(Some(match ty {
-            Scalar::F64 => {
-                self.require_helpers(&["number_text"]);
-                let module = self.int_module();
-                format!(
-                    "self::__tsr_error::Shown::Number({{ let __tsr_n: f64 = *{value}; if __tsr_n == 0.0 && __tsr_n.is_sign_negative() {{ {} }} else {{ self::{module}::number_text(__tsr_n) }} }})",
-                    units("-0")
-                )
-            }
-            Scalar::Text => format!("self::__tsr_error::Shown::Text({value}.clone())"),
-            Scalar::Bool => format!(
-                "self::__tsr_error::Shown::Plain(if *{value} {{ {} }} else {{ {} }})",
-                units("true"),
-                units("false")
-            ),
+            Scalar::F64 => format!("{CONSOLE_VALUE}::Number(*{value})"),
+            Scalar::Text => format!("{CONSOLE_VALUE}::Text({value}.to_vec())"),
+            Scalar::Bool => format!("{CONSOLE_VALUE}::Bool(*{value})"),
             _ => {
                 if let Some(members) = ty.union_members() {
                     let path = super::union_path(ty);
@@ -1846,8 +1839,13 @@ impl<'m> Emitter<'m> {
                     let Some(shown) = self.inspect_tree(element, &item, classes, depth + 1)? else {
                         return Ok(None);
                     };
+                    // Entries other than numbers and booleans may hold text that is not ASCII,
+                    // measured when the array's entries are grouped.
+                    if element != Scalar::F64 && element != Scalar::Bool {
+                        self.require_helpers(&["host_console_widths"]);
+                    }
                     format!(
-                        "self::__tsr_error::Shown::Array({value}.iter().map(|{item}| {shown}).collect())"
+                        "{CONSOLE_VALUE}::Array({value}.iter().map(|{item}| {shown}).collect())"
                     )
                 } else if let Some(root) = ty.class_name() {
                     match self.classes.get(root.as_str()) {

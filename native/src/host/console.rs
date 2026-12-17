@@ -154,6 +154,12 @@ pub mod __tsr_host_console {
         max_string_length: 10_000.0,
     };
 
+    /// The options Node.js prints an uncaught thrown value with (depth 5).
+    pub const UNCAUGHT: Options = Options {
+        depth: 5.0,
+        ..DEFAULTS
+    };
+
     #[derive(Clone, Copy, PartialEq)]
     enum Extras {
         Object,

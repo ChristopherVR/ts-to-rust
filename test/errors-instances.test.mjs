@@ -919,8 +919,9 @@ export async function ${name}(): Promise<string> {
 });
 
 // Nested arrays and objects of other classes, a `[Symbol.toStringTag]`, thrown data and primitives
-// print as Node.js prints them: `util.inspect` with depth 5, grouping long arrays in columns, and
-// for a primitive its text and Node.js's hint about `--trace-uncaught`.
+// print as Node.js prints them: `util.inspect` with depth 5, grouping long arrays in columns
+// (measuring wide and combining characters as Node.js does), holes in thrown data, and for a
+// primitive its text and Node.js's hint about `--trace-uncaught`.
 test('uncaught objects with nested values, data and primitives print as Node.js prints them', async t => {
   const cases = {
     nested: 'new Holder()',
@@ -929,6 +930,9 @@ test('uncaught objects with nested values, data and primitives print as Node.js 
     grouped: 'new Grouped()',
     data: "{ a: [1, 2], o: { k: 'v', 'odd key': -0 }, n: null }",
     list: "[1, 'a', [2, [3]]]",
+    holes: '[1, , 3, , , 6]',
+    wideData: "['日本', '語', 'テキスト', '中文字符', 'a', 'e\\u0301', '\\u1100\\u1161', 'ｆｕｌｌ']",
+    wide: 'new Wide()',
     text: "'plain'",
     symbol: "Symbol('s')",
   };
@@ -952,6 +956,7 @@ class L3 { l4 = new L4(); }
 class L2 { l3 = new L3(); }
 class L1 { l2 = new L2(); }
 class Deep { l1 = new L1(); other = 'x'; }
+class Wide { words: string[] = ['日本', '語', 'テキスト', '中文字符', 'abc', 'e\\u0301', '\\u1100\\u1161', 'ｆｕｌｌ']; }
 class Grouped {
   nums: number[] = Array.from({ length: 28 }, (_, i) => i * 3);
   words: string[] = ['a', 'bb', 'ccc', 'dddd', 'e', 'f', 'g', 'h'];

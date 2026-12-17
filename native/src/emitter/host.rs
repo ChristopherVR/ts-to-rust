@@ -5682,6 +5682,29 @@ impl Emitter<'_> {
         ))
     }
 
+    /// The console runtime (`util.inspect` and `util.format`) and the helpers it calls: the
+    /// program's own number and JSON conversions.
+    pub(super) fn require_console(&self) -> Result<()> {
+        self.host_module(CONSOLE)?;
+        let text = self.text_module().to_owned();
+        let int = self.int_module().to_owned();
+        if text != "__tsr_text_ops" || int != "__tsr_int_ops" {
+            return invalid(
+                "console output needs the text and number runtimes under their own names",
+            );
+        }
+        self.require_helpers(&[
+            "to_number",
+            "parse_int",
+            "parse_float",
+            "text_space",
+            "text_vec",
+            "json_quote",
+            "number_text",
+        ]);
+        Ok(())
+    }
+
     /// Preserve primitive argument types for the console formatter. Spreads
     /// snapshot their elements before subsequent arguments can change them.
     fn console(&self, function: &str, args: &[Expr], scope: &Scopes) -> Result<(Scalar, String)> {
@@ -5713,24 +5736,7 @@ impl Emitter<'_> {
         } else {
             (String::new(), args)
         };
-        self.host_module(CONSOLE)?;
-        // The runtime formats with the program's own number and JSON conversions.
-        let text = self.text_module().to_owned();
-        let int = self.int_module().to_owned();
-        if text != "__tsr_text_ops" || int != "__tsr_int_ops" {
-            return invalid(
-                "console output needs the text and number runtimes under their own names",
-            );
-        }
-        self.require_helpers(&[
-            "to_number",
-            "parse_int",
-            "parse_float",
-            "text_space",
-            "text_vec",
-            "json_quote",
-            "number_text",
-        ]);
+        self.require_console()?;
         if matches!(function, "count" | "count_reset" | "time" | "time_end") {
             let Some([label]) = args.get(..) else {
                 return invalid(format!("console.{function} needs a label"));
@@ -6042,7 +6048,11 @@ impl Emitter<'_> {
         let enabled = self.helper_fragments.borrow();
         let mut out = String::new();
         let mut crates = Vec::new();
-        let used = |module: &str| self.output.borrow().contains(&format!("self::{module}::"));
+        // Uncaught thrown data prints with the console's `util.inspect`.
+        let used = |module: &str| {
+            self.output.borrow().contains(&format!("self::{module}::"))
+                || module == CONSOLE && self.data_reasons
+        };
         let needed = |module: &str| {
             used(module)
                 || MODULE_NEEDS

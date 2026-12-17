@@ -389,22 +389,21 @@ pub mod __tsr_dyn {
         reason.value.as_deref()?.downcast_ref::<Value>()
     }
 
-    /// `util.inspect`'s view of a thrown value, which an uncaught error prints: `None` where
-    /// Node.js would show more than it holds (a cycle, a hole, a symbol key, a named array
-    /// property, a `__proto__` key, a function or a caught error inside).
-    pub fn shown(value: &Value) -> Option<super::__tsr_error::Shown> {
+    // @uncaught-data
+    /// The console runtime's `util.inspect` tree of a thrown value, which an uncaught error
+    /// prints: `None` where Node.js would show more than it holds (a cycle, a symbol key, a
+    /// named array property, a `__proto__` key, a function or a caught error inside).
+    pub fn shown(value: &Value) -> Option<super::__tsr_host_console::Value> {
         shown_in(value, &mut Vec::new())
     }
 
-    fn shown_in(value: &Value, stack: &mut Vec<usize>) -> Option<super::__tsr_error::Shown> {
-        use super::__tsr_error::Shown;
+    fn shown_in(value: &Value, stack: &mut Vec<usize>) -> Option<super::__tsr_host_console::Value> {
+        use super::__tsr_host_console::{Object, Value as Shown};
         Some(match value {
-            Value::Undefined => Shown::Plain(units("undefined")),
-            Value::Null => Shown::Plain(units("null")),
-            Value::Bool(value) => Shown::Plain(units(if *value { "true" } else { "false" })),
-            Value::Number(value) => {
-                Shown::Number(if *value == 0.0 && value.is_sign_negative() { units("-0") } else { number_text(*value) })
-            }
+            Value::Undefined => Shown::Undefined,
+            Value::Null => Shown::Null,
+            Value::Bool(value) => Shown::Bool(*value),
+            Value::Number(value) => Shown::Number(*value),
             Value::Text(text) => Shown::Text(text.clone()),
             Value::Array(items) => {
                 let address = Arc::as_ptr(items) as *const () as usize;
@@ -416,7 +415,13 @@ pub mod __tsr_dyn {
                 }
                 let slots: Vec<Option<Value>> = read(&items.slots).clone();
                 stack.push(address);
-                let shown = slots.iter().map(|slot| shown_in(slot.as_ref()?, stack)).collect::<Option<Vec<_>>>();
+                let shown = slots
+                    .iter()
+                    .map(|slot| match slot {
+                        Some(item) => shown_in(item, stack),
+                        None => Some(Shown::Hole),
+                    })
+                    .collect::<Option<Vec<_>>>();
                 stack.pop();
                 Shown::Array(shown?)
             }
@@ -433,16 +438,17 @@ pub mod __tsr_dyn {
                     return None;
                 }
                 stack.push(address);
-                let shown = entries
+                let fields = entries
                     .into_iter()
-                    .map(|(key, value)| Some((key, shown_in(&value, stack)?)))
+                    .map(|(key, value)| Some((::std::borrow::Cow::Owned(key), shown_in(&value, stack)?)))
                     .collect::<Option<Vec<_>>>();
                 stack.pop();
-                Shown::Object(Vec::new(), shown?)
+                Shown::Object(Object { id: 0, class: None, fields: fields?, accessors: &[] })
             }
             Value::Function(_) | Value::Reason(_) => return None,
         })
     }
+    // @uncaught-data-end
 
     pub fn is_error(reason: &Thrown) -> bool {
         reason.reason().is_none() && data(reason).is_none()

@@ -13,7 +13,7 @@ const VALUE: &str = "self::__tsr_host_console::Value";
 const OBJECT: &str = "self::__tsr_host_console::Object";
 
 /// A property key as a borrowed constant (`Cow<'static, [u16]>`).
-fn key_text(key: &str) -> String {
+pub(super) fn key_text(key: &str) -> String {
     let units: Vec<u16> = key.encode_utf16().collect();
     format!("::std::borrow::Cow::<'static, [u16]>::Borrowed(&{units:?})")
 }
