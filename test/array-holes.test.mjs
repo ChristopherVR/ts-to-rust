@@ -444,16 +444,63 @@ test('sort and reverse of an array with holes kept or iterated as values', async
   await compareStrings(t, SORTED, ['kept', 'iterated']);
 });
 
+// Parameters that leave holes in the arrays their callers lend, or change or return arrays with
+// holes they are given: the callers' locals hold holes too.
+const CHANGED = `
+function grow(a: number[], n: number): void {
+  a[a.length + n] = n;
+  a.length += 1;
+}
+function clear(a: number[], i: number): void { delete a[i]; }
+function bump(xs: number[]): void { xs[0] = (xs[0] ?? 0) + 1; xs.push(7); }
+function relay(a: number[]): void { grow(a, 1); }
+export function changed(): string {
+  const a = [1, 2, 3];
+  grow(a, 2);
+  clear(a, 0);
+  relay(a);
+  const b: number[] = [];
+  bump(b);
+  const c: number[] = new Array(3);
+  c[2] = 3;
+  bump(c);
+  return [a.join(), String(a.length), String(0 in a), String(4 in a), JSON.stringify(a), b.join(), c.join(), String(1 in c), String(c.length)].join(' ');
+}
+function same(a: number[]): number[] { return a; }
+function either(a: number[], b: number[], first: boolean): number[] { return first ? a : b; }
+export function returned(): string {
+  const a: number[] = [1];
+  a[2] = 3;
+  const b = same(a);
+  b.push(4);
+  const c = same([7, 8]);
+  const d: number[] = new Array(2);
+  d[1] = 5;
+  const d2: number[] = [];
+  d2.length = 1;
+  const e = either(d, d2, true);
+  return [b.join(), String(1 in b), String(b.length), c.join(), e.join(), String(0 in e)].join(' ');
+}
+`;
+
+test('functions change, leave holes in and return the arrays with holes they are given', async t => {
+  await compareStrings(t, CHANGED, ['changed', 'returned']);
+});
+
 test('arrays with holes outside the exact forms fail at conversion', async t => {
   const holey = 'const a: number[] = []; a[a.length + 1] = 2;';
   await rejects(t, [
     ['passed to an entry-point function', `export function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} return f(a); }`,
       /an array that may have holes \(a write past the end\) cannot be passed here: an entry-point function cannot take or return an array with holes/u],
     ['returned by an entry-point function', `export function g(): number[] { ${holey} return a; }`, /cannot be returned here: an entry-point function/u],
-    ['changed by the function it is passed to', `function f(x: number[]): void { x[0] = 1; }\nexport function g(): string { ${holey} f(a); return a.join(); }`,
-      /\(a parameter given an array with holes\) cannot be changed by a function it is passed to/u],
-    ['returned by the function it is passed to', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} return f(a).join(); }`,
-      /cannot be returned by the function it was passed to/u],
+    ['returned by the function it is passed to and read directly', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} return f(a).join(); }`,
+      /the result of f may have holes: it can only initialize/u],
+    ['returned by the function it is passed to while still used', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} const b = f(a); return b.join() + a.length; }`,
+      /f returns its parameter x, which may hold holes, as a copy: pass a new array or a local of the calling function used no more/u],
+    ['returned by a function that changes it', `function f(x: number[]): number[] { x[0] = 1; return x; }\nexport function g(): string { ${holey} const b = f(a); return b.join(); }`,
+      /cannot be returned by a function that changes it/u],
+    ['sorted by the function it is passed to', `function f(x: number[]): void { x.sort(); }\nexport function g(): string { ${holey} f(a); return a.join(); }`,
+      /cannot use sort in a function it is passed to/u],
     ['passed to a function used as a value', `function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} const h = f; return f(a) + h([1]); }`,
       /f takes or returns an array that may have holes, so it must be called directly/u],
     ['passed to a generic function', `function f<T>(x: T[]): number { return x.length; }\nexport function g(): string { ${holey} return String(f(a)); }`,
@@ -484,10 +531,14 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
 test('writes past the end of arrays that cannot hold holes fail at conversion', async t => {
   const message = /a write past the end of an array would leave holes, and this array cannot hold them/u;
   await rejects(t, [
-    ['a parameter', 'function f(a: number[]): void { a[a.length + 2] = 1; }\nexport function g(): string { const a = [1]; f(a); return a.join(); }', message],
+    ['a parameter given module data', 'const M = [1];\nfunction f(a: number[]): void { a[a.length + 2] = 1; }\nexport function g(): string { f(M); return M.join(); }',
+      /f may leave holes in the array it changes \(its parameter a\), so it needs a const or let local that can hold them/u],
+    ['a parameter of a function used as a value', 'function f(a: number[]): void { a[a.length + 2] = 1; }\nexport function g(): string { const h = f; const a = [1]; h(a); return a.join(); }',
+      /f takes or returns an array that may have holes, so it must be called directly/u],
     ['a field', 'class K { xs: number[] = []; grow(): void { this.xs[this.xs.length + 1] = 2; } }\nexport function g(): string { const k = new K(); k.grow(); return k.xs.join(); }', message],
     ['module data', 'const M: number[] = [];\nexport function g(): string { M[M.length + 1] = 1; return M.join(); }', message],
-    ['a length increment of a parameter', 'function f(a: string[]): void { a.length++; }\nexport function g(): string { const a = [\'x\']; f(a); return a.join(); }', message],
+    ['a length increment of a parameter given a field', 'class K { xs: string[] = []; }\nfunction f(a: string[]): void { a.length++; }\nexport function g(): string { const k = new K(); f(k.xs); return k.xs.join(); }',
+      /f may leave holes in the array it changes/u],
     ['a length growth of a call result', 'function h(): number[] { return [1]; }\nexport function g(): string { const a = h(); a.length += 2; return a.join(); }', message],
   ]);
 });

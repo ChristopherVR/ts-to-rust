@@ -5476,6 +5476,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       value = { type: definedOf(value.type), ir: { kind: 'nullish', op: 'flatten', value: value.ir } };
     }
     if (value?.type && elementOf(value.type) && holes.undefinedToo(value.type)) value = holes.flatRead(node, value);
+    // A parameter holding holes that its function returns: a copy (src/holes.mjs).
+    if (value?.ir?.kind === 'variable' && elementOf(value.type) && holes.returnedParameter(node)) value = { ...value, ir: { kind: 'copy', name: value.ir.name } };
     const removal = value?.ir?.kind === 'mutate' && ['pop', 'shift'].includes(value.ir.op);
     if ((ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) || ts.isCallExpression(node))
         && (removal || ['dictget', 'mapget', 'arrayat', 'arraypop'].includes(value?.ir?.kind)) && definedOf(value.type)) {
@@ -21352,6 +21354,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     implementations.push(...initializers);
     for (const { implementation } of implementations) mutatedParams.set(implementation, new Set());
     for (const { implementation } of nested) mutSlots.set(implementation, mutatedParams.get(implementation));
+    // Parameters that may hold holes their function leaves or changes (src/holes.mjs).
+    for (const { implementation } of implementations) {
+      (implementation.parameters ?? []).forEach((parameter, index) => {
+        if (ts.isFunctionDeclaration(implementation) && holes.lentParameter(parameter)) mutatedParams.get(implementation).add(index);
+      });
+    }
     let changed = true;
     while (changed) {
       changed = false;

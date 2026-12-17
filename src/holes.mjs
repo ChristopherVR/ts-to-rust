@@ -103,6 +103,14 @@ export function createHoles(ctx) {
     return Boolean(element && (element.flags & ts.TypeFlags.Null || element.isUnion() && element.types.some(part => part.flags & ts.TypeFlags.Null)));
   };
 
+  // Whether a value stored in an array may be `undefined`.
+  const mayBeUndefined = node => {
+    const type = checker.getTypeAtLocation(node);
+    return Boolean(type.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown)
+      || type.isUnion() && type.types.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)));
+  };
+  const mayStoreUndefined = value => value && !ts.isOmittedExpression(value) && !ts.isSpreadElement(value) && mayBeUndefined(value);
+
   // What a declaration of an array with holes holds, or undefined for any other declaration.
   function declared(decl) {
     if (decided.has(decl)) return decided.get(decl);
@@ -167,6 +175,10 @@ export function createHoles(ctx) {
             && [K.EqualsToken, ...COMPOUND.keys()].includes(access.parent.operatorToken.kind)) {
           reason ??= 'a length assignment';
         } else if (isIncrement(access.parent)) reason ??= 'a length assignment';
+      } else if (ts.isCallExpression(parent) && parent.arguments.some(arg => outermost(arg) === site)) {
+        const { fn } = programFunction(parent);
+        const parameter = fn?.parameters[parent.arguments.findIndex(arg => outermost(arg) === site)];
+        if (parameter && lent.has(parameter)) reason ??= 'passed to a function that may leave holes in it';
       }
     }
     if (!reason) return undefined;
@@ -180,12 +192,7 @@ export function createHoles(ctx) {
     if (!base || nullishOf(base) || definedOf(base) || base === 'undefined' || base === 'unit' || holdsNull(declaredType)) {
       fail(decl, `${reason} needs an array of defined elements (holes read as undefined)`);
     }
-    const mayBeUndefined = node => {
-      const type = checker.getTypeAtLocation(node);
-      return Boolean(type.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown)
-        || type.isUnion() && type.types.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)));
-    };
-    const storesUndefined = value => value && !ts.isOmittedExpression(value) && !ts.isSpreadElement(value) && mayBeUndefined(value);
+    const storesUndefined = mayStoreUndefined;
     // An array that also stores `undefined` (its declared elements admit it) tells the two apart:
     // `Some(None)` is a stored `undefined`, `None` a hole.
     const undefinedToo = Boolean(definedOf(element)) && (ts.isArrayLiteralExpression(init) && init.elements.some(storesUndefined)
@@ -252,6 +259,13 @@ export function createHoles(ctx) {
       return !uses.some(use => use.pos >= parent.statement.pos && use.end <= parent.statement.end);
     }
     if (!ts.isVariableDeclaration(parent) || parent.initializer !== site || !ts.isIdentifier(parent.name)) return false;
+    return usedNoMore(call, symbol, owner);
+  }
+  // Whether a local of `owner` is used no more after `call`: no later use, the call not in a
+  // loop, and no use in a nested function.
+  function usedNoMore(call, symbol, owner) {
+    const uses = usesOf(symbol, owner.body);
+    if (uses.some(use => nested(use, owner))) return false;
     for (let at = call.parent; at && at !== owner; at = at.parent) if (ts.isIterationStatement(at, false)) return false;
     return uses.every(use => use.end <= call.end);
   }
@@ -265,8 +279,12 @@ export function createHoles(ctx) {
       const site = outermost(use);
       const unsupported = what => fail(use, `an array that may have holes (${reason}) ${what}`);
       // The caller lends a parameter's array: changing it would change the caller's.
+      // A parameter that is not yet lent becomes lent (see `prepare`); a later one is too late.
       const change = () => {
-        if (param) unsupported('cannot be changed by a function it is passed to');
+        if (param && !lent.has(param)) {
+          if (!preparing) unsupported('cannot be changed by a function it is passed to');
+          changedGiven.add(param);
+        }
         mutated = true;
       };
       if (ts.isElementAccessExpression(parent) && outermost(parent.expression) === site) {
@@ -306,6 +324,7 @@ export function createHoles(ctx) {
           continue;
         }
         if (ts.isCallExpression(access.parent) && access.parent.expression === access && (READS.has(name) || CHANGES.has(name))) {
+          if (param && ['sort', 'reverse', 'shift'].includes(name)) unsupported(`cannot use ${name} in a function it is passed to; ${name} it where it is declared`);
           if (CHANGES.has(name)) change();
           if (name === 'push' && access.parent.arguments.some(storesUndefined)) unsupported('cannot store undefined (a hole and undefined would be told apart)');
           if (name === 'push' && access.parent.arguments.some(ts.isSpreadElement)) unsupported('cannot push spread values');
@@ -332,8 +351,13 @@ export function createHoles(ctx) {
       }
       // Passed to a function of the program that only reads it: its parameter holds the holes.
       if (ts.isCallExpression(parent) && parent.arguments.some(arg => outermost(arg) === site)) {
-        const problem = parameterProblem(parent, parent.arguments.findIndex(arg => outermost(arg) === site), both);
-        if (!problem) continue;
+        const index = parent.arguments.findIndex(arg => outermost(arg) === site);
+        const problem = parameterProblem(parent, index, both);
+        if (!problem) {
+          // Lent to a parameter its function changes.
+          if (lent.has(programFunction(parent).fn.parameters[index])) change();
+          continue;
+        }
         unsupported(`cannot be passed here: ${problem}`);
       }
       // Returned by a function of the program: its result holds the holes.
@@ -343,7 +367,15 @@ export function createHoles(ctx) {
         if (!problem) continue;
         unsupported(`cannot be returned here: ${problem}`);
       }
-      if (param && ts.isReturnStatement(returned)) unsupported('cannot be returned by the function it was passed to (the caller would share it)');
+      if (param && ts.isReturnStatement(returned)) {
+        // A parameter that only reads its array returns a copy of it: its callers pass a fresh
+        // array or a local used no more (see `resultInfo`).
+        if (lent.has(param) || both) unsupported('cannot be returned by a function that changes it, or stores undefined in it (the caller would share it)');
+        const problem = resultProblem(returned, owner);
+        if (problem) unsupported(`cannot be returned here: ${problem}`);
+        returnedParams.add(param);
+        continue;
+      }
       unsupported('can only be indexed, measured, iterated, spread, used with its array methods, passed to a function '
         + 'of the program or returned where it is declared; it cannot be stored or captured by value');
     }
@@ -434,7 +466,128 @@ export function createHoles(ctx) {
   function prepare() {
     if (prepared) return;
     prepared = true;
+    seedLent();
+    for (;;) {
+      prepareOnce();
+      // A parameter given holes that its function changes is lent by its callers: a new pass
+      // makes the arrays they pass hold holes too.
+      const more = [...changedGiven].filter(parameter => !lent.has(parameter));
+      // A function returning a parameter given holes returns them too.
+      const returns = [...returnedParams].map(parameter => parameter.parent).filter(fn => !returning.has(fn));
+      if (!more.length && !returns.length) break;
+      more.forEach(parameter => lent.add(parameter));
+      returns.forEach(fn => returning.add(fn));
+      spreadLent();
+      for (const cache of [decided, parameters, given, givenBoth, results, changedGiven, returnedParams]) cache.clear();
+    }
+    checkLentArguments();
+    checkReturnedArguments();
+    for (const file of ctx.sourceFiles()) {
+      // (Packages compiled from JavaScript keep their own forms.)
+      if (file.isDeclarationFile || /[\\/]node_modules[\\/]/u.test(file.fileName)) continue;
+      (function scan(node) {
+        const target = pastEnd(node);
+        if (target) checkPastEnd(target, node);
+        ts.forEachChild(node, scan);
+      })(file);
+    }
+  }
+
+  // Parameters whose function may leave holes in the array the caller lends (it deletes an
+  // element, sets the length or writes past the end), or changes an array with holes it is
+  // given, and the parameters passed on to them: the caller's array is changed in place, so it
+  // must be one that can hold holes.
+  const lent = new Set();
+  // Parameters given holes that their function changes (found by a pass of `prepareOnce`).
+  const changedGiven = new Set();
+  // Parameters given holes that their function returns, and the functions that return one.
+  const returnedParams = new Set();
+  const returning = new Set();
+  function seedLent() {
+    for (const file of ctx.sourceFiles()) {
+      (function scan(node) {
+        if (ts.isFunctionDeclaration(node) && node.name && node.body && !functionOf(checker.getSymbolAtLocation(node.name)).problem) {
+          for (const parameter of node.parameters) {
+            if (!plainArrayParameter(parameter)) continue;
+            const symbol = checker.getSymbolAtLocation(parameter.name);
+            if (usesOf(symbol, node.body, parameter.name).some(use => makesHoles(use, symbol))) lent.add(parameter);
+          }
+        }
+        ts.forEachChild(node, scan);
+      })(file);
+    }
+    spreadLent();
+  }
+  // A parameter passed on to a lent parameter is lent too.
+  function spreadLent() {
+    for (let size = -1; size !== lent.size;) {
+      size = lent.size;
+      for (const parameter of [...lent]) {
+        for (const call of callsOf(parameter.parent)) {
+          const argument = call.arguments[parameter.parent.parameters.indexOf(parameter)];
+          const target = argument && stripParens(argument);
+          const declaration = target && ts.isIdentifier(target) && checker.getSymbolAtLocation(target)?.valueDeclaration;
+          if (declaration && ts.isParameter(declaration) && plainArrayParameter(declaration) && ts.isFunctionDeclaration(declaration.parent)
+              && !functionOf(checker.getSymbolAtLocation(declaration.parent.name)).problem) lent.add(declaration);
+        }
+      }
+    }
+  }
+  // Every argument of a lent parameter is an array that can hold holes: a local that does, or a
+  // lent parameter passing it on.
+  function checkLentArguments() {
+    for (const parameter of lent) {
+      const index = parameter.parent.parameters.indexOf(parameter);
+      for (const call of callsOf(parameter.parent)) {
+        const argument = call.arguments[index];
+        if (!argument || !holeyValue(argument)) {
+          fail(argument ?? call, `${parameter.parent.name.text} may leave holes in the array it changes (its parameter ${parameter.name.text}), so it needs a const or let local `
+            + 'that can hold them (made by an array literal, new Array(n) or map) or a parameter of a function that may also leave them');
+        }
+      }
+    }
+  }
+  // A function returns a copy of a parameter it is given: each call passes a new array or a
+  // local used no more, so nothing can tell the copy from the array itself.
+  function checkReturnedArguments() {
+    for (const parameter of returnedParams) {
+      const index = parameter.parent.parameters.indexOf(parameter);
+      for (const call of callsOf(parameter.parent)) {
+        const argument = call.arguments[index] && stripParens(ctx.stripAssertions(call.arguments[index]));
+        if (!argument || ts.isArrayLiteralExpression(argument) || ts.isNewExpression(argument) || ts.isCallExpression(argument)) continue;
+        const declaration = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument)?.valueDeclaration;
+        let owner = call.parent;
+        while (owner && !ts.isFunctionLike(owner) && !ts.isSourceFile(owner)) owner = owner.parent;
+        if (declaration && ts.isVariableDeclaration(declaration) && owner && !ts.isSourceFile(owner) && owner.body
+            && usedNoMore(call, symbolOf(argument), owner)) continue;
+        fail(argument, `${parameter.parent.name.text} returns its parameter ${parameter.name.text}, which may hold holes, as a copy: `
+          + 'pass a new array or a local of the calling function used no more after the call (outside loops and nested functions)');
+      }
+    }
+  }
+  const plainArrayParameter = parameter => ts.isIdentifier(parameter.name) && !parameter.dotDotDotToken && !parameter.initializer
+    && !parameter.questionToken && checker.isArrayType(checker.getTypeAtLocation(parameter));
+  // Whether a use of an array leaves holes: `delete a[i]`, a length change, or a write past the end.
+  function makesHoles(use, symbol) {
+    const parent = parentOf(use);
+    const site = outermost(use);
+    if (ts.isElementAccessExpression(parent) && outermost(parent.expression) === site) {
+      const above = outermost(parent).parent;
+      if (ts.isDeleteExpression(above)) return true;
+      return ts.isBinaryExpression(above) && above.left === outermost(parent) && ts.isAssignmentOperator(above.operatorToken.kind)
+        && plusLength(parent.argumentExpression, symbol);
+    }
+    if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
+      const access = outermost(parent);
+      return ts.isBinaryExpression(access.parent) && access.parent.left === access && ts.isAssignmentOperator(access.parent.operatorToken.kind)
+        || isIncrement(access.parent);
+    }
+    return false;
+  }
+
+  function prepareOnce() {
     preparing = true;
+    for (const parameter of lent) given.add(parameter);
     for (const file of ctx.sourceFiles()) {
       (function scan(node) {
         // Generic code is analyzed for each instance, as its types become known.
@@ -455,15 +608,6 @@ export function createHoles(ctx) {
       for (const parameter of [...given]) parameterInfo(parameter);
     }
     preparing = false;
-    for (const file of ctx.sourceFiles()) {
-      // (Packages compiled from JavaScript keep their own forms.)
-      if (file.isDeclarationFile || /[\\/]node_modules[\\/]/u.test(file.fileName)) continue;
-      (function scan(node) {
-        const target = pastEnd(node);
-        if (target) checkPastEnd(target, node);
-        ts.forEachChild(node, scan);
-      })(file);
-    }
   }
 
   // Whether two expressions name the same array: the same local, or the same property of it.
@@ -522,8 +666,10 @@ export function createHoles(ctx) {
     const receiver = stripParens(ctx.stripAssertions(array));
     const declaration = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
     if (declaration && ts.isVariableDeclaration(declaration) && declared(declaration)) return;
+    if (declaration && ts.isParameter(declaration) && lent.has(declaration)) return;
     fail(node, 'a write past the end of an array would leave holes, and this array cannot hold them'
-      + ' (only a const or let local of a function made by an array literal, new Array(n) or map can; see docs/language/arrays.md#holes)');
+      + ' (only a const or let local of a function made by an array literal, new Array(n) or map, or a parameter of a module function'
+      + ' that the program calls directly with such locals, can; see docs/language/arrays.md#holes)');
   }
   let preparing = false;
   function parameterInfo(parameter) {
@@ -533,12 +679,13 @@ export function createHoles(ctx) {
     parameters.set(parameter, undefined);
     const fn = parameter.parent;
     if (!ts.isFunctionDeclaration(fn) || !fn.name || !fn.body || !ts.isIdentifier(parameter.name)) return undefined;
-    const reason = 'a parameter given an array with holes';
+    const reason = lent.has(parameter) ? 'a parameter that may hold holes' : 'a parameter given an array with holes';
     const info = holderInfo(parameter, checker.getTypeAtLocation(parameter), reason, givenBoth.has(parameter));
     const symbol = checker.getSymbolAtLocation(parameter.name);
     info.symbol = symbol;
     parameters.set(parameter, info);
-    checkUses(usesOf(symbol, fn.body, parameter.name), { reason, base: info.base, storesUndefined: () => false, owner: fn, param: true, both: info.undefinedToo });
+    info.mutated = checkUses(usesOf(symbol, fn.body, parameter.name), { reason, base: info.base, storesUndefined: info.undefinedToo ? () => false : mayStoreUndefined,
+      owner: fn, param: parameter, both: info.undefinedToo });
     return info;
   }
 
@@ -553,7 +700,7 @@ export function createHoles(ctx) {
       if (ts.isReturnStatement(node) && node.expression) returns.push(node.expression);
       ts.forEachChild(node, scan);
     })(fn.body ?? fn);
-    if (!returns.some(value => holeyValue(value))) return undefined;
+    if (!returns.some(value => holeyValue(value)) && !returning.has(fn)) return undefined;
     const signature = checker.getSignatureFromDeclaration(fn);
     const info = holderInfo(fn.name ?? fn, signature && checker.getReturnTypeOfSignature(signature), 'a function result',
       returns.some(value => holeyValue(value, true)));
@@ -1049,5 +1196,14 @@ export function createHoles(ctx) {
     return Boolean(decl && ts.isVariableDeclaration(decl) && decided.get(decl)?.reason === LIVE_MAP);
   }
 
-  return { liveMap, declared, declaration, write, update, has, callbackMethod, search, sort, holeyInput, parameterType, parameterHoles, resultType, holeyValue, sortValue, reverse, undefinedToo, baseOf, prepare, flatRead };
+  // Whether an identifier is a parameter holding holes that its function returns (as a copy).
+  function returnedParameter(node) {
+    const declaration = ts.isIdentifier(node) && checker.getSymbolAtLocation(node)?.valueDeclaration;
+    return Boolean(declaration && ts.isParameter(declaration) && parameters.get(declaration) && ts.isReturnStatement(returnOf(outermost(node))));
+  }
+
+  // Whether a parameter's function may change (and leave holes in) the array its caller lends.
+  const lentParameter = parameter => (prepare(), lent.has(parameter));
+
+  return { returnedParameter, lentParameter, liveMap, declared, declaration, write, update, has, callbackMethod, search, sort, holeyInput, parameterType, parameterHoles, resultType, holeyValue, sortValue, reverse, undefinedToo, baseOf, prepare, flatRead };
 }
