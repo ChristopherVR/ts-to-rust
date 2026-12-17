@@ -762,7 +762,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
         // The modules loading at compile time run an earlier text of this module (another rewrite
         // changed it): the generated classes and the objects standing for classes run after it.
         if (!evaluationExtras.has(file)) evaluationExtras.set(file, []);
-        evaluationExtras.get(file).push(...moduleTexts.get(file));
+        evaluationExtras.get(file).push(...moduleTexts.get(file).map(part => part.text));
       }
     }
     const first = rebuild(program, host, edits, evaluationExtras, sources);

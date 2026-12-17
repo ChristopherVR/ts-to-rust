@@ -13,4 +13,10 @@ export function createRequire() {
   };
 }
 
-export default { builtinModules, isBuiltin, createRequire };
+// The source text of a function (`String(f)`) is Node's type stripping, which the browser does
+// not have: such programs are rejected here, where the command line converts them.
+export function stripTypeScriptTypes() {
+  throw new Error('String() of a function needs Node.js\'s module.stripTypeScriptTypes, which the browser playground does not have');
+}
+
+export default { builtinModules, isBuiltin, createRequire, stripTypeScriptTypes };
