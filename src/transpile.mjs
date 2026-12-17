@@ -1474,8 +1474,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const present = property.flags & ts.SymbolFlags.Optional ? definedOf(field) ?? field : field;
         // A narrower declared type (`[tag]: number` under `[k: symbol]: number | string`) is
         // stored as the index value and read back as the member TypeScript proved.
-        if (present !== indexValue && present !== definedOf(indexValue)
-            && !unionAt(definedOf(indexValue) ?? indexValue)?.members.includes(present)) {
+        const members = unionAt(definedOf(indexValue) ?? indexValue)?.members;
+        if (present !== indexValue && present !== definedOf(indexValue) && !members?.includes(present)
+            && !(members && unionAt(present)?.members.every(member => members.includes(member)))) {
           fail(key, 'a declared symbol field must match the value type of its open symbol index');
         }
         continue;

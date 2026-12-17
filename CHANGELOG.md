@@ -9,7 +9,8 @@ release workflow uses it as the GitHub release notes.
   built-in caller without its object throws Node.js's `TypeError` when called. Arrows in `let`
   locals and class fields have their `name` and `length`, and `String(f)` of a declared function
   gives the source text Node.js prints when it runs the TypeScript file. A namespace can share a
-  union with one class or array type (`typeof ns | Box`).
+  union with one class or array type (`typeof ns | Box`). A declared symbol field can be a narrower
+  union than its record's open symbol index.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`
