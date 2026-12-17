@@ -1518,6 +1518,14 @@ impl<'m> Emitter<'m> {
                         "#[allow(clippy::needless_return, clippy::collapsible_if, clippy::diverging_sub_expression)]\n",
                     );
                 }
+                // A `try` whose block assigns a local the statements after it read
+                // (`let parsed; try { parsed = parse(); } catch ...`) is the labelled block a
+                // `match` takes the completion of.
+                if self.output.borrow()[header..].contains("match '__tsr_try_") {
+                    self.output
+                        .borrow_mut()
+                        .insert_str(header + 1, "#[allow(clippy::blocks_in_conditions)]\n");
+                }
                 // Union types with several object or typed array parameters
                 // can be nested inside options and iterator requests.
                 if params.iter().any(|param| param.ty.has_function())

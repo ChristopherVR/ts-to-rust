@@ -191,6 +191,6 @@ test('number formats that cannot be exact fail at conversion', async t => {
     ['spelled-out relative time', "export function f(x: number): string { return new Intl.RelativeTimeFormat('ar').format(x, 'year'); }\n",
       /formats as "\u062e\u0644\u0627\u0644 \u0633\u0646\u0629 \u0648\u0627\u062d\u062f\u0629", which is not one run of digits/u],
     ['as a value', "const f = new Intl.NumberFormat('en');\nexport function g(): Intl.NumberFormat { return f; }\n",
-      /unsupported result type: NumberFormat/u],
+      /unsupported result type: Intl\.NumberFormat: a formatter has no run-time value/u],
   ]);
 });

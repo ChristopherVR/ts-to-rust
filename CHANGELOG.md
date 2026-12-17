@@ -19,6 +19,43 @@ release workflow uses it as the GitHub release notes.
   dispatched over the thrown classes. An unhandled rejection whose reason is not an `Error`
   prints the first line of Node.js's `UnhandledPromiseRejection` error.
 
+- JavaScript packages: a function or constructor that shuffles its arguments in an opening `if`
+  (fflate's `if (typeof opts == 'function') cb = opts, opts = {};` in `Inflate`, `Deflate` and
+  the other streams) types the argument and the parameter after the prologue separately, so
+  `new Inflate(cb)` and `new Inflate()` compile instead of failing with `conflicting types:
+  fn | record`. Calls that pass both a callback and an options object for the same parameter
+  still fail closed, with a diagnostic naming the prologue's test.
+- A type that holds an `Intl` formatter (`Map<string, Intl.DateTimeFormat>` as a formatter cache,
+  `Intl.NumberFormat[]`, a function returning `Intl.DateTimeFormat`) fails at conversion with an
+  error that names the formatter as the value without a run-time representation, instead of
+  listing its `resolvedOptions` method. A `Map` or `Set` with an unsupported value names it.
+- Compiled JavaScript packages: an element read of an array that may be `undefined` at an index
+  that may be `undefined` (xpath's `nodeAt(this.nodes, this.iteratorIndex)`, fields a
+  constructor sets only for some results) reads `undefined` for the missing index, as an array
+  that is always present already did, instead of failing with "no evidence".
+- Compiled JavaScript packages: a class method that only a same-named program function or record
+  field keeps, and that no package or program call reaches (xmldom's
+  `ElementAttributes.getLocalName` in a program with its own `getLocalName`), is left out
+  instead of failing with "cannot infer the type of parameter i: no evidence".
+- With `--compile-package @xmldom/xmldom`, lib.dom's node types (`Element`, `Document`, `Node`,
+  `ParentNode`, `ChildNode`, `NodeListOf`, `Attr`, ...) in the program name the compiled xmldom
+  classes, so code typing xmldom's trees with the DOM's interfaces (parse with `DOMParser`
+  options, read elements, attributes and text, build nodes, serialize) converts and matches
+  Node.js. A read or call through a member lib.dom declares present that xmldom may leave
+  `null` is asserted (JavaScript throws there); other differences, other values cast to these
+  types and DOM types without xmldom compiled fail at conversion. An optional chain to a
+  `T | null | undefined` result keeps `null` apart from the chain's `undefined`, `x ?? y` of
+  such a call evaluates it once, a class value cast through `unknown` back to its own type is
+  the value itself, and a function whose `try` assigns a local read after it builds
+  clippy-clean.
+- `new Uint8Array(dt.buffer, dt.byteOffset)` (and `new Uint8Array(dt.buffer)`) gives back the
+  whole buffer behind a window a function returned (`return buf.subarray(0, end)`), sharing its
+  bytes as in JavaScript. The compiler must prove that the buffer starts at its first byte. That
+  proof follows locals, parameters and class fields back to where the bytes were made. fflate's
+  streaming `Inflate` uses this. A read-only `subarray` of shared bytes that only a later `set`
+  consumes, with nothing in between that can write bytes, is copied exactly (fflate's rolling
+  window). Windows that may start inside their buffer, other offsets, and windows written or read
+  after their buffer is taken fail at conversion with the rule they break.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

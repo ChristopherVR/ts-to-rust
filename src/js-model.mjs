@@ -1396,6 +1396,121 @@ export function hoistedVarSymbols(checker, fn) {
   return hoisted;
 }
 
+// Parameters an argument-shuffling prologue retypes (fflate's overloaded constructors):
+//   function Inflate(opts, cb) { if (typeof opts == 'function') cb = opts, opts = {}; ... }
+// The opening `if` (no `else`) tests `typeof p` against a string and only assigns parameters,
+// writing `p` once and reading it no more after that write. The parameter is then two
+// bindings: the argument (read by the test and the assignments before the write) and, from
+// the write on, a local that the rest of the function uses (the argument when the test fails,
+// the written value when it passes). Each is typed on its own (see shuffledBinding).
+// Not when the function reads `arguments` (a sloppy-mode function's `arguments` aliases its
+// parameters), when anything before the `if` mentions `p`, or when a closure in the `if` does.
+// Map of parameter -> { statement, writes: the identifiers the prologue writes `p` through }.
+const shuffleCache = new WeakMap();
+export function shuffledParameters(checker, fn) {
+  if (shuffleCache.has(fn)) return shuffleCache.get(fn);
+  const found = new Map();
+  shuffleCache.set(fn, found);
+  if (!fn?.body || !ts.isBlock(fn.body) || !fn.parameters.length
+      || fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken)) return found;
+  let readsArguments = false;
+  (function visit(node) {
+    if (ts.isIdentifier(node) && node.text === 'arguments') readsArguments = true;
+    else if (node === fn || ts.isArrowFunction(node) || !isFunctionLike(node)) ts.forEachChild(node, visit);
+  })(fn);
+  if (readsArguments) return found;
+  const parameterOf = node => {
+    node = strip(node);
+    if (!ts.isIdentifier(node)) return undefined;
+    const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+      ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+    const declaration = symbol?.valueDeclaration;
+    return declaration && ts.isParameter(declaration) && declaration.parent === fn ? declaration : undefined;
+  };
+  const mentions = (node, parameter) => {
+    let hit = false;
+    (function visit(child) {
+      if (hit) return;
+      if (ts.isIdentifier(child) && parameterOf(child) === parameter && !(ts.isPropertyAccessExpression(child.parent) && child.parent.name === child)) hit = true;
+      else ts.forEachChild(child, visit);
+    })(node);
+    return hit;
+  };
+  const closureMentions = (node, parameter) => {
+    let hit = false;
+    (function visit(child) {
+      if (hit) return;
+      if (isFunctionLike(child) || ts.isClassLike(child)) hit = mentions(child, parameter);
+      else ts.forEachChild(child, visit);
+    })(node);
+    return hit;
+  };
+  const statements = fn.body.statements;
+  for (const parameter of fn.parameters) {
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    if (!symbol || symbol.declarations?.length !== 1) continue;
+    const index = statements.findIndex(statement => mentions(statement, parameter));
+    const statement = statements[index];
+    if (!statement || !ts.isIfStatement(statement) || statement.elseStatement) continue;
+    const test = strip(statement.expression);
+    if (!ts.isBinaryExpression(test) || ![K.EqualsEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsToken,
+      K.ExclamationEqualsEqualsToken].includes(test.operatorToken.kind)) continue;
+    const [typeTest, word] = ts.isTypeOfExpression(strip(test.left)) ? [strip(test.left), strip(test.right)] : [strip(test.right), strip(test.left)];
+    if (!ts.isTypeOfExpression(typeTest) || !ts.isStringLiteralLike(word) || parameterOf(typeTest.expression) !== parameter) continue;
+    const branch = statement.thenStatement;
+    const list = ts.isBlock(branch) ? branch.statements : [branch];
+    if (!list.length || !list.every(ts.isExpressionStatement)) continue;
+    const assignments = [];
+    const flatten = node => {
+      node = strip(node);
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.CommaToken) {
+        flatten(node.left);
+        flatten(node.right);
+      } else assignments.push(node);
+    };
+    for (const item of list) flatten(item.expression);
+    let written;
+    let valid = true;
+    for (const assignment of assignments) {
+      if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== K.EqualsToken
+          || !ts.isIdentifier(strip(assignment.left)) || !parameterOf(assignment.left)) { valid = false; break; }
+      // Only reads of the argument before its one write; no other write of it, and no closure over it.
+      if (written || closureMentions(assignment.right, parameter)) { valid = false; break; }
+      const writesParameter = node => ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+          && parameterOf(node.left) === parameter
+        || (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && parameterOf(node.operand) === parameter
+        || ts.forEachChild(node, writesParameter);
+      if (writesParameter(assignment.right)) { valid = false; break; }
+      if (parameterOf(assignment.left) === parameter) written = strip(assignment.left);
+    }
+    if (!valid || !written || closureMentions(test, parameter)) continue;
+    // Nothing after the write in the branch mentions the parameter.
+    const after = assignments.slice(assignments.findIndex(a => strip(a.left) === written) + 1);
+    if (after.some(assignment => mentions(assignment, parameter))) continue;
+    found.set(parameter, { statement, writes: new Set([written]) });
+  }
+  return found;
+}
+
+// The prologue statement (see shuffledParameters) standing for the local binding a use of the
+// parameter `symbol` reads or writes, when the use is that binding's. Undefined otherwise (the
+// argument itself).
+export function shuffledBinding(checker, symbol, use) {
+  const parameter = symbol?.valueDeclaration;
+  if (!parameter || !ts.isParameter(parameter) || !use || use === parameter) return undefined;
+  const entry = shuffledParameters(checker, parameter.parent).get(parameter);
+  if (!entry || use.getSourceFile() !== parameter.getSourceFile()) return undefined;
+  return use.pos >= entry.statement.end || entry.writes.has(use) ? entry.statement : undefined;
+}
+
+// The shuffled parameter whose prologue is `statement`, with its entry, or undefined.
+export function shuffledPrologue(checker, statement) {
+  const fn = ts.isIfStatement(statement) && ts.isBlock(statement.parent) && statement.parent.parent;
+  if (!fn || !isFunctionLike(fn) || fn.body !== statement.parent) return undefined;
+  for (const [parameter, entry] of shuffledParameters(checker, fn)) if (entry.statement === statement) return { parameter, ...entry };
+  return undefined;
+}
+
 // The declaration of a `var` declared more than once in separate blocks of a function, when
 // it stays block-scoped (see hoistedVarSymbols): each declaration is then its own binding, and
 // a use belongs to the nearest declaration before it whose block contains it. Undefined

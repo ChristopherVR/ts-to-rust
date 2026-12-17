@@ -2021,7 +2021,7 @@ fn dom_implementation_create_document(this: &DOMImplementation, namespace_uri: &
     { let __tsr_value = ::core::option::Option::Some(this.clone()); doc.with_mut(|o| *o.mut_implementation() = __tsr_value); }
     { let __tsr_value = ::core::option::Option::Some(node_list_new()); doc.with_mut(|o| *o.mut_child_nodes() = __tsr_value); }
     { let __tsr_value = if !::core::matches!(doctype, ::core::option::Option::Some(::core::option::Option::Some(_))) { ::core::option::Option::None } else { ::core::option::Option::Some(doctype.clone().expect("value is not undefined").expect("value is not undefined")) }; doc.with_mut(|o| *o.mut_doctype() = __tsr_value); }
-    if ((doctype.as_ref()).map(|__tsr_chain3| __tsr_chain3.is_some())).unwrap_or(false) {
+    if ((doctype.as_ref()).map(|__tsr_chain4| __tsr_chain4.is_some())).unwrap_or(false) {
         node_append_child(&doc, doctype.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined"))?;
     }
     if qualified_name.as_deref().is_some_and(|text| !text.is_empty()) {
@@ -2386,7 +2386,7 @@ fn __tsr_m2_u_on_add_attribute(doc: &Node, el: &Node, new_attr: &Node) {
     });
     let ns: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = new_attr.with(|o| o.ref_namespace_uri().clone());
     if ns.as_deref() == ::core::option::Option::Some(__TSR_M3_NAMESPACE.xmlns.as_slice()) {
-        { let __tsr_object = el.with(|o| o.ref_ns_map().clone()).expect("value is not undefined"); let __tsr_arg0 = { let __tsr_byte_optional = (if (new_attr.with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain4| __tsr_chain4.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { new_attr.with(|o| o.ref_local_name().clone()) } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![])) }).map(|__tsr_chain5| { let __tsr_byte_optional = __tsr_chain5; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }; let __tsr_arg1 = new_attr.with(|o| o.ref_value().clone()); __tsr_object.with_mut(|o| o.mut_items().set(__tsr_arg0, __tsr_arg1)) };
+        { let __tsr_object = el.with(|o| o.ref_ns_map().clone()).expect("value is not undefined"); let __tsr_arg0 = { let __tsr_byte_optional = (if (new_attr.with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain5| __tsr_chain5.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { new_attr.with(|o| o.ref_local_name().clone()) } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![])) }).map(|__tsr_chain6| { let __tsr_byte_optional = __tsr_chain6; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }; let __tsr_arg1 = new_attr.with(|o| o.ref_value().clone()); __tsr_object.with_mut(|o| o.mut_items().set(__tsr_arg0, __tsr_arg1)) };
     }
 }
 
@@ -2397,7 +2397,7 @@ fn __tsr_m2_u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _remov
     });
     let ns: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = new_attr.with(|o| o.ref_namespace_uri().clone());
     if ns.as_deref() == ::core::option::Option::Some(__TSR_M3_NAMESPACE.xmlns.as_slice()) {
-        { let __tsr_object = el.with(|o| o.ref_ns_map().clone()).expect("value is not undefined"); let __tsr_arg0 = { let __tsr_byte_optional = (if (new_attr.with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain6| __tsr_chain6.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { new_attr.with(|o| o.ref_local_name().clone()) } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![])) }).map(|__tsr_chain7| { let __tsr_byte_optional = __tsr_chain7; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }; __tsr_object.with_mut(|o| o.mut_items().remove(__tsr_arg0.as_slice())) };
+        { let __tsr_object = el.with(|o| o.ref_ns_map().clone()).expect("value is not undefined"); let __tsr_arg0 = { let __tsr_byte_optional = (if (new_attr.with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain7| __tsr_chain7.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { new_attr.with(|o| o.ref_local_name().clone()) } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![])) }).map(|__tsr_chain8| { let __tsr_byte_optional = __tsr_chain8; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }; __tsr_object.with_mut(|o| o.mut_items().remove(__tsr_arg0.as_slice())) };
     }
 }
 
@@ -2463,7 +2463,7 @@ fn __tsr_m2_is_doc_type_node(node: &Node) -> bool {
 
 #[allow(clippy::unnecessary_unwrap)]
 fn __tsr_m2_is_doc_type_node_2(node: ::core::option::Option<::core::option::Option<Node>>) -> ::core::option::Option<::core::option::Option<bool>> {
-    if ((node.as_ref()).map(|__tsr_chain8| __tsr_chain8.is_some())).unwrap_or(false) { ::core::option::Option::Some(::core::option::Option::Some((node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| *o.ref_node_type()) == ::core::option::Option::Some(NODE_DOCUMENT_TYPE_NODE)) && node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| ::core::matches!(o, NodeTsrObject::DocumentType { .. })))) } else { if ::core::matches!(node, ::core::option::Option::Some(::core::option::Option::None)) { ::core::option::Option::Some(::core::option::Option::None) } else { ::core::option::Option::None } }
+    if ((node.as_ref()).map(|__tsr_chain9| __tsr_chain9.is_some())).unwrap_or(false) { ::core::option::Option::Some(::core::option::Option::Some((node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| *o.ref_node_type()) == ::core::option::Option::Some(NODE_DOCUMENT_TYPE_NODE)) && node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| ::core::matches!(o, NodeTsrObject::DocumentType { .. })))) } else { if ::core::matches!(node, ::core::option::Option::Some(::core::option::Option::None)) { ::core::option::Option::Some(::core::option::Option::None) } else { ::core::option::Option::None } }
 }
 
 fn __tsr_m2_is_element_node(node: &Node) -> bool {
@@ -2477,11 +2477,11 @@ fn __tsr_m2_is_text_node(node: &Node) -> bool {
 #[allow(clippy::unnecessary_unwrap)]
 fn __tsr_m2_is_element_insertion_possible(doc: &Node, child: ::core::option::Option<::core::option::Option<Node>>) -> bool {
     let parent_child_nodes: NodeList = if (doc.with(|o| o.ref_child_nodes().clone())).is_some() { doc.with(|o| o.ref_child_nodes().clone()).expect("value is not undefined") } else { node_list_new() };
-    if (__tsr_m3_find(&parent_child_nodes, &mut __tsr_m2_is_element_node, ())).is_some() || ((__tsr_m2_is_doc_type_node_2(child.clone())).map(|__tsr_chain9| (__tsr_chain9) == ::core::option::Option::Some(true))).unwrap_or(false) {
+    if (__tsr_m3_find(&parent_child_nodes, &mut __tsr_m2_is_element_node, ())).is_some() || ((__tsr_m2_is_doc_type_node_2(child.clone())).map(|__tsr_chain10| (__tsr_chain10) == ::core::option::Option::Some(true))).unwrap_or(false) {
         return false;
     }
     let doc_type_node: ::core::option::Option<Node> = __tsr_m3_find(&parent_child_nodes, &mut __tsr_m2_is_doc_type_node, ());
-    !((((child.as_ref()).map(|__tsr_chain12| __tsr_chain12.is_some())).unwrap_or(false) && doc_type_node.is_some()) && (node_list_index_of(&parent_child_nodes, ::core::option::Option::Some(doc_type_node.clone().expect("value is not undefined"))) > node_list_index_of(&parent_child_nodes, ::core::option::Option::Some(child.clone().expect("value is not undefined").expect("value is not undefined")))))
+    !((((child.as_ref()).map(|__tsr_chain13| __tsr_chain13.is_some())).unwrap_or(false) && doc_type_node.is_some()) && (node_list_index_of(&parent_child_nodes, ::core::option::Option::Some(doc_type_node.clone().expect("value is not undefined"))) > node_list_index_of(&parent_child_nodes, ::core::option::Option::Some(child.clone().expect("value is not undefined").expect("value is not undefined")))))
 }
 
 #[allow(clippy::unnecessary_unwrap)]
@@ -2492,7 +2492,7 @@ fn __tsr_m2_assert_pre_insertion_validity1to5(parent: &Node, node: &Node, child:
     if child.is_some() && !::core::cmp::PartialEq::eq(&child.as_ref().expect("value is not undefined").with(|o| o.ref_parent_node().clone()).as_ref(), &::core::option::Option::Some(parent.clone()).as_ref()) {
         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NOT_FOUND_ERR)), &(::core::option::Option::Some(::std::vec![99, 104, 105, 108, 100, 32, 110, 111, 116, 32, 105, 110, 32, 112, 97, 114, 101, 110, 116]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
     }
-    if (!__tsr_m2_has_insertable_node_type(node)) || (((__tsr_m2_is_doc_type_node_2(::core::option::Option::Some(::core::option::Option::Some(node.clone())))).map(|__tsr_chain14| (__tsr_chain14) == ::core::option::Option::Some(true))).unwrap_or(false) && ((parent.with(|o| *o.ref_node_type()).expect("value is not undefined") != NODE_DOCUMENT_NODE) || (!parent.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. }))))) {
+    if (!__tsr_m2_has_insertable_node_type(node)) || (((__tsr_m2_is_doc_type_node_2(::core::option::Option::Some(::core::option::Option::Some(node.clone())))).map(|__tsr_chain15| (__tsr_chain15) == ::core::option::Option::Some(true))).unwrap_or(false) && ((parent.with(|o| *o.ref_node_type()).expect("value is not undefined") != NODE_DOCUMENT_NODE) || (!parent.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. }))))) {
         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![85, 110, 101, 120, 112, 101, 99, 116, 101, 100, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32], ({ let __tsr_byte_optional = (node.with(|o| *o.ref_node_type())).map(self::__tsr_int_ops::number_text); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [32, 102, 111, 114, 32, 112, 97, 114, 101, 110, 116, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32].as_slice()), (self::__tsr_int_ops::number_text(parent.with(|o| *o.ref_node_type()).expect("value is not undefined"))).as_slice())))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
     }
     ::core::result::Result::Ok(())
@@ -2514,15 +2514,15 @@ fn __tsr_m2_assert_pre_insertion_validity_in_document(parent: &Node, node: &Node
     if (__tsr_m2_is_element_node(node)) && (!__tsr_m2_is_element_insertion_possible(parent, child.clone())) {
         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![79, 110, 108, 121, 32, 111, 110, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 99, 97, 110, 32, 98, 101, 32, 97, 100, 100, 101, 100, 32, 97, 110, 100, 32, 111, 110, 108, 121, 32, 97, 102, 116, 101, 114, 32, 100, 111, 99, 116, 121, 112, 101]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
     }
-    if ((__tsr_m2_is_doc_type_node_2(::core::option::Option::Some(::core::option::Option::Some(node.clone())))).map(|__tsr_chain16| (__tsr_chain16) == ::core::option::Option::Some(true))).unwrap_or(false) {
+    if ((__tsr_m2_is_doc_type_node_2(::core::option::Option::Some(::core::option::Option::Some(node.clone())))).map(|__tsr_chain17| (__tsr_chain17) == ::core::option::Option::Some(true))).unwrap_or(false) {
         if (__tsr_m3_find(&parent_child_nodes, &mut __tsr_m2_is_doc_type_node, ())).is_some() {
             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![79, 110, 108, 121, 32, 111, 110, 101, 32, 100, 111, 99, 116, 121, 112, 101, 32, 105, 115, 32, 97, 108, 108, 111, 119, 101, 100]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
         }
         let parent_element_child: ::core::option::Option<Node> = __tsr_m3_find(&parent_child_nodes, &mut __tsr_m2_is_element_node, ());
-        if ((child.as_ref()).map(|__tsr_chain17| __tsr_chain17.is_some())).unwrap_or(false) && (node_list_index_of(&parent_child_nodes, parent_element_child.clone()) < node_list_index_of(&parent_child_nodes, ::core::option::Option::Some(child.clone().expect("value is not undefined").expect("value is not undefined")))) {
+        if ((child.as_ref()).map(|__tsr_chain18| __tsr_chain18.is_some())).unwrap_or(false) && (node_list_index_of(&parent_child_nodes, parent_element_child.clone()) < node_list_index_of(&parent_child_nodes, ::core::option::Option::Some(child.clone().expect("value is not undefined").expect("value is not undefined")))) {
             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![68, 111, 99, 116, 121, 112, 101, 32, 99, 97, 110, 32, 111, 110, 108, 121, 32, 98, 101, 32, 105, 110, 115, 101, 114, 116, 101, 100, 32, 98, 101, 102, 111, 114, 101, 32, 97, 110, 32, 101, 108, 101, 109, 101, 110, 116]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
         }
-        if (!((child.as_ref()).map(|__tsr_chain18| __tsr_chain18.is_some())).unwrap_or(false)) && parent_element_child.is_some() {
+        if (!((child.as_ref()).map(|__tsr_chain19| __tsr_chain19.is_some())).unwrap_or(false)) && parent_element_child.is_some() {
             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![68, 111, 99, 116, 121, 112, 101, 32, 99, 97, 110, 32, 110, 111, 116, 32, 98, 101, 32, 97, 112, 112, 101, 110, 100, 101, 100, 32, 115, 105, 110, 99, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 105, 115, 32, 112, 114, 101, 115, 101, 110, 116]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
         }
     }
@@ -2696,7 +2696,7 @@ fn element_set_attribute(this: &Node, __tsr_in_name: ::std::vec::Vec<::core::pri
         name = self::__tsr_text_ops::change_case(name.as_slice(), false);
     }
     let mut attr: ::core::option::Option<::core::option::Option<Node>> = element_get_attribute_node(this, name.clone());
-    if ((attr.as_ref()).map(|__tsr_chain19| __tsr_chain19.is_some())).unwrap_or(false) {
+    if ((attr.as_ref()).map(|__tsr_chain20| __tsr_chain20.is_some())).unwrap_or(false) {
         let __tsr_assigned_4: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_text_ops::concat(::std::vec![], value.as_slice());
         node_set_node_value_dyn(attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined"), &(::core::option::Option::Some(__tsr_assigned_4.clone())));
         { let __tsr_value = ::core::option::Option::Some(::core::option::Option::Some(__tsr_assigned_4.clone())); attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with_mut(|o| *o.mut_value() = __tsr_value); }
@@ -2899,7 +2899,7 @@ fn character_data_get_data(this: &Node) -> ::std::vec::Vec<::core::primitive::u1
 #[allow(clippy::unnecessary_unwrap)]
 fn character_data_set_data(this: &Node, v: &::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>) {
     this.with_mut(|o| *o.mut_data() = v.clone());
-    { let __tsr_value = ::core::option::Option::Some(if ((v.as_ref()).map(|__tsr_chain20| __tsr_chain20.is_some())).unwrap_or(false) { v.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").as_slice().len() as f64 } else { 0_f64 }); this.with_mut(|o| *o.mut_length() = __tsr_value); }
+    { let __tsr_value = ::core::option::Option::Some(if ((v.as_ref()).map(|__tsr_chain21| __tsr_chain21.is_some())).unwrap_or(false) { v.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").as_slice().len() as f64 } else { 0_f64 }); this.with_mut(|o| *o.mut_length() = __tsr_value); }
 }
 
 #[allow(clippy::unnecessary_unwrap)]
@@ -3487,13 +3487,13 @@ fn __tsr_m2_node_serialize_to_string(__this: &Node, options: ::core::option::Opt
         opts = ::core::option::Option::Some(Record5 { require_well_formed: false, split_cdata_sections: true, node_filter: () });
     }
     let buf: SharedArray1 = shared_array1_new(::std::vec::Vec::<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>::new().as_slice());
-    let ref_node: Node = if __this.with(|o| *o.ref_node_type()) == ::core::option::Option::Some(9_f64) { if (__this.with(|o| (o.ref_document_element().as_ref()).map(|__tsr_chain21| __tsr_chain21.is_some()))).unwrap_or(false) { __this.with(|o| o.ref_document_element().clone()).expect("value is not undefined").expect("value is not undefined") } else { __this.clone() } } else { __this.clone() };
+    let ref_node: Node = if __this.with(|o| *o.ref_node_type()) == ::core::option::Option::Some(9_f64) { if (__this.with(|o| (o.ref_document_element().as_ref()).map(|__tsr_chain22| __tsr_chain22.is_some()))).unwrap_or(false) { __this.with(|o| o.ref_document_element().clone()).expect("value is not undefined").expect("value is not undefined") } else { __this.clone() } } else { __this.clone() };
     prefix = ref_node.with(|o| o.ref_prefix().clone());
     let uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ref_node.with(|o| o.ref_namespace_uri().clone());
     if uri.as_deref().is_some_and(|text| !text.is_empty()) && !::core::matches!(prefix, ::core::option::Option::Some(::core::option::Option::Some(_))) {
         prefix = ::core::option::Option::Some(node_lookup_prefix(&ref_node, &(::core::option::Option::Some(uri.clone().expect("value is not undefined")))));
         if prefix.as_ref().expect("value is not undefined").is_none() {
-            visible_namespaces = ::core::option::Option::Some(shared_array3_new(::std::vec![{ let __tsr_property22 = ::core::option::Option::Some(::core::option::Option::Some(uri.clone().expect("value is not undefined"))); Record { prefix: ::core::option::Option::Some(::core::option::Option::None), namespace: __tsr_property22 } }].as_slice()));
+            visible_namespaces = ::core::option::Option::Some(shared_array3_new(::std::vec![{ let __tsr_property23 = ::core::option::Option::Some(::core::option::Option::Some(uri.clone().expect("value is not undefined"))); Record { prefix: ::core::option::Option::Some(::core::option::Option::None), namespace: __tsr_property23 } }].as_slice()));
         }
     }
     __tsr_m2_serialize_to_string(::core::option::Option::Some(__this.clone()), &buf, visible_namespaces.clone().map(::core::option::Option::Some), ::core::option::Option::Some(opts.clone().expect("value is not undefined")))?;
@@ -3502,7 +3502,7 @@ fn __tsr_m2_node_serialize_to_string(__this: &Node, options: ::core::option::Opt
 
 #[allow(clippy::unnecessary_unwrap)]
 fn __tsr_m2_need_namespace_define(node: ::core::option::Option<::core::option::Option<Node>>, _is_html: bool, visible_namespaces: &SharedArray3) -> bool {
-    let prefix: ::std::vec::Vec<::core::primitive::u16> = if (node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain23| __tsr_chain23.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_prefix().clone()).expect("value is not undefined").expect("value is not undefined") } else { ::std::vec![] };
+    let prefix: ::std::vec::Vec<::core::primitive::u16> = if (node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain24| __tsr_chain24.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_prefix().clone()).expect("value is not undefined").expect("value is not undefined") } else { ::std::vec![] };
     let uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_namespace_uri().clone());
     if !uri.as_deref().is_some_and(|text| !text.is_empty()) {
         return false;
@@ -3534,7 +3534,7 @@ fn __tsr_m2_add_serialized_attribute(buf: &SharedArray1, qualified_name: &::core
 #[allow(clippy::unnecessary_unwrap)]
 fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &SharedArray1, __tsr_in_visible_namespaces: ::core::option::Option<::core::option::Option<SharedArray3>>, opts: ::core::option::Option<Record5>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     let mut visible_namespaces: ::core::option::Option<::core::option::Option<SharedArray3>> = __tsr_in_visible_namespaces;
-    if !((visible_namespaces.as_ref()).map(|__tsr_chain24| __tsr_chain24.is_some())).unwrap_or(false) {
+    if !((visible_namespaces.as_ref()).map(|__tsr_chain25| __tsr_chain25.is_some())).unwrap_or(false) {
         visible_namespaces = ::core::option::Option::Some(::core::option::Option::Some(shared_array3_new(::std::vec::Vec::<Record>::new().as_slice())));
     }
     let _: () = opts.as_ref().expect("value is not undefined").node_filter;
@@ -3544,13 +3544,13 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
     let is_html: bool = (doc.as_ref().expect("value is not undefined").with(|o| o.ref_field_type().clone()).expect("value is not undefined")).as_slice() == [104, 116, 109, 108].as_slice();
     __tsr_m2_walk_dom(node.as_ref().expect("value is not undefined"), &Record4 { ns: ::core::option::Option::Some(::core::option::Option::Some(visible_namespaces.clone().expect("value is not undefined").expect("value is not undefined"))), tag: ::core::option::Option::None }, &mut |n: &Node, ctx: ::core::option::Option<Record4>| -> ::core::result::Result<::core::option::Option<Record4>, self::__tsr_error::Error> {
     let namespaces: ::core::option::Option<::core::option::Option<SharedArray3>> = ctx.as_ref().expect("value is not undefined").ns.clone();
-    let __tsr_switch25: ::core::option::Option<f64> = n.with(|o| *o.ref_node_type());
-    if __tsr_switch25 == ::core::option::Option::Some(1_f64) {
+    let __tsr_switch26: ::core::option::Option<f64> = n.with(|o| *o.ref_node_type());
+    if __tsr_switch26 == ::core::option::Option::Some(1_f64) {
         let attrs: ::core::option::Option<::core::option::Option<NamedNodeMap>> = n.with(|o| o.ref_attributes().clone());
         let len: f64 = attrs.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| *o.ref_length());
         let node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = n.with(|o| o.ref_tag_name().clone());
         let mut prefixed_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = node_name.clone();
-        if ((!is_html) && (!(n.with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain30| __tsr_chain30.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false))) && n.with(|o| (*o.ref_namespace_uri()).as_deref().is_some_and(|text| !text.is_empty())) {
+        if ((!is_html) && (!(n.with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain31| __tsr_chain31.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false))) && n.with(|o| (*o.ref_namespace_uri()).as_deref().is_some_and(|text| !text.is_empty())) {
             #[allow(unused_assignments)] let mut default_ns: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>> = ::core::option::Option::None;
             {
                 let mut ai: f64 = 0_f64;
@@ -3562,7 +3562,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                     ai += 1_f64;
                 }
             }
-            if !((default_ns.as_ref()).map(|__tsr_chain31| __tsr_chain31.as_deref().is_some_and(|text| !text.is_empty()))).unwrap_or(false) {
+            if !((default_ns.as_ref()).map(|__tsr_chain32| __tsr_chain32.as_deref().is_some_and(|text| !text.is_empty()))).unwrap_or(false) {
                 {
                     let mut nsi: i64 = namespaces.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_items().len() as i64) - 1_i64;
                     while nsi >= 0_i64 {
@@ -3581,8 +3581,8 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                     while nsi >= 0_i64 {
                         let ns_entry: ::core::option::Option<Record> = { let __tsr_index = nsi as f64; namespaces.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| self::__tsr_array_ops::at(o.ref_items().as_slice(), __tsr_index)) };
                         if n.with(|o| ns_entry.as_ref().expect("value is not undefined").namespace.as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some(::core::option::Option::Some((*o.ref_namespace_uri()).as_ref().expect("value is not undefined").as_slice()))) {
-                            if ((ns_entry.as_ref().expect("value is not undefined").prefix.as_ref()).map(|__tsr_chain32| __tsr_chain32.as_deref().is_some_and(|text| !text.is_empty()))).unwrap_or(false) {
-                                prefixed_node_name = ::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat({ let __tsr_byte_optional = (ns_entry.as_ref().expect("value is not undefined").prefix.as_ref()).map(|__tsr_chain33| { let __tsr_byte_optional = __tsr_chain33.clone(); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }, [58].as_slice()), node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())));
+                            if ((ns_entry.as_ref().expect("value is not undefined").prefix.as_ref()).map(|__tsr_chain33| __tsr_chain33.as_deref().is_some_and(|text| !text.is_empty()))).unwrap_or(false) {
+                                prefixed_node_name = ::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat({ let __tsr_byte_optional = (ns_entry.as_ref().expect("value is not undefined").prefix.as_ref()).map(|__tsr_chain34| { let __tsr_byte_optional = __tsr_chain34.clone(); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }, [58].as_slice()), node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())));
                             }
                             break;
                         }
@@ -3615,20 +3615,20 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             while i < len {
                 let attr: ::core::option::Option<::core::option::Option<Node>> = named_node_map_item(attrs.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined"), i);
                 if __tsr_m2_need_namespace_define(attr.clone(), is_html, &child_namespaces) {
-                    let attr_prefix: ::std::vec::Vec<::core::primitive::u16> = if (attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain34| __tsr_chain34.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_prefix().clone()).expect("value is not undefined").expect("value is not undefined") } else { ::std::vec![] };
+                    let attr_prefix: ::std::vec::Vec<::core::primitive::u16> = if (attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain35| __tsr_chain35.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_prefix().clone()).expect("value is not undefined").expect("value is not undefined") } else { ::std::vec![] };
                     let uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_namespace_uri().clone());
                     __tsr_m2_add_serialized_attribute(buf, &(::core::option::Option::Some(if !attr_prefix.as_slice().is_empty() { self::__tsr_text_ops::concat(::std::vec![120, 109, 108, 110, 115, 58], attr_prefix.as_slice()) } else { ::std::vec![120, 109, 108, 110, 115] })), &(::core::option::Option::Some(uri.clone())), require_well_formed)?;
                     { let __tsr_arg0 = Record { prefix: ::core::option::Option::Some(::core::option::Option::Some(attr_prefix.clone())), namespace: ::core::option::Option::Some(uri.clone()) }; child_namespaces.with_mut(|o| o.mut_items().push(__tsr_arg0)) };
                 }
                 let filtered_attr: ::core::option::Option<::core::option::Option<Node>> = attr.clone();
-                if ((filtered_attr.as_ref()).map(|__tsr_chain35| __tsr_chain35.is_some())).unwrap_or(false) {
+                if ((filtered_attr.as_ref()).map(|__tsr_chain36| __tsr_chain36.is_some())).unwrap_or(false) {
                     __tsr_m2_add_serialized_attribute(buf, &(filtered_attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_name().clone())), &(filtered_attr.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_value().clone())), require_well_formed)?;
                 }
                 i += 1_f64;
             }
         }
         if (node_name.as_deref() == prefixed_node_name.as_deref()) && __tsr_m2_need_namespace_define(::core::option::Option::Some(::core::option::Option::Some(n.clone())), is_html, &child_namespaces) {
-            let node_prefix: ::std::vec::Vec<::core::primitive::u16> = if (n.with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain36| __tsr_chain36.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { n.with(|o| o.ref_prefix().clone()).expect("value is not undefined").expect("value is not undefined") } else { ::std::vec![] };
+            let node_prefix: ::std::vec::Vec<::core::primitive::u16> = if (n.with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain37| __tsr_chain37.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { n.with(|o| o.ref_prefix().clone()).expect("value is not undefined").expect("value is not undefined") } else { ::std::vec![] };
             let uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = n.with(|o| o.ref_namespace_uri().clone());
             __tsr_m2_add_serialized_attribute(buf, &(::core::option::Option::Some(if !node_prefix.as_slice().is_empty() { self::__tsr_text_ops::concat(::std::vec![120, 109, 108, 110, 115, 58], node_prefix.as_slice()) } else { ::std::vec![120, 109, 108, 110, 115] })), &(::core::option::Option::Some(uri.clone())), require_well_formed)?;
             { let __tsr_arg0 = Record { prefix: ::core::option::Option::Some(::core::option::Option::Some(node_prefix.clone())), namespace: ::core::option::Option::Some(uri.clone()) }; child_namespaces.with_mut(|o| o.mut_items().push(__tsr_arg0)) };
@@ -3645,7 +3645,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
         if is_html && __tsr_m3_is_html_raw_text_element(&node_name) {
             let mut child: ::core::option::Option<Node> = n.with(|o| o.ref_first_child().clone());
             while child.is_some() {
-                if ((node_get_data_dyn(child.as_ref().expect("value is not undefined"))).map(|__tsr_chain37| __tsr_chain37.as_deref().is_some_and(|text| !text.is_empty()))).unwrap_or(false) {
+                if ((node_get_data_dyn(child.as_ref().expect("value is not undefined"))).map(|__tsr_chain38| __tsr_chain38.as_deref().is_some_and(|text| !text.is_empty()))).unwrap_or(false) {
                     { let __tsr_arg0 = node_get_data_dyn(child.as_ref().expect("value is not undefined")); buf.with_mut(|o| o.mut_items().push(__tsr_arg0)) };
                 } else {
                     __tsr_m2_serialize_to_string(::core::option::Option::Some(child.clone().expect("value is not undefined")), buf, ::core::option::Option::Some(::core::option::Option::Some(shared_array3_new(self::__tsr_object::operand((0_f64, ::core::primitive::f64::INFINITY,), |(__tsr_start, __tsr_end,)| child_namespaces.with(|o| self::__tsr_array_ops::slice(o.ref_items().as_slice(), __tsr_start, __tsr_end))).as_slice()))), opts.clone())?;
@@ -3657,18 +3657,18 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
         }
         ::core::result::Result::Ok(::core::option::Option::Some(Record4 { ns: ::core::option::Option::Some(::core::option::Option::Some(child_namespaces.clone())), tag: prefixed_node_name.clone() }))
     } else {
-        if (__tsr_switch25 == ::core::option::Option::Some(9_f64)) || (__tsr_switch25 == ::core::option::Option::Some(11_f64)) {
+        if (__tsr_switch26 == ::core::option::Option::Some(9_f64)) || (__tsr_switch26 == ::core::option::Option::Some(11_f64)) {
             if (require_well_formed && ((n.with(|o| *o.ref_node_type()).expect("value is not undefined") == 9_f64) && n.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })))) && n.with(|o| o.ref_document_element().clone()).expect("value is not undefined").is_none() {
                 return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 68, 111, 99, 117, 109, 101, 110, 116, 32, 104, 97, 115, 32, 110, 111, 32, 100, 111, 99, 117, 109, 101, 110, 116, 69, 108, 101, 109, 101, 110, 116])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
             }
             ::core::result::Result::Ok(::core::option::Option::Some(Record4 { ns: namespaces.clone(), tag: ::core::option::Option::None }))
         } else {
-            if __tsr_switch25 == ::core::option::Option::Some(2_f64) {
+            if __tsr_switch26 == ::core::option::Option::Some(2_f64) {
                 __tsr_m2_add_serialized_attribute(buf, &(n.with(|o| o.ref_name().clone())), &(n.with(|o| o.ref_value().clone())), require_well_formed)?;
                 ::core::result::Result::Ok(::core::option::Option::None)
             } else {
-                if __tsr_switch25 == ::core::option::Option::Some(3_f64) {
-                    if require_well_formed && self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain29| { let __tsr_byte_optional = __tsr_chain29; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
+                if __tsr_switch26 == ::core::option::Option::Some(3_f64) {
+                    if require_well_formed && self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain30| { let __tsr_byte_optional = __tsr_chain30; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
                         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 84, 101, 120, 116, 32, 110, 111, 100, 101, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
                     }
                     { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some({ let __tsr_text: ::std::vec::Vec<u16> = (node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice().to_vec(); let mut __tsr_replace = |__tsr_replace_arg0: ::std::vec::Vec<::core::primitive::u16>| -> ::std::vec::Vec<::core::primitive::u16> {
@@ -3676,7 +3676,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
 }; let mut __tsr_output: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity(__tsr_text.len()); let mut __tsr_copied = 0usize; for __tsr_caps in self::__tsr_regex::found(&__TSR_REGEX_8, &__tsr_text) { let __tsr_range = __tsr_caps[0].expect("a match has a range"); let __tsr_piece = __tsr_replace(__tsr_text[__tsr_range.0..__tsr_range.1].to_vec()); if __tsr_range.0 >= __tsr_copied { __tsr_output.extend_from_slice(&__tsr_text[__tsr_copied..__tsr_range.0]); __tsr_output.extend(__tsr_piece); __tsr_copied = __tsr_range.1; } } __tsr_output.extend_from_slice(&__tsr_text[__tsr_copied.min(__tsr_text.len())..]); __tsr_output })); buf.with_mut(|o| o.mut_items().push(__tsr_arg0)) };
                     ::core::result::Result::Ok(::core::option::Option::None)
                 } else {
-                    if __tsr_switch25 == ::core::option::Option::Some(4_f64) {
+                    if __tsr_switch26 == ::core::option::Option::Some(4_f64) {
                         if require_well_formed && (self::__tsr_text_ops::index_of((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), [93, 93, 62].as_slice(), 0.0_f64) != (-1_f64)) {
                             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 67, 68, 65, 84, 65, 83, 101, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 93, 93, 62, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
                         }
@@ -3687,9 +3687,9 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                         }
                         ::core::result::Result::Ok(::core::option::Option::None)
                     } else {
-                        if __tsr_switch25 == ::core::option::Option::Some(8_f64) {
+                        if __tsr_switch26 == ::core::option::Option::Some(8_f64) {
                             if require_well_formed {
-                                if self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain28| { let __tsr_byte_optional = __tsr_chain28; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
+                                if self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain29| { let __tsr_byte_optional = __tsr_chain29; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
                                     return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 99, 111, 109, 109, 101, 110, 116, 32, 110, 111, 100, 101, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
                                 }
                                 if (self::__tsr_text_ops::index_of((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), [45, 45].as_slice(), 0.0_f64) != (-1_f64)) || ((self::__tsr_text_ops::index_at((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), ((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice().len() as f64) - 1_f64)).as_deref() == ::core::option::Option::Some([45].as_slice())) {
@@ -3699,7 +3699,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                             { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 33, 45, 45])); let __tsr_arg1 = node_get_data_dyn(n); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![45, 45, 62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
                             ::core::result::Result::Ok(::core::option::Option::None)
                         } else {
-                            if __tsr_switch25 == ::core::option::Option::Some(10_f64) {
+                            if __tsr_switch26 == ::core::option::Option::Some(10_f64) {
                                 let pubid: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = n.with(|o| o.ref_public_id().clone());
                                 let sysid: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = n.with(|o| o.ref_system_id().clone());
                                 if require_well_formed {
@@ -3733,12 +3733,12 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                                 { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![62])); buf.with_mut(|o| o.mut_items().push(__tsr_arg0)) };
                                 ::core::result::Result::Ok(::core::option::Option::None)
                             } else {
-                                if __tsr_switch25 == ::core::option::Option::Some(7_f64) {
+                                if __tsr_switch26 == ::core::option::Option::Some(7_f64) {
                                     if require_well_formed {
                                         if (!self::__tsr_regex::test(&__TSR_REGEX_3, ({ let __tsr_byte_optional = n.with(|o| o.ref_target().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice())) || ((self::__tsr_text_ops::change_case((n.with(|o| o.ref_target().clone()).expect("value is not undefined")).as_slice(), false)).as_slice() == [120, 109, 108].as_slice()) {
                                             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 112, 114, 111, 99, 101, 115, 115, 105, 110, 103, 32, 105, 110, 115, 116, 114, 117, 99, 116, 105, 111, 110, 32, 116, 97, 114, 103, 101, 116, 32, 34], ({ let __tsr_byte_optional = n.with(|o| o.ref_target().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 78, 67, 78, 97, 109, 101, 32, 111, 114, 32, 105, 115, 32, 114, 101, 115, 101, 114, 118, 101, 100].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
                                         }
-                                        if self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain27| { let __tsr_byte_optional = __tsr_chain27; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
+                                        if self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain28| { let __tsr_byte_optional = __tsr_chain28; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
                                             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 80, 114, 111, 99, 101, 115, 115, 105, 110, 103, 73, 110, 115, 116, 114, 117, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
                                         }
                                         if self::__tsr_text_ops::index_of((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), [63, 62].as_slice(), 0.0_f64) != (-1_f64) {
@@ -3748,7 +3748,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                                     { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 63])); let __tsr_arg1 = n.with(|o| o.ref_target().clone()).map(::core::option::Option::Some); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![32])); let __tsr_arg3 = node_get_data_dyn(n); let __tsr_arg4 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![63, 62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2, __tsr_arg3, __tsr_arg4])) };
                                     ::core::result::Result::Ok(::core::option::Option::None)
                                 } else {
-                                    if __tsr_switch25 == ::core::option::Option::Some(5_f64) {
+                                    if __tsr_switch26 == ::core::option::Option::Some(5_f64) {
                                         if require_well_formed && (!self::__tsr_regex::test(&__TSR_REGEX_2, ({ let __tsr_byte_optional = n.with(|o| o.ref_node_name().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice())) {
                                             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 101, 110, 116, 105, 116, 121, 32, 114, 101, 102, 101, 114, 101, 110, 99, 101, 32, 110, 97, 109, 101, 32, 34], ({ let __tsr_byte_optional = n.with(|o| o.ref_node_name().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
                                         }
@@ -3862,7 +3862,7 @@ fn __tsr_m3_find(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool, _ac:
 
 #[allow(clippy::ptr_arg)]
 fn __tsr_m3_has_own(object: &Record6, key: &::std::vec::Vec<::core::primitive::u16>) -> bool {
-    { let __tsr_own38 = object.clone(); { let __tsr_own38_key = key.clone(); (((((((((((((__tsr_own38_key.as_slice() == [97, 114, 101, 97].as_slice()) || (__tsr_own38_key.as_slice() == [98, 97, 115, 101].as_slice())) || (__tsr_own38_key.as_slice() == [98, 114].as_slice())) || (__tsr_own38_key.as_slice() == [99, 111, 108].as_slice())) || (__tsr_own38_key.as_slice() == [101, 109, 98, 101, 100].as_slice())) || (__tsr_own38_key.as_slice() == [104, 114].as_slice())) || (__tsr_own38_key.as_slice() == [105, 109, 103].as_slice())) || (__tsr_own38_key.as_slice() == [105, 110, 112, 117, 116].as_slice())) || (__tsr_own38_key.as_slice() == [108, 105, 110, 107].as_slice())) || (__tsr_own38_key.as_slice() == [109, 101, 116, 97].as_slice())) || (__tsr_own38_key.as_slice() == [112, 97, 114, 97, 109].as_slice())) || (__tsr_own38_key.as_slice() == [115, 111, 117, 114, 99, 101].as_slice())) || (__tsr_own38_key.as_slice() == [116, 114, 97, 99, 107].as_slice())) || (__tsr_own38_key.as_slice() == [119, 98, 114].as_slice()) } }
+    { let __tsr_own39 = object.clone(); { let __tsr_own39_key = key.clone(); (((((((((((((__tsr_own39_key.as_slice() == [97, 114, 101, 97].as_slice()) || (__tsr_own39_key.as_slice() == [98, 97, 115, 101].as_slice())) || (__tsr_own39_key.as_slice() == [98, 114].as_slice())) || (__tsr_own39_key.as_slice() == [99, 111, 108].as_slice())) || (__tsr_own39_key.as_slice() == [101, 109, 98, 101, 100].as_slice())) || (__tsr_own39_key.as_slice() == [104, 114].as_slice())) || (__tsr_own39_key.as_slice() == [105, 109, 103].as_slice())) || (__tsr_own39_key.as_slice() == [105, 110, 112, 117, 116].as_slice())) || (__tsr_own39_key.as_slice() == [108, 105, 110, 107].as_slice())) || (__tsr_own39_key.as_slice() == [109, 101, 116, 97].as_slice())) || (__tsr_own39_key.as_slice() == [112, 97, 114, 97, 109].as_slice())) || (__tsr_own39_key.as_slice() == [115, 111, 117, 114, 99, 101].as_slice())) || (__tsr_own39_key.as_slice() == [116, 114, 97, 99, 107].as_slice())) || (__tsr_own39_key.as_slice() == [119, 98, 114].as_slice()) } }
 }
 
 #[allow(clippy::ptr_arg)]

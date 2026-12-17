@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
 import { argumentReader } from './arguments.mjs';
 import vm from 'node:vm';
-import { originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
+import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
+import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-types.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
@@ -328,16 +329,23 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   // that import them, as typed modules.
   let baseHost = hostOptions => createCompilerHost(hostOptions);
   let lowered;
+  let dom;
   if (compilePackages.length) {
     try {
       // The TypeScript modules that may import a compiled package: the program's own (before
       // the packages are typed, a package import resolves to its declarations) and those of
       // every package compiled from source.
       const callers = ts.createProgram({ rootNames: hostRoots(input, options), options, host: createCompilerHost(options) });
-      const sources = [...new Set([...callers.getSourceFiles()
-        .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'))
-        .map(file => resolve(file.fileName)), ...packageSourceFiles(packageSources).map(file => resolve(file))])];
-      lowered = lowerPackages(input, project && dirname(project), compilePackages, sources, { builtinPackages, callers });
+      const programFiles = callers.getSourceFiles()
+        .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'));
+      const sources = [...new Set([...programFiles.map(file => resolve(file.fileName)),
+        ...packageSourceFiles(packageSources).map(file => resolve(file))])];
+      // lib.dom's node types name the compiled xmldom classes (see src/dom-types.mjs).
+      dom = compilePackages.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
+      if (dom && !dom.edits.size) dom = undefined;
+      lowered = lowerPackages(input, project && dirname(project), compilePackages, sources, { builtinPackages, callers,
+        programEdits: dom?.edits, programImports: dom && new Map([[XMLDOM, dom.classes]]) });
+      if (dom) dom.callers = callers;
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
@@ -360,8 +368,32 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     && generated.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
   const errorsOf = checked => preEmitDiagnostics(checked)
     .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
-  const diagnostics = errorsOf(program);
-  if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
+  let diagnostics = errorsOf(program);
+  // Receivers lib.dom declares present that xmldom's classes may leave null get a non-null
+  // assertion, until the program checks (each round asserts receivers of the last).
+  for (let round = 0; dom && diagnostics.length && round < 16; round++) {
+    const positions = receiverAssertions(diagnostics, file => {
+      const consumer = lowered.consumers.get(resolve(file.fileName));
+      if (consumer) return consumer;
+      const original = dom.callers.getSourceFile(file.fileName);
+      return original && !original.isDeclarationFile && { source: original, map: [{ at: 0, origin: 0, mapped: true }] };
+    });
+    if (!positions.length) break;
+    for (const { file, position } of positions) {
+      if (!lowered.edits.has(file.source)) lowered.edits.set(file.source, []);
+      lowered.edits.get(file.source).push({ start: position, end: position, text: '!' });
+    }
+    lowered.consumers = consumerFiles(lowered.edits);
+    host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
+    program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
+    source = program.getSourceFile(input);
+    diagnostics = errorsOf(program);
+  }
+  if (diagnostics.length) {
+    const note = diagnostic => dom && diagnostic.file && lowered.consumers.has(resolve(diagnostic.file.fileName))
+      ? ` (lib.dom's node types name the ${XMLDOM} classes compiled from source, whose members the program must use as they are typed)` : '';
+    throw new Error(diagnostics.map(diagnostic => formatDiagnostic(diagnostic) + note(diagnostic)).join('\n'));
+  }
   const linked = linkConstantImports(program, host, fail);
   if (linked.program !== program) {
     ({ program, host } = linked);
@@ -485,6 +517,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Regex constants that need a RegExp object at run time (see regexNeedsValue).
   const regexUses = new Map();
   let identifiersByName;
+  // Prefix windows that keep their buffer (see `windowFunction`).
+  const wholeProofs = new Map();
+  const windowFunctions = new Map();
+  // Window functions by declaration -> their result type (a `[bytes, end]` tuple record).
+  const windowResults = new Map();
+  // Calls whose `[bytes, end]` result a `const` local keeps (see `windowLocal`).
+  const rawWindowCalls = new WeakSet();
+  // Element accesses with a string key, by key (see `keyedProperty`).
+  let keyedAccesses;
   // Maps keyed by symbols or declarations know a package's declarations by their identity in
   // the package, whichever unit's checker produced them.
   const keyed = () => units ? new UnitMap(units.key) : new Map();
@@ -3274,8 +3315,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function unsupportedType(type, depth = 0) {
     const name = typeName(type);
     if (depth > 3) return name;
+    const dom = depth === 0 && domTypeNote(type);
+    if (dom) return name + dom;
     if (namespaceTypeModules(checker, modules, type)?.mixed) return `${name} (a module namespace and other values in one union)`;
     const defined = checker.getNonNullableType(type);
+    // An Intl formatter is resolved at conversion and inlined where it is called, so it has
+    // no run-time value to store, pass or return (docs/language/dates.md#intldatetimeformat).
+    const formatter = intlFormatterType(defined);
+    if (formatter) {
+      return `Intl.${formatter}: a formatter has no run-time value to store, pass or return;`
+        + ' call it where it is made or through a const of literal locales and options';
+    }
     if (checker.isArrayType(defined)) {
       const element = checker.getTypeArguments(defined)[0];
       return element && !ownedType(element) ? `${name} (element ${unsupportedType(element, depth + 1)})` : name;
@@ -3300,6 +3350,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     return name;
+  }
+
+  // Which Intl formatter interface (`Intl.DateTimeFormat` and the others INTL_CONSTRUCTORS
+  // names) a type is, if any.
+  function intlFormatterType(type) {
+    const symbol = type.symbol;
+    if (!symbol || !INTL_CONSTRUCTORS.includes(symbol.name) || !(symbol.flags & ts.SymbolFlags.Interface)) return undefined;
+    const declarations = symbol.declarations ?? [];
+    // The interface merges with the constructor's `var`, both in the default library's `Intl`.
+    const inIntl = declaration => ts.isInterfaceDeclaration(declaration) && ts.isModuleBlock(declaration.parent)
+      && declaration.parent.parent.name.text === 'Intl';
+    return declarations.some(inIntl) && declarations.every(d => isDefaultLibrary(d.getSourceFile()))
+      ? symbol.name : undefined;
   }
 
   // Why a function type has no compiler type: its first parameter or result without one.
@@ -3523,6 +3586,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const rest = Boolean(implementation.parameters.at(-1)?.dotDotDotToken);
     const optional = params.map((type, index) => defaults[index] || rest && index === params.length - 1
       || params.slice(index).every(later => definedOf(later) || nullishOf(later) || later === 'unit'));
+    if (ts.isFunctionDeclaration(implementation) && unshared(result) === 'typed<u8>' && windowFunction(implementation)) {
+      // A function returning prefix windows whose buffer a caller takes: the bytes and the end.
+      // The caller's view of that buffer shares it with the function's other references to it.
+      if (!sharedCollections.has('typed<u8>')) {
+        failShared(implementation.name ?? implementation, 'typed<u8>', 'a returned Uint8Array window whose buffer a caller takes shares that buffer');
+      }
+      result = tupleFromFields([{ name: '_0', type: result }, { name: '_1', type: 'f64' }]);
+      windowResults.set(implementation, result);
+      return { params, defaults, result, optional, rest, window: true };
+    }
     return { params, defaults, result, optional, rest };
   }
 
@@ -4706,7 +4779,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // A dynamic value holds `undefined` itself.
       if (then.type === DYN) return { type: DYN, ir: dynamic.fromOptional({ kind: 'optionalchain', input: base.ir, name, then: then.ir }) };
-      const type = definedOf(then.type) ? then.type : optionalOf(then.type);
+      // A `T | null | undefined` result stays one: the chain's end is its `undefined`.
+      const type = definedOf(then.type) || nullishOf(then.type) ? then.type : optionalOf(then.type);
       if (!type) fail(node, 'unsupported optional chain result');
       return { type, ir: { kind: 'optionalchain', input: base.ir, name, then: then.ir } };
     } finally {
@@ -7000,12 +7074,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (operator === K.QuestionQuestionToken && (left.type === 'unit' || left.type === 'undefined' || definedOf(left.type) === 'unit')
           && isPure(node.left)) return right;
       // `x ?? y` of a pure `T | null | undefined`: `x` when it holds a value, else `y`.
-      if (operator === K.QuestionQuestionToken && nullishOf(left.type) && isPure(node.left)) {
+      // Another `x` (a call) is evaluated once, into a local.
+      if (operator === K.QuestionQuestionToken && nullishOf(left.type)) {
         const type = valueType(checker.getTypeAtLocation(node));
         if (type) {
-          const held = { type: nullishOf(left.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: left.ir } } };
-          return { type, ir: { kind: 'conditional', test: { kind: 'nullish', op: 'isempty', value: left.ir },
-            yes: coerce(right, type, node.right), no: coerce(held, type, node.left) } };
+          const pure = isPure(node.left);
+          const name = '__tsr_coalesce' + chainCount++;
+          const input = pure ? left.ir : { kind: 'variable', name };
+          const held = { type: nullishOf(left.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: input } } };
+          const ir = { kind: 'conditional', test: { kind: 'nullish', op: 'isempty', value: input },
+            yes: coerce(right, type, node.right), no: coerce(held, type, node.left) };
+          return { type, ir: pure ? ir : { kind: 'bind', name, value: left.ir, then: ir } };
         }
       }
       // A left side that can never be undefined or null is the result; the right never runs.
@@ -7393,6 +7472,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       args ??= argumentValues(fn ?? valueParams, node, locals);
       if (fn && args.length <= fn.params.length && fn.params.every((_, index) => index < args.length || fn.optional[index])) {
         const call = { kind: 'call', name: callName(fn, args.count ?? node.arguments.length), args: callArguments(fn, node, args, locals) };
+        if (fn.window && !rawWindowCalls.has(node)) return windowCopy({ type: fn.result, ir: wrapBindings(args.bindings, call) }, fn);
         return { type: fn.result, ir: wrapBindings(args.bindings, call) };
       }
       const calleeNode = stripParens(target);
@@ -7585,7 +7665,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             })(recvBlock);
             return !writtenAfter;
           };
-          const safeSharedSubarray = sharedCollectionAt(receiver) && (immediateCopy || readOnlyLocalSubarray());
+          const safeSharedSubarray = sharedCollectionAt(receiver) && (immediateCopy || readOnlyLocalSubarray() || snapshotWindow(node));
           if (sharedCollectionAt(receiver) && !safeSharedSubarray && !aliasesOf().copyExact(node)) {
             fail(node, 'a subarray of a Uint8Array the program shares and writes is unsupported; use slice for a copy');
           }
@@ -8958,7 +9038,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     if (WEAK_TYPES.has(name)) weakProblem(node, type);
     fail(node, 'Map and Set keys must be numbers, strings, booleans or symbols (object keys compare by identity), '
-      + 'with supported values: ' + typeName(type));
+      + 'with supported values: ' + unsupportedType(type));
   }
 
   // `new Map()`, `new Map([[k, v], ...])`, `new Map(map)`, `new Set()`, `new Set(iterable)`.
@@ -14807,6 +14887,460 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return type.symbol?.name === 'ArrayBuffer' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
   }
 
+  // Prefix windows that keep their buffer (`new Uint8Array(dt.buffer, dt.byteOffset)` of
+  // `const dt = f(...)`, where `f` returns `buf.subarray(0, end)`): see docs/language/bytes.md.
+  // An owned or shared Uint8Array value is a whole buffer (byteOffset 0, covering every byte of
+  // its ArrayBuffer); `wholeBytes` proves that every value an expression can produce is one, by
+  // following locals, parameters (through every call site) and class fields (through every
+  // write) back to the expressions that create them. Cycles count as whole: every value starts
+  // at a creation, and each step the proof follows keeps a whole buffer whole.
+  function resolvedSymbol(symbol) {
+    return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  }
+  // Every identifier of the program that names `symbol` (after aliases).
+  function referencesOf(symbol, text) {
+    indexIdentifiers();
+    return (identifiersByName.get(text) ?? []).filter(id => resolvedSymbol(referenced(id)) === symbol);
+  }
+  function isUint8ArrayType(type) {
+    return type?.symbol?.name === 'Uint8Array' && Boolean(type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile())));
+  }
+  // The value written by a reference that is the target of `=`, `??=`, `||=` or `&&=`; `null`
+  // for any other write (an update, a destructuring target); undefined for a read.
+  function writtenValue(reference) {
+    let at = reference;
+    if (ts.isPropertyAccessExpression(at.parent) && at.parent.name === at) at = at.parent;
+    while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+    const parent = at.parent;
+    if (ts.isBinaryExpression(parent) && parent.left === at && ts.isAssignmentOperator(parent.operatorToken.kind)) {
+      return [K.EqualsToken, K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken]
+        .includes(parent.operatorToken.kind) ? parent.right : null;
+    }
+    if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+        && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return null;
+    if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === at) return null;
+    // A destructuring target (`[buf] = ...`, `({ o: buf } = ...)`): not followed.
+    let target = at;
+    while (ts.isArrayLiteralExpression(target.parent) || ts.isObjectLiteralExpression(target.parent)
+        || ts.isSpreadElement(target.parent) || ts.isSpreadAssignment(target.parent) || ts.isShorthandPropertyAssignment(target.parent)
+        || ts.isPropertyAssignment(target.parent) && target.parent.initializer === target) target = target.parent;
+    if (target !== at && (ts.isBinaryExpression(target.parent) && target.parent.left === target
+        && target.parent.operatorToken.kind === K.EqualsToken
+        || (ts.isForOfStatement(target.parent) || ts.isForInStatement(target.parent)) && target.parent.initializer === target)) return null;
+    return undefined;
+  }
+  // Whether every write to a binding or field (its references) is whole.
+  function writesWhole(references, visiting) {
+    for (const reference of references) {
+      const value = writtenValue(reference);
+      if (value === null || value && !wholeBytes(value, visiting)) return false;
+    }
+    return true;
+  }
+  // Whether `fn` (a function declaration) is only called by name, so every call site is known.
+  function knownCallers(fn) {
+    if (!fn.name || fn.getSourceFile() === source && fn.modifiers?.some(m => m.kind === K.ExportKeyword)) return undefined;
+    const symbol = resolvedSymbol(checker.getSymbolAtLocation(fn.name));
+    const calls = [];
+    for (const reference of referencesOf(symbol, fn.name.text)) {
+      if (reference === fn.name) continue;
+      if ((ts.isImportSpecifier(reference.parent) || ts.isExportSpecifier(reference.parent)) && !reference.parent.propertyName) continue;
+      let callee = reference;
+      if (ts.isPropertyAccessExpression(callee.parent) && callee.parent.name === callee) callee = callee.parent;
+      while (ts.isParenthesizedExpression(callee.parent)) callee = callee.parent;
+      if (!ts.isCallExpression(callee.parent) || callee.parent.expression !== callee) return undefined;
+      calls.push(callee.parent);
+    }
+    return calls;
+  }
+  function wholeBytes(node, visiting = new Set()) {
+    node = stripAssertions(node);
+    while (ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)) node = stripAssertions(node.expression);
+    if (ts.isConditionalExpression(node)) return wholeBytes(node.whenTrue, visiting) && wholeBytes(node.whenFalse, visiting);
+    if (ts.isBinaryExpression(node) && [K.QuestionQuestionToken, K.BarBarToken].includes(node.operatorToken.kind)) {
+      return wholeBytes(node.left, visiting) && wholeBytes(node.right, visiting);
+    }
+    if (isTypedConstructor(node) && node.expression.text === 'Uint8Array') {
+      // A new array (a length, values or a copy) or a view of a whole ArrayBuffer.
+      const args = node.arguments ?? [];
+      if (args.length <= 1 && !args.some(ts.isSpreadElement)) return true;
+      return Boolean(carriedBuffer(node, visiting));
+    }
+    if (!isUint8ArrayType(checker.getTypeAtLocation(node))) return false;
+    if (ts.isCallExpression(node)) {
+      const callee = stripParens(node.expression);
+      if (ts.isPropertyAccessExpression(callee) && !q(callee)) {
+        // `bytes.slice(...)` copies; `Uint8Array.of` and `Uint8Array.from` make new arrays.
+        if (callee.name.text === 'slice' && isUint8ArrayType(checker.getTypeAtLocation(callee.expression))) return true;
+        if (ts.isIdentifier(callee.expression) && callee.expression.text === 'Uint8Array' && builtin(callee.expression)
+            && ['of', 'from'].includes(callee.name.text)) return true;
+      }
+      // A call of a function of the program whose every result is whole.
+      const declaration = resolvedSymbol(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee))
+        ?.valueDeclaration;
+      if (!declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body || isDefaultLibrary(declaration.getSourceFile())
+          || declaration.asteriskToken || declaration.modifiers?.some(m => m.kind === K.AsyncKeyword)) return false;
+      if (visiting.has(declaration)) return true;
+      visiting.add(declaration);
+      let whole = true;
+      (function scan(child) {
+        if (!whole || ts.isFunctionLike(child) && child !== declaration) return;
+        if (ts.isReturnStatement(child)) whole = Boolean(child.expression) && wholeBytes(child.expression, visiting);
+        else ts.forEachChild(child, scan);
+      })(declaration);
+      visiting.delete(declaration);
+      return whole;
+    }
+    if (!ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node) && !q(node))) return false;
+    const symbol = resolvedSymbol(checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name));
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || isDefaultLibrary(declaration.getSourceFile())) return false;
+    if (wholeProofs.has(symbol)) return wholeProofs.get(symbol);
+    if (visiting.has(symbol)) return true;
+    visiting.add(symbol);
+    const text = (ts.isIdentifier(node) ? node : node.name).text;
+    let whole = false;
+    if (ts.isIdentifier(node) && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+        && symbol.declarations.length === 1) {
+      whole = Boolean(declaration.initializer) && wholeBytes(declaration.initializer, visiting)
+        && writesWhole(referencesOf(symbol, text), visiting);
+    } else if (ts.isIdentifier(node) && ts.isParameter(declaration) && ts.isIdentifier(declaration.name) && !declaration.dotDotDotToken
+        && ts.isFunctionDeclaration(declaration.parent) && !declaration.questionToken) {
+      // A parameter: whatever every call site passes, and every assignment in the body.
+      const index = declaration.parent.parameters.indexOf(declaration);
+      const calls = knownCallers(declaration.parent);
+      whole = Boolean(calls) && (!declaration.initializer || wholeBytes(declaration.initializer, visiting))
+        && calls.every(call => !call.arguments.slice(0, index + 1).some(ts.isSpreadElement) && call.arguments[index]
+          && wholeBytes(call.arguments[index], visiting))
+        && writesWhole(referencesOf(symbol, text), visiting);
+    } else if (ts.isPropertyAccessExpression(node) && ts.isPropertyDeclaration(declaration) && ts.isClassLike(declaration.parent)
+        && symbol.declarations.length === 1 && ts.isIdentifier(declaration.name)) {
+      // A class field: its initializer and every write (the constructor's included). A base or
+      // derived class declaring the same name could write the property under another symbol.
+      const owner = checker.getTypeAtLocation(declaration.parent);
+      const chain = type => {
+        const types = [];
+        for (let next = type; next; next = checker.getBaseTypes(next)?.[0]) types.push(next.symbol);
+        return types;
+      };
+      indexIdentifiers();
+      const redeclared = (identifiersByName.get(text) ?? []).some(id => {
+        const other = id.parent;
+        if (other === declaration || !(ts.isClassElement(other) && other.name === id && ts.isClassLike(other.parent))) return false;
+        const related = checker.getTypeAtLocation(other.parent);
+        return chain(related).includes(owner.symbol) || chain(owner).includes(related.symbol);
+      });
+      whole = !redeclared && !keyedProperty(symbol, text) && (!declaration.initializer || wholeBytes(declaration.initializer, visiting))
+        && writesWhole(referencesOf(symbol, text).filter(reference => reference !== declaration.name), visiting);
+    }
+    visiting.delete(symbol);
+    if (!visiting.size || !whole) wholeProofs.set(symbol, whole);
+    return whole;
+  }
+  // Whether code names the property `symbol` with a string key (`o['name']`), which
+  // `referencesOf` does not see.
+  function keyedProperty(symbol, text) {
+    if (!keyedAccesses) {
+      keyedAccesses = new Map();
+      const visit = node => {
+        if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(stripParens(node.argumentExpression))) {
+          const key = stripParens(node.argumentExpression).text;
+          if (!keyedAccesses.has(key)) keyedAccesses.set(key, []);
+          keyedAccesses.get(key).push(node);
+        }
+        ts.forEachChild(node, visit);
+      };
+      for (const file of program.getSourceFiles()) if (!isDefaultLibrary(file)) visit(file);
+    }
+    return (keyedAccesses.get(text) ?? []).some(access => {
+      const type = checker.getTypeAtLocation(access.expression);
+      return resolvedSymbol(checker.getPropertyOfType(checker.getApparentType(type), text)) === symbol || Boolean(type.flags & ts.TypeFlags.Any);
+    });
+  }
+  // `buf.subarray(0, end?)` (also `subarray()`) of whole bytes: a prefix window, byteOffset 0.
+  function prefixWindow(node, visiting) {
+    node = stripAssertions(node);
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || q(node.expression)
+        || node.expression.name.text !== 'subarray' || node.arguments.length > 2 || node.arguments.some(ts.isSpreadElement)) return false;
+    const start = node.arguments[0] && stripParens(node.arguments[0]);
+    if (start && !(ts.isNumericLiteral(start) && Number(start.text) === 0)) return false;
+    return isUint8ArrayType(checker.getTypeAtLocation(node.expression.expression)) && wholeBytes(node.expression.expression, visiting);
+  }
+  function windowedResult(node, visiting) {
+    node = stripAssertions(node);
+    if (ts.isConditionalExpression(node)) return windowedResult(node.whenTrue, visiting) && windowedResult(node.whenFalse, visiting);
+    return prefixWindow(node, visiting) || wholeBytes(node, visiting);
+  }
+  // A function returning prefix windows of whole buffers, whose result some `const` local reads
+  // the buffer of: it returns the whole bytes with the window's end (`windowResults`).
+  function windowFunction(fn) {
+    if (windowFunctions.has(fn)) return windowFunctions.get(fn);
+    windowFunctions.set(fn, true);
+    let window = Boolean(fn.body) && !fn.typeParameters?.length && !fn.asteriskToken
+      && !fn.modifiers?.some(m => m.kind === K.AsyncKeyword) && !isDefaultLibrary(fn.getSourceFile());
+    const signature = window && checker.getSignatureFromDeclaration(fn);
+    window &&= isUint8ArrayType(signature && checker.getReturnTypeOfSignature(signature));
+    const calls = window ? knownCallers(fn) : undefined;
+    window &&= Boolean(calls?.some(call => {
+      const local = call.parent;
+      return ts.isVariableDeclaration(local) && stripParens(local.initializer) === call && ts.isIdentifier(local.name)
+        && local.parent.flags & ts.NodeFlags.Const
+        && referencesOf(checker.getSymbolAtLocation(local.name), local.name.text).some(reference => bufferReadOf(reference));
+    }));
+    let prefix = false;
+    if (window) {
+      (function scan(child) {
+        if (!window || ts.isFunctionLike(child) && child !== fn) return;
+        if (ts.isReturnStatement(child)) {
+          window = Boolean(child.expression) && windowedResult(child.expression, new Set());
+          const arms = node => (node = stripAssertions(node), ts.isConditionalExpression(node) ? [...arms(node.whenTrue), ...arms(node.whenFalse)] : [node]);
+          prefix ||= window && arms(child.expression).some(arm => prefixWindow(arm, new Set()));
+        } else ts.forEachChild(child, scan);
+      })(fn);
+    }
+    windowFunctions.set(fn, window && prefix);
+    // Proofs of whole bytes made while this function was assumed to be one are void.
+    if (!(window && prefix)) wholeProofs.clear();
+    return window && prefix;
+  }
+  // `x.buffer` as a reference `x` reads.
+  function bufferReadOf(reference) {
+    let at = reference;
+    while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+    return ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && at.parent.name.text === 'buffer' ? at.parent : undefined;
+  }
+  // `new Uint8Array(x.buffer, x.byteOffset)` (or `new Uint8Array(x.buffer)`) of a `const` local
+  // `x` holding the result of a window function: that local's declaration.
+  function carriedBuffer(node, visiting = new Set()) {
+    if (!isTypedConstructor(node) || node.expression.text !== 'Uint8Array') return undefined;
+    const args = (node.arguments ?? []).map(stripParens);
+    if (!args.length || args.length > 2 || args.some(ts.isSpreadElement)) return undefined;
+    const holder = arg => ts.isPropertyAccessExpression(arg) && !q(arg) && ts.isIdentifier(stripParens(arg.expression))
+      ? stripParens(arg.expression) : undefined;
+    const bytes = holder(args[0]);
+    if (!bytes || args[0].name.text !== 'buffer') return undefined;
+    const symbol = checker.getSymbolAtLocation(bytes);
+    if (args[1] && !(args[1].name?.text === 'byteOffset' && holder(args[1]) && checker.getSymbolAtLocation(holder(args[1])) === symbol)) return undefined;
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.Const)
+        || !declaration.initializer) return undefined;
+    const call = stripParens(declaration.initializer);
+    if (!ts.isCallExpression(call)) return undefined;
+    const fn = resolvedSymbol(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(call.expression) ? call.expression.name : call.expression))
+      ?.valueDeclaration;
+    if (!fn || !ts.isFunctionDeclaration(fn)) return undefined;
+    if (visiting.has(fn)) return declaration;
+    visiting.add(fn);
+    const window = windowFunction(fn);
+    visiting.delete(fn);
+    return window ? declaration : undefined;
+  }
+
+  // `const w = bytes.subarray(a, b)` read only before anything can write bytes: a copy of the
+  // window reads what the view would. Every use of `w` follows it in its block, reads it
+  // (elements, length, reading methods, arguments that are only read) or is the source of a
+  // `set` call that is its last use (`set` reads all of its source before it writes, even
+  // within one buffer), and nothing from the declaration to that last use can write bytes:
+  // no call (but that `set`), no `new` but of a typed array from a length, no element write,
+  // update, `delete`, `await`, `yield` or accessor (fflate's rolling window:
+  // `const w = this.o.subarray(b - 32768, b); if (this.o.length > n) this.o = new u8(m); this.o.set(w)`).
+  function snapshotWindow(node) {
+    const decl = node.parent;
+    if (!ts.isVariableDeclaration(decl) || decl.initializer !== node || !ts.isIdentifier(decl.name)
+        || !(decl.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(decl.parent.parent)
+        || !ts.isBlock(decl.parent.parent.parent)) return false;
+    const statement = decl.parent.parent;
+    const block = statement.parent;
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    const references = referencesOf(symbol, decl.name.text).filter(reference => reference !== decl.name);
+    if (!references.length) return false;
+    let last;
+    for (const reference of references) {
+      if (reference.pos < statement.end || reference.end > block.end) return false;
+      let closure = reference.parent;
+      while (closure !== block && !ts.isFunctionLike(closure)) closure = closure.parent;
+      if (closure !== block) return false;
+      if (!last || reference.pos > last.pos) last = reference;
+    }
+    const consumer = reference => {
+      let at = reference;
+      while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+      const call = at.parent;
+      return ts.isCallExpression(call) && call.arguments[0] === at && ts.isPropertyAccessExpression(call.expression)
+        && !q(call.expression) && call.expression.name.text === 'set' && !call.arguments.some(ts.isSpreadElement)
+        && numericTyped(unshared(safeValueType(typeAt(call.expression.expression))) ?? '') ? call : undefined;
+    };
+    for (const reference of references) {
+      let at = reference;
+      while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+      const viewed = ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && at.parent.name.text === 'subarray';
+      if (viewed || !(readsCollection(reference) || readingArgument(at) || reference === last && consumer(reference))) return false;
+    }
+    const final = consumer(last);
+    let safe = true;
+    const scan = child => {
+      if (!safe || child === final) {
+        // The final `set` runs after its receiver and other arguments, which are scanned.
+        if (safe && child === final) [final.expression.expression, ...final.arguments.slice(1)].forEach(scan);
+        return;
+      }
+      if (ts.isFunctionLike(child)) return;
+      if (ts.isCallExpression(child) || ts.isTaggedTemplateExpression(child) || ts.isAwaitExpression(child)
+          || ts.isYieldExpression(child) || ts.isDeleteExpression(child)) safe = false;
+      else if (ts.isNewExpression(child) && !(isTypedConstructor(child) && child.arguments?.length === 1
+          && checker.getTypeAtLocation(child.arguments[0]).flags & ts.TypeFlags.NumberLike)) safe = false;
+      else if ((ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child))
+          && (child.operator === K.PlusPlusToken || child.operator === K.MinusMinusToken)) safe = false;
+      else if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind)
+          && !ts.isIdentifier(stripParens(child.left)) && !ts.isPropertyAccessExpression(stripParens(child.left))) safe = false;
+      else if (ts.isPropertyAccessExpression(child) && !q(child)) {
+        const declaration = checker.getSymbolAtLocation(child.name)?.valueDeclaration;
+        if (declaration && (ts.isGetAccessor(declaration) || ts.isSetAccessor(declaration))) safe = false;
+      }
+      if (safe) ts.forEachChild(child, scan);
+    };
+    for (const later of block.statements) {
+      if (later.pos >= statement.end && later.pos <= last.pos) scan(later);
+    }
+    // `w` read after the `set` that takes it, or a hazard before it, makes the copy observable.
+    return safe && (!final || final.end >= last.end);
+  }
+
+  // `return` in a window function: the whole bytes and the window's end.
+  function windowReturn(node, locals, type) {
+    node = stripAssertions(node);
+    const field = recordFields(type)[0].type;
+    const shared = sharedCollectionOf(field);
+    const lengthOf = ir => ({ kind: 'arraylength', input: shared ? { kind: 'load', target: { kind: 'field', object: ir, field: 'items' } } : ir });
+    if (ts.isConditionalExpression(node)) {
+      const test = condition(node.condition, locals);
+      if (test.type !== 'bool') fail(node.condition, 'a conditional requires a boolean condition');
+      return { kind: 'conditional', test: test.ir, yes: windowReturn(node.whenTrue, locals, type), no: windowReturn(node.whenFalse, locals, type) };
+    }
+    const name = '__tsr_window' + chainCount++;
+    const variable = { kind: 'variable', name };
+    // Owned bytes move into the result; a shared handle is copied (it names the same bytes).
+    const moved = shared ? variable : { kind: 'move', name };
+    // The bytes themselves: a shared handle (not a read of the bytes it holds), or an owned value.
+    const whole = at => {
+      const value = expression(at, locals);
+      if (shared && value.type === 'typed<u8>' && value.ir?.kind === 'load' && value.ir.target?.kind === 'field'
+          && value.ir.target.field === 'items') return value.ir.target.object;
+      if (shared && value.type === field) return value.ir;
+      return coerce(owned(value, at), field, at);
+    };
+    if (prefixWindow(node, new Set())) {
+      const receiver = node.expression.expression;
+      const value = whole(receiver);
+      const length = name + '_length';
+      const lengthVar = { kind: 'variable', name: length };
+      if (!node.arguments[1]) {
+        return { kind: 'bind', name, value, then: { kind: 'bind', name: length, value: lengthOf(variable),
+          then: { kind: 'recordliteral', type, fields: [moved, lengthVar] } } };
+      }
+      const bound = expression(node.arguments[1], locals);
+      if (bound.type !== 'f64') fail(node.arguments[1], 'subarray bounds must be numbers');
+      // The end as subarray resolves it (ToIntegerOrInfinity, from the end when negative,
+      // clamped to the bytes; NaN is 0), after the receiver and then the bound are evaluated.
+      const end = name + '_end';
+      const endVar = { kind: 'variable', name: end };
+      const zero = numberIr('f64', '0');
+      const resolved = { kind: 'conditional', test: { kind: 'binary', op: '<', left: endVar, right: zero },
+        yes: { kind: 'extremum', op: 'max', args: [{ kind: 'binary', op: '+', left: lengthVar, right: endVar }, zero] },
+        no: { kind: 'conditional', test: { kind: 'binary', op: '>=', left: endVar, right: zero },
+          yes: { kind: 'extremum', op: 'min', args: [endVar, lengthVar] }, no: zero } };
+      return { kind: 'bind', name, value, then: { kind: 'bind', name: end, value: { kind: 'math', name: 'trunc', value: bound.ir },
+        then: { kind: 'bind', name: length, value: lengthOf(variable),
+          then: { kind: 'recordliteral', type, fields: [moved, resolved] } } } };
+    }
+    const value = whole(node);
+    const length = { kind: 'variable', name: name + '_length' };
+    return { kind: 'bind', name, value, then: { kind: 'bind', name: length.name, value: lengthOf(variable),
+      then: { kind: 'recordliteral', type, fields: [moved, length] } } };
+  }
+
+  // A window function's result where a Uint8Array is expected: a copy of the window (the view
+  // the function returned in JavaScript, which nothing writes while it is read; see `windowLocal`).
+  function windowCopy(value, fn) {
+    const name = '__tsr_window' + chainCount++;
+    const read = key => ({ kind: 'field', input: { kind: 'variable', name }, name: key });
+    const copy = windowBytes(read('_0'), read('_1'), recordFields(fn.result)[0].type, fn.declaration);
+    return { type: copy.type, ir: { kind: 'bind', name, value: value.ir, then: copy.ir } };
+  }
+  // A copy of the first `end` bytes of `bytes` (of type `field`, owned bytes or a shared handle).
+  function windowBytes(bytes, end, field, node) {
+    const items = sharedCollectionOf(field) ? { kind: 'load', target: { kind: 'field', object: bytes, field: 'items' } } : bytes;
+    const copy = { type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', source: { kind: 'bytesubarray',
+      input: coerce({ type: 'typed<u8>', ir: items }, 'bytes', node), args: [numberIr('f64', '0'), end] } } };
+    return { type: field, ir: coerce(copy, field, node) };
+  }
+
+  // `const dt = f(...)` of a window function, where code reads `dt.buffer`: `dt` is a copy of
+  // the window (as at other calls) and a hidden local keeps the whole bytes for
+  // `new Uint8Array(dt.buffer, dt.byteOffset)`, which is those bytes (byteOffset 0). The copy is
+  // exact while those bytes cannot change under it: `dt` is only read (elements, length,
+  // `slice` and other reading methods, arguments of parameters that only read), never in a
+  // closure, and only up to the first statement that takes its buffer, which is a statement of
+  // the block that declares it.
+  function windowLocal(decl, locals) {
+    if (!ts.isIdentifier(decl.name) || !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer) return undefined;
+    const call = stripParens(decl.initializer);
+    if (!ts.isCallExpression(call)) return undefined;
+    const fn = funcs.get(targetSymbol(stripParens(call.expression)));
+    if (!fn?.window) return undefined;
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    const references = referencesOf(symbol, decl.name.text).filter(reference => reference !== decl.name);
+    const takes = references.map(bufferReadOf).filter(Boolean);
+    if (!takes.length) return undefined;
+    const statement = decl.parent.parent;
+    const scope = statement.parent;
+    let first;
+    for (const take of takes) {
+      const ctor = take.parent;
+      const reason = !ts.isNewExpression(ctor) || ctor.arguments?.[0] !== take || carriedBuffer(ctor) !== decl
+        ? 'its buffer is read only by new Uint8Array(x.buffer, x.byteOffset) or new Uint8Array(x.buffer)' : undefined;
+      if (reason) fail(take, `the Uint8Array a call returned shares its buffer with that call's bytes: ${reason}`);
+      if (!first || ctor.pos < first.pos) first = ctor;
+    }
+    // No loop or function between: every use of `dt` before the constructor runs before it.
+    let at = first.parent;
+    while (at && at !== scope && !ts.isIterationStatement(at, false) && !ts.isFunctionLike(at)) at = at.parent;
+    if (!ts.isVariableStatement(statement) || !(ts.isBlock(scope) || ts.isSourceFile(scope)) || at !== scope) {
+      fail(first, 'new Uint8Array(x.buffer, x.byteOffset) must be in the block that declares x, outside loops and functions within it');
+    }
+    for (const reference of references) {
+      let use = reference;
+      while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      const inCtor = first.pos <= reference.pos && reference.end <= first.end;
+      let closure = reference.parent;
+      while (closure && closure !== scope && !ts.isFunctionLike(closure)) closure = closure.parent;
+      const reads = ts.isPropertyAccessExpression(parent) && parent.expression === use
+          && (['length', 'byteLength', 'byteOffset', 'buffer'].includes(parent.name.text)
+            || ts.isCallExpression(parent.parent) && parent.parent.expression === parent
+              && ['slice', 'indexOf', 'lastIndexOf', 'includes', 'join', 'at'].includes(parent.name.text))
+        || ts.isElementAccessExpression(parent) && parent.expression === use && readsCollection(reference)
+        || readingArgument(use);
+      if (closure !== scope || !reads || !inCtor && reference.end > first.pos) {
+        fail(reference, `a Uint8Array whose buffer new Uint8Array(${decl.name.text}.buffer, ...) takes is only read (elements, length, reading methods and arguments that are only read), outside closures, and not after that constructor`);
+      }
+    }
+    rawWindowCalls.add(call);
+    const raw = expression(call, locals);
+    // The result, then its bytes and end in locals of their own.
+    const [bytes, end] = recordFields(raw.type);
+    const names = ['', '_bytes', '_end'].map(suffix => '__tsr_window' + chainCount + suffix);
+    chainCount++;
+    names.forEach((name, index) => locals.set(Symbol(name), { name, type: [raw.type, bytes.type, 'f64'][index], mutable: false }));
+    const read = key => ({ kind: 'field', input: { kind: 'variable', name: names[0] }, name: key });
+    const copy = windowBytes({ kind: 'variable', name: names[1] }, { kind: 'variable', name: names[2] }, bytes.type, call);
+    const local = bindLocal(decl.name, { type: copy.type, mutable: false, carried: { name: names[1], type: bytes.type } }, locals);
+    return [{ kind: 'let', name: names[0], type: raw.type, mutable: false, value: raw.ir },
+      { kind: 'let', name: names[1], type: bytes.type, mutable: false, value: read(bytes.name) },
+      { kind: 'let', name: names[2], type: 'f64', mutable: false, value: read(end.name) },
+      { kind: 'let', name: local.name, type: copy.type, mutable: false, value: copy.ir }];
+  }
+
   function newTyped(node, locals) {
     const type = `typed<${TYPED_ARRAYS.get(node.expression.text)}>`;
     const args = node.arguments ?? [];
@@ -14851,7 +15385,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
     }
-    if (args.length > 1) fail(node, 'typed arrays over a shared buffer (offset and length arguments) are unsupported');
+    if (args.length && args.length <= 2) {
+      // `new Uint8Array(dt.buffer, dt.byteOffset)` of a window function's result: its whole bytes.
+      const holder = stripParens(args[0]);
+      const carried = carriedBuffer(node) && ts.isPropertyAccessExpression(holder)
+        && locals.get(checker.getSymbolAtLocation(stripParens(holder.expression)))?.carried;
+      if (carried) return { type: carried.type, ir: { kind: sharedCollectionOf(carried.type) ? 'variable' : 'move', name: carried.name } };
+    }
+    if (args.length > 1) {
+      const [buffer, offset] = args.map(stripParens);
+      if (args.length === 2 && type === 'typed<u8>' && ts.isPropertyAccessExpression(buffer) && buffer.name.text === 'buffer'
+          && ts.isPropertyAccessExpression(offset) && offset.name.text === 'byteOffset') {
+        fail(node, 'new Uint8Array(x.buffer, x.byteOffset) needs x to be a const local holding the result of a function '
+          + 'whose every return is buf.subarray(0, end) or a whole new array, of buffers that start at their first byte');
+      }
+      fail(node, 'typed arrays over a shared buffer (offset and length arguments) are unsupported');
+    }
     if (!args.length) return { type, ir: { kind: 'typednew', type, length: { kind: 'literal', type: 'f64', value: '0' } } };
     if (ts.isSpreadElement(args[0])) fail(args[0], 'spread arguments are unsupported');
     const arg0 = stripParens(args[0]);
@@ -15829,6 +16378,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return statements;
         }
       }
+      const carried = !mutable && windowLocal(decl, locals);
+      if (carried) return carried;
       const window = typedWindow(decl, locals);
       if (window) return window;
       if (!reasonBindings.has(decl) && literalReason(decl)) {
@@ -18218,6 +18769,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (truthyReturn) return [{ kind: 'return', value: callbackReturn(node.expression, locals, result) }];
       // `return (x ??= v)`: the assignment, then the value.
       const settled = settleLogical(node.expression, locals);
+      if (currentFunction && windowResults.get(currentFunction) === result) {
+        let owner = node.parent;
+        while (!ts.isFunctionLike(owner)) owner = owner.parent;
+        if (owner === currentFunction) return [...settled, { kind: 'return', value: windowReturn(node.expression, locals, result) }];
+      }
       const view = viewReturn(node.expression, locals, result);
       if (view) return [...settled, { kind: 'return', value: coerce(view, result, node.expression) }];
       const value = expression(node.expression, locals);

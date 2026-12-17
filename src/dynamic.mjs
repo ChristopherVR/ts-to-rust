@@ -779,10 +779,13 @@ export function createDynamic(ctx) {
     // only be read as the type it already has.
     if (ts.isAsExpression(node) && !isDynamic(checker.getTypeAtLocation(node))) {
       const inner = ctx.stripParens(node.expression);
-      if (ts.isAsExpression(inner) && isDynamic(checker.getTypeAtLocation(inner)) && !isDynamicNode(inner.expression)
-          && ctx.valueType(checker.getTypeAtLocation(inner.expression)) !== ctx.valueType(checker.getTypeAtLocation(node))) {
-        fail(node, 'a cast through unknown to another type is unsupported: JavaScript would keep the '
-          + checker.typeToString(checker.getTypeAtLocation(inner.expression)) + ' value');
+      if (ts.isAsExpression(inner) && isDynamic(checker.getTypeAtLocation(inner)) && !isDynamicNode(inner.expression)) {
+        if (ctx.valueType(checker.getTypeAtLocation(inner.expression)) !== ctx.valueType(checker.getTypeAtLocation(node))) {
+          fail(node, 'a cast through unknown to another type is unsupported: JavaScript would keep the '
+            + checker.typeToString(checker.getTypeAtLocation(inner.expression)) + ' value');
+        }
+        // Back to the type it has: the value as it is, never a dynamic value in between.
+        return lower(inner.expression, locals);
       }
     }
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && dynamicIn(node.expression, locals)) {

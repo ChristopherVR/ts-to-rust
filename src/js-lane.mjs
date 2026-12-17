@@ -154,7 +154,10 @@ function analyzePackage(pkg, errors, imported, argumentsAt) {
 // Analyze the packages and return the typed modules that replace their JavaScript. `sources`
 // are the program's TypeScript modules (the input and every module it reaches): a package
 // imported by a dependency of the input keeps what that dependency imports and names.
-export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers } = {}) {
+// `programEdits` (source file -> edits of its text) rewrite program modules before the packages'
+// consumer edits apply, and `programImports` (package name -> export names) are imported as
+// well as what the modules' own import declarations name (see src/dom-types.mjs).
+export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers, programEdits, programImports } = {}) {
   const builtins = builtinPackageMap(builtinPackages);
   const packages = names.map(name => loadPackage(name, dirname(input), projectRoot, { builtinPackages: builtins }));
   // Each package is analyzed with the packages it requires; one package's modules cannot be
@@ -172,10 +175,11 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
   const inputs = sources.map(file => callers?.getSourceFile(file) ?? file);
   const memberNames = new Set(inputs.flatMap(input => [...usedNames(input)]));
   const argumentsAt = callers && callerArguments(callers, sources);
-  const edits = new Map();
+  const edits = new Map([...programEdits ?? []].map(([source, list]) => [source, [...list]]));
   for (const pkg of packages) {
     const imported = sources.map(file => importedNames(file, pkg.name));
-    const names = imported.includes(undefined) ? undefined : new Set(imported.flatMap(set => [...set]));
+    const names = imported.includes(undefined) ? undefined
+      : new Set([...imported.flatMap(set => [...set]), ...programImports?.get(pkg.name) ?? []]);
     const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt);
     for (const [name, text] of types.consumerMethods) {
       const source = name.getSourceFile();
@@ -191,11 +195,16 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     if (process.env.TS_TO_RUST_DUMP_PACKAGE) for (const file of files.values()) process.stderr.write(`--- ${file.path}\n${file.text}\n`);
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }
+  return { packages, virtual, environment, consumers: consumerFiles(edits), edits };
+}
+
+// The program modules as edited (source file -> edits), served in place of their text.
+export function consumerFiles(edits) {
   const consumers = new Map();
   for (const [source, changes] of edits) {
     consumers.set(resolve(source.fileName), { ...applyEdits(source.text, changes), origin: source.fileName, source });
   }
-  return { packages, virtual, environment, consumers };
+  return consumers;
 }
 
 // Inference coverage of a whole package: every binding, parameter, property and result of

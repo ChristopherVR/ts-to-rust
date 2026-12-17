@@ -8,7 +8,7 @@
 // Each output position maps back to its JavaScript source for diagnostics.
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
-import { JsError, jsFail, ownersOf, splitVarDeclaration, strip, SymbolMap, varProblem, hoistedVarSymbols } from './js-model.mjs';
+import { JsError, jsFail, ownersOf, shuffledBinding, shuffledParameters, shuffledPrologue, splitVarDeclaration, strip, SymbolMap, varProblem, hoistedVarSymbols } from './js-model.mjs';
 import { arrayPrototypeCall, isObjectCreate, isObjectCreateNull } from './infer.mjs';
 import { JsFunction } from './js-eval.mjs';
 
@@ -399,7 +399,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   const usedConstructors = new Set();
   const queue = [];
   const names = memberNames === undefined ? undefined : new Set(memberNames);
+  // The member names reachable package code uses (`names` also holds the program's).
+  const packageNames = new Set();
   function liveMember(key, member) {
+    // A method only the program's names keep (a program function or record field of the same
+    // name) that no call passes anything has nothing to type its parameters with: nothing in
+    // the package calls it, and a program call would have given evidence.
+    if (names?.has(key) && !packageNames.has(key) && member?.fn && member.kind === 'method' && types.neverCalled(member.fn)) return false;
     if (!names || names.has(key)) return true;
     if (!member?.fn) return false;
     const copies = types.consumerCopies(member.fn)?.copies ?? types.methodCopies(member.fn);
@@ -436,7 +442,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // A member name is used by a property access whose receiver may be a package object, or by
   // a string literal (a computed key).
   function use(name) {
-    if (!names || names.has(name)) return;
+    if (!names) return;
+    if (!packageNames.has(name)) {
+      packageNames.add(name);
+      // A program name that package code uses too keeps the methods liveMember left out.
+      if (names.has(name)) for (const declaration of reachable) if (declaration.kind === 'class') queue.push(declaration);
+    }
+    if (names.has(name)) return;
     names.add(name);
     // A newly used name makes the members of that name in reachable classes live.
     for (const declaration of reachable) if (declaration.kind === 'class') queue.push(declaration);
@@ -1215,6 +1227,10 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         return { parameter, split };
       }
       const inferred = types.parameter(parameter, classRef, env.s);
+      if (inferred.error && shuffled(parameter) && parameter.parent === fn) {
+        jsFail(parameter, `cannot infer the type of parameter ${parameter.name.text}: ${inferred.error}`
+          + ` (the calls pass it values the opening typeof test tells apart; one copy of the function takes one type per parameter)`);
+      }
       const type = typed(inferred, parameter, 'parameter ' + parameter.name.text);
       const optional = trailingOptional && (inferred.nullable === 'undefined' || inferred.nullable === 'both') && !parameter.initializer;
       trailingOptional &&= optional;
@@ -1225,7 +1241,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         for (const field of split) parts.push(`${field.name}: ${field.type}`);
         continue;
       }
-      let name = parameter.name.text;
+      let name = shuffled(parameter) && parameter.parent === fn ? argumentName(parameter) : parameter.name.text;
       if (parameter.parent !== fn) {
         name = 'tsrIgnored' + parts.length;
         while (fn.getSourceFile().identifiers.has(name)) name += 'X';
@@ -1261,7 +1277,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const pos = fn.body.getStart(fn.getSourceFile()) + 1;
       for (const param of fn.parameters.slice(env.copy.count)) {
         const type = typed(types.parameter(param, classRef, env.s), param, 'omitted parameter ' + param.name.text);
-        edits.push({ pos, end: pos, text: `let ${param.name.text}: ${type} = undefined;\n` });
+        edits.push({ pos, end: pos, text: `let ${shuffled(param) ? argumentName(param) : param.name.text}: ${type} = undefined;\n` });
       }
     }
     const last = fn.body.statements?.at(-1);
@@ -2605,6 +2621,28 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
     localNames.set(symbol, renamed);
     return renamed;
   }
+  // The parameter name of the argument a shuffling prologue retypes (see shuffledParameters),
+  // free in its file.
+  var argumentNames;
+  function argumentName(parameter) {
+    argumentNames ??= new Map();
+    if (!argumentNames.has(parameter)) {
+      const used = parameter.getSourceFile().identifiers;
+      let name = parameter.name.text + 'Argument';
+      while (used.has(name)) name += 'X';
+      argumentNames.set(parameter, name);
+    }
+    return argumentNames.get(parameter);
+  }
+  function shuffled(parameter) {
+    return ts.isParameter(parameter) && ts.isIdentifier(parameter.name) && shuffledParameters(checker, parameter.parent).has(parameter);
+  }
+  // A read of the argument itself (in the prologue) names it.
+  function shuffledArgument(symbol, node) {
+    const parameter = symbol?.valueDeclaration;
+    if (!parameter || !shuffled(parameter) || node === parameter.name || shuffledBinding(checker, symbol, node)) return undefined;
+    return argumentName(parameter);
+  }
   // Whether the value of `node` is only tested for truthiness: a condition, an operand of `!`,
   // or an operand of `&&` / `||` that is itself tested.
   function inTest(node) {
@@ -2973,7 +3011,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         if (owner && checker.resolveName(owner.name, node, ts.SymbolFlags.Value, false) !== owner.symbol) {
           jsFail(node, 'the shared array ' + owner.name + ' is shadowed where its alias is used');
         }
-        const renamed = owner?.name ?? localName(symbol);
+        const renamed = owner?.name ?? localName(symbol) ?? shuffledArgument(symbol, node);
         if (renamed) edits.push({ pos: node.getStart(source), end: node.end, text: shorthand ? `${node.text}: ${renamed}` : renamed });
       }
       // A use of an alias of a built-in global (`new u8(n)`) names the global.
@@ -3131,6 +3169,39 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       // A nullable ordinary array has no subarray method. Its truthy
       // branch is unreachable but the lookup can still throw, including
       // when an earlier operand decides whether the lookup runs.
+      // An argument-shuffling prologue (see shuffledParameters): the argument keeps a fresh
+      // parameter name, and the parameter's own name is a local declared before the `if`, which
+      // the argument fills when the test fails.
+      const prologue = ts.isIfStatement(node) && shuffledPrologue(checker, node);
+      if (prologue) {
+        const name = prologue.parameter.name.text;
+        const type = typed(types.shuffled(prologue, classRef, env.s), prologue.parameter, 'parameter ' + name);
+        // The argument when the test fails: an empty value inference proves it is there is
+        // written as that value (the lowering does not narrow a function type by `typeof`).
+        const incoming = types.shuffledEmpty(prologue, env.s) ?? argumentName(prologue.parameter);
+        const start = node.getStart(source);
+        const line = source.text.slice(source.text.lastIndexOf('\n', start - 1) + 1, start);
+        const indent = /^\s*$/u.test(line) ? line : '';
+        if (types.isDead(node.thenStatement, env.s)) {
+          edits.push({ pos: start, end: node.end, text: `let ${name}: ${type} = ${incoming};` });
+          return;
+        }
+        edits.push({ pos: start, end: start, text: `let ${name}: ${type};\n${indent}` });
+        const branch = node.thenStatement;
+        if (types.isAlwaysTaken(node, env.s)) {
+          // Only assignments: the branch's statements stand in for the `if`.
+          const [from, to] = ts.isBlock(branch) ? [branch.statements[0].getStart(source), branch.statements.at(-1).end]
+            : [branch.getStart(source), branch.end];
+          edits.push({ pos: start, end: from, text: '' });
+          if (to < node.end) edits.push({ pos: to, end: node.end, text: '' });
+          visit(branch);
+          return;
+        }
+        visit(node.expression);
+        visit(branch);
+        edits.push({ pos: node.end, end: node.end, text: ` else ${name} = ${incoming};`, after: true });
+        return;
+      }
       const failed = ts.isIfStatement(node) && types.failedCondition(node, env.s);
       let guard;
       if (ts.isIfStatement(node) && types.isDead(node.thenStatement, env.s)) {

@@ -289,6 +289,8 @@ For browser globals declared only by TypeScript’s DOM library and absent from 
 
 A branch whose condition the facts of a reference it tests make impossible (`typeof options === 'function'` when no caller passes a function) is not walked and lowers to an empty block; a conditional expression with such a pure condition is its other arm. `a === b` (or `!==`) of pure operands whose values never share a type (a record and a symbol) is the constant `false` (`true`), and the branch it guards is not walked. A slot holding several primitive kinds (`number | string`, also with `undefined`) is a primitive union. A value can also alternate between primitives and a plain record or instances of a single class hierarchy. This includes dictionary entries that hold numbers under some keys and records under others.
 
+An overloaded function or constructor that shuffles its arguments in an opening `if` (fflate's `function Inflate(opts, cb) { if (typeof opts == 'function') cb = opts, opts = {}; ... }`) gives the shuffled parameter two bindings, typed separately: the argument, which the test and the assignments before the parameter's write read, and from that write on a local holding the written value when the test passes and the argument when it fails. So `new Inflate(cb)` types the argument as the callback and `opts` as the options record. The lowered function keeps the parameter's name for the local, declared before the `if` (`let opts: T; if (typeof optsArgument == 'function') cb = optsArgument, opts = {}; else opts = optsArgument;`), and names the argument `<name>Argument`; an `if` the facts always or never take is its branch, or the argument copied into the local. The `if` must be the first statement that mentions the parameter, have no `else`, test `typeof` of the parameter against a string with `==`, `===`, `!=` or `!==`, and only assign parameters (in statements or comma expressions), writing the shuffled one once and reading it no more after that write; no closure in the `if` may mention it, and the function must not read `arguments` (which aliases the parameters of a sloppy-mode function). Outside that pattern the parameter stays one binding. One copy of the function takes one type per parameter: when the program's calls pass the argument values the test tells apart (a callback from one call and an options object from another), conversion fails with `cannot infer the type of parameter opts: conflicting types: fn | record (the calls pass it values the opening typeof test tells apart; ...)`.
+
 ### Constant-argument evidence and dead code
 
 A call of a top-level function whose body is `return <test>` narrows its argument as the test would (`if (isValidCode(messageOrCode))`), and with constant-argument evidence it narrows further: when every call of a constructor or function passes a parameter a constant or a value of a known kind (`new DOMException(DOMException.NOT_FOUND_ERR, ...)`, `new DOMException('text', name)`), the guard is evaluated at compile time on each constant number, so a branch only constants that fail the guard reach sees no numbers (the else branch of `isValidDomExceptionCode` only sees strings, and `message` stays a `string`). The same evidence proves `NAMES[code]` in bounds when every constant is an index of an unchanged module array.
@@ -333,7 +335,7 @@ What a function may change (used to prove an index stays in bounds) is the union
 
 ## Step 4: lowering
 
-`src/js-emit.mjs` lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken from the names the program imports, and class members by name: a member is kept when the program names it, or reachable package code reads, writes or calls a property of that name on a receiver that may be a package object (receivers inferred to be strings, arrays, records or other values do not count), or uses the name as a string.
+`src/js-emit.mjs` lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken from the names the program imports, and class members by name: a member is kept when the program names it, or reachable package code reads, writes or calls a property of that name on a receiver that may be a package object (receivers inferred to be strings, arrays, records or other values do not count), or uses the name as a string. A method that only the program's names keep (a program function or record field that happens to share its name) and that no call of the package or the program passes anything is left out: nothing could type its parameters.
 
 Constructor functions become `class` declarations with typed fields and members; a derived constructor function that never calls its base constructor passes a flag (`super(undefined, ..., true)`) that skips the base body, as JavaScript never runs it; a chain of such constructors skips every base.
 
@@ -542,6 +544,61 @@ Class discriminants and calls (the DOM's `nodeType`):
 - `switch` on an expression with effects (`source.charAt(tagStart + 1)`) evaluates it once.
 
 The SAX parser uses a global regular expression for locator updates. Nested helpers borrow the entity replacement callback. Its switch clauses fall through in source order, and namespace declarations write both the inherited and local dictionaries. The integration test compiles the installed package and compares parsing, navigation and serialization of four OOXML parts with Node. It also checks the error name and message for mismatched opening and closing tags.
+
+## lib.dom types for xmldom trees
+
+A program may type the trees xmldom builds with the DOM's own interfaces, as code written for
+browsers and Node.js alike does:
+
+```ts
+import { DOMParser } from '@xmldom/xmldom';
+
+export type XmlElement = Element;
+
+export function parseXml(text: string): Document {
+  return new DOMParser().parseFromString(text, 'application/xml') as unknown as Document;
+}
+
+export function elements(parent: ParentNode): XmlElement[] {
+  const result: XmlElement[] = [];
+  const nodes = parent.childNodes;
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index];
+    if (node && node.nodeType === 1) result.push(node as XmlElement);
+  }
+  return result;
+}
+```
+
+Node.js has no DOM, so every value of such a type is an xmldom object at run time. With
+`--compile-package @xmldom/xmldom`, each reference to one of these lib.dom types in the
+program's modules names the compiled xmldom class instead (`src/dom-types.mjs`):
+
+| lib.dom | xmldom class |
+|---|---|
+| `Node`, `ParentNode`, `ChildNode` | `Node` |
+| `Element`, `Document` (and `XMLDocument`), `Attr`, `CharacterData`, `Text`, `Comment`, `CDATASection`, `ProcessingInstruction`, `DocumentFragment`, `DocumentType`, `NamedNodeMap`, `NodeList` | the class of the same name |
+| `NodeListOf<T>` | `NodeList` |
+
+The checker then verifies every member the program uses against the class that runs, as
+inference typed it, and the values are xmldom's objects in the generated code: `===`, `WeakSet`
+and `WeakMap` keys, `nodeType` tests and casts back to the type a value already has
+(`parseFromString(...) as unknown as Document`) work as on any compiled class.
+
+- **Receivers xmldom may leave empty.** lib.dom declares some members present that xmldom's
+  classes may hold as `null` or `undefined` (an `Element`'s `childNodes`, its `attributes`, a
+  document's `documentElement`). A property read, element read or method call through such a
+  member (`parent.childNodes.length`) gets a non-null assertion: JavaScript throws a `TypeError`
+  there, and the generated code panics.
+- **Fails at conversion.** Any other difference from lib.dom is a type error, reported with a
+  note naming the mapping: a DOM member xmldom lacks (`querySelector`), or a value whose
+  inferred xmldom type is wider than lib.dom's passed where only lib.dom's fits (an `Element`'s
+  `tagName` is `string | undefined` on xmldom's `Node`, where every field it shares with its
+  subclasses is declared). Another value cast to one of these types (a class of the program
+  `as unknown as Element`) is a cast through `unknown` to another type, which fails, since
+  JavaScript would keep the other object. Without `--compile-package @xmldom/xmldom`, a function
+  taking or returning one of these types fails with a note saying so. Other lib.dom types (the
+  HTML element interfaces, `HTMLCollection`) are not mapped.
 
 ## Constructs added for xmldom
 

@@ -91,11 +91,35 @@ An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (l
 
 Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again, fail at conversion: the shared-buffer model behind them (a buffer handle with views of `(buffer, byteOffset, length)`) is not implemented yet.
 
+### The buffer of a returned window
+
+A streaming buffer often grows inside a function that returns a window of it, and the caller then widens the window back to the whole buffer (fflate's `Inflate`):
+
+```ts
+function inflt(dat: Uint8Array, st: State, buf: Uint8Array): Uint8Array {
+  // ... writes into buf, or into a larger copy it assigns to buf ...
+  return buf.subarray(0, st.b);
+}
+const dt = inflt(this.p, this.s, this.o);
+this.ondata(slc(dt, bts, this.s.b));
+this.o = new Uint8Array(dt.buffer, dt.byteOffset); // the whole (possibly grown) buffer
+```
+
+`new Uint8Array(dt.buffer, dt.byteOffset)` and `new Uint8Array(dt.buffer)` are the whole buffer, sharing its bytes as in JavaScript, when:
+
+- `dt` is a `const` local bound to a call of a function whose every `return` (each arm of a conditional) is `buf.subarray(0, end?)` (also `subarray()`) or a whole Uint8Array, of bytes that start their buffer and cover it.
+- The compiler proves that the bytes start and cover their buffer. It follows each value back to where the value was made, through locals and parameters (every call site of a function that is only called by name), and through class fields (the initializer and every write). The value must come from `new Uint8Array(length | values | typedArray | buffer)`, `slice`, `Uint8Array.of`/`from`, a function whose results all qualify, or this constructor itself.
+- `dt` is only read (elements, `length`, `byteLength`, `byteOffset`, `slice` and other reading methods, arguments of parameters that only read). It is not captured by a closure, and it is not used after the constructor. The constructor is in the block that declares `dt`, outside loops and functions within that block.
+
+Such a function returns its bytes with the window's end, resolved as `subarray` resolves it, and makes `Uint8Array`s [shared handles](sharing.md#representation). `dt` holds a copy of the window, as for other calls of the function. The constructor gives back the function's bytes. `dt.byteOffset` is 0. Anything else fails at conversion and names the rule it breaks: a window that may start after its buffer's first byte, an offset other than `dt.byteOffset`, `dt` written, viewed again or read after the constructor, or a constructor inside a loop.
+
+A read-only `const w = bytes.subarray(a, b)` of shared bytes is exact as a copy when nothing can write bytes before its last use. Its uses follow it in its block. Each use reads it, or is the source of the `set` call that is its last use. `set` reads all of its source before it writes, even within one buffer. Nothing from the declaration up to that `set` calls code, writes elements, or allocates other than a typed array from a length: fflate's rolling window `const w = this.o.subarray(b - 32768, b); if (this.o.length > n) this.o = new Uint8Array(m); this.o.set(w);`.
+
 ### Not supported
 
 A callback over an array of owned `Uint8Array`s (`chunks.map((chunk: Uint8Array) => chunk.length)`) may declare its parameter `Uint8Array`: it borrows the element.
 
-Typed arrays over part of a buffer (`new Uint8Array(buffer, offset)`), other typed arrays over an `ArrayBuffer`, the results of `sort`/`reverse` and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
+Typed arrays over part of a buffer (`new Uint8Array(buffer, offset)`, except [the buffer of a returned window](#the-buffer-of-a-returned-window)), other typed arrays over an `ArrayBuffer`, the results of `sort`/`reverse` and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 
 ## `DataView`
 

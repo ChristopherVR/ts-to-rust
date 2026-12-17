@@ -142,6 +142,106 @@ test('packages with CommonJS and ESM declarations take the program calls as evid
   `, ['--compile-package', 'dual']);
 });
 
+// fflate's overloaded constructors shuffle their arguments in an opening `if`:
+// `if (typeof opts == 'function') cb = opts, opts = {};` retypes `opts` from the callback to an
+// options object. The argument and the local after the prologue are typed separately.
+const shuffle = {
+  shuffle: {
+    'package.json': JSON.stringify({ name: 'shuffle', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export interface StreamOptions { level?: number }
+      export type Handler = (chunk: number, final: boolean) => void;
+      export declare class Stream {
+        constructor(opts: StreamOptions, cb?: Handler);
+        constructor(cb?: Handler);
+        ondata: Handler;
+        push(n: number, final: boolean): void;
+      }
+      export declare function scale(data: number[], opts?: StreamOptions): number[];
+      export declare function label(name: string, prefix?: string | number): string;
+      export declare function wrapped(): string;
+    `,
+    'index.js': `
+      var Stream = /*#__PURE__*/ (function () {
+        function Stream(opts, cb) {
+          // no StrmOpt here
+          if (typeof opts == 'function')
+            cb = opts, opts = {};
+          this.ondata = cb;
+          this.level = opts ? opts.level || 2 : 1;
+        }
+        Stream.prototype.push = function (n, final) { this.ondata(n * this.level, final); };
+        return Stream;
+      }());
+      exports.Stream = Stream;
+      function scale(data, opts) {
+        if (typeof opts != 'object') { opts = { level: 3 }; }
+        return data.map(function (n) { return n * opts.level; });
+      }
+      exports.scale = scale;
+      function label(name, prefix) {
+        if (typeof prefix === 'number') prefix = '#' + prefix;
+        return (prefix || '') + name;
+      }
+      exports.label = label;
+      // Each call of a module function has its own copy: one passes a callback, one options.
+      function wrap(opts, cb) {
+        if (typeof opts == 'function') {
+          cb = opts;
+          opts = { n: 7 };
+        }
+        return cb(opts.n);
+      }
+      function twice(n) { return n * 2; }
+      exports.wrapped = function () { return wrap(twice) + ',' + wrap({ n: 5 }, twice); };
+    `,
+  },
+};
+
+test('package parameters retyped by an argument-shuffling prologue match JavaScript', async t => {
+  await matchesNode(t, [shuffle], `
+    import { Stream, label, scale, wrapped } from 'shuffle';
+    export function streamed(): string {
+      let out = '';
+      const s = new Stream((chunk, final) => { out += chunk + ':' + final + ' '; });
+      s.push(3, false);
+      s.push(4, true);
+      const t = new Stream();
+      t.ondata = chunk => { out += '[' + chunk + ']'; };
+      t.push(5, true);
+      return out;
+    }
+    export function scaled(): string { return scale([1, 2]).join(',') + '/' + scale([1, 2], { level: 5 }).join(','); }
+    export function labels(): string { return label('a') + label('b', 7) + label('c', 'x:'); }
+    export function wraps(): string { return wrapped(); }
+  `, ['--compile-package', 'shuffle']);
+});
+
+test('argument-shuffling prologues fail closed on arguments of both kinds and outside the pattern', t => {
+  const cases = [
+    // One constructor takes a callback from one call and options from another.
+    ["import { Stream } from 'shuffle';\nexport function g(): number { new Stream(() => {}); new Stream({ level: 2 }); return 1; }\n",
+      undefined, /index\.js:\d+:\d+: cannot infer the type of parameter opts: conflicting types: fn \| record \(the calls pass it values the opening typeof test tells apart/u],
+    // `arguments` aliases the parameters of a sloppy-mode function: no split.
+    ["import { Stream } from 'shuffle';\nexport function g(): number { new Stream(() => {}); return 1; }\n",
+      text => text.replace('this.ondata = cb;', 'this.ondata = cb; this.n = arguments.length;'),
+      /index\.js:\d+:\d+: cannot infer the type of parameter opts: conflicting types: fn \| record$/mu],
+    // A read of the parameter after its write in the prologue: no split.
+    ["import { Stream } from 'shuffle';\nexport function g(): number { new Stream(() => {}); return 1; }\n",
+      text => text.replace('cb = opts, opts = {};', 'cb = opts, opts = {}, cb = opts.f || cb;'),
+      /index\.js:\d+:\d+: cannot infer the type of parameter opts: conflicting types: fn \| record$/mu],
+  ];
+  for (const [entry, change, message] of cases) {
+    const files = { ...shuffle.shuffle };
+    if (change) files['index.js'] = change(files['index.js']);
+    const { write, compile } = workspace(t, [{ shuffle: files }]);
+    write('entry.ts', entry);
+    const result = compile('--compile-package', 'shuffle');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, message);
+  }
+});
+
 test('package inference preserves multiple typed array kinds in fields and returned values', async t => {
   await matchesNode(t, [{ samples: {
     'package.json': JSON.stringify({ name: 'samples', main: 'index.js', types: 'index.d.ts' }),
@@ -298,6 +398,64 @@ async function matchesNode(t, packages, source, flags, modules = {}, external = 
   assert.equal(output.stdout, lines.map(line => line + '\n').join(''));
   return readFileSync(join(root, 'generated.rs'), 'utf8');
 }
+
+// xpath's `nodeAt(this.nodes, this.iteratorIndex)`: fields a constructor sets only for some
+// kinds of result, so both the array and the index may be undefined.
+test('an element read of a maybe-undefined array at a maybe-undefined index matches Node', async t => {
+  await matchesNode(t, [{ results: {
+    'package.json': JSON.stringify({ name: 'results', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      var nodeAt = function (nodes, index) {
+        var node = nodes[index];
+        return node === undefined ? null : node;
+      };
+      function Result(kind, v) {
+        if (kind !== 2) this.nodes = v;
+        if (kind === 1) this.i = 0;
+      }
+      Result.prototype.size = function () { return this.nodes === undefined ? -1 : this.nodes.length; };
+      Result.prototype.next = function () {
+        var node = nodeAt(this.nodes, this.i);
+        if (node !== null) this.i++;
+        return node;
+      };
+      exports.run = function () {
+        var r = new Result(1, ['a', 'b']);
+        var out = [r.next(), r.next(), r.next()].join(',') + ':' + new Result(2, []).size();
+        return out + ':' + new Result(3, ['x']).next();
+      };`,
+  } }], `import { run } from 'results'; export function main(): string { return run(); }`,
+  ['--compile-package', 'results']);
+});
+
+// xmldom's ElementAttributes.getLocalName(i), which nothing calls, while the program has a
+// function and a record field named getLocalName: the method is left out.
+test('a method only a program name of the same name keeps, and nothing calls, is left out', async t => {
+  await matchesNode(t, [{ attrs: {
+    'package.json': JSON.stringify({ name: 'attrs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function names(list: string[]): string;',
+    'index.js': `
+      function Attrs() {}
+      Attrs.prototype = {
+        add: function (q) { this[this.length++] = { qName: q }; },
+        length: 0,
+        getLocalName: function (i) { return this[i].localName; },
+        getQName: function (i) { return this[i].qName; },
+      };
+      exports.names = function (list) {
+        var a = new Attrs();
+        for (var i = 0; i < list.length; i++) a.add(list[i]);
+        var out = '';
+        for (var j = 0; j < a.length; j++) out += a.getQName(j) + ';';
+        return out;
+      };`,
+  } }], `import { names } from 'attrs';
+function getLocalName(name: string): string { return name.slice(name.indexOf(':') + 1); }
+const deps = { getLocalName };
+export function main(): string { return names(['a:x', 'b:y']).split(';').map(name => deps.getLocalName(name)).join(','); }`,
+  ['--compile-package', 'attrs']);
+});
 
 test('package locals can change between instances and primitives and update missing counters', async t => {
   await matchesNode(t, [{ values: {
@@ -6412,6 +6570,156 @@ test('properties telling classes apart and calls of function values match JavaSc
 test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => {
   const source = readFileSync(join(fixtures, '..', 'xmldom-parts', 'entry.ts'), 'utf8');
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);
+});
+
+// A program typing xmldom's trees with lib.dom's interfaces (`Element`, `Document`, `Node`,
+// `ParentNode`, `ChildNode`, `NodeListOf`, `Attr`), as code written for browsers and Node alike
+// does: the types name the compiled xmldom classes.
+const LIB_DOM_PROGRAM = `
+import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+
+type XmlDocument = Document;
+type XmlElement = Element;
+type XmlNode = Node;
+type XmldomNode = Parameters<InstanceType<typeof XMLSerializer>['serializeToString']>[0];
+
+const crlfDeclarations = new WeakSet<XmlNode>();
+
+const normalizeXmlLineEndings = (text: string): string => text.replace(/\\r\\n?/g, '\\n');
+
+function parseXml(xml: string, label = 'OOXML', warningsAsErrors = false, onWarning?: (message: string) => void): XmlDocument {
+  let parseError = '';
+  let parsed: XmlDocument;
+  try {
+    parsed = new DOMParser({
+      locator: false,
+      normalizeLineEndings: normalizeXmlLineEndings,
+      onError: (level, message) => {
+        if (level === 'warning') onWarning?.(message);
+        if (level !== 'warning' || warningsAsErrors) parseError = message;
+      },
+    }).parseFromString(xml, 'application/xml') as unknown as XmlDocument;
+  } catch (error) {
+    throw new Error(\`Invalid \${label} XML: \${error instanceof Error ? error.message : String(error)}\`, { cause: error });
+  }
+  if (parseError || !parsed.documentElement) throw new Error(\`Invalid \${label} XML: \${parseError || 'missing root element'}\`);
+  if (/^<\\?xml[^>]*\\?>\\r\\n/.test(xml)) crlfDeclarations.add(parsed);
+  return parsed;
+}
+
+function buildXml(node: XmlNode): string {
+  const xml = new XMLSerializer().serializeToString(node as unknown as XmldomNode);
+  return crlfDeclarations.has(node) ? xml.replace(/^(<\\?xml[^>]*\\?>)\\n/, '$1\\r\\n') : xml;
+}
+
+const isElement = (node: Node): node is XmlElement => node.nodeType === 1;
+function elements(parent: ParentNode): XmlElement[] {
+  const result: XmlElement[] = [];
+  const nodes = parent.childNodes;
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index];
+    if (node && isElement(node)) result.push(node);
+  }
+  return result;
+}
+const size = (nodes: NodeListOf<ChildNode> | null): number => nodes ? nodes.length : -1;
+const textContent = (element: XmlElement): string => element.textContent ?? '';
+function named(element: XmlElement | null | undefined, local: string, ns: string, lenient = true): boolean {
+  if (!element || element.localName !== local) return false;
+  return element.namespaceURI === ns || (lenient && !element.namespaceURI);
+}
+function first(parent: ParentNode | null | undefined, local: string, ns: string): XmlElement | undefined {
+  if (!parent) return undefined;
+  const nodes = parent.childNodes;
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index];
+    if (node && isElement(node) && named(node, local, ns)) return node;
+  }
+  return undefined;
+}
+function attr(element: XmlElement | null | undefined, local: string, ns: string, prefix: string): string | undefined {
+  return element?.getAttributeNS(ns, local) ?? element?.getAttribute(\`\${prefix}:\${local}\`) ?? undefined;
+}
+function forEachDescendantNS(root: ParentNode, matches: (element: XmlElement) => boolean, visit: (element: XmlElement) => void): void {
+  let node: Node | null = root.firstChild;
+  while (node) {
+    if (node.nodeType === 1 && matches(node as XmlElement)) visit(node as XmlElement);
+    if (node.firstChild) node = node.firstChild;
+    else {
+      while (node && node !== (root as Node) && !node.nextSibling) node = node.parentNode;
+      node = node && node !== (root as Node) ? node.nextSibling : null;
+    }
+  }
+}
+
+const PART = '<?xml version="1.0" encoding="UTF-8"?>\\r\\n<w:document xmlns:w="urn:w" xmlns:r="urn:r">'
+  + '<w:body><w:p r:id="rId1" w:val="a &amp; b">Hello <w:r>wide</w:r> world</w:p><w:p/><x>plain</x></w:body></w:document>';
+
+export function main(): string {
+  const doc = parseXml(PART);
+  const root = doc.documentElement;
+  const body = first(root, 'body', 'urn:w');
+  const out: string[] = [String(root.tagName), String(body?.nodeName), String(size(body?.childNodes ?? null))];
+  for (const el of elements(body!)) {
+    out.push([el.localName, String(el.prefix), String(named(el, 'p', 'urn:w')), String(attr(el, 'id', 'urn:r', 'r')),
+      String(el.getAttribute('w:val')), textContent(el), String(el.attributes.length)].join(':'));
+  }
+  forEachDescendantNS(doc, element => element.localName === 'r', element => out.push('found ' + element.tagName));
+  const added = doc.createElementNS('urn:w', 'w:tab');
+  added.setAttribute('w:pos', '720');
+  body!.appendChild(added);
+  out.push(JSON.stringify(buildXml(doc)));
+  out.push(JSON.stringify(buildXml(added)));
+  return out.join('\\n');
+}
+
+export function malformed(): string {
+  const out: string[] = [];
+  for (const text of ['<a>x\\r\\ny</a>', '<a></b>', '<a x="1" x="2"/>', '', '<a>&nbsp;</a>', '<a x=1/>', '<?xml version="1.0"?><a/><b/>']) {
+    let warnings = '';
+    try {
+      const xml = buildXml(parseXml(text, 'DOCX', false, message => { warnings += 'warning: ' + message; }));
+      out.push(warnings + xml);
+    } catch (error) {
+      out.push(error instanceof Error ? error.message : 'not an Error');
+    }
+  }
+  return out.join('\\n');
+}
+`;
+
+test('lib.dom types name the compiled xmldom classes and match Node', async t => {
+  await matchesNode(t, [{ installed: '@xmldom/xmldom' }], LIB_DOM_PROGRAM, ['--compile-package', '@xmldom/xmldom']);
+});
+
+// Only xmldom's objects have lib.dom's node types: another value cast to one, a DOM member
+// xmldom lacks, and lib.dom node types without xmldom compiled from source fail at conversion.
+test('lib.dom node types fail closed for values xmldom did not make', t => {
+  const { write, compile } = workspace(t, [{ installed: '@xmldom/xmldom' }]);
+  const failure = (source, flags) => {
+    write('entry.ts', source);
+    const result = compile(...flags);
+    assert.notEqual(result.status, 0, result.stdout);
+    return result.stderr;
+  };
+  const xmldom = ['--compile-package', '@xmldom/xmldom'];
+  assert.match(failure(`
+import { DOMParser } from '@xmldom/xmldom';
+class Fake { localName = 'fake'; }
+function root(text: string): Element {
+  return text ? new DOMParser().parseFromString(text, 'text/xml').documentElement! as unknown as Element : new Fake() as unknown as Element;
+}
+export function main(): string { return String(root('<a/>').localName); }
+`, xmldom), /entry\.ts:5:\d+: a cast through unknown to another type is unsupported: JavaScript would keep the Fake value/u);
+  assert.match(failure(`
+import { DOMParser } from '@xmldom/xmldom';
+function first(element: Element): string { return String(element.querySelector('b')?.localName); }
+export function main(): string { return first(new DOMParser().parseFromString('<a><b/></a>', 'text/xml').documentElement as unknown as Element); }
+`, xmldom), /entry\.ts:3:\d+: TS2339: Property 'querySelector' does not exist on type 'Element'\. \(lib\.dom's node types name the @xmldom\/xmldom classes compiled from source/u);
+  assert.match(failure(`
+function name(element: Element): string { return element.localName; }
+export function main(): string { return typeof name; }
+`, []), /unsupported parameter type: Element \(lib\.dom's Element: Node\.js has no DOM, so its objects are those of @xmldom\/xmldom, which needs --compile-package @xmldom\/xmldom\)/u);
 });
 
 test('xmldom builds, navigates and serializes a DOM like Node', async t => {
