@@ -17,6 +17,15 @@ release workflow uses it as the GitHub release notes.
   value` instead of failing at conversion. `import()` paths built from templates or `+` whose
   parts are finite unions of literals select their module, and an alternative that is a relative
   path naming no file rejects with Node.js's `ERR_MODULE_NOT_FOUND` error and timing.
+- Event loop and promises: a `catch` or `then` rejection handler of another result type may be
+  async or return a promise (`load().catch(async (e: Error) => e.message.length)`); the derived
+  promise adopts it with Node.js's jobs. So may an async function returning a promise of a narrower
+  value. `find` and `filter` with a predicate proving several union members (`x is string | number`)
+  give the smaller union. In a graph with top-level `await`, top-level code can call
+  `process.nextTick`, run in Node.js's ES module order. The test harness now runs Node.js's side as
+  an ES module, as `node entry.ts` runs the program, so the first call sees the same order of ticks
+  and promise jobs as compiled code. The docs now say which `DecompressionStream` and
+  `CompressionStream` timings are not exact.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

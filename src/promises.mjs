@@ -240,7 +240,7 @@ export function createPromiseLowering(ctx) {
     if (!inner) return undefined;
     // `Promise.reject(error)` is a promise of any type.
     if (value.ir?.kind === 'promisereject') return { ...value.ir, type: target };
-    if (promisedOf(value.type)) return undefined;
+    if (promisedOf(value.type)) return adoptedReturns.has(node) ? promiseView(value, target, node) : undefined;
     if (inner === 'void') {
       if (value.ir?.kind !== 'void' && !(value.type === 'undefined' && !value.null) && value.type !== 'unit') {
         fail(node, `expected ${target}, got ${value.type}`);
@@ -248,6 +248,29 @@ export function createPromiseLowering(ctx) {
       return { kind: 'promisevalue', value: { kind: 'void' } };
     }
     return { kind: 'promisevalue', value: ctx.coerce(value, inner, node) };
+  }
+
+  // The values a `then` or `catch` handler returns where the derived promise holds a wider
+  // value than they promise: only adopted, so a view of them (`promiseView`) is returned.
+  const adoptedReturns = new WeakSet();
+
+  // `value`, a promise a handler returns, seen as `target`, a promise of a wider value
+  // (`load().catch(async (e: Error) => e.message.length)` of a `Promise<string>`): the derived
+  // promise adopts `value` itself, with the same jobs, and passes its value on converted.
+  function promiseView(value, target, node) {
+    const from = promisedOf(value.type);
+    const to = promisedOf(target);
+    if (!from || !to || from === to || from === 'void' || to === 'void') return undefined;
+    const name = ctx.receiverName();
+    const converted = ctx.coerce({ type: from, ir: { kind: 'variable', name } }, to, node);
+    return { kind: 'promisethen', type: target, input: value.ir, view: true,
+      fulfilled: { kind: 'detached', params: [{ name, type: from }], result: to, body: [{ kind: 'return', value: converted }] } };
+  }
+
+  // The values a function that adopts what it returns returns (see `adoptedReturns`).
+  function markAdoptedReturns(fnNode) {
+    const values = ts.isBlock(fnNode.body) ? returnsOf(fnNode.body).map(statement => statement.expression) : [fnNode.body];
+    for (const value of values) if (value) adoptedReturns.add(value);
   }
 
   // The return statements of a function body (not of functions nested in it).
@@ -316,6 +339,7 @@ export function createPromiseLowering(ctx) {
     const inner = promisedOf(result);
     if (!inner) fail(fnNode.type ?? fnNode, 'an async function must return a Promise of a supported type');
     const adopt = adopts(fnNode);
+    if (adopt) markAdoptedReturns(fnNode);
     const body = [...prefix, ...bodyStatements(fnNode, scope, adopt ? result : inner)];
     return { kind: 'async', result: inner, body, adopt, owns };
   }
@@ -604,13 +628,23 @@ export function createPromiseLowering(ctx) {
     if (isAsync(fnNode)) {
       const type = valueType(returnTypeOf(fnNode));
       if (!type) fail(fnNode, `unsupported async ${what}`);
-      if (adoptAs ? type !== adoptAs : type !== result && result !== 'void') fail(fnNode, `${what} result type does not match`);
-      const ir = ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, type, wrapped, false));
+      // A handler promising a narrower value than the derived promise holds: a view of its
+      // promise.
+      const widened = adoptAs && type !== adoptAs && promisedOf(type) !== 'void' && promisedOf(adoptAs) !== 'void';
+      if (!widened && (adoptAs ? type !== adoptAs : type !== result && result !== 'void')) fail(fnNode, `${what} result type does not match`);
+      let ir = ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, type, wrapped, false));
+      if (widened) {
+        ir = promiseView({ type, ir }, adoptAs, fnNode);
+        return { kind: 'detached', params: declared, result: adoptAs, body: [{ kind: 'return', value: ir }] };
+      }
       // A callback whose result is ignored (a timer's) discards the promise.
       const body = result === 'void' && !adoptAs ? [{ kind: 'expr', value: ir }] : [{ kind: 'return', value: ir }];
       return { kind: 'detached', params: declared, result: adoptAs ? type : result, body };
     }
-    if (adoptAs) returns = adoptAs;
+    if (adoptAs) {
+      returns = adoptAs;
+      markAdoptedReturns(fnNode);
+    }
     const body = [...wrapped, ...ctx.withFunction(fnNode, () => bodyStatements(fnNode, scope, returns))];
     return { kind: 'detached', params: declared, result: returns, body };
   }
@@ -1049,7 +1083,7 @@ export function createPromiseLowering(ctx) {
       const passed = { kind: 'variable', name: '__tsr_passed' };
       const wider = ctx.coerce({ type: value, ir: passed }, result, node);
       ir.fulfilled = { kind: 'detached', params: [{ name: '__tsr_passed', type: value }], result: adopt ? type : result,
-        body: [{ kind: 'return', value: adopt ? { kind: 'promiseof', value: wider } : wider }] };
+        body: [{ kind: 'return', value: adopt ? { kind: 'promisevalue', value: wider } : wider }] };
     }
     return { type, ir };
   }
@@ -1585,5 +1619,5 @@ export function createPromiseLowering(ctx) {
 
   return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue, newError,
     getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, widenHandler, tupleItem,
-    defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
+    defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, isNextTick, hasSymbolReason: () => symbolReason };
 }

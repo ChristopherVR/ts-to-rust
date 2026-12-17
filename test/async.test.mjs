@@ -4366,6 +4366,55 @@ export async function caught(): Promise<string> {
 `, ['caught']);
 });
 
+// A handler that is async or returns a promise of a narrower value than the derived promise
+// holds: the derived promise adopts the handler's promise with the spec's jobs (two after it
+// settles), and its value passes on as the wider value. Async functions returning a narrower
+// promise from a catch clause adopt it the same way.
+test('catch and then handlers returning promises of another type adopt them with Node job order', async t => {
+  await compareAwaited(t, `
+async function load(fail: boolean): Promise<string> { if (fail) throw new Error('bad'); return 'ok'; }
+async function slow(n: number): Promise<number> { await null; await null; return n; }
+function ticks(log: string[], tag: string): void {
+  Promise.resolve().then(() => log.push(tag + '1')).then(() => log.push(tag + '2')).then(() => log.push(tag + '3')).then(() => log.push(tag + '4')).then(() => log.push(tag + '5')).then(() => log.push(tag + '6'));
+}
+export async function a(): Promise<string> {
+  const log: string[] = [];
+  const p = load(true).catch(async (e: Error) => e.message.length);
+  ticks(log, 'a');
+  log.push(String(await p));
+  const q = load(false).then(undefined, (e: Error) => Promise.resolve(e.message.length));
+  ticks(log, 'b');
+  log.push(String(await q));
+  const r = load(true).then(s => s, (e: Error) => slow(e.message.length));
+  ticks(log, 'c');
+  log.push(String(await r));
+  const s = load(true).catch(async (e: Error): Promise<number> => { await null; throw new Error('again ' + e.message); });
+  ticks(log, 'd');
+  try { await s; } catch (e) { log.push((e as Error).message); }
+  const u = load(true).catch((e: Error) => { if (e.message === 'x') return Promise.resolve(1); return slow(2); });
+  ticks(log, 'e');
+  log.push(String(await u));
+  const v = load(false).catch(async () => 7);
+  ticks(log, 'f');
+  log.push(String(await v));
+  const w = load(true).then(async s => s.length > 1, async (e: Error) => e.message);
+  ticks(log, 'g');
+  log.push(String(await w));
+  return log.join(' ');
+}
+async function tried(fail: boolean): Promise<string | number> {
+  try { return await load(fail); } catch (e) { return slow(5); }
+}
+export async function b(): Promise<string> {
+  const log: string[] = [];
+  const p = tried(true);
+  ticks(log, 'h');
+  log.push(String(await p));
+  return log.join(' ');
+}
+`, ['a', 'b']);
+});
+
 // `await p` of a `Promise<T> | undefined` (or `| null`) awaits the promise when it is set, so a
 // rejection throws into the catch clause; otherwise it gives the empty value. Either takes one job.
 test('awaiting an optional promise awaits it when it is set', async t => {
