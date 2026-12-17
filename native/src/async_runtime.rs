@@ -452,7 +452,7 @@ pub mod __tsr_async {
     /// (`cfg(test)`) it panics with that line instead, so a test harness reports it rather
     /// than exiting.
     fn uncaught(error: &Error) -> ! {
-        fatal(::std::format!("{error}"))
+        fatal(error.uncaught_line())
     }
 
     /// An unhandled rejection: Node.js's `UnhandledPromiseRejection` line for a reason that is

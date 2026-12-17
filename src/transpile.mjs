@@ -2347,7 +2347,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (target === DYN) return dynamic.box(value, node).ir;
     // An optional property holding a dynamic value (`meta?: unknown`).
     if (definedOf(target) === DYN && value.type !== 'undefined') return { kind: 'some', value: coerce(value, DYN, node) };
-    if (value.type === DYN && value.instanceRead) {
+    if (value.type === DYN && value.instanceRead && !(value.definedType && value.definedType === (definedOf(target) ?? target))) {
       // `(e as Error).message` of a thrown object without one is undefined, not a string (and
       // TypeScript narrows an optional local it is assigned to by the claimed type).
       fail(node, 'a property of a caught value that may be an object of a class not extending Error can be undefined'
@@ -17786,6 +17786,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const yielded = generators.statement(update, locals);
     if (yielded) return yielded;
+    const caughtWrite = caughtInstanceWrite(update, locals);
+    if (caughtWrite) return [{ kind: 'expr', value: caughtWrite.ir }];
     const dynamicUpdate = dynamic.update(update, locals);
     if (dynamicUpdate) return dynamicUpdate;
     const byteUpdate = host.bufferUpdate(update, locals);
@@ -18544,6 +18546,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       .sort((a, b) => depth(b) - depth(a));
   }
 
+  // Whether the program may throw or reject with a value that is not an object (a primitive or a
+  // function): a `throw`, or a call of a function named `reject`, `throw` or `abort`, whose value's
+  // type does not rule one out, or a use of a function named `reject` other than a call. A rethrow
+  // of a catch binding passes its value on. Conservative: it looks at every source file.
+  let primitiveThrows;
+  function mayThrowPrimitives() {
+    if (primitiveThrows !== undefined) return primitiveThrows;
+    const objectLike = node => {
+      const symbol = ts.isIdentifier(node) && checker.getSymbolAtLocation(node);
+      if (symbol?.valueDeclaration && ts.isCatchClause(symbol.valueDeclaration.parent)) return true;
+      const type = checker.getTypeAtLocation(node);
+      return (type.isUnion() ? type.types : [type]).every(part => part.flags & ts.TypeFlags.Object
+        && !part.getCallSignatures().length && !part.getConstructSignatures().length);
+    };
+    const calleeName = callee => ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
+    let found = false;
+    const visit = node => {
+      if (found) return;
+      if (ts.isThrowStatement(node) && !objectLike(node.expression)) found = true;
+      else if (ts.isCallExpression(node) && ['reject', 'throw', 'abort'].includes(calleeName(node.expression))) {
+        if (!node.arguments.length ? calleeName(node.expression) !== 'abort' : !objectLike(node.arguments[0])) found = true;
+      } else if (ts.isIdentifier(node) && node.text === 'reject' && !(ts.isCallExpression(node.parent) && node.parent.expression === node)
+          && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
+            && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent)
+          && !(ts.isParameter(node.parent) && node.parent.name === node)) found = true;
+      ts.forEachChild(node, visit);
+    };
+    for (const file of program.getSourceFiles()) if (!file.isDeclarationFile && !isDefaultLibrary(file)) visit(file);
+    primitiveThrows = found;
+    return found;
+  }
+
   // Whether objects of the class `info` convert to primitives through their own members.
   function customConversion(info) {
     for (let current = info; current; current = current.base) {
@@ -18607,8 +18641,39 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return null;
   }
 
+  // Whether the value of `node` is only read where a copy cannot be told from the value itself:
+  // its length or an element read, a method that neither changes it nor passes it on, or a
+  // conversion to a string or JSON.
+  function readOnlyUse(node) {
+    let child = node;
+    while (ts.isParenthesizedExpression(child.parent) || ts.isNonNullExpression(child.parent)) child = child.parent;
+    const parent = child.parent;
+    const written = target => ts.isBinaryExpression(target.parent) && ts.isAssignmentOperator(target.parent.operatorToken.kind)
+      && target.parent.left === target || ts.isDeleteExpression(target.parent)
+      || (ts.isPrefixUnaryExpression(target.parent) || ts.isPostfixUnaryExpression(target.parent))
+        && [K.PlusPlusToken, K.MinusMinusToken].includes(target.parent.operator);
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === child && !written(parent)) {
+      const called = ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
+      if (!called) return parent.name.text === 'length';
+      if (parent.parent.arguments.some(ts.isSpreadElement)) return false;
+      // An element, or a new array holding the same elements, is read only as it is used.
+      if (['at', 'slice'].includes(parent.name.text)) return readOnlyUse(parent.parent);
+      return ['join', 'includes', 'indexOf', 'lastIndexOf', 'toString'].includes(parent.name.text);
+    }
+    if (ts.isElementAccessExpression(parent) && parent.expression === child && !written(parent)
+        && !(ts.isCallExpression(parent.parent) && parent.parent.expression === parent)) return readOnlyUse(parent);
+    if (ts.isTemplateSpan(parent)) return true;
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.PlusToken) return true;
+    return ts.isCallExpression(parent) && parent.arguments[0] === child && (ts.isIdentifier(parent.expression)
+      && parent.expression.text === 'String' && builtin(parent.expression)
+      || ts.isPropertyAccessExpression(parent.expression) && ts.isIdentifier(parent.expression.expression)
+        && builtin(parent.expression.expression) && (parent.expression.expression.text === 'JSON' && parent.expression.name.text === 'stringify'
+          || parent.expression.expression.text === 'Array' && parent.expression.name.text === 'isArray'));
+  }
+
   // A static value of a thrown object (a field or getter result) as a dynamic value: primitives,
-  // optionals and unions of them; `snapshot` (JSON.stringify, Object.keys) also takes arrays.
+  // optionals and unions of them; `snapshot` (JSON.stringify, Object.keys, a read-only use) also
+  // takes arrays.
   function boxInstanceValue(value, key, node, snapshot) {
     if (value.type === DYN) return value;
     if (!dynamic.unboxable(value.type) && !(snapshot && dynamic.boxable(value.type))) {
@@ -18689,6 +18754,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     if (!instanceReasons) return undefined;
+    const written = caughtInstanceWrite(node, locals);
+    if (written) return written;
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InKeyword) {
       const key = stripParens(node.left);
       const reason = (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) && unnarrowedReason(node.right, locals);
@@ -18709,37 +18776,111 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!reason) return undefined;
     const key = staticReadKey(callee);
     if (key === undefined || OBJECT_PROTOTYPE_KEYS.has(key) || node.arguments.some(ts.isSpreadElement)) fail(node, INSTANCE_READ);
-    // A call of a property that is not a method throws after evaluating the arguments: keep them
-    // free of effects.
+    // JavaScript reads the method (throwing for null and undefined), then evaluates the arguments,
+    // then calls it (throwing when it is not a function). Arguments with effects are evaluated
+    // once, after the read, into locals each class's call takes.
     const pure = arg => ts.isIdentifier(arg) || ts.isLiteralExpression(arg) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(arg.kind);
     const printed = dynamic.calleeText(callee);
-    const missing = receiver => {
-      if (!node.arguments.every(arg => pure(stripParens(arg)))) {
-        fail(node, `calling ${key} of a caught value that may lack that method is unsupported with arguments other than`
-          + ' names and literals; narrow it with instanceof first');
-      }
-      return { type: DYN, ir: { kind: 'dyn', op: 'callmissing', args: [receiver, textLiteral(key)], ...printed ? { name: printed } : {} } };
+    const missing = receiver => ({ type: DYN, ir: { kind: 'dyn', op: 'callmissing', args: [receiver, textLiteral(key)],
+      ...printed ? { name: printed } : {} } });
+    const bound = !node.arguments.every(arg => pure(stripParens(arg)));
+    return { type: DYN, instanceRead: true, instanceCall: true, ir: withReason(reason, name => {
+      const held = { kind: 'caughterror', name };
+      const bindings = [];
+      const values = node.arguments.map(arg => {
+        if (!bound) return undefined;
+        const value = expression(arg, locals);
+        const local = '__tsr_arg' + chainCount++;
+        bindings.push({ kind: 'bind', name: local, value: value.ir });
+        return { type: value.type, ir: { kind: 'variable', name: local }, node: arg };
+      });
+      const dispatched = overThrownClasses(held, (info, object) => {
+        let member;
+        for (let current = info; current && !member; current = current.base) member = current.members.get(key);
+        if (!member || member.kind === 'field' && !funcOf(member.type) && !fnOf(member.type)) {
+          return missing({ kind: 'dyn', op: 'object', args: [] });
+        }
+        if (member.kind !== 'method' || member.static) fail(node, INSTANCE_READ);
+        const fn = dispatch(member, 'method');
+        if (member.binding.generic || fn.rest) {
+          fail(node, `calling ${key} of a caught value is unsupported for a generic method or one with a rest parameter; narrow it with instanceof first`);
+        }
+        const args = bound ? values : node.arguments.map(arg => ({ ...expression(arg, locals), node: arg }));
+        if (bound && args.some((value, index) => isCollection(definedOf(fn.params[index]) ?? fn.params[index]))) {
+          fail(node, `calling ${key} of a caught value with an array or collection argument that has effects is unsupported; narrow it with instanceof first`);
+        }
+        const call = { kind: 'call', name: callName(fn, node.arguments.length), args: [object, ...callArguments(fn, node, args, locals)] };
+        if (fn.result === 'void') {
+          const result = '__tsr_called' + chainCount++;
+          return { type: DYN, ir: { kind: 'bind', name: result, value: { kind: 'dyn', op: 'undefined', args: [] }, effects: [call],
+            then: { kind: 'variable', name: result } } };
+        }
+        return boxInstanceValue({ type: fn.result, ir: call }, key, node, readOnlyUse(node));
+      }, missing(data(held)).ir, true);
+      if (!bound) return dispatched;
+      // Null and undefined throw on the read, before the arguments.
+      const evaluated = wrapBindings(bindings, dispatched);
+      return { kind: 'conditional', test: { kind: 'dyn', op: 'isnullish', args: [data(held)] }, yes: missing(data(held)).ir, no: evaluated };
+    }) };
+  }
+
+  // `e.key = value` of a caught value that is not narrowed, in a program that throws class
+  // instances: the thrown object's own field (or setter) of that name, and for any other reason
+  // what JavaScript does (an Error gains an own property, thrown data changes, a primitive
+  // throws a TypeError). The value is evaluated first. An object whose class has no such field
+  // would gain a property its class does not declare: that fails at conversion.
+  function caughtInstanceWrite(node, locals) {
+    if (!instanceReasons || !ts.isBinaryExpression(node) || node.operatorToken.kind !== K.EqualsToken) return undefined;
+    const target = stripParens(node.left);
+    if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target) || q(target)) return undefined;
+    const reason = unnarrowedReason(target.expression, locals);
+    if (!reason) return undefined;
+    const key = staticReadKey(target);
+    const unsupported = why => fail(node, `writing ${key ?? 'a computed key'} of a caught value that may be an object of a class`
+      + ` not extending Error is unsupported (${why}); narrow it with instanceof first`);
+    if (key === undefined) unsupported('the key is not a literal');
+    if (OBJECT_PROTOTYPE_KEYS.has(key) || ['name', 'message', 'stack', 'cause', 'errors'].includes(key)) {
+      unsupported('an Error keeps its own name, message, stack, cause and errors apart from its other properties');
+    }
+    if (instanceReasons.has(FUNCTION_REASONS)) unsupported('it may be a function');
+    const value = expression(node.right, locals);
+    if (!dynamic.unboxable(value.type)) unsupported(`a ${value.type} value would be copied`);
+    const written = '__tsr_written' + chainCount++;
+    const read = { type: value.type, ir: { kind: 'variable', name: written } };
+    // Each arm changes the object and gives undefined; the assignment's value is the value.
+    const effect = change => {
+      const name = '__tsr_set' + chainCount++;
+      return { type: DYN, ir: { kind: 'bind', name, value: { kind: 'dyn', op: 'undefined', args: [] }, effects: [change],
+        then: { kind: 'variable', name } } };
     };
-    return { type: DYN, instanceRead: true, instanceCall: true, ir: overThrownClasses(reason, (info, object) => {
-      let member;
-      for (let current = info; current && !member; current = current.base) member = current.members.get(key);
-      if (!member || member.kind === 'field' && !funcOf(member.type) && !fnOf(member.type)) {
-        return missing({ kind: 'dyn', op: 'object', args: [] });
-      }
-      if (member.kind !== 'method' || member.static) fail(node, INSTANCE_READ);
-      const fn = dispatch(member, 'method');
-      if (member.binding.generic || fn.rest || fn.forwardCount || fn.params.length !== node.arguments.length) {
-        fail(node, `calling ${key} of a caught value is unsupported unless every argument of the method is given; narrow it with instanceof first`);
-      }
-      const call = { kind: 'call', name: fn.name, args: [object, ...node.arguments.map((arg, index) =>
-        coerce(expression(arg, locals), fn.params[index], arg))] };
-      if (fn.result === 'void') {
-        const name = '__tsr_called' + chainCount++;
-        return { type: DYN, ir: { kind: 'bind', name, value: { kind: 'dyn', op: 'undefined', args: [] }, effects: [call],
-          then: { kind: 'variable', name } } };
-      }
-      return boxInstanceValue({ type: fn.result, ir: call }, key, node, false);
-    }, missing(data(reason)).ir, true) };
+    const ir = withReason(reason, name => {
+      const held = { kind: 'caughterror', name };
+      const data = { kind: 'errorpart', value: held, part: 'data' };
+      const fallback = effect({ kind: 'dyn', op: 'set', args: [data, textLiteral(key), dynamic.box(read, node.right).ir] });
+      return overThrownClasses(held, (info, object) => {
+        let member;
+        for (let current = info; current && !member; current = current.base) member = current.members.get(key);
+        const owner = info.tsName ?? 'a class';
+        if (!member) unsupported(`an object of ${owner} would gain a property its class does not declare`);
+        if (member.kind === 'accessor') {
+          if (!member.set) unsupported(`${owner} has only a getter of that name`);
+          const fn = dispatch(member, 'set');
+          return effect({ kind: 'call', name: fn.name, args: [object, coerce(read, fn.params[0], node.right)] });
+        }
+        if (member.kind !== 'field' || member.static || member.decl?.name && ts.isComputedPropertyName(member.decl.name)) {
+          unsupported(`${owner} has a method of that name`);
+        }
+        if (!['f64', 'text', 'bool'].includes(member.type)) {
+          unsupported(`the field of ${owner} is not a string, number or boolean`);
+        }
+        const receiver = '__tsr_receiver' + chainCount++;
+        return effect({ kind: 'bind', name: receiver, value: object, then: { kind: 'mutate',
+          target: { kind: 'field', object: { kind: 'variable', name: receiver }, field: member.ir }, op: 'assign',
+          args: [coerce(read, member.type, node.right)] } });
+      }, fallback.ir, true);
+    });
+    return { type: value.type, ir: { kind: 'bind', name: written, value: value.ir,
+      then: { kind: 'bind', name: '__tsr_unused' + chainCount++, value: ir, then: read.ir } } };
   }
 
   // A test of a reason that holds for an object of a thrown class (those extending Error included)
@@ -18797,12 +18938,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(node, `reading ${key} of a caught value that may be a function is unsupported; narrow it with typeof first`);
     }
     let fallback;
+    let fallbackType;
     // Without thrown data, the built-in Error path reads name and message (the dynamic view of a
     // reason reads them too, but from the text captured at the throw).
     if (['name', 'message'].includes(key) && ts.isPropertyAccessExpression(node) && !dataReasons) {
       instanceReadBypass = node;
       try {
-        fallback = dynamic.box(expression(node, locals), node);
+        const read = expression(node, locals);
+        fallbackType = read.type;
+        fallback = dynamic.box(read, node);
       } finally {
         instanceReadBypass = undefined;
       }
@@ -18812,16 +18956,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         { kind: 'textliteral', units: Array.from(key, c => c.charCodeAt(0)) },
       ], ...q(node) ? { null: true } : {} } };
     }
-    return { type: DYN, instanceRead: true, ir: overThrownClasses(reason, (info, object) => {
+    // The static type every reason gives the read, when they all give the same primitive (a
+    // string `message` of every thrown class and of the Error path): it can be stored as that type.
+    const types = new Set([fallbackType]);
+    const ir = overThrownClasses(reason, (info, object) => {
       const member = instanceMember(info, key, node);
-      if (!member) return { type: DYN, ir: { kind: 'dyn', op: 'undefined', args: [] } };
+      if (!member) {
+        types.add(undefined);
+        return { type: DYN, ir: { kind: 'dyn', op: 'undefined', args: [] } };
+      }
       if (member.kind === 'accessor') {
         const fn = dispatch(member, 'get');
-        return boxInstanceValue({ type: fn.result, ir: { kind: 'call', name: fn.name, args: [object] } }, key, node, false);
+        types.add(fn.result);
+        return boxInstanceValue({ type: fn.result, ir: { kind: 'call', name: fn.name, args: [object] } }, key, node, readOnlyUse(node));
       }
+      types.add(member.type);
       return boxInstanceValue({ type: member.type, ir: { kind: 'load', target: { kind: 'field', object, field: member.ir } } },
-        key, node, false);
-    }, fallback.ir, true) };
+        key, node, readOnlyUse(node));
+    }, fallback.ir, true);
+    const [only] = types;
+    // (A thrown primitive or function would read as undefined.)
+    const definedType = types.size === 1 && ['text', 'f64', 'bool'].includes(only) && !instanceReasons.has(FUNCTION_REASONS)
+      && !mayThrowPrimitives() ? only : undefined;
+    return { type: DYN, instanceRead: true, ...definedType ? { definedType } : {}, ir };
   }
 
   // The own enumerable properties of a thrown object as a fresh dynamic object, for
@@ -18831,7 +18988,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `own` (Object.hasOwn: true, or the key it tests) adds an Error's own properties that are not
   // enumerable.
   function instanceSnapshot(info, object, node, own = false) {
-    const args = [];
     for (let current = info; current; current = current.base) {
       if (current.index) fail(node, 'an array-like object of a caught value that is not narrowed is unsupported; narrow it with instanceof first');
       if (current.members.has('toJSON')) {
@@ -18839,6 +18995,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     const fields = errorRoot && info.root === errorRoot ? errorOwnFields(info, node, own) : ownFields(info);
+    // A property only some objects have: one snapshot with it, one without.
+    const conditional = fields.find(field => field.presence);
+    if (conditional) {
+      const present = instanceSnapshotOf(fields.map(field => field === conditional ? { ...field, presence: undefined } : field), object, node);
+      const absent = instanceSnapshotOf(fields.filter(field => field !== conditional), object, node);
+      return { type: DYN, ir: { kind: 'conditional', test: { kind: 'load', target: { kind: 'field', object, field: conditional.presence.ir } },
+        yes: present.ir, no: absent.ir } };
+    }
+    return instanceSnapshotOf(fields, object, node);
+  }
+
+  function instanceSnapshotOf(fields, object, node) {
+    const args = [];
     for (const field of fields) {
       if (field.hidden) {
         // Only its presence matters to Object.hasOwn.
@@ -18884,7 +19053,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           message = isUndefined(args[0]) ? false : mayBeEmpty(type) || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? 'maybe' : true;
         }
         if (message === true) add('message', { ...root.get('message'), hidden: true });
-        if (message === 'maybe' && (own === true || own === 'message')) unsupported('whether it has its own message depends on how it is constructed');
+        // Whether it has its own message depends on how it is constructed: the object records it.
+        if (message === 'maybe' && own) add('message', { ...root.get('message'), hidden: true, presence: errorRoot.ownMessage });
         if (args?.length > 1 && !isUndefined(args[1])) {
           const options = stripParens(args[1]);
           const cause = ts.isObjectLiteralExpression(options) && options.properties.some(property => property.name
@@ -18942,29 +19112,78 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const chain = [];
     for (let current = info; current; current = current.base) chain.unshift(current);
     return chain.flatMap(current => {
-      const fields = current.fields.filter(field => !field.key.startsWith('#') && field.key !== '[index]'
+      const fields = current.fields.filter(field => !field.internal && !field.key.startsWith('#') && field.key !== '[index]'
         && !(field.decl?.name && ts.isComputedPropertyName(field.decl.name)));
       return [...fields.filter(field => field.paramProperty), ...fields.filter(field => !field.paramProperty)];
     });
   }
 
   // How an uncaught error prints the objects of a thrown hierarchy (`util.inspect`): per
-  // concrete class, its name and own fields. Undefined when a class has fields of other types
-  // than strings, numbers and booleans (optional or not), an index signature or a tag.
+  // concrete class, its name, its `[Symbol.toStringTag]` and its own fields, and the same for
+  // the classes of the objects its fields hold. Fields hold strings, numbers and booleans
+  // (optional or not), arrays of them and of arrays, and objects of other classes not extending
+  // Error, whose fields do the same. Undefined when a class has another field type, an index
+  // signature, a tag that is not a getter returning a string literal, or when a class's objects
+  // can hold an object of their own hierarchy (a cycle `util.inspect` would mark).
   function inspectedClasses(hierarchy) {
     const classes = [];
-    for (const info of hierarchy) {
-      if (info.abstract) continue;
-      const label = info.node?.name?.text;
-      if (info.generic || !label || !/^[A-Za-z_$][\w$]*$/u.test(label)) return undefined;
-      for (let current = info; current; current = current.base) {
-        if (current.index || current.members.has('@@toStringTag')) return undefined;
+    const done = new Set();
+    const active = new Set();
+    const shownType = (type, top) => {
+      if (['f64', 'text', 'bool'].includes(type)) return true;
+      if (unionOf(type)) return unionOf(type).every(member => ['f64', 'text', 'bool'].includes(member));
+      const defined = definedOf(type);
+      if (defined) return top && shownType(defined, false);
+      const element = elementOf(type);
+      if (element) return /^array</u.test(type) && shownType(element, false);
+      const root = classOf(type);
+      return Boolean(root) && addHierarchy(root);
+    };
+    const addHierarchy = root => {
+      if (done.has(root)) return true;
+      if (active.has(root)) return false;
+      const members = classList.filter(info => info.root.name === root && !info.template);
+      if (!members.length || members.some(info => info.root === errorRoot || info.synthetic)) return false;
+      active.add(root);
+      try {
+        for (const info of members) {
+          if (info.abstract) continue;
+          const label = info.node?.name?.text;
+          if (info.generic || !label || !/^[A-Za-z_$][\w$]*$/u.test(label)) return false;
+          let tagMember;
+          for (let current = info; current; current = current.base) {
+            if (current.index) return false;
+            tagMember ??= current.members.get('@@toStringTag');
+          }
+          let tag;
+          if (tagMember) {
+            // A getter on the prototype returning a literal (`util.inspect` reads it).
+            const body = tagMember.kind === 'accessor' && tagMember.get?.body?.statements;
+            const returned = body?.length === 1 && ts.isReturnStatement(body[0]) && body[0].expression && stripParens(body[0].expression);
+            if (!returned || !ts.isStringLiteral(returned) && !ts.isNoSubstitutionTemplateLiteral(returned)) return false;
+            tag = returned.text;
+          }
+          const fields = ownFields(info);
+          const shown = [];
+          for (const field of fields) {
+            if (!shownType(field.type, true)) return false;
+            const declared = field.decl && checker.getTypeAtLocation(field.decl);
+            const parts = declared?.isUnion() ? declared.types : [];
+            const nullable = definedOf(field.type) && parts.some(part => part.flags & ts.TypeFlags.Null);
+            if (nullable && parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void))) return false;
+            if (definedOf(field.type) && !declared) return false;
+            shown.push({ key: field.key, field: field.ir, ...nullable ? { null: true } : {} });
+          }
+          classes.push({ class: info.name, label, ...tag !== undefined ? { tag } : {}, fields: shown });
+        }
+      } finally {
+        active.delete(root);
       }
-      const fields = ownFields(info);
-      if (!fields.every(field => ['f64', 'text', 'bool'].includes(definedOf(field.type) ?? field.type))) return undefined;
-      classes.push({ class: info.name, label, fields: fields.map(field => ({ key: field.key, field: field.ir })) });
-    }
-    return classes;
+      done.add(root);
+      return true;
+    };
+    const root = hierarchy[0]?.root.name;
+    return root && addHierarchy(root) ? classes : undefined;
   }
 
   // How an uncaught error prints a thrown function (`util.inspect`), when the throw names it.
@@ -21138,6 +21357,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       errorRoot.fields.push(field);
       errorRoot.members.set(key, field);
     }
+    // Whether the Error constructor defined an own `message` (it does when it is given one that is
+    // not undefined): not a property, read by `Object.hasOwn(e, 'message')`.
+    errorRoot.ownMessage = { kind: 'field', key: '@@ownMessage', ir: 'tsr_own_message', type: 'bool', class: errorRoot, internal: true,
+      initial: { kind: 'literal', type: 'bool', value: 'false' } };
+    errorRoot.irNames.add(errorRoot.ownMessage.ir);
+    errorRoot.fields.push(errorRoot.ownMessage);
     errorRoot.ctorSignature = { params: ['optionaltext'], defaults: [false], optional: [true] };
     return errorRoot;
   }
@@ -23754,10 +23979,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const message = args?.[0];
       if (message && message.type !== 'undefined') {
         const name = ctorState.fieldLocals.get(errorRoot.members.get('message'));
-        if (message.type === 'text') body.push({ kind: 'assign', name, op: '=', value: message.ir });
-        else if (message.type === 'optionaltext') {
-          body.push({ kind: 'assign', name, op: '=', value: { kind: 'bytefallback', left: message.ir,
-            right: { kind: 'textliteral', units: [] } } });
+        const own = ctorState.fieldLocals.get(errorRoot.ownMessage);
+        if (message.type === 'text') {
+          body.push({ kind: 'assign', name, op: '=', value: message.ir }, { kind: 'assign', name: own, op: '=', value: TRUE });
+        } else if (message.type === 'optionaltext') {
+          const given = '__tsr_given' + chainCount++;
+          body.push({ kind: 'let', name: given, type: 'optionaltext', mutable: false, value: message.ir },
+            { kind: 'assign', name: own, op: '=', value: { kind: 'isundefined', value: { kind: 'variable', name: given }, negate: true } },
+            { kind: 'assign', name, op: '=', value: { kind: 'bytefallback', left: { kind: 'variable', name: given },
+              right: { kind: 'textliteral', units: [] } } });
         } else fail(argNodes[0] ?? callNode, 'an error message must be a string');
       }
       return;

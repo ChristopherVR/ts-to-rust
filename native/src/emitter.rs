@@ -613,6 +613,14 @@ impl<'m> Emitter<'m> {
             } else {
                 ""
             };
+            let uncaught = if emitter.data_reasons {
+                r#"            if let Some(shown) = super::__tsr_dyn::data(self).and_then(super::__tsr_dyn::shown) {
+                return ::std::string::String::from_utf16_lossy(&inspect_shown(&shown));
+            }
+"#
+            } else {
+                ""
+            };
             let rejection = if emitter.data_reasons {
                 r#"                    if let Some(data) = super::__tsr_dyn::data(self) {
                         let reason = if data.is_array() { "[object Array]" } else { "\u{23}<Object>" };
@@ -625,7 +633,8 @@ impl<'m> Emitter<'m> {
             emitter.output.borrow_mut().push_str(
                 &ERROR_MODULE
                     .replace("__TSR_DATA_DISPLAY__\n", display)
-                    .replace("__TSR_DATA_REJECTION__\n", rejection),
+                    .replace("__TSR_DATA_REJECTION__\n", rejection)
+                    .replace("__TSR_DATA_UNCAUGHT__\n", uncaught),
             );
             // Only a fatal decoder fails (the error type exists only then).
             if let Some(decode) = emitter
@@ -11850,12 +11859,21 @@ pub mod __tsr_error {
         Object(::std::vec::Vec<(&'static str, Property)>),
     }
 
+    /// The own properties a program gave an error (`error.detail = 1`), in the order it added
+    /// them: dynamic values (`__tsr_dyn::Value`).
+    #[derive(Default)]
+    pub struct Added(::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>);
+
+    /// A value the program gave an error's property.
+    pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
     pub struct Error {
-        // Built-in errors with identical messages still have distinct identities.
-        identity: ::std::sync::Arc<()>,
+        // Built-in errors with identical messages still have distinct identities. Every copy
+        // shares the properties the program added.
+        identity: ::std::sync::Arc<Added>,
         pub name: ::std::vec::Vec<u16>,
         pub message: ::std::vec::Vec<u16>,
         pub value: ::core::option::Option<
@@ -11874,65 +11892,274 @@ pub mod __tsr_error {
     /// `util.inspect` of a thrown class instance.
     pub type Inspect = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
 
-    /// A property value `util.inspect` shows: already formatted, or a string it quotes.
-    pub enum Inspected {
-        Formatted(::std::vec::Vec<u16>),
+    /// A value as `util.inspect` shows it, before it is laid out.
+    pub enum Shown {
+        /// A primitive already formatted (a boolean, `undefined`, `null`).
+        Plain(::std::vec::Vec<u16>),
+        /// A number already formatted (right-aligned when an array of numbers is grouped).
+        Number(::std::vec::Vec<u16>),
+        /// A string, which it quotes.
         Text(::std::vec::Vec<u16>),
+        /// An object: its prefix (`Failure`, `Failure [Tag]`, empty for a plain object) and
+        /// its own properties.
+        Object(::std::vec::Vec<u16>, ::std::vec::Vec<(::std::vec::Vec<u16>, Shown)>),
+        /// An array and its elements.
+        Array(::std::vec::Vec<Shown>),
     }
 
-    /// `util.inspect` of an object of the class `name` whose own properties are `entries`
-    /// (primitives), with Node.js's default options: on one line when it fits the break length
-    /// (80), else one property per line.
-    pub fn inspect_object(name: &str, entries: ::std::vec::Vec<(&str, Inspected)>) -> ::std::vec::Vec<u16> {
-        let units = |text: &str| text.encode_utf16().collect::<::std::vec::Vec<u16>>();
-        let open = units(&::std::format!("{name} {{"));
-        if entries.is_empty() {
-            let mut out = open;
-            out.push(125);
-            return out;
-        }
-        let output: ::std::vec::Vec<::std::vec::Vec<u16>> = entries
-            .into_iter()
-            .map(|(key, value)| {
-                let identifier = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                let mut entry = if identifier { units(key) } else { inspect_quoted(&units(key)) };
-                entry.extend(units(": "));
-                match value {
-                    Inspected::Formatted(text) => entry.extend(text),
-                    Inspected::Text(text) => entry.extend(inspect_string(&text, 2)),
+    /// `util.inspect` with the options Node.js prints an uncaught value with: break length 80,
+    /// `compact: 3`, depth 5, at most 100 array elements.
+    pub fn inspect_shown(value: &Shown) -> ::std::vec::Vec<u16> {
+        let mut layout = Layout { indentation: 0, current_depth: 0 };
+        layout.value(value, 0)
+    }
+
+    struct Layout {
+        indentation: usize,
+        /// `ctx.currentDepth`: the depth of the object entered last.
+        current_depth: usize,
+    }
+
+    const BREAK_LENGTH: usize = 80;
+
+    fn units(text: &str) -> ::std::vec::Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    impl Layout {
+        /// `formatValue` of `value` at the depth `recurse_times`.
+        fn value(&mut self, value: &Shown, recurse_times: usize) -> ::std::vec::Vec<u16> {
+            match value {
+                Shown::Plain(text) | Shown::Number(text) => text.clone(),
+                Shown::Text(text) => inspect_string(text, self.indentation),
+                Shown::Array(items) => {
+                    if items.is_empty() {
+                        return units("[]");
+                    }
+                    if recurse_times > 5 {
+                        return units("[Array]");
+                    }
+                    let level = recurse_times + 1;
+                    self.current_depth = level;
+                    let mut output: ::std::vec::Vec<::std::vec::Vec<u16>> = items
+                        .iter()
+                        .take(100)
+                        .map(|item| {
+                            self.indentation += 2;
+                            let text = self.value(item, level);
+                            self.indentation -= 2;
+                            text
+                        })
+                        .collect();
+                    let more = items.len().saturating_sub(100);
+                    if more > 0 {
+                        output.push(units(&::std::format!("... {more} more item{}", if more > 1 { "s" } else { "" })));
+                    }
+                    self.reduce(output, units("["), "]", ::core::option::Option::Some((items.iter().all(|item| matches!(item, Shown::Number(_))), more > 0)), level)
                 }
-                entry
-            })
-            .collect();
-        // `isBelowBreakLength` with `start = output.length + braces[0].length + 10`.
-        let mut total = 2 * output.len() + open.len() + 10;
-        let mut fits = total + output.len() <= 80;
-        for entry in &output {
-            total += entry.len();
-            fits &= total <= 80;
+                Shown::Object(prefix, entries) => {
+                    let mut open = prefix.clone();
+                    if !prefix.is_empty() {
+                        open.push(32);
+                    }
+                    open.push(123);
+                    if entries.is_empty() {
+                        let mut out = open;
+                        out.push(125);
+                        return out;
+                    }
+                    if recurse_times > 5 {
+                        let mut out = ::std::vec![91];
+                        out.extend(if prefix.is_empty() { units("Object") } else { prefix.clone() });
+                        out.push(93);
+                        return out;
+                    }
+                    let level = recurse_times + 1;
+                    self.current_depth = level;
+                    let output = entries
+                        .iter()
+                        .map(|(key, value)| {
+                            // `keyStrRegExp`: /^[a-zA-Z_][a-zA-Z_0-9]*$/
+                            let word = |unit: &u16| *unit < 128 && ((*unit as u8).is_ascii_alphanumeric() || *unit == 95);
+                            let identifier = key.first().is_some_and(|unit| word(unit) && !(*unit as u8).is_ascii_digit())
+                                && key.iter().all(word);
+                            let mut entry = if identifier { key.clone() } else { inspect_quoted(key) };
+                            entry.extend(units(": "));
+                            self.indentation += 2;
+                            entry.extend(self.value(value, level));
+                            self.indentation -= 2;
+                            entry
+                        })
+                        .collect();
+                    self.reduce(output, open, "}", ::core::option::Option::None, level)
+                }
+            }
         }
-        let mut out = open;
-        if fits && !output.iter().any(|entry| entry.contains(&10)) {
-            out.push(32);
+
+        /// `reduceToSingleString`: on one line when the entries fit and the object's innermost
+        /// entered depth is near, else one entry per line (an array of more than six grouped in
+        /// columns).
+        fn reduce(
+            &self,
+            mut output: ::std::vec::Vec<::std::vec::Vec<u16>>,
+            open: ::std::vec::Vec<u16>,
+            close: &str,
+            array: ::core::option::Option<(bool, bool)>,
+            level: usize,
+        ) -> ::std::vec::Vec<u16> {
+            let entries = output.len();
+            if let ::core::option::Option::Some((numeric, more)) = array
+                && entries > 6
+            {
+                output = group_array_elements(output, numeric, more, self.indentation);
+            }
+            if self.current_depth.saturating_sub(level) < 3 && entries == output.len() {
+                let start = output.len() + self.indentation + open.len() + 10;
+                let mut total = output.len() + start;
+                let mut fits = total + output.len() <= BREAK_LENGTH;
+                for entry in &output {
+                    total += entry.len();
+                    fits &= total <= BREAK_LENGTH;
+                }
+                if fits && !output.iter().any(|entry| entry.contains(&10)) {
+                    let mut out = open;
+                    out.push(32);
+                    for (index, entry) in output.iter().enumerate() {
+                        if index > 0 {
+                            out.extend(units(", "));
+                        }
+                        out.extend_from_slice(entry);
+                    }
+                    out.push(32);
+                    out.extend(units(close));
+                    return out;
+                }
+            }
+            let indentation = units(&::std::format!("\n{}", " ".repeat(self.indentation)));
+            let mut out = open;
             for (index, entry) in output.iter().enumerate() {
                 if index > 0 {
-                    out.extend(units(", "));
+                    out.push(44);
                 }
+                out.extend_from_slice(&indentation);
+                out.extend(units("  "));
                 out.extend_from_slice(entry);
             }
-            out.extend(units(" }"));
-        } else {
-            for (index, entry) in output.iter().enumerate() {
-                out.extend(units(if index > 0 { ",
-  " } else { "
-  " }));
-                out.extend_from_slice(entry);
-            }
-            out.extend(units("
-}"));
+            out.extend_from_slice(&indentation);
+            out.extend(units(close));
+            out
         }
-        out
+    }
+
+    /// `getStringWidth`: columns a string takes (East Asian wide characters two, combining
+    /// marks and other zero-width characters none).
+    fn string_width(text: &[u16]) -> usize {
+        ::core::char::decode_utf16(text.iter().copied())
+            .map(|c| {
+                let code = c.map_or(0xFFFD, u32::from);
+                let wide = code >= 0x1100
+                    && (code <= 0x115F
+                        || code == 0x2329
+                        || code == 0x232A
+                        || (0x2E80..=0x3247).contains(&code) && code != 0x303F
+                        || (0x3250..=0x4DBF).contains(&code)
+                        || (0x4E00..=0xA4C6).contains(&code)
+                        || (0xA960..=0xA97C).contains(&code)
+                        || (0xAC00..=0xD7A3).contains(&code)
+                        || (0xF900..=0xFAFF).contains(&code)
+                        || (0xFE10..=0xFE19).contains(&code)
+                        || (0xFE30..=0xFE6B).contains(&code)
+                        || (0xFF01..=0xFF60).contains(&code)
+                        || (0xFFE0..=0xFFE6).contains(&code)
+                        || (0x1B000..=0x1B001).contains(&code)
+                        || (0x1F200..=0x1F251).contains(&code)
+                        || (0x1F300..=0x1F64F).contains(&code)
+                        || (0x20000..=0x3FFFD).contains(&code));
+                let zero = code < 32
+                    || (0x7F..=0x9F).contains(&code)
+                    || (0x300..=0x36F).contains(&code)
+                    || (0x200B..=0x200F).contains(&code)
+                    || (0x20D0..=0x20FF).contains(&code)
+                    || (0xFE00..=0xFE0F).contains(&code)
+                    || (0xFE20..=0xFE2F).contains(&code)
+                    || (0xE0100..=0xE01EF).contains(&code);
+                if wide { 2 } else if zero { 0 } else { 1 }
+            })
+            .sum()
+    }
+
+    /// `groupArrayElements`: more than six array entries in aligned columns, when at least
+    /// three fit next to each other and no entry is much longer than the others.
+    fn group_array_elements(
+        output: ::std::vec::Vec<::std::vec::Vec<u16>>,
+        numeric: bool,
+        more: bool,
+        indentation: usize,
+    ) -> ::std::vec::Vec<::std::vec::Vec<u16>> {
+        let output_length = if more { output.len() - 1 } else { output.len() };
+        let separator_space = 2;
+        let data_len: ::std::vec::Vec<usize> = output[..output_length].iter().map(|entry| string_width(entry)).collect();
+        let total_length: usize = data_len.iter().map(|len| len + separator_space).sum();
+        let max_length = data_len.iter().copied().max().unwrap_or(0);
+        let actual_max = max_length + separator_space;
+        if !(actual_max * 3 + indentation < BREAK_LENGTH
+            && (total_length as f64 / actual_max as f64 > 5.0 || max_length <= 6))
+        {
+            return output;
+        }
+        let average_bias = (actual_max as f64 - total_length as f64 / output.len() as f64).sqrt();
+        let biased_max = (actual_max as f64 - 3.0 - average_bias).max(1.0);
+        let columns = ((2.5 * biased_max * output_length as f64).sqrt() / biased_max)
+            .round()
+            .min(((BREAK_LENGTH - indentation) / actual_max) as f64)
+            .min(12.0)
+            .min(15.0) as usize;
+        if columns <= 1 {
+            return output;
+        }
+        let max_line_length: ::std::vec::Vec<usize> = (0..columns)
+            .map(|column| {
+                (column..output_length).step_by(columns).map(|index| data_len[index]).max().unwrap_or(0) + separator_space
+            })
+            .collect();
+        let pad = |text: ::std::vec::Vec<u16>, width: usize, start: bool| {
+            let fill = width.saturating_sub(text.len());
+            let mut out = ::std::vec::Vec::new();
+            if start {
+                out.extend(::core::iter::repeat_n(32, fill));
+                out.extend(text);
+            } else {
+                out.extend(text);
+                out.extend(::core::iter::repeat_n(32, fill));
+            }
+            out
+        };
+        let mut grouped = ::std::vec::Vec::new();
+        let mut index = 0;
+        while index < output_length {
+            let max = (index + columns).min(output_length);
+            let mut line = ::std::vec::Vec::new();
+            let mut j = index;
+            while j < max - 1 {
+                let mut entry = output[j].clone();
+                entry.extend(units(", "));
+                let padding = max_line_length[j - index] + output[j].len() - data_len[j];
+                line.extend(pad(entry, padding, numeric));
+                j += 1;
+            }
+            if numeric {
+                let padding = max_line_length[j - index] + output[j].len() - data_len[j] - separator_space;
+                line.extend(pad(output[j].clone(), padding, true));
+            } else {
+                line.extend_from_slice(&output[j]);
+            }
+            grouped.push(line);
+            index += columns;
+        }
+        if more {
+            grouped.push(output[output_length].clone());
+        }
+        grouped
     }
 
     /// `util.inspect` of a string property value at the indentation `indentation`: quoted and
@@ -12075,7 +12302,7 @@ pub mod __tsr_error {
         /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
         pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: name.encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -12099,7 +12326,7 @@ pub mod __tsr_error {
 
         pub fn aggregate(errors: ::std::vec::Vec<Self>, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: "AggregateError".encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -12117,7 +12344,7 @@ pub mod __tsr_error {
         /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
         pub fn suppressed(error: Self, suppressed: Self, message: ::std::vec::Vec<u16>) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name: "SuppressedError".encode_utf16().collect(),
                 message,
                 value: ::core::option::Option::None,
@@ -12171,6 +12398,21 @@ pub mod __tsr_error {
             match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
                 ::core::option::Option::Some(coded) => &coded.properties,
                 ::core::option::Option::None => &[],
+            }
+        }
+
+        /// The properties the program added to the error, in order.
+        pub fn added(&self) -> ::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)> {
+            self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner).clone()
+        }
+
+        /// Sets the property `key` the program gives the error (replacing an earlier value in
+        /// place).
+        pub fn add(&self, key: &[u16], value: AddedValue) {
+            let mut added = self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            match added.iter_mut().find(|(name, _)| name.as_slice() == key) {
+                ::core::option::Option::Some((_, existing)) => *existing = value,
+                ::core::option::Option::None => added.push((key.to_vec(), value)),
             }
         }
 
@@ -12264,7 +12506,7 @@ __TSR_DATA_REJECTION__
                     // The class name `util.inspect` shows first.
                     let inspected = (self.inspect?)(self.instance.as_deref()?);
                     let text = ::std::string::String::from_utf16_lossy(&inspected);
-                    ::std::format!("\u{23}<{}>", text.split(" {").next()?)
+                    ::std::format!("\u{23}<{}>", text.split(' ').next()?)
                 }
                 ::core::option::Option::Some(Primitive::Function(_)) => return ::core::option::Option::None,
                 ::core::option::Option::Some(_) => ::std::string::String::from_utf16_lossy(&self.message),
@@ -12272,6 +12514,25 @@ __TSR_DATA_REJECTION__
             ::core::option::Option::Some(::std::format!(
                 "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."
             ))
+        }
+
+        /// What Node.js prints when nothing catches this error, between the throw site and its
+        /// version: `util.inspect` of a thrown object (see `Display`), and for a primitive its
+        /// text (nothing for a symbol) and a hint about `--trace-uncaught`.
+        pub fn uncaught_line(&self) -> ::std::string::String {
+__TSR_DATA_UNCAUGHT__
+            match self.reason() {
+                ::core::option::Option::None
+                | ::core::option::Option::Some(Primitive::Object(_) | Primitive::Function(_)) => ::std::format!("{self}"),
+                ::core::option::Option::Some(primitive) => {
+                    let text = if matches!(primitive, Primitive::Symbol(_)) {
+                        ::std::string::String::new()
+                    } else {
+                        ::std::string::String::from_utf16_lossy(&self.message)
+                    };
+                    ::std::format!("{text}\n(Use `node --trace-uncaught ...` to show where the exception was thrown)")
+                }
+            }
         }
 
         /// The error with `inspect` as the `util.inspect` of its thrown object.
@@ -12298,7 +12559,7 @@ __TSR_DATA_REJECTION__
             value: T,
         ) -> Self {
             Self {
-                identity: ::std::sync::Arc::new(()),
+                identity: ::std::sync::Arc::default(),
                 name,
                 message,
                 value: ::core::option::Option::Some(::std::sync::Arc::new(value)),
