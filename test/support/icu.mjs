@@ -32,6 +32,23 @@ const SEGMENT_PIECES = [
   '\uD800', '\uDFFF', '\uDBFF', 'x\u20E3',
 ];
 
+// Pieces of random text for word segmentation: those for segmentation and words of each
+// dictionary ICU segments with (Thai, Lao, Burmese, Khmer, Chinese and Japanese), runs of kana,
+// Hangul, Kangxi radicals, compatibility ideographs, halfwidth katakana and numbers between
+// letters. Without the prolonged sound marks (ー, ｰ) and halfwidth sound marks (ﾞ, ﾟ): a run of
+// Chinese or Japanese text that starts with one segments differently depending on what Node.js
+// segmented before, and the runtime stops (docs/language/strings.md).
+const WORD_PIECES = [
+  ...SEGMENT_PIECES.filter(piece => !/[\u30FC\uFF70\uFF9E\uFF9F]/u.test(piece)),
+  'กงพัด', 'นาแห้ว', 'วิราคะ', 'แชมเปญ', 'ดาว', 'ยักย้าย', 'เจมส์', 'คลีนิค', 'ฝนเทียม', 'หลังคา', 'กถา', 'นิตยทาน',
+  'วิศวกรรม', 'แด', 'ดำรี', 'ยาคุ', 'ภาษาไทย', 'ๆ', 'ฯ', 'ก', 'ั', '่', 'ເນໂກ', 'ລາໄປ', 'ການຈົ່ມ', 'ສິລະປະຫັດຖະກຳ', 'ວິກົນ',
+  'ကစားသမား', 'ဖန်ပေါင်းချောင်', 'သွားကြိတ်', 'ပြိုင်တု', 'အမ', 'နှံကောင်', 'ជិតការហើយ', 'ថ្លែងសុន្ទរកថ', 'ពិនិតា',
+  'វាយប្រតប់គ្នា', 'あぁ', '奈江豊平川', '癡', 'かいつける', '子成場', '直须', 'ささげ', '客机', '石灰岩', 'だぶだぶ',
+  'はたして', '尼羅河', '突っ張る', 'めざす', '嵯峨天竜寺', 'オベボソ川', '干からびる', 'セキセイインコ', '繰返し文',
+  '東京都', 'カタカナ', 'ﾃｽﾄ', '々', '〆', '⼈', '⽇', '⺀', '豈', '㌀', '㋐', '゛', '゜', '\u3099', '한국어', '서울',
+  '3.5', '1,000', 'a1', 'x_y', "can't", 'e.g.', 'ש"ס', "ג'", 'a:b',
+];
+
 // The program's generator: mulberry32 over `seed`, with `pick` choosing a piece.
 function generator(seed, pieces) {
   return `let state = ${seed | 0};
@@ -156,6 +173,27 @@ export function shapes(): string {
   const listed = Array.from(segmenter.segment(value), part => part.segment);
   const first = spread[0];
   return JSON.stringify(spread) + ' ' + listed.length + ' ' + (first ? first.input === value : 'empty');
+}
+`;
+}
+
+// Word segmenters of each locale in `locales` over `texts` random texts: one line per text and
+// segmenter, with each segment's index, length and isWordLike.
+export function wordSegmentationProgram({ seed, texts, locales }) {
+  return `${generator(seed, WORD_PIECES)}
+function describe(segments: Intl.Segments): string {
+  let line = '';
+  for (const { segment, index, isWordLike } of segments) line += index + ':' + segment.length + (isWordLike ? '*' : '') + ' ';
+  return line;
+}
+export function words(): string {
+  const lines: string[] = [];
+  const segmenters = [${locales.map(locale => `new Intl.Segmenter(${JSON.stringify(locale)}, { granularity: 'word' })`).join(', ')}];
+  for (let i = 0; i < ${texts}; i++) {
+    const value = text(i % 5 === 0 ? 80 : 14);
+    for (const segmenter of segmenters) lines.push(describe(segmenter.segment(value)));
+  }
+  return lines.join('\\n');
 }
 `;
 }

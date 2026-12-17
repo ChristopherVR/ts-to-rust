@@ -745,13 +745,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // its payloads renumbered by their position in the program's list.
   function icuSpecIndex(kind, text) {
     const fields = text.split('|');
-    fields.push(fields.pop().split(';').map(entry => {
+    // A word segmenter loads no requested data (see segmenterSpec).
+    if (fields[0] !== 'word') fields.push(fields.pop().split(';').map(entry => {
       const parts = entry.split(',');
       const payload = Number(parts[3]);
       if (!icuData.payloads.includes(payload)) icuData.payloads.push(payload);
       parts[3] = String(icuData.payloads.indexOf(payload));
       return parts.join(',');
     }).join(';'));
+    if (fields[0] === 'word' && containingCall) failWordContaining(containingCall);
     const list = kind === 'Collator' ? icuData.collators : icuData.segmenters;
     const spec = fields.join('|');
     if (!list.includes(spec)) list.push(spec);
@@ -14465,6 +14467,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (field.name === 'index') return { kind: 'host', op: 'intl.segmentIndex', args: [item] };
       // The program never reads a segment's input: each holds none (see segmentInputRead).
       if (field.name === 'input') return segmentInputRead() ? { kind: 'variable', name: input } : { kind: 'textliteral', units: [] };
+      if (field.name === 'isWordLike') return { kind: 'host', op: 'intl.segmentWordLike', args: [item] };
       return { kind: 'undefined', type: field.type, annotated: true };
     };
     const record = recordLiteral(element, fields.map(value));
@@ -14483,9 +14486,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const element = data && valueType(data);
     return element ? arrayOf(element) : undefined;
   }
+  // The first `containing` call: a program that segments by word cannot have one, since ICU's
+  // `containing` can find other word boundaries and isWordLike values than iterating does (the
+  // segments are the array iteration gives). Measured with Node.js: after earlier `containing`
+  // calls on the same segments, in Thai text and next to Han characters that are not ideographs
+  // (々, the Kangxi radicals).
+  let containingCall;
+  function failWordContaining(node) {
+    fail(node, 'containing is not supported in a program that segments by word: ICU finds some word boundaries '
+      + 'and isWordLike values differently for containing than for iteration (after earlier containing calls on the '
+      + 'same segments, in Thai text and next to Han characters that are not ideographs); iterate the segments instead');
+  }
   // `segments.containing(index)`: the segment that holds the code unit at the index
   // (ToIntegerOrInfinity, so NaN and a missing index are 0), or undefined.
   function segmentsContaining(node, target, locals) {
+    containingCall ??= node;
+    if (icuData.segmenters.some(spec => spec.startsWith('word|'))) failWordContaining(node);
     const [arg, ...more] = node.arguments;
     if (more.length || arg && ts.isSpreadElement(arg)) fail(node, 'containing takes one index');
     const list = expression(target, locals);
@@ -27072,7 +27088,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}),
     ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}),
     ...(environment.length ? { environment } : {}),
-    ...(icuData.payloads.length ? { icu: icuData } : {}) };
+    ...(icuData.payloads.length || icuData.segmenters.length ? { icu: icuData } : {}) };
   if (interopIr && sharedCollections.size && [...JSON.stringify(interopIr).matchAll(/class<([A-Za-z0-9]+)>/gu)]
     .some(match => sharedCollectionByName.has(match[1]))) {
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);

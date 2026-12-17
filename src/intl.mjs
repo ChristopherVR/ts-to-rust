@@ -1009,14 +1009,16 @@ export function collatorSpec(locales, options) {
   return { text, resolved };
 }
 
-// `new Intl.Segmenter(locales, options)`: grapheme and sentence granularity.
+// `new Intl.Segmenter(locales, options)`. Word segmentation runs ICU4C's own rules and
+// dictionaries (native/src/host/icu.rs, `word`), with the POSIX rules where Node.js uses them
+// (ICU's en_US_POSIX, which keeps `a.b` apart): `word|locale|posix` with no data requests.
 export function segmenterSpec(locales, options) {
   const resolved = new Intl.Segmenter(locales, options).resolvedOptions();
-  if (resolved.granularity === 'word') {
-    unsupported('word segmentation is not supported: ICU4X finds different word boundaries from Node.js\'s ICU '
-      + '(next to Hangul, and in Japanese, Chinese and Thai dictionary segmentation) and a different isWordLike');
-  }
   const { base } = splitLocale(resolved.locale);
+  if (resolved.granularity === 'word') {
+    const posix = new Intl.Segmenter(resolved.locale, { granularity: 'word' }).segment('a.b').containing(0).segment === 'a';
+    return { text: ['word', base, posix ? 'posix' : ''].join('|'), resolved };
+  }
   if (resolved.granularity === 'grapheme') return { text: ['grapheme', base, GRAPHEME].join('|'), resolved };
   const tailoring = SENTENCE_TAILORING[new Intl.Locale(base).language];
   const requests = tailoring === undefined ? SENTENCE : `${SENTENCE};11,*,,${tailoring}`;
