@@ -12,6 +12,10 @@ release workflow uses it as the GitHub release notes.
   streams. The callbacks of `pipeline`, `finished` and `close` now get `undefined` when nothing
   failed, as in Node.js, rather than `null`; a callback typed `(error: Error | null)` fails at
   conversion. `ReadableStream.from` takes the iterators of arrays, Maps and Sets.
+  `CompressionStream` and `DecompressionStream` are now built as Node.js builds them: a zlib
+  stream of that runtime behind a port of Node.js's webstreams adapters. A write resolves when
+  zlib takes the chunk, the last chunk gets zlib's finishing flush, and bad or truncated data
+  written in several chunks errors the writer, the reader and `close()` as in Node.js.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

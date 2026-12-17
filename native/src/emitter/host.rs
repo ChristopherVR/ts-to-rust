@@ -3528,6 +3528,42 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "zlib.webAdapted",
+        ZLIB,
+        "web_adapted",
+        None,
+        [Value(Scalar::error)],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
+        "zlib.reasonTruthy",
+        ZLIB,
+        "reason_truthy",
+        None,
+        [Value(Scalar::error)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "zlib.reasonError",
+        ZLIB,
+        "reason_error",
+        None,
+        [Value(Scalar::error)],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
+        "zlib.abortError",
+        ZLIB,
+        "abort_error",
+        None,
+        [],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
         "zlib.compress",
         ZLIB,
         "compress",

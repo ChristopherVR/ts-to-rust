@@ -54,6 +54,24 @@ const NOT_COMPILED = 'Node.js streams other than node:zlib\'s are not compiled (
 export const hasNodeStreams = text => /\bcreate(?:Deflate|Inflate|Gzip|Gunzip|DeflateRaw|InflateRaw|Unzip|BrotliCompress|BrotliDecompress|ZstdCompress|ZstdDecompress)\b/u.test(text)
   || /['"](?:node:)?stream(?:\/promises)?['"]/u.test(text);
 
+const WEB_COMPRESSION = /\b(?:CompressionStream|DecompressionStream)\b/u;
+
+// The runtime with only the handle families `families` names (`zlib`, `brotli`, `zstd`): the
+// others are left out (the Brotli coders are large, and Zstandard is a C library that needs a C
+// compiler). src/streams.mjs adds it for CompressionStream and DecompressionStream.
+export function nodeZlibRuntime(families) {
+  let runtime = RUNTIME;
+  for (const [family, name] of [['zlib', 'Zlib'], ['brotli', 'Brotli'], ['zstd', 'Zstd']]) {
+    if (families[family]) continue;
+    runtime = runtime.replace(new RegExp(`^[^\\n]*// family ${family}\\n`, 'gmu'), '');
+    // Only the declarations of the family left out may name it.
+    if (new RegExp(`(?<!declare function )__tsr${name}Handle(?!Turn)\\w+\\(`, 'u').test(runtime)) {
+      throw new Error('src/node-streams-runtime.ts no longer chooses its handle family as src/node-streams.mjs expects');
+    }
+  }
+  return runtime;
+}
+
 // Whether a declaration is Node.js's (src/host-node.d.ts or `@types/node`).
 const nodeDeclaration = decl => /[\\/]@types[\\/]node[\\/]|[\\/]host-node\.d\.ts$/u.test(decl.getSourceFile().fileName);
 
@@ -69,19 +87,14 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     fail(users[1][0], 'node:zlib streams in more than one module are unsupported; keep the code that makes and uses them in one module');
   }
   const [[file, families]] = users;
-  // The handle families the program does not use are left out (the Brotli coders are large, and
-  // Zstandard is a C library that needs a C compiler).
-  let runtime = RUNTIME;
-  for (const [family, name] of [['zlib', 'Zlib'], ['brotli', 'Brotli'], ['zstd', 'Zstd']]) {
-    if (families[family]) continue;
-    runtime = runtime.replace(new RegExp(`^[^\\n]*// family ${family}\\n`, 'gmu'), '');
-    // Only the declarations of the family left out may name it.
-    if (new RegExp(`(?<!declare function )__tsr${name}Handle(?!Turn)\\w+\\(`, 'u').test(runtime)) {
-      throw new Error('src/node-streams-runtime.ts no longer chooses its handle family as src/node-streams.mjs expects');
-    }
+  // CompressionStream and DecompressionStream (src/streams.mjs) are built on this runtime too:
+  // with them, it keeps the zlib and Brotli handles.
+  if ([...files].some(other => !other.isDeclarationFile && !program.isSourceFileDefaultLibrary(other) && WEB_COMPRESSION.test(other.text))) {
+    families.zlib = true;
+    families.brotli = true;
   }
   const at = afterImports(file);
-  edits.get(file).push({ start: at, end: at, text: runtime + '\n', order: -1 });
+  edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families) + '\n', order: -1 });
   return true;
 
   function lowerFile(file) {

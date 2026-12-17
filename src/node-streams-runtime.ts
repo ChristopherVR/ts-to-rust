@@ -27,6 +27,13 @@ declare function __tsrZstdHandleWrite(handle: number, flush: number, input: Uint
 declare function __tsrZstdHandleOutput(handle: number): Uint8Array;
 declare function __tsrZstdHandleError(handle: number): Error;
 declare function __tsrZstdHandleClose(handle: number): void;
+// Node.js's AbortError, and `handleKnownInternalErrors` of its webstreams adapters.
+declare function __tsrZlibAbortError(): Error;
+declare function __tsrZlibWebAdapted(error: Error): Error;
+// Whether a cancel or abort reason (any value) is truthy, and the reason as the error the stream
+// is destroyed with.
+declare function __tsrZlibReasonTruthy(reason: unknown): boolean;
+declare function __tsrZlibReasonError(reason: unknown): Error;
 
 // Node.js's internal errors (the compiler gives each the code its function is named for).
 function __tsrError_ERR_STREAM_WRITE_AFTER_END(): Error {
@@ -49,6 +56,9 @@ function __tsrError_ERR_STREAM_PREMATURE_CLOSE(): Error {
 }
 function __tsrError_ERR_STREAM_UNABLE_TO_PIPE(): Error {
   return new Error('Cannot pipe to a closed or destroyed stream');
+}
+function __tsrError_ERR_TRAILING_JUNK_AFTER_STREAM_END(): Error {
+  return new TypeError('Trailing junk found after the end of the compressed stream');
 }
 
 function __tsrNodeErrorCode(error: Error): string {
@@ -232,6 +242,9 @@ class __TsrNodeZlib {
   _defaultFlushFlag: number;
   _finishFlushFlag: number;
   _kError: Error | null = null;
+  // `rejectGarbageAfterEnd` (DecompressionStream's inflaters): input after the end of the data
+  // is an error.
+  _rejectGarbage: boolean = false;
   bytesWritten: number = 0;
   // The handle's write in progress (`handle.buffer`, `handle.cb`, ...).
   _hBuffer: Uint8Array = new Uint8Array(0);
@@ -1371,6 +1384,13 @@ function __tsrNodeTransformWriteDone(stream: __TsrNodeZlib): void {
 const __TSR_DONE_WRITE = 1;
 const __TSR_DONE_FLUSH = 2;
 
+// `_transform`'s callback with an error: the write's `onwrite(er)`; `final`'s (called from
+// 'prefinish' without a callback) destroys the stream.
+function __tsrNodeChunkFailed(stream: __TsrNodeZlib, kind: number, err: Error): void {
+  if (kind === __TSR_DONE_WRITE) __tsrNodeOnwrite(stream, err);
+  else if (kind === __TSR_DONE_FLUSH) __tsrNodeWritableDestroy(stream, err);
+}
+
 function __tsrNodeChunkDone(stream: __TsrNodeZlib, kind: number): void {
   if (kind === __TSR_DONE_WRITE) __tsrNodeTransformWriteDone(stream);
   else if (kind === __TSR_DONE_FLUSH) __tsrNodePush(stream, null);
@@ -1491,6 +1511,14 @@ function __tsrNodeProcessCallback(stream: __TsrNodeZlib, availInAfter: number, a
   }
   if (availInAfter > 0) {
     // Input left with room for output: the stream ended early.
+    if (stream._rejectGarbage) {
+      const err = __tsrError_ERR_TRAILING_JUNK_AFTER_STREAM_END();
+      __tsrNodeWritableDestroy(stream, err);
+      const failed = stream._hCb;
+      stream._hCb = 0;
+      __tsrNodeChunkFailed(stream, failed, err);
+      return;
+    }
     __tsrNodePush(stream, null);
   }
   const cb = stream._hCb;
@@ -1903,4 +1931,59 @@ function __tsrNodeFinished(stream: __TsrNodeZlib, callback: (error: Error | unde
   eos.user = callback;
   __tsrNodeEos(eos);
   return (): void => eos.run();
+}
+
+// ---- for Node.js's webstreams adapters (CompressionStream, DecompressionStream) ----
+
+// `isFinished(stream)` of lib/internal/streams/utils.js.
+function __tsrNodeIsFinished(stream: __TsrNodeZlib): boolean {
+  if (stream.destroyed) return true;
+  // isReadable: readable and not finished (an errored stream has not finished reading).
+  const readFinished = (stream._r & __TSR_ERRORED) === 0 && (stream._r & __TSR_R_END_EMITTED) !== 0;
+  if (stream.readable && !readFinished) return false;
+  // isWritable: writable and not ended.
+  const writeEnded = __tsrNodeIsWritableEnded(stream);
+  if (stream.writable && !writeEnded) return false;
+  return true;
+}
+
+// `isWritableEnded(stream)` of lib/internal/streams/utils.js.
+function __tsrNodeIsWritableEnded(stream: __TsrNodeZlib): boolean {
+  if (stream.writableEnded) return true;
+  if ((stream._w & __TSR_ERRORED) !== 0) return false;
+  return (stream._w & __TSR_W_ENDED) !== 0;
+}
+
+// `destroyer(stream, err)` of lib/internal/streams/destroy.js (node:stream's `destroy`), with the
+// reason a web stream was cancelled or aborted with: a falsy reason destroys an unfinished stream
+// with an AbortError.
+function __tsrNodeDestroyStream(stream: __TsrNodeZlib, reason: unknown): void {
+  if (stream.destroyed) return;
+  let err: Error | null = null;
+  if (__tsrZlibReasonTruthy(reason)) err = __tsrZlibReasonError(reason);
+  else if (!__tsrNodeIsFinished(stream)) err = __tsrZlibAbortError();
+  __tsrNodeWritableDestroy(stream, err);
+}
+
+// `lazyZlib().createDeflate()` and the others, as `CompressionStream` (`compress`) and
+// `DecompressionStream` make them for a format: 0 'deflate', 1 'deflate-raw', 2 'gzip',
+// 3 'brotli'. DecompressionStream's zlib inflaters reject garbage after the end.
+function __tsrNodeZlibForFormat(compress: boolean, format: number): __TsrNodeZlib {
+  if (compress) {
+    if (format === 0) return new __TsrNodeZlib(1, __tsrZlibStreamOpen(1, undefined, 'createDeflate')); // family zlib
+    if (format === 1) return new __TsrNodeZlib(5, __tsrZlibStreamOpen(5, undefined, 'createDeflateRaw')); // family zlib
+    if (format === 2) return new __TsrNodeZlib(3, __tsrZlibStreamOpen(3, undefined, 'createGzip')); // family zlib
+    if (format === 3) return new __TsrNodeZlib(9, __tsrZlibStreamOpen(9, undefined, 'createBrotliCompress')); // family brotli
+  } else {
+    if (format === 0) return __tsrNodeRejectingGarbage(new __TsrNodeZlib(2, __tsrZlibStreamOpen(2, undefined, 'createInflate'))); // family zlib
+    if (format === 1) return new __TsrNodeZlib(6, __tsrZlibStreamOpen(6, undefined, 'createInflateRaw')); // family zlib
+    if (format === 2) return __tsrNodeRejectingGarbage(new __TsrNodeZlib(4, __tsrZlibStreamOpen(4, undefined, 'createGunzip'))); // family zlib
+    if (format === 3) return new __TsrNodeZlib(8, __tsrZlibStreamOpen(8, undefined, 'createBrotliDecompress')); // family brotli
+  }
+  throw new Error('ts-to-rust: this compression format is not compiled');
+}
+
+function __tsrNodeRejectingGarbage(stream: __TsrNodeZlib): __TsrNodeZlib {
+  stream._rejectGarbage = true;
+  return stream;
 }

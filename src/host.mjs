@@ -1445,6 +1445,11 @@ export function createHost(ctx) {
     ['__tsrZstdHandleOutput', ['zlib.zstdHandleOutput', ['f64'], 'typed<u8>']],
     ['__tsrZstdHandleError', ['zlib.zstdHandleError', ['f64'], 'error']],
     ['__tsrZstdHandleClose', ['zlib.zstdHandleClose', ['f64'], 'void']],
+    // Node.js's webstreams adapters over a zlib stream (src/streams-runtime.ts).
+    ['__tsrZlibWebAdapted', ['zlib.webAdapted', ['error'], 'error']],
+    ['__tsrZlibAbortError', ['zlib.abortError', [], 'error']],
+    ['__tsrZlibReasonTruthy', ['zlib.reasonTruthy', ['error'], 'bool']],
+    ['__tsrZlibReasonError', ['zlib.reasonError', ['error'], 'error']],
   ]);
   // `__tsrZlibStreamOpen(mode, options)`, which src/node-streams.mjs writes for
   // `createGzip(options)` and the other stream classes: the handle of Node.js's mode (1 DEFLATE
@@ -1491,7 +1496,8 @@ export function createHost(ctx) {
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
     const [op, params, result] = INFLATER_OPS.get(node.expression.text);
     if (node.arguments.length !== params.length) fail(node, `${node.expression.text} takes ${params.length} arguments`);
-    const args = node.arguments.map((arg, index) => lower(arg, locals, params[index], 'the inflater argument'));
+    const args = node.arguments.map((arg, index) => params[index] === 'error' ? ctx.errorValue(arg, locals)
+      : lower(arg, locals, params[index], 'the inflater argument'));
     return host(op, args, result);
   }
 

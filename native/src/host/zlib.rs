@@ -213,6 +213,50 @@ pub mod __tsr_host_zlib {
     }
     // @end-helper
 
+    /// `handleKnownInternalErrors` of Node.js's webstreams adapters (`CompressionStream` and
+    /// `DecompressionStream` over a zlib stream; see src/streams-runtime.ts): a premature close
+    /// becomes an `AbortError` caused by it, a zlib error a `TypeError` (see `adapted`).
+    pub fn web_adapted(error: Error) -> Error {
+        use super::__tsr_error::Property;
+        let code: Vec<u16> = "code".encode_utf16().collect();
+        let premature = matches!(
+            error.own_property(&code),
+            Some(Property::Text(text)) if *text == "ERR_STREAM_PREMATURE_CLOSE".encode_utf16().collect::<Vec<u16>>()
+        );
+        if premature {
+            return abort_error().with_cause(error);
+        }
+        adapted(error)
+    }
+
+    /// Whether the reason a `CompressionStream` or `DecompressionStream` is cancelled or aborted
+    /// with is truthy (Node.js's `destroyer` makes a falsy one an `AbortError`).
+    pub fn reason_truthy(reason: Error) -> bool {
+        use super::__tsr_error::Primitive;
+        match reason.reason() {
+            Some(Primitive::Null | Primitive::Undefined) => false,
+            Some(Primitive::Boolean(value)) => *value,
+            Some(Primitive::Number(value)) => *value != 0.0 && !value.is_nan(),
+            Some(Primitive::String) => !reason.message.is_empty(),
+            Some(Primitive::BigInt) => reason.message != [u16::from(b'0')],
+            _ => true,
+        }
+    }
+
+    /// The reason itself, which the zlib stream is destroyed with (any value).
+    pub fn reason_error(reason: Error) -> Error {
+        reason
+    }
+
+    /// Node.js's `AbortError` (`internal/errors`), without a cause.
+    pub fn abort_error() -> Error {
+        Error::coded_plain(
+            "AbortError",
+            "ABORT_ERR",
+            "The operation was aborted".encode_utf16().collect(),
+        )
+    }
+
     // @helper host_zlib_inflater
     /// The inflaters of `DecompressionStream` (src/streams-runtime.ts), by number. Each is
     /// Node.js's zlib stream with `rejectGarbageAfterEnd`: a write is decoded in passes into its
