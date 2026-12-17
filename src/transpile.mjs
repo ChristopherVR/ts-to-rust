@@ -714,7 +714,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     owned: (value, node) => owned(value, node), expression: (node, locals) => expression(node, locals),
     reassigned: name => reassigned(name), bindLocal: (node, value, locals) => bindLocal(node, value, locals),
     mapReadsLive: call => mapReadsLive(call), entrySource: () => source, sourceFiles: () => [...modules.keys()],
-    isLibrary: file => file.isDeclarationFile || isDefaultLibrary(file) });
+    isLibrary: file => file.isDeclarationFile || isDefaultLibrary(file),
+    // Fields with holes: a constructor's field local, the target of a change of the field, the
+    // operands of a change (which cannot replace the array first), and a sort comparator.
+    constructorLocal: access => {
+      const member = ts.isPropertyAccessExpression(access) && memberAt(access, true);
+      return member?.kind === 'field' ? ctorFieldLocal(access.expression, member) : undefined;
+    },
+    placeTarget: (access, locals) => {
+      access = stripParens(access);
+      if (ts.isPropertyAccessExpression(access)) return fieldTarget(access, memberAt(access), locals);
+      // Module data.
+      const binding = symbols.get(targetSymbol(access));
+      if (!binding?.state) fail(access, 'module data that may have holes needs a module array that functions change');
+      usedData.add(binding);
+      return { kind: 'static', name: binding.irName };
+    },
+    checkFieldWrite: (left, operands) => {
+      const effects = { direct: new Set(), callees: new Set() };
+      for (const operand of operands) scanEffects(operand, effects);
+      if (effects.callees.size || effects.direct.has(ALL_FIELDS)) fail(left, 'changes of an array field need operands that cannot replace the array');
+    },
+    comparator: (call, locals) => type => lowerCallback(call.arguments[0], locals, { element: type, result: 'f64', owner: 'sort' }) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
     importGroupReads, staticModules, asyncStatements, valueImports } = discoverModules(source,
@@ -3618,6 +3639,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!initializer && !definedOf(type) && !assignedAtTopLevel(declaration)) {
       fail(declaration, 'module state without an initializer must admit undefined, or be assigned by top-level code');
     }
+    // Module data the program may leave with holes (src/holes.mjs).
+    type = holes.fieldType(declaration) ?? type;
     const name = moduleBindingName(declaration.name);
     return { declaration, name, module, exported: Boolean(exportedObject && module === source), data: true, state: true, type, key: name,
       irName: module === source ? name : joinName('__tsr_m' + index, name) };
@@ -3748,7 +3771,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return validateData(node.right);
     }
     if (ts.isPropertyAccessExpression(node) && !q(node)) return validateData(node.expression);
-    if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
+    // (The holes of module data that may have holes: src/holes.mjs.)
+    if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(item => ts.isOmittedExpression(item) && holes.isValue(node) || validateData(item));
     if (ts.isTemplateExpression(node)) return node.templateSpans.forEach(span => validateData(span.expression));
     if (ts.isSpreadElement(node)) return validateData(node.expression);
     if (isFunctionValue(node)) return;
@@ -6325,6 +6349,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let superArgumentCount;
   function lowerExpression(node, locals) {
     if (indexedViews.has(node)) return dynamic.dataReason(node, locals);
+    // An array a field with holes takes (src/holes.mjs).
+    const placed = holes.valueOf(node, locals);
+    if (placed) return placed;
     const viewed = views.expression(node, locals);
     if (viewed) return viewed;
     if (namespaceValues.arguments.has(node)) return { type: 'f64', ir: namespaceId(node, locals) };
@@ -9631,7 +9658,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             : field.decl.symbol);
           const declared = symbol ? checker.getTypeOfSymbol(symbol) : undefined;
           if (!declared) unsupported(`an object with the field ${field.key}`);
-          return { field: field.ir, ...field.key !== field.ir ? { key: field.key } : {}, v: inspectShape(declared, field.type, node) };
+          let shape = inspectShape(declared, field.type, node);
+          // A field with holes (src/holes.mjs): its missing elements are holes, not `undefined`.
+          if (ts.isPropertyDeclaration(field.decl) && holes.fieldType(field.decl)) shape = { t: 'array', v: { t: 'hole', v: shape.v.v } };
+          return { field: field.ir, ...field.key !== field.ir ? { key: field.key } : {}, v: shape };
         });
         // The accessors util.inspect's showHidden lists: those of up to three prototypes, each
         // key once, nearest first.
@@ -11218,7 +11248,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!moved && (!statement || !local || !elementOf(local.type)) && !local?.holes) {
         failShared(node, shareableKind(local?.type ?? valueType(receiverType)), `${target.name.text} changes the array in place and returns it (JavaScript would share it); use a copy such as [...items].${target.name.text}(), or change a local array as a statement`);
       }
-      if (local.parameter || local.loopBorrow) failShared(receiver, shareableKind(local.type), 'only a local array the function owns can be sorted in place');
+      // (A parameter that may hold holes is lent by its callers: src/holes.mjs.)
+      if ((local.parameter && !(local.holes && local.changes)) || local.loopBorrow) failShared(receiver, shareableKind(local.type), 'only a local array the function owns can be sorted in place');
       if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
       for (const arg of node.arguments) {
         (function scan(child) {
@@ -13146,7 +13177,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `a.shift()` of an array with holes (src/holes.mjs): its first element (a hole reads as
     // undefined), the holes after it moving down with the elements.
     const holeyShift = name === 'shift' && !node.arguments.length && holes.holeyInput(target.expression, locals);
-    if (holeyShift && !holeyShift.parameter) {
+    if (holeyShift && (!holeyShift.parameter || holeyShift.changes)) {
       if (iterating.has(checker.getSymbolAtLocation(stripParens(target.expression)))) fail(node, 'an array cannot change while for...of iterates it');
       const removed = { kind: 'arraysplice', name: holeyShift.name, start: numberIr('f64', '0'), count: numberIr('f64', '1'), items: [] };
       return { type: elementRead(holeyShift.type), ir: { kind: 'arrayat', input: removed, index: numberIr('f64', '0') } };
@@ -24058,6 +24089,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         type = toFunc(type);
         if (!type || hasFn(type)) fail(member, 'a function-valued field needs an owned signature');
         if (type === 'bytes' || type === 'dataview') fail(member, 'fields holding a Uint8Array or DataView are unsupported');
+        // A field the program may leave with holes (src/holes.mjs).
+        type = holes.fieldType(member) ?? type;
         if (isStatic) {
           const field = { kind: 'static', key, type, class: info, decl: member,
             irName: memberFnName(joinName(snake(info.name), snake(key))) };
@@ -27355,7 +27388,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (tag !== '[object Array]') return undefined;
       const items = [];
       for (let index = 0; index < value.length; index++) {
-        if (!Object.hasOwn(value, index)) return undefined;
+        if (!Object.hasOwn(value, index)) {
+          // Module data that may have holes (src/holes.mjs) holds them as `None`.
+          // (`node` is the initializer of the data.)
+          if (depth > 0 || !node?.parent || !ts.isVariableDeclaration(node.parent) || !holes.fieldType(node.parent)) return undefined;
+          items.push({ kind: 'undefined', type: element });
+          continue;
+        }
         const item = materialize(value[index], element, node, depth + 1);
         if (!item) return undefined;
         items.push(item);

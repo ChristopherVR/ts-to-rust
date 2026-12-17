@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Class fields, static fields and module data that the program may leave with holes (a write
+  past the end, `delete`, a growing `length`, `new Array(n)` or a literal with holes) hold the
+  holes as Node.js does, where they failed at conversion before; fields and data that never get
+  holes stay dense. Parameters with holes can be sorted, reversed and shifted and returned after
+  a change, and `const b = a.sort()` and `for (const x of a.reverse())` work while the array is
+  still read.
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).

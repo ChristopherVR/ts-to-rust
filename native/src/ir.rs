@@ -318,6 +318,14 @@ pub(crate) enum Mutation {
     /// `array.length = n`: removes the elements from `n`; a greater length (holes) panics. The
     /// front end emits only lengths it shows do not grow the array.
     SetLength,
+    /// `array[index] = value` of an array with holes (`Vec<Option<T>>`): a write past the end
+    /// first fills the gap with holes. The front end emits only array indexes.
+    HoleSet,
+    /// `array.length = n` of an array with holes: truncates, or grows it with holes. The front
+    /// end throws for a length that is not an array length first.
+    HoleLength,
+    /// `delete array[index]` of an array with holes: an index inside the array becomes a hole.
+    HoleDelete,
     /// `typed.set(source, offset?)` of a typed array: the source is copied out first (it may
     /// be the same array), then written from the offset.
     TypedCopy,
