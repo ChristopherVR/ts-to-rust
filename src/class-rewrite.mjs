@@ -749,10 +749,17 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   // Classes used as constructor values become objects of generated classes (src/constructor-values.mjs).
   // The rewrite is plain TypeScript with the same behavior, which the modules loading at compile
   // time run too.
-  if (classValues && lowerConstructorValues({ program, checker, files, entry, fail, edits, fresh, classNames })) {
+  const moduleTexts = new Map();
+  if (classValues && lowerConstructorValues({ program, checker, files, entry, fail, edits, fresh, classNames, moduleTexts })) {
     const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
     for (const [file, list] of edits) {
       if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+      else if (list.length && moduleTexts.has(file)) {
+        // The modules loading at compile time run an earlier text of this module (another rewrite
+        // changed it): the generated classes and the objects standing for classes run after it.
+        if (!evaluationExtras.has(file)) evaluationExtras.set(file, []);
+        evaluationExtras.get(file).push(...moduleTexts.get(file));
+      }
     }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
@@ -832,8 +839,19 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   addImports();
   if (![...edits.values()].some(list => list.length)) return undefined;
   eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, decoratorNodes, erased });
-  return rebuild(program, host, edits, evaluationExtras, originals).program;
+  const last = rebuild(program, host, edits, evaluationExtras, originals);
+  // Mixin applications passed or stored as class values (src/constructor-values.mjs left them for
+  // now): the classes the mixin lowering wrote are classes like any other.
+  if (classNames.get('\0deferred class values')) {
+    classNames.delete('\0deferred class values');
+    return rewriteClasses(last.program, last.program.getSourceFile(entry.fileName), last.host, fail,
+      originals ?? new Map([...files].map(file => [file.fileName, file.text])), instanceHooks, classNames) ?? last.program;
+  }
+  return last.program;
 }
+
+// The declarations each program's modules load with at compile time beyond their text, by file.
+const extrasCarried = new WeakMap();
 
 function rebuild(program, host, edits, evaluationExtras, originals) {
   const texts = new Map();
@@ -852,8 +870,16 @@ function rebuild(program, host, edits, evaluationExtras, originals) {
   rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? host.readFile(fileName);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten = ts.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
+  // Declarations an earlier pass added for the compile-time load stay.
+  const carried = new Map(extrasCarried.get(program) ?? []);
+  for (const item of texts.values()) {
+    const added = evaluationExtras.get(item.source) ?? [];
+    if (added.length) carried.set(item.source.fileName, [...carried.get(item.source.fileName) ?? [], ...added]);
+  }
+  extrasCarried.set(rewritten, carried);
   setEvaluatedTexts(rewritten, new Map([...texts.values()].filter(item => item.sourceFile)
-    .map(item => [item.sourceFile.fileName, (originals?.get(item.source.fileName) ?? item.source.text) + '\n' + (evaluationExtras.get(item.source) ?? []).join('\n')])));
+    .map(item => [item.sourceFile.fileName, (originals?.get(item.source.fileName) ?? item.source.text)
+      + '\n' + (carried.get(item.source.fileName) ?? []).join('\n')])));
   return { program: rewritten, host: rewrittenHost };
 }
 

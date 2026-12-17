@@ -60,7 +60,8 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       hoisted.set(node, { node, binding, statement, symbol, classSymbol, captures: [], uses: new Set(), instanceofs: [], returned,
         values: new Set(returned ? [node] : []), valueNews: new Set(), valueTests: new Set(), nameReads: new Set(), typeofs: new Set(), evaluated: new Set(),
         // The class's `name`: fixed by its declaration, the same for every run of it.
-        className: node.name?.text ?? (returned ? '' : binding.text) });
+        // A class src/mixins.mjs wrote for a mixin application has the class expression's name.
+        className: classNames?.get(`\0local\0${binding.text}`) ?? node.name?.text ?? (returned ? '' : binding.text) });
     }
     if (!hoisted.size) continue;
     // Variables the classes use that change after they are declared: each is held in a cell (an

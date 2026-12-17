@@ -225,23 +225,27 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
     const owner = ts.findAncestor(site, node => ts.isFunctionLike(node) || ts.isClassLike(node));
     if (!owner || !ts.isFunctionLike(owner) || ts.findAncestor(owner, ts.isClassLike)) return undefined;
     if (ts.isNewExpression(parent) && parent.expression === site) return { kind: 'construct', site };
+    // `return M(User)`: a class made each time the function runs, returned.
+    if (ts.isReturnStatement(parent) && parent.expression === site && ts.isBlock(parent.parent)) return { kind: 'local', statement: parent, site };
     if (!ts.isVariableDeclaration(parent) || parent.initializer !== site || !ts.isIdentifier(parent.name)
         || !ts.isVariableStatement(parent.parent.parent) || !ts.isBlock(parent.parent.parent.parent)
         || parent.parent.declarations.length !== 1 || !(parent.parent.flags & ts.NodeFlags.Const)) return undefined;
     const symbol = checker.getSymbolAtLocation(parent.name);
     const uses = [];
+    let value = false;
     (function visit(node) {
       if (ts.isIdentifier(node) && node !== parent.name && node.text === parent.name.text
           && (ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
             : checker.getSymbolAtLocation(node)) === symbol) {
         if (!ts.isNewExpression(node.parent) || node.parent.expression !== node || node.pos < parent.end
-            || ts.findAncestor(node, ts.isFunctionLike) !== owner) {
-          fail(node, 'a function-local mixin class can only be constructed in the same function');
-        }
+            || ts.findAncestor(node, ts.isFunctionLike) !== owner) value = true;
         uses.push(node);
       }
       ts.forEachChild(node, visit);
     })(owner);
+    // Used as a value (passed, returned, tested with instanceof): a class declared where the call
+    // is, which src/local-classes.mjs makes anew each time the function runs, as the call does.
+    if (value) return { kind: 'local', statement: parent.parent.parent, name: parent.name.text };
     return { kind: 'construct', statement: parent.parent.parent, uses };
   }
 
@@ -295,6 +299,17 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
     const names = [];
     const exported = place.statement?.modifiers?.some(modifier => modifier.kind === K.ExportKeyword);
     const name = generate(call, place.kind === 'const' ? place.name : undefined);
+    if (place.kind === 'local') {
+      if (place.site) {
+        edits.get(file).push({ start: at, end: at, text: `${classes.join('\n')}\n` });
+        edits.get(file).push({ start: place.site.getStart(file), end: place.site.end, text: name });
+      } else {
+        edits.get(file).push({ start: at, end: place.statement.end, text: `${classes.join('\n')}\nconst ${place.name} = ${name};` });
+      }
+      // The classes in the function are lowered in another pass (src/class-rewrite.mjs).
+      classNames.set('\0deferred class values', true);
+      continue;
+    }
     if (place.kind === 'construct') {
       edits.get(file).push({ start: at, end: at, text: '\n' + classes.join('\n') + '\n' });
       if (place.statement) edits.get(file).push(blank(file.text, place.statement.getStart(file), place.statement.end));
@@ -327,7 +342,8 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
     // The class an application makes, named `given` or a fresh name; inner applications first.
     function generate(application, given) {
       const { mixin } = applied.get(application);
-      if (place.kind === 'construct') checkConstruction(mixin);
+      const local = place.kind === 'construct' || place.kind === 'local';
+      if (local) checkConstruction(mixin);
       const baseArgument = application.arguments[mixin.baseIndex];
       const innerBase = baseArgument && stripParens(baseArgument);
       let baseText;
@@ -336,7 +352,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       } else if (ts.isCallExpression(innerBase) && applied.has(innerBase)) {
         baseText = generate(innerBase);
       } else if (ts.isIdentifier(innerBase) || ts.isPropertyAccessExpression(innerBase)) {
-        if (place.kind === 'construct') {
+        if (local) {
           const symbol = ts.isIdentifier(innerBase) && checker.getSymbolAtLocation(innerBase);
           const declaration = symbol && (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol).valueDeclaration;
           if (!declaration || !ts.isClassDeclaration(declaration) || !ts.isSourceFile(declaration.parent)) {
@@ -356,7 +372,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
         const argument = application.arguments[index];
         let text = argument ? literalArgument(argument) : parameter.initializer ? literalArgument(parameter.initializer) : 'undefined';
         if (text === undefined && argument) {
-          if (place.kind === 'construct') fail(argument, 'a function-local mixin needs literal arguments besides the base class');
+          if (local) fail(argument, 'a function-local mixin needs literal arguments besides the base class');
           if (!pureArgument(argument, checker)) {
             fail(argument, 'arguments of a mixin other than its base must be literals, consts, or object and array literals and arithmetic of them');
           }
@@ -379,7 +395,8 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
         substitutions.set(checker.getSymbolAtLocation(parameter.name), text);
       });
       const className = given ?? fresh(`${mixin.name}${baseText.replace(/[^A-Za-z0-9]/gu, '')}`);
-      named(file, className, mixin);
+      if (local && place.kind === 'local') classNames.set(`\0local\0${className}`, mixin.classNode.name?.text ?? '');
+      else named(file, className, mixin);
       classes.push(classText(mixin, application, baseText, substitutions, className));
       names.push(className);
       return className;
