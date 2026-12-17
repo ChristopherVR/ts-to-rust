@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- More class features match Node.js. Classes inside arrays and Maps print as `[class Dog]`,
+  `[class Dog extends Animal]` or `[class (anonymous)]`. Mixin applications can be passed and stored
+  as class values, and an application in a function can be used as a value (each call makes a new
+  class). A class extending Promise may name one value type (`extends Promise<number>`), call
+  `finally` in its own methods, and use `race` and `any` through the class. `name` and `typeof` of a
+  class a call returns from a function work. A module using `node:util` can now hold classes as values.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`
