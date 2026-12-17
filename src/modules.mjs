@@ -817,8 +817,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     const exported = name => exports.find(symbol => symbol.name === name);
     checkThen(call, exports);
     // Any other consumer of an import() of one ES module gets its promise as a value.
+    // A stored import promise (`const pending = import(...)`) used any other way holds its
+    // namespace too: the one promise fulfills with it, and awaiting it still links statically.
     const asValue = () => {
-      if (reference !== call || commonJs || selection || group) return false;
+      if (commonJs || group) return false;
+      // A runtime choice's promise fulfills with the selected module's namespace.
+      if (reference !== call && !(ts.isIdentifier(reference) && storedImports.get(reference) === call)) return false;
       valueImports.add(call);
       return true;
     };

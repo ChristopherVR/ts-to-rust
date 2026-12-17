@@ -6,7 +6,7 @@ import { compareAwaited, rejects } from './support/compare.mjs';
 const QUERY = `
 class Log { text = ''; put(s: string) { this.text += s + ';'; } }
 class Query implements PromiseLike<number[]> {
-  constructor(private log: Log, private rows: number[], private fails = false) {}
+  constructor(protected log: Log, private rows: number[], private fails = false) {}
   where(f: (n: number) => boolean): Query { return new Query(this.log, this.rows.filter(f), this.fails); }
   failing(): Query { return new Query(this.log, this.rows, true); }
   private execute(): Promise<number[]> {
@@ -122,6 +122,80 @@ export async function main(): Promise<string> {
 `, ['main']);
 });
 
+// Subclasses override a forwarding then with another one (forwarding to super.then or to a
+// promise); await, combinators and direct calls run the override.
+test('a subclass overrides a promise-forwarding then with another one', async t => {
+  await compareAwaited(t, QUERY + `
+class Logged extends Query {
+  override then<R1 = number[], R2 = never>(
+    onfulfilled?: ((value: number[]) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+  ): PromiseLike<R1 | R2> { this.log.put('logged'); return super.then(onfulfilled, onrejected); }
+}
+class Twice extends Logged {
+  override then<R1 = number[], R2 = never>(
+    onfulfilled?: ((value: number[]) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+  ): PromiseLike<R1 | R2> { this.log.put('twice'); return super.then(onfulfilled, onrejected); }
+}
+class Fixed extends Query {
+  override then<R1 = number[], R2 = never>(
+    onfulfilled?: ((value: number[]) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+  ): PromiseLike<R1 | R2> { this.log.put('fixed'); return Promise.resolve([9, 9]).then(onfulfilled, onrejected); }
+}
+export async function main(): Promise<string> {
+  const log = new Log();
+  const qs: Query[] = [new Query(log, [1]), new Logged(log, [1, 2]), new Twice(log, [3]), new Fixed(log, [])];
+  const a = await qs[1]!;
+  const b = await qs[3]!;
+  const c = await new Twice(log, [4, 5]).then(rows => rows.length);
+  const all = await Promise.all(qs);
+  const d = await Promise.resolve(new Logged(log, [6]));
+  return log.text + a.join() + '/' + b.join() + '/' + c + '/' + all.map(r => r.join('+')).join() + '/' + d.join();
+}
+`, ['main']);
+});
+
+// A then that is not generic, and one that tests its callbacks before forwarding them: await
+// passes functions, a direct call what it is given.
+test('promise-forwarding thens may be non-generic and test their callbacks', async t => {
+  await compareAwaited(t, `
+class Log { text = ''; put(s: string) { this.text += s + ';'; } }
+class Plain implements PromiseLike<number> {
+  constructor(private log: Log, private n: number) {}
+  then(onfulfilled?: ((value: number) => any) | null, onrejected?: ((reason: any) => any) | null): Promise<any> {
+    this.log.put('plain' + this.n);
+    return Promise.resolve(this.n).then(onfulfilled, onrejected);
+  }
+}
+class Probe implements PromiseLike<number> {
+  constructor(private log: Log, private n: number) {}
+  then<R1 = number, R2 = never>(
+    onfulfilled?: ((value: number) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+  ): PromiseLike<R1 | R2> {
+    let text = onfulfilled ? 'f' : '-';
+    if (!onrejected) text += 'R';
+    text += typeof onfulfilled + (onrejected === null) + (onrejected === undefined) + (onfulfilled != null);
+    this.log.put(text);
+    return Promise.resolve(this.n).then(onfulfilled, onrejected);
+  }
+}
+export async function main(): Promise<string> {
+  const log = new Log();
+  const a = await new Plain(log, 3);
+  const b: number = await Promise.resolve(new Plain(log, 4));
+  const c = await new Probe(log, 5);
+  const d = await new Probe(log, 6).then(n => 'n' + n);
+  const e = await new Probe(log, 7).then(null, () => 0);
+  const f = await new Probe(log, 8).then(undefined);
+  const g = await new Plain(log, 9).then(n => n * 2);
+  return log.text + a + b + c + d + e + f + g;
+}
+`, ['main']);
+});
+
 test('promise-forwarding thens that cannot be compiled exactly fail at conversion', async t => {
   await rejects(t, [['effectful argument', `
 export async function f(): Promise<string> {
@@ -130,13 +204,72 @@ export async function f(): Promise<string> {
   return String(n);
 }
 function make(): (rows: number[]) => number { return rows => rows.length; }
-`, /a promise-forwarding then call needs function, name or null arguments/u], ['overriding subclass', `
+`, /a promise-forwarding then call needs function, name or null arguments/u], ['overriding subclass that does not forward', `
 class Other extends Query {
   override then<R1 = number[], R2 = never>(
     onfulfilled?: ((value: number[]) => R1 | PromiseLike<R1>) | null,
     onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
-  ): PromiseLike<R1 | R2> { return super.then(onfulfilled, onrejected); }
+  ): PromiseLike<R1 | R2> { const p = super.then(onfulfilled, onrejected); return p; }
 }
 export async function f(): Promise<string> { return String((await new Other(new Log(), [1])).length); }
-`, /a subclass cannot override a promise-forwarding then method/u]], QUERY);
+`, /a subclass can override a promise-forwarding then method only with another one/u], ['callback called in the body', `
+class Eager implements PromiseLike<number> {
+  then<R1 = number, R2 = never>(
+    onfulfilled?: ((value: number) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+  ): PromiseLike<R1 | R2> { if (onfulfilled) onfulfilled(1); return Promise.resolve(2).then(onfulfilled, onrejected); }
+}
+export async function f(): Promise<string> { return String(await new Eager()); }
+`, /awaiting a thenable that is not a Promise is unsupported|unsupported/u]], QUERY);
+});
+
+// A value typed only as PromiseLike<T> holds a promise or an instance of the program's thenable
+// classes (here Query and its subclass): await dispatches at run time, calling the instance's
+// then (its override) in a job, or awaiting the promise.
+test('awaiting PromiseLike values dispatches over the program thenable classes', async t => {
+  await compareAwaited(t, QUERY + `
+class Logged extends Query {
+  override then<R1 = number[], R2 = never>(
+    onfulfilled?: ((value: number[]) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+  ): PromiseLike<R1 | R2> { this.log.put('logged'); return super.then(onfulfilled, onrejected); }
+}
+async function count(rows: PromiseLike<number[]>): Promise<number> { return (await rows).length; }
+async function either(rows: Promise<number[]> | Query): Promise<string> { return (await rows).join('+'); }
+export async function main(): Promise<string> {
+  const log = new Log();
+  const tick = Promise.resolve().then(() => log.put('t1')).then(() => log.put('t2')).then(() => log.put('t3')).then(() => log.put('t4'));
+  const all: PromiseLike<number[]>[] = [new Query(log, [1, 2]), new Logged(log, [3]), Promise.resolve([4, 5, 6])];
+  const counted = count(all[1]!).then(n => log.put('count' + n));
+  const direct = count(Promise.resolve([7])).then(n => log.put('direct' + n));
+  let out = '';
+  for (const rows of all) out += (await rows).join(',') + ';';
+  out += await either(new Query(log, [8, 9])) + await either(Promise.resolve([10]));
+  await counted;
+  await direct;
+  await tick;
+  return log.text + out;
+}
+`, ['main']);
+});
+
+test('PromiseLike values used other than awaited fail at conversion', async t => {
+  await rejects(t, [['combined', `
+export async function f(): Promise<string> {
+  const all: PromiseLike<number[]>[] = [new Query(new Log(), [1]), Promise.resolve([2])];
+  return (await Promise.all(all)).join();
+}
+`, /unsupported thenable array/u], ['returned from an async function', `
+async function adopt(rows: PromiseLike<number[]>): Promise<number[]> { return rows; }
+export async function f(): Promise<string> { return (await adopt(new Query(new Log(), [1]))).join(); }
+`, /returning an unsupported thenable/u], ['unrelated thenable classes', `
+class Other implements PromiseLike<number[]> {
+  then<R1 = number[], R2 = never>(
+    onfulfilled?: ((value: number[]) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+  ): PromiseLike<R1 | R2> { return Promise.resolve([1]).then(onfulfilled, onrejected); }
+}
+async function count(rows: PromiseLike<number[]>): Promise<number> { return (await rows).length; }
+export async function f(): Promise<string> { return String(await count(new Other()) + await count(new Query(new Log(), [1]))); }
+`, /must all descend from one of them/u]], QUERY);
 });

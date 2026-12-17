@@ -780,7 +780,8 @@ export function createPromiseLowering(ctx) {
       const settle = (target, reject, settled) => ({ kind: 'detached', params: [{ name: reject ? reason : value, type: reject ? 'error' : forwarded }],
         result: 'void', body: [{ kind: 'expr', value: { kind: 'settle', name: target, reject, value: settled } }] });
       job.body = [{ kind: 'expr', value: { kind: 'promisethen', type: 'promise<void>',
-        input: { kind: 'call', name: binding.promise.name, args },
+        // Both resolving functions are passed: the promise method's callback tags (src/class-rewrite.mjs).
+        input: { kind: 'call', name: binding.promise.name, args: [...args, ...[0, 1].map(() => ({ kind: 'literal', type: 'f64', value: '2' }))] },
         fulfilled: settle(job.resolve, false, ctx.coerce({ type: forwarded, ir: { kind: 'variable', name: value } }, inner, node)),
         rejected: settle(job.reject, true, { kind: 'caughterror', name: reason }) } }];
       return { type, ir: { kind: 'bind', name, value: receiver, then: job } };
@@ -1341,8 +1342,34 @@ export function createPromiseLowering(ctx) {
     } catch {
       value = undefined;
     }
+    const either = value && promiseOrThenable(node, value);
+    if (either) return either;
     if (!promisedOf(value?.type)) fail(node, 'awaiting a thenable that is not a Promise is unsupported');
     return value;
+  }
+
+  // A value that is a promise or an instance of one of the program's thenable classes (a
+  // `PromiseLike<T>`, held as a union of the promise and the classes' root): the promise
+  // itself, or a new promise that calls the instance's then in a job, as await does.
+  function promiseOrThenable(node, value) {
+    const union = ctx.unionAt(value.type);
+    const pending = union?.members.find(promisedOf);
+    const object = union?.members.find(member => member.startsWith('class<'));
+    if (!pending || !object || union.members.length !== 2 || union.type !== value.type) return;
+    const parts = ctx.typeAt(node).isUnion() ? ctx.typeAt(node).types : [ctx.typeAt(node)];
+    const instance = parts.find(part => !isPromiseType(part) && isThenable(part)) ?? ctx.typeAt(node);
+    const binding = ctx.thenBinding(node, ctx.promiseLikeClass?.(instance) ?? instance);
+    if (!binding) return;
+    const awaited = checker.getAwaitedType(ctx.typeAt(node));
+    const inner = awaited && ctx.valueType(awaited);
+    if (!inner || promisedOf(pending) !== inner) fail(node, 'unsupported thenable result');
+    const type = `promise<${inner}>`;
+    const name = ctx.receiverName();
+    const input = { kind: 'variable', name };
+    const adopted = boundThenable(node, { kind: 'union', op: 'get', value: input, type: object }, binding, type, inner, false, instance);
+    return { type, ir: { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: input, type: pending },
+      yes: { kind: 'union', op: 'get', value: input, type: pending }, no: adopted.ir } } };
   }
 
   // Promise expressions; undefined for anything else.

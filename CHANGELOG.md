@@ -5,6 +5,15 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Values typed only as `PromiseLike<T>` (or `Promise<T> | Thenable`) can be awaited: `await` checks
+  at run time whether it holds a promise or an instance of the program's thenable classes, and
+  calls the instance's `then` in a job as Node does. Promise-forwarding `then` methods can be
+  overridden by subclasses that forward too, can be non-generic, and can test their callbacks;
+  thenable field initializers using `this` work in generic classes and derived classes without a
+  constructor. Stored import promises (`const p = import('./m.js')`) can be passed, raced and
+  kept, and `import(path)` namespaces and promises can be stored and returned.
+  `JSON.stringify(ns)` takes a key list and indentation. Top-level `await` can wait for
+  `setInterval`, `setImmediate` and `queueMicrotask` where Node's order is deterministic.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend
