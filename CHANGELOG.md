@@ -5,6 +5,14 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Classes extending `Promise` compile: Node.js constructs the subclass for each `then`, `catch` and
+  `finally` and takes extra jobs when an object of it is awaited or resolved with, and the compiled
+  program does the same, in the same order. Class instances and classes can be `Map` keys and `Set`
+  elements, compared by identity in insertion order. Each mixin application is a class of its own
+  (`Tagged(User) === Tagged(User)` is `false`), and mixin and decorator classes take JavaScript's
+  `name` (`''` for an anonymous class expression) and print with the nearest named class; these
+  names were wrong before. Printing a class inside an array or Map now fails at conversion instead
+  of printing a generated object.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`

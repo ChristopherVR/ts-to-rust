@@ -81,7 +81,7 @@ For a dictionary or `Map` storing `T | null`, a missing key reads as `undefined`
 
 ## `Map` and `Set`
 
-`Map<K, V>`, `ReadonlyMap`, `Set<K>` and `ReadonlySet` support number, string, boolean and symbol keys with any supported value type. The embedded `__tsr_map` runtime preserves insertion order and uses SameValueZero equality. NaN is one key, `-0` is stored as `+0`, and symbols compare by identity. Re-setting a key keeps its position and delete-then-add moves it to the end.
+`Map<K, V>`, `ReadonlyMap`, `Set<K>` and `ReadonlySet` support number, string, boolean and symbol keys, class instances and [classes](classes.md#constructor-values), with any supported value type. The embedded `__tsr_map` runtime preserves insertion order and uses SameValueZero equality. NaN is one key, `-0` is stored as `+0`, and symbols, class instances and classes compare by identity: an object key is hashed by its address, which stays unique while the map holds it, so maps with primitive keys pay nothing for it. The cycle collector follows object keys as it follows values. Re-setting a key keeps its position and delete-then-add moves it to the end.
 
 Supported:
 
@@ -107,7 +107,7 @@ so nothing can observe that JavaScript changed the stored array itself.
 
 ### Not supported
 
-Changing a collection while it is iterated and using object keys (reference identity) fail at conversion. Stored [iterators](generators.md) require a collection that stays unchanged. A Map or Set type with an unsupported key or value names it in the error.
+Changing a collection while it is iterated and keys that are records, arrays or other objects without a class fail at conversion. Printing a Map or Set whose keys are classes fails too (Node.js prints `[class Dog]`). Stored [iterators](generators.md) require a collection that stays unchanged. A Map or Set type with an unsupported key or value names it in the error.
 
 ## Weak collections and references
 

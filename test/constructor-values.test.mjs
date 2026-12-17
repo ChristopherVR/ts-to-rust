@@ -375,6 +375,24 @@ export function f(): string {
 `);
 });
 
+test('printing objects of mixin applications matches Node.js', async t => {
+  await matchesNode(t, `type Ctor<T = {}> = new (...args: any[]) => T;
+function Tagged<B extends Ctor>(Base: B) { return class extends Base { tag = 't'; }; }
+function Named<B extends Ctor>(Base: B) { return class Labelled extends Base { label = 'l'; }; }
+class User { id = 1; }
+const A = Tagged(User);
+const L = Named(A);
+export function f(): string {
+  const a = new A();
+  const l = new L();
+  console.log(a);
+  console.log(l);
+  console.log([A.name, L.name]);
+  return '';
+}
+`);
+});
+
 test('constructor values fail closed where they would differ', async t => {
   await rejects(t, [
     ['classes TypeScript types as one another', 'class A {}\nclass B {}\nexport function f(): number { const list = [A, B]; return list.length; }',
