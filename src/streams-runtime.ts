@@ -129,6 +129,11 @@ class __TsrReadRequest<T> {
 }
 
 interface __TsrUnderlyingSource<T> {
+  // A byte stream (`type: 'bytes'`) read by default readers: Node.js's ReadableByteStreamController
+  // then runs the default controller's steps (no pull-into descriptors exist without a BYOB reader
+  // or autoAllocateChunkSize), with a high water mark of 0 by default, the queue measured in bytes
+  // (the rewrite passes the byte length as the strategy's size) and its own state errors.
+  bytes?: boolean;
   startSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;
   startAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;
   pullSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;
@@ -158,8 +163,10 @@ class __TsrReadableStream<T> {
 
   constructor(source: __TsrUnderlyingSource<T> = {}, strategy: __TsrQueuingStrategy<T> = {}) {
     const size = strategy.size;
-    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, 1);
+    const bytes = source.bytes === true;
+    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, bytes ? 0 : 1);
     const controller = this._controller;
+    controller._bytes = bytes;
     controller._highWaterMark = highWaterMark;
     controller._sizeAlgorithm = size;
     const pullSync = source.pullSync;
@@ -416,6 +423,8 @@ class __TsrReadableStreamDefaultController<T> {
   _sizeAlgorithm: ((chunk: T) => number) | undefined = undefined;
   _pullAlgorithm: (() => Promise<void>) | undefined = undefined;
   _cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;
+  // A byte stream's controller (ReadableByteStreamController).
+  _bytes = false;
   // The start result of a stream made of algorithms (`__tsrCreateReadableStream`).
   _startResult: Promise<void> | undefined = undefined;
 
@@ -437,6 +446,7 @@ class __TsrReadableStreamDefaultController<T> {
   }
 
   close(): void {
+    if (this._bytes) __tsrReadableByteStreamControllerCheck<T>(this);
     if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {
       throw __tsrStateError('Controller is already closed');
     }
@@ -444,6 +454,12 @@ class __TsrReadableStreamDefaultController<T> {
   }
 
   enqueue(chunk: T): void {
+    if (this._bytes) {
+      // The size is the chunk's byte length.
+      const size = this._sizeAlgorithm;
+      if (size !== undefined && size(chunk) === 0) throw __tsrStateError('chunk ArrayBuffer is zero-length or detached');
+      __tsrReadableByteStreamControllerCheck<T>(this);
+    }
     if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {
       throw __tsrStateError('Controller is already closed');
     }
@@ -454,6 +470,15 @@ class __TsrReadableStreamDefaultController<T> {
     __tsrReadableStreamDefaultControllerError<T>(this, error);
   }
 }
+
+// ReadableByteStreamController's close and enqueue: their state errors.
+function __tsrReadableByteStreamControllerCheck<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  if (controller._closeRequested) throw __tsrStateError('Controller is already closed');
+  if (controller._stream._state !== 'readable') throw __tsrStateError('ReadableStream is already closed');
+}
+
+// The type the rewrite gives ReadableByteStreamController.
+type __TsrReadableByteStreamController = __TsrReadableStreamDefaultController<Uint8Array>;
 
 function __tsrReadableStreamCancel<T>(stream: __TsrReadableStream<T>, reason: unknown): Promise<void> {
   stream._disturbed = true;
@@ -522,7 +547,8 @@ function __tsrReadableStreamDefaultReaderRead<T>(reader: __TsrReadableStreamDefa
 
 function __tsrReadableStreamDefaultControllerClose<T>(controller: __TsrReadableStreamDefaultController<T>): void {
   if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;
-  controller._closeRequested = true;
+  // (A byte stream's controller closes an empty queue without marking the close requested.)
+  if (!controller._bytes || controller._queue.length) controller._closeRequested = true;
   if (!controller._queue.length) {
     __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);
     __tsrReadableStreamClose<T>(controller._stream);

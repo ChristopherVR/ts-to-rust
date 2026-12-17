@@ -5,6 +5,10 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Byte streams (`new ReadableStream({ type: 'bytes', ... })`) read by default readers,
+  `for await`, `pipeTo` and `pipeThrough` compile, in Node.js's job order and with its errors.
+  `enqueue` takes a new `Uint8Array` nothing else can see, since Node.js detaches the chunk.
+  BYOB readers, `byobRequest` and `autoAllocateChunkSize` still fail at conversion.
 - `ReadableStream.from` takes arrays, strings, Sets, Maps and sync generators, wrapped as
   Node.js wraps them (an async generator returning `yield* iterable`), so values arrive in
   Node.js's job order. Async generators returning nothing may `return undefined;` and
