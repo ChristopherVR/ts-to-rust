@@ -5452,7 +5452,11 @@ impl<'m> Emitter<'m> {
                     | CallbackOp::ReduceRight
             )
         );
-        let need_index = callback.index.is_some() || matches!(op, Some(CallbackOp::FindLastIndex));
+        let need_index = callback
+            .index
+            .as_ref()
+            .is_some_and(|name| used.contains(name.as_str()))
+            || matches!(op, Some(CallbackOp::FindLastIndex));
         let (enumerate, iterator) = if need_index {
             (
                 format!("({position}, {pattern})"),
@@ -8568,6 +8572,9 @@ impl<'m> Emitter<'m> {
                 } else {
                     (*ty, value.rust)
                 }
+            }
+            Expr::ConsoleArray { .. } => {
+                return invalid("a console array is only a console argument");
             }
             Expr::TypedToArray { input } => {
                 let ty = self.expression_type(input, scope)?;

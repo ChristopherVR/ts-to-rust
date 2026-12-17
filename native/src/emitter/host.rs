@@ -5721,6 +5721,10 @@ impl Emitter<'_> {
         let mut values = Vec::new();
         let mut spread = false;
         for arg in args {
+            if let Expr::ConsoleArray { input, holes, null } = arg {
+                values.push((false, self.console_array(input, *holes, *null, scope)?));
+                continue;
+            }
             let ty = self.expression_type(arg, scope)?;
             if let Some(item) = self.console_typed(ty, arg, scope)? {
                 values.push((false, item));
@@ -5778,6 +5782,73 @@ impl Emitter<'_> {
         Ok((
             result,
             format!("self::{CONSOLE}::{function}({condition}{arguments})"),
+        ))
+    }
+
+    /// An array of primitives as a console argument, shown as `util.inspect` shows it: its
+    /// elements are read through a closure, which gives `None` for a hole (a missing element
+    /// when `holes`), and a missing optional element is `null` when `null`, else `undefined`.
+    fn console_array(
+        &self,
+        input: &Expr,
+        holes: bool,
+        null: bool,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let ty = self.expression_type(input, scope)?;
+        let Some(element) = ty.element() else {
+            return invalid(format!("console array requires an array, got {ty}"));
+        };
+        let arg = format!("self::{CONSOLE}::Arg");
+        // The element read, an `Option<Arg>` from `item` (an `Option<&element>`).
+        let (scalar, read) = if holes {
+            let Some(defined) = element.defined() else {
+                return invalid("an array with holes has optional elements");
+            };
+            (
+                defined,
+                format!("item.cloned().flatten().map({})", console_wrapper(defined)?),
+            )
+        } else if let Some(inner) = element.defined().and_then(Scalar::defined) {
+            (
+                inner,
+                format!(
+                    "item.cloned().map(|item| self::{CONSOLE}::nullable(item, {}))",
+                    console_wrapper(inner)?
+                ),
+            )
+        } else if let Some(defined) = element.defined() {
+            let missing = if null { "Null" } else { "Undefined" };
+            (
+                defined,
+                format!(
+                    "item.cloned().map(|item| item.map_or({arg}::{missing}, {}))",
+                    console_wrapper(defined)?
+                ),
+            )
+        } else {
+            (
+                element,
+                format!("item.cloned().map({})", console_wrapper(element)?),
+            )
+        };
+        self.require_helpers(&["host_console_array"]);
+        // Strings and symbols are measured in columns (after NFC) when grouped.
+        let measured = scalar == Scalar::Text
+            || scalar == Scalar::symbol()
+            || scalar.union_members().is_some_and(|members| {
+                members
+                    .iter()
+                    .any(|&member| member == Scalar::Text || member == Scalar::symbol())
+            });
+        let normalize = if measured {
+            "::core::option::Option::Some(self::__tsr_normalize::checked)"
+        } else {
+            "::core::option::Option::None"
+        };
+        let view = self.array_view(input, scope)?;
+        Ok(format!(
+            "self::{CONSOLE}::array({view}, |item| {{ let item = ::core::option::Option::Some(item); {read} }}, {normalize})"
         ))
     }
 

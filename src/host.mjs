@@ -3669,13 +3669,19 @@ export function createHost(ctx) {
   }
 
   // The console's arguments: primitives, possibly optional, and spreads of their arrays. With
-  // `typed`, typed arrays too (console output shows them as util.inspect does), when
-  // `typed.formatFree` says no format string precedes them.
+  // `typed`, typed arrays and arrays of primitives too (console output shows them as
+  // util.inspect does), when `typed.formatFree` says no format string precedes them.
   function consoleArguments(inputs, locals, what = 'console', typed = undefined) {
     const typedArray = (arg, value) => (value.type === 'bytes' || ctx.numericTyped(value.type) || ctx.bigTyped(value.type))
       && [...TYPED.keys(), ...FLOAT_TYPED.keys()].includes(checker.getTypeAtLocation(arg).symbol?.name);
+    // An array of strings, numbers, booleans or symbols, possibly optional (a missing one
+    // shows as undefined, or as a hole in an array that may have holes).
+    const primitiveArray = type => {
+      const element = ctx.elementOf(type);
+      return Boolean(element) && consolePrimitive(ctx.nullishOf(element) ?? ctx.definedOf(element) ?? element);
+    };
     const args = [];
-    for (const arg of inputs) {
+    for (const [position, arg] of inputs.entries()) {
       if (ts.isSpreadElement(arg)) {
         const source = copyBuffer(ctx.readShared(ctx.expression(arg.expression, locals), arg.expression));
         const value = ctx.numericUnionElements(source) ?? source;
@@ -3694,6 +3700,20 @@ export function createHost(ctx) {
       } else if (typed && typedArray(arg, value)) {
         if (!typed.formatFree) fail(arg, 'console output of a typed array after a computed or % format string is unsupported');
         args.push(value.ir);
+      } else if (typed && checker.isArrayType(checker.getTypeAtLocation(arg)) && primitiveArray(ctx.readShared(value, arg).type)) {
+        if (!typed.formatFree) fail(arg, 'console output of an array after a computed or % format string is unsupported');
+        // The console shows the array after evaluating every argument: a later one must not
+        // be able to change it.
+        const later = inputs.slice(position + 1).find(next => !ctx.isPure(strip(ts.isSpreadElement(next) ? next.expression : next)));
+        if (later) fail(later, 'console output of an array followed by an argument that may change it is unsupported (the array is shown after every argument runs)');
+        const read = ctx.readShared(value, arg);
+        const holes = Boolean(ctx.holeyArray(strip(arg), locals));
+        // An optional element of a `(T | null)[]` is a stored null.
+        const element = checker.getIndexTypeOfType(checker.getTypeAtLocation(arg), ts.IndexKind.Number);
+        const parts = element?.isUnion() ? element.types : element ? [element] : [];
+        const isNull = !holes && !ctx.nullishOf(ctx.elementOf(read.type)) && parts.some(part => part.flags & ts.TypeFlags.Null)
+          && !parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void));
+        args.push({ kind: 'consolearray', input: read.ir, holes, null: isNull });
       } else {
         fail(arg, `${what} output supports strings, numbers, booleans, symbols, null and undefined`);
       }
@@ -3710,7 +3730,7 @@ export function createHost(ctx) {
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
     const inspect = node.expression.text === '__tsrUtilInspect';
     if (inspect && node.arguments.some(ts.isSpreadElement)) fail(node, 'util.inspect takes a single primitive value');
-    const args = consoleArguments([...node.arguments], locals, inspect ? 'util.inspect' : 'util.format');
+    const args = consoleArguments([...node.arguments], locals, inspect ? 'util.inspect' : 'util.format', inspect ? { formatFree: true } : undefined);
     return host(inspect ? 'console.inspect' : 'console.format', args, 'text');
   }
 
