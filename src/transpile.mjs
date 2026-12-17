@@ -777,6 +777,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const memberByDecl = keyed();
   const memberByDeclaration = memberByDecl;
   const classByNode = keyed();
+  // Classes whose static methods see the class itself as `this` (see staticThisClass).
+  const sealedClasses = new Map();
   // Generic classes: each template is compiled once per instantiation (see `genericInstance`).
   // Set while a static field's value is materialized (see emitStatic).
   let staticCollections = false;
@@ -4193,6 +4195,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return undefined;
   }
 
+  // An overload signature (a declaration without a body, of a function, method or static method
+  // that has an implementation). Calls compile against the implementation, so each overload must
+  // return the compiled type the implementation returns: a call the checker types by a narrower
+  // overload would otherwise hold the implementation's wider value. Generic ones are unsupported.
+  function overloadSignature(declaration) {
+    const symbol = declaration.name && checker.getSymbolAtLocation(declaration.name);
+    const implementation = symbol?.declarations?.find(other => other !== declaration && other.kind === declaration.kind && other.body);
+    if (!implementation) return false;
+    const result = node => valueType(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(node)));
+    if (declaration.typeParameters?.length || implementation.typeParameters?.length) {
+      fail(declaration, 'overloads of a generic function or method are unsupported');
+    }
+    const expected = result(implementation);
+    if (!expected || result(declaration) !== expected) {
+      fail(declaration, 'an overload must return the type its implementation returns: calls run the implementation, and its '
+        + 'result would not be narrowed to the overload\'s return type');
+    }
+    return true;
+  }
+
   // `defaultSymbol`: the module's `default` export, for an anonymous default-exported function
   // (`export default function (...) {}`, `export default (...) => ...`), named `default`.
   function declareCallable(owner, nameNode, implementation, moduleIndex, exported, defaultSymbol) {
@@ -4777,6 +4799,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // Declared above.
       } else if (ts.isFunctionDeclaration(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
         // An ambient function has no run-time value (decorators are erased this way).
+      } else if (ts.isFunctionDeclaration(statement) && !statement.body && overloadSignature(statement)) {
+        // An overload signature: calls run the implementation.
       } else if (ts.isFunctionDeclaration(statement)) {
         if (deadNonEntryFunctions.has(statement)) continue;
         const exported = ensureModifiers(statement, [K.ExportKeyword, K.DefaultKeyword, K.AsyncKeyword]) && root;
@@ -7481,8 +7505,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const local = ts.isIdentifier(node.operand) && locals.get(checker.getSymbolAtLocation(node.operand));
       const operand = stripParens(node.operand);
       const member = !local && ts.isPropertyAccessExpression(operand) && !q(operand) && memberAt(operand, true);
-      if (member?.kind === 'field' && member.type === 'f64' && !ctorFieldLocal(operand.expression, member)) {
-        // A number field changed in place, under one lock.
+      if ((member?.kind === 'field' && !ctorFieldLocal(operand.expression, member) || member?.kind === 'static') && member.type === 'f64') {
+        // A number field (or static field) changed in place, under one lock.
         return { type: 'f64', ir: { kind: 'mutate', target: fieldTarget(operand, member, locals, true), op: 'increment',
           args: [{ kind: 'literal', type: 'f64', value: node.operator === K.PlusPlusToken ? '1' : '-1' },
             { kind: 'literal', type: 'bool', value: String(ts.isPrefixUnaryExpression(node)) }] } };
@@ -20065,7 +20089,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declaration = node.catchClause.variableDeclaration;
       const handler = {};
       if (declaration) {
-        if (!ts.isIdentifier(declaration.name)) fail(declaration.name, 'destructuring a caught error is unsupported');
+        if (!ts.isIdentifier(declaration.name)) fail(declaration.name, 'destructuring a caught error is unsupported (only a flat pattern without defaults: `catch ({ message, name })`)');
+        // `catch ({ message })`, as the compiler rewrote it (src/binding-rewrite.mjs): destructuring
+        // `null` or `undefined` throws a TypeError of its own, so no primitive may reach it.
+        if (declaration.name.text.startsWith('__tsr_caught_pattern') && reasonsReaching(declaration.name) & PRIMITIVE_REACHES) {
+          fail(declaration.name, 'destructuring a caught value that may be a primitive is unsupported: destructuring null or undefined throws a TypeError of its own; catch it as a name and narrow it with instanceof Error');
+        }
         handler.name = bindLocal(declaration.name, { type: 'caught', caught: true }, scope).name;
       }
       handler.body = lower(node.catchClause.block.statements, scope);
@@ -20608,6 +20637,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (caught && declared && !(declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))) {
         reason = { kind: 'caughterror', name: caught.name };
       }
+      // A local holding an assertion of a catch binding (`const err = e as Error`): read as the assertion.
+      const initializer = !reason && declaration && ts.isVariableDeclaration(declaration) && !declaration.type
+        && (declaration.parent.flags & ts.NodeFlags.Const) && declaration.initializer && stripParens(declaration.initializer);
+      const asserted = initializer && (ts.isAsExpression(initializer) || ts.isTypeAssertionExpression(initializer))
+        && caughtBase(initializer, locals);
+      if (asserted) {
+        reason = { kind: 'caughterror', name: asserted.name };
+        base = initializer;
+      }
     }
     if (!reason) return undefined;
     // Only Errors reach this handler: the read is the string, whatever the rest of the program throws.
@@ -21064,6 +21102,48 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (part) return { type, part };
   }
 
+  // Whether the program declares a type guard or assertion function for an Error type (`x is
+  // Error`): one that is not `instanceof` could narrow thrown data or a primitive to Error.
+  let errorGuardsFound;
+  function errorTypeGuards() {
+    if (errorGuardsFound !== undefined) return errorGuardsFound;
+    errorGuardsFound = false;
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        if (errorGuardsFound) return;
+        if (ts.isTypePredicateNode(node) && node.type && valueType(checker.getTypeFromTypeNode(node.type)) === 'error') {
+          errorGuardsFound = true;
+        }
+        ts.forEachChild(node, scan);
+      })(module);
+    }
+    return errorGuardsFound;
+  }
+
+  // A `const` holding a catch binding asserted to Error, used only to read its `message` and `name`.
+  function assertedErrorLocal(declaration) {
+    if (!ts.isIdentifier(declaration.name) || !(declaration.parent.flags & ts.NodeFlags.Const)) return false;
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    let only = true;
+    (function scan(node) {
+      if (!only) return;
+      if (ts.isIdentifier(node) && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol) {
+        let use = node;
+        while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+        const read = ts.isPropertyAccessExpression(use.parent) && use.parent.expression === use && !q(use.parent)
+          && ['message', 'name'].includes(use.parent.name.text);
+        let site = use.parent;
+        while (read && ts.isParenthesizedExpression(site.parent)) site = site.parent;
+        const written = read && (ts.isBinaryExpression(site.parent) && site.parent.left === site
+          && ts.isAssignmentOperator(site.parent.operatorToken.kind)
+          || ts.isPrefixUnaryExpression(site.parent) || ts.isPostfixUnaryExpression(site.parent) || ts.isDeleteExpression(site.parent));
+        if (!read || written) only = false;
+      }
+      ts.forEachChild(node, scan);
+    })(declaration.parent.parent.parent);
+    return only;
+  }
+
   // Prefer narrowed types, then project data reads or defer conversion to toText.
   function caughtValue(node, locals) {
     const local = locals.get(checker.getSymbolAtLocation(node));
@@ -21088,13 +21168,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || ts.isBinaryExpression(parent) && (parent.operatorToken.kind === K.PlusToken
         || parent.operatorToken.kind === K.PlusEqualsToken && parent.right === child);
     // `const err = e as NodeJS.ErrnoException`: a local holding the reason as an Error.
+    // (Or `const err = e as Error` only read for `err.message` and `err.name`, which follow the
+    // rules for `(e as Error).message`: a primitive may reach it, so it cannot be passed on.)
     const stored = child !== node && ts.isVariableDeclaration(parent) && parent.initializer === child && !parent.type
-      && errnoException(checker.getTypeAtLocation(child));
+      && (errnoException(checker.getTypeAtLocation(child)) || valueType(checker.getTypeAtLocation(child)) === 'error'
+        && checker.getTypeAtLocation(child).symbol?.name === 'Error' && assertedErrorLocal(parent));
     if (stored) return { type: 'caught', ir: { kind: 'caughtvalue', name: local.name }, caught: local };
     if (!converted) {
       if (reasonView(node, locals)) {
         const data = { type: DYN, ir: { kind: 'caught', name: local.name, part: 'data' } };
         return (instanceReasons || thrownClasses(true).length) && caughtInstanceView(node, locals, data) || data;
+      }
+      // Narrowed to a built-in Error (`e instanceof Error`, `Error.isError(e)`): the Error itself,
+      // as a value of type `Error` (passed, stored, returned).
+      if (valueType(checker.getTypeAtLocation(node)) === 'error' && !errnoException(checker.getTypeAtLocation(node))
+          && !errorTypeGuards()) {
+        return { type: 'error', ir: { kind: 'caughterror', name: local.name } };
       }
       // Passed where `unknown` is expected inside the streams runtime (an error it hands on to a
       // stream, which only rethrows it or rejects with it): the dynamic value holding the reason.
@@ -23618,6 +23707,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const slot = (isStatic ? 'static ' : '') + key;
       const kind = ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member) ? 'accessor'
         : ts.isMethodDeclaration(member) ? 'method' : 'field';
+      // An overload signature: calls run the implementation.
+      if (kind === 'method' && !member.body && !isAbstract && overloadSignature(member)) continue;
       if (kinds.has(slot) && (kinds.get(slot) !== 'accessor' || kind !== 'accessor')) {
         fail(member, kind === 'method' ? 'overloaded methods are unsupported' : 'duplicate member: ' + key);
       }
@@ -23660,6 +23751,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (previous) {
           if (previous.kind === 'field' && previous.class === errorRoot && !ts.isPrivateIdentifier(name) && type === 'text') {
             // `name = 'MyError'`: Error's own field, set when this class's fields initialize.
+            info.redeclared.push({ field: previous, decl: member });
+            memberByDecl.set(member, previous);
+            continue;
+          }
+          if (previous.kind === 'field' && previous.class !== errorRoot && !ts.isPrivateIdentifier(name) && type === previous.type
+              && member.initializer && !member.exclamationToken) {
+            // `override kind = 'circle'`: the inherited property, given a new value when this class's
+            // fields initialize (it keeps its place among the object's properties, as in JavaScript).
             info.redeclared.push({ field: previous, decl: member });
             memberByDecl.set(member, previous);
             continue;
@@ -24916,13 +25015,53 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(node, 'delete is supported on dictionary keys and array-like indexes');
   }
 
-  // A static member is named through a class: `this` in a static method is whichever class
-  // the call went through, which is unsupported.
+  // A static member is named through a class, or through `this` in a static method of a class
+  // nothing extends (see staticThisClass): elsewhere `this` is whichever class the call went
+  // through, which is unsupported.
   function staticReceiver(receiver, member, assigning = false) {
     const named = stripParens(receiver);
-    const info = (ts.isIdentifier(named) || ts.isPropertyAccessExpression(named)) && classBySymbol.get(targetSymbol(named));
+    const info = (ts.isIdentifier(named) || ts.isPropertyAccessExpression(named)) && classBySymbol.get(targetSymbol(named))
+      || staticThisClass(named);
     if (!info) fail(receiver, 'static members must be named through their class (`this` in static methods is unsupported)');
     if (assigning && info !== member.class && info.statics !== member.class) fail(receiver, 'assigning a static field through a subclass is unsupported');
+  }
+
+  // The class `this` names in a static method or accessor (arrows inside included) of a class
+  // declaration that is sealed: no class extends it and the program uses it only to read or
+  // call its static members, construct it, test `instanceof` and name its type. Its static
+  // methods can then only run with the class itself as `this` (a static method passed as a value
+  // or callback is rejected where it uses `this`).
+  function staticThisClass(node) {
+    if (node.kind !== K.ThisKeyword) return undefined;
+    const container = ts.getThisContainer(node, false, false);
+    if (!(ts.isMethodDeclaration(container) || ts.isGetAccessorDeclaration(container) || ts.isSetAccessorDeclaration(container))
+        || !container.modifiers?.some(modifier => modifier.kind === K.StaticKeyword) || !ts.isClassDeclaration(container.parent)) return undefined;
+    const info = classByNode.get(container.parent);
+    if (!info || info.generic || info.template || !info.symbol) return undefined;
+    if (!sealedClasses.has(info)) sealedClasses.set(info, classSealed(info.symbol));
+    return sealedClasses.get(info) ? info : undefined;
+  }
+
+  function classSealed(symbol) {
+    let sealed = true;
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        if (!sealed) return;
+        if (ts.isIdentifier(node) && canonical(checker.getSymbolAtLocation(node)) === symbol) {
+          const parent = node.parent;
+          const allowed = ts.isClassDeclaration(parent) && parent.name === node
+            || ts.isPropertyAccessExpression(parent) && parent.expression === node
+            || ts.isNewExpression(parent) && parent.expression === node
+            || ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === K.InstanceOfKeyword
+            || ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isQualifiedName(parent)
+            || ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isExportSpecifier(parent)
+            || ts.isExpressionWithTypeArguments(parent) && ts.isHeritageClause(parent.parent) && parent.parent.token === K.ImplementsKeyword;
+          if (!allowed) sealed = false;
+        }
+        ts.forEachChild(node, scan);
+      })(module);
+    }
+    return sealed;
   }
 
   function fieldTarget(access, member, locals, assigning = false) {
@@ -25917,14 +26056,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const savedFunction = currentFunction;
     currentFunction = cls.ctor ?? cls.node ?? currentFunction;
     try {
-      for (const field of cls.fields) {
-        if (field.initial) assign(field, field.initial);
+      // Own fields and redeclared inherited ones initialize in the order the class declares them.
+      const initialized = [...cls.fields.map(field => ({ field, decl: field.decl, own: true })), ...cls.redeclared]
+        .sort((a, b) => (a.decl?.pos ?? Infinity) - (b.decl?.pos ?? Infinity));
+      for (const { field, decl, own } of initialized) {
+        if (!own) {
+          if (decl.initializer) assign(field, coerce(owned(expression(decl.initializer, locals), decl.initializer), field.type, decl.initializer));
+        } else if (field.initial) assign(field, field.initial);
         else if (field.initializer) {
           assign(field, coerce(owned(expression(field.initializer, locals), field.initializer), field.type, field.initializer));
         }
-      }
-      for (const { field, decl } of cls.redeclared) {
-        if (decl.initializer) assign(field, coerce(expression(decl.initializer, locals), field.type, decl.initializer));
       }
       for (const field of cls.fields) {
         if (!field.paramProperty) continue;
