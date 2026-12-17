@@ -3650,6 +3650,13 @@ export function createHost(ctx) {
       const test = inputs.shift();
       args.push(test ? ctx.condition(test, locals).ir : { kind: 'literal', type: 'bool', value: 'false' });
     }
+    // A typed array is shown by util.inspect; it must not be the operand of a format
+    // specifier, which would convert it otherwise.
+    const formatFree = !inputs.length || ts.isSpreadElement(inputs[0])
+      || !(checker.getTypeAtLocation(inputs[0]).flags & ts.TypeFlags.StringLike)
+      || ts.isStringLiteralLike(strip(inputs[0])) && !strip(inputs[0]).text.includes('%');
+    const typedArray = (arg, value) => (value.type === 'bytes' || ctx.numericTyped(value.type) || ctx.bigTyped(value.type))
+      && [...TYPED.keys(), ...FLOAT_TYPED.keys()].includes(checker.getTypeAtLocation(arg).symbol?.name);
     for (const arg of inputs) {
       if (ts.isSpreadElement(arg)) {
         const source = copyBuffer(ctx.readShared(ctx.expression(arg.expression, locals), arg.expression));
@@ -3665,6 +3672,9 @@ export function createHost(ctx) {
       if (optional && consolePrimitive(optional)) {
         args.push(ctx.coerce(value, `nullish<${optional}>`, arg));
       } else if (consolePrimitive(ctx.nullishOf(value.type) ?? value.type)) {
+        args.push(value.ir);
+      } else if (typedArray(arg, value)) {
+        if (!formatFree || leadingSpread) fail(arg, 'console output of a typed array after a computed or % format string is unsupported');
         args.push(value.ir);
       } else {
         fail(arg, 'console output supports strings, numbers, booleans, symbols, null and undefined');

@@ -166,8 +166,8 @@ const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Uint8ClampedArray', 'u8c']
   ['Uint32Array', 'u32'], ['Int32Array', 'i32'], ['Float16Array', 'f16'], ['Float32Array', 'f32'], ['Float64Array', 'f64'],
   ['BigInt64Array', 'i64'], ['BigUint64Array', 'u64']]);
 // `typed<i64>`, `typed<u64>`: a BigInt64Array or BigUint64Array (a Rust `Vec<i64>`/`Vec<u64>`), whose
-// elements are bigints. They are made, indexed, iterated and copied; the methods of the
-// numeric typed arrays (all gated by `numericTyped`) fail at conversion for them.
+// elements are bigints. `numericTyped` excludes them: each method that supports them checks
+// `bigTyped` as well and reads or writes bigints.
 const bigTyped = type => ['i64', 'u64'].includes(typedOf(type));
 const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
 // An owned typed array with numeric elements (not a DataView's bytes).
@@ -516,7 +516,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     consumeShared: value => consumeShared(value),
     rawBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
     toText: (value, node) => toText(value, node),
-    byteLengthIr, numericTyped, numericUnionElements, elementOf, nullishOf, changeableLocal,
+    byteLengthIr, numericTyped, bigTyped, numericUnionElements, elementOf, nullishOf, changeableLocal,
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
     assignedIn: (symbol, root) => assignedIn(symbol, root),
@@ -8145,6 +8145,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const namespace = namespaceJson(node, valueNode, locals);
     if (namespace) return namespace;
     let value = jsonInput(valueNode, locals);
+    if (bigTyped(value.type)) {
+      // A BigInt64Array or BigUint64Array is an object of its elements, so any element is a
+      // bigint, which JSON.stringify rejects with a TypeError; an empty one is `{}`.
+      if (replacer && !isUndefined(replacer) || space && !isUndefined(space) && !isPure(space)) {
+        fail(node, 'JSON.stringify of a BigInt64Array or BigUint64Array takes no replacer or computed space');
+      }
+      const units = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
+      const error = { kind: 'newerror', name: 'TypeError', message: units('Do not know how to serialize a BigInt') };
+      return { type: 'text', ir: { kind: 'conditional',
+        test: { kind: 'binary', op: '===', left: { kind: 'arraylength', input: value.ir }, right: numberIr('f64', '0') },
+        yes: units('{}'),
+        no: { kind: 'expect', value: { kind: 'undefined', type: 'optionaltext', annotated: true }, error } } };
+    }
     // A replacer works on dynamic values: a static value is boxed first (it must not be used
     // again, as boxing an array moves it).
     const replacing = replacer && !isUndefined(replacer);
@@ -9063,8 +9076,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (TYPED_ARRAYS.has(target.expression.text)) {
         const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
-        if (bigTyped(type)) fail(node, `${target.expression.text}.of is unsupported (use new ${target.expression.text}([...]))`);
-        const source = arrayElements(node.arguments, arrayOf('f64'), locals);
+        // A BigInt64Array or BigUint64Array of bigints (each kept to its low 64 bits).
+        const source = arrayElements(node.arguments, arrayOf(bigTyped(type) ? 'bigint' : 'f64'), locals);
         return { type, ir: { kind: 'typednew', type, source } };
       }
     }
@@ -9072,7 +9085,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && target.name.text === 'from') {
       // TypedArray.from exhausts an iterable before calling the mapper.
       const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
-      if (bigTyped(type)) fail(node, `${target.expression.text}.from is unsupported (use new ${target.expression.text}([...]))`);
       if (node.arguments.length < 1 || node.arguments.length > 2 || node.arguments.some(ts.isSpreadElement)) {
         fail(node, `${target.expression.text}.from takes a source and an optional mapping function (no thisArg)`);
       }
@@ -9084,6 +9096,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let source = iterator || inputType === 'text' || setOf(inputType) || yieldedOf(inputType)
         ? iterableArray(input, locals) : host.copyBuffer(expression(input, locals));
       source = numericUnionElements(source) ?? source;
+      const big = bigTyped(type);
+      if (big && bigTyped(source.type)) source = { type: arrayOf('bigint'), ir: { kind: 'typedtoarray', input: source.ir } };
       if (node.arguments.length === 2) {
         if (numericTyped(source.type) || source.type === 'bytes') {
           source = { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: source.ir } };
@@ -9093,8 +9107,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         const element = elementOf(source.type);
         if (!element) fail(node.arguments[0], `${target.expression.text}.from with a mapping function needs an array source`);
-        const callback = lowerCallback(node.arguments[1], locals, { element, result: 'f64', owner: 'from' });
-        source = { type: arrayOf('f64'), ir: { kind: 'arraycallback', op: 'map', input: source.ir, callback } };
+        const result = big ? 'bigint' : 'f64';
+        const callback = lowerCallback(node.arguments[1], locals, { element, result, owner: 'from' });
+        source = { type: arrayOf(result), ir: { kind: 'arraycallback', op: 'map', input: source.ir, callback } };
+      }
+      if (big) {
+        if (source.type !== arrayOf('bigint')) fail(node.arguments[0], `${target.expression.text}.from needs bigints (or a mapping function to them)`);
+        return { type, ir: { kind: 'typednew', type, source: source.ir } };
       }
       if (source.type !== arrayOf('f64') && !numericTyped(source.type) && source.type !== 'bytes') {
         fail(node.arguments[0], `${target.expression.text}.from needs a number array or a typed array`);
@@ -9923,12 +9942,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || t.symbol?.name === 'RegExpMatchArray'
       || (t.isUnion() && t.types.every(part => checker.isArrayType(part) || checker.isTupleType(part) || part.symbol?.name === 'RegExpMatchArray'));
     if (!isArrayish(receiverType)) {
-      // A typed array's elements as numbers, for the methods that only read them: the callback
-      // reads a copy, which it cannot tell apart while nothing changes the typed array.
-      const typed = (['some', 'every', 'find', 'findindex', 'findlast', 'findlastindex', 'foreach', 'reduce', 'reduceright'].includes(op) || op === 'map' && math)
+      // A typed array's elements as numbers (bigints for a BigInt64Array or BigUint64Array),
+      // for the methods that only read them: the callback reads a copy, which it cannot tell
+      // apart while nothing changes the typed array. `map` and `filter` make a new typed array
+      // of the same kind from the results.
+      const typed = (['some', 'every', 'find', 'findindex', 'findlast', 'findlastindex', 'foreach', 'reduce', 'reduceright', 'map', 'filter'].includes(op))
         && safeValueType(receiverType);
-      if (typed !== 'bytes' && !numericTyped(typed)) return undefined;
-      if (op === 'map') typedMap = typed === 'bytes' ? 'typed<u8>' : typed;
+      if (typed !== 'bytes' && !numericTyped(typed) && !bigTyped(typed)) return undefined;
+      if (op === 'map' || op === 'filter') typedMap = typed === 'bytes' ? 'typed<u8>' : typed;
+      const callbackNode = stripParens(node.arguments[0] ?? node);
+      if ((ts.isArrowFunction(callbackNode) || ts.isFunctionExpression(callbackNode))
+          && callbackNode.parameters.length > (op.startsWith('reduce') ? 3 : 2)) {
+        fail(callbackNode.parameters.at(-1), 'a typed array callback cannot take the array itself as an argument');
+      }
       let root = stripParens(target.expression);
       while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression)) root = stripParens(root.expression.expression);
       const symbol = ts.isIdentifier(root) && checker.getSymbolAtLocation(root);
@@ -9941,7 +9967,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ts.forEachChild(child, scan);
         })(arg);
       }
-      input = { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: expression(target.expression, locals).ir } };
+      input = { type: arrayOf(bigTyped(typed) ? 'bigint' : 'f64'), ir: { kind: 'typedtoarray', input: expression(target.expression, locals).ir } };
     } else input = readShared(expression(target.expression, locals), target.expression);
     const element = elementOf(input.type);
     if (!element) fail(target.expression, 'array callback methods require an array of supported values');
@@ -9977,7 +10003,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (dynamicMap) callType = arrayOf(DYN);
     if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN, reduceright: DYN }[op];
     if (op !== 'foreach' && !callType) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
-    const result = typedMap ? 'f64' : op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : reduce ? callType
+    const result = typedMap && op === 'map' ? (bigTyped(typedMap) ? 'bigint' : 'f64') : op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : reduce ? callType
       : op === 'foreach' ? 'optionalnumber' : 'bool';
     if (!result) fail(node, 'unsupported callback result');
     // A variadic Math callback sees the array itself as its last argument.
@@ -11748,16 +11774,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (start.type === 'optionalnumber') return { kind: 'bytefallback', left: start.ir, right: numberIr('f64', '0') };
       return coerce(start, 'f64', arg);
     };
-    if ((readType === 'bytes' || numericTyped(readType)) && (searchArray || name === 'join' && node.arguments.length <= 1)) {
-      // Read-only methods of a typed array: its elements as numbers, searched or joined as a
-      // number array is (integer elements: no NaN, and -0 is stored as 0).
+    if ((readType === 'bytes' || numericTyped(readType) || bigTyped(readType))
+        && (searchArray || name === 'join' && node.arguments.length <= 1)) {
+      // Read-only methods of a typed array: its elements as numbers (bigints for a
+      // BigInt64Array or BigUint64Array), searched or joined as an array of them is (integer
+      // elements: no NaN, and -0 is stored as 0).
       const input = expression(target.expression, locals);
+      const element = bigTyped(readType) ? 'bigint' : 'f64';
       const numbers = { kind: 'typedtoarray', input: input.ir };
       if (name === 'join') {
-        return joinedArray({ type: arrayOf('f64'), ir: numbers }, node.arguments[0], locals);
+        return joinedArray({ type: arrayOf(element), ir: numbers }, node.arguments[0], locals);
       }
       const argument = node.arguments[0] && expression(node.arguments[0], locals);
-      if (argument.type !== 'f64') fail(node.arguments[0], `${name} needs a number argument`);
+      if (argument.type !== element) fail(node.arguments[0], `${name} needs a ${element === 'f64' ? 'number' : 'bigint'} argument`);
       return { type: name === 'includes' ? 'bool' : 'f64',
         ir: { kind: 'arraysearch', op: name.toLowerCase(), start: searchStart(), input: numbers, needle: argument.ir } };
     }
@@ -11766,7 +11795,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `===`. The array is read after the argument is evaluated, as in JavaScript.
       const input = expression(target.expression, locals);
       const element = elementOf(input.type);
-      if (!collectionKeys.has(element)) fail(node, name + ' searches arrays of numbers, strings, booleans or symbols');
+      if (!collectionKeys.has(element) && element !== 'bigint') fail(node, name + ' searches arrays of numbers, strings, booleans, bigints or symbols');
       const needle = expression(node.arguments[0], locals);
       if (needle.type !== element) fail(node.arguments[0], `${name} needs a ${element} argument`);
       return { type: name === 'includes' ? 'bool' : 'f64',
@@ -11778,10 +11807,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const [index] = expectTypes(args(), ['f64']);
       return { type: elementRead(input.type), ir: { kind: 'arrayat', input: input.ir, index, relative: true } };
     }
-    if ((readType === 'bytes' || numericTyped(readType)) && name === 'at' && node.arguments.length === 1) {
+    if ((readType === 'bytes' || numericTyped(readType) || bigTyped(readType)) && name === 'at' && node.arguments.length === 1) {
       const input = expression(target.expression, locals);
       const [index] = expectTypes(args(), ['f64']);
-      return { type: 'optionalnumber', ir: { kind: 'arrayat', input: { kind: 'typedtoarray', input: input.ir }, index, relative: true } };
+      return { type: bigTyped(readType) ? optionalOf('bigint') : 'optionalnumber',
+        ir: { kind: 'arrayat', input: { kind: 'typedtoarray', input: input.ir }, index, relative: true } };
     }
     if (elementOf(readType) && (name === 'toReversed' || name === 'toSorted')) {
       const reverse = name === 'toReversed';
@@ -11800,13 +11830,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { type: input.type, ir };
     }
-    if ((readType === 'bytes' || numericTyped(readType)) && (name === 'toReversed' || name === 'toSorted')) {
+    if ((readType === 'bytes' || numericTyped(readType) || bigTyped(readType)) && (name === 'toReversed' || name === 'toSorted')) {
       const reverse = name === 'toReversed';
       if (reverse && node.arguments.length) fail(node, 'toReversed takes no arguments');
       if (!reverse && node.arguments.length > 1) fail(node, 'toSorted takes at most a comparator');
       const input = expression(target.expression, locals);
       const outType = readType === 'bytes' ? 'typed<u8>' : readType;
       if (!reverse && node.arguments.length) {
+        if (bigTyped(readType)) fail(node.arguments[0], 'toSorted with a comparator on a BigInt64Array or BigUint64Array is unsupported');
         const callback = lowerCallback(node.arguments[0], locals, { element: 'f64', result: 'f64', owner: 'sort' });
         const sorted = { kind: 'arraysort', input: { kind: 'typedtoarray', input: input.ir }, callback };
         return { type: outType, ir: { kind: 'typednew', type: outType, source: sorted } };
@@ -11832,11 +11863,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       else ir.items = inserted.map(item => coerce(owned(expression(item, locals), item), element, item));
       return { type: input.type, ir };
     }
-    if ((elementOf(readType) || readType === 'bytes' || numericTyped(readType)) && name === 'with' && node.arguments.length === 2) {
-      const isTyped = readType === 'bytes' || numericTyped(readType);
+    if ((elementOf(readType) || readType === 'bytes' || numericTyped(readType) || bigTyped(readType)) && name === 'with' && node.arguments.length === 2) {
+      const isTyped = readType === 'bytes' || numericTyped(readType) || bigTyped(readType);
       const input = isTyped ? expression(target.expression, locals) : readShared(expression(target.expression, locals), target.expression);
       const index = coerce(expression(node.arguments[0], locals), 'f64', node.arguments[0]);
-      const element = isTyped ? 'f64' : elementOf(input.type);
+      const element = bigTyped(readType) ? 'bigint' : isTyped ? 'f64' : elementOf(input.type);
       const value = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), element, node.arguments[1]);
       const outType = readType === 'bytes' ? 'typed<u8>' : input.type;
       return { type: outType, ir: { kind: 'arraywith', input: input.ir, index, value } };
@@ -13702,7 +13733,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const items = expression(target.expression, locals);
       // `null` and `undefined` elements join as empty strings.
       const element = elementOf(items.type);
-      if (element === 'date' || ['text', 'f64', 'bool'].includes(nullishOf(element) ?? definedOf(element) ?? element)) {
+      if (element === 'date' || element === 'bigint' || ['text', 'f64', 'bool'].includes(nullishOf(element) ?? definedOf(element) ?? element)) {
         return joinedArray(items, node.arguments[0], locals);
       }
     }
@@ -14073,7 +14104,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'conditional', test: value.ir, yes: text('true'), no: text('false') };
     }
     const defined = definedOf(value.type);
-    if (defined === 'text' || defined === 'f64' || defined === 'bool' || defined === 'date') {
+    if (defined === 'text' || defined === 'f64' || defined === 'bool' || defined === 'date' || defined === 'bigint') {
       // An optional value: its defined value's text, else "undefined" or "null" (its type has
       // only one of them; see valueType).
       const declared = checker.getTypeAtLocation(node);
@@ -14100,6 +14131,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A class instance: ToPrimitive with hint "string", or "default" as an operand of `+`.
     const primitive = objectPrimitive(value, node, conversionHint(node));
     if (primitive) return toText(primitive, node);
+    if (value.type === 'bytes' || numericTyped(value.type) || bigTyped(value.type)) {
+      // A typed array's string is its elements joined with commas, as `join()` makes it.
+      return { kind: 'arrayjoin', input: { kind: 'typedtoarray', input: value.ir }, separator: { kind: 'textliteral', units: [44] } };
+    }
     fail(node, 'only strings, numbers and booleans convert to strings here');
   }
 
@@ -14934,10 +14969,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && ['push', 'sort', 'reverse', 'pop', 'splice'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
       found.push(node.expression.expression);
     }
-    if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
-        && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))
-        && ts.isIdentifier(node.left.expression)) {
-      found.push(node.left.expression);
+    if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+      // `items[i] = v`, and `items[i]! += v` (the assertion is erased).
+      let left = node.left;
+      while (ts.isParenthesizedExpression(left) || ts.isNonNullExpression(left)) left = left.expression;
+      if ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left)) && ts.isIdentifier(left.expression)) {
+        found.push(left.expression);
+      }
     }
     if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(stripParens(node.expression))
         && ts.isIdentifier(stripParens(node.expression).expression)) {
@@ -16485,14 +16523,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (kind) failShared(receiver, kind, 'an element write through a narrowed union needs shared storage');
     }
     if (!local || !(elementOf(local.type) || numericTyped(local.type) || bigTyped(local.type))) return undefined;
-    if (bigTyped(local.type) && op !== '=') fail(left, 'compound assignment of a BigInt64Array or BigUint64Array element is unsupported');
+    if (bigTyped(local.type) && op !== '=') {
+      // A missing element reads as undefined: the operator throws a TypeError, which only an
+      // uncaught error reports exactly.
+      if (insideCaughtBlock(left)) fail(left, 'compound assignment of a BigInt64Array or BigUint64Array element inside a try block with a catch clause is unsupported');
+      if (op === '>>>=') fail(left, 'bigints have no unsigned right shift');
+    }
     changeableLocal(left.expression, 'element write', locals);
     if (tupleOf(local.type)) fail(left, 'tuples cannot change');
     const index = expression(left.argumentExpression, locals);
     if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');
     const typed = numericTyped(local.type) || bigTyped(local.type);
     const element = bigTyped(local.type) ? 'bigint' : typed ? 'f64' : elementOf(local.type);
-    if (op !== '=' && element !== 'f64') fail(left, 'compound element assignment requires numbers');
+    if (op !== '=' && element !== 'f64' && element !== 'bigint') fail(left, 'compound element assignment requires numbers');
     if (!typed && insideCaughtBlock(left)) {
       // An index that is neither inside the array nor at its end panics, which a catch clause
       // could otherwise observe.
@@ -16508,7 +16551,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       })(part);
     }
     // An increment or decrement (no right side) adds or subtracts one.
-    const value = right ? coerce(owned(expression(right, locals), right), element, right) : { kind: 'literal', type: 'f64', value: '1' };
+    const value = right ? coerce(owned(expression(right, locals), right), element, right)
+      : { kind: 'literal', type: element === 'bigint' ? 'bigint' : 'f64', value: '1' };
     return [{ kind: typed ? 'typedset' : 'arrayset', name: local.name, index: index.ir, op, value }];
   }
 
@@ -16611,11 +16655,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       target = changeableLocal(receiver, method, locals);
     }
-    if (!target || !numericTyped(target.local.type)) fail(receiver, `${method} changes a typed array in place: use a local typed array or a parameter the function changes`);
+    if (!target || !(numericTyped(target.local.type) || bigTyped(target.local.type))) fail(receiver, `${method} changes a typed array in place: use a local typed array or a parameter the function changes`);
+    const big = bigTyped(target.local.type);
+    // `x.set(x)` and `x.set(x.subarray(...))` copy from the same array, which JavaScript reads
+    // in full before writing (as from a copy).
+    const selfSource = node => {
+      if (method !== 'set' || !args[0]) return false;
+      const source = stripParens(args[0]);
+      if (source === node) return true;
+      return ts.isCallExpression(source) && ts.isPropertyAccessExpression(source.expression) && !q(source.expression)
+        && source.expression.name.text === 'subarray' && stripParens(source.expression.expression) === node;
+    };
     for (const argument of args) {
       (function scan(node) {
         if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === target.symbol
-            && !copyingRead(node)) {
+            && !copyingRead(node) && !selfSource(node)) {
           fail(node, `the typed array ${method} changes can only be read by copying in its arguments`);
         }
         ts.forEachChild(node, scan);
@@ -16624,8 +16678,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (method === 'set') {
       if (!args.length || args.length > 2) fail(update, 'set takes a source and an optional offset');
       const source = expression(args[0], locals);
-      if (source.type !== arrayOf('f64') && !numericTyped(source.type) && source.type !== 'bytes') {
-        fail(args[0], 'set copies from a number array or a typed array');
+      if (big ? source.type !== arrayOf('bigint') && !bigTyped(source.type)
+        : source.type !== arrayOf('f64') && !numericTyped(source.type) && source.type !== 'bytes') {
+        fail(args[0], big ? 'set copies from a bigint array, a BigInt64Array or a BigUint64Array'
+          : 'set copies from a number array or a typed array');
       }
       const ir = { kind: 'typedcopy', name: target.local.name, source: source.ir };
       if (args[1]) {
@@ -16638,7 +16694,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (method === 'fill') {
       if (!args.length || args.length > 3) fail(update, 'fill takes a value and optional bounds');
       const values = args.map(arg => expression(arg, locals));
-      if (values.some(value => value.type !== 'f64')) fail(update, 'fill takes numbers');
+      if (values.some((value, index) => value.type !== (big && !index ? 'bigint' : 'f64'))) {
+        fail(update, big ? 'fill takes a bigint and numeric bounds' : 'fill takes numbers');
+      }
       const ir = { kind: 'typedfill', name: target.local.name, value: values[0].ir };
       if (values[1]) ir.start = values[1].ir;
       if (values[2]) ir.end = values[2].ir;
@@ -16652,6 +16710,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: 'typedreorder', name: target.local.name, sort: method === 'sort' }];
     }
     fail(update, `typed array ${method} is unsupported`);
+  }
+
+  // Whether `node` names the binding `symbol` anywhere.
+  function mentionsSymbol(node, symbol) {
+    let found = false;
+    (function scan(child) {
+      if (found) return;
+      if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) found = true;
+      else ts.forEachChild(child, scan);
+    })(node);
+    return found;
+  }
+
+  // Whether `node` assigns the binding `symbol` itself (not one of its elements).
+  function assignsSymbol(node, symbol) {
+    let found = false;
+    (function scan(child) {
+      if (found) return;
+      if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind)
+          && ts.isIdentifier(stripParens(child.left)) && checker.getSymbolAtLocation(stripParens(child.left)) === symbol) found = true;
+      else ts.forEachChild(child, scan);
+    })(node);
+    return found;
   }
 
   // A read of a typed array that copies what it reads: `x.slice()`, `x.length`, `x[i]`.
@@ -17901,6 +17982,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         } else {
           local = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope);
+        }
+        // A typed array local the body uses (and may change): its length is fixed, so the loop
+        // reads the current element at each step, as JavaScript's iterator does.
+        const iteratedLocal = iterated && locals.get(iterated);
+        if (iteratedLocal && !pattern && !fields && input.ir.kind === 'variable' && !iteratedLocal.cell
+            && (numericTyped(iteratedLocal.type) || bigTyped(iteratedLocal.type))
+            && mentionsSymbol(node.statement, iterated) && !assignsSymbol(node.statement, iterated)) {
+          const counter = '__tsr_index' + forOfEntries++;
+          const index = { kind: 'variable', name: counter };
+          const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
+          generators.checkSuspendedLoop(node, input.ir);
+          const read = { kind: 'typedat', input: input.ir, index, float: !numericTyped(iteratedLocal.type) || floatTyped(iteratedLocal.type) };
+          return [
+            { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
+            { kind: 'while', test: { kind: 'binary', op: '<', left: index, right: { kind: 'arraylength', input: input.ir } }, body: [
+              { kind: 'let', name: local.name, type: element, mutable, value: { kind: 'unwrap', value: read } },
+              { kind: 'assign', name: counter, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } },
+              ...body,
+            ] },
+          ];
         }
         if (iterated) iterating.add(iterated);
         try {

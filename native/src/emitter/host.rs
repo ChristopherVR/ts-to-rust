@@ -5506,6 +5506,10 @@ impl Emitter<'_> {
         let mut spread = false;
         for arg in args {
             let ty = self.expression_type(arg, scope)?;
+            if let Some(item) = self.console_typed(ty, arg, scope)? {
+                values.push((false, item));
+                continue;
+            }
             let element = ty.element();
             if function == "dir" && element.is_some() {
                 return invalid("console.dir does not take a spread");
@@ -5553,6 +5557,49 @@ impl Emitter<'_> {
             Scalar::Void,
             format!("self::{CONSOLE}::{function}({condition}{arguments})"),
         ))
+    }
+
+    /// A typed array console argument, shown as `util.inspect` shows it, or `None` for another
+    /// value.
+    fn console_typed(&self, ty: Scalar, arg: &Expr, scope: &Scopes) -> Result<Option<String>> {
+        let kind = match ty.typed() {
+            Some(Typed::View) => return Ok(None),
+            Some(kind) => kind,
+            None if ty == Scalar::Bytes => Typed::U8,
+            None => return Ok(None),
+        };
+        let name = match kind {
+            Typed::U8 | Typed::View => "Uint8Array",
+            Typed::U8Clamped => "Uint8ClampedArray",
+            Typed::I8 => "Int8Array",
+            Typed::U16 => "Uint16Array",
+            Typed::I16 => "Int16Array",
+            Typed::U32 => "Uint32Array",
+            Typed::I32 => "Int32Array",
+            Typed::F16 => "Float16Array",
+            Typed::F32 => "Float32Array",
+            Typed::F64 => "Float64Array",
+            Typed::I64 => "BigInt64Array",
+            Typed::U64 => "BigUint64Array",
+        };
+        let view = if ty == Scalar::Bytes {
+            self.expression(arg, scope)?.expect(Scalar::Bytes, "typed array")?
+        } else {
+            self.array_view(arg, scope)?
+        };
+        let items = match kind {
+            Typed::I64 | Typed::U64 => {
+                let from = if kind == Typed::I64 { "from_i64" } else { "from_u64" };
+                format!(
+                    "self::{CONSOLE}::bigints(({view}).iter().map(|&value| self::__tsr_bigint::to_text(&self::__tsr_bigint::BigInt::{from}(value), 10.0)))"
+                )
+            }
+            Typed::F64 => format!("self::{CONSOLE}::numbers(({view}).iter().copied())"),
+            _ => format!(
+                "self::{CONSOLE}::numbers(({view}).iter().map(|&value| ::core::primitive::f64::from(value)))"
+            ),
+        };
+        Ok(Some(format!("self::{CONSOLE}::typed({name:?}, {items})")))
     }
 
     /// `structuredClone(value)` of a clonable value: an owned copy (values never share).

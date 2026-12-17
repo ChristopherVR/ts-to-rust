@@ -522,6 +522,14 @@ pub mod __tsr_bigint {
         })
     }
 
+    /// `undefined` (a missing typed array element) as an operand of a bigint operator: a
+    /// TypeError, as V8 reports it.
+    pub fn mixed_operand() -> BigInt {
+        super::__tsr_uncaught::fail(format_args!(
+            "TypeError: Cannot mix BigInt and other types, use explicit conversions"
+        ))
+    }
+
     pub fn unsigned_shr(a: &BigInt, b: &BigInt) -> f64 {
         must(try_unsigned_shr(a, b))
     }

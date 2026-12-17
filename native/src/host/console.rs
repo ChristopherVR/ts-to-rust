@@ -118,6 +118,144 @@ pub mod __tsr_host_console {
         Bool(bool),
         Null,
         Undefined,
+        /// An object already shown by `util.inspect` (a typed array).
+        Object(Vec<u16>),
+    }
+
+    /// `util.inspect` of a typed array named `name` (`Uint8Array`, `BigInt64Array`, ...) whose
+    /// elements show as `items` (numbers or bigints, all right-aligned when grouped), as
+    /// `console.log` shows it: `formatList` and `reduceToSingleString` with the default
+    /// options (break length 128, `compact: 3`, at most 100 elements).
+    pub fn typed(name: &str, mut items: Vec<Vec<u16>>) -> Arg {
+        const BREAK: usize = 128;
+        const MAX_ITEMS: usize = 100;
+        let length = items.len();
+        let mut out = Vec::new();
+        push(&mut out, &format!("{name}({length}) ["));
+        if length == 0 {
+            out.push(93);
+            return Arg::Object(out);
+        }
+        let brace = out.len();
+        let more = length.saturating_sub(MAX_ITEMS);
+        items.truncate(MAX_ITEMS);
+        let mut output = items;
+        if more > 0 {
+            let mut text = Vec::new();
+            push(&mut text, &format!("... {more} more item{}", if more > 1 { "s" } else { "" }));
+            output.push(text);
+        }
+        let entries = output.len();
+        if entries > 6 {
+            output = group_columns(output, more > 0);
+        }
+        if entries == output.len() {
+            // `isBelowBreakLength`: every entry, the separators and the braces on one line.
+            let start = output.len() + brace + 10;
+            let mut total = output.len() + start;
+            let fits = total + output.len() <= BREAK
+                && output.iter().all(|entry| {
+                    total += entry.len();
+                    total <= BREAK
+                });
+            if fits {
+                out.push(32);
+                for (index, entry) in output.iter().enumerate() {
+                    if index > 0 {
+                        push(&mut out, ", ");
+                    }
+                    out.extend_from_slice(entry);
+                }
+                push(&mut out, " ]");
+                return Arg::Object(out);
+            }
+        }
+        for (index, entry) in output.iter().enumerate() {
+            push(&mut out, if index == 0 { "\n  " } else { ",\n  " });
+            out.extend_from_slice(entry);
+        }
+        push(&mut out, "\n]");
+        Arg::Object(out)
+    }
+
+    /// Numbers as `util.inspect` shows them (`-0` keeps its sign).
+    pub fn numbers(values: impl Iterator<Item = f64>) -> Vec<Vec<u16>> {
+        values
+            .map(|value| {
+                let mut text = Vec::new();
+                number(&mut text, value);
+                text
+            })
+            .collect()
+    }
+
+    /// Bigints as `util.inspect` shows them: their decimal digits and `n`.
+    pub fn bigints(values: impl Iterator<Item = Vec<u16>>) -> Vec<Vec<u16>> {
+        values
+            .map(|mut text| {
+                text.push(110);
+                text
+            })
+            .collect()
+    }
+
+    /// `groupArrayElements`: entries laid out in aligned columns when at least three fit
+    /// side by side; the "more items" entry (when `extra`) stays on its own line.
+    fn group_columns(output: Vec<Vec<u16>>, extra: bool) -> Vec<Vec<u16>> {
+        const BREAK: usize = 128;
+        let count = if extra { output.len() - 1 } else { output.len() };
+        let lengths: Vec<usize> = output[..count].iter().map(Vec::len).collect();
+        let total: usize = lengths.iter().map(|len| len + 2).sum();
+        let max = lengths.iter().copied().max().unwrap_or(0);
+        let actual = max + 2;
+        if !(actual * 3 < BREAK && (total as f64 / actual as f64 > 5.0 || max <= 6)) {
+            return output;
+        }
+        let bias = (actual as f64 - total as f64 / output.len() as f64).sqrt();
+        let biased = (actual as f64 - 3.0 - bias).max(1.0);
+        let columns = ((2.5 * biased * count as f64).sqrt() / biased)
+            .round()
+            .min((BREAK / actual) as f64)
+            .min(12.0)
+            .min(15.0) as usize;
+        if columns <= 1 {
+            return output;
+        }
+        let widths: Vec<usize> = (0..columns)
+            .map(|column| {
+                lengths
+                    .iter()
+                    .skip(column)
+                    .step_by(columns)
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    + 2
+            })
+            .collect();
+        let mut grouped = Vec::new();
+        let mut row = 0;
+        while row < count {
+            let end = (row + columns).min(count);
+            let mut line = Vec::new();
+            for index in row..end {
+                let mut cell = output[index].clone();
+                let width = if index + 1 < end {
+                    cell.extend([44, 32]);
+                    widths[index - row]
+                } else {
+                    widths[index - row] - 2
+                };
+                line.resize(line.len() + width.saturating_sub(cell.len()), 32);
+                line.extend(cell);
+            }
+            grouped.push(line);
+            row += columns;
+        }
+        if extra {
+            grouped.push(output[count].clone());
+        }
+        grouped
     }
 
     pub fn argument<T>(value: T, wrap: fn(T) -> Arg) -> Arg {
@@ -136,7 +274,7 @@ pub mod __tsr_host_console {
     fn shown(out: &mut Vec<u16>, value: &Arg, quoted: bool) {
         match value {
             Arg::Text(text) if quoted => inspect_text(out, text),
-            Arg::Text(text) | Arg::Symbol(text) => out.extend_from_slice(text),
+            Arg::Text(text) | Arg::Symbol(text) | Arg::Object(text) => out.extend_from_slice(text),
             Arg::Number(n) => number(out, *n),
             Arg::Bool(b) => push(out, if *b { "true" } else { "false" }),
             Arg::Null => push(out, "null"),
@@ -151,7 +289,7 @@ pub mod __tsr_host_console {
                 Arg::Number(n) => *n,
                 Arg::Bool(b) => f64::from(*b),
                 Arg::Null => 0.0,
-                Arg::Undefined | Arg::Symbol(_) => f64::NAN,
+                Arg::Undefined | Arg::Symbol(_) | Arg::Object(_) => f64::NAN,
             };
         }
         // parseInt and parseFloat convert numbers to strings first. This

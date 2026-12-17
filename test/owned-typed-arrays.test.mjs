@@ -281,6 +281,42 @@ export function fields(): string {
 `, ['fields']);
 });
 
+// `x.set(x.subarray(...))` reads the source in full before writing, and `for...of` over a typed
+// array the body changes reads the current element at each step (its length is fixed).
+test('a typed array set from itself and iterated while changing matches JavaScript', async t => {
+  await compareStrings(t, `
+export function overlap(): string {
+  const x = new Int16Array([1, 2, 3, 4]);
+  x.set(x.subarray(1));
+  const y = new Uint8Array([1, 2, 3, 4, 5]);
+  y.set(y.subarray(0, 3), 2);
+  const w = new Float32Array([1, 2]);
+  w.set(w);
+  return x.join() + ';' + y.join() + ';' + w.join();
+}
+export function iterate(): string {
+  const x = new Uint8Array([1, 2, 3, 4]);
+  const seen: number[] = [];
+  for (const b of x) {
+    x[3] = b + 10;
+    seen.push(b);
+  }
+  const big = new BigInt64Array([1n, 2n]);
+  let s = 0n;
+  for (const v of big) {
+    big[1] = v * 5n;
+    s += v;
+  }
+  const f = new Float64Array([0.5, 1.5, 2.5]);
+  for (const v of f) {
+    if (v > 1) continue;
+    f.reverse();
+  }
+  return seen.join() + ';' + x.join() + ';' + s + ';' + big.join() + ';' + f.join();
+}
+`, ['overlap', 'iterate']);
+});
+
 test('typed array changes that JavaScript would share fail closed', async t => {
   for (const [body, expected] of [
     ['const x = new Int16Array(4); const v = x.subarray(1); x[1] = 3; return v[0] ?? 0;', /subarray|view of a typed array/u],
@@ -288,12 +324,10 @@ test('typed array changes that JavaScript would share fail closed', async t => {
     ['const x = new Float32Array(4); const v = x.subarray(1); return v.buffer.byteLength;', /observable storage or backing buffer/u],
     ['const x = new Uint8Array(4); const v = x.subarray(0, 2); x[0] = 1; return v[0] ?? 0;', /view of a typed array that changes later/u],
     ['const x = new Uint8Array(4); const t = x.subarray(1); change(x); return t.length;', /view of a typed array that changes later/u],
-    ['const x = new Uint8Array(4); for (const b of x) { x[0] = b; } return 0;', /cannot change while for...of/u],
     ['const x = [1, 2]; try { x[5] = 1; } catch { return 1; } return 0;', /try block/u],
     ['const x = new Uint8Array(4); change2(x, x); return 0;', /cannot also be used in another argument/u],
+    ['const x = new Uint8Array(4); x.fill(x[0] ?? 0, x.subarray(1).length); x.set([1], x.subarray(1).length); return 0;', /only be read by copying/u],
     ['const x = new Uint8Array(4); const v = x.subarray(0, 2); x.reverse(); return v[0] ?? 0;', /view of a typed array that changes later/u],
-    ['const x = new Uint8Array(4); for (const b of x) { x.sort(); } return 0;', /cannot change while for...of/u],
-    ['const x = new Uint8Array(4); x.set(x.subarray(1)); return 0;', /only be read by copying/u],
     ['bytes[0] = 1; return 0;', /needs a local/u],
   ]) await t.test(body, child => {
     const { write, read, compile } = workspace(child, 'ts-rust-typed-');
