@@ -61,11 +61,18 @@ for (const typed of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint1
 // delay. Timers set by different tasks are only ordered when the later one's delay is at least
 // the earlier one's: otherwise their order depends on how long the code between them took, and
 // the evaluation fails. An interval sets its next timer in the task that fired it.
-// `setImmediate` callbacks run in order, each after the promise jobs run out, while no timer is
-// pending: which of a timer and an immediate runs first depends on when the loop's timer phase
-// starts, so an immediate and a timer pending at once fail. `queueMicrotask` queues a job among
-// the promise jobs. None may be pending when loading ends (Node would run it among the
-// program's calls).
+// `setImmediate` callbacks run in order, each after the promise jobs run out. Which of a timer
+// and an immediate runs first usually depends on when the loop's timer phase starts, so an
+// immediate and a timer pending at once fail, except where Node's loop fixes the order:
+// - In a timer phase (a timer callback, or the promise jobs after it), an immediate set now
+//   runs in the check phase that follows: after the timers due in this phase (those with the
+//   expiry of the one that fired), before every timer set in this phase. A timer of an earlier
+//   task due later may or may not be due in this phase, so it cannot be pending then.
+// - In a check phase (an immediate's callback or its jobs), the immediates pending when the
+//   phase began run before any timer; an immediate set in the phase runs in the next one, which
+//   a timer may or may not precede.
+// `queueMicrotask` queues a job among the promise jobs. None may be pending when loading ends
+// (Node would run it among the program's calls).
 const TIMERS = `
 {
   const pending = [];
@@ -75,18 +82,31 @@ const TIMERS = `
   let base = 0;
   let order = 0;
   let failure;
+  // The timer phase running (the expiry it fires and its tasks) or the check phase running (the
+  // immediates it runs and its tasks), if any.
+  let timerPhase;
+  let checkPhase;
   const RealPromise = Promise;
   const MIXED = 'a timer and a setImmediate callback pending at once: which runs first depends on when Node\\'s loop reaches its timer phase';
+  // Whether Node fixes the order of the pending timers and immediates (see above).
+  const ordered = () => {
+    if (!pending.length || !immediates.length) return true;
+    if (timerPhase?.tasks.has(task)) {
+      return immediates.every(item => timerPhase.tasks.has(item.task))
+        && pending.every(timer => timer.expiry === timerPhase.expiry || timerPhase.tasks.has(timer.task));
+    }
+    return Boolean(checkPhase?.tasks.has(task)) && immediates.every(item => checkPhase.items.has(item));
+  };
   function schedule(callback, delay, args, repeat, handle) {
     if (typeof callback !== 'function') throw new TypeError('a timer needs a function');
     delay = Number(delay);
     if (!(delay >= 1 && delay <= 2147483647)) delay = 1;
-    if (immediates.length) throw new Error(MIXED);
     if (pending.some(timer => timer.task !== task && timer.delay > delay)) {
       throw new Error('a timer set while a longer timer of an earlier task is pending: Node orders them by how long the code between them took');
     }
     handle ??= Object.freeze({ __proto__: null });
     pending.push({ handle, callback, args, delay, repeat, task, expiry: base + delay, order: order++ });
+    if (!ordered()) throw new Error(MIXED);
     return handle;
   }
   globalThis.setTimeout = function setTimeout(callback, delay, ...args) {
@@ -104,9 +124,9 @@ const TIMERS = `
   };
   globalThis.setImmediate = function setImmediate(callback, ...args) {
     if (typeof callback !== 'function') throw new TypeError('setImmediate needs a function');
-    if (pending.length) throw new Error(MIXED);
     const handle = Object.freeze({ __proto__: null });
-    immediates.push({ handle, callback, args });
+    immediates.push({ handle, callback, args, task });
+    if (!ordered()) throw new Error(MIXED);
     return handle;
   };
   globalThis.clearImmediate = function clearImmediate(handle) {
@@ -130,16 +150,24 @@ const TIMERS = `
   Object.defineProperty(globalThis, '__tsr_timers', { value: {
     fire() {
       check();
-      if (immediates.length) {
+      pending.sort((a, b) => a.expiry - b.expiry || a.order - b.order);
+      // The timers due in this timer phase run before its check phase.
+      const due = timerPhase && pending[0]?.expiry === timerPhase.expiry;
+      if (immediates.length && !due) {
+        if (!checkPhase?.items.has(immediates[0])) checkPhase = { items: new Set(immediates), tasks: new Set() };
+        timerPhase = undefined;
         const item = immediates.shift();
         task = ++tasks;
+        checkPhase.tasks.add(task);
         item.callback(...item.args);
         return true;
       }
+      checkPhase = undefined;
       if (!pending.length) return false;
-      pending.sort((a, b) => a.expiry - b.expiry || a.order - b.order);
       const timer = pending.shift();
       task = ++tasks;
+      if (timerPhase?.expiry !== timer.expiry) timerPhase = { expiry: timer.expiry, tasks: new Set() };
+      timerPhase.tasks.add(task);
       base = timer.expiry;
       if (!timer.repeat) {
         timer.callback(...timer.args);

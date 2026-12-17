@@ -129,7 +129,7 @@ const callableHandle = type => ['date', 'regexp', 'host<buffer>'].includes(type)
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
-  if (members.length === 2 && promisedOf(members[0]) && members[1].startsWith('class<')) return members;
+  if (members.length >= 2 && promisedOf(members[0]) && members.slice(1).every(member => member.startsWith('class<'))) return members;
   if (members.some(member => member.startsWith('func<'))) {
     const extra = members.filter(member => !UNION_PRIMITIVES.includes(member));
     if (members.length < 2 || !extra[0].startsWith('func<')
@@ -743,7 +743,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ownedType, notePrimitiveReason,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
-    promiseLikeClass: type => promiseLikeClass(type)?.instance,
+    // The roots of the program classes a PromiseLike value may hold, as `{ type, instance }`.
+    promiseLikeRoots: type => promiseLikeClass(type)?.roots.map(root => ({ type: classType(root.info), instance: root.instance })),
     handlerClosure: (node, locals, expected) => closureExpression(node, locals, expected, false, { handler: true }),
     thenBinding(node, element) {
       const owner = element ? classOfType(element, node) : classAtValue(node);
@@ -1919,6 +1920,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           || classInstance(part) || recordOf(valueType(part)))) {
       return type.types.some(part => part.flags & F.Undefined) ? optionalOf('weakkey') : 'weakkey';
     }
+    // A union of function types with one compiled signature (`Object.values` of a namespace
+    // of such functions) is that function type.
+    if (type.isUnion() && type.types.every(part => part.flags & F.Object && part.getCallSignatures().length
+        && !part.getConstructSignatures().length && !checker.getPropertiesOfType(part).length)) {
+      const parts = new Set(type.types.map(part => valueType(part)));
+      if (parts.size === 1 && [...parts][0] && hasFn([...parts][0])) return [...parts][0];
+    }
     if (dynamic.isDynamic(type)) return DYN;
     const handle = interop.valueType(type) ?? host.valueType(type);
     if (handle) return handle;
@@ -1929,11 +1937,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!like) return undefined;
       const awaited = checker.getAwaitedType(type);
       if (!awaited) return undefined;
-      if (awaited.flags & (F.Void | F.Undefined | F.Never)) return unionType(['promise<void>', classType(like.info)]);
+      const roots = like.roots.map(root => classType(root.info));
+      if (awaited.flags & (F.Void | F.Undefined | F.Never)) return unionType(['promise<void>', ...roots]);
       const inner = ownedType(awaited);
       if (!inner || ['bytes', 'dataview', 'unit'].includes(inner) || hasFn(inner) || inner.startsWith('mut<')
         || inner.includes('promise<') || inner.includes('resolver<')) return undefined;
-      return unionType([`promise<${inner}>`, classType(like.info)]);
+      return unionType([`promise<${inner}>`, ...roots]);
     }
     const iterator = generators.valueType(type);
     if (iterator !== undefined) return iterator || undefined;
@@ -2268,9 +2277,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // A `PromiseLike<T>` (the library interface) holds a promise or an instance of one of the
-  // program's classes whose instances it accepts: those must all descend from one of them, so
-  // the value is a promise or a handle of that class, whose then each instance's overrides.
-  // Undefined for any other type, null when the classes have no such common class.
+  // program's classes whose instances it accepts: the value is a promise or a handle of one of
+  // their roots (the candidates no other candidate is a base of), whose then each instance's
+  // overrides. `{ roots: [{ info, instance }] }`; undefined for any other type, null when no
+  // class of the program has such instances.
   const promiseLikes = new Map();
   function promiseLikeClass(type) {
     const symbol = type?.symbol;
@@ -2287,10 +2297,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return false;
     };
-    const top = candidates.find(candidate => candidates.every(other => descends(other, candidate)));
-    const result = top ? { info: top, instance: instanceOf(top) } : null;
+    const roots = candidates.filter(candidate => !candidates.some(other => other !== candidate && descends(candidate, other)));
+    const result = roots.length ? { roots: roots.map(info => ({ info, instance: instanceOf(info) })) } : null;
     promiseLikes.set(type, result);
     return result;
+  }
+
+  // `(q as Promise<T>)` of a PromiseLike value (a promise or an instance of one of the root
+  // classes), in the branch where `q instanceof Root` is false for every root: the value can
+  // only be the promise.
+  function promiseLikeNarrowed(node, value, target) {
+    const union = unionAt(value.type);
+    const objects = union?.members.filter(member => member.startsWith('class<')) ?? [];
+    if (union?.type !== value.type || !objects.length || union.members.length !== objects.length + 1
+        || !union.members.includes(target) || !promises.isPromiseType(checker.getTypeAtLocation(node))) return false;
+    const operand = stripParens(node.expression);
+    if (!ts.isIdentifier(operand)) return false;
+    let at = node;
+    while (ts.isParenthesizedExpression(at.parent) || ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at
+      || ts.isCallExpression(at.parent) && at.parent.expression === at) at = at.parent;
+    const excluded = new Set();
+    while (ts.isConditionalExpression(at.parent) && at.parent.whenFalse === at) {
+      const test = stripParens(at.parent.condition);
+      if (ts.isBinaryExpression(test) && test.operatorToken.kind === K.InstanceOfKeyword && ts.isIdentifier(stripParens(test.left))
+          && referenced(stripParens(test.left)) === referenced(operand)) {
+        const tested = checker.getTypeAtLocation(test.right).getConstructSignatures()[0]?.getReturnType();
+        const info = tested && classOfType(tested);
+        if (info) excluded.add(classType(info));
+      }
+      at = at.parent;
+      while (ts.isParenthesizedExpression(at.parent)) at = at.parent;
+    }
+    return objects.every(object => excluded.has(object));
   }
 
   function classInstance(type) {
@@ -3435,7 +3473,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (dom) return name + dom;
     if (namespaceTypeModules(checker, modules, type)?.mixed) return `${name} (a module namespace and other values in one union)`;
     if (promiseLikeClass(type) === null) {
-      return `${name} (a PromiseLike value holds a promise or an instance of the program's thenable classes, which must all descend from one of them)`;
+      return `${name} (a PromiseLike value holds a promise or an instance of the program's thenable classes, and no class of the program implements it)`;
     }
     const defined = checker.getNonNullableType(type);
     // An Intl formatter is resolved at conversion and inlined where it is called, so it has
@@ -5102,8 +5140,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const check = symbol => {
         if (seen.has(symbol)) return;
         seen.add(symbol);
+        // The plain object read back lists array index keys first, in numeric order: the
+        // namespace's code unit order must already be that.
+        const names = namespaceExports(symbol).map(entry => entry.name);
+        const plain = [...names.filter(indexName).sort((a, b) => Number(a) - Number(b)), ...names.filter(name => !indexName(name))];
+        const moved = names.find((name, index) => plain[index] !== name);
+        if (moved !== undefined) {
+          fail(node, 'JSON.stringify of a module namespace with the array index export ' + (names.find(indexName) ?? moved)
+            + ' and indentation is unsupported (a plain object lists such keys first, in numeric order)');
+        }
         for (const entry of namespaceExports(symbol)) {
-          if (indexName(entry.name)) fail(node, 'JSON.stringify of a module namespace with the array index export ' + entry.name + ' and indentation is unsupported (a plain object lists such keys first)');
           const read = namespaceExportRead(entry, valueNode);
           if (read.module) check(read.module);
         }
@@ -5127,23 +5173,39 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'text', ir };
   }
   function namespaceCompactJson(module, valueNode, locals) {
+    const concat = parts => parts.reduce((left, right) => ({ kind: 'textconcat', left, right }));
     function write(symbol) {
       const parts = [];
+      // Whether an earlier export was written (JSON skips an export holding undefined): TRUE
+      // once one always is, else a test of the optional ones.
+      let written = FALSE;
       for (const entry of namespaceExports(symbol)) {
         const read = namespaceExportRead(entry, valueNode);
         if (read.callable) continue;
-        let json;
-        if (read.module) json = write(read.module);
-        else {
-          const shape = jsonShape(checker.getTypeOfSymbol(canonical(entry)), read.type, valueNode);
-          if (shape.t === 'dyn' || shape.t === 'opt' && !shape.null) {
-            fail(valueNode, 'JSON.stringify of a module namespace whose export ' + entry.name + ' may be undefined is unsupported');
-          }
-          json = jsonWriter(read.ir, shape);
+        const key = JSON.stringify(entry.name) + ':';
+        const separator = written === TRUE ? textUnits(',' + key) : written === FALSE ? textUnits(key)
+          : { kind: 'conditional', test: written, yes: textUnits(',' + key), no: textUnits(key) };
+        if (read.module) {
+          parts.push(separator, write(read.module));
+          written = TRUE;
+          continue;
         }
-        parts.push(textUnits((parts.length ? ',' : '') + JSON.stringify(entry.name) + ':'), json);
+        const shape = jsonShape(checker.getTypeOfSymbol(canonical(entry)), read.type, valueNode);
+        if (shape.t === 'dyn') {
+          fail(valueNode, 'JSON.stringify of a module namespace whose export ' + entry.name + ' has a dynamic type is unsupported');
+        }
+        if (shape.t === 'opt' && !shape.null) {
+          // Written only while it holds a value: each test reads the live binding again.
+          const present = () => ({ kind: 'isundefined', value: namespaceExportRead(entry, valueNode).ir, negate: true });
+          parts.push({ kind: 'conditional', test: present(), no: textUnits(''),
+            yes: { kind: 'textconcat', left: separator, right: jsonWriter({ kind: 'unwrap', value: read.ir }, shape.v) } });
+          if (written !== TRUE) written = written === FALSE ? present() : { kind: 'binary', op: '||', left: written, right: present() };
+          continue;
+        }
+        parts.push(separator, jsonWriter(read.ir, shape));
+        written = TRUE;
       }
-      return [...parts, textUnits('}')].reduce((left, right) => ({ kind: 'textconcat', left, right }), textUnits('{'));
+      return concat([textUnits('{'), ...parts, textUnits('}')]);
     }
     if (!module.choices) return { type: 'text', ir: write(module) };
     return { type: 'text', ir: selectImport(module.choices, namespaceId(valueNode, locals), item => moduleId(item.target),
@@ -5159,15 +5221,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const pair = tupleOf(element ?? '');
     const value = method === 'values' ? element : pair?.[0].type === 'text' ? pair[1]?.type
       : elementOf(element ?? '') === 'text' ? 'text' : undefined;
-    // A list mixing functions or classes with other values has no compiled element type.
+    // Classes have no value of a compiled element type, and neither has a list of functions of
+    // several signatures beside other values.
     for (const symbol of module.choices?.map(choice => choice.symbol) ?? [module]) {
-      if (namespaceExports(symbol).some(entry => canonical(entry).flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Class))) {
-        fail(node, 'Object.' + method + ' of a module namespace with function or class exports is unsupported: a list mixing functions and other values has no compiled element type');
+      if (namespaceExports(symbol).some(entry => canonical(entry).flags & ts.SymbolFlags.Class)) {
+        fail(node, 'Object.' + method + ' of a module namespace with class exports is unsupported: a class has no compiled value of the list\'s element type');
       }
     }
-    if (!value) fail(node, 'Object.' + method + ' of this module namespace needs exports of a supported common type');
+    if (!value) {
+      fail(node, 'Object.' + method + ' of this module namespace needs exports of a supported common type (a list mixing functions of different signatures or with other values may have none)');
+    }
     const list = symbol => ({ kind: 'arrayliteral', type, items: namespaceExports(symbol).map(entry => {
-      const read = namespaceExportRead(entry, subject);
+      // A function export is the function itself, as a value of the element type.
+      const fn = funcs.get(canonical(entry));
+      const read = fn ? functionReference(fn, node) : namespaceExportRead(entry, subject);
       if (read.callable) fail(node, 'Object.' + method + ' of a module namespace with function or class exports is unsupported');
       if (isCollection(read.type)) fail(node, 'Object.' + method + ' of a module namespace with collection exports is unsupported');
       const item = coerce(read, value, node);
@@ -7087,6 +7154,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!proved && insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         return { type: target, ir: { kind: 'unwrap', value: value.ir } };
       }
+      if (promiseLikeNarrowed(node, value, target)) return { type: target, ir: unionNarrowed(value, target, node) };
       return { type: target, ir: coerce(value, target, node) };
     }
     if (ts.isPrefixUnaryExpression(node)) {

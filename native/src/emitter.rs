@@ -11487,10 +11487,28 @@ fn union_module(output: &str) -> String {
             ));
         }
     }
-    if output.contains("PromiseOrObject") {
-        module.push_str(
-            "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum PromiseOrObject<P, O> {\n        Promise(P),\n        Object(O),\n    }\n",
-        );
+    // A PromiseLike value: a promise or an instance of one of several root classes
+    // (`PromiseOrObjectOrObject2<P, O, O2>`).
+    let mut promised: Vec<_> = used
+        .iter()
+        .filter(|name| name.starts_with("PromiseOrObject"))
+        .collect();
+    promised.sort_unstable();
+    for name in promised {
+        let variants: Vec<_> = name.split("Or").collect();
+        let params: Vec<_> = variants
+            .iter()
+            .map(|variant| variant.replace("Promise", "P").replace("Object", "O"))
+            .collect();
+        let body: String = variants
+            .iter()
+            .zip(&params)
+            .map(|(variant, param)| format!("        {variant}({param}),\n"))
+            .collect();
+        module.push_str(&format!(
+            "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {name}<{}> {{\n{body}    }}\n",
+            params.join(", ")
+        ));
     }
     let primitives = [
         ("Number", "f64"),

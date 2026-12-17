@@ -19,6 +19,15 @@ release workflow uses it as the GitHub release notes.
   where the value converts, and a conversion error where it is used as a string). `Promise.all`
   of promises of nothing (`Promise.all(items.map(async i => { ... }))`), the comma operator as a
   value, and array callbacks over arrays of function values (`fns.map(f => f())`) are supported.
+- `PromiseLike<T>` values work beyond `await`: `Promise.resolve`, the combinators, an async
+  function's `return`, a promise's resolving function and direct `then` calls take a promise as
+  itself and adopt a class instance one job later, as Node.js does. The classes such a value may
+  hold no longer need a common base class. At load time, top-level `await` accepts an immediate
+  and a timer pending at once where Node's loop fixes their order. `JSON.stringify` of a
+  namespace skips exports that hold `undefined` and accepts indentation with array index exports
+  already in a plain object's order, and `Object.values` of a namespace lists function exports
+  of one signature.
+
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

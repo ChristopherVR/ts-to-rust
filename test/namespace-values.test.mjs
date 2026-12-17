@@ -442,6 +442,56 @@ export function main(): string { return A + ' | ' + B + ' | ' + order.join(); }
 `,
 }, ['main']));
 
+// Object.values of a namespace lists its function exports as the functions themselves (when
+// they share one signature); JSON.stringify skips an export that holds undefined, and with indentation keeps
+// array index exports that already come first in numeric order.
+test('namespace lists with functions and JSON of optional or index exports', t => compareModules(t, {
+  'entry.ts': `import * as ops from './ops.js';
+import * as opt from './opt.js';
+import * as idx from './idx.js';
+export function main(): string {
+  const fns = Object.values(ops);
+  let out = String(fns.length);
+  for (const f of fns) out += ',' + f(2);
+  const before = JSON.stringify(opt) + JSON.stringify(opt, null, 2);
+  opt.set(4);
+  return out + '|' + before + JSON.stringify(opt) + JSON.stringify(opt, ['a', 'b', 'c']) + '|' + JSON.stringify(idx, null, 1);
+}
+`,
+  'ops.ts': 'export function double(n: number): number { return n * 2; }\nexport function square(n: number): number { return n * n; }\nexport const inc = (n: number): number => n + 1;\n',
+  'opt.ts': "export let a: number | undefined;\nexport const b: string = 'bee';\nexport let c: string | undefined = 'see';\nexport function set(n: number): void { a = n; c = undefined; }\n",
+  'idx.ts': "const zero = 0, one = 1;\nexport { zero as '0', one as '1' };\nexport const x: string = 'x';\n",
+}, ['main']));
+
+// An immediate and a timer pending at once, where Node's loop fixes their order: set in a timer
+// callback (or the jobs after it), the immediate runs in the check phase that follows, after
+// the timers due in that phase and before the new timer; the immediates a check phase began
+// with run before a timer set in that phase.
+test('top-level await can wait for immediates and timers in an order Node.js fixes', t => compareModules(t, {
+  'log.ts': 'export const order: string[] = [];\n',
+  'entry.ts': `import { order } from './log.js';
+await new Promise<void>(resolve => setTimeout(() => { setTimeout(() => order.push('t'), 0); setImmediate(() => order.push('i')); resolve(); }, 2));
+await new Promise<void>(resolve => setTimeout(resolve, 2));
+setTimeout(() => order.push('t2'), 0);
+setImmediate(() => order.push('i2'));
+await new Promise<void>(resolve => setTimeout(resolve, 5));
+await new Promise<void>(resolve => {
+  setTimeout(() => order.push('p1'), 3);
+  setTimeout(() => { order.push('p2'); setImmediate(() => order.push('i3')); setTimeout(() => order.push('t3'), 1); resolve(); }, 3);
+});
+await new Promise<void>(resolve => setTimeout(resolve, 5));
+await new Promise<void>(resolve => setImmediate(() => {
+  setImmediate(() => order.push('i4'));
+  resolve();
+}));
+await new Promise<void>(resolve => {
+  setImmediate(() => { order.push('i5'); setTimeout(() => { order.push('t5'); resolve(); }, 1); });
+  setImmediate(() => order.push('i6'));
+});
+export function main(): string { return order.join(); }
+`,
+}, ['main']));
+
 test('namespace values and cycles that cannot be compiled exactly fail at conversion', t => {
   const lib = { 'lib.ts': LIB };
   const cycle = line => ({
@@ -479,8 +529,12 @@ export function main(): string {
 }` }, /expected module, got record/u],
     ['a namespace where a plain object is expected', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { const objs: { label: string }[] = [lib, { label: 'x' }]; return objs[0]!.label; }` }, /got module/u],
-    ['Object.values of a namespace with functions', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { return String(Object.values(lib).length); }` }, /Object\.values of this module namespace|Object\.values of a module namespace with function/u],
+    ['Object.values of a namespace with functions of several signatures and other values', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { return String(Object.values(lib).length); }` }, /Object\.values of this module namespace needs exports of a supported common type/u],
+    ['Object.values of a namespace with a class export', { 'shapes.ts': 'export class Box {}\nexport const n: number = 1;\n', 'entry.ts': `import * as shapes from './shapes.js';
+export function main(): string { return String(Object.values(shapes).length); }` }, /Object\.values of a module namespace with class exports/u],
+    ['JSON.stringify with indentation of array index exports a plain object reorders', { 'idx.ts': "const a = 1, b = 2;\nexport { a as '10', b as '9' };\n", 'entry.ts': `import * as idx from './idx.js';
+export function main(): string { return JSON.stringify(idx, null, 2); }` }, /array index export 10 and indentation is unsupported/u],
     ['JSON.stringify of a namespace with a replacer function', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { return JSON.stringify(lib, (k, v) => v, 2); }` }, /JSON\.stringify of a module namespace with a replacer function is unsupported/u],
     ['JSON.stringify of a namespace with an indentation that runs code', { ...lib, 'entry.ts': `import * as lib from './lib.js';
@@ -497,6 +551,12 @@ export function main(): string { return JSON.stringify(lib, null, gap()); }` }, 
       'c.ts': 'await new Promise<void>(resolve => setTimeout(resolve, 3));\nawait new Promise<void>(resolve => setTimeout(resolve, 1));\nexport const C: number = 2;\n',
       'entry.ts': "import { A } from './a.js';\nimport { C } from './c.js';\nexport function main(): string { return String(A + C); }\n",
     }, /a timer set while a longer timer of an earlier task is pending/u],
+    ['a top-level immediate set in a timer callback while a later timer of an earlier task is pending', {
+      'entry.ts': "await new Promise<void>(resolve => { setTimeout(() => setImmediate(resolve), 1); setTimeout(() => {}, 3); });\nexport function main(): string { return 'x'; }\n",
+    }, /a timer and a setImmediate callback pending at once/u],
+    ['a top-level timer and an immediate both set in an immediate callback', {
+      'entry.ts': "await new Promise<void>(resolve => setImmediate(() => { setTimeout(() => {}, 1); setImmediate(resolve); }));\nexport function main(): string { return 'x'; }\n",
+    }, /a timer and a setImmediate callback pending at once/u],
     ['a top-level timer still pending when the modules load', {
       'entry.ts': "await new Promise<void>(resolve => { setTimeout(() => {}, 5); resolve(); });\nexport function main(): string { return 'x'; }\n",
     }, /a timer is still pending when the modules finish loading/u],
