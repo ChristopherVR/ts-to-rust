@@ -98,6 +98,8 @@ function shadowedName(methods, site, checker) {
 function receiverSource(spread, checker, fail) {
   const name = ts.skipParentheses(spread.expression);
   let literal = name;
+  // A const holding what a call of a function returning a new literal made: `const s = make(1)`.
+  let made;
   if (ts.isIdentifier(name)) {
     const decl = checker.getSymbolAtLocation(name)?.valueDeclaration;
     if (!decl || !ts.isVariableDeclaration(decl) || !(decl.parent.flags & ts.NodeFlags.Const)
@@ -105,6 +107,8 @@ function receiverSource(spread, checker, fail) {
     const block = decl.parent.parent.parent;
     if (!ts.isBlock(block) && !ts.isSourceFile(block)) return;
     literal = ts.skipParentheses(decl.initializer);
+    made = ts.isCallExpression(literal) ? returnedLiteral(literal, checker) : undefined;
+    if (made) literal = made.literal;
   }
   // A call of a function returning a new literal: `{ ...make(1) }`.
   const maker = ts.isCallExpression(name) ? returnedLiteral(name, checker) : undefined;
@@ -112,7 +116,7 @@ function receiverSource(spread, checker, fail) {
   if (!ts.isObjectLiteralExpression(literal)) return;
   const accessors = literal.properties.some(p => ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p));
   if (!accessors && literal === name) return;
-  if (maker && accessors) fail(spread, 'spreading accessors from a call result is unsupported');
+  if ((maker || made) && accessors) fail(spread, 'spreading accessors from a call result is unsupported');
   const methods = [];
   const fields = new Map();
   const source = checker.getTypeAtLocation(literal);
@@ -145,7 +149,8 @@ function receiverSource(spread, checker, fail) {
     }
   }
   const shadowed = methods.length && literal !== name && shadowedName(methods, spread, checker);
-  if (shadowed && maker && checker.getSymbolAtLocation(shadowed)?.declarations?.some(decl => decl.pos >= maker.fn.pos && decl.end <= maker.fn.end)) {
+  const origin = maker ?? made;
+  if (shadowed && origin && checker.getSymbolAtLocation(shadowed)?.declarations?.some(decl => decl.pos >= origin.fn.pos && decl.end <= origin.fn.end)) {
     fail(spread, `a method spread from a call result uses ${shadowed.text}, a name of the function that made it`);
   }
   if (shadowed) fail(spread, `a spread method uses ${shadowed.text}, which a nearer declaration shadows at the spread`);
@@ -695,7 +700,17 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
           const awaited = checker.getAwaitedType(type);
           if (!awaited || awaited === type) continue;
           const source = receiverSource(prop, checker, fail);
-          if (!source) continue;
+          if (!source) {
+            // Methods the spread would copy from an object the compiler cannot trace to the
+            // literal that made it: their receiver and captures are unknown here.
+            const from = ts.skipParentheses(prop.expression);
+            const spread = checker.getTypeAtLocation(from);
+            if (!ts.isObjectLiteralExpression(from) && !spread.isUnion() && spread.getProperties().some(member => member.flags & ts.SymbolFlags.Method
+                || member.flags & ts.SymbolFlags.Property && checker.getTypeOfSymbolAtLocation(member, prop).getCallSignatures().length)) {
+              fail(prop, `spreading methods from ${from.getText()} into a thenable literal is unsupported: the methods must come from an object literal, a const it initializes, or a call (or a const holding one) of a function returning one, declared at module level or in this function`);
+            }
+            continue;
+          }
           spreadSources.set(prop, source);
           methodSources.add(source.literal);
           receivers.add(source.literal);

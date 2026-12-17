@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareAwaited, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
 
 // Classes extending Promise (src/promise-subclasses.mjs): Node.js constructs the subclass for each
 // then, catch and finally, and awaiting or resolving with one of its objects calls its then in a
@@ -212,22 +212,30 @@ export async function f(): Promise<string> {
 test('Promise subclasses fail at conversion where they would differ', async t => {
   const head = 'class T<V> extends Promise<V> {}\n';
   await rejects(t, [
-    ['instanceof Promise', head + 'export async function f(): Promise<boolean> { const t = new T<number>(r => r(1)); return t instanceof Promise; }',
-      /instanceof Promise of an object of a class extending Promise is unsupported/u],
+    ['instanceof Promise of a value that may be an object of the class', head + 'export async function f(): Promise<boolean> { const t: T<number> | number = Math.random() > 2 ? 1 : new T<number>(r => r(1)); return t instanceof Promise; }',
+      /instanceof Promise of a value that may be an object of a class extending Promise is unsupported \(narrow it first\)/u],
     ['given where a Promise is expected', head + 'function f(p: Promise<number>): Promise<number> { return p; }\nexport async function g(): Promise<number> { return f(new T<number>(r => r(1))); }',
       /an object of T, a class extending Promise, cannot be given where a Promise is expected/u],
     ['then result held as a Promise', head + 'export async function f(): Promise<number> { const t = new T<number>(r => r(1)); const b: Promise<number> = t.then(v => v); return b; }',
       /cannot be given where a Promise is expected/u],
-    ['all through the class', head + 'export async function f(): Promise<number> { const t = new T<number>(r => r(1)); const all = T.all([t]); return (await all).length; }',
-      /T.all is unsupported: its result is an object of T holding an array/u],
-    ['other statics', head + 'export function f(): number { const r = T.race; return r.length; }',
-      /T.race is unsupported \(only T.resolve\(value\), T.reject\(reason\) and T.any and race of an array are\)/u],
+    ['statics not called', head + 'export function f(): number { const r = T.race; return r.length; }',
+      /T.race is unsupported \(only calls are: T.resolve\(value\), T.reject\(reason\), T.withResolvers\(\), T.try\(callback, ...args\), and all, allSettled, any and race of an array\)/u],
+    ['withResolvers not destructured', '/// <reference lib="esnext" />\n' + head + 'export async function f(): Promise<number> { const w = T.withResolvers<number>(); w.resolve(1); return await w.promise; }',
+      /T.withResolvers\(\) must initialize a destructuring declaration without a type/u],
+    ['try with an argument a constructor could change', '/// <reference lib="esnext" />\n' + head + 'let n = 1;\nexport async function f(): Promise<number> { return await T.try((x: number) => x, n); }',
+      /the arguments of T.try must be functions, literals or consts/u],
     ['race of objects and values', head + 'export async function f(): Promise<number> { const t = new T<number>(r => r(1)); const r = T.race([t, 2]); return await r; }',
       /T.race of an array mixing objects of T with other values is unsupported/u],
-    ['race through a class whose species is Promise', 'class S<V> extends Promise<V> { static get [Symbol.species]() { return Promise; } }\nexport async function f(): Promise<number> { const r = S.race([1]); return await r; }',
-      /S.race of a class whose species is Promise is unsupported/u],
-    ['a subclass of the subclass', head + 'class U<V> extends T<V> {}\nexport function f(): number { return 1; }',
-      /extending T, a class extending Promise, is unsupported/u],
+    ['a subclass of the subclass in a function', head + 'export function f(): number { class U<V> extends T<V> {} const u = new U<number>(r => r(1)); void u; return 1; }',
+      /a class extending T, a class extending Promise, must be a named class declared at module level/u],
+    ['an object of a subclass where the class is expected', head + 'class U<V> extends T<V> {}\nfunction g(t: T<number>): T<number> { return t; }\nexport async function f(): Promise<number> { return await g(new U<number>(r => r(1))); }',
+      /an object of U cannot be given where a T is expected/u],
+    ['super members in a subclass of the subclass', 'class T<V> extends Promise<V> { name(): string { return "t"; } }\nclass U<V> extends T<V> { override name(): string { return super.name() + "u"; } }\nexport async function f(): Promise<string> { return new U<number>(r => r(1)).name(); }',
+      /U: super members in a class extending T, a class extending Promise, are unsupported/u],
+    ['statics read through a subclass', 'class T<V> extends Promise<V> { static count = 1; }\nclass U<V> extends T<V> {}\nexport function f(): number { return U.count; }',
+      /U.count: static members of T read through U are unsupported \(use T.count\)/u],
+    ['declarations in the constructors of a chain', 'class T<V> extends Promise<V> { constructor(e: (ok: (v: V) => void, no: (r: unknown) => void) => void) { super(e); const x = 1; void x; } }\nclass U<V> extends T<V> {}\nexport function f(): number { return 1; }',
+      /U: declarations in the constructor of T, which U is or extends, are unsupported/u],
     ['generic in something else', 'class N<K> extends Promise<number> { k?: K; }\nexport function f(): number { return 1; }',
       /N must be generic in its value, as class N<T> extends Promise<T>, or name one value type/u],
     ['constructor not passing its executor', 'class W<V> extends Promise<V> { constructor() { super(r => r(undefined as V)); } }\nexport function f(): number { return 1; }',
@@ -281,4 +289,172 @@ class Y<T> extends Promise<T> {
 export async function a(): Promise<string> { const y = new Y<number>(r => r(1)); return y.extra() + String(await y); }
 `, /entry\.ts:6:26: unsupported call/u],
   ]);
+});
+
+// all and allSettled through the class make an object of the class holding an array; the
+// constructor's resolving function then holds arrays, so the program shares them.
+test('all and allSettled through a Promise subclass', async t => {
+  await compareAwaited(t, `const log: string[] = [];
+let made = 0;
+class Task<T> extends Promise<T> {
+  id = ++made;
+  constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+    super(executor);
+    log.push('new' + this.id);
+  }
+  label(): string { return 'task' + this.id; }
+}
+function tick(name: string): void { queueMicrotask(() => log.push(name)); }
+export async function f(): Promise<string> {
+  const a = new Task<number>(r => r(1));
+  const b = new Task<number>(r => setTimeout(() => r(2), 1));
+  tick('t0');
+  const all = Task.all([a, b]);
+  tick('t1');
+  log.push('all ' + (await all).join('+'));
+  const v = Task.all([3, 4]);
+  tick('t2');
+  log.push('v ' + (await v).join('+'));
+  const p = Task.all([Promise.resolve(5), new Promise<number>(res => res(6))]);
+  tick('t3');
+  log.push('p ' + (await p).join('+'));
+  const bad = Task.reject<number>(new Error('bad'));
+  const s = Task.allSettled([a, bad]);
+  tick('t4');
+  log.push('s ' + (await s).map(x => x.status).join('/'));
+  try { await Task.all([a, bad]); } catch (e) { log.push('rej ' + (e as Error).message); }
+  const empty: number[] = [];
+  log.push('e ' + (await Task.all(empty)).length);
+  const m = all.then(xs => xs.length);
+  log.push('m ' + await m);
+  return log.join(',');
+}
+`, ['f']);
+});
+
+test('withResolvers, try, instanceof Promise and species statics', async t => {
+  await compareStrings(t, `const log: string[] = [];
+let made = 0;
+class Task<T> extends Promise<T> {
+  id = ++made;
+  constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+    super(executor);
+    log.push('new' + this.id);
+  }
+  label(): string { return 'task' + this.id; }
+}
+class Plain<T> extends Promise<T> {
+  static get [Symbol.species]() { return Promise; }
+  constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+    super(executor);
+    log.push('plain');
+  }
+}
+function tick(name: string): void { queueMicrotask(() => log.push(name)); }
+const base = 10;
+export async function f(): Promise<string> {
+  const { promise, resolve } = Task.withResolvers<number>();
+  tick('t0');
+  setTimeout(() => resolve(3), 1);
+  log.push('wr ' + await promise + ' ' + String(promise instanceof Promise) + ' ' + String(promise instanceof Task));
+  const { promise: other, reject } = Task.withResolvers<string>();
+  reject(new Error('no'));
+  try { await other; } catch (e) { log.push('wr2 ' + (e as Error).message); }
+  const next = promise.then(v => v * 2);
+  log.push('next ' + await next);
+  const tried = Task.try(() => base + 1);
+  tick('t1');
+  log.push('try ' + await tried);
+  const tried2 = Task.try((a: number, b: string) => b + a, 4, 'x');
+  log.push('try2 ' + await tried2);
+  const failed = Task.try((): number => { throw new Error('thrown'); });
+  try { await failed; } catch (e) { log.push('try3 ' + (e as Error).message); }
+  const viaPromise = Task.try(() => Promise.resolve(8));
+  tick('t2');
+  log.push('try4 ' + await viaPromise);
+  const p = Plain.resolve(5);
+  tick('t3');
+  log.push('plain ' + await p);
+  const r = Plain.race([p, Plain.resolve(6)]);
+  tick('t4');
+  log.push('race ' + await r);
+  const all = Plain.all([1, 2]);
+  log.push('all ' + (await all).join('+'));
+  const q = p.then(v => v + 1);
+  log.push('q ' + await q + ' ' + String(p instanceof Promise));
+  return log.join(',');
+}
+`, ['f'], {}, true, { target: 'ESNext' });
+});
+
+test('a class extending a Promise subclass', async t => {
+  await compareAwaited(t, `const log: string[] = [];
+let made = 0;
+class Task<T> extends Promise<T> {
+  id = ++made;
+  constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+    log.push('task before');
+    super(executor);
+    log.push('task' + this.id);
+  }
+  label(): string { return 'task#' + this.id; }
+  kind(): string { return 'task'; }
+  doubled() { return this.then(v => String(v) + String(v)); }
+}
+class Retry<T> extends Task<T> {
+  tries = 1;
+  constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+    super(executor);
+    this.tries += 1;
+    log.push('retry' + this.id + '/' + this.tries);
+  }
+  override kind(): string { return 'retry'; }
+}
+class Fixed extends Retry<number> {
+  get twice(): number { return this.id * 2; }
+}
+function tick(name: string): void { queueMicrotask(() => log.push(name)); }
+export async function f(): Promise<string> {
+  const r = new Retry<number>(res => res(2));
+  tick('t0');
+  const s = r.then(v => v + 1);
+  tick('t1');
+  log.push('s ' + await s + ' ' + r.kind() + ' ' + r.label() + ' ' + String(r instanceof Task) + ' ' + String(r instanceof Retry));
+  log.push('d ' + await r.doubled());
+  const fx = new Fixed(res => res(4));
+  log.push('fx ' + await fx + ' ' + fx.kind() + ' ' + fx.twice + ' ' + String(fx instanceof Promise));
+  const g = fx.then(v => 'v' + v);
+  log.push('g ' + await g);
+  const fin = r.finally(() => log.push('fin'));
+  log.push('fin ' + await fin);
+  const rr = Retry.resolve(9);
+  log.push('rr ' + await rr);
+  const rc = Retry.race([r, rr]);
+  log.push('rc ' + await rc);
+  return log.join(',');
+}
+`, ['f']);
+});
+
+// The resolving function a Promise subclass's constructor passes on stores arrays, so a program
+// sharing arrays must gather Promise.all's results into a shared array; any program sharing
+// them does.
+test('Promise.all and allSettled of a kind the program shares match Node.js', async t => {
+  await compareAwaited(t, `const keep: number[][] = [];
+function hold(a: number[]): void { keep.push(a); }
+export async function f(): Promise<string> {
+  const xs = [1, 2];
+  const ys = xs;
+  ys.push(3);
+  hold(xs);
+  const p = Promise.all([Promise.resolve(1), new Promise<number>(r => setTimeout(() => r(2), 1))]);
+  queueMicrotask(() => keep.push([0]));
+  const all = await p;
+  all.push(9);
+  hold(all);
+  const none = await Promise.all(([] as number[]).map(n => Promise.resolve(n)));
+  none.push(4);
+  return all.join(',') + ' ' + xs.join(',') + ' ' + none.join(',') + ' ' + keep.length;
+}
+`, ['f']);
 });

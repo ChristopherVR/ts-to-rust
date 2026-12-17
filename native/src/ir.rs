@@ -2114,6 +2114,10 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
         input: Box<Expr>,
+        /// For `all` and `allSettled` whose array result is a shared collection handle: the
+        /// handle's class, which the gathered array is put in when the last value arrives.
+        #[serde(default)]
+        handle: Option<String>,
     },
     /// `Promise.all([a, b])` of promises of different types: a tuple.
     PromiseAllTuple {

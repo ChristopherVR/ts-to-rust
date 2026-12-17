@@ -3211,7 +3211,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
     }
     if (!declaration || (!inlined && ts.isParameter(declaration))) {
-      fail(node, 'a borrowed array parameter cannot be stored in a value; build a local array');
+      failShared(node, shareableKind(value.type), 'a borrowed array parameter cannot be stored in a value; build a local array');
     }
     const closure = closureStack.at(-1);
     if (closure && !(declaration.pos >= closure.pos && declaration.end <= closure.end)) {
@@ -4076,6 +4076,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!result) fail(implementation.type ?? implementation, 'a returned function value needs an owned signature');
     }
     if (hasFn(result) && !fnOf(definedOf(result) ?? result)) fail(implementation.type ?? implementation, 'returning a function value (closure) is unsupported');
+    if (!result && ts.isGetAccessorDeclaration(implementation) && implementation.name.getText() === 'then' && returned?.isUnion()
+        && returned.types.filter(part => part.getCallSignatures().length).length > 1) {
+      // `get then(): One | Two | number` of two callable signatures.
+      fail(implementation.type ?? implementation, `a then getter returning functions of different signatures (${unsupportedType(returned)}) is unsupported: its callable alternatives must share one signature`);
+    }
     if (!result || result === 'bytes' || result === 'dataview') {
       fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? unsupportedType(returned) : 'unknown'));
     }
@@ -6955,6 +6960,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!recordOf(type)) type = valueType(checker.getTypeAtLocation(node));
       const fields = recordFields(type);
+      if (!fields && node.properties.some(property => property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+          && property.name.text === 'then')) {
+        // A thenable literal with a key the compiler cannot name: the key could be then itself.
+        const unnamed = node.properties.find(property => property.name && ts.isComputedPropertyName(property.name)
+          && !checker.getTypeAtLocation(property.name.expression).isStringLiteral());
+        if (unnamed) {
+          fail(unnamed.name, `a thenable object literal with a key computed at run time or of several possible names (${unnamed.name.getText()}) is unsupported: the key must have one string literal type naming an identifier`);
+        }
+      }
       if (!fields) fail(node, 'object literal does not have a supported record type');
       const table = indexedRecords.get(recordOf(type));
       const fieldOf = name => fields.find(field => field.name === name);
@@ -7335,6 +7349,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // select that module's live bindings, and it compares equal only to itself.
         if (!namespace.choices && runtimeNamespaceModules.length) return { type: 'module', ir: moduleId(namespace.declarations.find(ts.isSourceFile)) };
         fail(node, 'a module namespace object used as a value is unsupported; read its members (ns.name) or import the names');
+      }
+      if (!binding && symbol?.declarations?.length && symbol.declarations.every(declaration => declaration.getSourceFile().isDeclarationFile
+          || ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Ambient)) {
+        // `declare const t: Thenable`: nothing the program compiles makes the value.
+        fail(node, `${node.getText()} is declared without an implementation (declare or a .d.ts file); a value needs one written in the program or an interop binding`);
       }
       if (!binding) fail(node, 'unsupported expression; expected an initialized scalar binding or namespace constant');
       if (binding.state) return stateRead(node, binding);

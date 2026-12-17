@@ -1196,7 +1196,10 @@ export function createPromiseLowering(ctx) {
       }
       const type = valueType(ctx.typeAt(node));
       if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
-      const result = promisedOf(type);
+      let result = promisedOf(type);
+      // An array result whose kind the program shares: the gathered array goes into a new handle.
+      const handle = (name === 'all' || settled) && ctx.sharedHandle(result) ? /^class<(.*)>$/u.exec(result)?.[1] : undefined;
+      if (handle) result = ctx.unshared(result);
       if ((name === 'all' || settled) && result.startsWith('record<')) {
         if (!ts.isArrayLiteralExpression(literal) || literal.elements.some(ts.isSpreadElement)) {
           fail(arg, `Promise.${name} of a tuple needs an array literal`);
@@ -1253,7 +1256,7 @@ export function createPromiseLowering(ctx) {
           input = value.ir;
         }
       }
-      return { type, ir: { kind: 'promisecombine', op: name, type, input } };
+      return { type, ir: { kind: 'promisecombine', op: name, type, input, ...(handle ? { handle } : {}) } };
     }
     fail(node, `Promise.${name} is unsupported`);
   }

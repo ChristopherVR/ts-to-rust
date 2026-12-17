@@ -516,7 +516,12 @@ impl Emitter<'_> {
                 };
                 (ty, format!("{receiver}.{method}({callback})"))
             }
-            Expr::PromiseCombine { op, ty, input } => {
+            Expr::PromiseCombine {
+                op,
+                ty,
+                input,
+                handle,
+            } => {
                 let input_ty = self.expression_type(input, scope)?;
                 let Some(element) = input_ty.element() else {
                     return invalid("promise combinators take an array");
@@ -539,6 +544,12 @@ impl Emitter<'_> {
                     ),
                 };
                 let call = match op {
+                    _ if handle.is_some() => self.combined_handle(
+                        *op,
+                        handle.as_deref().unwrap_or_default(),
+                        value,
+                        &items,
+                    )?,
                     // Promise<void> resolves to (). In an array that same Rust
                     // value is a storable undefined (unit), never a void slot.
                     Combinator::All
@@ -1385,6 +1396,48 @@ impl Emitter<'_> {
     /// (see `promise_cycles.rs`), when the program has objects on cycles through suspended
     /// computations and the values can hold them: the values have the one type `types[0]`
     /// (`uniform`), or the type of their index.
+    /// `Promise.all` or `Promise.allSettled` of `items` (a `Vec` of promises of `value`) whose
+    /// array result is a shared collection handle of `class`: the gathered array is put in a new
+    /// handle when the last value arrives, in the same job.
+    fn combined_handle(
+        &self,
+        op: Combinator,
+        class: &str,
+        value: Scalar,
+        items: &str,
+    ) -> Result<String> {
+        let Some(info) = self.classes.get(class) else {
+            return invalid(format!("unknown class {class}"));
+        };
+        let [(field, emitted)] = info.chain.as_slice() else {
+            return invalid("a shared collection handle holds one field");
+        };
+        let Some(element) = field.ty.element() else {
+            return invalid("a shared Promise.all result holds an array");
+        };
+        let value = if value == Scalar::Void {
+            Scalar::unit()
+        } else {
+            value
+        };
+        let erased = match op {
+            Combinator::All if element == value => format!("{ASYNC}::Promise::erased"),
+            Combinator::AllSettled => {
+                format!("|p| p.settled({})", self.settled_mapper(element, value)?)
+            }
+            _ => return invalid("promise combinator result type"),
+        };
+        let root = &info.root;
+        let finish = format!(
+            "|mut __tsr_values| self::__tsr_object::Handle::new({root}TsrObject::{class} {{ {emitted}: (0..__tsr_values.len()).map(|__tsr_index| {ASYNC}::take::<{element}>(&mut __tsr_values, __tsr_index)).collect() }})"
+        );
+        let inputs = format!("{items}.iter().map({erased}).collect::<::std::vec::Vec<_>>()");
+        Ok(match self.gathered_hook(&[element], true) {
+            Some(hook) => format!("{ASYNC}::all_erased_traced({inputs}, {finish}, {hook})"),
+            None => format!("{ASYNC}::all_erased({inputs}, {finish})"),
+        })
+    }
+
     fn gathered_hook(&self, types: &[Scalar], uniform: bool) -> Option<String> {
         if !self.traces_suspended() {
             return None;
