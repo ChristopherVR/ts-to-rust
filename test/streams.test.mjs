@@ -358,18 +358,16 @@ export async function piped(): Promise<string> {
 
 test('stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
-    ['a BYOB reader', "export function f(): void { const s = new ReadableStream<number>(); s.getReader({ mode: 'byob' }); }",
-      /BYOB readers and requests are unsupported/u],
-    ['a BYOB request', "export function f(): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes', pull(c) { c.byobRequest?.respond(0); } }); }",
-      /BYOB readers and requests are unsupported/u],
-    ['autoAllocateChunkSize', "export function f(): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes', autoAllocateChunkSize: 16 }); }",
-      /autoAllocateChunkSize is unsupported/u],
+    ['a BYOB read into a wider typed array', "export async function f(): Promise<number> { const s = new ReadableStream({ type: 'bytes' }); const r = await s.getReader({ mode: 'byob' }).read(new Uint16Array(2)); return r.done ? 0 : 1; }",
+      /read takes a Uint8Array or a DataView: views of other kinds \(Uint16Array\)/u],
+    ['respondWithNewView of a DataView', "export function f(): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes', pull(c) { const r = c.byobRequest; if (r) r.respondWithNewView(new DataView(new ArrayBuffer(1))); } }); }",
+      /respondWithNewView takes a Uint8Array/u],
+    ['getReader with a computed mode', "export function f(mode: 'byob'): boolean { const s = new ReadableStream({ type: 'bytes' }); return s.getReader({ mode }) !== null; }",
+      /getReader takes no options or the object literal \{ mode: 'byob' \}/u],
     ['a byte chunk used after enqueue', "export function f(): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes', start(c) { const b = new Uint8Array(2); c.enqueue(b); console.log(b.length); } }); }",
       /enqueue transfers the chunk's buffer/u],
     ['a view enqueued in a byte stream', "export function f(data: Uint8Array<ArrayBuffer>): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes', start(c) { c.enqueue(data.subarray(1)); } }); }",
       /enqueue transfers the chunk's buffer/u],
-    ['tee of a byte stream', "export function f(): ReadableStream<Uint8Array>[] { return new ReadableStream({ type: 'bytes' }).tee(); }",
-      /tee of a stream of Uint8Array in a program with byte streams/u],
     ['a source of the standard library type', "const source: UnderlyingDefaultSource<number> = {};\nexport function f(): ReadableStream<number> { return new ReadableStream<number>(source); }",
       /UnderlyingDefaultSource type does not say which callbacks return promises/u],
     ['an optional method of a source built elsewhere', "interface S { pull?(c: ReadableStreamDefaultController<number>): void; }\nexport function f(s: S): ReadableStream<number> { return new ReadableStream<number>(s); }",
@@ -379,8 +377,6 @@ test('stream forms that are not supported fail at conversion', async t => {
     ['a stream of any', "export function f(): ReadableStream { return new ReadableStream(); }", /a stream of any is unsupported/u],
     ['a callback using this', "export function f(): ReadableStream<number> { return new ReadableStream<number>({ start() { console.log(this); } }); }",
       /cannot use this/u],
-    ['tee of a fetch body beside constructed streams', "export async function f(): Promise<number> { const r = await fetch('http://localhost/'); const s = new ReadableStream<number>(); return r.body!.tee().length + (s.locked ? 1 : 0); }",
-      /tee of a stream of Uint8Array in a program with byte streams/u],
     ['an optional response before body', "export async function f(r: Response | undefined): Promise<number> { const s = new ReadableStream<number>(); return (r?.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
       /response\?\.body is unsupported/u],
     ['a response body member read by element access', "export async function f(r: Response): Promise<number> { const s = new ReadableStream<number>(); return (r['body'] === null ? 0 : 1) + (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
@@ -708,8 +704,9 @@ export async function f(): Promise<number> { let n = 0; for await (const v of Re
   }
 });
 
-test('byte streams read by default readers settle in Node.js job order', async t => {
-  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+// Byte streams read by default readers: the default controller's steps, or (in a program with
+// the BYOB part) the runtime's port of Node.js's byte controller.
+const DEFAULT_READERS = `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
 function ticker(log: Log, n: number): void {
   let p: Promise<void> = Promise.resolve();
   for (let i = 0; i < n; i++) { const k = i; p = p.then(() => { log.put('t' + String(k)); }); }
@@ -817,6 +814,473 @@ export async function piped(): Promise<string> {
   const doubled = new ReadableStream({ type: 'bytes', start(c) { c.enqueue(new Uint8Array([1, 2])); c.close(); } })
     .pipeThrough(new TransformStream<Uint8Array, number>({ transform(chunk, c) { for (let i = 0; i < chunk.length; i++) c.enqueue(chunk[i]! * 2); } }));
   for await (const v of doubled) log.put('d' + String(v));
+  return log.text();
+}
+`;
+
+test('byte streams read by default readers settle in Node.js job order', async t => {
+  await matchesNode(t, DEFAULT_READERS);
+});
+
+test('byte streams read by default readers settle in Node.js job order beside BYOB readers', async t => {
+  await matchesNode(t, `${DEFAULT_READERS}
+export async function byob(): Promise<string> {
+  const stream = new ReadableStream({ type: 'bytes' });
+  const reader = stream.getReader({ mode: 'byob' });
+  reader.releaseLock();
+  return String(stream.locked);
+}
+`);
+});
+
+// Cases from WPT's streams/readable-byte-streams/general.any.js (BSD-3-Clause), as traces
+// compared with Node.js: BYOB reads fill the reader's buffer, which the read transfers into a
+// pull-into descriptor and back, so the views and buffers each step sees are Node.js's.
+// Cases from WPT's streams/readable-byte-streams/tee.any.js (BSD-3-Clause).
+test('tees of byte streams settle in Node.js job order', async t => {
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+
+function ticker(log: Log, n: number): void {
+  let p: Promise<void> = Promise.resolve();
+  for (let i = 0; i < n; i++) {
+    const k = i;
+    p = p.then(() => { log.put('t' + String(k)); });
+  }
+}
+
+function show(bytes: Uint8Array | undefined): string {
+  if (bytes === undefined) return 'none';
+  return '[' + bytes.join(' ') + ']/' + String(bytes.byteOffset) + '/' + String(bytes.buffer.byteLength);
+}
+
+// WPT readable-byte-streams/tee.any.js: one branch read to the end; chunks cloned for each branch.
+export async function teeDefault(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({
+    type: 'bytes',
+    start(c: ReadableByteStreamController) { saved = c; c.enqueue(new Uint8Array([1, 2])); c.enqueue(new Uint8Array([3])); },
+    pull(c: ReadableByteStreamController) { log.put('pull ' + String(c.byobRequest !== null)); },
+    cancel(reason: unknown) { log.put('cancel ' + String(reason)); },
+  });
+  ticker(log, 14);
+  const [a, b] = stream.tee();
+  const ra = a.getReader();
+  const x = await ra.read();
+  log.put('a ' + show(x.value));
+  if (x.value !== undefined) x.value[0] = 99;
+  const y = await ra.read();
+  log.put('a ' + show(y.value));
+  saved!.close();
+  const z = await ra.read();
+  log.put('a ' + String(z.done));
+  for await (const chunk of b) log.put('b ' + show(chunk));
+  return log.text();
+}
+
+// WPT: chunks for BYOB requests from branch 1 are cloned to branch 2; BYOB then default reader.
+export async function teeByob(): Promise<string> {
+  const log = new Log();
+  let pulls = 0;
+  const stream = new ReadableStream({
+    type: 'bytes',
+    pull(c: ReadableByteStreamController) {
+      ++pulls;
+      const request = c.byobRequest;
+      log.put('pull ' + String(pulls) + ' ' + String(request !== null));
+      if (request !== null) {
+        const view = request.view as Uint8Array;
+        view[0] = pulls;
+        request.respond(1);
+      } else {
+        c.enqueue(new Uint8Array([pulls, pulls]));
+      }
+    },
+  });
+  ticker(log, 14);
+  const [a, b] = stream.tee();
+  const r1 = a.getReader({ mode: 'byob' });
+  const r2 = b.getReader();
+  const buffer = new Uint8Array([42, 42, 42]).buffer;
+  const one = await r1.read(new Uint8Array(buffer, 0, 1));
+  log.put('one ' + String(one.done) + ' ' + show(one.value));
+  const two = await r2.read();
+  log.put('two ' + String(two.done) + ' ' + show(two.value));
+  r1.releaseLock();
+  const r3 = a.getReader();
+  const three = await r3.read();
+  log.put('three ' + show(three.value));
+  const four = await r2.read();
+  log.put('four ' + show(four.value));
+  return log.text();
+}
+
+// WPT: close when both branches have pending BYOB reads; errors reach both branches;
+// cancelling both branches cancels the source with both reasons.
+export async function teeCloseAndCancel(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; } });
+  const [a, b] = stream.tee();
+  const r1 = a.getReader({ mode: 'byob' });
+  const r2 = b.getReader({ mode: 'byob' });
+  await null; await null;
+  const p2 = r2.read(new Uint8Array([0x22]));
+  const p1 = r1.read(new Uint8Array([0x11]));
+  await null; await null; await null;
+  const request = saved!.byobRequest!;
+  log.put('request ' + show(request.view as Uint8Array));
+  saved!.close();
+  request.respond(0);
+  const x = await p1;
+  log.put('p1 ' + String(x.done) + ' ' + show(x.value));
+  const y = await p2;
+  log.put('p2 ' + String(y.done) + ' ' + show(y.value));
+
+  const errored = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { c.error(new TypeError('bad')); } });
+  const [e1, e2] = errored.tee();
+  try { await e1.getReader().read(); } catch (e) { log.put('e1 ' + String(e)); }
+  try { await e2.getReader({ mode: 'byob' }).read(new Uint8Array(2)); } catch (e) { log.put('e2 ' + String(e)); }
+
+  const cancelled = new ReadableStream({
+    type: 'bytes',
+    cancel(reason: unknown) { log.put('cancel ' + String(reason)); },
+  });
+  const [c1, c2] = cancelled.tee();
+  const done1 = c1.cancel('one');
+  done1.then(() => log.put('done1'));
+  await null; await null;
+  log.put('between');
+  await c2.cancel('two');
+  log.put('done2');
+  return log.text();
+}
+`);
+});
+
+test('BYOB readers, BYOB requests and autoAllocateChunkSize settle in Node.js job order', async t => {
+  await matchesNode(t, `/// <reference lib="es2024.arraybuffer" />
+class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+
+function ticker(log: Log, n: number): void {
+  let p: Promise<void> = Promise.resolve();
+  for (let i = 0; i < n; i++) {
+    const k = i;
+    p = p.then(() => { log.put('t' + String(k)); });
+  }
+}
+
+function show(bytes: Uint8Array | undefined): string {
+  if (bytes === undefined) return 'none';
+  return '[' + bytes.join(' ') + ']/' + String(bytes.byteOffset) + '/' + String(bytes.buffer.byteLength);
+}
+
+// WPT readable-byte-streams/general.any.js: autoAllocateChunkSize.
+export async function autoAllocate(): Promise<string> {
+  const log = new Log();
+  let pulls = 0;
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({
+    type: 'bytes',
+    autoAllocateChunkSize: 16,
+    start(c: ReadableByteStreamController) { saved = c; },
+    pull() {
+      const request = saved!.byobRequest!;
+      const view = request.view as Uint8Array;
+      log.put('pull ' + String(pulls) + ' ' + String(view.byteOffset) + ' ' + String(view.byteLength) + ' ' + String(view.buffer.byteLength));
+      if (pulls === 0) { view[0] = 1; request.respond(1); }
+      else if (pulls === 1) { view[0] = 2; view[1] = 3; request.respond(2); }
+      pulls++;
+    },
+  }, { highWaterMark: 0 });
+  ticker(log, 10);
+  const reader = stream.getReader();
+  const p0 = reader.read();
+  const p1 = reader.read();
+  log.put('pulls ' + String(pulls));
+  const r0 = await p0;
+  log.put('r0 ' + show(r0.value) + ' ' + String(pulls));
+  const r1 = await p1;
+  log.put('r1 ' + show(r1.value) + ' ' + String(pulls));
+  return log.text();
+}
+
+// WPT: Mix of auto allocate and BYOB.
+export async function mixAutoAndByob(): Promise<string> {
+  const log = new Log();
+  let pulls = 0;
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({
+    type: 'bytes',
+    autoAllocateChunkSize: 16,
+    start(c: ReadableByteStreamController) { saved = c; },
+    pull() {
+      const request = saved!.byobRequest!;
+      const view = request.view as Uint8Array;
+      log.put('pull ' + String(view.byteLength) + ' ' + String(view.buffer.byteLength));
+      if (pulls === 0) { view[0] = 1; request.respond(1); }
+      else { view[0] = 2; view[1] = 3; request.respond(2); }
+      pulls++;
+    },
+  });
+  ticker(log, 8);
+  const reader = stream.getReader();
+  const r0 = await reader.read();
+  log.put('r0 ' + show(r0.value));
+  reader.releaseLock();
+  const byob = stream.getReader({ mode: 'byob' });
+  const r1 = await byob.read(new Uint8Array(32));
+  log.put('r1 ' + show(r1.value) + ' ' + String(pulls));
+  return log.text();
+}
+
+// WPT: enqueue(), read(view) partially, then read(); read(view) with a bigger view; smaller views.
+export async function queueThenViews(): Promise<string> {
+  const log = new Log();
+  const stream = new ReadableStream({
+    type: 'bytes',
+    start(c: ReadableByteStreamController) {
+      const first = new Uint8Array(16);
+      first[0] = 1; first[8] = 2;
+      c.enqueue(first);
+      c.enqueue(new Uint8Array([7, 8, 9]));
+    },
+    pull(c: ReadableByteStreamController) { log.put('pull ' + String(c.byobRequest !== null)); c.enqueue(new Uint8Array([4, 5, 6])); },
+  });
+  ticker(log, 8);
+  const reader = stream.getReader({ mode: 'byob' });
+  const a = await reader.read(new Uint8Array(8));
+  log.put('a ' + show(a.value));
+  const b = await reader.read(new Uint8Array(new ArrayBuffer(20), 4, 12));
+  log.put('b ' + show(b.value));
+  const c = await reader.read(new Uint8Array(2));
+  log.put('c ' + show(c.value));
+  reader.releaseLock();
+  const plain = stream.getReader();
+  const d = await plain.read();
+  log.put('d ' + show(d.value));
+  return log.text();
+}
+
+// WPT: read(view), then respond(); then respondWithNewView() with a transferred buffer.
+export async function respondAndNewView(): Promise<string> {
+  const log = new Log();
+  let pulls = 0;
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({
+    type: 'bytes',
+    start(c: ReadableByteStreamController) { saved = c; },
+    pull(c: ReadableByteStreamController) {
+      const request = c.byobRequest!;
+      const view = request.view as Uint8Array;
+      log.put('pull ' + String(view.byteOffset) + ' ' + String(view.byteLength));
+      if (pulls++ === 0) {
+        view[0] = 9; view[1] = 8;
+        request.respond(2);
+        try { request.respond(1); } catch (e) { log.put('twice ' + String(e)); }
+        log.put('after ' + String(view.byteLength) + ' ' + String(c.byobRequest === null));
+      } else {
+        const moved = new Uint8Array((view.buffer as ArrayBuffer).transfer(), view.byteOffset, 3);
+        moved[0] = 5; moved[1] = 6; moved[2] = 7;
+        request.respondWithNewView(moved);
+      }
+    },
+  });
+  ticker(log, 10);
+  const reader = stream.getReader({ mode: 'byob' });
+  const a = await reader.read(new Uint8Array(4));
+  log.put('a ' + show(a.value));
+  const b = await reader.read(new Uint8Array(5));
+  log.put('b ' + show(b.value) + ' ' + String(saved?.desiredSize));
+  return log.text();
+}
+
+// respond() and respondWithNewView() errors, as Node.js gives them.
+export async function respondErrors(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; } });
+  const reader = stream.getReader({ mode: 'byob' });
+  const pending = reader.read(new Uint8Array(4));
+  pending.then(r => log.put('read ' + show(r.value)), (e: unknown) => log.put('read ' + String(e)));
+  await null;
+  const request = saved!.byobRequest!;
+  try { request.respond(5); } catch (e) { log.put('big ' + String(e)); }
+  try { request.respond(0); } catch (e) { log.put('zero ' + String(e)); }
+  try { request.respondWithNewView(new Uint8Array(2)); } catch (e) { log.put('other buffer ' + String(e)); }
+  try { request.respondWithNewView(new Uint8Array(20)); } catch (e) { log.put('long ' + String(e)); }
+  try { request.respondWithNewView(new Uint8Array(new ArrayBuffer(4), 1, 1)); } catch (e) { log.put('offset ' + String(e)); }
+  try { request.respondWithNewView(new Uint8Array(new ArrayBuffer(4), 0, 0)); } catch (e) { log.put('empty ' + String(e)); }
+  try { request.respondWithNewView(new Uint8Array(new ArrayBuffer(5), 0, 2)); } catch (e) { log.put('size ' + String(e)); }
+  const view = request.view as Uint8Array;
+  view[0] = 4;
+  request.respond(1);
+  try { request.respond(1); } catch (e) { log.put('stale ' + String(e)); }
+  log.put('view ' + String(request.view === null));
+  await null; await null;
+  return log.text();
+}
+
+// WPT: read(view) and errors: on errored stream, then error(), zero-length views, released readers.
+export async function readErrors(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; } });
+  const reader = stream.getReader({ mode: 'byob' });
+  try { await reader.read(new Uint8Array(0)); } catch (e) { log.put('empty ' + String(e)); }
+  try { await reader.read(new Uint8Array(new ArrayBuffer(0))); } catch (e) { log.put('empty buffer ' + String(e)); }
+  const detached = new Uint8Array(4);
+  detached.buffer.transfer();
+  try { await reader.read(detached); } catch (e) { log.put('detached ' + String(e)); }
+  const pending = reader.read(new Uint8Array(2));
+  reader.closed.catch((e: unknown) => log.put('closed ' + String(e)));
+  saved!.error(new RangeError('boom'));
+  try { await pending; } catch (e) { log.put('pending ' + String(e)); }
+  try { await reader.read(new Uint8Array(2)); } catch (e) { log.put('errored ' + String(e)); }
+  log.put('desired ' + String(saved!.desiredSize));
+  const other = new ReadableStream({ type: 'bytes' });
+  const r2 = other.getReader({ mode: 'byob' });
+  const p = r2.read(new Uint8Array(3));
+  r2.releaseLock();
+  try { await p; } catch (e) { log.put('released ' + String(e)); }
+  try { await r2.read(new Uint8Array(3)); } catch (e) { log.put('detached reader ' + String(e)); }
+  try { await r2.closed; } catch (e) { log.put('released closed ' + String(e)); }
+  try { await r2.cancel(); } catch (e) { log.put('released cancel ' + String(e)); }
+  r2.releaseLock();
+  const plain = new ReadableStream<number>();
+  try { plain.getReader({ mode: 'byob' }); } catch (e) { log.put('not bytes ' + String(e)); }
+  const locked = new ReadableStream({ type: 'bytes' });
+  locked.getReader();
+  try { locked.getReader({ mode: 'byob' }); } catch (e) { log.put('locked ' + String(e)); }
+  try { new ReadableStream({ type: 'bytes', autoAllocateChunkSize: 0 }); } catch (e) { log.put('zero size ' + String(e)); }
+  return log.text();
+}
+
+// WPT: cancel with pending read(view); close() with pending read(view); closed stream reads.
+export async function cancelAndClose(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({
+    type: 'bytes',
+    start(c: ReadableByteStreamController) { saved = c; },
+    cancel(reason: unknown) { log.put('cancel ' + String(reason) + ' ' + String(saved!.byobRequest === null)); },
+  });
+  ticker(log, 8);
+  const reader = stream.getReader({ mode: 'byob' });
+  const pending = reader.read(new Uint8Array(4));
+  pending.then(r => log.put('pending ' + String(r.done) + ' ' + show(r.value)));
+  await null;
+  const cancelled = reader.cancel('stop');
+  cancelled.then(() => log.put('cancelled'));
+  await cancelled;
+  const after = await reader.read(new Uint8Array(3));
+  log.put('after ' + String(after.done) + ' ' + show(after.value));
+  let held: ReadableByteStreamController | undefined;
+  const closing = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { held = c; } });
+  const r2 = closing.getReader({ mode: 'byob' });
+  const first = r2.read(new Uint8Array(4));
+  const second = r2.read(new Uint8Array(6));
+  await null;
+  held!.close();
+  held!.byobRequest!.respond(0);
+  const f = await first;
+  log.put('first ' + String(f.done) + ' ' + show(f.value));
+  const s = await second;
+  log.put('second ' + String(s.done) + ' ' + show(s.value));
+  try { held!.close(); } catch (e) { log.put('close twice ' + String(e)); }
+  try { held!.enqueue(new Uint8Array(1)); } catch (e) { log.put('enqueue closed ' + String(e)); }
+  return log.text();
+}
+
+// DataView reads; enqueue() into a pending read(view) of a DataView.
+export async function dataViews(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; c.enqueue(new Uint8Array([1, 2, 3])); } });
+  ticker(log, 6);
+  const reader = stream.getReader({ mode: 'byob' });
+  const a = await reader.read(new DataView(new ArrayBuffer(8), 2, 4));
+  const view = a.value!;
+  log.put('a ' + String(view.byteOffset) + ' ' + String(view.byteLength) + ' ' + String(view.getUint16(0)) + ' ' + String(view.getUint8(2)));
+  const pending = reader.read(new DataView(new ArrayBuffer(2)));
+  saved!.enqueue(new Uint8Array([4, 5, 6]));
+  const b = await pending;
+  log.put('b ' + String(b.value!.byteLength) + ' ' + String(b.value!.getInt16(0, true)));
+  saved!.close();
+  const c = await reader.read(new DataView(new ArrayBuffer(4)));
+  log.put('c ' + String(c.done) + ' ' + String(c.value!.byteLength));
+  const d = await reader.read(new DataView(new ArrayBuffer(4)));
+  log.put('d ' + String(d.done) + ' ' + String(d.value!.byteLength));
+  return log.text();
+}
+
+// WPT: releaseLock() with pending read(view), read(view) on a second reader, respond().
+export async function releaseWithPending(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; } });
+  ticker(log, 8);
+  const reader1 = stream.getReader({ mode: 'byob' });
+  const p1 = reader1.read(new Uint8Array(16));
+  p1.then(() => log.put('p1 ok'), (e: unknown) => log.put('p1 ' + String(e)));
+  await null;
+  const request = saved!.byobRequest!;
+  reader1.releaseLock();
+  const reader2 = stream.getReader({ mode: 'byob' });
+  const p2 = reader2.read(new Uint8Array(4));
+  const view = request.view as Uint8Array;
+  view.set([1, 2, 3]);
+  request.respond(3);
+  log.put('request ' + String(saved!.byobRequest === null));
+  const r = await p2;
+  log.put('p2 ' + show(r.value));
+  return log.text();
+}
+
+class Chunks { chunk = new Uint8Array([1, 2, 3]); }
+// In a program with the BYOB part, enqueue transfers the chunk's buffer, as Node.js does.
+export async function enqueueTransfers(): Promise<string> {
+  const log = new Log();
+  const held = new Chunks();
+  const stream = new ReadableStream({
+    type: 'bytes',
+    start(c: ReadableByteStreamController) {
+      c.enqueue(held.chunk);
+      log.put('after ' + String(held.chunk.byteLength) + ' ' + String(held.chunk.buffer.detached));
+      try { c.enqueue(held.chunk); } catch (e) { log.put('again ' + String(e)); }
+      const whole = new Uint8Array(8);
+      c.enqueue(whole.subarray(2, 4));
+      log.put('whole ' + String(whole.byteLength));
+    },
+  });
+  const reader = stream.getReader({ mode: 'byob' });
+  const r = await reader.read(new Uint8Array(8));
+  log.put('read ' + (r.value === undefined ? 'none' : r.value.join(' ') + '/' + String(r.value.buffer.byteLength)));
+  return log.text();
+}
+
+// WPT: enqueue() discards the auto-allocated BYOB request; read() twice then enqueue() twice.
+export async function enqueueDiscardsAuto(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({
+    type: 'bytes',
+    autoAllocateChunkSize: 8,
+    start(c: ReadableByteStreamController) { saved = c; },
+    pull(c: ReadableByteStreamController) { log.put('pull ' + String(c.byobRequest !== null)); },
+  });
+  ticker(log, 8);
+  const reader = stream.getReader();
+  const a = reader.read();
+  const b = reader.read();
+  await null; await null;
+  const request = saved!.byobRequest!;
+  saved!.enqueue(new Uint8Array([1, 2]));
+  log.put('request ' + String(request.view === null) + ' ' + String(saved!.byobRequest === null));
+  try { request.respond(1); } catch (e) { log.put('respond ' + String(e)); }
+  saved!.enqueue(new Uint8Array([3]));
+  log.put('a ' + show((await a).value));
+  log.put('b ' + show((await b).value));
   return log.text();
 }
 `);

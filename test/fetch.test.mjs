@@ -626,6 +626,93 @@ export async function made(): Promise<string> {
 `));
 });
 
+// Node.js tees response.body as any byte stream (readableByteStreamTee): each branch gets its own
+// copy of the chunks, and the body is cancelled once both branches are. Only totals are compared:
+// chunk boundaries follow the network.
+test('response.body.tee() gives both branches the body as Node.js does', async t => {
+  const base = await fixture(t);
+  await matchesNode(t, program(base, `
+async function totals(stream: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<string> {
+  const reader = stream.getReader();
+  let total = 0;
+  let sum = 0;
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    total += result.value.byteLength;
+    for (const byte of result.value) sum += byte;
+  }
+  return String(total) + '/' + String(sum);
+}
+async function byobTotals(stream: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<string> {
+  const reader = stream.getReader({ mode: 'byob' });
+  let total = 0;
+  let sum = 0;
+  let buffer = new ArrayBuffer(4096);
+  for (;;) {
+    const result = await reader.read(new Uint8Array(buffer));
+    if (result.done) break;
+    const view = result.value;
+    total += view.byteLength;
+    for (let i = 0; i < view.length; i++) sum += view[i]!;
+    buffer = view.buffer;
+  }
+  return String(total) + '/' + String(sum);
+}
+export async function teeBoth(): Promise<string> {
+  const out: string[] = [];
+  const response = await fetch(BASE + '/large');
+  const body = response.body!;
+  const [a, b] = body.tee();
+  out.push(String(body.locked), String(response.bodyUsed), String(a.locked));
+  const both = await Promise.all([totals(a), totals(b)]);
+  out.push(both[0]!, both[1]!, String(response.bodyUsed));
+  try { await response.text(); } catch (e) { out.push(String(e)); }
+  return out.join(' | ');
+}
+export async function teeByobBranch(): Promise<string> {
+  const response = await fetch(BASE + '/large');
+  const [a, b] = response.body!.tee();
+  const both = await Promise.all([byobTotals(a), totals(b)]);
+  return both.join(' ');
+}
+export async function teeSmall(): Promise<string> {
+  const response = await fetch(BASE + '/bytes');
+  const [a, b] = response.body!.tee();
+  const ra = a.getReader();
+  const x = await ra.read();
+  let shown = 'done';
+  if (!x.done) {
+    shown = x.value.join(',');
+    x.value[0] = 9;
+  }
+  const rb = b.getReader();
+  const y = await rb.read();
+  if (!y.done) shown += ' ' + y.value.join(',');
+  return shown + ' ' + String((await ra.read()).done) + ' ' + String((await rb.read()).done);
+}
+export async function teeCancel(): Promise<string> {
+  const out: string[] = [];
+  const response = await fetch(BASE + '/large');
+  const [a, b] = response.body!.tee();
+  const cancelled = a.cancel('first');
+  out.push(await totals(b));
+  await cancelled;
+  out.push('one cancelled', String(response.bodyUsed));
+  const again = await fetch(BASE + '/large');
+  const [c, d] = again.body!.tee();
+  await Promise.all([c.cancel('x'), d.cancel('y')]);
+  out.push('both cancelled', String(again.bodyUsed));
+  return out.join(' | ');
+}
+export async function teeBeside(): Promise<string> {
+  const made = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { c.enqueue(new Uint8Array([5, 6])); c.close(); } });
+  const [m1, m2] = made.tee();
+  return (await totals(m1)) + ' ' + (await totals(m2));
+}
+`));
+});
+
 test('response.body read in a module apart from the streams it is piped into', async t => {
   const base = await fixture(t);
   await matchesNode(t, program(base, `import { lengths } from './lengths';

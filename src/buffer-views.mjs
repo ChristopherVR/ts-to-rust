@@ -203,7 +203,9 @@ export function createBufferViews(ctx) {
         && !['load', 'isLockFree', 'notify'].includes(callee.name.text)) return true;
     const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
     const declarations = symbol?.declarations ?? [];
-    return !declarations.length || declarations.some(decl => !ctx.isDefaultLibrary(decl.getSourceFile()));
+    // Host functions that the compiler's runtimes declare (`__tsrInflaterWrite`) run no program code.
+    const hostFunction = decl => ts.isFunctionDeclaration(decl) && !decl.body && /^__tsr/u.test(decl.name?.text ?? '');
+    return !declarations.length || declarations.some(decl => !ctx.isDefaultLibrary(decl.getSourceFile()) && !hostFunction(decl));
   }
 
   // Whether running `root` may write the elements of a view or the bytes of a buffer: a write

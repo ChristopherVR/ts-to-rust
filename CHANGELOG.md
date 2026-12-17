@@ -81,6 +81,12 @@ release workflow uses it as the GitHub release notes.
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`
   follow its locked and disturbed state, as in Node.js. Its `tee()` still fails at conversion.
+- Byte streams support BYOB readers (`getReader({ mode: 'byob' })`, reading into a `Uint8Array` or
+  a `DataView`, with `min`), BYOB requests (`controller.byobRequest`, `respond`,
+  `respondWithNewView`), `autoAllocateChunkSize` and `tee()`, `response.body.tee()` included. The
+  streams runtime ports Node.js's byte controller statement for statement, over shared
+  `ArrayBuffer`s, so reads transfer buffers and fail with Node.js's errors. BYOB reads into other
+  typed arrays fail at conversion.
 - More programs now match Node.js. Web Crypto takes Node.js's experimental SHA3-256, SHA3-384 and
   SHA3-512 as the hash of HMAC, PBKDF2, HKDF, ECDSA and RSA keys, literal or computed at run time,
   with its `ExperimentalWarning`, its explicit HMAC `length` and no JWK `alg`. A

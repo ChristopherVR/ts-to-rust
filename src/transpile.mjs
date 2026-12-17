@@ -25,6 +25,7 @@ import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
 import { createBufferViews, viewKindOf } from './buffer-views.mjs';
+import { streamViewKinds } from './streams.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { IntlUnsupported, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec } from './intl.mjs';
 
@@ -514,8 +515,9 @@ export function analyzeSource(source, program, project, options = {}) {
   // (`(e as Error).message`) was lowered before the first such throw.
   let primitiveReasons = false;
   // Typed array kinds (`typed<f32>`, `typed<view>` for DataView) whose values are views of
-  // shared ArrayBuffers (src/buffer-views.mjs), asked for by earlier lowerings.
-  const viewKinds = new Set();
+  // shared ArrayBuffers (src/buffer-views.mjs), asked for by earlier lowerings. The streams
+  // runtime's BYOB part transfers buffers, so a program with it asks for views from the start.
+  const viewKinds = new Set(streamViewKinds(program));
   for (;;) {
     try {
       return analyzeSharing(source, program, project, options, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews,

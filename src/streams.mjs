@@ -15,9 +15,15 @@
 //
 // A byte stream (`type: 'bytes'`) read by default readers runs the default controller's steps,
 // which is what Node.js's byte controller does without BYOB readers or autoAllocateChunkSize.
+// A program with BYOB readers (`getReader({ mode: 'byob' })`), BYOB requests
+// (`controller.byobRequest`), `autoAllocateChunkSize` or tees of streams of Uint8Arrays gets the
+// runtime's port of Node.js's ReadableByteStreamController as well (its BYOB part), and every
+// byte stream of it runs that controller. The port transfers buffers, so such a program views
+// shared ArrayBuffers (docs/language/bytes.md#shared-arraybuffers), and its byte streams take
+// any Uint8Array chunk.
 //
-// Fails at conversion: BYOB readers and requests, autoAllocateChunkSize, byte stream chunks
-// other than new Uint8Arrays, sources of the standard library's types (`UnderlyingDefaultSource`,
+// Fails at conversion: BYOB reads into typed arrays other than Uint8Array and DataView, byte
+// stream chunks other than new Uint8Arrays (without the BYOB part), sources of the standard library's types (`UnderlyingDefaultSource`,
 // which do not say which callbacks return promises), callbacks of object literals that use
 // `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
 // Maps, sync generators, streams and objects of a class with an iterator method, transferring streams, `DecompressionStream('brotli')`, a Brotli `CompressionStream`
@@ -39,6 +45,12 @@ const FULL_RUNTIME = readFileSync(new URL('./streams-runtime.ts', import.meta.ur
 const FETCH_MARK = FULL_RUNTIME.indexOf('\n// @fetch-bodies');
 const RUNTIME = FULL_RUNTIME.slice(0, FETCH_MARK + 1);
 const FETCH_RUNTIME = FULL_RUNTIME.slice(FETCH_MARK + 1);
+// The runtime without its BYOB part (the lines marked `// @byob` and the blocks between
+// `// @byob-begin` and `// @byob-end`), for programs that do not use it.
+const withoutByob = text => text.replace(/^[ \t]*\/\/ @byob-begin\n[\s\S]*?^[ \t]*\/\/ @byob-end\n/gmu, '')
+  .replace(/^[^\n]*\/\/ @byob\n/gmu, '');
+// The runtime with it, without the marks.
+const withByob = text => text.replace(/^[ \t]*\/\/ @byob-(?:begin|end)\n/gmu, '').replace(/ \/\/ @byob$/gmu, '');
 // The members of Response the rewrite sends through the fetch body runtime, and its function
 // for each (a method is called on the response the function gives back).
 const BODY_MEMBERS = new Map([
@@ -53,6 +65,8 @@ const NAMES = new Map([
   ['ReadableStreamDefaultReader', '__TsrReadableStreamDefaultReader'],
   ['ReadableStreamDefaultController', '__TsrReadableStreamDefaultController'],
   ['ReadableByteStreamController', '__TsrReadableByteStreamController'],
+  ['ReadableStreamBYOBReader', '__TsrReadableStreamBYOBReader'],
+  ['ReadableStreamBYOBRequest', '__TsrReadableStreamBYOBRequest'],
   ['ReadableStreamReadResult', '__TsrReadResult'],
   ['WritableStream', '__TsrWritableStream'],
   ['WritableStreamDefaultWriter', '__TsrWritableStreamDefaultWriter'],
@@ -67,8 +81,6 @@ const NAMES = new Map([
 ]);
 // Stream types the runtime does not have.
 const UNSUPPORTED = new Map([
-  ['ReadableStreamBYOBReader', 'BYOB readers and requests are unsupported: they read into the reader\'s own buffer, whose views would need shared ArrayBuffers (see docs/language/host-apis.md#streams)'],
-  ['ReadableStreamBYOBRequest', 'BYOB readers and requests are unsupported: they read into the reader\'s own buffer, whose views would need shared ArrayBuffers (see docs/language/host-apis.md#streams)'],
   ['UnderlyingSource', 'the standard library\'s UnderlyingSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call'],
   ['UnderlyingDefaultSource', 'the standard library\'s UnderlyingDefaultSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call'],
   ['UnderlyingByteSource', 'the standard library\'s UnderlyingByteSource type does not say which callbacks return promises; write the byte source in the ReadableStream constructor call'],
@@ -80,7 +92,9 @@ const MEMBERS = {
   ReadableStream: ['locked', 'cancel', 'getReader', 'pipeThrough', 'pipeTo', 'tee', 'values'],
   ReadableStreamDefaultReader: ['read', 'releaseLock', 'closed', 'cancel'],
   ReadableStreamDefaultController: ['desiredSize', 'close', 'enqueue', 'error'],
-  ReadableByteStreamController: ['desiredSize', 'close', 'enqueue', 'error'],
+  ReadableByteStreamController: ['byobRequest', 'desiredSize', 'close', 'enqueue', 'error'],
+  ReadableStreamBYOBReader: ['read', 'releaseLock', 'closed', 'cancel'],
+  ReadableStreamBYOBRequest: ['view', 'respond', 'respondWithNewView'],
   WritableStream: ['locked', 'abort', 'close', 'getWriter'],
   WritableStreamDefaultWriter: ['closed', 'desiredSize', 'ready', 'abort', 'close', 'releaseLock', 'write'],
   WritableStreamDefaultController: ['error', 'signal'],
@@ -100,8 +114,17 @@ const ARITY = { start: 1, pull: 1, cancel: 1, write: 2, close: 0, abort: 1, tran
 const KINDS = { ReadableStream: 'underlying source', WritableStream: 'underlying sink', TransformStream: 'transformer' };
 const DECOMPRESSION_FORMATS = new Map([['deflate', 0], ['deflate-raw', 1], ['gzip', 2]]);
 
+// The view kinds (src/buffer-views.mjs) a program needs from the start: one with the runtime's
+// BYOB part transfers buffers between views, as Node.js's byte controller does.
+export function streamViewKinds(program) {
+  return program.getSourceFiles().some(file => !file.isDeclarationFile && file.text.includes('\nclass __TsrPullIntoDescriptor '))
+    ? ['typed<u8>', 'typed<view>'] : [];
+}
+
+// Whether a file may use streams: name one, or tee or BYOB-read `response.body` (which the
+// runtime does, not the host layer).
 export function hasStreams(text) {
-  return /\b(?:ReadableStream|WritableStream|TransformStream|DecompressionStream|CompressionStream)\b/u.test(text);
+  return /\b(?:ReadableStream|WritableStream|TransformStream|DecompressionStream|CompressionStream)\b|\.tee\s*\(|\bmode\s*:\s*['"]byob['"]/u.test(text);
 }
 
 // Whether `symbol` is the standard library's (or Node.js's declarations of the same globals).
@@ -215,6 +238,11 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
           || (ts.isPropertyAccessExpression(node) && libraryName(node.expression) === 'ReadableStream' && node.name.text === 'from')) {
         constructs = true;
       }
+      // The host layer neither tees `response.body` nor reads it with a BYOB reader: the runtime does.
+      if (ts.isPropertyAccessExpression(node) && interfaceOf(checker.getTypeAtLocation(node.expression)) === 'ReadableStream'
+          && (node.name.text === 'tee' || (node.name.text === 'getReader' && ts.isCallExpression(node.parent) && node.parent.arguments.length))) {
+        constructs = true;
+      }
       if (ts.isPropertyAccessExpression(node) && node.name.text === 'body') {
         const owner = checker.getTypeAtLocation(node.expression)?.getNonNullableType().symbol;
         if (owner && owner.name === 'Request' && libraryOnly(program, owner)) requestBody ??= node;
@@ -225,11 +253,35 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   }
   if (!constructs) return false;
   if (requestBody) fail(requestBody, 'a program that constructs streams cannot also read a request body as a stream');
+  // `response.body` is a byte stream too.
+  const byteStreams = Boolean(bodies) || [...files].some(file => /\btype\s*:\s*['"]bytes['"]/u.test(file.text));
+  // Whether the program uses the runtime's BYOB part: BYOB readers or requests,
+  // autoAllocateChunkSize, or a tee of a stream of Uint8Arrays beside byte streams.
+  let byob = false;
+  for (const file of files) {
+    if (byob || file.isDeclarationFile) continue;
+    (function visit(node) {
+      if (byob) return;
+      if (ts.isIdentifier(node) && ['ReadableStreamBYOBReader', 'ReadableStreamBYOBRequest'].includes(libraryName(node))) byob = true;
+      if (ts.isPropertyAccessExpression(node)) {
+        const owner = interfaceOf(checker.getTypeAtLocation(node.expression));
+        const member = node.name.text;
+        if (owner === 'ReadableByteStreamController' && member === 'byobRequest') byob = true;
+        if (owner === 'ReadableStream' && member === 'getReader' && ts.isCallExpression(node.parent) && node.parent.arguments.length) byob = true;
+        if (owner === 'ReadableStream' && member === 'tee' && byteStreams) {
+          const [chunk] = checker.getTypeArguments(checker.getTypeAtLocation(node.expression).getNonNullableType());
+          if (chunk?.symbol?.name === 'Uint8Array' && libraryOnly(program, chunk.symbol)) byob = true;
+        }
+      }
+      if (ts.isNewExpression(node) && libraryName(node.expression) === 'ReadableStream' && node.arguments?.[0]
+          && ts.isObjectLiteralExpression(node.arguments[0])
+          && node.arguments[0].properties.some(prop => prop.name?.getText() === 'autoAllocateChunkSize')) byob = true;
+      ts.forEachChild(node, visit);
+    })(file);
+  }
   // The chunk type of byte streams, as the library gives it (`Uint8Array<ArrayBuffer>` in
   // TypeScript 5.7's), for the runtime's ReadableByteStreamController.
   let byteChunk = 'Uint8Array';
-  // `response.body` is a byte stream too.
-  const byteStreams = Boolean(bodies) || [...files].some(file => /\btype\s*:\s*['"]bytes['"]/u.test(file.text));
   // A module that only reads members of streams made elsewhere (`stream.pipeThrough(...)`) is
   // rewritten too.
   for (const file of files) {
@@ -289,13 +341,18 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     const [, second] = users;
     fail(second, 'streams used in modules that import one another in a cycle are unsupported; keep the code that uses streams out of the cycle');
   }
-  const fullRuntime = bodies ? RUNTIME + FETCH_RUNTIME : RUNTIME;
+  const fullRuntime = (byob ? withByob : withoutByob)(bodies ? RUNTIME + FETCH_RUNTIME : RUNTIME);
   const runtimeNames = new Set([...fullRuntime.matchAll(/^(?:class|interface|type|function) (__[Tt]sr\w+)/gmu)].map(match => match[1]));
   const exported = new Set();
   let brotliStreams = false;
   for (const file of users) lowerFile(file);
   let runtime = fullRuntime.replace('__TsrReadableStreamDefaultController<Uint8Array>;', `__TsrReadableStreamDefaultController<${byteChunk}>;`);
-  if (bodies) runtime = runtime.replace('type __TsrBodyChunk = Uint8Array<ArrayBuffer>;', `type __TsrBodyChunk = ${bodyChunk};`);
+  if (bodies) runtime = runtime.replace('type __TsrBodyChunk = Uint8Array<ArrayBuffer>;\n', '').replaceAll('__TsrBodyChunk', bodyChunk);
+  // A BYOB read that is done gives the empty view (the library's ReadableStreamReadDoneResult).
+  if (byob) {
+    runtime = runtime.replace('type __TsrReadResult<T> = { value: T; done: false } | { value: undefined; done: true };',
+      'type __TsrReadResult<T> = { value: T; done: false } | { value: T | undefined; done: true };');
+  }
   // Without a Brotli CompressionStream, its encoder (which is large) is left out.
   if (!brotliStreams) {
     runtime = runtime.replace(/brotli \? __tsrBrotliEncoder\w+\([^()]*\) : /gu, '')
@@ -304,6 +361,8 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
   const homeList = edits.get(home);
   homeList.push({ start: afterImports(home), end: afterImports(home), text: runtime + '\n', order: -1 });
+  // The BYOB part transfers buffers (ES2024's ArrayBuffer.prototype.transfer).
+  if (byob) homeList.push({ start: 0, end: 0, text: '/// <reference lib="es2024.arraybuffer" />\n', order: -2 });
   return true;
 
   function lowerFile(file) {
@@ -431,7 +490,9 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
         continue;
       }
       if (name === 'autoAllocateChunkSize' && kind === 'ReadableStream') {
-        fail(prop, 'autoAllocateChunkSize is unsupported: each read would fill a buffer the source writes through controller.byobRequest, whose views would need shared ArrayBuffers');
+        // The runtime's BYOB part takes it as it is (the prescan saw it).
+        if (!ts.isPropertyAssignment(prop)) fail(prop, 'autoAllocateChunkSize must be a property assignment');
+        continue;
       }
       if (!name || !names.includes(name) || ts.isSpreadAssignment(prop) || ts.isGetAccessor(prop) || ts.isSetAccessor(prop)) {
         fail(prop, `${kind} ${KINDS[kind]} members other than ${names.join(', ')} are unsupported`);
@@ -690,7 +751,8 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
     return false;
   };
   const enqueuedChunk = node => {
-    if (freshBytes(node)) return;
+    // The BYOB part transfers the chunk's buffer as Node.js does.
+    if (byob || freshBytes(node)) return;
     const message = 'a byte stream\'s enqueue transfers the chunk\'s buffer (Node.js detaches it, and the reader sees the whole buffer); enqueue a new Uint8Array (new Uint8Array(...), slice(), Uint8Array.from(...), TextEncoder\'s encode(...)) or a const local holding one that is used nowhere else';
     const target = ts.skipOuterExpressions(node);
     if (!ts.isIdentifier(target)) fail(node, message);
@@ -824,6 +886,12 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
           }
         }
         callbacks(name, args[0], false, types);
+        if (byob) {
+          // Node.js's byte controller: the chunks as bytes and back.
+          const props = args[0].properties;
+          const at = props.length ? props[props.length - 1].end : args[0].getStart(file) + 1;
+          insert(at, `${props.length ? ',' : ''} fromBytes: (view: Uint8Array<ArrayBuffer>): ${types[0]} => view, toBytes: (chunk: ${types[0]}): Uint8Array => chunk`);
+        }
         const size = `size: (chunk: ${types[0]}) => chunk.byteLength`;
         const [, given] = args;
         if (!given) insert(args[0].end, `, { ${size} }`);
@@ -938,15 +1006,36 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
       const owner = interfaceOf(checker.getTypeAtLocation(node.expression));
       if (owner) {
         const member = node.name.text;
-        if (owner === 'ReadableByteStreamController' && member === 'byobRequest') fail(node.name, UNSUPPORTED.get('ReadableStreamBYOBRequest'));
         if (!MEMBERS[owner].includes(member)) fail(node.name, `${owner}.${member} is unsupported`);
         const call = node.parent;
         if (ts.isCallExpression(call) && call.expression === node) {
           if (owner === 'ReadableStream' && member === 'getReader' && call.arguments.length) {
-            fail(call, `getReader({ mode: 'byob' }): ${UNSUPPORTED.get('ReadableStreamBYOBReader')}`);
+            // getReader({ mode: 'byob' }) (the prescan saw it).
+            const [options] = call.arguments;
+            const [mode] = ts.isObjectLiteralExpression(options) ? options.properties : [];
+            if (call.arguments.length !== 1 || !ts.isObjectLiteralExpression(options) || options.properties.length !== 1
+                || !ts.isPropertyAssignment(mode) || mode.name.getText(file) !== 'mode'
+                || !ts.isStringLiteralLike(mode.initializer) || mode.initializer.text !== 'byob') {
+              fail(call, "getReader takes no options or the object literal { mode: 'byob' }");
+            }
+            list.push({ start: node.name.getStart(file), end: call.end, text: '_getBYOBReader()' });
+            visit(node.expression);
+            return;
+          }
+          if ((owner === 'ReadableStreamBYOBReader' && member === 'read') || (owner === 'ReadableStreamBYOBRequest' && member === 'respondWithNewView')) {
+            // The view's kind: a Uint8Array, or a DataView (the runtime's other method).
+            const [view] = call.arguments;
+            const viewType = view && checker.getTypeAtLocation(view);
+            const kind = viewType?.symbol && libraryOnly(program, viewType.symbol) ? viewType.symbol.name : undefined;
+            if (kind === 'DataView' && member === 'read') replace(node.name, '_readDataView');
+            else if (kind === 'DataView') {
+              fail(view, 'respondWithNewView takes a Uint8Array (a DataView, which Node.js\'s errors show with its buffer, is unsupported)');
+            } else if (kind !== 'Uint8Array') {
+              fail(view ?? call, `${member} takes a Uint8Array${member === 'read' ? ' or a DataView' : ''}: views of other kinds (${kind ?? checker.typeToString(viewType)}) are unsupported in byte streams`);
+            }
           }
           if (owner === 'ReadableByteStreamController' && member === 'enqueue' && call.arguments[0]) enqueuedChunk(call.arguments[0]);
-          if (owner === 'ReadableStream' && member === 'tee' && byteStreams) {
+          if (owner === 'ReadableStream' && member === 'tee' && byteStreams && !byob) {
             const [chunk] = checker.getTypeArguments(checker.getTypeAtLocation(node.expression).getNonNullableType());
             if (chunk && isUint8Array(chunk)) {
               fail(call, 'tee of a stream of Uint8Array in a program with byte streams is unsupported (Node.js tees a byte stream with its own algorithm, which clones chunks and reads with BYOB readers)');
