@@ -3,6 +3,16 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.101
+
+- Inline the streams runtime in the front-end bundle, narrow reads of defined type arguments (6ff6768)
+- Regenerate the examples and the front-end bundle (2e31246)
+- Merge branch 'worktree-agent-a14f7ae6ac496edb8' into integrate-unsupported (68c7910)
+- Support WHATWG streams the program constructs and DecompressionStream (ef92ece)
+- Support Brotli and callback decompression in node:zlib, and performance marks and measures (d93e26b)
+
+Built from main commit 6ff6768569cc6962fe920793b38b170dd2722f93.
+
 ## Unreleased
 
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
