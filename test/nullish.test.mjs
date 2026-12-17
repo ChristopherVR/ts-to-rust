@@ -207,3 +207,52 @@ export function main(): string {
 }
 `);
 });
+
+// A `T | null | undefined` result read through an optional chain (`e?.get(k)`), coalesced
+// although it is a call (evaluated once), a class value cast through `unknown` back to its own
+// type, and a `try` assigning a local read after it.
+test('optional chains to nullable results, coalesced calls, casts back to the same class and try assignments match JavaScript', async t => {
+  await matches(t, `
+class Element {
+  reads = 0;
+  constructor(private readonly values: Record<string, string | null>) {}
+  get(key: string): string | null | undefined {
+    this.reads++;
+    return key in this.values ? this.values[key] : undefined;
+  }
+}
+function attr(element: Element | null | undefined, key: string, prefix: string): string | undefined {
+  return element?.get(key) ?? element?.get(prefix + ':' + key) ?? undefined;
+}
+function raw(element: Element | undefined, key: string): string {
+  const value = element?.get(key);
+  return value === null ? 'null' : value === undefined ? 'undefined' : value;
+}
+function parse(text: string): Element {
+  let parsed: Element;
+  try {
+    if (text === 'bad') throw new Error('unreadable');
+    parsed = new Element({ text }) as unknown as Element;
+  } catch (error) {
+    throw new Error('Invalid: ' + (error instanceof Error ? error.message : String(error)), { cause: error });
+  }
+  return parsed;
+}
+export function main(): string {
+  try {
+    return facts();
+  } catch (error) {
+    return error instanceof Error ? 'failed: ' + error.message : 'failed';
+  }
+}
+function facts(): string {
+  const element = new Element({ a: 'A', n: null, 'r:id': 'rId1' });
+  const out = [attr(element, 'a', 'r'), attr(element, 'n', 'r'), attr(element, 'id', 'r'), attr(element, 'x', 'r'),
+    attr(undefined, 'a', 'r'), attr(null, 'a', 'r')].map(String);
+  out.push(raw(element, 'a'), raw(element, 'n'), raw(element, 'x'), raw(undefined, 'a'), String(element.reads));
+  out.push(String(parse('ok').get('text')));
+  try { parse('bad'); } catch (error) { out.push(error instanceof Error ? error.message : '?'); }
+  return out.join(' ');
+}
+`);
+});

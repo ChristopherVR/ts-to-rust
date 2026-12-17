@@ -23,6 +23,17 @@ release workflow uses it as the GitHub release notes.
   field keeps, and that no package or program call reaches (xmldom's
   `ElementAttributes.getLocalName` in a program with its own `getLocalName`), is left out
   instead of failing with "cannot infer the type of parameter i: no evidence".
+- With `--compile-package @xmldom/xmldom`, lib.dom's node types (`Element`, `Document`, `Node`,
+  `ParentNode`, `ChildNode`, `NodeListOf`, `Attr`, ...) in the program name the compiled xmldom
+  classes, so code typing xmldom's trees with the DOM's interfaces (parse with `DOMParser`
+  options, read elements, attributes and text, build nodes, serialize) converts and matches
+  Node.js. A read or call through a member lib.dom declares present that xmldom may leave
+  `null` is asserted (JavaScript throws there); other differences, other values cast to these
+  types and DOM types without xmldom compiled fail at conversion. An optional chain to a
+  `T | null | undefined` result keeps `null` apart from the chain's `undefined`, `x ?? y` of
+  such a call evaluates it once, a class value cast through `unknown` back to its own type is
+  the value itself, and a function whose `try` assigns a local read after it builds
+  clippy-clean.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

@@ -6572,6 +6572,156 @@ test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => 
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);
 });
 
+// A program typing xmldom's trees with lib.dom's interfaces (`Element`, `Document`, `Node`,
+// `ParentNode`, `ChildNode`, `NodeListOf`, `Attr`), as code written for browsers and Node alike
+// does: the types name the compiled xmldom classes.
+const LIB_DOM_PROGRAM = `
+import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+
+type XmlDocument = Document;
+type XmlElement = Element;
+type XmlNode = Node;
+type XmldomNode = Parameters<InstanceType<typeof XMLSerializer>['serializeToString']>[0];
+
+const crlfDeclarations = new WeakSet<XmlNode>();
+
+const normalizeXmlLineEndings = (text: string): string => text.replace(/\\r\\n?/g, '\\n');
+
+function parseXml(xml: string, label = 'OOXML', warningsAsErrors = false, onWarning?: (message: string) => void): XmlDocument {
+  let parseError = '';
+  let parsed: XmlDocument;
+  try {
+    parsed = new DOMParser({
+      locator: false,
+      normalizeLineEndings: normalizeXmlLineEndings,
+      onError: (level, message) => {
+        if (level === 'warning') onWarning?.(message);
+        if (level !== 'warning' || warningsAsErrors) parseError = message;
+      },
+    }).parseFromString(xml, 'application/xml') as unknown as XmlDocument;
+  } catch (error) {
+    throw new Error(\`Invalid \${label} XML: \${error instanceof Error ? error.message : String(error)}\`, { cause: error });
+  }
+  if (parseError || !parsed.documentElement) throw new Error(\`Invalid \${label} XML: \${parseError || 'missing root element'}\`);
+  if (/^<\\?xml[^>]*\\?>\\r\\n/.test(xml)) crlfDeclarations.add(parsed);
+  return parsed;
+}
+
+function buildXml(node: XmlNode): string {
+  const xml = new XMLSerializer().serializeToString(node as unknown as XmldomNode);
+  return crlfDeclarations.has(node) ? xml.replace(/^(<\\?xml[^>]*\\?>)\\n/, '$1\\r\\n') : xml;
+}
+
+const isElement = (node: Node): node is XmlElement => node.nodeType === 1;
+function elements(parent: ParentNode): XmlElement[] {
+  const result: XmlElement[] = [];
+  const nodes = parent.childNodes;
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index];
+    if (node && isElement(node)) result.push(node);
+  }
+  return result;
+}
+const size = (nodes: NodeListOf<ChildNode> | null): number => nodes ? nodes.length : -1;
+const textContent = (element: XmlElement): string => element.textContent ?? '';
+function named(element: XmlElement | null | undefined, local: string, ns: string, lenient = true): boolean {
+  if (!element || element.localName !== local) return false;
+  return element.namespaceURI === ns || (lenient && !element.namespaceURI);
+}
+function first(parent: ParentNode | null | undefined, local: string, ns: string): XmlElement | undefined {
+  if (!parent) return undefined;
+  const nodes = parent.childNodes;
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index];
+    if (node && isElement(node) && named(node, local, ns)) return node;
+  }
+  return undefined;
+}
+function attr(element: XmlElement | null | undefined, local: string, ns: string, prefix: string): string | undefined {
+  return element?.getAttributeNS(ns, local) ?? element?.getAttribute(\`\${prefix}:\${local}\`) ?? undefined;
+}
+function forEachDescendantNS(root: ParentNode, matches: (element: XmlElement) => boolean, visit: (element: XmlElement) => void): void {
+  let node: Node | null = root.firstChild;
+  while (node) {
+    if (node.nodeType === 1 && matches(node as XmlElement)) visit(node as XmlElement);
+    if (node.firstChild) node = node.firstChild;
+    else {
+      while (node && node !== (root as Node) && !node.nextSibling) node = node.parentNode;
+      node = node && node !== (root as Node) ? node.nextSibling : null;
+    }
+  }
+}
+
+const PART = '<?xml version="1.0" encoding="UTF-8"?>\\r\\n<w:document xmlns:w="urn:w" xmlns:r="urn:r">'
+  + '<w:body><w:p r:id="rId1" w:val="a &amp; b">Hello <w:r>wide</w:r> world</w:p><w:p/><x>plain</x></w:body></w:document>';
+
+export function main(): string {
+  const doc = parseXml(PART);
+  const root = doc.documentElement;
+  const body = first(root, 'body', 'urn:w');
+  const out: string[] = [String(root.tagName), String(body?.nodeName), String(size(body?.childNodes ?? null))];
+  for (const el of elements(body!)) {
+    out.push([el.localName, String(el.prefix), String(named(el, 'p', 'urn:w')), String(attr(el, 'id', 'urn:r', 'r')),
+      String(el.getAttribute('w:val')), textContent(el), String(el.attributes.length)].join(':'));
+  }
+  forEachDescendantNS(doc, element => element.localName === 'r', element => out.push('found ' + element.tagName));
+  const added = doc.createElementNS('urn:w', 'w:tab');
+  added.setAttribute('w:pos', '720');
+  body!.appendChild(added);
+  out.push(JSON.stringify(buildXml(doc)));
+  out.push(JSON.stringify(buildXml(added)));
+  return out.join('\\n');
+}
+
+export function malformed(): string {
+  const out: string[] = [];
+  for (const text of ['<a>x\\r\\ny</a>', '<a></b>', '<a x="1" x="2"/>', '', '<a>&nbsp;</a>', '<a x=1/>', '<?xml version="1.0"?><a/><b/>']) {
+    let warnings = '';
+    try {
+      const xml = buildXml(parseXml(text, 'DOCX', false, message => { warnings += 'warning: ' + message; }));
+      out.push(warnings + xml);
+    } catch (error) {
+      out.push(error instanceof Error ? error.message : 'not an Error');
+    }
+  }
+  return out.join('\\n');
+}
+`;
+
+test('lib.dom types name the compiled xmldom classes and match Node', async t => {
+  await matchesNode(t, [{ installed: '@xmldom/xmldom' }], LIB_DOM_PROGRAM, ['--compile-package', '@xmldom/xmldom']);
+});
+
+// Only xmldom's objects have lib.dom's node types: another value cast to one, a DOM member
+// xmldom lacks, and lib.dom node types without xmldom compiled from source fail at conversion.
+test('lib.dom node types fail closed for values xmldom did not make', t => {
+  const { write, compile } = workspace(t, [{ installed: '@xmldom/xmldom' }]);
+  const failure = (source, flags) => {
+    write('entry.ts', source);
+    const result = compile(...flags);
+    assert.notEqual(result.status, 0, result.stdout);
+    return result.stderr;
+  };
+  const xmldom = ['--compile-package', '@xmldom/xmldom'];
+  assert.match(failure(`
+import { DOMParser } from '@xmldom/xmldom';
+class Fake { localName = 'fake'; }
+function root(text: string): Element {
+  return text ? new DOMParser().parseFromString(text, 'text/xml').documentElement! as unknown as Element : new Fake() as unknown as Element;
+}
+export function main(): string { return String(root('<a/>').localName); }
+`, xmldom), /entry\.ts:5:\d+: a cast through unknown to another type is unsupported: JavaScript would keep the Fake value/u);
+  assert.match(failure(`
+import { DOMParser } from '@xmldom/xmldom';
+function first(element: Element): string { return String(element.querySelector('b')?.localName); }
+export function main(): string { return first(new DOMParser().parseFromString('<a><b/></a>', 'text/xml').documentElement as unknown as Element); }
+`, xmldom), /entry\.ts:3:\d+: TS2339: Property 'querySelector' does not exist on type 'Element'\. \(lib\.dom's node types name the @xmldom\/xmldom classes compiled from source/u);
+  assert.match(failure(`
+function name(element: Element): string { return element.localName; }
+export function main(): string { return typeof name; }
+`, []), /unsupported parameter type: Element \(lib\.dom's Element: Node\.js has no DOM, so its objects are those of @xmldom\/xmldom, which needs --compile-package @xmldom\/xmldom\)/u);
+});
+
 test('xmldom builds, navigates and serializes a DOM like Node', async t => {
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], `
 import { DOMImplementation, XMLSerializer } from '@xmldom/xmldom';

@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
 import { argumentReader } from './arguments.mjs';
 import vm from 'node:vm';
-import { originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
+import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
+import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-types.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
@@ -328,16 +329,23 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   // that import them, as typed modules.
   let baseHost = hostOptions => createCompilerHost(hostOptions);
   let lowered;
+  let dom;
   if (compilePackages.length) {
     try {
       // The TypeScript modules that may import a compiled package: the program's own (before
       // the packages are typed, a package import resolves to its declarations) and those of
       // every package compiled from source.
       const callers = ts.createProgram({ rootNames: hostRoots(input, options), options, host: createCompilerHost(options) });
-      const sources = [...new Set([...callers.getSourceFiles()
-        .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'))
-        .map(file => resolve(file.fileName)), ...packageSourceFiles(packageSources).map(file => resolve(file))])];
-      lowered = lowerPackages(input, project && dirname(project), compilePackages, sources, { builtinPackages, callers });
+      const programFiles = callers.getSourceFiles()
+        .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'));
+      const sources = [...new Set([...programFiles.map(file => resolve(file.fileName)),
+        ...packageSourceFiles(packageSources).map(file => resolve(file))])];
+      // lib.dom's node types name the compiled xmldom classes (see src/dom-types.mjs).
+      dom = compilePackages.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
+      if (dom && !dom.edits.size) dom = undefined;
+      lowered = lowerPackages(input, project && dirname(project), compilePackages, sources, { builtinPackages, callers,
+        programEdits: dom?.edits, programImports: dom && new Map([[XMLDOM, dom.classes]]) });
+      if (dom) dom.callers = callers;
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
@@ -360,8 +368,32 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     && generated.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
   const errorsOf = checked => preEmitDiagnostics(checked)
     .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
-  const diagnostics = errorsOf(program);
-  if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
+  let diagnostics = errorsOf(program);
+  // Receivers lib.dom declares present that xmldom's classes may leave null get a non-null
+  // assertion, until the program checks (each round asserts receivers of the last).
+  for (let round = 0; dom && diagnostics.length && round < 16; round++) {
+    const positions = receiverAssertions(diagnostics, file => {
+      const consumer = lowered.consumers.get(resolve(file.fileName));
+      if (consumer) return consumer;
+      const original = dom.callers.getSourceFile(file.fileName);
+      return original && !original.isDeclarationFile && { source: original, map: [{ at: 0, origin: 0, mapped: true }] };
+    });
+    if (!positions.length) break;
+    for (const { file, position } of positions) {
+      if (!lowered.edits.has(file.source)) lowered.edits.set(file.source, []);
+      lowered.edits.get(file.source).push({ start: position, end: position, text: '!' });
+    }
+    lowered.consumers = consumerFiles(lowered.edits);
+    host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
+    program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
+    source = program.getSourceFile(input);
+    diagnostics = errorsOf(program);
+  }
+  if (diagnostics.length) {
+    const note = diagnostic => dom && diagnostic.file && lowered.consumers.has(resolve(diagnostic.file.fileName))
+      ? ` (lib.dom's node types name the ${XMLDOM} classes compiled from source, whose members the program must use as they are typed)` : '';
+    throw new Error(diagnostics.map(diagnostic => formatDiagnostic(diagnostic) + note(diagnostic)).join('\n'));
+  }
   const linked = linkConstantImports(program, host, fail);
   if (linked.program !== program) {
     ({ program, host } = linked);
@@ -3271,6 +3303,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function unsupportedType(type, depth = 0) {
     const name = typeName(type);
     if (depth > 3) return name;
+    const dom = depth === 0 && domTypeNote(type);
+    if (dom) return name + dom;
     if (namespaceTypeModules(checker, modules, type)?.mixed) return `${name} (a module namespace and other values in one union)`;
     const defined = checker.getNonNullableType(type);
     // An Intl formatter is resolved at conversion and inlined where it is called, so it has
@@ -4723,7 +4757,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // A dynamic value holds `undefined` itself.
       if (then.type === DYN) return { type: DYN, ir: dynamic.fromOptional({ kind: 'optionalchain', input: base.ir, name, then: then.ir }) };
-      const type = definedOf(then.type) ? then.type : optionalOf(then.type);
+      // A `T | null | undefined` result stays one: the chain's end is its `undefined`.
+      const type = definedOf(then.type) || nullishOf(then.type) ? then.type : optionalOf(then.type);
       if (!type) fail(node, 'unsupported optional chain result');
       return { type, ir: { kind: 'optionalchain', input: base.ir, name, then: then.ir } };
     } finally {
@@ -7000,12 +7035,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (operator === K.QuestionQuestionToken && (left.type === 'unit' || left.type === 'undefined' || definedOf(left.type) === 'unit')
           && isPure(node.left)) return right;
       // `x ?? y` of a pure `T | null | undefined`: `x` when it holds a value, else `y`.
-      if (operator === K.QuestionQuestionToken && nullishOf(left.type) && isPure(node.left)) {
+      // Another `x` (a call) is evaluated once, into a local.
+      if (operator === K.QuestionQuestionToken && nullishOf(left.type)) {
         const type = valueType(checker.getTypeAtLocation(node));
         if (type) {
-          const held = { type: nullishOf(left.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: left.ir } } };
-          return { type, ir: { kind: 'conditional', test: { kind: 'nullish', op: 'isempty', value: left.ir },
-            yes: coerce(right, type, node.right), no: coerce(held, type, node.left) } };
+          const pure = isPure(node.left);
+          const name = '__tsr_coalesce' + chainCount++;
+          const input = pure ? left.ir : { kind: 'variable', name };
+          const held = { type: nullishOf(left.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: input } } };
+          const ir = { kind: 'conditional', test: { kind: 'nullish', op: 'isempty', value: input },
+            yes: coerce(right, type, node.right), no: coerce(held, type, node.left) };
+          return { type, ir: pure ? ir : { kind: 'bind', name, value: left.ir, then: ir } };
         }
       }
       // A left side that can never be undefined or null is the result; the right never runs.

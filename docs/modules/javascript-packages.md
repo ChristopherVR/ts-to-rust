@@ -545,6 +545,61 @@ Class discriminants and calls (the DOM's `nodeType`):
 
 The SAX parser uses a global regular expression for locator updates. Nested helpers borrow the entity replacement callback. Its switch clauses fall through in source order, and namespace declarations write both the inherited and local dictionaries. The integration test compiles the installed package and compares parsing, navigation and serialization of four OOXML parts with Node. It also checks the error name and message for mismatched opening and closing tags.
 
+## lib.dom types for xmldom trees
+
+A program may type the trees xmldom builds with the DOM's own interfaces, as code written for
+browsers and Node.js alike does:
+
+```ts
+import { DOMParser } from '@xmldom/xmldom';
+
+export type XmlElement = Element;
+
+export function parseXml(text: string): Document {
+  return new DOMParser().parseFromString(text, 'application/xml') as unknown as Document;
+}
+
+export function elements(parent: ParentNode): XmlElement[] {
+  const result: XmlElement[] = [];
+  const nodes = parent.childNodes;
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index];
+    if (node && node.nodeType === 1) result.push(node as XmlElement);
+  }
+  return result;
+}
+```
+
+Node.js has no DOM, so every value of such a type is an xmldom object at run time. With
+`--compile-package @xmldom/xmldom`, each reference to one of these lib.dom types in the
+program's modules names the compiled xmldom class instead (`src/dom-types.mjs`):
+
+| lib.dom | xmldom class |
+|---|---|
+| `Node`, `ParentNode`, `ChildNode` | `Node` |
+| `Element`, `Document` (and `XMLDocument`), `Attr`, `CharacterData`, `Text`, `Comment`, `CDATASection`, `ProcessingInstruction`, `DocumentFragment`, `DocumentType`, `NamedNodeMap`, `NodeList` | the class of the same name |
+| `NodeListOf<T>` | `NodeList` |
+
+The checker then verifies every member the program uses against the class that runs, as
+inference typed it, and the values are xmldom's objects in the generated code: `===`, `WeakSet`
+and `WeakMap` keys, `nodeType` tests and casts back to the type a value already has
+(`parseFromString(...) as unknown as Document`) work as on any compiled class.
+
+- **Receivers xmldom may leave empty.** lib.dom declares some members present that xmldom's
+  classes may hold as `null` or `undefined` (an `Element`'s `childNodes`, its `attributes`, a
+  document's `documentElement`). A property read, element read or method call through such a
+  member (`parent.childNodes.length`) gets a non-null assertion: JavaScript throws a `TypeError`
+  there, and the generated code panics.
+- **Fails at conversion.** Any other difference from lib.dom is a type error, reported with a
+  note naming the mapping: a DOM member xmldom lacks (`querySelector`), or a value whose
+  inferred xmldom type is wider than lib.dom's passed where only lib.dom's fits (an `Element`'s
+  `tagName` is `string | undefined` on xmldom's `Node`, where every field it shares with its
+  subclasses is declared). Another value cast to one of these types (a class of the program
+  `as unknown as Element`) is a cast through `unknown` to another type, which fails, since
+  JavaScript would keep the other object. Without `--compile-package @xmldom/xmldom`, a function
+  taking or returning one of these types fails with a note saying so. Other lib.dom types (the
+  HTML element interfaces, `HTMLCollection`) are not mapped.
+
 ## Constructs added for xmldom
 
 The constructs the Rust lane gained for xmldom (each covered by `test/package-lowering.test.mjs`):

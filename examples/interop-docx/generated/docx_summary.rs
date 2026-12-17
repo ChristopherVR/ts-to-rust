@@ -48,8 +48,8 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
     let xml: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), ::std::vec![119, 111, 114, 100, 47, 99, 104, 97, 114, 116, 115, 47, 99, 104, 97, 114, 116, 49, 46, 120, 109, 108])?.expect("value is not undefined"), ::std::vec![115, 116, 114, 105, 110, 103])?).await?;
     let chart: self::__tsr_js::Object = __tsr_js_op11_get_document_element(__tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, xml.clone(), ::std::vec![97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 109, 108])?)?.expect("value is not undefined");
     lines.push(self::__tsr_text_ops::concat(::std::vec![99, 104, 97, 114, 116, 32, 116, 105, 116, 108, 101, 58, 32], (texts(chart.clone(), &(DRAWING.to_vec()), &(::std::vec![116]))?.as_slice().join([].as_slice())).as_slice()));
-    let direction: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>> = { let __tsr_optional = { let __tsr_chain_input = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![98, 97, 114, 68, 105, 114])?, 0_f64)?; match __tsr_chain_input { ::core::option::Option::Some(__tsr_chain0) => __tsr_js_op12_method_get_attribute(__tsr_chain0, ::std::vec![118, 97, 108])?, ::core::option::Option::None => ::core::option::Option::None } }; if __tsr_optional.is_some() { __tsr_optional } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![110, 111, 110, 101])) } };
-    lines.push(self::__tsr_text_ops::concat(::std::vec![98, 97, 114, 32, 100, 105, 114, 101, 99, 116, 105, 111, 110, 58, 32], direction.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").as_slice()));
+    let direction: ::std::vec::Vec<::core::primitive::u16> = { let __tsr_coalesce1 = { let __tsr_chain_input = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![98, 97, 114, 68, 105, 114])?, 0_f64)?; match __tsr_chain_input { ::core::option::Option::Some(__tsr_chain0) => __tsr_js_op12_method_get_attribute(__tsr_chain0, ::std::vec![118, 97, 108])?, ::core::option::Option::None => ::core::option::Option::None } }; if !::core::matches!(__tsr_coalesce1, ::core::option::Option::Some(::core::option::Option::Some(_))) { ::std::vec![110, 111, 110, 101] } else { __tsr_coalesce1.clone().expect("value is not undefined").expect("value is not undefined") } };
+    lines.push(self::__tsr_text_ops::concat(::std::vec![98, 97, 114, 32, 100, 105, 114, 101, 99, 116, 105, 111, 110, 58, 32], direction.as_slice()));
     let series: self::__tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![115, 101, 114])?;
     {
         let mut i: f64 = 0_f64;
@@ -104,7 +104,7 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
     let bytes: ::std::vec::Vec<u8> = self::__tsr_async::wait(__tsr_js_op15_method_generate_async(zip.clone(), &Record { type_: ::std::vec![117, 105, 110, 116, 56, 97, 114, 114, 97, 121], compression: ::std::vec![68, 69, 70, 76, 65, 84, 69] })?).await?.as_slice().to_vec();
     let reread: self::__tsr_js::Object = self::__tsr_async::wait(__tsr_js_op4_method_default_load_async(bytes.as_slice())?).await?;
     let count: self::__tsr_cell::Cell<f64> = <self::__tsr_cell::Cell<f64>>::new(0_f64);
-    __tsr_js_op16_method_for_each(reread.clone(), { let count = count.clone(); self::__TsrFn18 { 0: ::std::sync::Arc::new(move |___tsr_arg0: ::std::vec::Vec<::core::primitive::u16>, ___tsr_arg1: self::__tsr_js::Object| -> ::core::result::Result<(), self::__tsr_error::Error> {
+    __tsr_js_op16_method_for_each(reread.clone(), { let count = count.clone(); self::__TsrFn17 { 0: ::std::sync::Arc::new(move |___tsr_arg0: ::std::vec::Vec<::core::primitive::u16>, ___tsr_arg1: self::__tsr_js::Object| -> ::core::result::Result<(), self::__tsr_error::Error> {
     { let __tsr_value = count.get() + 1_f64; count.set(__tsr_value) };
     ::core::result::Result::Ok(())
 }), 1: ::core::default::Default::default(), 2: 0 } })?;
@@ -37598,7 +37598,7 @@ fn __tsr_js_from_22(value: self::__tsr_js::Value) -> ::core::result::Result<self
 static __TSR_JS_TY_23: self::__tsr_js::Ty = self::__tsr_js::Ty::Function(&[&__TSR_JS_TY_0, &__TSR_JS_TY_10], &__TSR_JS_TY_11);
 
 #[allow(unused_mut, unused_variables)]
-fn __tsr_js_fc_23(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &self::__TsrFn18) -> ::core::result::Result<self::__tsr_js::Value, self::__tsr_js::Thrown> {
+fn __tsr_js_fc_23(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &self::__TsrFn17) -> ::core::result::Result<self::__tsr_js::Value, self::__tsr_js::Thrown> {
     let mut values = values.into_iter();
     let a0 = __tsr_js_from_0(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
     let a1 = __tsr_js_from_10(values.next().unwrap_or(self::__tsr_js::Value::Undefined))?;
@@ -37607,7 +37607,7 @@ fn __tsr_js_fc_23(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &sel
 }
 
 #[allow(dead_code)]
-fn __tsr_js_to_23(value: &self::__TsrFn18) -> self::__tsr_js::Value {
+fn __tsr_js_to_23(value: &self::__TsrFn17) -> self::__tsr_js::Value {
     let function = value.clone();
     self::__tsr_js::Value::Function(self::__tsr_js::register(::std::sync::Arc::new(move |values| __tsr_js_fc_23(values, &function))), &__TSR_JS_TY_23)
 }
@@ -37742,7 +37742,7 @@ fn __tsr_js_op15_method_generate_async(receiver: self::__tsr_js::Object, a0: &Re
 }
 
 /// JSZip.forEach
-fn __tsr_js_op16_method_for_each(receiver: self::__tsr_js::Object, a0: self::__TsrFn18) -> ::core::result::Result<(), self::__tsr_error::Error> {
+fn __tsr_js_op16_method_for_each(receiver: self::__tsr_js::Object, a0: self::__TsrFn17) -> ::core::result::Result<(), self::__tsr_error::Error> {
     self::__tsr_js::start(&__TSR_JS_BUNDLE);
     let op = self::__tsr_js::Op { entry: 0, kind: self::__tsr_js::Kind::Method, path: &[], member: "forEach", receiver: ::core::option::Option::Some(receiver), result: &__TSR_JS_TY_11, label: "JSZip.forEach", spreads: &[] };
     let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![__tsr_js_to_23(&a0)], &mut [])?;
@@ -40335,7 +40335,7 @@ pub mod __tsr_dyn {
     }
 }
 
-pub type __TsrFn18 = self::__tsr_func::Func<dyn Fn(::std::vec::Vec<::core::primitive::u16>, self::__tsr_js::Object) -> ::core::result::Result<(), self::__tsr_error::Error> + Send + Sync>;
+pub type __TsrFn17 = self::__tsr_func::Func<dyn Fn(::std::vec::Vec<::core::primitive::u16>, self::__tsr_js::Object) -> ::core::result::Result<(), self::__tsr_error::Error> + Send + Sync>;
 
 #[allow(dead_code)]
 pub mod __tsr_func {
