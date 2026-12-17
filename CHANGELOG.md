@@ -148,6 +148,13 @@ release workflow uses it as the GitHub release notes.
   statement for statement; `scripts/brotli-compare.mjs` checks it against Node.js on generated
   inputs. Large windows, `createBrotliCompress` and Zstandard compression still fail at
   conversion.
+- `Intl.Collator` (`compare`, also passed to `sort`, and `resolvedOptions()`, with `sensitivity`,
+  `caseFirst`, `collation` and `numeric`), `localeCompare(that, locales, options)`, and
+  `Intl.Segmenter` with grapheme and sentence granularity (`segment(text)` iterated, `containing`,
+  `resolvedOptions()`), on ICU4X 2.4 with data for the locales the program names. They match
+  Node.js on random text in every other locale; word segmentation, `ignorePunctuation`,
+  `usage: 'search'`, the `emoji` collation and Assamese, Konkani, Marathi and Odia collation
+  still fail at conversion, where ICU4X differs.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`

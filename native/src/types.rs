@@ -160,10 +160,13 @@ pub(crate) enum Host {
     /// A typed array or DataView over a shared ArrayBuffer, by element kind (the same Rust
     /// type for every kind).
     View(Typed),
+    /// `Intl.Collator` and `Intl.Segmenter` (ICU4X, native/src/host/icu.rs).
+    Collator,
+    Segmenter,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 48] = [
+    const ALL: [(Self, &'static str, &'static str); 50] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -363,6 +366,12 @@ impl Host {
             Self::View(Typed::View),
             "view_data",
             "self::__tsr_host_views::View",
+        ),
+        (Self::Collator, "collator", "self::__tsr_host_icu::Collator"),
+        (
+            Self::Segmenter,
+            "segmenter",
+            "self::__tsr_host_icu::Segmenter",
         ),
     ];
 

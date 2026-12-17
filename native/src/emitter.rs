@@ -191,6 +191,8 @@ pub(crate) struct Emitter<'m> {
     data_reasons: bool,
     /// See `Module::environment`.
     environment: &'m [crate::ir::EnvironmentAssumption],
+    /// See `Module::icu`.
+    icu: &'m crate::ir::IcuData,
     used_regexes: RefCell<std::collections::BTreeSet<usize>>,
     helper_fragments: RefCell<HashSet<&'static str>>,
     loop_labels: std::cell::Cell<usize>,
@@ -494,6 +496,7 @@ impl<'m> Emitter<'m> {
             commonjs: module.commonjs,
             data_reasons: module.datareasons || module.interop.is_some(),
             environment: &module.environment,
+            icu: &module.icu,
             used_regexes: RefCell::default(),
             helper_fragments: RefCell::default(),
             loop_labels: std::cell::Cell::new(0),

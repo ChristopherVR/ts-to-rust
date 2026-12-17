@@ -89,6 +89,12 @@ pub mod __tsr_host_locale {
         stop(tag)
     }
 
+    /// `unsupported` where the result is a number (`Intl.Collator`'s `compare`) or a collator
+    /// or segmenter (named by number).
+    pub fn unsupported_number(tag: &[u16]) -> f64 {
+        stop(tag)
+    }
+
     fn stop(tag: &[u16]) -> ! {
         ::std::panic!(
             "Locale formatting without a locale was compiled for the en-US default locale, but the host's default locale is {:?}; pass a locale",
