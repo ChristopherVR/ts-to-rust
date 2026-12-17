@@ -730,9 +730,6 @@ export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
     ['an encrypt algorithm name typed string', `export async function f(name: string, k: CryptoKey): Promise<number> {
   return (await crypto.subtle.encrypt({ name, iv: new Uint8Array(16) }, k, new Uint8Array(1))).byteLength;
 }`, /a string could name an algorithm Node.js supports and compiled code does not/u],
-    ['an experimental SHA3 hash outside digest', `export async function f(): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'HMAC', hash: 'SHA3-256' }, false, ['sign']);
-}`, /experimental SHA3-256 hash is supported only by digest/u],
     ['a runtime wrapping format', `export async function f(format: string, k: CryptoKey, w: CryptoKey): Promise<number> {
   return (await crypto.subtle.wrapKey(format as KeyFormat, k, w, 'AES-KW')).byteLength;
 }`, /the format must be 'raw', 'spki', 'pkcs8', 'jwk'/u],

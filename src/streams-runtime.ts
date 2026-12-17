@@ -78,6 +78,11 @@ function __tsrError_ERR_INVALID_ARG_VALUE(name: string, value: number): RangeErr
   return new RangeError(`The ${name} is invalid. Received ${shown}`);
 }
 
+// `__tsrPlainError_<code>`: the error has that code, not shown in its string.
+function __tsrPlainError_ERR_INVALID_ARG_VALUE(message: string): TypeError {
+  return new TypeError(message);
+}
+
 function __tsrStateError(message: string): TypeError {
   return __tsrError_ERR_INVALID_STATE(message);
 }
@@ -1816,9 +1821,17 @@ async function __tsrInflaterFlush(inflater: number,
   }
 }
 
-// A format computed at run time (of a union of the formats): the inflater's mode.
-function __tsrDecompressionFormat(format: string): number {
-  return format === 'deflate' ? 0 : format === 'deflate-raw' ? 1 : 2;
+// A format computed at run time (of a union of the formats): the inflater's mode. A value
+// outside the union (through a cast) fails as in Node.js; 'brotli', which Node.js accepts, is
+// unsupported.
+function __tsrDecompressionFormat(format: string, name: string): number {
+  if (format === 'deflate') return 0;
+  if (format === 'deflate-raw') return 1;
+  if (format === 'gzip') return 2;
+  if (format === 'brotli') {
+    throw new Error(`ts-to-rust: ${name}('brotli') is unsupported (Node.js supports it; the compiled stream supports 'gzip', 'deflate' and 'deflate-raw')`);
+  }
+  throw __tsrPlainError_ERR_INVALID_ARG_VALUE(`Failed to construct '${name}': 1st argument value '${format}' is not a valid enum value of type CompressionFormat.`);
 }
 
 class __TsrDecompressionStream {

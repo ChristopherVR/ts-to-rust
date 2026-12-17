@@ -653,7 +653,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
         const parts = type.isUnion() ? type.types : [type];
         if (!parts.every(part => part.isStringLiteral() && DECOMPRESSION_FORMATS.has(part.value))) fail(format, message);
         insert(format.getStart(file), '__tsrDecompressionFormat(');
-        insert(format.end, ')', 1);
+        insert(format.end, `, '${name}')`, 1);
         ts.forEachChild(format, visit);
         return;
       }

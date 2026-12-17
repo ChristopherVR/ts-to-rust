@@ -479,17 +479,24 @@ export function createPromiseLowering(ctx) {
       : { type: 'text', ir: { kind: 'textliteral', units: [] } };
     if (message.type !== 'text') fail(args[0], 'error message must be a string');
     const cause = args.length >= 2 ? errorOptionsCause(args[1], locals) : undefined;
-    const code = nodeErrorCode(bare);
-    if (code) return { kind: 'newerror', name: `Coded:${code}:${bare.expression.text}`, message: message.ir };
+    const coded = nodeErrorCode(bare);
+    if (coded) {
+      const [plain, code] = coded;
+      return { kind: 'newerror', name: `${plain ? 'PlainCoded' : 'Coded'}:${code}:${bare.expression.text}`, message: message.ir };
+    }
     return { kind: 'newerror', name: bare.expression.text, message: message.ir, ...(cause ? { cause } : {}) };
   }
 
   // The streams runtime (src/streams-runtime.ts) makes Node.js's internal errors in functions
-  // named for their code (`__tsrError_ERR_INVALID_STATE`): the error they build has that code.
+  // named for their code (`__tsrError_ERR_INVALID_STATE`): the error they build has that code,
+  // shown in its string (`TypeError [ERR_INVALID_STATE]: ...`). One built in a function named
+  // `__tsrPlainError_<code>` has the code without showing it, as Node.js's WebIDL errors.
+  // Returns [plain, code], or undefined.
   function nodeErrorCode(node) {
     let top = node;
     while (top.parent && !ts.isSourceFile(top.parent)) top = top.parent;
-    return ts.isFunctionDeclaration(top) && /^__tsrError_(ERR_[A-Z_]+)$/u.exec(top.name?.text ?? '')?.[1];
+    const match = ts.isFunctionDeclaration(top) && /^__tsr(Plain)?Error_(ERR_[A-Z_]+)$/u.exec(top.name?.text ?? '');
+    return match ? [Boolean(match[1]), match[2]] : undefined;
   }
 
   function errorValue(node, locals, operation = 'reject') {

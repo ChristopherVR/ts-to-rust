@@ -192,6 +192,32 @@ pub mod __tsr_host_crypto {
         Sha256,
         Sha384,
         Sha512,
+        /// Node.js's experimental SHA3 hashes (an `ExperimentalWarning` once per process for
+        /// each, see `warn_experimental`).
+        Sha3_256,
+        Sha3_384,
+        Sha3_512,
+    }
+
+    /// Node.js's experimental Web Crypto digests, in the order of `warn_experimental`'s flags.
+    const EXPERIMENTAL: [&str; 5] = ["SHA3-256", "SHA3-384", "SHA3-512", "cSHAKE128", "cSHAKE256"];
+
+    /// Node.js warns once per process for each experimental algorithm it normalizes, before
+    /// it checks the parameters.
+    fn warn_experimental(index: usize) {
+        static WARNED: [::core::sync::atomic::AtomicBool; 5] = [
+            ::core::sync::atomic::AtomicBool::new(false),
+            ::core::sync::atomic::AtomicBool::new(false),
+            ::core::sync::atomic::AtomicBool::new(false),
+            ::core::sync::atomic::AtomicBool::new(false),
+            ::core::sync::atomic::AtomicBool::new(false),
+        ];
+        if !WARNED[index].swap(true, ::core::sync::atomic::Ordering::Relaxed) {
+            let known = EXPERIMENTAL[index];
+            super::__tsr_async::emit_warning("ExperimentalWarning", ::std::format!(
+                "The {known} Web Crypto API algorithm is an experimental feature and might change at any time"
+            ));
+        }
     }
 
     /// A digest algorithm by its name, compared ignoring ASCII case as Web Crypto's algorithm
@@ -205,10 +231,19 @@ pub mod __tsr_host_crypto {
             ("SHA-256", Hash::Sha256),
             ("SHA-384", Hash::Sha384),
             ("SHA-512", Hash::Sha512),
+            ("SHA3-256", Hash::Sha3_256),
+            ("SHA3-384", Hash::Sha3_384),
+            ("SHA3-512", Hash::Sha3_512),
         ]
         .into_iter()
-        .find(|(known, _)| known.eq_ignore_ascii_case(&name))
-        .map(|(_, hash)| hash)
+        .enumerate()
+        .find(|(_, (known, _))| known.eq_ignore_ascii_case(&name))
+        .map(|(index, (_, hash))| {
+            if index >= 4 {
+                warn_experimental(index - 4);
+            }
+            hash
+        })
     }
 
     fn unrecognized() -> Error {
@@ -222,6 +257,9 @@ pub mod __tsr_host_crypto {
             Hash::Sha256 => ::sha2::Sha256::digest(data).to_vec(),
             Hash::Sha384 => ::sha2::Sha384::digest(data).to_vec(),
             Hash::Sha512 => ::sha2::Sha512::digest(data).to_vec(),
+            Hash::Sha3_256 => ::sha3::Sha3_256::digest(data).to_vec(),
+            Hash::Sha3_384 => ::sha3::Sha3_384::digest(data).to_vec(),
+            Hash::Sha3_512 => ::sha3::Sha3_512::digest(data).to_vec(),
         }
     }
 
@@ -362,6 +400,22 @@ pub mod __tsr_host_crypto {
             Hash::Sha256 => "SHA-256",
             Hash::Sha384 => "SHA-384",
             Hash::Sha512 => "SHA-512",
+            Hash::Sha3_256 => "SHA3-256",
+            Hash::Sha3_384 => "SHA3-384",
+            Hash::Sha3_512 => "SHA3-512",
+        }
+    }
+
+    /// HMAC's default key length in bytes: the hash's block size. Node.js has none for the SHA3
+    /// hashes, and requires an explicit length.
+    fn hmac_default_bytes(hash: Hash) -> Result<usize, Error> {
+        match hash {
+            Hash::Sha1 | Hash::Sha256 => Ok(64),
+            Hash::Sha384 | Hash::Sha512 => Ok(128),
+            Hash::Sha3_256 | Hash::Sha3_384 | Hash::Sha3_512 => Err(dom_exception(
+                "NotSupportedError",
+                "Explicit algorithm length member is required",
+            )),
         }
     }
 
@@ -494,44 +548,22 @@ pub mod __tsr_host_crypto {
         let name: ::std::string::String = ::core::char::decode_utf16(algorithm.iter().copied())
             .map(|c| c.unwrap_or(::core::char::REPLACEMENT_CHARACTER))
             .collect();
-        // Node.js's experimental digests: it warns once per process for each name it
-        // recognizes, before it checks the parameters.
-        static WARNED: [::core::sync::atomic::AtomicBool; 5] = [
-            ::core::sync::atomic::AtomicBool::new(false),
-            ::core::sync::atomic::AtomicBool::new(false),
-            ::core::sync::atomic::AtomicBool::new(false),
-            ::core::sync::atomic::AtomicBool::new(false),
-            ::core::sync::atomic::AtomicBool::new(false),
-        ];
-        const EXPERIMENTAL: [&str; 5] = ["SHA3-256", "SHA3-384", "SHA3-512", "cSHAKE128", "cSHAKE256"];
+        // The cSHAKE digests (the SHA3 ones are hashes, above): Node.js warns, then rejects
+        // without their length.
         let Some(index) = EXPERIMENTAL
             .iter()
             .position(|known| known.eq_ignore_ascii_case(&name))
         else {
             return Promise::rejected(unrecognized());
         };
-        if !WARNED[index].swap(true, ::core::sync::atomic::Ordering::Relaxed) {
-            let known = EXPERIMENTAL[index];
-            super::__tsr_async::emit_warning("ExperimentalWarning", ::std::format!(
-                "The {known} Web Crypto API algorithm is an experimental feature and might change at any time"
-            ));
-        }
-        use ::sha3::Digest;
-        let bytes = match index {
-            0 => ::sha3::Sha3_256::digest(data).to_vec(),
-            1 => ::sha3::Sha3_384::digest(data).to_vec(),
-            2 => ::sha3::Sha3_512::digest(data).to_vec(),
-            _ => {
-                return Promise::rejected(Error::coded(
-                    "TypeError",
-                    "ERR_MISSING_OPTION",
-                    "Failed to normalize algorithm: passed algorithm can not be converted to 'CShakeParams' because 'length' is required in 'CShakeParams'."
-                        .encode_utf16()
-                        .collect(),
-                ));
-            }
-        };
-        host_ready(Ok(bytes))
+        warn_experimental(index);
+        Promise::rejected(Error::coded(
+            "TypeError",
+            "ERR_MISSING_OPTION",
+            "Failed to normalize algorithm: passed algorithm can not be converted to 'CShakeParams' because 'length' is required in 'CShakeParams'."
+                .encode_utf16()
+                .collect(),
+        ))
     }
 
     fn new_key(algorithm: Algorithm, kind: Kind, extractable: bool, usages: &[u8]) -> KeyData {
@@ -889,6 +921,9 @@ pub mod __tsr_host_crypto {
             Hash::Sha256 => run!(::sha2::Sha256),
             Hash::Sha384 => run!(::sha2::Sha384),
             Hash::Sha512 => run!(::sha2::Sha512),
+            Hash::Sha3_256 => run!(::sha3::Sha3_256),
+            Hash::Sha3_384 => run!(::sha3::Sha3_384),
+            Hash::Sha3_512 => run!(::sha3::Sha3_512),
         }
     }
 
@@ -1404,9 +1439,9 @@ pub mod __tsr_host_crypto {
     fn hash_len(hash: Hash) -> usize {
         match hash {
             Hash::Sha1 => 20,
-            Hash::Sha256 => 32,
-            Hash::Sha384 => 48,
-            Hash::Sha512 => 64,
+            Hash::Sha256 | Hash::Sha3_256 => 32,
+            Hash::Sha384 | Hash::Sha3_384 => 48,
+            Hash::Sha512 | Hash::Sha3_512 => 64,
         }
     }
 
@@ -1584,10 +1619,7 @@ pub mod __tsr_host_crypto {
 
     fn hmac_derived_byte_len(hash: Hash, length: f64) -> Result<usize, Error> {
         if length == 0.0 {
-            Ok(match hash {
-                Hash::Sha1 | Hash::Sha256 => 64,
-                Hash::Sha384 | Hash::Sha512 => 128,
-            })
+            hmac_default_bytes(hash)
         } else {
             check_kdf_length(length)
         }
@@ -1741,6 +1773,11 @@ pub mod __tsr_host_crypto {
             Ok(hash) => hash,
             Err(error) => return Promise::rejected(error),
         };
+        // Node.js reads the default length (the block size) before it checks the usages.
+        let default_bytes = if length == 0.0 { Some(hmac_default_bytes(hash)) } else { None };
+        if let Some(Err(error)) = default_bytes {
+            return Promise::rejected(error);
+        }
         if usage_bits(usages) & !(SIGN | VERIFY) != 0 {
             return Promise::rejected(dom_exception(
                 "SyntaxError",
@@ -1753,11 +1790,8 @@ pub mod __tsr_host_crypto {
                 "Usages cannot be empty when creating a key.",
             ));
         }
-        let byte_len = if length == 0.0 {
-            match hash {
-                Hash::Sha1 | Hash::Sha256 => 64,
-                Hash::Sha384 | Hash::Sha512 => 128,
-            }
+        let byte_len = if let Some(Ok(bytes)) = default_bytes {
+            bytes
         } else if length.is_finite() && length > 0.0 && length.fract() == 0.0 {
             (length as usize).div_ceil(8)
         } else {
@@ -2559,6 +2593,19 @@ pub mod __tsr_host_crypto {
                 0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00,
                 0x04, 0x40,
             ],
+            // id-sha3-256, -384 and -512 (2.16.840.1.101.3.4.2.8 to 10).
+            Hash::Sha3_256 => &[
+                0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08, 0x05, 0x00,
+                0x04, 0x20,
+            ],
+            Hash::Sha3_384 => &[
+                0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x09, 0x05, 0x00,
+                0x04, 0x30,
+            ],
+            Hash::Sha3_512 => &[
+                0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0a, 0x05, 0x00,
+                0x04, 0x40,
+            ],
         }
     }
 
@@ -2896,9 +2943,9 @@ pub mod __tsr_host_crypto {
             return Promise::rejected(unrecognized());
         };
         let bits = if length == 0.0 {
-            match hash {
-                Hash::Sha1 | Hash::Sha256 => 512.0,
-                Hash::Sha384 | Hash::Sha512 => 1024.0,
+            match hmac_default_bytes(hash) {
+                Ok(bytes) => bytes as f64 * 8.0,
+                Err(error) => return Promise::rejected(error),
             }
         } else {
             length
@@ -2985,7 +3032,10 @@ pub mod __tsr_host_crypto {
         let bytes = |bytes: &[u8]| Json::text(&base64url(bytes));
         match key.algorithm {
             Algorithm::AesCbc | Algorithm::AesCtr | Algorithm::AesGcm | Algorithm::AesKw | Algorithm::Hmac(_) => {
-                add("alg", json_text(&secret_alg(key.algorithm, key.secret.len())));
+                let alg = secret_alg(key.algorithm, key.secret.len());
+                if !alg.is_empty() {
+                    add("alg", json_text(&alg));
+                }
                 add("kty", json_text("oct"));
                 add("k", bytes(&key.secret));
             }
@@ -3011,7 +3061,10 @@ pub mod __tsr_host_crypto {
                 add("kty", json_text("OKP"));
             }
             _ => {
-                add("alg", json_text(&rsa_alg(key.algorithm)));
+                let alg = rsa_alg(key.algorithm);
+                if !alg.is_empty() {
+                    add("alg", json_text(&alg));
+                }
                 add("kty", json_text("RSA"));
                 add("n", bytes(strip_zeros(&key.rsa[0])));
                 add("e", bytes(strip_zeros(&key.rsa[1])));
@@ -3038,6 +3091,10 @@ pub mod __tsr_host_crypto {
             Algorithm::AesCtr => "CTR",
             Algorithm::AesGcm => "GCM",
             Algorithm::AesKw => "KW",
+            // Node.js has no JWK `alg` for an HMAC key of a SHA3 hash.
+            Algorithm::Hmac(Hash::Sha3_256 | Hash::Sha3_384 | Hash::Sha3_512) => {
+                return ::std::string::String::new();
+            }
             Algorithm::Hmac(hash) => {
                 return ::std::format!("HS{}", hash_name(hash).trim_start_matches("SHA-"));
             }
@@ -3050,6 +3107,10 @@ pub mod __tsr_host_crypto {
     fn rsa_alg(algorithm: Algorithm) -> ::std::string::String {
         let bits = |hash: Hash| hash_name(hash).trim_start_matches("SHA-");
         match algorithm {
+            // Node.js has none for the SHA3 hashes.
+            Algorithm::RsaOaep(Hash::Sha3_256 | Hash::Sha3_384 | Hash::Sha3_512)
+            | Algorithm::RsaPss(Hash::Sha3_256 | Hash::Sha3_384 | Hash::Sha3_512)
+            | Algorithm::RsaPkcs1(Hash::Sha3_256 | Hash::Sha3_384 | Hash::Sha3_512) => ::std::string::String::new(),
             Algorithm::RsaOaep(Hash::Sha1) => "RSA-OAEP".into(),
             Algorithm::RsaOaep(hash) => ::std::format!("RSA-OAEP-{}", bits(hash)),
             Algorithm::RsaPss(hash) => ::std::format!("PS{}", bits(hash)),
@@ -3134,7 +3195,12 @@ pub mod __tsr_host_crypto {
             Ok(())
         }
 
+        /// Whether the key's `alg` is set and none of `allowed` (an empty name, Node.js's for an
+        /// algorithm without one, allows any).
         fn alg_mismatch(&self, allowed: &[&str]) -> Result<bool, Error> {
+            if allowed.contains(&"") {
+                return Ok(false);
+            }
             Ok(self.text("alg")?.is_some_and(|alg| !allowed.iter().any(|name| units(name) == alg)))
         }
     }

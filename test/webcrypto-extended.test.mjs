@@ -273,6 +273,106 @@ export async function runtime(): Promise<string> {
 `);
 });
 
+// Node.js's experimental SHA3 hashes as the hash of HMAC, PBKDF2, HKDF, ECDSA and RSA keys,
+// literal and computed at run time: one ExperimentalWarning per name, HMAC keys that need an
+// explicit length, and JSON Web Keys without an `alg` (whose `alg` is then not checked).
+test('SHA3 hashes in HMAC, PBKDF2, HKDF, ECDSA and RSA match Node.js, warnings included', async t => {
+  const pair = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 1024,
+    publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign']);
+  const { key_ops: _ops, ext: _ext, alg: _alg, ...rsaJwk } = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const { stderr, nodeStderr } = await matchesNode(t, `
+const enc = new TextEncoder();
+function hex(bytes: ArrayBuffer): string {
+  const view = new Uint8Array(bytes);
+  let out = '';
+  for (let i = 0; i < view.length; i++) out += (view[i]! < 16 ? '0' : '') + view[i]!.toString(16);
+  return out;
+}
+async function hmac(hash: string): Promise<string> {
+  const out: string[] = [hash];
+  try {
+    const key = await crypto.subtle.importKey('raw', enc.encode('secret key'), { name: 'HMAC', hash }, true, ['sign', 'verify']);
+    const signature = await crypto.subtle.sign('HMAC', key, enc.encode('data'));
+    out.push(hex(signature), String(await crypto.subtle.verify('HMAC', key, signature, enc.encode('data'))));
+    const algorithm = key.algorithm as HmacKeyAlgorithm;
+    out.push(algorithm.hash.name, String(algorithm.length), JSON.stringify(await crypto.subtle.exportKey('jwk', key)));
+  } catch (e) { out.push('error ' + String(e)); }
+  try { await crypto.subtle.generateKey({ name: 'HMAC', hash }, true, ['sign']); out.push('generated'); } catch (e) { out.push('error ' + String(e)); }
+  try {
+    const key = await crypto.subtle.generateKey({ name: 'HMAC', hash, length: 200 }, true, ['sign']);
+    out.push(String((key.algorithm as HmacKeyAlgorithm).length), String((await crypto.subtle.exportKey('raw', key)).byteLength));
+  } catch (e) { out.push('error ' + String(e)); }
+  return out.join(' ');
+}
+async function kdf(hash: string): Promise<string> {
+  const out: string[] = [hash];
+  try {
+    const pbkdf2 = await crypto.subtle.importKey('raw', enc.encode('password'), 'PBKDF2', false, ['deriveBits']);
+    out.push(hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash, salt: enc.encode('salt'), iterations: 3 }, pbkdf2, 256)));
+    const hkdf = await crypto.subtle.importKey('raw', enc.encode('input key'), 'HKDF', false, ['deriveBits']);
+    out.push(hex(await crypto.subtle.deriveBits({ name: 'HKDF', hash, salt: enc.encode('salt'), info: enc.encode('info') }, hkdf, 384)));
+  } catch (e) { out.push('error ' + String(e)); }
+  return out.join(' ');
+}
+async function ecdsa(hash: string): Promise<string> {
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-384' }, false, ['sign', 'verify']);
+  const signature = await crypto.subtle.sign({ name: 'ECDSA', hash }, pair.privateKey, enc.encode('message'));
+  return [hash, String(signature.byteLength),
+    String(await crypto.subtle.verify({ name: 'ECDSA', hash }, pair.publicKey, signature, enc.encode('message'))),
+    String(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-384' }, pair.publicKey, signature, enc.encode('message')))].join(' ');
+}
+async function rsa(hash: string): Promise<string> {
+  const out: string[] = [hash];
+  const pkcs1 = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash }, true, ['sign', 'verify']);
+  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', pkcs1.privateKey, enc.encode('message'));
+  out.push(String(await crypto.subtle.verify('RSASSA-PKCS1-v1_5', pkcs1.publicKey, signature, enc.encode('message'))));
+  const jwk = await crypto.subtle.exportKey('jwk', pkcs1.publicKey);
+  out.push(String(jwk.alg), (pkcs1.publicKey.algorithm as RsaHashedKeyAlgorithm).hash.name);
+  const pss = await crypto.subtle.generateKey({ name: 'RSA-PSS', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash }, false, ['sign', 'verify']);
+  const salted = await crypto.subtle.sign({ name: 'RSA-PSS', saltLength: 20 }, pss.privateKey, enc.encode('message'));
+  out.push(String(await crypto.subtle.verify({ name: 'RSA-PSS', saltLength: 20 }, pss.publicKey, salted, enc.encode('message'))));
+  const oaep = await crypto.subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash }, false, ['encrypt', 'decrypt']);
+  try {
+    const sealed = await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, oaep.publicKey, enc.encode('plain text'));
+    out.push(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, oaep.privateKey, sealed)));
+  } catch (e) { out.push('error ' + String(e)); }
+  return out.join(' ');
+}
+export async function hashes(): Promise<string> {
+  const out: string[] = [];
+  for (const hash of ['SHA3-256', 'sha3-384', 'SHA3-512', 'SHA-256']) {
+    out.push(await hmac(hash), await kdf(hash), await ecdsa(hash), await rsa(hash));
+  }
+  return out.join('\\n');
+}
+// PKCS#1 v1.5 signatures are deterministic: with a fixed key they show the DigestInfo
+// prefixes of the SHA3 hashes.
+export async function pkcs1(): Promise<string> {
+  const out: string[] = [];
+  for (const hash of ['SHA3-256', 'SHA3-384', 'SHA3-512']) {
+    const key = await crypto.subtle.importKey('jwk', ${JSON.stringify(rsaJwk)}, { name: 'RSASSA-PKCS1-v1_5', hash }, false, ['sign']);
+    out.push(hash + ' ' + hex(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, enc.encode('fixed'))));
+  }
+  return out.join('\\n');
+}
+// Literal SHA3 hashes, and a JSON Web Key whose alg names another hash.
+export async function literals(): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', enc.encode('k'), { name: 'HMAC', hash: 'SHA3-256' }, false, ['sign']);
+  const generated = await crypto.subtle.generateKey({ name: 'HMAC', hash: { name: 'SHA3-512' }, length: 64 }, false, ['sign']);
+  const imported = await crypto.subtle.importKey('jwk', { kty: 'oct', k: 'c2VjcmV0', alg: 'HS256' }, { name: 'HMAC', hash: 'SHA3-384' }, false, ['sign']);
+  let other = '';
+  try { await crypto.subtle.importKey('jwk', { kty: 'oct', k: 'c2VjcmV0', alg: 'HS3-256' }, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); }
+  catch (e) { other = String(e); }
+  return [hex(await crypto.subtle.sign('HMAC', key, enc.encode('x'))), (generated.algorithm as HmacKeyAlgorithm).hash.name,
+    (imported.algorithm as HmacKeyAlgorithm).hash.name, other].join(' ');
+}
+`);
+  const warnings = text => text.split(/\r?\n/u).filter(line => line && !line.startsWith('(Use `node --trace-warnings'))
+    .map(line => line.replace(/^\([^:]+:\d+\) /u, '(pid) '));
+  assert.deepEqual(warnings(stderr), warnings(nodeStderr));
+  assert.equal(warnings(nodeStderr).length, 3);
+});
+
 // digest's name is matched at run time, including Node.js's experimental SHA3 digests (with
 // its ExperimentalWarning, once per process for each) and the cSHAKE names, which need a length.
 test('digest of an algorithm name typed string matches Node.js, SHA3 and its warnings included', async t => {
