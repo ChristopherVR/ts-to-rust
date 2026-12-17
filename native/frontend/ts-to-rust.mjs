@@ -5583,6 +5583,47 @@ var BROTLI_CONSTANTS = {
   BROTLI_PARAM_NPOSTFIX: 7,
   BROTLI_PARAM_NDIRECT: 8
 };
+var ZSTD_CONSTANTS = {
+  ZSTD_e_continue: 0,
+  ZSTD_e_flush: 1,
+  ZSTD_e_end: 2,
+  ZSTD_fast: 1,
+  ZSTD_dfast: 2,
+  ZSTD_greedy: 3,
+  ZSTD_lazy: 4,
+  ZSTD_lazy2: 5,
+  ZSTD_btlazy2: 6,
+  ZSTD_btopt: 7,
+  ZSTD_btultra: 8,
+  ZSTD_btultra2: 9,
+  ZSTD_c_compressionLevel: 100,
+  ZSTD_c_windowLog: 101,
+  ZSTD_c_hashLog: 102,
+  ZSTD_c_chainLog: 103,
+  ZSTD_c_searchLog: 104,
+  ZSTD_c_minMatch: 105,
+  ZSTD_c_targetLength: 106,
+  ZSTD_c_strategy: 107,
+  ZSTD_c_enableLongDistanceMatching: 160,
+  ZSTD_c_ldmHashLog: 161,
+  ZSTD_c_ldmMinMatch: 162,
+  ZSTD_c_ldmBucketSizeLog: 163,
+  ZSTD_c_ldmHashRateLog: 164,
+  ZSTD_c_contentSizeFlag: 200,
+  ZSTD_c_checksumFlag: 201,
+  ZSTD_c_dictIDFlag: 202,
+  ZSTD_c_nbWorkers: 400,
+  ZSTD_c_jobSize: 401,
+  ZSTD_c_overlapLog: 402,
+  ZSTD_d_windowLogMax: 100,
+  ZSTD_CLEVEL_DEFAULT: 3
+};
+var ZSTD_FUNCTIONS = /* @__PURE__ */ new Map([
+  ["zstdCompressSync", [true, false]],
+  ["zstdCompress", [true, true]],
+  ["zstdDecompressSync", [false, false]],
+  ["zstdDecompress", [false, true]]
+]);
 var NODE_DIGESTS = [
   ["md5", "rsa-md5", "md5withrsaencryption", "ssl3-md5"],
   ["sha1", "sha-1", "rsa-sha1", "sha1withrsaencryption", "ssl3-sha1", "rsa-sha1-2"],
@@ -6812,8 +6853,9 @@ function createHost(ctx) {
       const callback = zlibCallback(args.at(-1), locals, name);
       return host("zlib.brotliCompressCallback" + (callback.optional ? "Optional" : ""), [bits(options), bits(sizeHint), input, callback.ir], "void");
     }
-    if (/^zstdCompress(Sync)?$|^createZstdCompress$/u.test(name)) {
-      fail3(node, `${name} of node:zlib is not supported: Node.js compresses with its bundled zstd 1.5.7, which no Rust port reproduces`);
+    if (ZSTD_FUNCTIONS.has(name)) return zstdCall(node, name, locals, data);
+    if (name === "createZstdCompress" || name === "createZstdDecompress") {
+      fail3(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${name.slice(6, 7).toLowerCase() + name.slice(7)}Sync or its callback form`);
     }
     if (/^create(Deflate|DeflateRaw|Gzip|BrotliCompress)$/u.test(name)) {
       const sync = name === "createBrotliCompress" ? "brotliCompress" : name.slice(6, 7).toLowerCase() + name.slice(7);
@@ -6821,6 +6863,86 @@ function createHost(ctx) {
       fail3(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${sync}Sync, its callback form or ${stream}`);
     }
     fail3(node, `${name} of node:zlib is not supported by the host layer`);
+  }
+  function zstdCall(node, name, locals, data) {
+    const args = node.arguments;
+    const [compress, callback] = ZSTD_FUNCTIONS.get(name);
+    if (ctx.browser) fail3(node, `${name} of node:zlib is not available with --target browser: on wasm32 Zstandard runs on Node.js's own node:zlib`);
+    if (callback ? args.length !== 2 && args.length !== 3 : args.length !== 1 && args.length !== 2) {
+      fail3(node, `${name} takes the data${callback ? ", optional options and a callback" : " and optional options"}`);
+    }
+    const options = callback ? args.length === 3 ? args[1] : void 0 : args[1];
+    const [pairs, pledged] = zstdOptions(options, name, compress);
+    const params = { kind: "literal", type: "f64", value: pairs.map(([key, value]) => `${key}:${value}`).join(";") || "-" };
+    const head = compress ? [params, bits(pledged)] : [params];
+    const op = compress ? "zlib.zstdCompress" : "zlib.zstdDecompress";
+    const input = data(args[0]);
+    if (!callback) return host(op, [...head, input], "host<buffer>");
+    const fn = zlibCallback(args.at(-1), locals, name);
+    return host(op + "Callback" + (fn.optional ? "Optional" : ""), [...head, input, fn.ir], "void");
+  }
+  function zstdOptions(arg, name, compress) {
+    const raw = /* @__PURE__ */ new Map();
+    let pledged = -1;
+    const maxParam = compress ? 402 : 100;
+    if (arg) {
+      const bare = strip6(arg);
+      if (!typescript_default.isObjectLiteralExpression(bare)) fail3(arg, `the options of ${name} must be an object literal of params and pledgedSrcSize`);
+      const constants = { ...ZLIB_CONSTANTS, ...ZSTD_CONSTANTS };
+      for (const prop of bare.properties) {
+        const key = prop.name && (typescript_default.isIdentifier(prop.name) || typescript_default.isStringLiteral(prop.name)) ? prop.name.text : void 0;
+        if (!typescript_default.isPropertyAssignment(prop) || key !== "params" && key !== "pledgedSrcSize") {
+          fail3(prop, `${name} supports the options params and pledgedSrcSize (chunkSize, flush, dictionary and the other options change how Node.js runs the stream)`);
+        }
+        if (key === "pledgedSrcSize") {
+          const value = zlibOptionValue(prop.initializer, {});
+          if (value === void 0) fail3(prop.initializer, `the pledgedSrcSize of ${name} must be a number literal`);
+          if (value < 0) fail3(prop.initializer, `the pledgedSrcSize of ${name} may not be negative (Node.js throws ERR_INVALID_ARG_VALUE)`);
+          if (!(value <= Number.MAX_SAFE_INTEGER)) fail3(prop.initializer, `the pledgedSrcSize of ${name} must be at most 2^53 - 1`);
+          pledged = Math.trunc(value);
+          continue;
+        }
+        const params = strip6(prop.initializer);
+        if (!typescript_default.isObjectLiteralExpression(params)) fail3(prop.initializer, `the params of ${name} must be an object literal`);
+        const texts = /* @__PURE__ */ new Map();
+        for (const param of params.properties) {
+          if (!typescript_default.isPropertyAssignment(param)) fail3(param, `the params of ${name} must be properties whose values are written out`);
+          const text2 = zstdParamKey(param.name, constants);
+          if (text2 === void 0) {
+            fail3(param.name, `a zstd parameter's key must be a number literal, a string literal or a node:zlib constant (constants.ZSTD_c_compressionLevel)`);
+          }
+          const init = strip6(param.initializer);
+          const value = init.kind === typescript_default.SyntaxKind.TrueKeyword ? 1 : init.kind === typescript_default.SyntaxKind.FalseKeyword ? 0 : zlibOptionValue(init, constants);
+          if (value === void 0) {
+            fail3(param.initializer, `a zstd parameter's value must be a number or boolean literal or a node:zlib constant (Node.js throws ERR_INVALID_ARG_TYPE for other types)`);
+          }
+          texts.set(text2, [param.name, value]);
+        }
+        for (const [text2, [at, value]] of texts) {
+          const key2 = +text2;
+          if (!Number.isInteger(key2) || key2 < 0 || key2 > maxParam || raw.has(key2)) {
+            fail3(at, `${text2} is not a valid zstd parameter (Node.js throws ERR_ZSTD_INVALID_PARAM)`);
+          }
+          raw.set(key2, value >>> 0);
+        }
+      }
+    }
+    const pairs = [...raw].filter(([, value]) => value !== 4294967295).sort(([a], [b]) => a - b).map(([key, value]) => [key, value | 0]);
+    if (compress && pairs.some(([key, value]) => key === 160 && value === 2)) {
+      fail3(arg, "ZSTD_c_enableLongDistanceMatching 2 (off) is unsupported: the zstd-safe crate passes it only as 0 or 1");
+    }
+    return [pairs, pledged];
+  }
+  function zstdParamKey(name, constants) {
+    if (typescript_default.isNumericLiteral(name)) return String(Number(name.text));
+    if (typescript_default.isStringLiteral(name)) return name.text;
+    if (typescript_default.isComputedPropertyName(name)) {
+      const value = zlibOptionValue(name.expression, constants);
+      if (value !== void 0) return String(value);
+      const bare = strip6(name.expression);
+      if (typescript_default.isStringLiteralLike(bare)) return bare.text;
+    }
+    return void 0;
   }
   function zlibOptions(arg, mode, name) {
     const values = Object.fromEntries(Object.entries(ZLIB_OPTIONS).map(([key, [, , fallback]]) => [key, fallback]));
