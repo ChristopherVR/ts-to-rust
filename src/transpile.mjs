@@ -10870,6 +10870,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         else if (definedOf(element) === 'module') value = { type: 'bool', ir: { kind: 'isundefined', value: item.ir, negate: true } };
         else if (nullishOf(element) === 'module') {
           value = { type: 'bool', ir: nullishTest(item, inner => ({ kind: 'isundefined', value: inner.ir, negate: true })) };
+        } else if (unionOf(element)) {
+          // As a condition tests it (see `condition`).
+          value = { type: 'bool', ir: { kind: 'union', op: 'truthy', value: item.ir, type: 'bool' } };
+        } else if (unionOf(definedOf(element))) {
+          const name = '__tsr_chain' + chainCount++;
+          value = { type: 'bool', ir: { kind: 'bytefallback', left: { kind: 'optionalchain', input: item.ir, name,
+            then: { kind: 'union', op: 'truthy', value: { kind: 'variable', name }, type: 'bool' } }, right: FALSE } };
         } else if (['f64', 'text', 'bigint'].includes(element) || definedOf(element) || nullishOf(element)
             || unionAt(element)) {
           value = { type: 'bool', ir: { kind: 'truthy', value: item.ir } };
@@ -10879,8 +10886,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           value = { type: 'bool', ir: TRUE };
         }
       } else if (fnNode.text === 'String') {
-        const text = toText(item, fnNode);
-        value = text?.type ? text : { type: 'text', ir: text };
+        // toText gives the conversion's IR (a union's carries its own `type` field).
+        value = { type: 'text', ir: toText(item, fnNode) };
       } else {
         value = toNumber(item, fnNode);
       }

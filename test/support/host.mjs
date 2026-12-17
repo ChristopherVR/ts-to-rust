@@ -118,12 +118,17 @@ export function nativeDependencies(toml) {
 // It runs in `cwd` (by default the current directory), once for each of `envs` (environment
 // variables added to the current ones); the result is the run's, or with `envs` the runs'.
 export function runRust(rust, deps, names, cwd = undefined, envs = undefined) {
+  return runRustMain(rust, deps, mainRust(names), cwd, envs);
+}
+
+// `runRust` with the crate's `main.rs` given (`mod generated;` and a `main` calling it).
+export function runRustMain(rust, deps, main, cwd = undefined, envs = undefined) {
   mkdirSync(join(crate, 'src'), { recursive: true });
   const manifest = join(crate, 'Cargo.toml');
   const toml = `[package]\nname = "${appName}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${deps.join('\n')}\n\n[workspace]\n`;
   if (!existsSync(manifest) || readFileSync(manifest, 'utf8') !== toml) writeFileSync(manifest, toml);
   writeFileSync(join(crate, 'src', 'generated.rs'), rust);
-  writeFileSync(join(crate, 'src', 'main.rs'), mainRust(names));
+  writeFileSync(join(crate, 'src', 'main.rs'), main);
   const cargo = (command, ...rest) => success(run('cargo', [command, '--quiet', '--manifest-path', manifest,
     '--target-dir', targetDir, ...rest]));
   cargo('clippy', '--', '-D', 'warnings');

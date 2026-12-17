@@ -1062,3 +1062,15 @@ test('compile-time JS evaluator fails closed on non-deterministic and local-time
     assert.ok(state.failure?.message, `${label} should report a failure message`);
   }
 });
+
+// The host's time zone (no timeZone option) needs the jiff crate: the string comparison harness
+// builds such a module with the Cargo dependencies its header lists, as the command line writes
+// them to `generated.deps.toml`.
+test('local-time date formatting through the string harness builds with its Cargo dependencies', async t => {
+  await compareStrings(t, `
+export function local(): string {
+  const d = new Date(Date.UTC(2024, 0, 15, 12, 30));
+  return [d.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
+    d.toLocaleTimeString('en-GB'), d.getHours() >= 0 ? 'hours' : 'none'].join('|');
+}`, ['local']);
+});

@@ -590,11 +590,6 @@ export function createHost(ctx) {
     const properties = literalProperties(literal, what, ['name']);
     const name = properties ? properties.get('name') : literal;
     if (!name) fail(node, `${what}: the hash needs a name`);
-    // Node.js also takes its experimental SHA3 hashes here; compiled code has them for digest only.
-    const given = strip(ts.isShorthandPropertyAssignment(name) ? name.name : name);
-    if (what !== 'the digest algorithm' && ts.isStringLiteralLike(given) && /^sha3-/iu.test(given.text)) {
-      fail(node, `${what}: Node.js's experimental ${given.text} hash is supported only by digest`);
-    }
     return lower(name, locals, 'text', what);
   }
 

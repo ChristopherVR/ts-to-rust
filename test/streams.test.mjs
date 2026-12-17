@@ -553,6 +553,29 @@ export async function computed(): Promise<string> {
 `);
 });
 
+// A format cast from a string that is not one of the formats fails as in Node.js: a TypeError
+// whose code (ERR_INVALID_ARG_VALUE) its string does not show.
+test('a compression format outside the formats at run time throws Node.js\'s TypeError', async t => {
+  await matchesNode(t, `function make(kind: string, format: string): string {
+  try {
+    const stream = kind === 'd' ? new DecompressionStream(format as CompressionFormat) : new CompressionStream(format as CompressionFormat);
+    return 'ok ' + typeof stream.readable;
+  } catch (e) {
+    if (e instanceof TypeError) {
+      const code = (e as { code?: unknown }).code;
+      return [String(e), e.name, e.message, String(code)].join(' / ');
+    }
+    return 'other ' + String(e);
+  }
+}
+export async function formats(): Promise<string> {
+  const out: string[] = [];
+  for (const kind of ['d', 'c']) for (const f of ['zip', 'GZIP', '', 'gzip', 'deflate', 'deflate-raw']) out.push(make(kind, f));
+  return out.join('\\n');
+}
+`);
+});
+
 test('ReadableStream.from of an async generator settles in Node.js job order', async t => {
   // TypeScript's DOM library does not declare ReadableStream.from; @types/node does.
   const typeRoots = fileURLToPath(new URL('../node_modules/@types', import.meta.url));

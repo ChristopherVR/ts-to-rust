@@ -54,7 +54,7 @@ Tests compile emitted Rust and compare its behavior with Node's, across signal q
 
 1. Bundle the TypeScript with esbuild and run each named export in Node.
 2. Convert the same source with ts-to-rust (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`).
-3. Build the generated Rust with `clippy-driver --edition=2024 -Dwarnings` and run it.
+3. Build the generated Rust with `clippy-driver --edition=2024 -Dwarnings` and run it. A module that needs crates (its `generated.deps.toml`, such as `jiff` for dates in the host's time zone) builds with Cargo and Clippy instead, as `test/support/host.mjs` does.
 4. Require identical output, line by line.
 
 Rejection tests (`rejects`) require each unsupported case to fail with a given message and to leave earlier output in place. Other tests check deterministic output, bundler parity (esbuild, webpack and Vite builds of the same fixtures; see [Module resolution](modules/resolution.md#what-the-tests-prove)), compile-time evaluation against what Node builds, and interop results against Node running the real package.

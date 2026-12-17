@@ -265,3 +265,20 @@ export function f(): string { const a: A = new B(); return [1].map(a.show).join(
   ['a function as a string', `function add(a: number): number { return a; }
 export function f(): string { return String(add); }`, /converting a function to a string gives its JavaScript source text/u],
 ]));
+
+// String, Number and Boolean passed to map over arrays of unions (and of optional unions)
+// convert each element as JavaScript does.
+test('String, Number and Boolean map arrays of unions', async t => {
+  await compareStrings(t, `
+export function unions(): string {
+  const n = 1; const b = n > 0;
+  const s = n > 0 ? 'x' : 'y';
+  const u: (number | string)[] = [0, '', 'a', 2.5, NaN, ' 7 '];
+  const v: (number | boolean | string)[] = [n, b, s, -0, false, ''];
+  const w: (number | string | undefined)[] = [undefined, 0, 'z', 3];
+  return [[n, b].map(String).join(' '), [n, b].map(Number).join(' '), [n, b].map(Boolean).join(' '),
+    u.map(String).join(','), u.map(Number).join(','), u.map(Boolean).join(','),
+    v.map(String).join(','), v.map(Number).join(','), v.map(Boolean).join(','),
+    w.map(String).join(','), w.map(Boolean).join(',')].join('|');
+}`, ['unions']);
+});
