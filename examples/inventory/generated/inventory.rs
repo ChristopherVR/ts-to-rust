@@ -2256,6 +2256,142 @@ pub mod __tsr_date {
         if instant.is_nan() {
             return "Invalid Date".encode_utf16().collect();
         }
+        render(instant, to_zone, parts, digits, calendar)
+            .0
+            .encode_utf16()
+            .collect()
+    }
+
+    /// `Intl.DateTimeFormat.prototype.formatToParts` of a valid time: each part's type (from
+    /// `types`, one for each part) and text, separated by U+0001.
+    pub fn format_locale_parts(
+        instant: f64,
+        to_zone: fn(f64) -> f64,
+        parts: &[Part],
+        digits: &[char; 10],
+        calendar: Option<&Calendar>,
+        types: &[&str],
+    ) -> Vec<Vec<u16>> {
+        let (text, starts) = render(instant, to_zone, parts, digits, calendar);
+        if starts.is_empty() {
+            return ::std::vec![encode_part("literal", &text)];
+        }
+        starts
+            .iter()
+            .enumerate()
+            .map(|(index, start)| {
+                let end = starts.get(index + 1).copied().unwrap_or(text.len());
+                encode_part(types.get(index).copied().unwrap_or("literal"), &text[*start..end])
+            })
+            .collect()
+    }
+
+    /// A part of a range (src/transpile.mjs's `dateRanges`): literal text, or a part of one of
+    /// the range's formats; from both times (0), the start (1) or the end (2).
+    pub enum RangePart {
+        Literal(&'static str, u8),
+        Field(usize, usize, u8),
+    }
+
+    /// A format a range takes fields from: its parts and their types.
+    pub type RangeFormat<'a> = (&'a [Part], &'a [&'a str]);
+
+    const RANGE_SOURCES: [&str; 3] = ["shared", "startRange", "endRange"];
+
+    /// `Intl.DateTimeFormat.prototype.formatRangeToParts` of two valid times: the template of the
+    /// largest calendar field in which they differ (era, year, month, day, half of the day, hour,
+    /// minute, second, millisecond, or none), each part's type, value and source separated by
+    /// U+0001.
+    pub fn format_locale_range_parts(
+        start: f64,
+        end: f64,
+        to_zone: fn(f64) -> f64,
+        formats: &[RangeFormat],
+        digits: &[char; 10],
+        calendar: Option<&Calendar>,
+        templates: &[&[RangePart]],
+    ) -> Vec<Vec<u16>> {
+        let key = |instant: f64| {
+            let [year, month, day, hour, minute, second, ms, _] =
+                Date::fields_at(to_zone(instant)).map(|n| n as i64);
+            [
+                i64::from(year > 0),
+                year,
+                month,
+                day,
+                i64::from(hour >= 12),
+                hour,
+                minute,
+                second,
+                ms,
+            ]
+        };
+        let (first, second) = (key(start), key(end));
+        let category = first
+            .iter()
+            .zip(second.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(9);
+        let pieces = |instant: f64, (parts, _): &RangeFormat| {
+            let (text, starts) = render(instant, to_zone, parts, digits, calendar);
+            starts
+                .iter()
+                .enumerate()
+                .map(|(index, at)| {
+                    let stop = starts.get(index + 1).copied().unwrap_or(text.len());
+                    String::from(&text[*at..stop])
+                })
+                .collect::<Vec<_>>()
+        };
+        let starts: Vec<Vec<String>> = formats.iter().map(|f| pieces(start, f)).collect();
+        let ends: Vec<Vec<String>> = formats.iter().map(|f| pieces(end, f)).collect();
+        let encode = |kind: &str, value: &str, source: u8| {
+            let mut out = encode_part(kind, value);
+            out.push(1);
+            out.extend(RANGE_SOURCES[usize::from(source)].encode_utf16());
+            out
+        };
+        templates
+            .get(category)
+            .copied()
+            .unwrap_or_default()
+            .iter()
+            .map(|part| match *part {
+                RangePart::Literal(text, source) => encode("literal", text, source),
+                RangePart::Field(format, index, source) => {
+                    let values = if source == 2 { &ends } else { &starts };
+                    let value = values[format].get(index).map_or("", String::as_str);
+                    encode(formats[format].1.get(index).copied().unwrap_or("literal"), value, source)
+                }
+            })
+            .collect()
+    }
+
+    /// `formatRange`: the parts' text (which V8 leaves unnormalized).
+    pub fn join_range_parts(parts: &[Vec<u16>]) -> Vec<u16> {
+        parts
+            .iter()
+            .flat_map(|part| part.split(|unit| *unit == 1).nth(1).unwrap_or_default())
+            .copied()
+            .collect()
+    }
+
+    fn encode_part(kind: &str, value: &str) -> Vec<u16> {
+        let mut out: Vec<u16> = kind.encode_utf16().collect();
+        out.push(1);
+        out.extend(value.encode_utf16());
+        out
+    }
+
+    /// The text of a valid time in a format, and where each part starts in it (none when the
+    /// whole text replaces the parts).
+    fn render(
+        instant: f64,
+        to_zone: fn(f64) -> f64,
+        parts: &[Part],
+        digits: &[char; 10],
+        calendar: Option<&Calendar>,
+    ) -> (String, Vec<usize>) {
         let time = to_zone(instant);
         let [
             mut year,
@@ -2279,7 +2415,7 @@ pub mod __tsr_date {
                 CalendarKind::Persian => persian_date(days),
                 CalendarKind::Hebrew => match hebrew_date(days) {
                     Some(date) => date,
-                    None => return calendar.overflow.encode_utf16().collect(),
+                    None => return (String::from(calendar.overflow), Vec::new()),
                 },
             };
             let index = calendar
@@ -2294,7 +2430,9 @@ pub mod __tsr_date {
             (if year > 0 { year } else { 1 - year }, None)
         };
         let mut out = String::new();
+        let mut starts = Vec::with_capacity(parts.len());
         for part in parts {
+            starts.push(out.len());
             let mut number = |n: i64, two| decimal(&mut out, digits, n, if two { 2 } else { 1 });
             match *part {
                 Part::Literal(text) => out.push_str(text),
@@ -2365,7 +2503,7 @@ pub mod __tsr_date {
                 Part::Era(names) => out.push_str(era.unwrap_or(names[usize::from(year > 0)])),
             }
         }
-        out.encode_utf16().collect()
+        (out, starts)
     }
 
     pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
