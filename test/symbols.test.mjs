@@ -1061,6 +1061,27 @@ export function f(): string {
 `, ['f']);
 });
 
+// A declared symbol field may also be a narrower union than the index value type: it is stored
+// in the index and read back as that union.
+test('declared symbol fields of a narrower union than the open symbol index', async t => {
+  await compareStrings(t, `
+const tag = Symbol('tag');
+const other = Symbol('other');
+type Row = { title: string; [tag]: number | boolean; [key: symbol]: number | string | boolean };
+function flip(row: Row): string { const v = row[tag]; row[tag] = typeof v === 'number' ? v > 0 : 1; return typeof row[tag]; }
+export function f(): string {
+  const row: Row = { title: 'one', [tag]: 1, [other]: 'x' };
+  const a = row[tag];
+  row[tag] = true;
+  const b = row[tag];
+  const k: symbol = other;
+  const copy: Row = { ...row, [tag]: 2 };
+  return typeof a + a + typeof b + b + String(row[k]) + Object.getOwnPropertySymbols(row).length + (tag in row)
+    + flip(copy) + flip(copy) + String(copy[tag]) + String(row[tag] === true);
+}
+`, ['f']);
+});
+
 test('open symbol index rejects copies that would share or lose symbol entries', async t => {
   await rejects(t, [
     ['named properties cannot disappear into a dictionary', `export function f(): number {
@@ -1073,12 +1094,6 @@ test('open symbol index rejects copies that would share or lose symbol entries',
       const other: { title: string; [k: symbol]: number | string } = { ...numeric };
       return other.title;
     }`, /preserve its index signature/u],
-    ['incompatible value types', `const key = Symbol('key');
-      type Other = { title: string; [key]: number | boolean; [s: symbol]: number | string | boolean };
-      export function f(): string {
-        const row: Other = { title: 'one', [key]: 1 };
-        return row.title;
-      }`, /must match the value type/u],
   ], 'type Row = { title: string; [key: symbol]: string };\n');
 });
 

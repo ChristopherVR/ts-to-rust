@@ -321,6 +321,38 @@ export async function asyncData(): Promise<string> {
 `);
 });
 
+// A value the package threw that is not plain data (an Error with own properties, an object with a
+// custom prototype, accessors or symbol keys) stays in JavaScript: the program's reads, writes,
+// key lists and JSON of it run there, getters included.
+test('fields of thrown package objects with prototypes, accessors and symbol keys are read in JavaScript', async t => {
+  const kit = {
+    'package.json': JSON.stringify({ name: 'odd-errors', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `export function coded(): number;\nexport function accessor(): number;\nexport function keyed(): number;\n`,
+    'index.js': `
+      let reads = 0;
+      exports.coded = () => { const e = new Error('boom'); e.code = 'E_ONE'; e.count = 3; throw e; };
+      const proto = { get code() { reads++; return 'P' + reads; }, kind: 'proto' };
+      exports.accessor = () => { const o = Object.create(proto); o.own = 1; throw o; };
+      exports.keyed = () => { throw { [Symbol('s')]: 1, plain: 'yes' }; };
+    `,
+  };
+  await matchesNode(t, [{ 'odd-errors': kit }], ['odd-errors'], `
+import { coded, accessor, keyed } from 'odd-errors';
+export function main(): string {
+  let out = '';
+  try { coded(); } catch (e: any) { out += String(e.message) + '/' + String(e.code) + '/' + String(e.count) + '/' + typeof e.code; }
+  try { accessor(); } catch (e: any) { out += '|' + String(e.code) + '/' + String(e.code) + '/' + String(e.kind) + '/' + String(e.own); }
+  try { keyed(); } catch (e: any) { out += '|' + String(e.plain) + Object.keys(e).join() + JSON.stringify(e); }
+  try { coded(); } catch (e: any) { e.code = 'E_TWO'; out += '|' + String(e.code) + Object.keys(e).join() + JSON.stringify(e); }
+  try { accessor(); } catch (e: any) { out += '|' + JSON.stringify(e) + String(e.code) + Object.keys(e).join(); }
+  try { accessor(); } catch (e: any) {
+    out += '|' + ('code' in e) + Object.hasOwn(e, 'code') + Object.hasOwn(e, 'own') + delete e.own + ('own' in e) + Object.values(e).length;
+  }
+  return out;
+}
+`);
+});
+
 test('primitive throws and promise rejections cross the JavaScript boundary in both directions', async t => {
   const kit = {
     'package.json': JSON.stringify({ name: 'reasons', main: 'index.js', types: 'index.d.ts' }),

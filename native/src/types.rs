@@ -709,14 +709,32 @@ impl Scalar {
     /// Primitives can be combined with a Date, a typed array, or any combination of
     /// Buffer, numeric typed arrays and one ordinary array or class. Keep the traceable member last.
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
-        // A namespace alongside primitives (`typeof ns | number | string`).
+        // A namespace alongside primitives (`typeof ns | number | string`) and at most one array
+        // or class handle, kept last.
         if let Some(&module) = members.iter().find(|member| member.is_module()) {
-            let ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, module]
+            let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, module]
                 .into_iter()
                 .filter(|member| members.contains(member))
                 .collect();
-            let known = members.iter().all(|member| ordered.contains(member));
-            return (known && ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
+            let rest: Vec<Self> = members
+                .iter()
+                .copied()
+                .filter(|member| !ordered.contains(member))
+                .collect();
+            match rest.as_slice() {
+                [] => {}
+                [object] => {
+                    match object.def() {
+                        Def::Array(element)
+                            if !matches!(element.def(), Def::Fn(..) | Def::Func(..)) => {}
+                        Def::Class(_) => {}
+                        _ => return None,
+                    }
+                    ordered.push(*object);
+                }
+                _ => return None,
+            }
+            return (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
         }
         // A PromiseLike value: a promise or an instance of one of the thenable classes' roots.
         if let [promise, objects @ ..] = members

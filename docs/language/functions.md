@@ -123,21 +123,35 @@ JavaScript reads the method once and calls it with `this` undefined. This works 
 
 The callback gets the arguments the caller passes, up to the method's own parameters. The object must be `this`, a constant, or a name the program never assigns, and nothing may assign the method.
 
+Passed to a built-in caller (an array method, `then`, `catch`, `finally`, `replace`, `Array.from`, ...), these throw the `TypeError` Node.js throws, when the caller calls them:
+
+- A class's method whose first step reads a property of `this` (`return this.lines.length`, `this.lines.push(x)`, `if (this.#count > 0)`): `Cannot read properties of undefined (reading 'lines')`. Its parameters must be plain names. A caller that never calls it (`[].forEach(log.add)`, `sort` of one element) throws nothing, as in Node.js.
+- A built-in method that checks its `this` first, on strings, arrays, Maps, Sets, numbers, dates, regular expressions, promises, typed arrays and the other built-in classes: `[1].map(text.charAt)` throws `String.prototype.charAt called on null or undefined`. The message is the one the compiler's Node.js gives.
+
 These fail at conversion:
 
-- A method that uses `this`, also when an override in a subclass does. Node.js would throw a `TypeError` when it reads `this`. Pass an arrow function instead (`xs.forEach(x => log.add(x))`).
-- Other built-in methods (`xs.map(text.charAt)`). Most of them throw a `TypeError` without their object.
+- A method that uses `this` other than by reading a property of it first (`console.log(x); this.lines.push(x)`), also when an override in a subclass does, an object literal's method that uses `this`, and a method that uses `this` passed to a function of the program (which could call it with a `this` of its own). Pass an arrow function instead (`xs.forEach(x => log.add(x))`).
+- Built-in methods that work without their object or do not check it first (`obj.hasOwnProperty`).
 - A method with a rest parameter, one that a subclass overrides, and a method passed where the caller gives it its own `this` (`xs.map(obj.method, obj)`, event listeners).
 
 ### `name` and `length`
 
-`f.name` and `f.length` of a function the program declares are constants: a function declaration, a `const` arrow or function expression, a class's method (static or not) and an object literal's method or arrow property. `name` is the name JavaScript gives the function (`add`, the variable name of `const arrow = () => ...`, the method's key). `length` counts the parameters before the first one with a default or the rest parameter. `typeof f` is `"function"`.
+`f.name` and `f.length` of a function the program declares are constants: a function declaration, an arrow or function expression in a `const` or `let`, a class's method (static or not), a class field holding an arrow or function expression, and an object literal's method or arrow property. `name` is the name JavaScript gives the function (`add`, the variable name of `const arrow = () => ...`, the method's or field's key). A `let` the program assigns keeps its `name` when every assignment is an arrow or anonymous function expression (`handler = () => ...`), since JavaScript names each after the variable. `length` counts the parameters before the first one with a default or the rest parameter. `typeof f` is `"function"`.
+
+`String(f)`, `` `${f}` ``, `'' + f` and `f.toString()` of such a function give its source text as Node.js prints it when it runs the TypeScript file itself. Node.js strips the types by replacing them with spaces, so the text is the function's text in the file with its TypeScript syntax blanked out:
+
+```ts
+function add(a: number, b: number): number { return a + b; }
+String(add); // 'function add(a        , b        )         { return a + b; }'
+```
+
+A method's text starts at its name (or `async`, `*`, `get`), not at `static`. A program bundled with esbuild or compiled with `tsc` prints other text, since those tools reprint the code.
 
 These fail at conversion:
 
 - The `name` and `length` of other function values, such as a function parameter, and of a local function used only for them.
-- `length` of a method a subclass overrides.
-- `String(f)` and other conversions of a function to a string. JavaScript gives the function's source text, which depends on the tool that turned the TypeScript into JavaScript: esbuild, `tsc` and Node.js's type stripping each print it differently.
+- `length` of a method a subclass overrides, and of a `let` the program assigns.
+- `String(f)` of other function values, of a function the compiler's earlier rewrites changed, of a decorated method, and of a file Node.js cannot strip (enums, namespaces, parameter properties).
 
 ### Shared cells
 

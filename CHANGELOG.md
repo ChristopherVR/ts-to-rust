@@ -11,6 +11,14 @@ release workflow uses it as the GitHub release notes.
   compiler to build. Parameters are literals or constants, checked by zstd at run time as in
   Node.js. `scripts/zstd-compare.mjs` checks them against Node.js on generated inputs. On `wasm32`
   they call Node.js's own `node:zlib`. The Zstandard stream classes still fail at conversion.
+- Function values: a class's method that reads `this` first, or a built-in method, passed to a
+  built-in caller without its object throws Node.js's `TypeError` when called. Arrows in `let`
+  locals and class fields have their `name` and `length`, and `String(f)` of a declared function
+  gives the source text Node.js prints when it runs the TypeScript file. A namespace can share a
+  union with one class or array type (`typeof ns | Box`). A declared symbol field can be a narrower
+  union than its record's open symbol index. In interop mode, reading a property of a caught package
+  object that has a custom prototype, accessors or symbol keys gives its value in JavaScript
+  (getters run) rather than `undefined`, and so do writes, key lists and `JSON.stringify` of it.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`

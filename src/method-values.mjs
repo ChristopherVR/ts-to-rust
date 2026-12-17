@@ -4,14 +4,20 @@
 //   `xs.map(parseFloat)`). JavaScript reads the method once and calls it with `this` undefined.
 //   A method that does not use `this` (or a bound built-in such as `Intl.NumberFormat`'s
 //   `format`) behaves the same when called through its object, so the reference becomes an arrow
-//   function passing the arguments on (`(a) => fmt.format(a)`). A method that uses `this` would
-//   throw a TypeError in Node.js, so it fails at conversion.
+//   function passing the arguments on (`(a) => fmt.format(a)`). A class's method whose first step
+//   reads a property of `this`, and a built-in method that checks its `this` first, throw a
+//   TypeError when called: the reference becomes an arrow function throwing it. Other methods
+//   that use `this` fail at conversion.
 // - `f.name` and `f.length` of a function the program declares (`add.name`, `arrow.length`,
 //   `obj.method.name`), which are constants.
+// - `String(f)` of such a function: its source text as Node.js runs the TypeScript file, with
+//   the TypeScript syntax blanked out by Node.js's own type stripping.
 //
 // The compiler edits the sources, builds the program again from the edited text (TypeScript
 // checks it) and compiles that program; diagnostics point at the source as written. An edit the
 // rebuilt program does not accept is dropped, and the lowering reports the original form.
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import ts from 'typescript';
 import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
@@ -87,11 +93,14 @@ function editAt(list, position) {
 // The symbols of names and properties some statement assigns (`x = ...`, `obj.m = ...`, `x++`).
 function assignedSymbols(files, checker) {
   const symbols = new Set();
-  const add = target => {
+  // Names some statement assigns other than an anonymous function (`f = () => 1` names it `f`).
+  const other = new Set();
+  const add = (target, anonymous = false) => {
     target = strip(target);
     if (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) {
       const symbol = checker.getSymbolAtLocation(target);
       if (symbol) symbols.add(symbol);
+      if (symbol && !(anonymous && ts.isIdentifier(target))) other.add(symbol);
     } else if (ts.isArrayLiteralExpression(target)) {
       for (const element of target.elements) add(ts.isSpreadElement(element) ? element.expression
         : ts.isBinaryExpression(element) && element.operatorToken.kind === K.EqualsToken ? element.left : element);
@@ -106,13 +115,22 @@ function assignedSymbols(files, checker) {
     }
   };
   for (const file of files) (function visit(node) {
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment && node.operatorToken.kind <= K.LastAssignment) add(node.left);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment && node.operatorToken.kind <= K.LastAssignment) {
+      add(node.left, node.operatorToken.kind === K.EqualsToken && anonymousFunction(node.right));
+    }
     else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
       && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) add(node.operand);
     else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) add(node.initializer);
     ts.forEachChild(node, visit);
   })(file);
+  symbols.other = other;
   return symbols;
+}
+
+// An anonymous function definition, which an assignment to a name or a binding names after it.
+function anonymousFunction(node) {
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  return (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && !node.name;
 }
 
 function collect(files, checker, assigned, fail) {
@@ -131,6 +149,7 @@ function collect(files, checker, assigned, fail) {
       for (const file of files) (function visit(node) {
         if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
             && !(ts.isPropertyAccessExpression(node.parent) && ['name', 'length'].includes(node.parent.name.text))
+            && !stringConversion(checker, node)
             && !((ts.isVariableDeclaration(node.parent) || ts.isFunctionDeclaration(node.parent)) && node.parent.name === node)) {
           const read = checker.getSymbolAtLocation(node);
           if (read) usedSymbols.add(read);
@@ -143,14 +162,14 @@ function collect(files, checker, assigned, fail) {
   for (const file of files) {
     const list = [];
     let count = 0;
-    const fresh = () => {
+    const fresh = (prefix = '__tsr_arg') => {
       let name;
-      do name = `__tsr_arg${count++}`; while (file.identifiers?.has(name));
+      do name = `${prefix}${count++}`; while (file.identifiers?.has(name));
       return name;
     };
     const context = { file, checker, assigned, fail, fresh, list, classes, used };
     (function visit(node) {
-      if (methodArgument(context, node) || functionProperty(context, node)) return;
+      if (methodArgument(context, node) || functionProperty(context, node) || functionText(context, node)) return;
       ts.forEachChild(node, visit);
     })(file);
     if (list.length) edits.set(file, list);
@@ -211,7 +230,7 @@ function callbackCall(context, node) {
   const declaration = signature?.declaration;
   if (!declaration) return undefined;
   const source = declaration.getSourceFile();
-  if (!isLibFile(source)) return { call, array: false };
+  if (!isLibFile(source)) return { call, array: false, lib: false };
   if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(callee)) return undefined;
   const name = callee.name.text;
   if (!CALLERS.has(name)) return undefined;
@@ -221,7 +240,7 @@ function callbackCall(context, node) {
   const receiverType = context.checker.getTypeAtLocation(callee.expression);
   const array = context.checker.isArrayType?.(receiverType) || context.checker.isTupleType?.(receiverType)
     || /Array$/u.test(receiverType.getSymbol()?.name ?? '');
-  return { call, array };
+  return { call, array, lib: true };
 }
 
 // The contextual signature's parameter count for the function value at `node`, or undefined when
@@ -272,6 +291,7 @@ function methodArgument(context, node) {
     if (property && !fromLib && (ts.isArrowFunction(property) || ts.isFunctionExpression(property))) {
       // A property holding a function: an arrow keeps the `this` it was made with.
       if (ts.isFunctionExpression(property) && usesThis(property)) {
+        if (ts.isPropertyDeclaration(declared) && throwingReference(context, node, place, declared, property, symbol)) return true;
         fail(node, `${label} is a function passed without its object, and it uses \`this\` (or \`arguments\`):`
           + ' JavaScript calls it with `this` undefined, so reading `this` throws a TypeError in Node.js;'
           + ` pass an arrow function that calls it on its object (\`(x) => ${label}(x)\`)`);
@@ -289,6 +309,15 @@ function methodArgument(context, node) {
       if (staticReceiver) {
         if (place.array && (receiver.text === 'Math' || receiver.text === 'Number' && /^is/u.test(node.name.text))) return false;
       } else if (BOUND.get(ownerName) !== node.name.text) {
+        const message = place.lib && builtinMessage(ownerName, node.name.text);
+        if (message && stableReceiver(context, receiver) && !context.assigned.has(symbol)) {
+          const type = checker.getTypeAtLocation(node);
+          const signatures = type.getCallSignatures();
+          if (signatures.length === 1) {
+            pushThrow(context, node, checker.getReturnTypeOfSignature(signatures[0]), message);
+            return true;
+          }
+        }
         fail(node, `${label} is a built-in method passed without its object: JavaScript calls it with \`this\` undefined,`
           + ' and most built-in methods then throw a TypeError; pass an arrow function that calls it on its object');
       }
@@ -298,6 +327,7 @@ function methodArgument(context, node) {
       const implementation = methods.find(item => item.body) ?? methods[0];
       if (!implementation.body) return false;
       if (usesThis(implementation) || overrides(context, implementation).some(member => !member.parameters || usesThis(member))) {
+        if (throwingReference(context, node, place, implementation, implementation, symbol)) return true;
         fail(node, `${label} is a method passed without its object, and it uses \`this\` (or \`super\` or \`arguments\`):`
           + ' JavaScript calls it with `this` undefined, so reading `this` throws a TypeError in Node.js;'
           + ` pass an arrow function that calls it on its object (\`(x) => ${label}(x)\`)`);
@@ -318,18 +348,135 @@ function methodArgument(context, node) {
   return true;
 }
 
+// A class's method (or a field holding a function expression) passed without its object to a
+// built-in caller, which calls it with `this` undefined: when the method's first step reads a
+// property of `this`, the call throws Node.js's TypeError before anything else happens, so the
+// reference becomes an arrow function throwing it. Classes are strict code, so `this` stays
+// undefined. A caller of the program could call it with a `this` of its own (`f.call(obj)`).
+function throwingReference(context, node, place, member, fn, symbol) {
+  if (!place.lib || !ts.isClassLike(member.parent)) return false;
+  if (fn.asteriskToken || fn.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) return false;
+  if (overrides(context, member).length || context.assigned.has(symbol)) return false;
+  if (!stableReceiver(context, strip(node.expression))) return false;
+  const key = firstThisRead(context.checker, fn);
+  if (key === undefined) return false;
+  const signature = context.checker.getSignatureFromDeclaration(fn);
+  if (!signature) return false;
+  pushThrow(context, node, context.checker.getReturnTypeOfSignature(signature),
+    `Cannot read properties of undefined (reading '${key}')`);
+  return true;
+}
+
+// Replace the function reference `node` with an arrow function that throws a TypeError with
+// `message`, declaring the method's result type so that the caller's types stay the same.
+// The throw is a function declared at the end of the module, so that a caller inlining the arrow
+// function calls it rather than writing code after a throw.
+function pushThrow(context, node, result, message) {
+  const type = context.checker.typeToString(result, node, ts.TypeFormatFlags.NoTruncation);
+  const name = context.fresh('__tsr_unbound');
+  context.list.push({ start: node.getStart(context.file), end: node.end, text: `((): ${type} => ${name}())` });
+  context.list.push({ start: context.file.end, end: context.file.end,
+    text: `\nconst ${name} = (): ${type} => { throw new TypeError(${JSON.stringify(message)}); };\n` });
+}
+
+// The message of the TypeError a built-in method throws when called with `this` undefined, as
+// the compiler's own Node.js gives it (these methods check `this` before their arguments), or
+// undefined when it does not throw one.
+const RECEIVER_CHECKED = new Set(['String', 'Array', 'ReadonlyArray', 'Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'Number',
+  'Boolean', 'BigInt', 'Symbol', 'Date', 'RegExp', 'Promise', 'WeakMap', 'WeakSet', 'ArrayBuffer', 'DataView',
+  'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+  'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']);
+function builtinMessage(owner, name) {
+  if (!RECEIVER_CHECKED.has(owner)) return undefined;
+  const constructor = globalThis[owner.replace(/^Readonly/u, '')];
+  const method = Object.hasOwn(constructor.prototype, name) ? constructor.prototype[name]
+    : Object.hasOwn(Object.getPrototypeOf(constructor.prototype), name) && Object.getPrototypeOf(constructor.prototype) !== Object.prototype
+      ? Object.getPrototypeOf(constructor.prototype)[name] : undefined;
+  if (typeof method !== 'function') return undefined;
+  try {
+    method.call(undefined);
+  } catch (error) {
+    if (error instanceof TypeError) return error.message;
+  }
+  return undefined;
+}
+
+// The property key of the read of `this` that a function's body evaluates before anything else
+// (`return this.items.length`, `this.log(x)`), or undefined. Parameters must be plain names.
+function firstThisRead(checker, fn) {
+  if (!fn.body || !ts.isBlock(fn.body)) return undefined;
+  if (fn.parameters.some(parameter => parameter.initializer || !ts.isIdentifier(parameter.name)
+    || parameter.dotDotDotToken)) return undefined;
+  const first = fn.body.statements[0];
+  if (!first) return undefined;
+  let start;
+  if (ts.isExpressionStatement(first) || ts.isIfStatement(first) || ts.isSwitchStatement(first)) start = first.expression;
+  else if (ts.isReturnStatement(first) || ts.isThrowStatement(first)) start = first.expression;
+  else if (ts.isVariableStatement(first)) start = first.declarationList.declarations[0]?.initializer;
+  return start && leadingThisRead(checker, start);
+}
+
+function leadingThisRead(checker, node) {
+  for (;;) {
+    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)
+        || ts.isNonNullExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
+    else if (ts.isPropertyAccessExpression(node)) {
+      if (node.expression.kind !== K.ThisKeyword) {
+        node = node.expression;
+        continue;
+      }
+      if (node.questionDotToken) return undefined;
+      // A write evaluates its right side before it fails.
+      let use = node;
+      while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      if (ts.isBinaryExpression(parent) && parent.left === use && parent.operatorToken.kind >= K.FirstAssignment
+          && parent.operatorToken.kind <= K.LastAssignment) return undefined;
+      if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && parent.operand === use
+          && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return undefined;
+      if (ts.isDeleteExpression(parent)) return undefined;
+      // V8 names a private field in the message, but the class for a private method or accessor.
+      if (ts.isPrivateIdentifier(node.name)
+          && !checker.getSymbolAtLocation(node.name)?.declarations?.every(ts.isPropertyDeclaration)) return undefined;
+      return node.name.text;
+    } else if (ts.isElementAccessExpression(node)) {
+      if (node.expression.kind === K.ThisKeyword) return undefined;
+      node = node.expression;
+    } else if (ts.isCallExpression(node) || ts.isTaggedTemplateExpression(node)) node = ts.isCallExpression(node) ? node.expression : node.tag;
+    else if (ts.isBinaryExpression(node)) {
+      const operator = node.operatorToken.kind;
+      if (operator >= K.FirstAssignment && operator <= K.LastAssignment) {
+        if (operator !== K.EqualsToken || !ts.isIdentifier(node.left)) return undefined;
+        node = node.right;
+      } else node = node.left;
+    } else if (ts.isConditionalExpression(node)) node = node.condition;
+    else if (ts.isTemplateExpression(node)) {
+      if (!node.templateSpans.length) return undefined;
+      node = node.templateSpans[0].expression;
+    } else if (ts.isPrefixUnaryExpression(node)) {
+      if (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) return undefined;
+      node = node.operand;
+    } else if (ts.isTypeOfExpression(node) || ts.isVoidExpression(node)) node = node.expression;
+    else return undefined;
+  }
+}
+
 // The function `node` refers to, with the name JavaScript gives it, if it is one the program
 // declares and nothing replaces.
-function knownFunction(context, node) {
+// `nameOnly`: only its name is asked, which stays the same when every assignment to a binding
+// is an anonymous function (each is named after the binding).
+function knownFunction(context, node, nameOnly = false) {
   const { checker } = context;
   node = strip(node);
   const symbol = resolveAlias(checker, checker.getSymbolAtLocation(node));
-  if (!symbol || context.assigned.has(symbol)) return undefined;
+  const renamed = item => context.assigned.has(item)
+    && !(nameOnly && ts.isIdentifier(node) && !context.assigned.other.has(item));
+  if (!symbol || renamed(symbol)) return undefined;
   const declarations = symbol.declarations ?? [];
   if (!declarations.length || declarations.some(item => isLibFile(item.getSourceFile()))) return undefined;
   if (ts.isIdentifier(node)) {
     const own = checker.getSymbolAtLocation(node);
-    if (own && context.assigned.has(own)) return undefined;
+    if (own && renamed(own)) return undefined;
     // A local only read for its `name` or `length` would be unused.
     const local = declarations[0].parent && !ts.isSourceFile(ts.isVariableDeclaration(declarations[0])
       ? declarations[0].parent.parent.parent : declarations[0].parent);
@@ -347,6 +494,7 @@ function knownFunction(context, node) {
     if (node.getSourceFile() === declaration.getSourceFile() && node.pos < declaration.end) return undefined;
     const value = strip(declaration.initializer);
     if (!ts.isArrowFunction(value) && !ts.isFunctionExpression(value)) return undefined;
+    if (context.assigned.has(symbol) && (value.name || !anonymousFunction(declaration.initializer))) return undefined;
     return { name: value.name?.text ?? declaration.name.text, declaration: value };
   }
   if (!ts.isPropertyAccessExpression(node) || node.questionDotToken || !stableReceiver(context, node.expression)) return undefined;
@@ -355,6 +503,11 @@ function knownFunction(context, node) {
   let fn;
   if (ts.isMethodDeclaration(declaration)) fn = declaration;
   else if (ts.isPropertyAssignment(declaration) && ts.isObjectLiteralExpression(declaration.parent)) {
+    const value = strip(declaration.initializer);
+    if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) fn = value;
+  } else if (ts.isPropertyDeclaration(declaration) && ts.isClassLike(declaration.parent) && declaration.initializer
+      && !ts.isPrivateIdentifier(declaration.name) && !overrides(context, declaration).length) {
+    // A class field holding a function is named after the field, like a binding.
     const value = strip(declaration.initializer);
     if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) fn = value;
   }
@@ -414,11 +567,95 @@ function functionProperty(context, node) {
       && parent.operatorToken.kind <= K.LastAssignment) return false;
   if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && parent.operand === use) return false;
   if (ts.isDeleteExpression(parent)) return false;
-  const fn = knownFunction(context, node.expression);
+  const fn = knownFunction(context, node.expression, node.name.text === 'name');
   if (!fn) return false;
   // An override in a subclass may take other parameters.
   if (node.name.text === 'length' && ts.isMethodDeclaration(fn.declaration) && overrides(context, fn.declaration).length) return false;
   const text = node.name.text === 'name' ? JSON.stringify(fn.name) : String(functionLength(fn.declaration));
   context.list.push({ start: node.getStart(context.file), end: node.end, text });
+  return true;
+}
+
+// Whether the function reference `node` is converted to a string where it stands: `String(f)`,
+// `${f}`, an operand of `+` or the receiver of `f.toString()`.
+function stringConversion(checker, node) {
+  let use = node;
+  while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+  const parent = use.parent;
+  if (!parent) return undefined;
+  if (ts.isCallExpression(parent) && parent.arguments.length === 1 && parent.arguments[0] === use
+      && ts.isIdentifier(parent.expression) && parent.expression.text === 'String') {
+    const declaration = checker.getSymbolAtLocation(parent.expression)?.declarations?.[0];
+    return declaration && isLibFile(declaration.getSourceFile()) ? { start: parent, end: parent } : undefined;
+  }
+  if (ts.isTemplateSpan(parent) && parent.expression === use) return { start: use, end: use };
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.PlusToken) return { start: use, end: use };
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === use && parent.name.text === 'toString'
+      && !parent.questionDotToken && ts.isCallExpression(parent.parent) && parent.parent.expression === parent
+      && !parent.parent.arguments.length) return { start: parent.parent, end: parent.parent };
+  return undefined;
+}
+
+// Files as Node.js runs them: the original text with its TypeScript syntax blanked out.
+const strippedTexts = new Map();
+function strippedText(fileName) {
+  if (strippedTexts.has(fileName)) return strippedTexts.get(fileName);
+  let entry;
+  try {
+    const original = readFileSync(fileName, 'utf8');
+    // `stripTypeScriptTypes` warns once that it is experimental.
+    const warn = process.emitWarning;
+    process.emitWarning = () => {};
+    let stripped;
+    try {
+      stripped = stripTypeScriptTypes(original, { mode: 'strip' });
+    } finally {
+      process.emitWarning = warn;
+    }
+    // Type stripping replaces syntax with spaces and keeps every other character in place.
+    if (stripped.length === original.length) entry = { original, stripped };
+  } catch {
+    entry = undefined;
+  }
+  strippedTexts.set(fileName, entry);
+  return entry;
+}
+
+// Where V8's source text of a function starts: at `async`, a generator's `*`, `get` or `set`,
+// or the name of a method (not at `static` or other modifiers), at `function` or `async` of a
+// declaration, and at the start of an arrow function or function expression.
+function sourceStart(fn, file) {
+  const async = fn.modifiers?.find(modifier => modifier.kind === K.AsyncKeyword);
+  if (fn.modifiers?.some(ts.isDecorator)) return undefined;
+  if (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) return fn.getStart(file);
+  if (async) return async.getStart(file);
+  if (ts.isFunctionDeclaration(fn)) return fn.getChildren(file).find(child => child.kind === K.FunctionKeyword)?.getStart(file);
+  if (ts.isMethodDeclaration(fn)) return (fn.asteriskToken ?? fn.name).getStart(file);
+  return undefined;
+}
+
+// `String(f)` of a function the program declares: the function's source text as Node.js runs the
+// TypeScript file. Node.js strips the types (replacing them with spaces), so the text is the
+// original's with its TypeScript syntax blanked out. esbuild and tsc reprint the code instead.
+function functionText(context, node) {
+  if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return false;
+  if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) return false;
+  const place = stringConversion(context.checker, node);
+  if (!place) return false;
+  const type = context.checker.getTypeAtLocation(node);
+  if (!type.getCallSignatures().length || type.getConstructSignatures().length) return false;
+  const fn = knownFunction(context, node);
+  if (!fn || !fn.declaration.body) return false;
+  const file = fn.declaration.getSourceFile();
+  const start = sourceStart(fn.declaration, file);
+  if (start === undefined) return false;
+  const texts = strippedText(file.fileName);
+  if (!texts) return false;
+  // An earlier rewrite may have edited the file: find the function's text in the original.
+  const written = file.text.slice(start, fn.declaration.end);
+  const at = texts.original.indexOf(written);
+  if (at < 0 || texts.original.indexOf(written, at + 1) >= 0) return false;
+  const text = texts.stripped.slice(at, at + written.length).trimStart();
+  context.list.push({ start: place.start.getStart(context.file), end: place.end.end, text: JSON.stringify(text) });
   return true;
 }

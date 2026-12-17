@@ -252,18 +252,81 @@ export function names(): string {
 `, ['names']);
 });
 
+// A class's method whose first step reads `this`, and a built-in method, passed without their
+// object throw Node.js's TypeError when the caller calls them.
+test('methods using this throw TypeError without their object', async t => {
+  await compareStrings(t, `
+class Log { lines: string[] = []; #count = 0; add(x: string): void { this.lines.push(x); }
+  size(): number { return this.#count; } }
+const attempt = (f: () => string): string => { try { return f(); } catch (e) { return (e instanceof TypeError) + ' ' + (e as Error).message; } };
+export function methods(): string {
+  const log = new Log();
+  return [attempt(() => { ['a'].forEach(log.add); return 'done'; }), attempt(() => [1].map(log.size).join()),
+    attempt(() => { ([] as string[]).forEach(log.add); return 'empty'; }), attempt(() => String([3].sort(log.size).length))].join('|');
+}
+export function builtins(): string {
+  const s = 'abc'; const m = new Map<number, string>(); const xs = [1, 2]; const n = 1;
+  return [attempt(() => [1].map(s.charAt).join()), attempt(() => [1].map(m.get).join()), attempt(() => [1].map(xs.indexOf).join()),
+    attempt(() => [1.5].map(n.toFixed).join()), attempt(() => String(([] as number[]).map(s.charAt).length))].join('|');
+}
+export async function later(): Promise<string> {
+  const log = new Log();
+  return Promise.resolve('q').then(log.add).then(() => 'ok', (e: unknown) => (e as Error).message);
+}
+`, ['methods', 'builtins', 'later'], {}, true);
+});
+
+// Arrows stored in locals and class fields take the binding's name, as JavaScript names them.
+test('function values in locals and fields give their name and length', async t => {
+  await compareStrings(t, `
+class Handlers { onClick = (x: number, y: number) => x + y; static parse = function (s: string) { return s.length; }; }
+export function names(): string {
+  let current = (a: number) => a;
+  const before = current.name;
+  current = (a: number) => a * 2;
+  const h = new Handlers();
+  return before + current.name + current(2) + h.onClick.name + h.onClick.length + Handlers.parse.name + Handlers.parse.length + h.onClick(1, 2);
+}
+`, ['names']);
+});
+
+// Node.js runs a TypeScript file by blanking its types: a function's source text is the original
+// text with the TypeScript syntax replaced by spaces.
+test('a function converted to a string gives its source text as Node.js runs the file', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', `
+export function add(a: number, b: number): number { return a + b; }
+class Shape { static   async make<T>(x: T): Promise<T> { return x; } *points(): Generator<number> { yield 1; } area(): number { return 2; } }
+const arrow = <T,>(x: T): T => x;
+const helpers = { up(s: string): string { return s.toUpperCase(); }, tag: async (s: string) => '<' + s + '>' };
+export function texts(): string {
+  const s = new Shape();
+  return [String(add), \`\${arrow}\`, 'f: ' + Shape.make, s.area.toString(), String(helpers.up), String(helpers.tag), String(s.points), String(add(1, 2))].join('\\n');
+}
+`);
+  write('package.json', '{ "type": "module" }');
+  write('show.mjs', "import { texts } from './entry.ts'; console.log(JSON.stringify(texts()));");
+  const expected = success(run(process.execPath, ['--no-warnings', 'show.mjs']));
+  success(compile());
+  write('main.rs', ['#[allow(dead_code, unused_imports)]', 'mod generated;',
+    'fn main() { println!("{:?}", String::from_utf16_lossy(&generated::texts())); }'].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])), expected);
+});
+
 test('function values fail closed where JavaScript would throw or differ', t => rejects(t, [
-  ['a method using this', `class Log { lines: string[] = []; add(x: string): void { this.lines.push(x); } }
+  ['a method using this after another step', `class Log { lines: string[] = []; add(x: string): void { console.log(x); this.lines.push(x); } }
 export function f(): string { const log = new Log(); ['a'].forEach(log.add); return log.lines.join(); }`,
   /log\.add is a method passed without its object, and it uses `this`/u],
   ['an override using this', `class A { show(n: number): string { return 'a' + n; } }
 class B extends A { tag = 'b'; override show(n: number): string { return this.tag + n; } }
 export function f(): string { const a: A = new B(); return [1].map(a.show).join(); }`,
   /a\.show is a method passed without its object, and it uses `this`/u],
-  ['a built-in method', `export function f(): string { const s = 'abc'; return [1].map(s.charAt).join(); }`,
-  /s\.charAt is a built-in method passed without its object/u],
-  ['a function as a string', `function add(a: number): number { return a; }
-export function f(): string { return String(add); }`, /converting a function to a string gives its JavaScript source text/u],
+  ['a built-in method that does not check this', `export function f(): string { const o = {}; return ['a'].map(o.hasOwnProperty).join(); }`,
+  /o\.hasOwnProperty is a built-in method passed without its object/u],
+  ['a function parameter as a string', `export function f(g: () => number): string { return String(g); }`,
+  /converting a function to a string gives its JavaScript source text/u],
 ]));
 
 // String, Number and Boolean passed to map over arrays of unions (and of optional unions)

@@ -370,6 +370,21 @@ pub mod __tsr_dyn {
 
     type Thrown = super::__tsr_error::Error;
 
+    /// How the interop runtime reads, writes and lists the properties of a caught value the
+    /// package threw that stays in JavaScript (an object with a custom prototype, accessors or
+    /// symbol keys, or an `Error`): `None` for other caught values. Reads run its getters.
+    pub struct Foreign {
+        pub get: fn(&Thrown, &[u16]) -> Option<Result<Value, Thrown>>,
+        pub set: fn(&Thrown, &[u16], &Value) -> Option<Result<(), Thrown>>,
+        pub entries: fn(&Thrown) -> Option<Result<Vec<(Vec<u16>, Value)>, Thrown>>,
+        pub keys: fn(&Thrown) -> Option<Result<Vec<Vec<u16>>, Thrown>>,
+        /// `key in value` (`own`: `Object.hasOwn(value, key)`).
+        pub has: fn(&Thrown, &[u16], bool) -> Option<Result<bool, Thrown>>,
+        pub delete: fn(&Thrown, &[u16]) -> Option<Result<bool, Thrown>>,
+    }
+
+    pub static FOREIGN: ::std::sync::OnceLock<Foreign> = ::std::sync::OnceLock::new();
+
     // Keep the shared handle in the exception. In particular, converting an
     // array to text at throw time would both lose changes and run too early.
     pub fn into_reason(value: Value) -> Thrown {
@@ -826,6 +841,9 @@ pub mod __tsr_dyn {
                     }
                 }
                 Self::Reason(reason) => {
+                    if let Some(read) = FOREIGN.get().and_then(|foreign| (foreign.get)(reason, key)) {
+                        return read;
+                    }
                     if reason.reason().is_none() {
                         if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
@@ -861,6 +879,11 @@ pub mod __tsr_dyn {
 
         /// `value[key] = item` (strict mode).
         pub fn set(&self, key: &[u16], item: Value) -> Result<(), Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(written) = FOREIGN.get().and_then(|foreign| (foreign.set)(reason, key, &item))
+            {
+                return written;
+            }
             match self {
                 Self::Object(object) => {
                     let mut object = write(object);
@@ -955,6 +978,11 @@ pub mod __tsr_dyn {
 
         /// `delete value[key]` (strict mode).
         pub fn delete(&self, key: &[u16]) -> Result<bool, Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(deleted) = FOREIGN.get().and_then(|foreign| (foreign.delete)(reason, key))
+            {
+                return deleted;
+            }
             match self {
                 Self::Object(object) => {
                     write(object).remove(key);
@@ -988,6 +1016,11 @@ pub mod __tsr_dyn {
 
         /// `key in value`.
         pub fn has(&self, key: &[u16]) -> Result<bool, Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(found) = FOREIGN.get().and_then(|foreign| (foreign.has)(reason, key, false))
+            {
+                return found;
+            }
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
@@ -1008,6 +1041,11 @@ pub mod __tsr_dyn {
 
         /// `Object.hasOwn(value, key)`.
         pub fn has_own(&self, key: &[u16]) -> Result<bool, Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(found) = FOREIGN.get().and_then(|foreign| (foreign.has)(reason, key, true))
+            {
+                return found;
+            }
             Ok(match self {
                 Self::Undefined | Self::Null => return Err(not_object()),
                 Self::Object(object) => read(object).get(key).is_some(),
@@ -1133,6 +1171,11 @@ pub mod __tsr_dyn {
 
         /// `Object.keys(value)`.
         pub fn keys(&self) -> Result<Vec<Vec<u16>>, Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(keys) = FOREIGN.get().and_then(|foreign| (foreign.keys)(reason))
+            {
+                return keys;
+            }
             Ok(self.entries()?.into_iter().map(|(key, _)| key).collect())
         }
 
@@ -1168,7 +1211,10 @@ pub mod __tsr_dyn {
                     .map(|(index, &unit)| (number_text(index as f64), Value::Text(::std::vec![unit])))
                     .collect(),
                 Self::Undefined | Self::Null => return Err(not_object()),
-                Self::Reason(reason) => reason_properties(reason),
+                Self::Reason(reason) => match FOREIGN.get().and_then(|foreign| (foreign.entries)(reason)) {
+                    Some(entries) => entries?,
+                    None => reason_properties(reason),
+                },
                 Self::Bool(_) | Self::Number(_) | Self::Function(_) => Vec::new(),
             })
         }
@@ -1671,8 +1717,23 @@ pub mod __tsr_dyn {
                 Some(replacer) => replacer(holder.clone(), &key.text(), value)?,
                 None => value,
             };
-            // A Node.js error serializes its own enumerable properties (`code`, `errno`, ...).
+            // A Node.js error serializes its own enumerable properties (`code`, `errno`, ...), and
+            // so does a value the package threw, read in JavaScript (after its `toJSON`, which
+            // is unsupported).
+            let foreign = match (&value, FOREIGN.get()) {
+                (Value::Reason(reason), Some(foreign)) => match (foreign.get)(reason, &units("toJSON")) {
+                    Some(to_json) => {
+                        if !matches!(to_json?, Value::Undefined) {
+                            panic!("JSON.stringify of a value the package threw that has toJSON is unsupported");
+                        }
+                        (foreign.entries)(reason).transpose()?
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
             let value = match &value {
+                _ if foreign.is_some() => Value::object(foreign.unwrap_or_default()),
                 Value::Reason(reason) if !reason_properties(reason).is_empty() => {
                     Value::object(reason_properties(reason))
                 }
