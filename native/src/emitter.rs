@@ -2602,6 +2602,13 @@ impl<'m> Emitter<'m> {
                     self.split_items(input, name, body, scope)?
                 };
                 let slice = matches!(split, Some((_, true)));
+                // A binding the body never reads (`for (const _ of items)`) is `_`, and the
+                // elements are not copied for it.
+                let unused = !*mutable && {
+                    let mut effects = crate::effects::used_names(body);
+                    effects.extend(crate::effects::nested_names(body));
+                    !effects.contains(name.as_str())
+                };
                 let ty = if split.is_some() {
                     Scalar::TextArray
                 } else {
@@ -2681,7 +2688,9 @@ impl<'m> Emitter<'m> {
                             return invalid("for...of requires an array or a Uint8Array");
                         };
                         // An immutable string element is borrowed from the array; uses clone it.
-                        let adapter = if !element.is_owned() {
+                        let adapter = if unused {
+                            ""
+                        } else if !element.is_owned() {
                             ".copied()"
                         } else if *mutable {
                             ".cloned()"
@@ -2718,6 +2727,7 @@ impl<'m> Emitter<'m> {
                             .push((last as *const Stmt as usize, name.clone()));
                     }
                     let header = self.output.borrow().len();
+                    let name = if unused { "_".to_owned() } else { name };
                     self.line(depth, &format!("for {qualifier}{name} in {items} {{"));
                     self.loop_body(header, depth, Loop::Plain, labels, || {
                         self.block(body, scope, result, depth, Loop::Plain)

@@ -13,6 +13,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
+import { rewriteBindings } from './binding-rewrite.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -379,6 +380,13 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (errors.length) {
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
+  }
+  // `var` declarations, destructuring assignments and loop heads assigning existing targets are
+  // written as the forms the lowering takes (see src/binding-rewrite.mjs).
+  const bound = rewriteBindings(program, source, host, errorsOf, fail);
+  if (bound) {
+    program = bound;
+    source = program.getSourceFile(input);
   }
 
   return analyzeSource(source, program, project, { allowPackages, compilePackages, interopPackages,
@@ -10808,6 +10816,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A generator's body runs later, from next(): it keeps what it captures as an owned
       // closure does.
       let kind = fnNode.asteriskToken ? 'owned' : closureKind(fnNode);
+      let stored = false;
       if (kind === 'argument') {
         // A compiled callee can retain its callback too. Use the same
         // escape decision as its signature when sharing captured locals.
@@ -10817,6 +10826,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const target = checker.getResolvedSignature(call)?.declaration;
         const parameter = target?.parameters?.[call.arguments.indexOf(arg)];
         if (parameter && target.body && parameterEscapes(parameter, target)) kind = 'owned';
+        // A library method taking values of a type parameter (`fns.push(() => i)`, `m.set(k, f)`)
+        // stores the function rather than calling it.
+        const declared = target && !target.body && (parameter ?? (target.parameters?.at(-1)?.dotDotDotToken ? target.parameters.at(-1) : undefined));
+        if (declared) {
+          let type = checker.getTypeAtLocation(declared);
+          if (declared.dotDotDotToken) type = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? type;
+          if (type.flags & ts.TypeFlags.TypeParameter) {
+            kind = 'owned';
+            stored = true;
+          }
+        }
       }
       if (kind === 'argument') continue;
       const captured = capturesOf.get(fnNode);
@@ -10824,6 +10844,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const lifted = liftedCaptures(fnNode);
       for (const [symbol, { write }] of captured) {
         if (lifted.has(symbol)) continue;
+        // A `for (let i ...)` variable is a binding of each iteration, which one cell would not
+        // be: a stored function value capturing it while the loop changes it stays unsupported.
+        const declaration = symbol.valueDeclaration;
+        if (stored && declaration && ts.isVariableDeclaration(declaration) && ts.isForStatement(declaration.parent.parent)
+            && inside(declaration.parent.parent, fnNode)) continue;
         let usedOutside = false;
         let changedOutside = false;
         const loops = [];
@@ -14934,10 +14959,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && ['push', 'sort', 'reverse', 'pop', 'splice'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
       found.push(node.expression.expression);
     }
-    if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
-        && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))
-        && ts.isIdentifier(node.left.expression)) {
-      found.push(node.left.expression);
+    if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+      // Also `row[key]! += 2`.
+      let left = node.left;
+      while (ts.isParenthesizedExpression(left) || ts.isNonNullExpression(left)) left = left.expression;
+      if ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left)) && ts.isIdentifier(left.expression)) {
+        found.push(left.expression);
+      }
     }
     if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(stripParens(node.expression))
         && ts.isIdentifier(stripParens(node.expression).expression)) {

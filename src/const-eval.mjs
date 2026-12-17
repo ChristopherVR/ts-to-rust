@@ -131,6 +131,9 @@ const evaluatedTexts = new WeakMap();
 export function setEvaluatedTexts(program, texts) {
   evaluatedTexts.set(program, texts);
 }
+export function evaluatedTextsOf(program) {
+  return evaluatedTexts.get(program);
+}
 
 // The JavaScript TypeScript emits for a module, as the compile-time context runs it.
 export function transpileForEvaluation(text, fileName, options = {}) {

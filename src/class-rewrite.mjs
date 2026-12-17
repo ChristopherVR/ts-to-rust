@@ -19,7 +19,7 @@ import { afterImports, createImporter } from './rewrite-imports.mjs';
 const K = ts.SyntaxKind;
 
 // The project modules `entry` imports, directly or not (no declaration files or packages).
-function projectModules(program, checker, entry) {
+export function projectModules(program, checker, entry) {
   const files = new Set();
   (function visit(file) {
     if (files.has(file)) return;

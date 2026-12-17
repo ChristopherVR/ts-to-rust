@@ -375,7 +375,7 @@ test('resource and symbol entry forms outside the exact subset fail at conversio
   await rejects(t, [
     ['a module-level resource used by a function', 'using r = { [Symbol.dispose]() {} };\nexport function f(): number { return r ? 1 : 0; }',
       /a module-level using resource is disposed when the modules load at compile time/],
-    ['a symbol entry update as a value', 'type Row = { [key: symbol]: number };\nexport function f(): number { const k = Symbol(); const row: Row = { [k]: 1 }; return row[k]!++; }',
+    ['a symbol entry update as an argument', 'type Row = { [key: symbol]: number };\nexport function f(): string { const k = Symbol(); const row: Row = { [k]: 1 }; return String(row[k]!++); }',
       /increment and decrement need a mutable number local/],
     ['a stack callback held in a parameter', 'export function f(g: () => void): number { const s = new DisposableStack(); s.defer(g); s.dispose(); return 1; }',
       /stored as a function value/],
