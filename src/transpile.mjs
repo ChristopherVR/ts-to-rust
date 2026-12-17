@@ -4652,7 +4652,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const index of mutatedParams.get(implementation) ?? []) {
       if (signature.params[index] === 'bytes') signature.params[index] = 'typed<u8>';
     }
-    const key = JSON.stringify([signature.params, signature.result]);
+    // The type arguments are part of the key: instances of a generic class in a class hierarchy
+    // share one Rust type (the hierarchy's), so the parameters alone do not tell
+    // `f<string>(box: Box<string>)` from `f<number>(box: Box<number>)`.
+    const typeArguments = (implementation.typeParameters ?? []).map(parameter => {
+      const type = subst.get(checker.getTypeAtLocation(parameter));
+      return typeof type === 'string' ? type : JSON.stringify(type ?? null);
+    });
+    const key = JSON.stringify([signature.params, signature.result, typeArguments]);
     let instance = fn.instances.get(key);
     if (!instance) {
       if (fn.instances.size >= 32) fail(node, 'too many instantiations of a generic function');

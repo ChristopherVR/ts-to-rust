@@ -308,7 +308,7 @@ impl<'m> Emitter<'m> {
             };
             writeln!(
                 text,
-                "\n/// Instances of the `{root}` hierarchy: one variant per concrete class, holding the\n/// fields of its chain from the root down.\n#[allow(dead_code, clippy::large_enum_variant{complexity})]\npub enum {object} {{"
+                "\n/// Instances of the `{root}` hierarchy: one variant per concrete class, holding the\n/// fields of its chain from the root down.\n#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names{complexity})]\npub enum {object} {{"
             )
             .expect("writing to a String");
             for variant in &variants {

@@ -1,29 +1,41 @@
-// node:zlib's stream classes (`createGzip()`, `createGunzip()`, `createDeflate()`,
+// node:stream's Readable, Writable, Duplex, Transform and PassThrough the program constructs or
+// extends, node:zlib's stream classes (`createGzip()`, `createGunzip()`, `createDeflate()`,
 // `createInflate()`, `createDeflateRaw()`, `createInflateRaw()`, `createUnzip()`,
 // `createBrotliCompress()`, `createBrotliDecompress()`, `createZstdCompress()`,
-// `createZstdDecompress()`) and node:stream's `pipeline` of them,
-// rewritten to plain TypeScript before the program is lowered.
+// `createZstdDecompress()`) and node:stream's `pipeline` and `finished` of them, rewritten to
+// plain TypeScript before the program is lowered.
 //
 // The program is compiled with a runtime written in TypeScript next to it
-// (src/node-streams-runtime.ts), a port of Node.js's Readable, Writable, Transform, destroy,
-// end-of-stream and pipeline code and of node:zlib's `ZlibBase`, so events, callbacks and ticks
-// come in Node.js's order. This pass adds the runtime to the module that uses these streams and
+// (src/node-streams-runtime.ts), a port of Node.js's Readable, Writable, Duplex, Transform,
+// destroy, end-of-stream and pipeline code and of node:zlib's `ZlibBase`, so events, callbacks
+// and ticks come in Node.js's order. Every stream is a `__TsrNodeStream<R, W>`: R is the type of
+// the chunks its readable side gives and W of those its writable side takes. The chunk type is
+// the class's type argument (`Readable<number>`, `Transform<string, Buffer>`), which the
+// compiler's declarations of node:stream (src/host-node.d.ts) add: a side whose chunks are
+// Buffers is in byte mode, any other type needs `objectMode: true` (or `readableObjectMode`,
+// `writableObjectMode`). This pass adds the runtime to the module that uses these streams and
 // rewrites:
 //
-// - `createGzip(options)` and the others to the runtime's stream, whose handle the host layer
-//   opens with the options packed as the synchronous forms pack them (src/host.mjs);
+// - `new Readable<T>(options)` and the others to the runtime's stream, with the options as a
+//   `__TsrNodeOptions` the constructor reads and the functions of the options object
+//   (`read`, `write`, `transform`, ...) as closures taking the stream (`this` in them);
+// - a class extending one of them to a class extending the runtime's stream, its `super(...)`
+//   call to the same options, and its hooks (`_read`, `_write`, `_final`, `_destroy`,
+//   `_construct`, `_transform`, `_flush`) to methods with the runtime's parameter types;
+// - each call of a hook's callback (`callback()`, `callback(error)`, `callback(null, data)`) to
+//   the runtime callback's method for those arguments;
+// - `createGzip(options)` and the others to the runtime's zlib stream, whose handle the host
+//   layer opens with the options packed as the synchronous forms pack them (src/host.mjs);
 // - `stream.on('data', listener)` (and `once`, `addListener`) to the runtime's method for the
-//   event, which must be a string literal: `data`, `error`, `end`, `finish`, `close`, `drain`,
-//   `pause` or `resume`;
-// - `stream.end(callback)` to `stream.end(null, callback)`;
+//   event, which must be a string literal;
+// - `write`, `end`, `push` and `unshift` of strings and Uint8Arrays in byte mode to the
+//   runtime's functions that make the Buffer Node.js makes;
 // - `pipeline(a, b, ..., callback)` of node:stream, and of node:stream/promises without the
 //   callback, to the runtime's pipeline, and `finished(stream, callback)` (or
 //   node:stream/promises's `finished(stream)`) to its end-of-stream;
-// - the types `Gzip`, `Gunzip`, ... to the runtime's class.
+// - the types `Readable<T>`, `Gzip`, ... to the runtime's class.
 //
-// `write`, `end`, `pipe` (to another such stream), `unpipe`, `pause`, `resume`, `isPaused`,
-// `destroy`, `close` and the state properties are the runtime's own. Everything else of these
-// streams and of node:stream fails at conversion.
+// Everything else of these streams and of node:stream fails at conversion.
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
@@ -43,13 +55,46 @@ const CREATORS = new Map([
 // node:zlib's stream types.
 const STREAM_TYPES = new Set(['Deflate', 'Inflate', 'Gzip', 'Gunzip', 'DeflateRaw', 'InflateRaw', 'Unzip',
   'BrotliCompress', 'BrotliDecompress', 'ZstdCompress', 'ZstdDecompress', 'Zlib', 'ZlibBase', 'ZlibStream']);
-const EVENTS = new Set(['data', 'error', 'end', 'finish', 'close', 'drain', 'pause', 'resume']);
+// node:stream's classes, by the runtime's kind (src/node-streams-runtime.ts).
+const CLASSES = new Map([['Readable', 1], ['Writable', 2], ['Duplex', 3], ['Transform', 4], ['PassThrough', 4]]);
+// node:stream's types the program may name in a hook's parameters.
+const CALLBACK_TYPES = new Set(['TransformCallback', 'StreamCallback']);
+// The events of a readable side, a writable side and both.
+const READABLE_EVENTS = ['data', 'readable', 'end', 'pause', 'resume'];
+const WRITABLE_EVENTS = ['finish', 'drain', 'prefinish'];
 const LISTENS = new Map([['on', false], ['addListener', false], ['once', true]]);
-// The members the runtime provides.
-const MEMBERS = new Set(['write', 'end', 'pipe', 'unpipe', 'pause', 'resume', 'isPaused', 'destroy', 'close',
-  'destroyed', 'closed', 'readable', 'writable', 'readableEnded', 'readableFlowing', 'readableLength',
-  'writableEnded', 'writableFinished', 'writableLength', 'writableNeedDrain', 'bytesWritten']);
-const NOT_COMPILED = 'Node.js streams other than node:zlib\'s are not compiled (see docs/language/host-apis.md#node-js-zlib-nodezlib)';
+// The members the runtime provides (calls, then properties).
+const CALLED = new Set(['write', 'end', 'push', 'unshift', 'read', 'pipe', 'unpipe', 'pause', 'resume', 'isPaused',
+  'destroy', 'close', 'cork', 'uncork']);
+const PROPERTIES = new Set(['destroyed', 'closed', 'errored', 'readable', 'writable', 'readableEnded', 'readableFlowing',
+  'readableLength', 'readableHighWaterMark', 'readableObjectMode', 'readableDidRead', 'readableAborted', 'writableEnded',
+  'writableFinished', 'writableLength', 'writableHighWaterMark', 'writableObjectMode', 'writableCorked', 'writableNeedDrain',
+  'bytesWritten', 'allowHalfOpen']);
+// The hooks of each class, with their options' names and parameters.
+const HOOKS = new Map([
+  ['_read', { option: 'read', params: ['size'] }],
+  ['_write', { option: 'write', params: ['chunk', 'encoding', 'callback'] }],
+  ['_final', { option: 'final', params: ['callback'] }],
+  ['_destroy', { option: 'destroy', params: ['error', 'callback'] }],
+  ['_construct', { option: 'construct', params: ['callback'] }],
+  ['_transform', { option: 'transform', params: ['chunk', 'encoding', 'callback'] }],
+  ['_flush', { option: 'flush', params: ['callback'] }],
+]);
+const OPTION_HOOKS = new Map([...HOOKS].map(([hook, { option }]) => [option, hook]));
+const CLASS_HOOKS = new Map([
+  ['Readable', ['_read', '_destroy', '_construct']],
+  ['Writable', ['_write', '_final', '_destroy', '_construct']],
+  ['Duplex', ['_read', '_write', '_final', '_destroy', '_construct']],
+  ['Transform', ['_transform', '_flush', '_final', '_destroy', '_construct']],
+  ['PassThrough', ['_transform', '_flush', '_final', '_destroy', '_construct']],
+]);
+// The options each class takes besides its hooks (numbers and booleans).
+const NUMBER_OPTIONS = new Map([['highWaterMark', '_hwm'], ['readableHighWaterMark', '_rhwm'], ['writableHighWaterMark', '_whwm']]);
+const BOOLEAN_OPTIONS = new Map([['emitClose', '_emitClose'], ['autoDestroy', '_autoDestroy'], ['allowHalfOpen', '_allowHalfOpen'],
+  ['readable', '_readableSide'], ['writable', '_writableSide'], ['decodeStrings', '_decodeStrings']]);
+const DUPLEX_ONLY = new Set(['readableObjectMode', 'writableObjectMode', 'readableHighWaterMark', 'writableHighWaterMark',
+  'allowHalfOpen', 'readable', 'writable']);
+const NOT_COMPILED = 'see docs/language/host-apis.md#node-js-streams-nodestream';
 
 export const hasNodeStreams = text => /\bcreate(?:Deflate|Inflate|Gzip|Gunzip|DeflateRaw|InflateRaw|Unzip|BrotliCompress|BrotliDecompress|ZstdCompress|ZstdDecompress)\b/u.test(text)
   || /['"](?:node:)?stream(?:\/promises)?['"]/u.test(text);
@@ -58,10 +103,12 @@ const WEB_COMPRESSION = /\b(?:CompressionStream|DecompressionStream)\b/u;
 
 // The runtime with only the handle families `families` names (`zlib`, `brotli`, `zstd`): the
 // others are left out (the Brotli coders are large, and Zstandard is a C library that needs a C
-// compiler). With `web`, it keeps its part for Node.js's webstreams adapters, which
-// src/streams.mjs builds CompressionStream and DecompressionStream with.
+// compiler). Without any, the zlib stream class goes too. With `web`, it keeps its part for
+// Node.js's webstreams adapters, which src/streams.mjs builds CompressionStream and
+// DecompressionStream with.
 export function nodeZlibRuntime(families, web) {
   let runtime = web ? RUNTIME : RUNTIME.slice(0, RUNTIME.indexOf('// @web-adapters:'));
+  if (!web && !families.zlib && !families.brotli && !families.zstd) runtime = runtime.slice(0, runtime.indexOf('// @zlib:'));
   for (const [family, name] of [['zlib', 'Zlib'], ['brotli', 'Brotli'], ['zstd', 'Zstd']]) {
     if (families[family]) continue;
     runtime = runtime.replace(new RegExp(`^[^\\n]*// family ${family}\\n`, 'gmu'), '');
@@ -75,6 +122,7 @@ export function nodeZlibRuntime(families, web) {
 
 // Whether a declaration is Node.js's (src/host-node.d.ts or `@types/node`).
 const nodeDeclaration = decl => /[\\/]@types[\\/]node[\\/]|[\\/]host-node\.d\.ts$/u.test(decl.getSourceFile().fileName);
+const typesNode = decl => /[\\/]@types[\\/]node[\\/]/u.test(decl.getSourceFile().fileName);
 
 export function lowerNodeStreams({ program, checker, files, fail, edits }) {
   const users = [];
@@ -85,7 +133,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
   }
   if (!users.length) return false;
   if (users.length > 1) {
-    fail(users[1][0], 'node:zlib streams in more than one module are unsupported; keep the code that makes and uses them in one module');
+    fail(users[1][0], 'node:stream and node:zlib streams in more than one module are unsupported; keep the code that makes and uses them in one module');
   }
   const [[file, families]] = users;
   // CompressionStream and DecompressionStream (src/streams.mjs) are built on this runtime too:
@@ -101,7 +149,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
 
   function lowerFile(file) {
     // The bindings: a create function's mode, `pipeline` ('callback' or 'promise'), a zlib stream
-    // type, or a module namespace ('zlib', 'stream', 'promises').
+    // type, a node:stream class, or a module namespace ('zlib', 'stream', 'promises').
     const bindings = new Map();
     const zlibImports = [];
     const streamImports = [];
@@ -146,8 +194,12 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
             bindings.set(symbol, { finished: promises ? 'promise' : 'callback' });
           } else if (name === 'promises' && !promises) {
             bindings.set(symbol, { namespace: 'promises' });
+          } else if (CLASSES.has(name) && !promises) {
+            bindings.set(symbol, { cls: name });
+          } else if ((CALLBACK_TYPES.has(name) || /Options$/u.test(name)) && !promises) {
+            bindings.set(symbol, { typeOnly: name });
           } else {
-            fail(element, `${specifier}'s ${name} is not supported: ${NOT_COMPILED}; pipeline and finished of node:zlib streams are`);
+            fail(element, `${specifier}'s ${name} is not supported (${NOT_COMPILED})`);
           }
         }
       }
@@ -159,9 +211,20 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     let brotli = false;
     let zlib = false;
     let zstd = false;
-    const removed = new Set();
+    // The callback parameters of hooks: symbol → { info, data } (data: `_transform` or `_flush`'s
+    // callback, which takes a chunk too).
+    const callbacks = new Map();
+    // `this` in a function of an options object: the function → the name of its stream parameter.
+    const selves = new Map();
+    // The encoding parameters of hooks in object mode, which may not be read.
+    const objectEncodings = new Set();
+    // Insertions (a constructor a subclass did not declare).
+    const insertions = [];
+    // Nodes another rewrite emits itself (the parameters of hooks, rewritten calls).
+    const skipped = new Set();
 
-    // What a reference names: { create }, { pipeline }, { type }, { namespace }, or undefined.
+    // What a reference names: { create }, { pipeline }, { finished }, { type }, { cls },
+    // { namespace }, or undefined.
     const meaning = node => {
       if (ts.isIdentifier(node)) {
         const symbol = checker.getSymbolAtLocation(node);
@@ -171,7 +234,10 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         const left = ts.isQualifiedName(node) ? node.left : node.expression;
         const name = ts.isQualifiedName(node) ? node.right.text : node.name.text;
         const base = meaning(left);
-        if (!base?.namespace) return undefined;
+        if (!base?.namespace) {
+          if (base?.cls) fail(node, `${base.cls}.${name} is not supported (${NOT_COMPILED})`);
+          return undefined;
+        }
         if (base.namespace === 'zlib') {
           if (CREATORS.has(name)) return { create: name };
           if (STREAM_TYPES.has(name)) return { type: name };
@@ -180,35 +246,119 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         if (name === 'pipeline') return { pipeline: base.namespace === 'promises' ? 'promise' : 'callback' };
         if (name === 'finished') return { finished: base.namespace === 'promises' ? 'promise' : 'callback' };
         if (name === 'promises' && base.namespace === 'stream') return { namespace: 'promises' };
-        fail(node, `node:stream's ${name} is not supported: ${NOT_COMPILED}; pipeline and finished of node:zlib streams are`);
+        if (CLASSES.has(name) && base.namespace === 'stream') return { cls: name };
+        if ((CALLBACK_TYPES.has(name) || /Options$/u.test(name)) && base.namespace === 'stream') return { typeOnly: name };
+        fail(node, `node:stream's ${name} is not supported (${NOT_COMPILED})`);
       }
       return undefined;
     };
-    // Whether a value of this type is a node:zlib stream.
-    const isStream = type => {
-      const symbol = type?.getNonNullableType?.().symbol ?? type?.symbol;
-      return Boolean(symbol && STREAM_TYPES.has(symbol.name) && symbol.declarations?.some(nodeDeclaration));
+
+    // ---- types ----
+
+    const typeName = type => checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
+    const isBuffer = type => {
+      const symbol = type?.symbol ?? type?.aliasSymbol;
+      return Boolean(symbol && symbol.name === 'Buffer' && symbol.declarations?.some(nodeDeclaration));
     };
-    const streamTypeName = type => {
-      const symbol = type?.getNonNullableType?.().symbol ?? type?.symbol;
-      return symbol && symbol.declarations?.some(nodeDeclaration) ? symbol.name : undefined;
+    // A stream type: { cls, R, W, zlib } (R, W: ts.Type), or undefined.
+    const streamOf = (input, seen = new Set()) => {
+      let type = input;
+      if (!type || seen.has(type)) return undefined;
+      seen.add(type);
+      if (type.flags & ts.TypeFlags.TypeParameter) {
+        const constraint = checker.getBaseConstraintOfType(type);
+        if (!constraint || constraint === type) return undefined;
+        return streamOf(constraint, seen);
+      }
+      if (type.isUnion?.()) {
+        const nonNull = type.getNonNullableType();
+        if (nonNull === type) return undefined;
+        type = nonNull;
+      }
+      const symbol = type.symbol;
+      if (!symbol) return undefined;
+      if (symbol.declarations?.some(nodeDeclaration)) {
+        if (STREAM_TYPES.has(symbol.name)) return { cls: 'Zlib', zlib: true };
+        if (CLASSES.has(symbol.name)) {
+          if (symbol.declarations.some(typesNode)) {
+            return { cls: symbol.name, typesNode: true };
+          }
+          const args = checker.getTypeArguments(type);
+          const cls = symbol.name;
+          if (cls === 'Transform') return { cls, R: args[1], W: args[0] };
+          if (cls === 'Duplex') return { cls, R: args[0], W: args[1] };
+          return { cls, R: args[0], W: args[0] };
+        }
+        return undefined;
+      }
+      if (symbol.flags & ts.SymbolFlags.Class) {
+        const target = type.target ?? type;
+        for (const base of checker.getBaseTypes(target) ?? []) {
+          const found = streamOf(base, seen);
+          if (found) return { ...found, program: true };
+        }
+      }
+      return undefined;
     };
+    const streamAt = node => {
+      const info = streamOf(checker.getTypeAtLocation(node));
+      if (info?.typesNode) fail(node, `streams the program builds need the compiler's node:stream declarations, which take the chunk type as a type argument; @types/node types chunks as any (remove @types/node from the program, ${NOT_COMPILED})`);
+      return info;
+    };
+    const byteR = info => info.zlib || isBuffer(info.R);
+    const byteW = info => info.zlib || isBuffer(info.W);
+    const rText = info => info.zlib ? 'Buffer' : typeName(info.R);
+    const wText = info => info.zlib ? 'Buffer' : typeName(info.W);
+    const streamText = info => `__TsrNodeStream<${rText(info)}, ${wText(info)}>`;
+    const cbText = info => `__TsrNodeCb<${rText(info)}, ${wText(info)}>`;
+    const hasR = info => info.zlib || info.cls !== 'Writable';
+    const hasW = info => info.zlib || info.cls !== 'Readable';
 
     (function visit(node) {
-      if (streamImports.includes(node)) return;
+      if (streamImports.includes(node) || skipped.has(node)) return;
       if (ts.isImportDeclaration(node)) return;
       if (ts.isTypeReferenceNode(node)) {
-        const target = meaning(node.typeName);
-        if (target?.type) {
-          if (node.typeArguments?.length) fail(node, `${target.type} takes no type arguments`);
-          overrides.set(node, () => '__TsrNodeZlib');
+        typeReference(node);
+        return;
+      }
+      if (ts.isExpressionWithTypeArguments(node) && ts.isHeritageClause(node.parent)) {
+        const target = meaning(node.expression);
+        if (target?.cls) {
+          if (node.parent.token !== ts.SyntaxKind.ExtendsKeyword) fail(node, `implementing node:stream's ${target.cls} is unsupported`);
+          subclass(node.parent.parent, node, target.cls);
           return;
         }
-        const symbol = checker.getSymbolAtLocation(ts.isQualifiedName(node.typeName) ? node.typeName.right : node.typeName);
-        const resolved = symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
-        if (resolved && ['Readable', 'Writable', 'Duplex', 'Transform', 'PassThrough', 'Stream'].includes(resolved.name)
-            && resolved.declarations?.some(nodeDeclaration)) {
-          fail(node, `node:stream's ${resolved.name} is not supported: ${NOT_COMPILED}`);
+        if (node.parent.token === ts.SyntaxKind.ExtendsKeyword && streamOf(checker.getTypeAtLocation(node))?.program) {
+          fail(node, 'a class extending a class that extends a node:stream class is unsupported; extend the node:stream class directly');
+        }
+      }
+      if (ts.isForOfStatement(node) && node.awaitModifier && streamAt(node.expression)) {
+        fail(node.expression, `for await over a node:stream stream is not supported yet (${NOT_COMPILED})`);
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && meaning(node.right)?.cls) {
+        fail(node, `instanceof node:stream's ${meaning(node.right).cls} is unsupported`);
+      }
+      if (ts.isNewExpression(node)) {
+        const target = meaning(node.expression);
+        if (target?.cls) {
+          constructed(node, target.cls);
+          return;
+        }
+      }
+      if (ts.isThisTypeNode?.(node)) return;
+      if (node.kind === ts.SyntaxKind.ThisKeyword) {
+        const self = selfOf(node);
+        if (self) overrides.set(node, () => self);
+        return;
+      }
+      if (ts.isIdentifier(node)) {
+        const symbol = checker.getSymbolAtLocation(node);
+        if (symbol && callbacks.has(symbol)) {
+          callbackUse(node, callbacks.get(symbol));
+          return;
+        }
+        if (symbol && objectEncodings.has(symbol) && !ts.isParameter(node.parent)) {
+          fail(node, 'in object mode Node.js passes the encoding of a write as the program gave it (undefined), which compiled streams do not keep: leave the encoding parameter unused');
         }
       }
       if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
@@ -225,26 +375,32 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           for (const arg of call.arguments) visit(arg);
           return;
         }
+        if (target?.cls) {
+          fail(node, `node:stream's ${target.cls} is supported only as a class to construct or extend (${NOT_COMPILED})`);
+        }
         if (target?.namespace && !(ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node)) {
-          if (target.namespace !== 'zlib') fail(node, `node:stream is not a value in compiled code; call its pipeline`);
+          if (target.namespace !== 'zlib') fail(node, `node:stream is not a value in compiled code; use its classes, pipeline and finished`);
         }
       }
-      if (ts.isPropertyAccessExpression(node) && isStream(checker.getTypeAtLocation(node.expression))) {
-        member(node);
-        if (overrides.has(node.parent)) {
-          // A rewritten call: its parts were visited by the rewrite's own text.
-          visit(node.expression);
-          for (const arg of node.parent.arguments) visit(arg);
-          return;
+      if (ts.isPropertyAccessExpression(node) && !ts.isTypeNode(node.parent)) {
+        const declaration = checker.getSymbolAtLocation(node.name)?.declarations?.[0];
+        if (declaration && nodeDeclaration(declaration) && streamAt(node.expression)) {
+          member(node, streamAt(node.expression));
+          if (overrides.has(node.parent)) {
+            // A rewritten call: its parts were visited by the rewrite's own text.
+            visit(node.expression);
+            for (const arg of node.parent.arguments) visit(arg);
+            return;
+          }
         }
       }
-      if (ts.isElementAccessExpression(node) && isStream(checker.getTypeAtLocation(node.expression))) {
-        fail(node, 'a node:zlib stream\'s members must be read by name');
+      if (ts.isElementAccessExpression(node) && streamAt(node.expression)) {
+        fail(node, 'a stream\'s members must be read by name');
       }
       ts.forEachChild(node, visit);
     })(file);
 
-    if (!overrides.size) return undefined;
+    if (!overrides.size && !insertions.length) return undefined;
 
     // The imports: node:stream's go, node:zlib's lose the names rewritten away.
     for (const statement of streamImports) overrides.set(statement, () => '');
@@ -265,13 +421,22 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
     }
     const list = edits.get(file);
+    const applied = [];
     (function apply(node) {
       if (overrides.has(node)) {
-        list.push({ start: node.getStart(file), end: node.end, text: overrides.get(node)() });
+        const start = node.getStart(file);
+        list.push({ start, end: node.end, text: overrides.get(node)() });
+        applied.push([start, node.end]);
         return;
       }
       ts.forEachChild(node, apply);
     })(file);
+    for (const insertion of insertions) {
+      if (applied.some(([start, end]) => insertion.at > start && insertion.at < end)) {
+        fail(insertion.node, 'a class extending a node:stream class must be declared at the module level or in a function, not in an expression');
+      }
+      list.push({ start: insertion.at, end: insertion.at, text: insertion.text });
+    }
     return { brotli, zlib, zstd };
 
     function usesStreams(statement) {
@@ -281,6 +446,476 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
             || STREAM_TYPES.has((element.propertyName ?? element.name).text))) return true;
       }
       return Boolean(statement.importClause?.name || named && ts.isNamespaceImport(named));
+    }
+
+    // `this` in a function of an options object (or an arrow in it): its stream parameter.
+    function selfOf(node) {
+      let at = node.parent;
+      while (at) {
+        if (selves.has(at)) return selves.get(at);
+        if (ts.isFunctionDeclaration(at) || ts.isFunctionExpression(at) || ts.isMethodDeclaration(at)
+          || ts.isClassDeclaration(at) || ts.isClassExpression(at) || ts.isConstructorDeclaration(at)
+          || ts.isGetAccessor(at) || ts.isSetAccessor(at)) return undefined;
+        at = at.parent;
+      }
+      return undefined;
+    }
+
+    // `Readable<T>`, `Gzip` and the others as types.
+    function typeReference(node) {
+      const target = meaning(node.typeName);
+      if (target?.type) {
+        if (node.typeArguments?.length) fail(node, `${target.type} takes no type arguments`);
+        overrides.set(node, () => '__TsrNodeStream<Buffer, Buffer>');
+        return;
+      }
+      if (target?.cls) {
+        const info = streamOf(checker.getTypeFromTypeNode(node));
+        if (!info || info.typesNode) streamAt(node);
+        for (const arg of node.typeArguments ?? []) visitInner(arg);
+        overrides.set(node, () => streamText(info));
+        return;
+      }
+      if (target?.typeOnly) {
+        fail(node, `node:stream's ${target.typeOnly} is a type of a hook's parameter or of a constructor's options; it cannot be named elsewhere`);
+      }
+      const symbol = checker.getSymbolAtLocation(ts.isQualifiedName(node.typeName) ? node.typeName.right : node.typeName);
+      const resolved = symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+      if (resolved && (CLASSES.has(resolved.name) || resolved.name === 'Stream') && resolved.declarations?.some(nodeDeclaration)) {
+        fail(node, `node:stream's ${resolved.name} must be imported by name from node:stream (${NOT_COMPILED})`);
+      }
+      ts.forEachChild(node, visitInner);
+    }
+
+    function visitInner(node) {
+      if (ts.isTypeReferenceNode(node)) typeReference(node);
+      else ts.forEachChild(node, visitInner);
+    }
+
+    // The options for a class: `{ R, W }` from the type of the construction, and the object
+    // literal (or nothing). Returns the text of the `__TsrNodeOptions`.
+    function optionsText(at, cls, info, arg, overriddenHooks) {
+      const kind = CLASSES.get(cls);
+      const duplex = cls !== 'Readable' && cls !== 'Writable';
+      const props = [];
+      let objectMode;
+      let readableObjectMode;
+      let writableObjectMode;
+      if (arg) {
+        const literal = ts.skipParentheses(arg);
+        if (!ts.isObjectLiteralExpression(literal)) {
+          fail(arg, `the options of ${cls} must be an object literal (the compiler reads its object modes and hooks)`);
+        }
+        for (const prop of literal.properties) {
+          if (!prop.name || !(ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))) {
+            fail(prop, `the options of ${cls} must be named properties`);
+          }
+          const name = prop.name.text;
+          if (OPTION_HOOKS.has(name)) {
+            const hook = OPTION_HOOKS.get(name);
+            if (!CLASS_HOOKS.get(cls).includes(hook)) fail(prop, `the ${name} option of ${cls} is unsupported`);
+            props.push(prop);
+            continue;
+          }
+          if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) fail(prop, `the ${name} option of ${cls} is unsupported`);
+          const value = ts.isPropertyAssignment(prop) ? ts.skipParentheses(prop.initializer) : prop.name;
+          if (name === 'objectMode' || name === 'readableObjectMode' || name === 'writableObjectMode') {
+            if (!duplex && name !== 'objectMode') fail(prop, `${name} is an option of Duplex and Transform`);
+            if (value.kind !== ts.SyntaxKind.TrueKeyword && value.kind !== ts.SyntaxKind.FalseKeyword) {
+              fail(value, `${name} must be true or false: it decides the chunk type`);
+            }
+            const flag = value.kind === ts.SyntaxKind.TrueKeyword;
+            if (name === 'objectMode') objectMode = flag;
+            else if (name === 'readableObjectMode') readableObjectMode = flag;
+            else writableObjectMode = flag;
+            continue;
+          }
+          if (NUMBER_OPTIONS.has(name) || BOOLEAN_OPTIONS.has(name)) {
+            if (DUPLEX_ONLY.has(name) && !duplex) fail(prop, `${name} is an option of Duplex and Transform`);
+            if (name === 'decodeStrings' && !hasW(info)) fail(prop, `decodeStrings is an option of a writable stream`);
+            const type = checker.getTypeAtLocation(value);
+            const expected = NUMBER_OPTIONS.has(name) ? ts.TypeFlags.NumberLike : ts.TypeFlags.BooleanLike;
+            if (!(type.flags & expected)) fail(value, `${name} must be a ${NUMBER_OPTIONS.has(name) ? 'number' : 'boolean'} here`);
+            if (name === 'decodeStrings' && value.kind !== ts.SyntaxKind.TrueKeyword) {
+              fail(value, 'decodeStrings: false gives _write strings as they were written, which compiled streams do not keep apart from Buffers');
+            }
+            props.push(prop);
+            continue;
+          }
+          fail(prop, `the ${name} option of ${cls} is not supported (${NOT_COMPILED})`);
+        }
+      }
+      // The object modes: a side whose chunks are Buffers is in byte mode.
+      const rObject = readableObjectMode ?? objectMode ?? false;
+      const wObject = writableObjectMode ?? objectMode ?? false;
+      const side = (object, type, name) => {
+        if (!object && !isBuffer(type)) {
+          fail(arg ?? at, `a ${cls} of ${typeName(type)} chunks needs ${name}: true (chunks other than Buffers are objects)`);
+        }
+        if (object && isBuffer(type)) {
+          fail(arg ?? at, `a ${cls} in object mode must name the type of its chunks (Buffers in object mode are unsupported: leave ${name} out for byte mode)`);
+        }
+        return object ? `__tsrNodeObjectOps<${typeName(type)}>()` : '__tsrNodeByteOps()';
+      };
+      const rOps = hasR(info) ? side(rObject, info.R, duplex ? 'readableObjectMode or objectMode' : 'objectMode') : undefined;
+      const wOps = hasW(info) ? side(wObject, info.W, duplex ? 'writableObjectMode or objectMode' : 'objectMode') : undefined;
+      if (!hasW(info) && wObject !== rObject) fail(arg ?? at, 'a Readable has no writable side');
+      const hooks = new Set(overriddenHooks);
+      const parts = [`new __TsrNodeOptions<${rText(info)}, ${wText(info)}>(${kind}, ${rOps ?? wOps}, ${wOps ?? rOps})`];
+      if (cls === 'PassThrough' && !props.some(prop => prop.name.text === 'transform') && !hooks.has('_transform')) {
+        parts.push(`.transformFn((__self: ${streamText(info)}, chunk: ${wText(info)}, encoding: string, callback: ${cbText(info)}): void => callback.okData(chunk))`);
+      }
+      for (const prop of props) {
+        const name = prop.name.text;
+        if (OPTION_HOOKS.has(name)) {
+          parts.push(`.${name}Fn(${hookFunction(prop, OPTION_HOOKS.get(name), info)})`);
+          if (name === 'construct') parts.push('._hasConstruct()');
+          continue;
+        }
+        const setter = NUMBER_OPTIONS.get(name) ?? BOOLEAN_OPTIONS.get(name);
+        const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+        parts.push(`.${setter}(${textOf(value)})`);
+      }
+      if (hooks.has('_final')) parts.push('._overridesFinal()');
+      if (hooks.has('_flush')) parts.push('._overridesFlush()');
+      if (hooks.has('_construct')) parts.push('._hasConstruct()');
+      return parts.join('');
+    }
+
+    // A function of an options object as the closure the runtime keeps: the stream comes first
+    // (`this` in a function or method).
+    function hookFunction(prop, hook, info) {
+      const fn = ts.isMethodDeclaration(prop) ? prop : ts.isPropertyAssignment(prop) ? ts.skipParentheses(prop.initializer) : undefined;
+      if (!fn || !(ts.isMethodDeclaration(fn) || ts.isFunctionExpression(fn) || ts.isArrowFunction(fn))) {
+        fail(prop, `the ${prop.name.text} option must be a method or a function written in the options (the compiler gives it the stream as this)`);
+      }
+      if (fn.asteriskToken || fn.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword)) {
+        fail(fn, `the ${prop.name.text} option cannot be an async function or a generator: Node.js does not wait for it`);
+      }
+      const self = '__self';
+      const params = hookParams(fn, hook, info);
+      const body = ts.isBlock(fn.body) ? textOf(fn.body) : `{ ${textOf(fn.body)}; }`;
+      return `(${self}: ${streamText(info)}, ${params}): void => ${body}`;
+    }
+
+    // The parameters of a hook, with the runtime's types; the callback's uses become the
+    // runtime callback's methods.
+    function hookParams(fn, hook, info) {
+      const { params } = HOOKS.get(hook);
+      if (fn.parameters.length > params.length) fail(fn.parameters[params.length], `${hook} takes ${params.length} parameters`);
+      return params.map((role, index) => {
+        const param = fn.parameters[index];
+        let name = `__${role}`;
+        if (param) {
+          if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken && role !== 'size') {
+            fail(param, `the parameters of ${hook} must be plain names`);
+          }
+          name = param.name.text;
+          const symbol = checker.getSymbolAtLocation(param.name);
+          if (role === 'callback') {
+            callbacks.set(symbol, { info, data: hook === '_transform' || hook === '_flush' });
+          }
+          if (role === 'encoding' && !byteW(info)) objectEncodings.add(symbol);
+          skipped.add(param);
+        }
+        const type = role === 'size' ? 'number' : role === 'chunk' ? wText(info) : role === 'encoding' ? 'string'
+          : role === 'error' ? 'Error | null' : cbText(info);
+        return `${name}: ${type}`;
+      }).join(', ');
+    }
+
+    // `new Readable<T>(options)` and the others.
+    function constructed(node, cls) {
+      const info = streamAt(node);
+      if (!info || info.program) fail(node, `new ${cls}: the compiler could not tell the chunk types`);
+      const args = node.arguments ?? [];
+      if (args.length > 1) fail(node, `${cls} takes optional options`);
+      if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+      if (args[0]) visitOptions(args[0], info);
+      skipped.add(node);
+      const made = () => `new ${streamText(info)}(${optionsText(node, cls, info, args[0], [])})`;
+      overrides.set(node, hasOption(args[0], 'construct') ? () => `__tsrNodeStarted(${made()})` : made);
+    }
+
+    function hasOption(arg, name) {
+      const literal = arg && ts.skipParentheses(arg);
+      return Boolean(literal && ts.isObjectLiteralExpression(literal)
+        && literal.properties.some(prop => prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) && prop.name.text === name));
+    }
+
+    // The values of an options object: their own rewrites (the hooks' bodies).
+    function visitOptions(arg, info) {
+      const literal = ts.skipParentheses(arg);
+      if (!ts.isObjectLiteralExpression(literal)) return;
+      for (const prop of literal.properties) {
+        if (prop.name && OPTION_HOOKS.has(prop.name.text)) {
+          const fn = ts.isMethodDeclaration(prop) ? prop : ts.isPropertyAssignment(prop) ? ts.skipParentheses(prop.initializer) : undefined;
+          if (fn && (ts.isMethodDeclaration(fn) || ts.isFunctionExpression(fn) || ts.isArrowFunction(fn))) {
+            if (!ts.isArrowFunction(fn)) selves.set(fn, '__self');
+            // Register the callback parameters before the body is visited.
+            hookParams(fn, OPTION_HOOKS.get(prop.name.text), info);
+            visitAny(fn.body);
+          }
+          continue;
+        }
+        if (ts.isPropertyAssignment(prop)) visitAny(prop.initializer);
+      }
+    }
+
+    function visitAny(node) {
+      // The main visit, for a node below one this pass rewrites.
+      (function again(inner) {
+        if (skipped.has(inner)) return;
+        if (ts.isTypeReferenceNode(inner)) {
+          typeReference(inner);
+          return;
+        }
+        if (inner.kind === ts.SyntaxKind.ThisKeyword) {
+          const self = selfOf(inner);
+          if (self) overrides.set(inner, () => self);
+          return;
+        }
+        if (ts.isNewExpression(inner) && meaning(inner.expression)?.cls) {
+          constructed(inner, meaning(inner.expression).cls);
+          return;
+        }
+        if (ts.isIdentifier(inner)) {
+          const symbol = checker.getSymbolAtLocation(inner);
+          if (symbol && callbacks.has(symbol)) {
+            callbackUse(inner, callbacks.get(symbol));
+            return;
+          }
+          if (symbol && objectEncodings.has(symbol) && !ts.isParameter(inner.parent)) {
+            fail(inner, 'in object mode Node.js passes the encoding of a write as the program gave it (undefined), which compiled streams do not keep: leave the encoding parameter unused');
+          }
+        }
+        if (ts.isIdentifier(inner) || ts.isPropertyAccessExpression(inner)) {
+          const target = meaning(inner);
+          if (target?.create || target?.pipeline || target?.finished) {
+            const call = inner.parent;
+            if (!ts.isCallExpression(call) || call.expression !== inner) fail(inner, 'must be called directly');
+            if (target.create) created(call, target.create);
+            else if (target.pipeline) pipelined(call, target.pipeline);
+            else finishedCall(call, target.finished);
+            for (const arg of call.arguments) again(arg);
+            return;
+          }
+          if (target?.cls) fail(inner, `node:stream's ${target.cls} is supported only as a class to construct or extend (${NOT_COMPILED})`);
+        }
+        if (ts.isPropertyAccessExpression(inner) && !ts.isTypeNode(inner.parent)) {
+          const declaration = checker.getSymbolAtLocation(inner.name)?.declarations?.[0];
+          if (declaration && nodeDeclaration(declaration) && streamAt(inner.expression)) {
+            member(inner, streamAt(inner.expression));
+            if (overrides.has(inner.parent)) {
+              again(inner.expression);
+              for (const arg of inner.parent.arguments) again(arg);
+              return;
+            }
+          }
+        }
+        ts.forEachChild(inner, again);
+      })(node);
+    }
+
+    // A class extending a node:stream class.
+    function subclass(cls, heritage, base) {
+      if (!cls.name) fail(cls, 'a class extending a node:stream class must have a name');
+      const info = streamOf(checker.getDeclaredTypeOfSymbol(checker.getSymbolAtLocation(cls.name)));
+      if (!info || info.typesNode) {
+        streamAt(heritage);
+        fail(heritage, `the compiler could not tell the chunk types of ${cls.name?.text ?? 'this class'}`);
+      }
+      if (heritage.typeArguments) for (const arg of heritage.typeArguments) visitInner(arg);
+      overrides.set(heritage, () => streamText(info));
+      // The hooks it overrides.
+      const hooks = [];
+      for (const memberNode of cls.members) {
+        const name = memberNode.name && (ts.isIdentifier(memberNode.name) || ts.isPrivateIdentifier(memberNode.name)) ? memberNode.name.text : undefined;
+        if (name === '_writev') fail(memberNode, `_writev is not supported (${NOT_COMPILED})`);
+        if (!name || !HOOKS.has(name)) continue;
+        if (!CLASS_HOOKS.get(base).includes(name) && !(base === 'Transform' || base === 'PassThrough')) {
+          fail(memberNode, `${name} is not a hook of ${base}`);
+        }
+        if (!ts.isMethodDeclaration(memberNode) || !memberNode.body) fail(memberNode, `${name} must be a method`);
+        if (memberNode.asteriskToken || memberNode.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword)) {
+          fail(memberNode, `${name} cannot be async or a generator: Node.js does not wait for it`);
+        }
+        if (['_read', '_write'].includes(name) && (base === 'Transform' || base === 'PassThrough')) {
+          fail(memberNode, `overriding ${name} of a Transform is unsupported`);
+        }
+        hooks.push(name);
+        const params = hookParams(memberNode, name, info);
+        const method = memberNode;
+        overrides.set(method, () => {
+          const modifiers = (method.modifiers ?? []).map(modifier => modifier.getText(file)).join(' ');
+          return `${modifiers ? modifiers + ' ' : ''}${name}(${params}): void ${textOf(method.body)}`;
+        });
+      }
+      // The constructor's `super(options)`, or a constructor calling it.
+      const constructor = cls.members.find(memberNode => ts.isConstructorDeclaration(memberNode) && memberNode.body);
+      const text = arg => optionsText(cls, base, info, arg, hooks);
+      const superCall = constructor && constructor.body.statements.find(statement => ts.isExpressionStatement(statement)
+        && ts.isCallExpression(statement.expression) && statement.expression.expression.kind === ts.SyntaxKind.SuperKeyword);
+      if (hooks.includes('_construct') || hasOption(superCall?.expression.arguments[0], 'construct')) {
+        // Node.js schedules the construct hook in the base constructor: the compiled stream
+        // schedules it once the object exists, so the rest of the construction may not call
+        // anything.
+        const late = [
+          ...(constructor ? constructor.body.statements.filter(statement => statement !== superCall) : []),
+          ...cls.members.filter(memberNode => ts.isPropertyDeclaration(memberNode) && memberNode.initializer
+            && !memberNode.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.StaticKeyword)),
+        ];
+        for (const part of late) {
+          (function look(node) {
+            if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)) {
+              fail(node, 'a stream with a construct hook may not call anything in its constructor besides super(options), nor in its fields\' initializers: Node.js schedules the hook in the base constructor');
+            }
+            if (ts.isFunctionLike(node)) return;
+            ts.forEachChild(node, look);
+          })(part);
+        }
+        for (const ref of findReferences(checker.getSymbolAtLocation(cls.name))) {
+          const parent = ref.parent;
+          if (ts.isNewExpression(parent) && parent.expression === ref) {
+            const inner = () => emitNode(parent, at => at !== parent && overrides.has(at) ? overrides.get(at)() : undefined);
+            overrides.set(parent, () => `__tsrNodeStarted(${inner()})`);
+          }
+        }
+      }
+      if (constructor) {
+        let calls = 0;
+        (function find(node) {
+          if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.SuperKeyword) {
+            calls++;
+            if (node.arguments.length > 1) fail(node, `${base} takes optional options`);
+            if (node.arguments[0]) visitOptions(node.arguments[0], info);
+            skipped.add(node);
+            overrides.set(node, () => `super(${text(node.arguments[0])})`);
+            return;
+          }
+          if (ts.isFunctionLike(node) && node !== constructor) return;
+          ts.forEachChild(node, find);
+        })(constructor.body);
+        if (calls !== 1) fail(constructor, 'the constructor must call super once');
+      } else {
+        // `new Sub(options)` would pass them on: a class without a constructor is constructed
+        // without arguments.
+        const symbol = cls.name && checker.getSymbolAtLocation(cls.name);
+        if (symbol) {
+          for (const ref of findReferences(symbol)) {
+            const parent = ref.parent;
+            if (ts.isNewExpression(parent) && parent.expression === ref && parent.arguments?.length) {
+              fail(parent, `${cls.name.text} has no constructor of its own: construct it without arguments, or give it a constructor calling super(options)`);
+            }
+          }
+        }
+        const open = cls.members.pos;
+        insertions.push({ at: open, node: cls, text: `\n  constructor() { super(${text(undefined)}); }` });
+      }
+    }
+
+    function findReferences(symbol) {
+      const found = [];
+      (function look(node) {
+        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) found.push(node);
+        ts.forEachChild(node, look);
+      })(file);
+      return found;
+    }
+
+    // A use of a hook's callback: a call becomes the runtime callback's method for its
+    // arguments, a value given where a function without parameters is expected a closure.
+    function callbackUse(node, { info, data }) {
+      const parent = node.parent;
+      if (ts.isParameter(parent) && parent.name === node) return;
+      if (ts.isCallExpression(parent) && parent.expression === node) {
+        const args = parent.arguments;
+        if (args.some(ts.isSpreadElement)) fail(parent, 'spread arguments are unsupported');
+        if (args.length > (data ? 2 : 1)) fail(parent, `this callback takes ${data ? 'an error and a chunk' : 'an error'}`);
+        const empty = arg => arg && (arg.kind === ts.SyntaxKind.NullKeyword || ts.isIdentifier(arg) && arg.text === 'undefined'
+          || ts.isVoidExpression(arg));
+        const [error, chunk] = args.map(arg => ts.skipParentheses(arg));
+        const errorKind = () => {
+          if (!error || empty(error)) return 'none';
+          const type = checker.getTypeAtLocation(error);
+          const parts = type.isUnion() ? type.types : [type];
+          const hasNull = parts.some(part => part.flags & ts.TypeFlags.Null);
+          const hasUndefined = parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void));
+          const rest = parts.filter(part => !(part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)));
+          if (!rest.length || !rest.every(part => isErrorType(part))) {
+            fail(error, `the error given to a stream's callback must be an Error (not ${checker.typeToString(type)})`);
+          }
+          if (hasNull && hasUndefined) fail(error, 'the error given to a stream\'s callback may be null or undefined, not both');
+          return hasNull ? 'null' : hasUndefined ? 'undefined' : 'error';
+        };
+        const kind = errorKind();
+        const cb = textOf(node);
+        if (!chunk || empty(chunk)) {
+          const method = kind === 'none' ? 'ok()' : kind === 'error' ? `fail(${textOf(error)})`
+            : kind === 'null' ? `failMaybe(${textOf(error)})` : `failUndef(${textOf(error)})`;
+          overrides.set(parent, () => `${cb}.${method}`);
+          return;
+        }
+        if (kind === 'error' || kind === 'undefined') fail(error, 'with a chunk, the error given to a stream\'s callback must be null or an Error | null');
+        const type = checker.getTypeAtLocation(chunk);
+        let call;
+        if (byteR(info)) {
+          if (type.flags & ts.TypeFlags.StringLike) call = c => `__tsrNodeCbText(${cb}, ${c})`;
+          else if (isBuffer(type)) call = c => `${cb}.okData(${c})`;
+          else if (type.symbol?.name === 'Uint8Array') {
+            freshBytes(chunk);
+            call = c => `__tsrNodeCbBytes(${cb}, ${c})`;
+          }
+          else fail(chunk, `a chunk given to a byte stream's callback must be a string, a Buffer or a Uint8Array (not ${checker.typeToString(type)})`);
+          if (kind === 'null') fail(error, 'an error that may be null with a chunk is supported in object mode only');
+        } else {
+          call = kind === 'null' ? c => `${cb}.failMaybeData(${textOf(error)}, ${c})` : c => `${cb}.okData(${c})`;
+        }
+        overrides.set(parent, () => call(textOf(chunk)));
+        return;
+      }
+      // A value: given where a function without parameters is expected.
+      const contextual = ts.isExpression(node) && checker.getContextualType(node);
+      const signatures = contextual ? contextual.getCallSignatures() : [];
+      if (signatures.length && signatures.every(signature => signature.getParameters().length === 0
+          || signature.getParameters().every(param => (param.valueDeclaration && ts.isParameter(param.valueDeclaration)
+            && param.valueDeclaration.dotDotDotToken)))) {
+        overrides.set(node, () => `(): void => ${node.text}.ok()`);
+        return;
+      }
+      if (signatures.length === 1 && signatures[0].getParameters().length === 1) {
+        const [param] = signatures[0].getParameters();
+        const type = checker.getTypeOfSymbolAtLocation(param, node);
+        const parts = type.isUnion() ? type.types : [type];
+        if (parts.every(part => part.flags & ts.TypeFlags.Null || isErrorType(part)) && parts.some(part => part.flags & ts.TypeFlags.Null)) {
+          overrides.set(node, () => `(error: Error | null): void => ${node.text}.failMaybe(error)`);
+          return;
+        }
+        if (parts.every(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void) || isErrorType(part))) {
+          overrides.set(node, () => `(error: Error | undefined): void => ${node.text}.failUndef(error)`);
+          return;
+        }
+      }
+      fail(node, 'a stream\'s callback can be called, or given where a function without parameters or one taking an Error | null is expected; it cannot be kept or passed on otherwise');
+    }
+
+    // Node.js makes a Buffer over a Uint8Array chunk's memory; the compiled stream copies it,
+    // which is the same only for an array nothing else holds.
+    function freshBytes(chunk) {
+      const node = ts.skipParentheses(chunk);
+      const fresh = ts.isNewExpression(node)
+        || ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && ['encode', 'slice', 'from'].includes(node.expression.name.text);
+      if (!fresh) {
+        fail(chunk, 'a Uint8Array chunk must be made where it is written (new Uint8Array(...), Uint8Array.from, slice or TextEncoder.encode): Node.js keeps a view of its memory, which compiled streams copy; write a Buffer (Buffer.from(bytes)) to keep a copy');
+      }
+    }
+
+    function isErrorType(type) {
+      const symbol = type.symbol;
+      if (!symbol) return false;
+      if (symbol.name === 'Error' || symbol.name.endsWith('Error')) return true;
+      return (checker.getBaseTypes?.(type.target ?? type) ?? []).some(isErrorType);
     }
 
     // `createGzip(options)`.
@@ -300,20 +935,21 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       const callback = flavor === 'callback' ? args.pop() : undefined;
       if (args.length < 2) fail(call, 'pipeline takes at least two streams' + (callback ? ' and a callback' : ''));
       for (const arg of args) {
-        if (!isStream(checker.getTypeAtLocation(arg))) {
-          fail(arg, `pipeline of ${checker.typeToString(checker.getTypeAtLocation(arg))} is unsupported: ${NOT_COMPILED}`);
+        if (!streamAt(arg)) {
+          fail(arg, `pipeline of ${checker.typeToString(checker.getTypeAtLocation(arg))} is unsupported: pipeline takes node:stream and node:zlib streams (${NOT_COMPILED})`);
         }
+      }
+      for (let i = 0; i + 1 < args.length; i++) {
+        if (!hasR(streamAt(args[i]))) fail(args[i], 'a Writable cannot be piped from: it can only be the last stream of a pipeline');
+        if (!hasW(streamAt(args[i + 1]))) fail(args[i + 1], 'a Readable cannot be piped to: it can only be the first stream of a pipeline');
       }
       if (callback && checker.getTypeAtLocation(callback).getCallSignatures().length === 0) {
         fail(callback, 'the last argument of pipeline must be its callback (options are unsupported)');
       }
       if (callback) undefinedError(callback, 'pipeline');
-      const streams = () => `[${args.map(textOf).join(', ')}]`;
-      if (callback) {
-        overrides.set(call, () => `__tsrNodePipeline(${streams()}, ${textOf(callback)})`);
-      } else {
-        overrides.set(call, () => `new Promise<void>((resolve, reject) => { __tsrNodePipeline(${streams()}, (error: Error | undefined): void => { if (error !== undefined) reject(error); else resolve(); }); })`);
-      }
+      const chain = () => `__tsrNodePipelineStart(${textOf(args[0])})${args.slice(1).map(arg => `.add(${textOf(arg)})`).join('')}`;
+      if (callback) overrides.set(call, () => `${chain()}.run(${textOf(callback)})`);
+      else overrides.set(call, () => `${chain()}.runPromise()`);
     }
 
     // `finished(stream, callback)`, or node:stream/promises's `finished(stream)`.
@@ -323,8 +959,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       if (args.length !== (callback ? 2 : 1)) {
         fail(call, `finished takes a stream${flavor === 'callback' ? ' and a callback' : ''} (options are unsupported)`);
       }
-      if (!isStream(checker.getTypeAtLocation(args[0]))) {
-        fail(args[0], `finished of ${checker.typeToString(checker.getTypeAtLocation(args[0]))} is unsupported: ${NOT_COMPILED}`);
+      if (!streamAt(args[0])) {
+        fail(args[0], `finished of ${checker.typeToString(checker.getTypeAtLocation(args[0]))} is unsupported: finished takes node:stream and node:zlib streams (${NOT_COMPILED})`);
       }
       if (callback && checker.getTypeAtLocation(callback).getCallSignatures().length === 0) {
         fail(callback, 'the second argument of finished must be its callback (options are unsupported)');
@@ -333,7 +969,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         undefinedError(callback, 'finished');
         overrides.set(call, () => `__tsrNodeFinished(${textOf(args[0])}, ${textOf(callback)})`);
       } else {
-        overrides.set(call, () => `new Promise<void>((resolve, reject) => { __tsrNodeFinished(${textOf(args[0])}, (error: Error | undefined): void => { if (error !== undefined) reject(error); else resolve(); }); })`);
+        overrides.set(call, () => `__tsrNodeFinishedPromise(${textOf(args[0])})`);
       }
     }
 
@@ -351,71 +987,139 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
     }
 
+    // A listener of the program (`function` listeners may not use `this`: it is the stream).
+    function listener(arg) {
+      const fn = ts.skipParentheses(arg);
+      if (ts.isFunctionExpression(fn)) {
+        let usesThis = false;
+        (function look(node) {
+          if (node.kind === ts.SyntaxKind.ThisKeyword) usesThis = true;
+          if (ts.isFunctionLike(node) && !ts.isArrowFunction(node) && node !== fn) return;
+          ts.forEachChild(node, look);
+        })(fn.body);
+        if (usesThis) fail(fn, 'a function listener of a stream may not use this (it is the stream in Node.js); use an arrow function and the stream\'s name');
+      }
+    }
+
     // A member of a stream.
-    function member(access) {
+    function member(access, info) {
       const name = access.name.text;
       const call = ts.isCallExpression(access.parent) && access.parent.expression === access ? access.parent : undefined;
+      const recv = () => textOf(access.expression);
+      const what = info.zlib ? 'a node:zlib stream' : `a ${info.cls}`;
       if (LISTENS.has(name)) {
-        if (!call) fail(access, `${name} of a node:zlib stream must be called`);
-        const [event, listener] = call.arguments;
+        if (!call) fail(access, `${name} of ${what} must be called`);
+        const [event, fn] = call.arguments;
         if (call.arguments.length !== 2 || !ts.isStringLiteralLike(event)) {
-          fail(call, `${name} of a node:zlib stream takes an event name (a string literal) and a listener`);
+          fail(call, `${name} of ${what} takes an event name (a string literal) and a listener`);
         }
-        if (!EVENTS.has(event.text)) {
-          fail(event, `the '${event.text}' event of a node:zlib stream is unsupported (the compiled events are ${[...EVENTS].join(', ')})`);
+        const events = ['error', 'close', ...(hasR(info) ? READABLE_EVENTS : []), ...(hasW(info) ? WRITABLE_EVENTS : [])];
+        if (!events.includes(event.text)) {
+          fail(event, `the '${event.text}' event of ${what} is unsupported (the compiled events are ${events.join(', ')})`);
         }
-        overrides.set(call, () => `${textOf(access.expression)}._on_${event.text}(${textOf(listener)}, ${LISTENS.get(name)})`);
+        listener(fn);
+        overrides.set(call, () => `${recv()}._on_${event.text}(${textOf(fn)}, ${LISTENS.get(name)})`);
         return;
       }
-      if (!MEMBERS.has(name)) {
-        fail(access, `${name} of a node:zlib stream is not supported (the compiled members are on, once, addListener, ${[...MEMBERS].join(', ')})`);
+      if (!CALLED.has(name) && !PROPERTIES.has(name) && !HOOKS.has(name)) {
+        fail(access, `${name} of ${what} is not supported (the compiled members are on, once, addListener, ${[...CALLED, ...PROPERTIES].join(', ')}; ${NOT_COMPILED})`);
       }
-      if (['write', 'end', 'pipe', 'unpipe', 'pause', 'resume', 'isPaused', 'destroy', 'close'].includes(name) && !call) {
-        fail(access, `${name} of a node:zlib stream must be called`);
-      }
+      if (HOOKS.has(name)) return;
+      if (CALLED.has(name) && !call) fail(access, `${name} of ${what} must be called`);
       if (!call) return;
       const args = call.arguments;
       if (args.some(ts.isSpreadElement)) fail(call, 'spread arguments are unsupported');
       const isFunction = arg => checker.getTypeAtLocation(arg).getCallSignatures().length > 0;
-      if (name === 'write' && (args.length < 1 || args.length > 2 || args.length === 2 && !isFunction(args[1]))) {
-        fail(call, 'write of a node:zlib stream takes a chunk and an optional callback (encodings are unsupported)');
-      }
-      if (name === 'end' && (args.length > 2 || args.length === 2 && !isFunction(args[1]))) {
-        fail(call, 'end of a node:zlib stream takes an optional chunk and an optional callback (encodings are unsupported)');
-      }
-      if (name === 'write' || name === 'end') {
-        // The runtime's method for the chunk's type: a string's UTF-8 bytes, a Buffer, or bytes.
-        const [chunk, ...rest] = args;
+      const empty = arg => arg.kind === ts.SyntaxKind.NullKeyword || ts.isIdentifier(arg) && arg.text === 'undefined';
+      if (name === 'write' || name === 'end' || name === 'push' || name === 'unshift') {
+        const byte = name === 'push' || name === 'unshift' ? byteR(info) : byteW(info);
+        let [chunk, encoding, callback] = args;
+        if (encoding && isFunction(encoding)) {
+          callback = encoding;
+          encoding = undefined;
+        }
         if (name === 'end' && chunk && isFunction(chunk)) {
-          overrides.set(call, () => `${textOf(access.expression)}.end(undefined, ${textOf(chunk)})`);
+          if (args.length > 1) fail(call, 'end takes a chunk and a callback');
+          overrides.set(call, () => `${recv()}._endWith(${textOf(chunk)})`);
           return;
         }
-        if (!chunk) return;
+        if ((name === 'push' || name === 'unshift') && callback) fail(call, `${name} takes a chunk and an optional encoding`);
+        if (name === 'write' && !chunk) fail(call, 'write takes a chunk');
+        if (callback && name === 'write') {
+          const fn = ts.skipParentheses(callback);
+          if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) {
+            fail(callback, 'the callback of write must be a function written in the call: Node.js counts the writes that share one callback function together');
+          }
+        }
+        if (encoding) {
+          if (!ts.isStringLiteralLike(encoding)) fail(encoding, 'the encoding must be a string literal');
+          if (!byte) fail(encoding, 'an encoding is for strings written to a byte stream');
+        }
+        if (chunk && empty(chunk)) {
+          if (name === 'end') {
+            overrides.set(call, () => `${recv()}._endWith(${callback ? textOf(callback) : ''})`);
+            return;
+          }
+          if (name === 'write') fail(chunk, 'write of null throws in Node.js (ERR_STREAM_NULL_VALUES); write a chunk');
+          if (chunk.kind !== ts.SyntaxKind.NullKeyword) fail(chunk, `${name}(undefined) is unsupported`);
+          overrides.set(call, () => `${recv()}.${name}(null)`);
+          return;
+        }
+        const rest = callback ? `, ${textOf(callback)}` : '';
+        if (!chunk) {
+          overrides.set(call, () => `${recv()}._endWith(${callback ? textOf(callback) : ''})`);
+          return;
+        }
         const type = checker.getTypeAtLocation(chunk);
-        const nullish = ts.isStringLiteralLike(chunk) ? false : chunk.kind === ts.SyntaxKind.NullKeyword;
-        let method = name;
-        if (nullish && name === 'end') {
-          overrides.set(call, () => `${textOf(access.expression)}.end(${['undefined', ...rest.map(textOf)].join(', ')})`);
-          return;
+        const Name = name[0].toUpperCase() + name.slice(1);
+        if (byte) {
+          if (type.flags & ts.TypeFlags.StringLike) {
+            if (encoding && !['utf8', 'utf-8'].includes(encoding.text.toLowerCase())) {
+              overrides.set(call, () => `${recv()}.${name}(Buffer.from(${textOf(chunk)}, ${textOf(encoding)})${rest})`);
+            } else {
+              overrides.set(call, () => `__tsrNode${Name}Text(${recv()}, ${textOf(chunk)}${rest})`);
+            }
+          } else if (isBuffer(type)) {
+            if (encoding || callback) overrides.set(call, () => `${recv()}.${name}(${textOf(chunk)}${rest})`);
+          } else if (type.symbol?.name === 'Uint8Array') {
+            if (!info.zlib) freshBytes(chunk);
+            overrides.set(call, () => `__tsrNode${Name}Bytes(${recv()}, ${textOf(chunk)}${rest})`);
+          } else {
+            fail(chunk, `a chunk of ${what} in byte mode must be a string, a Buffer or a Uint8Array (not ${checker.typeToString(type)})`);
+          }
+        } else if (encoding) {
+          fail(encoding, 'an object-mode stream takes no encoding');
         }
-        if (type.flags & ts.TypeFlags.StringLike) method = name === 'write' ? '_writeText' : '_endText';
-        else if (streamTypeName(type) === 'Buffer' || type.symbol?.name === 'Buffer') method = name === 'write' ? '_writeBuffer' : '_endBuffer';
-        else if (type.symbol?.name !== 'Uint8Array') {
-          fail(chunk, `a chunk written to a node:zlib stream must be a string, a Buffer or a Uint8Array (not ${checker.typeToString(type)})`);
-        }
-        if (method !== name) {
-          overrides.set(call, () => `${textOf(access.expression)}.${method}(${args.map(textOf).join(', ')})`);
-        }
+        return;
       }
       if (name === 'pipe') {
-        if (args.length !== 1) fail(call, 'pipe of a node:zlib stream takes the destination (options are unsupported)');
-        if (!isStream(checker.getTypeAtLocation(args[0]))) {
-          const type = streamTypeName(checker.getTypeAtLocation(args[0])) ?? checker.typeToString(checker.getTypeAtLocation(args[0]));
-          fail(args[0], `piping a node:zlib stream to ${type} is unsupported: ${NOT_COMPILED}`);
+        if (args.length < 1 || args.length > 2) fail(call, `pipe of ${what} takes the destination and optional options`);
+        const dest = streamAt(args[0]);
+        if (!dest) {
+          fail(args[0], `piping ${what} to ${checker.typeToString(checker.getTypeAtLocation(args[0]))} is unsupported: the destination must be a node:stream or node:zlib stream (${NOT_COMPILED})`);
         }
+        if (!hasW(dest)) fail(args[0], 'a Readable cannot be piped to');
+        let end = true;
+        if (args[1]) {
+          const options = ts.skipParentheses(args[1]);
+          if (!ts.isObjectLiteralExpression(options) || options.properties.some(prop => !ts.isPropertyAssignment(prop)
+              || prop.name.getText(file) !== 'end' || ![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(prop.initializer.kind))) {
+            fail(args[1], 'the options of pipe must be { end: true } or { end: false }');
+          }
+          end = !options.properties.some(prop => prop.initializer.kind === ts.SyntaxKind.FalseKeyword);
+        }
+        if (!end || args[1]) overrides.set(call, () => `${recv()}.${end ? 'pipe' : '_pipeNoEnd'}(${textOf(args[0])})`);
+        return;
       }
-      if (name === 'unpipe' && args.length) fail(call, 'unpipe of a node:zlib stream takes no destination');
-      if (name === 'destroy' && args.length > 1) fail(call, 'destroy of a node:zlib stream takes an optional error');
+      if (name === 'unpipe') {
+        if (args.length > 1) fail(call, 'unpipe takes an optional destination');
+        if (args[0]) {
+          if (!streamAt(args[0])) fail(args[0], 'unpipe takes a stream');
+          overrides.set(call, () => `${recv()}._unpipeOne(${textOf(args[0])})`);
+        }
+        return;
+      }
+      if (name === 'destroy' && args.length > 1) fail(call, `destroy of ${what} takes an optional error (the callback is unsupported)`);
       if (name === 'close' && args.length) undefinedError(args[0], 'close');
     }
   }

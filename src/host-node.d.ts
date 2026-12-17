@@ -575,7 +575,7 @@ declare module 'node:zlib' {
     addListener(event: 'data', listener: (chunk: Buffer) => void): this;
     addListener(event: 'error', listener: (error: Error) => void): this;
     addListener(event: 'end' | 'finish' | 'close' | 'drain' | 'pause' | 'resume', listener: () => void): this;
-    pipe<T extends ZlibStream>(destination: T): T;
+    pipe<T extends import('node:stream').WritableSide<Buffer>>(destination: T, options?: { end?: boolean }): T;
     unpipe(): this;
     pause(): this;
     resume(): this;
@@ -704,12 +704,179 @@ declare module 'zlib' {
 
 declare module 'node:stream' {
   import type { ZlibStream } from 'node:zlib';
+  // The streams the program builds (see docs/language/host-apis.md#node-js-streams-nodestream).
+  // Their chunk type is the class's type argument: Buffer (the default) is byte mode, where
+  // strings and Uint8Arrays written or pushed become Buffers; any other type needs
+  // `objectMode: true` (or `readableObjectMode`, `writableObjectMode`).
+  /** A chunk given to a side whose chunks are `T`: in byte mode, a string or bytes too. */
+  export type StreamChunk<T> = 0 extends (1 & T) ? any : [T] extends [Buffer] ? string | Uint8Array : T;
+  /** The callback of `_write`, `_final`, `_destroy` and `_construct`. */
+  export type StreamCallback = (error?: Error | null) => void;
+  /** The callback of `_transform` and `_flush`: an error, or a chunk to push. */
+  export type TransformCallback<T = Buffer> = (error?: Error | null, data?: StreamChunk<T> | null) => void;
+  /** What can be piped to with chunks of type `T`. */
+  export interface WritableSide<T> {
+    write(chunk: StreamChunk<T>, callback?: (error: Error | null) => void): boolean;
+  }
+  type AnyStream = Readable<any> | Writable<any> | ZlibStream;
+  interface StreamOptions {
+    highWaterMark?: number;
+    objectMode?: boolean;
+    emitClose?: boolean;
+    autoDestroy?: boolean;
+  }
+  export interface ReadableOptions<T = Buffer> extends StreamOptions {
+    read?(this: Readable<T>, size: number): void;
+    destroy?(this: Readable<T>, error: Error | null, callback: StreamCallback): void;
+    construct?(this: Readable<T>, callback: StreamCallback): void;
+  }
+  export interface WritableOptions<T = Buffer> extends StreamOptions {
+    decodeStrings?: boolean;
+    write?(this: Writable<T>, chunk: T, encoding: string, callback: StreamCallback): void;
+    final?(this: Writable<T>, callback: StreamCallback): void;
+    destroy?(this: Writable<T>, error: Error | null, callback: StreamCallback): void;
+    construct?(this: Writable<T>, callback: StreamCallback): void;
+  }
+  interface DuplexSideOptions extends StreamOptions {
+    readableObjectMode?: boolean;
+    writableObjectMode?: boolean;
+    readableHighWaterMark?: number;
+    writableHighWaterMark?: number;
+    allowHalfOpen?: boolean;
+    readable?: boolean;
+    writable?: boolean;
+    decodeStrings?: boolean;
+  }
+  export interface DuplexOptions<R = Buffer, W = R> extends DuplexSideOptions {
+    read?(this: Duplex<R, W>, size: number): void;
+    write?(this: Duplex<R, W>, chunk: W, encoding: string, callback: StreamCallback): void;
+    final?(this: Duplex<R, W>, callback: StreamCallback): void;
+    destroy?(this: Duplex<R, W>, error: Error | null, callback: StreamCallback): void;
+    construct?(this: Duplex<R, W>, callback: StreamCallback): void;
+  }
+  export interface TransformOptions<I = Buffer, O = I> extends DuplexSideOptions {
+    transform?(this: Transform<I, O>, chunk: I, encoding: string, callback: TransformCallback<O>): void;
+    flush?(this: Transform<I, O>, callback: TransformCallback<O>): void;
+    final?(this: Transform<I, O>, callback: StreamCallback): void;
+    destroy?(this: Transform<I, O>, error: Error | null, callback: StreamCallback): void;
+    construct?(this: Transform<I, O>, callback: StreamCallback): void;
+  }
+  /** A stream giving chunks of type `T`. */
+  export class Readable<T = Buffer> {
+    constructor(options?: ReadableOptions<T>);
+    readonly readable: boolean;
+    readonly readableEnded: boolean;
+    readonly readableFlowing: boolean | null;
+    readonly readableLength: number;
+    readonly readableHighWaterMark: number;
+    readonly readableObjectMode: boolean;
+    readonly readableDidRead: boolean;
+    readonly readableAborted: boolean;
+    readonly destroyed: boolean;
+    readonly closed: boolean;
+    readonly errored: Error | null;
+    _read(size: number): void;
+    _destroy(error: Error | null, callback: StreamCallback): void;
+    _construct?(callback: StreamCallback): void;
+    push(chunk: StreamChunk<T> | null, encoding?: string): boolean;
+    unshift(chunk: StreamChunk<T> | null, encoding?: string): boolean;
+    read(size?: number): T | null;
+    pause(): this;
+    resume(): this;
+    isPaused(): boolean;
+    pipe<D extends WritableSide<T>>(destination: D, options?: { end?: boolean }): D;
+    unpipe(destination?: WritableSide<T>): this;
+    destroy(error?: Error): this;
+    on(event: 'data', listener: (chunk: T) => void): this;
+    on(event: 'error', listener: (error: Error) => void): this;
+    on(event: 'end' | 'close' | 'pause' | 'resume' | 'readable', listener: () => void): this;
+    once(event: 'data', listener: (chunk: T) => void): this;
+    once(event: 'error', listener: (error: Error) => void): this;
+    once(event: 'end' | 'close' | 'pause' | 'resume' | 'readable', listener: () => void): this;
+    addListener(event: 'data', listener: (chunk: T) => void): this;
+    addListener(event: 'error', listener: (error: Error) => void): this;
+    addListener(event: 'end' | 'close' | 'pause' | 'resume' | 'readable', listener: () => void): this;
+  }
+  /** A stream taking chunks of type `T`. */
+  export class Writable<T = Buffer> {
+    constructor(options?: WritableOptions<T>);
+    readonly writable: boolean;
+    readonly writableEnded: boolean;
+    readonly writableFinished: boolean;
+    readonly writableLength: number;
+    readonly writableHighWaterMark: number;
+    readonly writableObjectMode: boolean;
+    readonly writableCorked: number;
+    readonly writableNeedDrain: boolean;
+    readonly destroyed: boolean;
+    readonly closed: boolean;
+    readonly errored: Error | null;
+    _write(chunk: T, encoding: string, callback: StreamCallback): void;
+    _final?(callback: StreamCallback): void;
+    _destroy(error: Error | null, callback: StreamCallback): void;
+    _construct?(callback: StreamCallback): void;
+    write(chunk: StreamChunk<T>, callback?: (error: Error | null) => void): boolean;
+    write(chunk: StreamChunk<T>, encoding: string, callback?: (error: Error | null) => void): boolean;
+    end(callback?: (error: Error | null) => void): this;
+    end(chunk: StreamChunk<T> | null, callback?: (error: Error | null) => void): this;
+    end(chunk: StreamChunk<T>, encoding: string, callback?: (error: Error | null) => void): this;
+    cork(): void;
+    uncork(): void;
+    destroy(error?: Error): this;
+    on(event: 'error', listener: (error: Error) => void): this;
+    on(event: 'close' | 'drain' | 'finish' | 'prefinish', listener: () => void): this;
+    once(event: 'error', listener: (error: Error) => void): this;
+    once(event: 'close' | 'drain' | 'finish' | 'prefinish', listener: () => void): this;
+    addListener(event: 'error', listener: (error: Error) => void): this;
+    addListener(event: 'close' | 'drain' | 'finish' | 'prefinish', listener: () => void): this;
+  }
+  /** A stream giving chunks of type `R` and taking chunks of type `W`. */
+  export class Duplex<R = Buffer, W = R> extends Readable<R> {
+    constructor(options?: DuplexOptions<R, W>);
+    allowHalfOpen: boolean;
+    readonly writable: boolean;
+    readonly writableEnded: boolean;
+    readonly writableFinished: boolean;
+    readonly writableLength: number;
+    readonly writableHighWaterMark: number;
+    readonly writableObjectMode: boolean;
+    readonly writableCorked: number;
+    readonly writableNeedDrain: boolean;
+    _write(chunk: W, encoding: string, callback: StreamCallback): void;
+    _final?(callback: StreamCallback): void;
+    write(chunk: StreamChunk<W>, callback?: (error: Error | null) => void): boolean;
+    write(chunk: StreamChunk<W>, encoding: string, callback?: (error: Error | null) => void): boolean;
+    end(callback?: (error: Error | null) => void): this;
+    end(chunk: StreamChunk<W> | null, callback?: (error: Error | null) => void): this;
+    end(chunk: StreamChunk<W>, encoding: string, callback?: (error: Error | null) => void): this;
+    cork(): void;
+    uncork(): void;
+    on(event: 'data', listener: (chunk: R) => void): this;
+    on(event: 'error', listener: (error: Error) => void): this;
+    on(event: 'end' | 'close' | 'pause' | 'resume' | 'readable' | 'drain' | 'finish' | 'prefinish', listener: () => void): this;
+    once(event: 'data', listener: (chunk: R) => void): this;
+    once(event: 'error', listener: (error: Error) => void): this;
+    once(event: 'end' | 'close' | 'pause' | 'resume' | 'readable' | 'drain' | 'finish' | 'prefinish', listener: () => void): this;
+    addListener(event: 'data', listener: (chunk: R) => void): this;
+    addListener(event: 'error', listener: (error: Error) => void): this;
+    addListener(event: 'end' | 'close' | 'pause' | 'resume' | 'readable' | 'drain' | 'finish' | 'prefinish', listener: () => void): this;
+  }
+  /** A stream taking chunks of type `I` and giving chunks of type `O`. */
+  export class Transform<I = Buffer, O = I> extends Duplex<O, I> {
+    constructor(options?: TransformOptions<I, O>);
+    _transform(chunk: I, encoding: string, callback: TransformCallback<O>): void;
+    _flush?(callback: TransformCallback<O>): void;
+  }
+  /** A Transform passing its chunks on unchanged. */
+  export class PassThrough<T = Buffer> extends Transform<T, T> {
+    constructor(options?: TransformOptions<T, T>);
+  }
   /**
-   * `pipeline` and `finished` of node:zlib streams (see docs/language/host-apis.md#nodezlib). Node.js
-   * calls back with no error (undefined) once the streams finish.
+   * `pipeline` and `finished` of node:stream and node:zlib streams. Node.js calls back with no
+   * error (undefined) once the streams finish.
    */
-  export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[], (error: Error | undefined) => void]): ZlibStream;
-  export function finished(stream: ZlibStream, callback: (error: Error | undefined) => void): () => void;
+  export function pipeline(...streams: [AnyStream, AnyStream, ...AnyStream[], (error: Error | undefined) => void]): AnyStream;
+  export function finished(stream: AnyStream, callback: (error: Error | undefined) => void): () => void;
 }
 
 declare module 'stream' {
@@ -718,8 +885,10 @@ declare module 'stream' {
 
 declare module 'node:stream/promises' {
   import type { ZlibStream } from 'node:zlib';
-  export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[]]): Promise<void>;
-  export function finished(stream: ZlibStream): Promise<void>;
+  import type { Readable, Writable } from 'node:stream';
+  type AnyStream = Readable<any> | Writable<any> | ZlibStream;
+  export function pipeline(...streams: [AnyStream, AnyStream, ...AnyStream[]]): Promise<void>;
+  export function finished(stream: AnyStream): Promise<void>;
 }
 
 declare module 'stream/promises' {
