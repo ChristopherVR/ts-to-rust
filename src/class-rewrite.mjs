@@ -735,7 +735,11 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   };
   // node:util's functions become plain TypeScript (src/node-util.mjs).
   if (util && lowerNodeUtil({ program, checker, files, fail, edits })) {
-    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    // The modules loading at compile time cannot load node:util: they run the rewritten text.
+    const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
+    for (const [file, list] of edits) {
+      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+    }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }

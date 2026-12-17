@@ -403,6 +403,21 @@ export function f(): string {
 `);
 });
 
+// node:util in the module: the modules loading at compile time run the rewritten text, which
+// makes the objects standing for classes.
+test('classes inspected with node:util match Node.js', async t => {
+  await matchesNode(t, `import { inspect } from 'node:util';
+class Animal { constructor(public name: string) {} }
+class Dog extends Animal {}
+type Ctor = new (name: string) => Animal;
+export function f(): string {
+  const list: Ctor[] = [Dog, Animal];
+  console.log(list.length, inspect(list), inspect({ k: list }, { depth: 0 }));
+  return '';
+}
+`);
+});
+
 // A module-level mixin application is a class once src/mixins.mjs has written it: the classes as
 // values are made after that.
 test('mixin applications passed and stored as class values match Node.js', async t => {
