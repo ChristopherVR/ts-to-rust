@@ -18,7 +18,7 @@ import { written } from './decorators.mjs';
 
 const K = ts.SyntaxKind;
 
-export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses, instanceHooks = new Map(), nativeFields = true }) {
+export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses, instanceHooks = new Map(), nativeFields = true, classNames }) {
   const valueSites = classValueSites(checker, files);
   for (const file of files) {
     const found = [];
@@ -156,6 +156,9 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     for (const item of hoisted.values()) {
       if (reasons.get(item)) continue;
       item.name = fresh(item.binding.text);
+      // How console output shows an object standing for a class (src/constructor-values.mjs).
+      const printed = classNames?.get(`\0print\0${item.binding.text}`);
+      if (printed) classNames.set(`\0print\0${item.name}`, printed);
       if (!item.needsEnv) continue;
       item.envClass = fresh(`${item.binding.text}_env`);
       item.envVar = fresh(`__tsr_${item.binding.text}_env`);

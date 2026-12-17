@@ -188,6 +188,9 @@ pub(crate) struct InspectObjectClass {
     pub fields: Vec<InspectEntry>,
     #[serde(default)]
     pub accessors: Vec<(String, u8)>,
+    /// An object standing for a class (a constructor value): shown as the class, `label`.
+    #[serde(default)]
+    pub text: bool,
 }
 
 #[derive(Debug, Deserialize)]

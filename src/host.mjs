@@ -3875,6 +3875,7 @@ export function createHost(ctx) {
       if (inputs.length > 2 || inputs.some(ts.isSpreadElement)) fail(node, 'console.dir takes a value and options');
       const value = consoleArguments(inputs.slice(0, 1), locals, 'console.dir');
       const options = inputs[1] && !ctx.isUndefined(strip(inputs[1])) && inspectOptions(inputs[1], locals);
+      hiddenHazard(value[0], options, inputs[1], 'console.dir');
       return [{ kind: 'expr', value: { kind: 'host', op: options ? 'console.dir_with' : 'console.dir', args: [...value, ...options || []] } }];
     }
     if (function_ === 'group_end' && inputs.length) fail(node, 'console.groupEnd takes no arguments');
@@ -3942,7 +3943,7 @@ export function createHost(ctx) {
         const hazards = shape ? ctx.inspectHazards(shape)
           : { json: ctx.bigTyped(read.type) ? 'a BigInt64Array or BigUint64Array' : undefined };
         if (index > 0 || specifiers === 'all') {
-          for (const [letters, hazard] of [['j', hazards.json], ['s', hazards.string], ['dif', hazards.number]]) {
+          for (const [letters, hazard] of [['j', hazards.json], ['s', hazards.string], ['dif', hazards.number], ['o', hazards.hidden]]) {
             if (hazard && may(letters)) {
               fail(arg, `${what} output of ${hazard} after a format string that may convert it with %${[...letters].join(', %')} is unsupported`);
             }
@@ -4049,7 +4050,19 @@ export function createHost(ctx) {
     const [valueNode, optionsNode] = node.arguments;
     const value = consoleArguments([valueNode], locals, 'util.inspect');
     const options = optionsNode && !ctx.isUndefined(strip(optionsNode)) && inspectOptions(optionsNode, locals);
+    hiddenHazard(value[0], options, optionsNode, 'util.inspect');
     return host(options ? 'console.inspect_with' : 'console.inspect', [...value, ...options || []], 'text');
+  }
+
+  // `showHidden` lists what compiled code does not have: a class's `length`, `name` and
+  // `prototype`.
+  function hiddenHazard(arg, options, node, what) {
+    if (!options || arg?.kind !== 'inspect') return;
+    const hazard = ctx.inspectHazards(arg.shape).hidden;
+    const showHidden = options[5];
+    if (hazard && !(showHidden.kind === 'literal' && showHidden.value === 'false')) {
+      fail(node, `${what} of ${hazard} with the showHidden option is unsupported`);
+    }
   }
 
   // A call of a wrapper `util.deprecate` made, which src/node-util.mjs rewrites to a call of the

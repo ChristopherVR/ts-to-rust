@@ -869,6 +869,15 @@ export function createPromiseLowering(ctx) {
     return { type, ir: { kind: 'bind', name, value: receiver, then: job } };
   }
 
+  // `Awaited<T>` of a type parameter of generic code (a class extending Promise awaiting its own
+  // objects): the value type T stands for, when that is not itself a promise or thenable.
+  function awaitedParameter(awaited) {
+    const [argument] = awaited.aliasSymbol?.name === 'Awaited' ? awaited.aliasTypeArguments ?? [] : [];
+    if (!argument || !(argument.flags & ts.TypeFlags.TypeParameter)) return undefined;
+    const value = ctx.valueType(argument);
+    return value && !promisedOf(value) && !value.startsWith('class<') ? value : undefined;
+  }
+
   const compiling = new Set();
   function assimilate(node, locals, defer = false, expected, discarded = false) {
     if (!isThenable(ctx.typeAt(node))) return;
@@ -882,7 +891,7 @@ export function createPromiseLowering(ctx) {
     if (!method && !binding) return likeValue(node, locals, defer);
     const awaited = checker.getAwaitedType(ctx.typeAt(node));
     let inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node))
-      : awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
+      : awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited) ?? awaitedParameter(awaited));
     if (binding?.optionalLookup && discarded && !ctx.unionAt(inner)) {
       // A discarded result has no uses typed as just the receiver. Infer
       // the receiver and possible callback values from the getter's signature.

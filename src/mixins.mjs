@@ -181,7 +181,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
   }
   const options = program.getCompilerOptions();
   const nativeFields = options.target >= ts.ScriptTarget.ES2022 && options.useDefineForClassFields !== false;
-  lowerLocalClasses({ checker, files, fail, edits, fresh, instanceHooks, nativeFields,
+  lowerLocalClasses({ checker, files, fail, edits, fresh, instanceHooks, nativeFields, classNames,
     mixinClasses: new Set([...mixins.values(), ...factories.values()].map(mixin => mixin.classNode)) });
   if (!mixins.size && !factories.size) return;
   const mixinOf = callee => {

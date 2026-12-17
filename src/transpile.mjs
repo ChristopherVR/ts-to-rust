@@ -9183,10 +9183,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (inspectClasses.has(root)) return { t: 'ref', id: inspectClasses.get(root).id };
       const hierarchy = classList.filter(info => info.root.name === root && !info.template);
       if (!hierarchy.length || hierarchy.some(info => info.root === errorRoot || info.synthetic)) unsupported('this object');
-      // The objects standing for classes (src/constructor-values.mjs) print as `[class Dog]` in
-      // Node.js only as direct arguments of console methods.
-      if (hierarchy.some(info => info.members.has('__test') && info.members.has('__new'))) unsupported('a class inside another value');
       const entry = { id: inspectTable.length, shape: { t: 'class', root, classes: [] }, conversions: new Set() };
+      // The objects standing for classes (src/constructor-values.mjs) show as Node.js shows the
+      // class itself: `[class Dog extends Animal]`.
+      if (hierarchy.some(info => info.members.has('__test') && info.members.has('__new'))) {
+        entry.classValue = true;
+        inspectTable.push(entry.shape);
+        inspectClasses.set(root, entry);
+        for (const info of hierarchy) {
+          if (info.abstract) continue;
+          const printed = classNames?.get(`\0print\0${info.tsName}`);
+          if (!printed) unsupported('this class value');
+          if (printed.reason) unsupported(`a class ${printed.reason}`);
+          entry.shape.classes.push({ class: info.name, label: printed.label, fields: [], text: true });
+        }
+        return { t: 'ref', id: entry.id };
+      }
       inspectTable.push(entry.shape);
       inspectClasses.set(root, entry);
       for (const info of hierarchy) {
@@ -9237,7 +9249,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `%i` and `%f` of an object with its own string conversion, and `%d`, `%i` and `%f` of an
   // array holding a date or a symbol (`String` of it).
   function inspectHazards(shape) {
-    const found = { json: undefined, string: undefined, number: undefined };
+    const found = { json: undefined, string: undefined, number: undefined, hidden: undefined };
     const seen = new Set();
     const convert = (current, top, inArray) => {
       if (current.t === 'bigint') found.json ??= 'a bigint';
@@ -9251,7 +9263,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (current.t !== 'ref') return;
       const table = inspectTable[current.id];
       if (table.t === 'class') {
-        const { conversions } = [...inspectClasses.values()].find(entry => entry.id === current.id);
+        const { conversions, classValue } = [...inspectClasses.values()].find(entry => entry.id === current.id);
+        // A class converts to its source text (`%s` of it, `%d` of an array holding it), and
+        // `%o` (showHidden) lists its `length`, `name` and `prototype`.
+        if (classValue) {
+          found.hidden ??= 'a class';
+          if (top) found.string ??= 'a class (its source text)';
+          if (top || inArray) found.number ??= 'a class';
+        }
         if (conversions.has('toJSON')) found.json ??= 'an object with toJSON';
         if ((top || inArray) && (conversions.has('toString') || conversions.has('valueOf') || conversions.has('@@toPrimitive'))) {
           if (top) found.string ??= 'an object with its own string conversion';

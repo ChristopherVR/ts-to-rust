@@ -28,7 +28,7 @@ const K = ts.SyntaxKind;
 // Generic types whose type arguments hold values (a constructor type there is rewritten).
 const HOLDERS = new Set(['Array', 'ReadonlyArray', 'Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet', 'Record', 'Promise', 'Partial', 'Readonly']);
 
-export function lowerConstructorValues({ program, checker, files, entry, fail, edits, fresh }) {
+export function lowerConstructorValues({ program, checker, files, entry, fail, edits, fresh, classNames }) {
   if (![...files].some(file => /\bclass\b/u.test(file.text))) return false;
   const isLibrary = node => program.isSourceFileDefaultLibrary(node.getSourceFile()) || node.getSourceFile().isDeclarationFile;
   const aliased = symbol => symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
@@ -447,6 +447,27 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     }
     return undefined;
   };
+  // How Node.js's util.inspect shows class `info` (`getClassBase`): `[class Dog]`, or
+  // `[class Dog extends Animal]` (its prototype's name), `[class (anonymous)]` for an anonymous
+  // class; or why it cannot be shown so (static fields are listed after the name).
+  const classLabel = info => {
+    if (info.node.members.some(member => ts.isClassStaticBlockDeclaration(member)
+        || ts.isPropertyDeclaration(member) && member.modifiers?.some(m => m.kind === K.StaticKeyword))) {
+      return { reason: 'which has static fields' };
+    }
+    const jsName = info.node.name?.text ?? info.name;
+    const heritage = info.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0]?.expression;
+    let base = '';
+    if (heritage) {
+      const named = classNamed(heritage);
+      const symbol = ts.isIdentifier(heritage) ? aliased(checker.getSymbolAtLocation(heritage)) : undefined;
+      if (named) base = named.node.name?.text ?? named.name;
+      else if (symbol?.declarations?.length && symbol.declarations.every(isLibrary)) base = heritage.text;
+      else return { reason: 'whose base is not a named class' };
+      if (!base) return { reason: 'whose base is not a named class' };
+    }
+    return { label: `[class ${jsName || '(anonymous)'}${base ? ' extends ' + base : ''}]` };
+  };
   // `console.log(Dog)` prints `[class Dog]` or `[class Dog extends Animal]`: a direct argument of
   // a console method, when no format string comes before it and the class has no static fields
   // (Node.js prints them after the name).
@@ -462,20 +483,9 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         && checker.getTypeAtLocation(first).flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
       fail(site, `printing the class ${name} after a string that may be a format string is unsupported`);
     }
-    if (info.node.members.some(member => ts.isClassStaticBlockDeclaration(member)
-        || ts.isPropertyDeclaration(member) && member.modifiers?.some(m => m.kind === K.StaticKeyword))) {
-      fail(site, `printing the class ${name}, which has static fields, is unsupported`);
-    }
-    const jsName = info.node.name?.text ?? info.name;
-    const heritage = info.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0]?.expression;
-    let base = '';
-    if (heritage) {
-      const named = classNamed(heritage);
-      if (named) base = named.node.name?.text ?? named.name;
-      else if (ts.isIdentifier(heritage)) base = heritage.text;
-      else fail(site, `printing the class ${name}, whose base is not a named class, is unsupported`);
-    }
-    return `[class ${jsName || '(anonymous)'}${base ? ' extends ' + base : ''}]`;
+    const printed = classLabel(info);
+    if (printed.reason) fail(site, `printing the class ${name}, ${printed.reason}, is unsupported`);
+    return printed.label;
   };
   const returnedClasses = new Map();
   let any = false;
@@ -791,7 +801,11 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     }
     if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(outer)) {
       const declaration = checker.getResolvedSignature(parent)?.getDeclaration();
-      if (!declaration || isLibrary(declaration)) {
+      // Console output shows the class as Node.js does (`[class Dog]`; src/transpile.mjs).
+      const shown = ts.isPropertyAccessExpression(parent.expression) && isGlobal(parent.expression.expression, 'console')
+          && ['log', 'info', 'warn', 'error', 'debug', 'dir'].includes(parent.expression.name.text)
+        || ts.isIdentifier(parent.expression) && ['__tsrUtilInspect', '__tsrUtilFormat'].includes(parent.expression.text);
+      if ((!declaration || isLibrary(declaration)) && !shown) {
         if (!(ts.isPropertyAccessExpression(parent.expression) && ['push', 'unshift', 'set', 'add', 'includes', 'indexOf', 'has', 'delete', 'get']
           .includes(parent.expression.name.text))) fail(node, 'a class value cannot be passed to a built-in function');
       }
@@ -990,6 +1004,8 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         }
       }
     }
+    // How console output shows the object inside another value (src/transpile.mjs reads it).
+    classNames?.set(`\0print\0${object.className}`, classLabel(info));
     return `class ${object.className} extends ${heritage} { ${members.join(' ')} }\n${exportText}const ${object.name} = new ${object.className}();`;
   }
 
