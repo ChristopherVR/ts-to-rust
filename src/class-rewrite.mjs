@@ -12,6 +12,7 @@ import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
 import { hasBuiltinSubclasses, lowerBuiltinSubclasses } from './builtin-subclasses.mjs';
 import { hasStreams, lowerStreams } from './streams.mjs';
+import { lowerConstructorValues } from './constructor-values.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits, blank } from './source-edits.mjs';
 import { afterImports, createImporter } from './rewrite-imports.mjs';
@@ -547,7 +548,8 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   const builtins = [...files].some(file => hasBuiltinSubclasses(file.text));
   const thens = [...files].some(file => /\bthen\b/u.test(file.text));
   const streams = [...files].some(file => hasStreams(file.text));
-  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams) return undefined;
+  const classValues = [...files].some(file => /\bclass\b/u.test(file.text));
+  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !classValues) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -565,6 +567,18 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     generatedNames.add(name);
     return name;
   };
+  // Classes used as constructor values become objects of generated classes (src/constructor-values.mjs).
+  // The rewrite is plain TypeScript with the same behavior, which the modules loading at compile
+  // time run too.
+  if (classValues && lowerConstructorValues({ program, checker, files, fail, edits, fresh })) {
+    const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
+    for (const [file, list] of edits) {
+      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+    }
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+  }
+  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams) return undefined;
   // Streams the program constructs are classes of a runtime compiled with it (src/streams.mjs).
   if (streams && lowerStreams({ program, checker, files, fail, edits })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));

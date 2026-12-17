@@ -163,7 +163,7 @@ test('classes extending Map and Set fail closed where they would differ', async 
   await rejects(t, [
     ['type arguments', 'class Bag extends Set {}\nexport function f(): number { return new Bag().size; }',
       /a class extending Set needs its type arguments/u],
-    ['used as a Map', bag + 'function size(m: Map<string, number>): number { return m.size; }\nexport function f(): number { return size(new Bag()); }',
+    ['used as a Map', bag + 'export function f(): number { const all: Map<string, number>[] = [new Bag()]; return all.length; }',
       /cannot be used as a built-in Map/u],
     ['Object members', 'class Ids extends Set<number> {}\nexport function f(): boolean { return new Ids([1]).hasOwnProperty("size"); }',
       /hasOwnProperty of a class extending Set is unsupported/u],
