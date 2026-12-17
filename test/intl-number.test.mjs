@@ -176,21 +176,77 @@ export function defaults(): string {
 }`, [{ LANG: 'en_US.UTF-8', LC_ALL: undefined, LC_MESSAGES: undefined }]);
 });
 
+test('scientific and engineering notation match Node.js', async t => {
+  await compareStrings(t, VALUES + `
+const sci = new Intl.NumberFormat('en', { notation: 'scientific' });
+type Notation = 'scientific' | 'engineering';
+
+function show(parts: Intl.NumberFormatPart[]): string {
+  return parts.map(p => p.type + '=' + p.value).join(',');
+}
+
+export function formatted(): string {
+  return ascii(values().map(x => sci.format(x) + ' ' + x.toLocaleString('de', { notation: 'engineering', maximumSignificantDigits: 3 })
+    + ' ' + new Intl.NumberFormat('ar-EG', { notation: 'scientific' }).format(x)
+    + ' ' + x.toLocaleString('sv', { notation: 'scientific', style: 'percent', signDisplay: 'always' })
+    + ' ' + x.toLocaleString('en', { notation: 'engineering', style: 'unit', unit: 'kilometer', unitDisplay: 'long' })).join('|'));
+}
+
+export function parts(): string {
+  return ascii(SPECIAL.map(x => show(sci.formatToParts(x)) + ' ' + show(new Intl.NumberFormat('fa', { notation: 'engineering' }).formatToParts(x))).join('|'));
+}
+
+export function chosen(): string {
+  const out: string[] = [];
+  for (const notation of ['scientific', 'engineering', 'standard', 'compact'] as const) {
+    out.push(new Intl.NumberFormat('en', { notation }).format(123456.789));
+  }
+  const held: Intl.NumberFormat[] = (['scientific', 'engineering'] as Notation[]).map(notation => new Intl.NumberFormat('en-US', { notation }));
+  for (const format of held) out.push(format.formatRange(1234, 5678), format.format(0.000123));
+  return out.join('|');
+}
+`, ['formatted', 'parts', 'chosen']);
+});
+
+test('strings and bigints format exactly as in Node.js', async t => {
+  await compareStrings(t, VALUES + `
+const TEXTS = ['0', '-0', '1.005', '123456789012345678901234567890.123456789', '0.000000000000000000000001', '1e21', '-1e-7',
+  '0x1F', '0b101', '0o17', '  42  ', '', '.5', '5.', '+5', 'abc', 'Infinity', '-Infinity', '1e400', '-1e-400', '1_000',
+  '\\u00a0 7 \\ufeff', '0x', '-0x10', '1e', '9.995', '2.5', '999999.5', '0x' + 'f'.repeat(300), '1e-2000', '00012'];
+const BIGS = [0n, -1n, 7n, 10n ** 30n + 1n, -(2n ** 70n), 999999999999999999999n, 1500000n];
+const money = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+const compact = new Intl.NumberFormat('en', { notation: 'compact', compactDisplay: 'long' });
+
+function show(parts: Intl.NumberFormatPart[]): string {
+  return parts.map(p => p.type + '=' + p.value).join(',');
+}
+
+export function texts(): string {
+  return ascii(TEXTS.map(s => money.format(s as Intl.StringNumericLiteral) + ' ' + compact.format(s as Intl.StringNumericLiteral)
+    + ' ' + new Intl.NumberFormat('en', { maximumFractionDigits: 2, roundingMode: 'halfEven' }).format(s as Intl.StringNumericLiteral)
+    + ' ' + show(new Intl.NumberFormat('en-IN', { maximumSignificantDigits: 21 }).formatToParts(s as Intl.StringNumericLiteral))).join('|'));
+}
+
+export function bigints(): string {
+  return ascii(BIGS.map(b => money.format(b) + ' ' + compact.format(b) + ' ' + b.toLocaleString('en-US') + ' ' + b.toLocaleString('fr', { notation: 'scientific' })
+    + ' ' + show(new Intl.NumberFormat('en').formatToParts(b))).join('|'));
+}
+`, ['texts', 'bigints']);
+});
+
 test('number formats that cannot be exact fail at conversion', async t => {
   await rejects(t, [
     ['open locale', "export function f(x: number, l: string): string { return x.toLocaleString(l); }\n",
       /Number locale formatting requires a literal locale or a finite union/u],
-    ['scientific', "export function f(x: number): string { return x.toLocaleString('en', { notation: 'scientific' }); }\n",
-      /notation 'scientific' is not supported/u],
+    ['scientific plural name', "export function f(x: number): string { return x.toLocaleString('fr', { notation: 'scientific', style: 'currency', currency: 'EUR', currencyDisplay: 'name' }); }\n",
+      /the text around the number varies within a plural form/u],
     ['spelled out', "export function f(x: number): string { return x.toLocaleString('fr', { notation: 'compact', compactDisplay: 'long' }); }\n",
       /formats as "mille", which is not one run of digits/u],
     ['invalid literal', "export function f(x: number): string { return x.toLocaleString('en', { maximumFractionDigits: 101 }); }\n",
       /Invalid Number locale formatting options: maximumFractionDigits value is out of range/u],
-    ['relative time parts', "const f = new Intl.RelativeTimeFormat('en');\nexport function g(x: number): string { return f.formatToParts(x, 'day').map(p => p.value).join(''); }\n",
-      /Intl.RelativeTimeFormat.prototype.formatToParts is not supported/u],
     ['spelled-out relative time', "export function f(x: number): string { return new Intl.RelativeTimeFormat('ar').format(x, 'year'); }\n",
       /formats as "\u062e\u0644\u0627\u0644 \u0633\u0646\u0629 \u0648\u0627\u062d\u062f\u0629", which is not one run of digits/u],
-    ['relative time as a value', "export function g(): Intl.RelativeTimeFormat { return new Intl.RelativeTimeFormat('en'); }\n",
-      /unsupported result type: Intl\.RelativeTimeFormat: a formatter has no run-time value/u],
+    ['spelled-out relative time value', "export function g(): Intl.RelativeTimeFormat { return new Intl.RelativeTimeFormat('ar'); }\n",
+      /Unsupported Intl.RelativeTimeFormat for ar/u],
   ]);
 });

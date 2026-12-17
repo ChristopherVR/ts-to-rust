@@ -279,6 +279,58 @@ export function calendars(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+test('Umm al-Qura dates match Node inside and around ICU\'s table', async t => {
+  await compareStrings(t, `
+export function umalqura(): string {
+  const out: string[] = [];
+  const short = new Intl.DateTimeFormat('en-u-ca-islamic-umalqura', { timeZone: 'UTC', dateStyle: 'short' });
+  const long = new Intl.DateTimeFormat('ar-SA', { timeZone: '+03:00', dateStyle: 'full', timeStyle: 'short' });
+  for (let day = -31900; day < 74900; day += 13) out.push(short.format(day * 86400000));
+  for (const day of [-31827, -31826, -31825, -31472, 74808, 74838, 74839, 74840, -8.64e15 / 86400000, 0, 8.64e15 / 86400000]) {
+    out.push(short.format(day * 86400000), long.format(Math.min(day * 86400000 + 3600000, 8.64e15)),
+      new Date(day * 86400000).toLocaleDateString('fr', { calendar: 'islamic-umalqura', timeZone: 'UTC', era: 'short', year: 'numeric', month: 'long', day: 'numeric' }));
+  }
+  return out.join('|');
+}
+`, ['umalqura']);
+});
+
+test('formatToParts of Hebrew dates and Coptic eras matches Node', async t => {
+  await compareStrings(t, `
+function show(parts: Intl.DateTimeFormatPart[]): string {
+  let out = '';
+  for (const part of parts) {
+    out += part.type + '=';
+    for (let i = 0; i < part.value.length; i++) {
+      const code = part.value.charCodeAt(i);
+      out += code < 0x7f ? part.value.charAt(i) : '\\\\u' + code.toString(16).padStart(4, '0');
+    }
+    out += ',';
+  }
+  return out;
+}
+const hebrew = new Intl.DateTimeFormat('he-u-ca-hebrew', { timeZone: 'UTC', dateStyle: 'full' });
+const english = new Intl.DateTimeFormat('en-u-ca-hebrew', { timeZone: 'UTC', weekday: 'short', year: 'numeric', month: 'short', day: '2-digit' });
+export function parts(): string {
+  const held: Intl.DateTimeFormat[] = [new Intl.DateTimeFormat('fr', { calendar: 'hebrew', timeZone: '+02:00', year: 'numeric', month: 'long', day: 'numeric' })];
+  const out: string[] = [];
+  for (const day of [0, 19802, 19803, 19804, 68455170, 68455171, 68455172, 68455173, 68455174, -100000000, 100000000, -719000, -615559, -615558]) {
+    const t = day * 86400000;
+    for (const format of [hebrew, english, held[0]!]) {
+      try {
+        out.push(show(format.formatToParts(t)));
+      } catch (error) {
+        out.push(String(error));
+      }
+    }
+    out.push(show(new Intl.DateTimeFormat('en-u-ca-coptic', { timeZone: 'UTC', era: 'short', year: 'numeric', month: 'long', day: 'numeric' }).formatToParts(t)),
+      show(new Intl.DateTimeFormat('ar-EG', { calendar: 'coptic', timeZone: 'UTC', dateStyle: 'full' }).formatToParts(t)));
+  }
+  return out.join('|');
+}
+`, ['parts']);
+});
+
 test('Islamic cycle boundaries and a thirteenth month follow the selected local day', async t => {
   // Find each New Year using ICU, independently of the runtime's cycle formula.
   const format = new Intl.DateTimeFormat('en-u-ca-islamic-civil', { month: 'numeric', day: 'numeric', timeZone: 'UTC' });
@@ -766,7 +818,6 @@ test('Intl.DateTimeFormat outside format fails at conversion', async t => {
     ['resolved options of a value', 'export function g(z: "UTC" | "+01:00"): string { const f = new Intl.DateTimeFormat("en-US", { timeZone: z }); return f.resolvedOptions().timeZone; }', /needs a const formatter with literal locales/u],
     ['choice that can be invalid', 'export function g(d: Date, z: "UTC" | "Mars/Base"): string { return new Intl.DateTimeFormat("en-US", { timeZone: z }).format(d); }', /valid for every choice/u],
     ['exported', 'export const f = new Intl.DateTimeFormat("en-US");', /cannot be exported/u],
-    ['Hebrew parts', 'export function g(d: Date): number { return new Intl.DateTimeFormat("he-u-ca-hebrew", { timeZone: "UTC" }).formatToParts(d).length; }', /formatToParts of the Hebrew calendar is unsupported/u],
     ['invalid option', 'const f = new Intl.DateTimeFormat("en-US", { timeZone: "Mars/Base" });\nexport function g(d: Date): string { return f.format(d); }', /Invalid Date locale options/u],
   ]);
 });
@@ -774,7 +825,7 @@ test('Intl.DateTimeFormat outside format fails at conversion', async t => {
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['unavailable calendar override', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR", { calendar: "dangi" }); }', /Unsupported Date calendar/u],
-    ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic-umalqura"); }', /Unsupported Date calendar/u],
+    ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-chinese"); }', /Unsupported Date calendar/u],
     ['non-tabular Islamic calendar', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic"); }', /Unsupported Date calendar/u],
     ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "chinese" }); }', /Unsupported Date calendar/u],
     ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],

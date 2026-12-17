@@ -297,6 +297,7 @@ pub mod __tsr_date {
         Hybrid,
         IslamicCivil,
         IslamicTbla,
+        IslamicUmalqura,
         Alexandrian,
         Indian,
         Persian,
@@ -335,6 +336,64 @@ pub mod __tsr_date {
         let day = elapsed - 354 * (year - 1) - (3 + 11 * year).div_euclid(30);
         let month = (2 * day / 59).min(11);
         (year, month, day - (59 * month + 1) / 2 + 1)
+    }
+
+    /// 1 Muharram AH 1300 and AH 1601, in days since 1970.
+    const UMALQURA_START: i64 = -31_826;
+    const UMALQURA_END: i64 = 74_839;
+
+    /// ICU's Umm al-Qura month lengths for AH 1300 to 1600, read from Node.js's ICU: bit 11 is
+    /// the first month, set when it has 30 days (else 29).
+    const UMALQURA: [u16; 301] = [
+            0xaaa, 0xd54, 0xec9, 0x6d4, 0x6ea, 0x36c, 0xaad, 0x555, 0x6a9, 0x792, 0xba9, 0x5d4,
+            0xada, 0x55c, 0xd2d, 0x695, 0x74a, 0xb54, 0xb6a, 0x5ad, 0x4ae, 0xa4f, 0x517, 0x68b,
+            0x6a5, 0xad5, 0x2d6, 0x95b, 0x49d, 0xa4d, 0xd26, 0xd95, 0x5ac, 0x9b6, 0x2ba, 0xa5b,
+            0x52b, 0xa95, 0x6ca, 0xae9, 0x2f4, 0x976, 0x2b6, 0x956, 0xaca, 0xba4, 0xbd2, 0x5d9,
+            0x2dc, 0x96d, 0x54d, 0xaa5, 0xb52, 0xba5, 0x5b4, 0x9b6, 0x557, 0x297, 0x54b, 0x6a3,
+            0x752, 0xb65, 0x56a, 0xaab, 0x52b, 0xc95, 0xd4a, 0xda5, 0x5ca, 0xad6, 0x957, 0x4ab,
+            0x94b, 0xaa5, 0xb52, 0xb6a, 0x575, 0x276, 0x8b7, 0x45b, 0x555, 0x5a9, 0x5b4, 0x9da,
+            0x4dd, 0x26e, 0x936, 0xaaa, 0xd54, 0xdb2, 0x5d5, 0x2da, 0x95b, 0x4ab, 0xa55, 0xb49,
+            0xb64, 0xb71, 0x5b4, 0xab5, 0xa55, 0xd25, 0xe92, 0xec9, 0x6d4, 0xae9, 0x96b, 0x4ab,
+            0xa93, 0xd49, 0xda4, 0xdb2, 0xab9, 0x4ba, 0xa5b, 0x52b, 0xa95, 0xb2a, 0xb55, 0x55c,
+            0x4bd, 0x23d, 0x91d, 0xa95, 0xb4a, 0xb5a, 0x56d, 0x2b6, 0x93b, 0x49b, 0x655, 0x6a9,
+            0x754, 0xb6a, 0x56c, 0xaad, 0x555, 0xb29, 0xb92, 0xba9, 0x5d4, 0xada, 0x55a, 0xaab,
+            0x595, 0x749, 0x764, 0xbaa, 0x5b5, 0x2b6, 0xa56, 0xe4d, 0xb25, 0xb52, 0xb6a, 0x5ad,
+            0x2ae, 0x92f, 0x497, 0x64b, 0x6a5, 0x6ac, 0xad6, 0x55d, 0x49d, 0xa4d, 0xd16, 0xd95,
+            0x5aa, 0x5b5, 0x2da, 0x95b, 0x4ad, 0x595, 0x6ca, 0x6e4, 0xaea, 0x4f5, 0x2b6, 0x956,
+            0xaaa, 0xb54, 0xbd2, 0x5d9, 0x2ea, 0x96d, 0x4ad, 0xa95, 0xb4a, 0xba5, 0x5b2, 0x9b5,
+            0x4d6, 0xa97, 0x547, 0x693, 0x749, 0xb55, 0x56a, 0xa6b, 0x52b, 0xa8b, 0xd46, 0xda3,
+            0x5ca, 0xad6, 0x4db, 0x26b, 0x94b, 0xaa5, 0xb52, 0xb69, 0x575, 0x176, 0x8b7, 0x25b,
+            0x52b, 0x565, 0x5b4, 0x9da, 0x4ed, 0x16d, 0x8b6, 0xaa6, 0xd52, 0xda9, 0x5d4, 0xada,
+            0x95b, 0x4ab, 0x653, 0x729, 0x762, 0xba9, 0x5b2, 0xab5, 0x555, 0xb25, 0xd92, 0xec9,
+            0x6d2, 0xae9, 0x56b, 0x4ab, 0xa55, 0xd29, 0xd54, 0xdaa, 0x9b5, 0x4ba, 0xa3b, 0x49b,
+            0xa4d, 0xaaa, 0xad5, 0x2da, 0x95d, 0x45e, 0xa2e, 0xc9a, 0xd55, 0x6b2, 0x6b9, 0x4ba,
+            0xa5d, 0x52d, 0xa95, 0xb52, 0xba8, 0xbb4, 0x5b9, 0x2da, 0x95a, 0xb4a, 0xda4, 0xed1,
+            0x6e8, 0xb6a, 0x56d, 0x535, 0x695, 0xd4a, 0xda8, 0xdd4, 0x6da, 0x55b, 0x29d, 0x62b,
+            0xb15, 0xb4a, 0xb95, 0x5aa, 0xaae, 0x92e, 0xc8f, 0x527, 0x695, 0x6aa, 0xad6, 0x55d,
+            0x29d,
+    ];
+
+    // ICU's islamic-umalqura calendar follows the table, and outside it islamic-civil.
+    fn umalqura_date(days: i64) -> (i64, i64, i64) {
+        if !(UMALQURA_START..UMALQURA_END).contains(&days) {
+            return islamic_date(days + 492_148);
+        }
+        let mut day = days - UMALQURA_START;
+        for (index, mask) in UMALQURA.iter().enumerate() {
+            let length = 348 + i64::from(mask.count_ones());
+            if day >= length {
+                day -= length;
+                continue;
+            }
+            for month in 0..12 {
+                let days_in_month = 29 + i64::from((mask >> (11 - month)) & 1);
+                if day < days_in_month {
+                    return (1300 + index as i64, month, day + 1);
+                }
+                day -= days_in_month;
+            }
+        }
+        islamic_date(days + 492_148)
     }
 
     fn hebrew_leap(year: i64) -> bool {
@@ -543,7 +602,10 @@ pub mod __tsr_date {
     }
 
     /// `Intl.DateTimeFormat.prototype.formatToParts` of a valid time: each part's type (from
-    /// `types`, one for each part) and text, separated by U+0001.
+    /// `types`, one for each part) and text, separated by U+0001. As in V8, a field with no text
+    /// (ICU's empty Coptic era before its epoch) is left out and the literals around it joined.
+    /// None (an empty list) on the days ICU cannot format (past Hebrew year 193151), where V8
+    /// throws.
     pub fn format_locale_parts(
         instant: f64,
         to_zone: fn(f64) -> f64,
@@ -553,16 +615,21 @@ pub mod __tsr_date {
         types: &[&str],
     ) -> Vec<Vec<u16>> {
         let (text, starts) = render(instant, to_zone, parts, digits, calendar);
-        if starts.is_empty() {
-            return ::std::vec![encode_part("literal", &text)];
+        let mut out: Vec<(&str, String)> = Vec::new();
+        for (index, start) in starts.iter().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(text.len());
+            let kind = types.get(index).copied().unwrap_or("literal");
+            let value = &text[*start..end];
+            if value.is_empty() {
+                continue;
+            }
+            match out.last_mut() {
+                Some(("literal", last)) if kind == "literal" => last.push_str(value),
+                _ => out.push((kind, String::from(value))),
+            }
         }
-        starts
-            .iter()
-            .enumerate()
-            .map(|(index, start)| {
-                let end = starts.get(index + 1).copied().unwrap_or(text.len());
-                encode_part(types.get(index).copied().unwrap_or("literal"), &text[*start..end])
-            })
+        out.iter()
+            .map(|(kind, value)| encode_part(kind, value))
             .collect()
     }
 
@@ -690,6 +757,7 @@ pub mod __tsr_date {
                 CalendarKind::Hybrid => (year, month, day),
                 CalendarKind::IslamicCivil => islamic_date(days + 492_148),
                 CalendarKind::IslamicTbla => islamic_date(days + 492_149),
+                CalendarKind::IslamicUmalqura => umalqura_date(days),
                 CalendarKind::Alexandrian => alexandrian_date(days),
                 CalendarKind::Indian => indian_date(days, year),
                 CalendarKind::Persian => persian_date(days),

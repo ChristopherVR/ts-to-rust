@@ -10045,7 +10045,8 @@ impl<'m> Emitter<'m> {
                 }
             }
             Expr::Expect { value, error } => {
-                let value = self.render_expression(value, scope, true)?;
+                // (Bound by a `let`, so it needs no parentheses.)
+                let value = self.render_expression(value, scope, false)?;
                 let Some(defined) = value.ty.defined() else {
                     return invalid("only optional values can be unwrapped");
                 };
