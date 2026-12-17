@@ -3,6 +3,18 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.108
+
+- Merge remote-tracking branch 'origin/main' into integrate-unsupported (71994ea)
+- Format, regenerate the examples and the front-end bundle (7fad7cf)
+- Merge branch 'worktree-agent-a0b448063d83fc2c3' into integrate-unsupported (4cfc6e4)
+- Merge branch 'worktree-agent-a71783286cd71c6fc' into integrate-unsupported (7fd546d)
+- Intl: date options from spreads and conditionals, Hebrew and Coptic parts, docs (ac54757)
+- Compile node:zlib compression, CompressionStream and util.deprecate exactly (3886821)
+- WIP: Intl scientific notation, exact strings and bigints, relative time parts and values, display name tables, Umm al-Qura, Hebrew and Coptic parts (6ab55ca)
+
+Built from main commit 71994eacd1929d1e5e1dc76de56f2c1e89489df6.
+
 ## Unreleased
 
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for

@@ -1,6 +1,6 @@
 [package]
 name = "ts-to-rust"
-version = "0.1.0"
+version = "0.1.108"
 edition = "2024"
 rust-version = "1.99.0"
 description = "Compiles a typed subset of TypeScript to dependency-free, safe Rust source"
