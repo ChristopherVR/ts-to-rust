@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
-import { compareStrings } from './support/compare.mjs';
+import { compareStrings, rejects } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -205,3 +205,63 @@ test('callbacks fail closed where JavaScript semantics would differ', t => {
     assert.match(result.stderr, message, source);
   }
 });
+
+test('methods and built-in functions pass as callbacks without their object', async t => {
+  await compareStrings(t, `
+function apply(f: (x: number) => string, v: number): string { return f(v); }
+class Shape { describe(n: number): string { return 'n=' + n; } static twice(x: number): number { return x * 2; } }
+class P { static show(x: number): string { return 'v' + x; } }
+export function bound(): string {
+  const fmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
+  const dates = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' });
+  return [1000, 2500.55].map(fmt.format).join('|') + ' ' + apply(fmt.format, 1234.56) + ' '
+    + [new Date(0), new Date(86400000)].map(dates.format).join('|');
+}
+export function methods(): string {
+  const s = new Shape();
+  const helpers = { up(x: string): string { return x.toUpperCase(); }, tag: (x: string) => '<' + x + '>' };
+  return apply(s.describe, 3) + ' ' + [1, 2].map(Shape.twice).join(',') + ' ' + ['a', 'b'].map(helpers.up).join(',')
+    + ' ' + ['c'].map(helpers.tag).join(',');
+}
+export function builtins(): string {
+  return ['10', '10', '10'].map(parseInt).join(',') + ' ' + ['1', '2.5'].map(parseFloat).join(',') + ' '
+    + ['7', '8'].map(Number.parseFloat).join(',') + ' ' + [3, 4].map(Math.sqrt).join(',') + ' ' + [1, 2].map(String).join(',');
+}
+export async function later(): Promise<string> {
+  const fmt = new Intl.NumberFormat('en-US');
+  return await Promise.resolve(12345).then(fmt.format) + (await Promise.resolve(7).then(P.show));
+}
+`, ['bound', 'methods', 'builtins', 'later'], {}, true);
+});
+
+test('declared functions give their name and length', async t => {
+  await compareStrings(t, `
+function add(a: number, b: number): number { return a + b; }
+function opt(a: number, b = 2, ...rest: number[]): number { return a + b + rest.length; }
+const arrow = (x: string) => x;
+class U { static twice(x: number): number { return x * 2; } thrice(x: number, y: number): number { return x * y; } }
+export function names(): string {
+  const local = (p: number, q: number, r: number) => p + q + r;
+  const anonymous = function (x: number, y?: number) { return x + (y ?? 0); };
+  const u = new U();
+  const o = { up(s: string): string { return s; }, down: (s: string, t: string) => s + t };
+  return typeof add + add.name + add.length + opt.name + opt.length + arrow.name + arrow.length + anonymous.name
+    + anonymous.length + local.name + local.length + U.twice.name + U.twice.length + u.thrice.name + u.thrice.length
+    + o.up.name + o.up.length + o.down.name + o.down.length + anonymous(1) + local(1, 2, 3) + o.up('q');
+}
+`, ['names']);
+});
+
+test('function values fail closed where JavaScript would throw or differ', t => rejects(t, [
+  ['a method using this', `class Log { lines: string[] = []; add(x: string): void { this.lines.push(x); } }
+export function f(): string { const log = new Log(); ['a'].forEach(log.add); return log.lines.join(); }`,
+  /log\.add is a method passed without its object, and it uses `this`/u],
+  ['an override using this', `class A { show(n: number): string { return 'a' + n; } }
+class B extends A { tag = 'b'; override show(n: number): string { return this.tag + n; } }
+export function f(): string { const a: A = new B(); return [1].map(a.show).join(); }`,
+  /a\.show is a method passed without its object, and it uses `this`/u],
+  ['a built-in method', `export function f(): string { const s = 'abc'; return [1].map(s.charAt).join(); }`,
+  /s\.charAt is a built-in method passed without its object/u],
+  ['a function as a string', `function add(a: number): number { return a; }
+export function f(): string { return String(add); }`, /converting a function to a string gives its JavaScript source text/u],
+]));

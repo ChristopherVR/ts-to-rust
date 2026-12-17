@@ -104,6 +104,41 @@ An optional function field narrowed by a check (`if (options.label) options.labe
 
 Arrows, function expressions and module functions become owned values when stored or returned; `a || b` and `c ? f : g` of function values are owned when either side is. An owned value is lent to a function-typed parameter (`twice(q.assign, 1)` wraps it in a closure), called as `this.assign(x)`, `f(x)`, `f?.(x)` or `(f || g)(x)`, and `typeof f === 'function'` tests whether an optional one is set.
 
+### Methods as callbacks
+
+A method can be passed without its object, as a callback to an array method (`map`, `forEach`, `filter`, `sort`, ...), `then`, `catch`, `finally`, `replace` or a function of the program:
+
+```ts
+const fmt = new Intl.NumberFormat('en-US');
+prices.map(fmt.format);
+words.map(parseInt); // [10, NaN, 2] for ['10', '10', '10'], as in JavaScript
+apply(shape.describe, 3);
+```
+
+JavaScript reads the method once and calls it with `this` undefined. This works for:
+
+- the bound built-ins `Intl.NumberFormat`'s and `Intl.DateTimeFormat`'s `format` and `Intl.Collator`'s `compare`;
+- global functions (`parseInt`, `parseFloat`, `encodeURIComponent`, ...) and static methods of `Math`, `JSON`, `Number`, `Object`, `Array`, `String`, `Date`, `Reflect`, `BigInt` and `Symbol`;
+- a class's method, static or not, an object literal's method, and an object literal's or class's property holding an arrow function, when it does not use `this`, `super` or `arguments`.
+
+The callback gets the arguments the caller passes, up to the method's own parameters. The object must be `this`, a constant, or a name the program never assigns, and nothing may assign the method.
+
+These fail at conversion:
+
+- A method that uses `this`, also when an override in a subclass does. Node.js would throw a `TypeError` when it reads `this`. Pass an arrow function instead (`xs.forEach(x => log.add(x))`).
+- Other built-in methods (`xs.map(text.charAt)`). Most of them throw a `TypeError` without their object.
+- A method with a rest parameter, one that a subclass overrides, and a method passed where the caller gives it its own `this` (`xs.map(obj.method, obj)`, event listeners).
+
+### `name` and `length`
+
+`f.name` and `f.length` of a function the program declares are constants: a function declaration, a `const` arrow or function expression, a class's method (static or not) and an object literal's method or arrow property. `name` is the name JavaScript gives the function (`add`, the variable name of `const arrow = () => ...`, the method's key). `length` counts the parameters before the first one with a default or the rest parameter. `typeof f` is `"function"`.
+
+These fail at conversion:
+
+- The `name` and `length` of other function values, such as a function parameter, and of a local function used only for them.
+- `length` of a method a subclass overrides.
+- `String(f)` and other conversions of a function to a string. JavaScript gives the function's source text, which depends on the tool that turned the TypeScript into JavaScript: esbuild, `tsc` and Node.js's type stripping each print it differently.
+
 ### Shared cells
 
 An owned closure holds its captures. This also applies when a compiled helper retains a callback for a later job, such as a `setImmediate` callback. A local it changes, or one assigned after it is made, is a shared cell (`Cell<T>`, an `Arc<Mutex<T>>`) that the function and every closure read and write in place (the cell is locked only for one read or write, never across a call), so a returned arrow can keep counting:

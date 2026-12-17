@@ -15,6 +15,7 @@ import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOpt
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
+import { rewriteMethodValues } from './method-values.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -440,6 +441,13 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const bound = rewriteBindings(program, source, host, errorsOf, fail);
   if (bound) {
     program = bound;
+    source = program.getSourceFile(input);
+  }
+  // Methods passed as callbacks without their object, and the `name` and `length` of declared
+  // functions, are written as the forms the lowering takes (see src/method-values.mjs).
+  const methods = rewriteMethodValues(program, source, host, errorsOf, fail);
+  if (methods) {
+    program = methods;
     source = program.getSourceFile(input);
   }
 
@@ -15030,6 +15038,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === 'bytes' || numericTyped(value.type) || bigTyped(value.type)) {
       // A typed array's string is its elements joined with commas, as `join()` makes it.
       return { kind: 'arrayjoin', input: { kind: 'typedtoarray', input: value.ir }, separator: { kind: 'textliteral', units: [44] } };
+    }
+    if (checker.getTypeAtLocation(node).getCallSignatures().length) {
+      fail(node, 'converting a function to a string gives its JavaScript source text, which depends on the tool that'
+        + ' compiled the TypeScript (esbuild, tsc and Node.js\'s type stripping each print it differently)');
     }
     fail(node, 'only strings, numbers and booleans convert to strings here');
   }

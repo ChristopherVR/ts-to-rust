@@ -188,7 +188,7 @@ function formatError(diagnostic) {
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
 
-function rebuild(program, host, edits, evaluated) {
+export function rebuild(program, host, edits, evaluated) {
   const texts = new Map();
   for (const [file, list] of edits) {
     texts.set(resolve(file.fileName), { ...applyEdits(file.text, list), source: file, origin: file.fileName });

@@ -5,6 +5,11 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- A method can be passed as a callback without its object (`dates.map(fmt.format)` for
+  `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
+  `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`
+  fails at conversion with a message saying Node.js would throw. `f.name` and `f.length` of a
+  function the program declares are now supported, and `String(f)` names why it fails.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal
