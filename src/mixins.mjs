@@ -179,6 +179,28 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       mixins.set(symbol, { fn, statement, name: nameNode.text, classNode, baseIndex, file });
     }
   }
+  // A class decorator applying a mixin to its target (`function dec(t, c) { return wrap(t); }`,
+  // `wrap` a mixin of one parameter) replaces the class as the mixin would.
+  const delegating = new Set();
+  for (const file of files) {
+    for (const statement of file.statements) {
+      if (!ts.isFunctionDeclaration(statement) || !statement.name || !statement.body || statement.body.statements.length !== 1) continue;
+      const symbol = checker.getSymbolAtLocation(statement.name);
+      const only = statement.body.statements[0];
+      const call = ts.isReturnStatement(only) && only.expression && stripParens(only.expression);
+      const target = statement.parameters[0];
+      if (!call || !ts.isCallExpression(call) || !ts.isIdentifier(call.expression) || call.arguments.length !== 1
+          || !target || !ts.isIdentifier(target.name) || !decorates(symbol)) continue;
+      const argument = stripParens(call.arguments[0]);
+      if (!ts.isIdentifier(argument) || checker.getSymbolAtLocation(argument) !== checker.getSymbolAtLocation(target.name)) continue;
+      let callee = checker.getSymbolAtLocation(call.expression);
+      if (callee && callee.flags & ts.SymbolFlags.Alias) callee = checker.getAliasedSymbol(callee);
+      const mixin = callee && mixins.get(callee);
+      if (!mixin || mixin.plain || mixin.baseIndex !== 0 || mixin.fn.parameters.length !== 1 || mixin.delegate) continue;
+      mixins.set(symbol, { ...mixin, statement, name: statement.name.text, file, delegate: mixin });
+      delegating.add(statement);
+    }
+  }
   const options = program.getCompilerOptions();
   const nativeFields = options.target >= ts.ScriptTarget.ES2022 && options.useDefineForClassFields !== false;
   lowerLocalClasses({ checker, files, fail, edits, fresh, instanceHooks, nativeFields, classNames,
@@ -198,6 +220,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
   const decoratorUses = new Set();
   for (const file of files) {
     (function visit(node) {
+      if (delegating.has(node)) return;
       if (ts.isIdentifier(node) && mixinOf(node) && !ts.isImportSpecifier(node.parent) && !ts.isExportSpecifier(node.parent)) {
         const mixin = mixinOf(node);
         const declaration = ts.isFunctionDeclaration(mixin.statement) ? mixin.statement.name : mixin.statement.declarationList.declarations[0].name;
@@ -211,7 +234,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
       ts.forEachChild(node, visit);
     })(file);
   }
-  for (const [symbol, mixin] of mixins) if (notMixins.has(mixin)) mixins.delete(symbol);
+  for (const [symbol, mixin] of mixins) if (notMixins.has(mixin) || notMixins.has(mixin.delegate)) mixins.delete(symbol);
   for (const [call, application] of applied) if (notMixins.has(application.mixin)) applied.delete(call);
   lowerReplacingDecorators();
   if (!mixins.size) return;

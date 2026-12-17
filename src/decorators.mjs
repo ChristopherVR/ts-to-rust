@@ -57,10 +57,10 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
           if (!decorators?.length && !accessor) continue;
           const kind = accessor ? 'accessor' : field ? 'field' : ts.isMethodDeclaration(member) ? 'method'
             : ts.isGetAccessorDeclaration(member) ? 'getter' : ts.isSetAccessorDeclaration(member) ? 'setter' : undefined;
-          if (!kind || !ts.isIdentifier(member.name)) {
-            fail(member, 'a decorated local member needs an identifier name');
+          if (!kind || !ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) {
+            fail(member, 'a decorated local member needs an identifier or #private name');
           }
-          apply(member, decorators ?? [], { kind, name: member.name.text, static: stat, private: false });
+          apply(member, decorators ?? [], { kind, name: member.name.text, static: stat, private: ts.isPrivateIdentifier(member.name) });
         }
       }
       apply(node, ts.getDecorators(node) ?? [], { kind: 'class', name });
@@ -84,7 +84,7 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
         const accessor = metadata.kind === 'accessor';
         const type = accessor && (target.type?.getText() ?? checker.typeToString(checker.getTypeAtLocation(target.name)));
         const statik = metadata.static ? 'static ' : '';
-        const storage = accessor && (metadata.static ? '' : '#') + fresh('tsr_storage_' + metadata.name);
+        const storage = accessor && (metadata.static ? '' : '#') + fresh('tsr_storage_' + metadata.name.replace('#', ''));
         const methods = [];
         const current = {};
         if (accessor) {
@@ -131,8 +131,9 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
               fail(ref, 'a local decorator factory needs explicit arguments and must return an anonymous function or arrow');
             }
             for (const [index, param] of fn.parameters.entries()) {
-              if (!param.type || ![K.NumberKeyword, K.StringKeyword, K.BooleanKeyword, K.BigIntKeyword].includes(param.type.kind)
-                  || param.questionToken) fail(param, 'a local decorator factory needs primitive parameters');
+              if (!param.type || !plainType(param.type) || param.questionToken) {
+                fail(param, 'a local decorator factory needs parameters of explicit primitive types, or arrays and object types of them');
+              }
               const arg = factory.arguments[index];
               runtimeNodes.push(arg);
               const variable = fresh('__tsr_factory_arg');
@@ -152,6 +153,45 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
               if (method) {
                 const replacement = method(child);
                 if (replacement !== undefined) return replacement;
+              }
+              const isContext = n => context && ts.isIdentifier(n) && checker.getSymbolAtLocation(n) === context;
+              // `context.access.get(object)`, `.set(object, value)` and `.has(object)` read, write and
+              // test the member itself.
+              if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression)
+                  && ts.isPropertyAccessExpression(child.expression.expression) && child.expression.expression.name.text === 'access'
+                  && isContext(child.expression.expression.expression)) {
+                const operation = child.expression.name.text;
+                const args = child.arguments;
+                if (metadata.kind === 'class' || metadata.private || args.some(ts.isSpreadElement)
+                    || args.length !== (operation === 'set' ? 2 : 1) || !['get', 'set', 'has'].includes(operation)
+                    || operation === 'set' && !ts.isExpressionStatement(child.parent)) {
+                  fail(child, 'a local decorator can use context.access.get(object), context.access.has(this) and, as a statement, context.access.set(object, value) on public members');
+                }
+                // A member of the prototype: every instance has it.
+                if (operation === 'has') {
+                  if (args[0].kind !== K.ThisKeyword || metadata.static || metadata.kind === 'field') {
+                    fail(child, 'a local decorator can use context.access.has only with this, on an instance method, getter, setter or accessor');
+                  }
+                  return 'true';
+                }
+                const object = render(args[0], method, receiverFields);
+                if (operation === 'get') {
+                  if (metadata.kind === 'method') fail(child, 'context.access.get of a local method is the method as a value, which is unsupported');
+                  return `(${object}).${metadata.name}`;
+                }
+                return `(${object}).${metadata.name} = (${render(args[1], method, receiverFields)})`;
+              }
+              // Node defines no Symbol.metadata: tsc's output gives every decorator undefined.
+              if (ts.isPropertyAccessExpression(child) && isContext(child.expression) && child.name.text === 'metadata' && !written(child)) {
+                let use = child;
+                while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) || ts.isNonNullExpression(use.parent)
+                    || ts.isTypeAssertionExpression(use.parent) || ts.isSatisfiesExpression(use.parent)) use = use.parent;
+                const parent = use.parent;
+                if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) || ts.isCallExpression(parent))
+                    && parent.expression === use) {
+                  fail(child, 'context.metadata is undefined (Node defines no Symbol.metadata), and this use of it would throw');
+                }
+                return 'undefined';
               }
               if (ts.isPropertyAccessExpression(child) && context && ts.isIdentifier(child.expression)
                   && checker.getSymbolAtLocation(child.expression) === context && Object.hasOwn(metadata, child.name.text)
@@ -229,7 +269,9 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
           }
           if (factory) {
             const prefix = fn.body.statements.slice(0, -1).map(statement => {
-              if (!ts.isExpressionStatement(statement)) fail(statement, 'a local decorator factory can run expression statements before returning');
+              if (!ts.isExpressionStatement(statement)) {
+                fail(statement, 'a local decorator factory can run only expression statements before returning (it cannot declare variables its decorator keeps)');
+              }
               return render(statement);
             });
             if (prefix.length) evaluation.push(helper('', 'void', prefix.join('\n')));
@@ -322,7 +364,7 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
             else if ((ts.isReturnStatement(statement) || statement === action.body)
                 && statement === statements.at(-1) && ['method', 'getter', 'setter'].includes(metadata.kind)) {
               const replacement = statement === action.body ? statement : statement.expression;
-              const previous = fresh('__tsr_original_' + metadata.name);
+              const previous = fresh('__tsr_original_' + metadata.name.replace('#', ''));
               const text = localMethodReplacement({ target, replacement, previous, value, context, captures, render,
                 checker, importer, files, fresh, fail });
               wrappers.push({ previous, text });
@@ -334,6 +376,8 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
                 fail(statement, 'a local field decorator needs an initialized field and a function of one typed parameter');
               }
               addInitializer(init, statement);
+            } else if (metadata.kind === 'class' && (ts.isReturnStatement(statement) && statement.expression || statement === action.body)) {
+              fail(statement, 'a decorator on a class in a function cannot replace the class (decorators replacing classes need a module-level class)');
             } else fail(statement, 'local decorators support expression statements, field initializers and method replacements');
           }
           if (effects.length) calls.push(helper('', 'void', effects.join('\n')));
@@ -374,6 +418,21 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
     }
   }
   return changed;
+}
+
+// A type written with primitive keywords, arrays, tuples and object type literals only: it means
+// the same in every module.
+function plainType(type) {
+  if ([K.NumberKeyword, K.StringKeyword, K.BooleanKeyword, K.BigIntKeyword].includes(type.kind)) return true;
+  if (ts.isArrayTypeNode(type)) return plainType(type.elementType);
+  if (ts.isTupleTypeNode(type)) return type.elements.every(element => !ts.isNamedTupleMember(element) && plainType(element));
+  if (ts.isParenthesizedTypeNode(type)) return plainType(type.type);
+  if (ts.isTypeOperatorNode(type) && type.operator === K.ReadonlyKeyword) return plainType(type.type);
+  if (ts.isTypeLiteralNode(type)) {
+    return type.members.every(member => ts.isPropertySignature(member) && member.type && !member.questionToken
+      && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name)) && plainType(member.type));
+  }
+  return false;
 }
 
 // Each replacement is another method of the same class. Keep the original
@@ -456,8 +515,11 @@ function localMethodReplacement({ target, replacement, previous, value, context,
 }
 
 const PRELUDE = `
-const __tsr_rec = { apps: [], fns: new Map() };
+const __tsr_rec = { apps: [], fns: new Map(), classes: new Map() };
 globalThis.__tsr_rec = __tsr_rec;
+globalThis.__tsr_cls = function (id, c) {
+  if (typeof c === 'function' && !__tsr_rec.classes.has(c)) __tsr_rec.classes.set(c, id);
+};
 globalThis.__tsr_fn = function (id, f, caps) {
   if (typeof f === 'function' && !__tsr_rec.fns.has(f)) __tsr_rec.fns.set(f, { id, caps });
   return f;
@@ -702,6 +764,7 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
   const decorated = [];
   const decoratorInfo = [];
   const fnNodes = [];
+  const classNodes = [];
   const fnCaptures = [];
   const accessorClasses = new Set();
   const instrument = new Map([...files].map(file => [file, []]));
@@ -762,6 +825,13 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
             instrument.get(file).push({ start: expression.end, end: expression.end, text: ')))', order: -depth });
           }
         }
+      }
+      // Module-level classes without class decorators, by the value their name holds once
+      // defined: a class decorator may return one of them.
+      if (ts.isClassDeclaration(node) && node.name && ts.isSourceFile(node.parent) && !ts.getDecorators(node)?.length) {
+        instrument.get(file).push({ start: node.end, end: node.end,
+          text: `\n__tsr_cls(${classNodes.length}, ${node.name.text});\n`, order: depth });
+        classNodes.push(node);
       }
       if (isFunctionValue(node) || ts.isFunctionDeclaration(node) && node.body) {
         const id = fnNodes.length;
@@ -878,8 +948,68 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
     if (!legacy && app.args[1] && typeof app.args[1] === 'object') contexts.set(app.args[1], app.args[1]);
   }
 
+  for (const info of decorated) replaceByClass(info);
   for (const info of decorated) lowerClass(info);
   lowerAccessors();
+
+  // ---- A class decorator returning another module-level class (`return Fallback;`): the class's
+  // name holds that class from then on, inside its body too, as in JavaScript. The class as
+  // written takes a generated name and every reference to it names the other class.
+  function replaceByClass(info) {
+    const node = info.node;
+    const entry = info.members.get(node);
+    if (!entry || replacements.names.has(node)) return;
+    const replacing = entry.apps.filter(app => app.result !== undefined && app.result !== app.args[0]);
+    if (!replacing.length) return;
+    const decorator = decoratorInfo[replacing.at(-1).id].decorator;
+    const index = records.classes.get(replacing.at(-1).result);
+    const other = index === undefined ? undefined : classNodes[index];
+    if (!other) return;
+    if (!ts.isClassDeclaration(node) || !node.name) {
+      fail(decorator, 'a class a decorator replaces with another module-level class must be a named class declaration');
+    }
+    if (node.typeParameters?.length || other.typeParameters?.length) {
+      fail(decorator, 'a class decorator replacing a generic class, or replacing a class with a generic one, is unsupported');
+    }
+    const statics = node.members.find(member => (ts.isPropertyDeclaration(member) || ts.isClassStaticBlockDeclaration(member))
+      && (ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)));
+    if (statics) fail(statics, 'a class a decorator replaces with another class cannot have static fields or blocks');
+    const file = node.getSourceFile();
+    const fileEdits = edits.get(file);
+    const symbol = checker.getSymbolAtLocation(node.name);
+    const otherSymbol = checker.getSymbolAtLocation(other.name);
+    const name = node.name.text;
+    const target = importer.nameIn(file, otherSymbol, other.name, 'a class decorator replacing ' + name);
+    const generated = freshName(`${name}_replaced`);
+    fileEdits.push({ start: node.name.getStart(file), end: node.name.end, text: generated });
+    const aliased = item => item && item.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(item) : item;
+    (function visit(child) {
+      if (ts.isIdentifier(child) && child !== node.name && checker.getSymbolAtLocation(child) === symbol) {
+        let text = target;
+        if (ts.isExportSpecifier(child.parent)) {
+          if (!child.parent.propertyName) text = `${target} as ${name}`;
+        } else if (ts.isShorthandPropertyAssignment(child.parent)) {
+          text = `${name}: ${target}`;
+        }
+        // Imported under a fresh alias the generated import declares, or visible as is.
+        const visible = target.startsWith('__tsr_') && target !== other.name.text
+          || aliased(checker.resolveName(target, child, ts.SymbolFlags.Value, false)) === otherSymbol;
+        if (!visible) fail(child, `${target} names something else here, where ${name} must name it`);
+        fileEdits.push({ start: child.getStart(file), end: child.end, text });
+      }
+      ts.forEachChild(child, visit);
+    })(file);
+    const modifiers = node.modifiers ?? [];
+    const exported = modifiers.find(modifier => modifier.kind === K.ExportKeyword);
+    const defaulted = modifiers.find(modifier => modifier.kind === K.DefaultKeyword);
+    if (exported) fileEdits.push(blank(file.text, exported.getStart(file), exported.end));
+    if (defaulted) fileEdits.push(blank(file.text, defaulted.getStart(file), defaulted.end));
+    if (exported) fileEdits.push({ start: node.end, end: node.end, text: `\nexport { ${target} as ${defaulted ? 'default' : name} };\n` });
+    // The modules as written load with the class's name holding the other class (the last
+    // decorator's result: the classes earlier ones returned are seen only as decorators run).
+    for (const app of entry.apps) replacements.decorators.add(decoratorInfo[app.id].decorator);
+    replacements.names.set(node, generated);
+  }
 
   // ---- Rewriting one decorated class.
   function lowerClass(info) {
@@ -1237,7 +1367,8 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
         // A class decorator: it may only observe or record the class (definition time).
         for (const app of apps) {
           if (app.result !== undefined && app.result !== app.args[0] && !replacements?.decorators.has(entry.item.decorator)) {
-            fail(entry.item.decorator, 'a class decorator replacing the class is unsupported');
+            fail(entry.item.decorator, 'a class decorator replacing the class must return a class written in the decorator, '
+              + 'a mixin\'s application to it, or a module-level class declaration without class decorators');
           }
         }
         continue;

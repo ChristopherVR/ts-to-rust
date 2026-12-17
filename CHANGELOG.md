@@ -5,6 +5,13 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- More decorators compile. A class decorator may return another module-level class
+  (`return Fallback;`): the decorated class's name then names that class everywhere, as in
+  JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).
+  Decorators on classes in functions may use `context.access`, `context.metadata` (always
+  `undefined` on Node.js) and decorate `#private` members, and their factories may take arrays,
+  tuples and object types of primitives. `this.x = this.x + 1` before a constructor has set every
+  field no longer trips Clippy's `assign_op_pattern`.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

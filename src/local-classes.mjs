@@ -1009,7 +1009,12 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         | ts.TypeFlags.Undefined | ts.TypeFlags.Null)
         || Boolean(t.getSymbol()?.declarations?.some(other => ts.isClassDeclaration(other) && ts.isSourceFile(other.parent)));
       const parts = type.isUnion() ? type.types : [type];
-      if (!parts.every(plain)) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
+      // A local decorator factory's argument (src/decorators.mjs), a const of a plain type: the
+      // class holds the same array or object, as the decorator's closure does.
+      const factoryArgument = /^__tsr_factory_arg_\d+$/u.test(name) && !changed;
+      const shared = t => checker.isArrayType(t) || checker.isTupleType(t)
+        || Boolean(t.flags & ts.TypeFlags.Object && t.getSymbol()?.flags & (ts.SymbolFlags.TypeLiteral | ts.SymbolFlags.ObjectLiteral));
+      if (!parts.every(t => plain(t) || factoryArgument && shared(t))) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
       if (changed && !cells.has(symbol)) {
         const text = checker.typeToString(checker.getBaseTypeOfLiteralType(type), declaration, ts.TypeFormatFlags.NoTruncation);
         cells.set(symbol, { declaration, type: text, name: fresh(`__tsr_${name}_cell`), className: fresh(`${name}_cell`) });

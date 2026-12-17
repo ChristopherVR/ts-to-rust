@@ -1766,6 +1766,146 @@ export function run(): string {
   });
 });
 
+test('class decorators replacing the class with another module-level class match JavaScript', t => {
+  matchesNode(t, {
+    'shapes.ts': `export class Fallback { static k = 2; name(): string { return 'fallback'; } }
+export class Spare { name(): string { return 'spare'; } }
+export function toSpare(_target: unknown, _context: ClassDecoratorContext) { return Spare; }
+`,
+    'real.ts': `import { Fallback } from './shapes';
+export const log: string[] = [];
+function swap(_target: typeof Real, context: ClassDecoratorContext) { log.push('swap ' + String(context.name)); return Fallback; }
+function note(target: { name: string }, _context: ClassDecoratorContext) { log.push('note ' + target.name); }
+@note @swap export class Real { name(): string { return 'real'; } }
+@swap export default class Main { name(): string { return 'main'; } }
+`,
+    'entry.ts': `import Main, { Real, log } from './real';
+import { Fallback, Spare, toSpare } from './shapes';
+class First { name(): string { return 'first'; } }
+class Second { name(): string { return 'second'; } }
+function pick(which: number) {
+  return (_target: unknown, _context: ClassDecoratorContext) => which === 1 ? First : which === 2 ? Second : undefined;
+}
+@pick(1) @pick(2) class Twice { name(): string { return 'twice'; } }
+@pick(0) class Kept { name(): string { return 'kept'; } }
+@toSpare class Other { name(): string { return 'other'; } }
+function use(r: Real): string { return r.name(); }
+export function run(): string {
+  const r = new Real();
+  return [use(r), r instanceof Real, r instanceof Fallback, Real.name, new Main().name(), Main.name,
+    new Twice().name(), Twice.name, new Kept().name(), Kept.name, new Other().name(), Other.name,
+    new Other() instanceof Spare, log.join('|')].join(',');
+}
+`,
+  });
+  matchesNode(t, { 'entry.ts': `class Fallback { name(): string { return 'fallback'; } }
+function swap(_target: Function) { return Fallback; }
+@swap class Real { name(): string { return 'real'; } }
+export function run(): string { return new Real().name() + ' ' + Real.name; }
+` }, { experimentalDecorators: true });
+});
+
+test('class decorators applying a mixin to the class match JavaScript', t => {
+  matchesNode(t, {
+    'mixin.ts': `export type Ctor = new (...args: any[]) => { hi(): string };
+export function wrap<T extends Ctor>(base: T) { return class Wrapped extends base { hi(): string { return 'w:' + super.hi(); } }; }
+`,
+    'deco.ts': `import { wrap, Ctor } from './mixin';
+export function wrapped<T extends Ctor>(target: T, _context: ClassDecoratorContext) { return wrap(target); }
+`,
+    'entry.ts': `import { wrapped } from './deco';
+import { wrap } from './mixin';
+class Base { hi(): string { return 'base'; } }
+class Sub extends wrap(Base) {}
+@wrapped class Real { static n = 1; hi(): string { return 'real' + Real.n; } }
+export function run(): string {
+  return [new Real().hi(), Real.name, new Real() instanceof Real, new Sub().hi()].join(',');
+}
+`,
+  });
+  matchesNode(t, { 'entry.ts': `type Ctor = new (...args: any[]) => { hi(): string };
+function wrap<T extends Ctor>(base: T) { return class extends base { hi(): string { return 'w:' + super.hi(); } }; }
+function wrapped<T extends Ctor>(target: T) { return wrap(target); }
+@wrapped class Real { hi(): string { return 'real'; } }
+export function run(): string { return new Real().hi() + ' [' + Real.name + ']'; }
+` }, { experimentalDecorators: true });
+});
+
+test('local decorators: context.access, context.metadata, #private members and array and object factory arguments', t => {
+  matchesNode(t, { 'entry.ts': `const seen: string[] = [];
+function bump(_value: undefined, context: ClassFieldDecoratorContext<{ v: number }, number>) {
+  context.addInitializer(function (this: { v: number }) { context.access.set(this, context.access.get(this) + 1); });
+}
+function show(_getter: unknown, context: ClassGetterDecoratorContext<{ readonly m: number }, number>) {
+  context.addInitializer(function (this: { readonly m: number }) { seen.push(String(context.access.has(this)) + context.access.get(this)); });
+}
+function reset(_value: undefined, context: ClassFieldDecoratorContext<unknown, number>) {
+  context.addInitializer(function (this: unknown) { seen.push('static ' + context.access.get(this)); context.access.set(this, 9); });
+}
+function meta(_value: undefined, context: ClassFieldDecoratorContext) {
+  return (n: number) => n + (context.metadata === undefined ? 1 : 2);
+}
+function kind(_value: unknown, context: ClassDecoratorContext) { seen.push(typeof context.metadata); }
+export function access(): string {
+  @kind class P {
+    @bump v = 3;
+    @reset static s = 4;
+    @meta w = 1;
+  }
+  class Q { @show get m(): number { return 7; } }
+  const p = new P();
+  new Q();
+  return [p.v, P.s, p.w, seen.join('|')].join(',');
+}
+
+const names: string[] = [];
+function twice(method: (n: number) => number, _context: ClassMethodDecoratorContext) {
+  return function (this: unknown, n: number): number { return 2 * method.call(this, n); };
+}
+function double(_value: undefined, context: ClassFieldDecoratorContext) {
+  names.push(String(context.name) + ' ' + context.private);
+  return (n: number) => n * 2;
+}
+function plusOne(target: ClassAccessorDecoratorTarget<unknown, number>, _context: ClassAccessorDecoratorContext) {
+  return { init(n: number) { return n + 1; }, get(this: unknown) { return target.get.call(this) * 10; } };
+}
+function mark(_value: unknown, context: ClassMethodDecoratorContext) {
+  context.addInitializer(function () { names.push('init ' + String(context.name)); });
+}
+export function privates(): string {
+  class P {
+    @double #v = 3;
+    @plusOne accessor #a = 1;
+    @twice #m(n: number): number { return n + 1; }
+    @mark #h(): void {}
+    read(): number { this.#a = 5; return this.#v + this.#a + this.#m(3); }
+  }
+  return new P().read() + ' ' + names.join('|');
+}
+
+function count(list: string[]) {
+  return (_value: undefined, _context: ClassFieldDecoratorContext) => (n: number) => n + list.length;
+}
+function offset(o: { k: number }, labels: readonly string[]) {
+  return function (method: (n: number) => number, _context: ClassMethodDecoratorContext) {
+    return function (this: unknown, n: number): number { return method.call(this, n) + o.k + labels.length; };
+  };
+}
+export function factories(): string {
+  const xs = ['a', 'b'];
+  const o = { k: 1 };
+  class P {
+    @count(xs) n = 1;
+    @offset(o, ['x', 'y']) f(n: number): number { return n; }
+  }
+  const p = new P();
+  xs.push('c');
+  o.k = 10;
+  return [p.n, new P().n, p.f(1)].join(',');
+}
+` });
+});
+
 test('decorators, mixins and classes in functions fail closed where they would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
@@ -1785,7 +1925,7 @@ test('decorators, mixins and classes in functions fail closed where they would d
     ['function d(v: unknown, c: ClassDecoratorContext) { String(v); }\nexport function f(): number { @d class A { x = 1; } return new A().x; }',
       /cannot use the target/u],
     ['function d(v: unknown, c: ClassDecoratorContext) { return class {}; }\nexport function f(): number { @d class A {} return 1; }',
-      /local decorators support expression statements/u],
+      /a decorator on a class in a function cannot replace the class/u],
     ['function dec<T extends new (...args: any[]) => object>(t: T, c: ClassDecoratorContext) { return class extends t { n = String(c.name); }; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }',
       /a mixin class can only use its base, literal parameters and module-level names \(c\)/u],
     ['function dec(t: typeof A, c: ClassDecoratorContext) { return class { static n = 2; x = 2; }; }\n@dec class A { static n = 1; x = 1; }\nexport function f(): number { return new A().x; }',
@@ -1813,6 +1953,18 @@ test('decorators, mixins and classes in functions fail closed where they would d
     ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { class P { n(): number { return j; } } j++; t += new P().n(); } return t; }', /class declarations in functions are unsupported here/u],
     ['function d(n: number) { return (v: undefined, c: ClassFieldDecoratorContext) => (x: number) => x + n++; }\nexport function f(): number { class P { @d(1) n = 1; } return new P().n; }',
       /cannot change its captured parameters/u],
+    ['function d(n: number) { let k = n; return (v: undefined, c: ClassFieldDecoratorContext) => (x: number) => x + k++; }\nexport function f(): number { class P { @d(1) n = 1; } return new P().n; }',
+      /a local decorator factory can run only expression statements before returning/u],
+    ['function d(v: undefined, c: ClassFieldDecoratorContext) { (c.metadata as Record<string, number>)["x"] = 1; }\nexport function f(): number { class P { @d n = 1; } return new P().n; }',
+      /context.metadata is undefined \(Node defines no Symbol.metadata\)/u],
+    ['function d(v: undefined, c: ClassFieldDecoratorContext<{ n: number }, number>) { c.addInitializer(function (this: { n: number }) { c.access.has(this); }); }\nexport function f(): number { class Q { @d n = 1; } return new Q().n; }',
+      /context.access.has only with this, on an instance method/u],
+    ['class B { static n = 2; x = 2; }\nfunction dec(t: unknown, c: ClassDecoratorContext) { return B; }\n@dec class A { static n = 1; x = 1; }\nexport function f(): number { return new A().x; }',
+      /a class a decorator replaces with another class cannot have static fields or blocks/u],
+    ['class B<T> { x = 2; }\nfunction dec(t: unknown, c: ClassDecoratorContext) { return B; }\n@dec class A<T> { x = 1; }\nexport function f(): number { return new A<number>().x; }',
+      /replacing a generic class, or replacing a class with a generic one/u],
+    ['class B { x = 2; }\nfunction dec(t: unknown, c: ClassDecoratorContext) { return B; }\n@dec class A { x = 1; }\nexport function f(): number { const B = 5; return new A().x + B; }',
+      /B names something else here, where A must name it/u],
     ['export function f(k: number): number { class P { n(): number { return k; } } const all = [P]; return all.length; }', /class declarations in functions are unsupported here/u],
     ['export function f(): number { class C { static x = this.get(); static get(): number { return 1; } } return C.x; }',
       /only earlier static fields/u],

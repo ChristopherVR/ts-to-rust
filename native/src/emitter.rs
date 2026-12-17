@@ -2503,6 +2503,12 @@ impl<'m> Emitter<'m> {
                     // `x = undefined` drops the value now (a handle it held may be the last),
                     // even when nothing reads `x` again: `take` is not a dead store to Rust.
                     self.line(depth, &format!("{name}.take();"));
+                } else if let Some(operand) = (*op == Assign::Set && binding.ty == Scalar::F64)
+                    .then(|| compound_operand(value, local_name, name, &expr))
+                    .flatten()
+                {
+                    // `x = x op y` is the compound assignment (Clippy's `assign_op_pattern`).
+                    self.line(depth, &format!("{name} {operand};"));
                 } else {
                     self.line(depth, &format!("{name} {op} {expr};"));
                 }
@@ -13079,6 +13085,40 @@ fn emit_helper(
             output.push('\n');
         }
     }
+}
+
+/// For `x = x op y` on a number local (`op` arithmetic), `op= y` as the emitter wrote `x op y`
+/// (`expr`), when that text is the local, the operator and the operand.
+fn compound_operand(value: &Expr, local: &str, name: &str, expr: &str) -> Option<String> {
+    let Expr::Binary { op, left, .. } = integers::strip(value) else {
+        return None;
+    };
+    if !matches!(integers::strip(left), Expr::Variable { name } if name == local) {
+        return None;
+    }
+    let symbol = match op {
+        Binary::Add => "+",
+        Binary::Sub => "-",
+        Binary::Mul => "*",
+        Binary::Div => "/",
+        _ => return None,
+    };
+    let operand = strip_outer_parens(expr).strip_prefix(&format!("{name} {symbol} "))?;
+    // The operand is all that follows: one term, or one in parentheses.
+    let mut depth = 0_i32;
+    for byte in operand.bytes() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'=' | b'!' | b'&' | b'|' | b'?'
+                if depth == 0 =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(format!("{symbol}= {operand}"))
 }
 
 /// An expression without the parentheses around all of it (a `match` scrutinee needs none).

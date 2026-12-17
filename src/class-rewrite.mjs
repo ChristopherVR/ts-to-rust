@@ -973,7 +973,14 @@ function eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, deco
         edits.get(file).push(blank(file.text, declaration.getStart(file), declaration.end));
       }
     }
-    edits.get(file).push({ start: statement.getStart(file), end: statement.end, text });
+    // Edits inside the statement (a reference to a class a decorator replaced) go with it.
+    const start = statement.getStart(file);
+    const list = edits.get(file);
+    for (let index = list.length - 1; index >= 0; index--) {
+      const edit = list[index];
+      if (edit.start >= start && edit.end <= statement.end && edit.start < edit.end) list.splice(index, 1);
+    }
+    list.push({ start, end: statement.end, text });
   }
 }
 
