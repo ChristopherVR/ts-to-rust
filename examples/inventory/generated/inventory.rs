@@ -2047,6 +2047,9 @@ pub mod __tsr_date {
             &'static [[&'static str; 3]; 2],
         ),
         Era(&'static [&'static str; 2]),
+        /// A field of the Chinese and Dangi calendars by its names: the year of the 60-year
+        /// cycle (0), the month with leap months after the others (1) or the day (2).
+        Cyclic(u8, &'static [&'static str]),
     }
 
     pub const LATIN_DIGITS: &[char; 10] = &['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
@@ -2063,6 +2066,9 @@ pub mod __tsr_date {
         IslamicCivil,
         IslamicTbla,
         IslamicUmalqura,
+        IslamicAstronomical,
+        Chinese,
+        Dangi,
         Alexandrian,
         Indian,
         Persian,
@@ -2076,6 +2082,8 @@ pub mod __tsr_date {
         pub first: &'static str,
         pub overflow: &'static str,
         pub gematria: bool,
+        /// The locale's first day of the week (1 for Sunday) and minimal days in the first week.
+        pub week: [u8; 2],
     }
 
     // ICU's Buddhist, ROC and Japanese calendars switch to Gregorian dates
@@ -2160,6 +2168,17 @@ pub mod __tsr_date {
         }
         islamic_date(days + 492_148)
     }
+
+    // @astronomy
+    mod astronomy {
+        pub fn islamic(_: i64, _: f64) -> (i64, i64, i64) {
+            unreachable!()
+        }
+        pub fn chinese(_: bool, _: i64, _: [u8; 2]) -> Option<(i64, i64, i64, bool, i64)> {
+            unreachable!()
+        }
+    }
+    // @astronomy-end
 
     fn hebrew_leap(year: i64) -> bool {
         (7 * year + 1).rem_euclid(19) < 7
@@ -2369,8 +2388,8 @@ pub mod __tsr_date {
     /// `Intl.DateTimeFormat.prototype.formatToParts` of a valid time: each part's type (from
     /// `types`, one for each part) and text, separated by U+0001. As in V8, a field with no text
     /// (ICU's empty Coptic era before its epoch) is left out and the literals around it joined.
-    /// None (an empty list) on the days ICU cannot format (past Hebrew year 193151), where V8
-    /// throws.
+    /// On the days ICU cannot format (past Hebrew year 193151, far Chinese dates), where V8's
+    /// formatToParts throws, a single part with no type and the text `format` gives.
     pub fn format_locale_parts(
         instant: f64,
         to_zone: fn(f64) -> f64,
@@ -2380,6 +2399,9 @@ pub mod __tsr_date {
         types: &[&str],
     ) -> Vec<Vec<u16>> {
         let (text, starts) = render(instant, to_zone, parts, digits, calendar);
+        if starts.is_empty() {
+            return ::std::vec![encode_part("", &text)];
+        }
         let mut out: Vec<(&str, String)> = Vec::new();
         for (index, start) in starts.iter().enumerate() {
             let end = starts.get(index + 1).copied().unwrap_or(text.len());
@@ -2515,6 +2537,7 @@ pub mod __tsr_date {
             ms,
             weekday,
         ] = Date::fields_at(time).map(|n| n as i64);
+        let mut cyclic = [0; 3];
         let (era_year, era) = if let Some(calendar) = calendar {
             let days = (time as i64).div_euclid(86_400_000);
             (year, month, day) = match calendar.kind {
@@ -2523,6 +2546,16 @@ pub mod __tsr_date {
                 CalendarKind::IslamicCivil => islamic_date(days + 492_148),
                 CalendarKind::IslamicTbla => islamic_date(days + 492_149),
                 CalendarKind::IslamicUmalqura => umalqura_date(days),
+                CalendarKind::IslamicAstronomical => astronomy::islamic(days, instant),
+                CalendarKind::Chinese | CalendarKind::Dangi => {
+                    let korea = matches!(calendar.kind, CalendarKind::Dangi);
+                    let Some((related, cycle, month, leap, day)) = astronomy::chinese(korea, days, calendar.week)
+                    else {
+                        return (String::from(calendar.overflow), Vec::new());
+                    };
+                    cyclic = [cycle - 1, month + if leap { 12 } else { 0 }, day - 1];
+                    (related, month, day)
+                }
                 CalendarKind::Alexandrian => alexandrian_date(days),
                 CalendarKind::Indian => indian_date(days, year),
                 CalendarKind::Persian => persian_date(days),
@@ -2614,6 +2647,10 @@ pub mod __tsr_date {
                     out.push_str(suffix);
                 }
                 Part::Era(names) => out.push_str(era.unwrap_or(names[usize::from(year > 0)])),
+                Part::Cyclic(field, names) => {
+                    let index = usize::try_from(cyclic[usize::from(field)]).unwrap_or(usize::MAX);
+                    out.push_str(names.get(index).copied().unwrap_or_default());
+                }
             }
         }
         (out, starts)

@@ -26066,21 +26066,28 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
       const inClassRun = (node) => node.getStart(file) <= classStart && node.end >= item.statement.end;
       const before = (node) => node.end <= classStart && scopeOf2(item.statement) === scope && typescript_default.findAncestor(node.parent, (ancestor) => ancestor !== node && typescript_default.isFunctionLike(ancestor)) === scope && !typescript_default.findAncestor(node.parent, (ancestor) => ancestor === binding ? "quit" : iteration(ancestor) && inClassRun(ancestor));
       let changed2 = false;
+      let rebound = false;
       (function visit(node) {
-        if (changed2) return;
-        if (typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node)) && !before(node)) changed2 = true;
+        if (rebound) return;
+        if (typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node)) && !before(node)) {
+          changed2 = true;
+          let target = node;
+          while (typescript_default.isParenthesizedExpression(target.parent)) target = target.parent;
+          const parent = target.parent;
+          if (assignedByPattern(node) || typescript_default.isBinaryExpression(parent) && parent.left === target || typescript_default.isPrefixUnaryExpression(parent) || typescript_default.isPostfixUnaryExpression(parent)) rebound = true;
+        }
         typescript_default.forEachChild(node, visit);
       })(scope);
       const owner = typescript_default.isParameter(declaration) ? declaration.parent : void 0;
       const startsUndefined = !declaration.initializer && typescript_default.isVariableDeclaration(declaration) && (checker.getTypeOfSymbolAtLocation(symbol, declaration).isUnion() ? checker.getTypeOfSymbolAtLocation(symbol, declaration).types : [checker.getTypeOfSymbolAtLocation(symbol, declaration)]).some((t) => t.flags & typescript_default.TypeFlags.Undefined);
       const cellable = typescript_default.isVariableDeclaration(declaration) ? (Boolean(declaration.initializer) || startsUndefined) && typescript_default.isVariableDeclarationList(list) && list.flags & typescript_default.NodeFlags.Let && list.declarations.length === 1 && typescript_default.isVariableStatement(list.parent) && (typescript_default.isBlock(list.parent.parent) || typescript_default.isCaseClause(list.parent.parent) || typescript_default.isDefaultClause(list.parent.parent)) : !declaration.dotDotDotToken && owner?.body && typescript_default.isBlock(owner.body);
-      if (changed2 && !cellable) return `it uses ${name} from the function, which changes`;
       const type = checker.getTypeOfSymbolAtLocation(symbol, declaration);
       const plain = (t) => t.flags & (typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null) || Boolean(t.getSymbol()?.declarations?.some((other) => typescript_default.isClassDeclaration(other) && typescript_default.isSourceFile(other.parent)));
       const parts = type.isUnion() ? type.types : [type];
-      const factoryArgument = /^__tsr_factory_arg_\d+$/u.test(name) && !changed2;
-      const shared = (t) => checker.isArrayType(t) || checker.isTupleType(t) || Boolean(t.flags & typescript_default.TypeFlags.Object && t.getSymbol()?.flags & (typescript_default.SymbolFlags.TypeLiteral | typescript_default.SymbolFlags.ObjectLiteral));
-      if (!parts.every((t) => plain(t) || factoryArgument && shared(t))) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
+      const shared = (t) => checker.isArrayType(t) || checker.isTupleType(t) || Boolean(t.flags & typescript_default.TypeFlags.Object && t.getSymbol()?.flags & (typescript_default.SymbolFlags.TypeLiteral | typescript_default.SymbolFlags.ObjectLiteral)) || ["Map", "Set"].includes(t.getSymbol()?.name) && Boolean(t.getSymbol().declarations?.every((other) => other.getSourceFile().isDeclarationFile));
+      if (!rebound && parts.some(shared) && parts.every((t) => plain(t) || shared(t))) return void 0;
+      if (changed2 && !cellable) return `it uses ${name} from the function, which changes`;
+      if (!parts.every(plain)) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
       if (changed2 && !cells.has(symbol)) {
         const text2 = checker.typeToString(checker.getBaseTypeOfLiteralType(type), declaration, typescript_default.TypeFormatFlags.NoTruncation);
         cells.set(symbol, { declaration, type: text2, name: fresh(`__tsr_${name}_cell`), className: fresh(`${name}_cell`) });
@@ -28017,6 +28024,36 @@ function lowerPromiseSubclasses({ program, checker, files, fail: fail3, edits })
         fail3(declaring.ctor.ctor, `${name}: declarations in the constructor of ${declaring.node.name.text}, which ${name} is or extends, are unsupported (the constructors of a class extending a class that extends Promise run in one body)`);
       }
     }
+    const ctorNames = /* @__PURE__ */ new Set();
+    for (const level of chainOf(info)) {
+      if (!level.ctor) continue;
+      ctorNames.add(level.ctor.executor);
+      for (const statement of level.ctor.ctor.body.statements) {
+        if ((typescript_default.isFunctionDeclaration(statement) || typescript_default.isClassDeclaration(statement)) && statement.name) ctorNames.add(statement.name.text);
+        if (typescript_default.isVariableStatement(statement)) {
+          for (const declaration of statement.declarationList.declarations) (function names(binding) {
+            if (typescript_default.isIdentifier(binding)) ctorNames.add(binding.text);
+            else for (const element of binding.elements) if (!typescript_default.isOmittedExpression(element)) names(element.name);
+          })(declaration.name);
+        }
+      }
+    }
+    for (const level of chainOf(info)) {
+      for (const member of level.node.members) {
+        if (!typescript_default.isPropertyDeclaration(member) || !member.initializer || member.modifiers?.some((modifier) => modifier.kind === K13.StaticKeyword)) continue;
+        const initializer = member.initializer;
+        (function visit(child) {
+          if (typescript_default.isIdentifier(child) && ctorNames.has(child.text) && !(typescript_default.isPropertyAccessExpression(child.parent) && child.parent.name === child) && !((typescript_default.isPropertyAssignment(child.parent) || typescript_default.isMethodDeclaration(child.parent) || typescript_default.isPropertyDeclaration(child.parent)) && child.parent.name === child)) {
+            const symbol = typescript_default.isShorthandPropertyAssignment(child.parent) ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child);
+            const inside4 = symbol?.declarations?.length && symbol.declarations.every((decl) => decl.pos >= initializer.pos && decl.end <= initializer.end && decl.getSourceFile() === initializer.getSourceFile());
+            if (!inside4) {
+              fail3(child, `${name}: the field initializer reads ${child.text}, a name the constructor of ${level === info ? name : level.node.name.text} also declares (the initializers run in the constructor body, where that declaration would hide it); rename one of them`);
+            }
+          }
+          typescript_default.forEachChild(child, visit);
+        })(initializer);
+      }
+    }
   }
   const stableReceiver2 = (node) => {
     while (typescript_default.isParenthesizedExpression(node) || typescript_default.isNonNullExpression(node)) node = node.expression;
@@ -28057,6 +28094,31 @@ function lowerPromiseSubclasses({ program, checker, files, fail: fail3, edits })
   };
   const helpers = [];
   const callRewrites = [];
+  function inheritedStaticRead(node, declaration, declaredIn) {
+    if (!declaration.modifiers?.some((modifier) => modifier.kind === K13.StaticKeyword)) return void 0;
+    let use = node;
+    while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isNonNullExpression(use.parent)) use = use.parent;
+    const parent = use.parent;
+    let pattern = use;
+    while (typescript_default.isArrayLiteralExpression(pattern.parent) || typescript_default.isPropertyAssignment(pattern.parent) && pattern.parent.initializer === pattern || typescript_default.isObjectLiteralExpression(pattern.parent) || typescript_default.isSpreadElement(pattern.parent) || typescript_default.isParenthesizedExpression(pattern.parent)) {
+      pattern = pattern.parent;
+    }
+    const target = pattern !== use && (typescript_default.isBinaryExpression(pattern.parent) && pattern.parent.left === pattern || (typescript_default.isForOfStatement(pattern.parent) || typescript_default.isForInStatement(pattern.parent)) && pattern.parent.initializer === pattern);
+    const written2 = target || typescript_default.isBinaryExpression(parent) && parent.left === use && typescript_default.isAssignmentOperator(parent.operatorToken.kind) || typescript_default.isPrefixUnaryExpression(parent) && [K13.PlusPlusToken, K13.MinusMinusToken].includes(parent.operator) || typescript_default.isPostfixUnaryExpression(parent) || typescript_default.isDeleteExpression(parent) || (typescript_default.isForOfStatement(parent) || typescript_default.isForInStatement(parent)) && parent.initializer === use;
+    if (written2) return void 0;
+    if (typescript_default.isMethodDeclaration(declaration)) {
+      if (!typescript_default.isCallExpression(parent) || parent.expression !== use) return void 0;
+    } else if (!typescript_default.isPropertyDeclaration(declaration) || typescript_default.isPrivateIdentifier(declaration.name)) return void 0;
+    let usesThis4 = false;
+    (function scan(child) {
+      if (child.kind === K13.ThisKeyword || child.kind === K13.SuperKeyword) usesThis4 = true;
+      else if (!usesThis4 && !(typescript_default.isFunctionLike(child) && !typescript_default.isArrowFunction(child) && child !== declaration) && !typescript_default.isClassLike(child)) typescript_default.forEachChild(child, scan);
+    })(declaration);
+    if (usesThis4) return void 0;
+    const name = declaredIn.node.name.text;
+    const here = checker.resolveName(name, node, typescript_default.SymbolFlags.Value, false);
+    return aliased(here) === checker.getSymbolAtLocation(declaredIn.node.name) ? name : void 0;
+  }
   for (const file of files) {
     (function visit(node) {
       if (typescript_default.isHeritageClause(node) && node.token === K13.ImplementsKeyword) {
@@ -28106,6 +28168,12 @@ function lowerPromiseSubclasses({ program, checker, files, fail: fail3, edits })
           const declaration = checker.getSymbolAtLocation(node.name)?.declarations?.[0];
           const declaredIn = declaration && classes.get(declaration.parent?.name && checker.getSymbolAtLocation(declaration.parent.name));
           if (declaredIn && declaredIn !== info && !info.written) {
+            const read = inheritedStaticRead(node, declaration, declaredIn);
+            if (read) {
+              callRewrites.push({ node: node.expression, text: () => read });
+              typescript_default.forEachChild(node, visit);
+              return;
+            }
             fail3(node, `${owner.name}.${key}: static members of ${declaredIn.node.name.text} read through ${owner.name} are unsupported (use ${declaredIn.node.name.text}.${key})`);
           }
         }
@@ -28398,7 +28466,7 @@ function ${helper}(items: ${input}): ${name}<${result}> {
 import { dirname as dirname11, relative as relative7 } from "node:path";
 
 // src/node-streams.mjs
-var RUNTIME = "// node:zlib's stream classes (`createGzip()`, `createInflate()`, ...), `pipe` and node:stream's\n// `pipeline`, compiled with the program that uses them (src/node-streams.mjs adds this file).\n//\n// A port of Node.js 24's stream machinery for these streams: `lib/internal/streams/readable.js`,\n// `writable.js`, `transform.js`, `duplex.js`, `destroy.js`, `end-of-stream.js` and\n// `pipeline.js`, with `lib/zlib.js`'s `ZlibBase` on top, function for function and in the same\n// order, so events, callbacks and ticks come in Node.js's order. Only what a zlib stream uses is\n// here: byte mode, no encodings, no `readable` event, no `read(n)`, no cork. Each zlib stream is\n// a Transform whose `_transform` writes to the zlib handle (native/src/host/zlib.rs), which works\n// in passes as Node.js's does on its thread pool: each pass runs in a later turn of the event\n// loop (an immediate) and its callback, `processCallback`, pushes the bytes it produced.\n// Listeners are kept per event, in the order they were added, as EventEmitter keeps them.\n\n// The handle for Node.js's mode (1 DEFLATE to 9 BROTLI_ENCODE, 10 ZSTD_COMPRESS and 11\n// ZSTD_DECOMPRESS), the options packed at compile time.\ndeclare function __tsrZlibStreamOpen(mode: number, options: object | undefined, name: string): number;\ndeclare function __tsrZlibHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;\ndeclare function __tsrZlibHandleOutput(handle: number): Uint8Array;\ndeclare function __tsrZlibHandleError(handle: number): Error;\ndeclare function __tsrZlibHandleTurn(callback: () => void): void;\ndeclare function __tsrZlibHandleClose(handle: number): void;\ndeclare function __tsrBrotliHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;\ndeclare function __tsrBrotliHandleOutput(handle: number): Uint8Array;\ndeclare function __tsrBrotliHandleError(handle: number): Error;\ndeclare function __tsrBrotliHandleClose(handle: number): void;\ndeclare function __tsrZstdHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;\ndeclare function __tsrZstdHandleOutput(handle: number): Uint8Array;\ndeclare function __tsrZstdHandleError(handle: number): Error;\ndeclare function __tsrZstdHandleClose(handle: number): void;\n// Node.js's AbortError, and `handleKnownInternalErrors` of its webstreams adapters.\ndeclare function __tsrZlibAbortError(): Error;\ndeclare function __tsrZlibWebAdapted(error: Error): Error;\n// Whether a cancel or abort reason (any value) is truthy, and the reason as the error the stream\n// is destroyed with.\ndeclare function __tsrZlibReasonTruthy(reason: unknown): boolean;\ndeclare function __tsrZlibReasonError(reason: unknown): Error;\n\n// Node.js's internal errors (the compiler gives each the code its function is named for).\nfunction __tsrError_ERR_STREAM_WRITE_AFTER_END(): Error {\n  return new Error('write after end');\n}\nfunction __tsrError_ERR_STREAM_DESTROYED(name: string): Error {\n  return new Error(`Cannot call ${name} after a stream was destroyed`);\n}\nfunction __tsrError_ERR_STREAM_PUSH_AFTER_EOF(): Error {\n  return new Error('stream.push() after EOF');\n}\nfunction __tsrError_ERR_MULTIPLE_CALLBACK(): Error {\n  return new Error('Callback called multiple times');\n}\nfunction __tsrError_ERR_STREAM_ALREADY_FINISHED(name: string): Error {\n  return new Error(`Cannot call ${name} after a stream was finished`);\n}\nfunction __tsrError_ERR_STREAM_PREMATURE_CLOSE(): Error {\n  return new Error('Premature close');\n}\nfunction __tsrError_ERR_STREAM_UNABLE_TO_PIPE(): Error {\n  return new Error('Cannot pipe to a closed or destroyed stream');\n}\nfunction __tsrError_ERR_TRAILING_JUNK_AFTER_STREAM_END(): Error {\n  return new TypeError('Trailing junk found after the end of the compressed stream');\n}\n\nfunction __tsrNodeErrorCode(error: Error): string {\n  const code = (error as { code?: unknown }).code;\n  return typeof code === 'string' ? code : '';\n}\n\n// The state bits (lib/internal/streams/utils.js, readable.js, writable.js).\nconst __TSR_OBJECT_MODE = 1; // 1 << 0\nconst __TSR_ERROR_EMITTED = 2; // 1 << 1\nconst __TSR_AUTO_DESTROY = 4; // 1 << 2\nconst __TSR_EMIT_CLOSE = 8; // 1 << 3\nconst __TSR_DESTROYED = 16; // 1 << 4\nconst __TSR_CLOSED = 32; // 1 << 5\nconst __TSR_CLOSE_EMITTED = 64; // 1 << 6\nconst __TSR_ERRORED = 128; // 1 << 7\nconst __TSR_CONSTRUCTED = 256; // 1 << 8\n\nconst __TSR_R_ENDED = 512; // 1 << 9\nconst __TSR_R_END_EMITTED = 1024; // 1 << 10\nconst __TSR_R_READING = 2048; // 1 << 11\nconst __TSR_R_SYNC = 4096; // 1 << 12\nconst __TSR_R_NEED_READABLE = 8192; // 1 << 13\nconst __TSR_R_EMITTED_READABLE = 16384; // 1 << 14\nconst __TSR_R_READABLE_LISTENING = 32768; // 1 << 15\nconst __TSR_R_RESUME_SCHEDULED = 65536; // 1 << 16\nconst __TSR_R_MULTI_AWAIT_DRAIN = 131072; // 1 << 17\nconst __TSR_R_READING_MORE = 262144; // 1 << 18\nconst __TSR_R_DATA_EMITTED = 524288; // 1 << 19\nconst __TSR_R_DEFAULT_UTF8 = 1048576; // 1 << 20\nconst __TSR_R_HAS_FLOWING = 8388608; // 1 << 23\nconst __TSR_R_FLOWING = 16777216; // 1 << 24\nconst __TSR_R_HAS_PAUSED = 33554432; // 1 << 25\nconst __TSR_R_PAUSED = 67108864; // 1 << 26\nconst __TSR_R_DATA_LISTENING = 134217728; // 1 << 27\n\nconst __TSR_W_SYNC = 512; // 1 << 9\nconst __TSR_W_FINAL_CALLED = 1024; // 1 << 10\nconst __TSR_W_NEED_DRAIN = 2048; // 1 << 11\nconst __TSR_W_ENDING = 4096; // 1 << 12\nconst __TSR_W_FINISHED = 8192; // 1 << 13\nconst __TSR_W_DECODE_STRINGS = 16384; // 1 << 14\nconst __TSR_W_WRITING = 32768; // 1 << 15\nconst __TSR_W_BUFFER_PROCESSING = 65536; // 1 << 16\nconst __TSR_W_PREFINISHED = 131072; // 1 << 17\nconst __TSR_W_ALL_BUFFERS = 262144; // 1 << 18\nconst __TSR_W_ALL_NOOP = 524288; // 1 << 19\nconst __TSR_W_ON_FINISHED = 1048576; // 1 << 20\nconst __TSR_W_DEFAULT_UTF8 = 16777216; // 1 << 24\nconst __TSR_W_EXPECT_WRITE_CB = 67108864; // 1 << 26\nconst __TSR_W_AFTER_WRITE_TICK_INFO = 134217728; // 1 << 27\nconst __TSR_W_AFTER_WRITE_PENDING = 268435456; // 1 << 28\nconst __TSR_W_BUFFERED = 536870912; // 1 << 29\nconst __TSR_W_ENDED = 1073741824; // 1 << 30\n\n// A listener: its function, whether `once` added it, and a number that identifies it for\n// `removeListener` (EventEmitter compares functions; the runtime's own listeners are removed by\n// this number).\nclass __TsrNodeListener<F> {\n  fn: F;\n  once: boolean;\n  id: number;\n  // The runtime's own 'error' listener, if this is one.\n  hook: __TsrNodeHook | null = null;\n  constructor(fn: F, once: boolean, id: number) {\n    this.fn = fn;\n    this.once = once;\n    this.id = id;\n  }\n}\n\nlet __tsrNodeListenerIds = 0;\n\n// One event's listeners, in the order they were added (`prepend`: `prependListener`).\nclass __TsrNodeListeners<F> {\n  list: __TsrNodeListener<F>[] = [];\n\n  add(fn: F, once: boolean, prepend: boolean): number {\n    const id = __tsrNodeListenerIds++;\n    const entry = new __TsrNodeListener<F>(fn, once, id);\n    if (prepend) {\n      const list: __TsrNodeListener<F>[] = [entry];\n      for (const other of this.list) list.push(other);\n      this.list = list;\n    } else {\n      this.list.push(entry);\n    }\n    return id;\n  }\n\n  hook(id: number, hook: __TsrNodeHook): void {\n    for (const entry of this.list) {\n      if (entry.id === id) entry.hook = hook;\n    }\n  }\n\n  remove(id: number): void {\n    this.list = this.list.filter((entry: __TsrNodeListener<F>) => entry.id !== id);\n  }\n\n  get count(): number {\n    return this.list.length;\n  }\n}\n\n// A write's or end's callback (an object, so the runtime can keep it and hand it on).\nclass __TsrNodeCallback {\n  fn: ((error: Error | null) => void) | null = null;\n\n  call(error: Error | null): void {\n    const fn = this.fn;\n    if (fn !== null) fn(error);\n  }\n}\n\nclass __TsrNodeWriteRequest {\n  taken: boolean = false;\n  chunk: Uint8Array;\n  callback: __TsrNodeCallback | null;\n  constructor(chunk: Uint8Array, callback: __TsrNodeCallback | null) {\n    this.chunk = chunk;\n    this.callback = callback;\n  }\n}\n\nclass __TsrNodeAfterWriteTickInfo {\n  count: number;\n  cb: __TsrNodeCallback | null;\n  constructor(count: number, cb: __TsrNodeCallback | null) {\n    this.count = count;\n    this.cb = cb;\n  }\n}\n\nclass __TsrNodeZlib {\n  // ---- Readable state ----\n  _r: number = __TSR_EMIT_CLOSE | __TSR_AUTO_DESTROY | __TSR_CONSTRUCTED | __TSR_R_SYNC | __TSR_R_DEFAULT_UTF8;\n  _rHighWaterMark: number = 16384;\n  _rBuffer: Uint8Array[] = [];\n  _rBufferIndex: number = 0;\n  _rLength: number = 0;\n  _rPipes: __TsrNodeZlib[] = [];\n  // `awaitDrainWriters`: null, one writer, or (kMultiAwaitDrain) a set of them.\n  _rAwaitDrain: __TsrNodeZlib[] = [];\n  _rAwaitDrainSet: boolean = false;\n  _rErrored: Error | null = null;\n\n  // ---- Writable state ----\n  _w: number = __TSR_W_SYNC | __TSR_CONSTRUCTED | __TSR_EMIT_CLOSE | __TSR_AUTO_DESTROY | __TSR_W_DECODE_STRINGS | __TSR_W_DEFAULT_UTF8;\n  _wHighWaterMark: number = 16384;\n  _wLength: number = 0;\n  _wWritelen: number = 0;\n  _wWritecb: __TsrNodeCallback | null = null;\n  _wBuffered: __TsrNodeWriteRequest[] = [];\n  _wBufferedIndex: number = 0;\n  _wPendingcb: number = 0;\n  _wErrored: Error | null = null;\n  _wOnFinished: __TsrNodeCallback[] = [];\n  _wAfterWriteTickInfo: __TsrNodeAfterWriteTickInfo | null = null;\n\n  allowHalfOpen: boolean = true;\n\n  // ---- Transform ----\n  // `kCallback`: the write callback waits for a read (it is `onwrite(null)`).\n  _kCallback: boolean = false;\n  // The readable side's length when `_write` started.\n  _writeLength: number = 0;\n  // ZlibBase's replaced `_read`: the next pass of a write waits for a read.\n  _readHook: boolean = false;\n\n  // ---- ZlibBase ----\n  _mode: number;\n  // The handle's family: 0 zlib, 1 Brotli, 2 Zstandard.\n  _family: number;\n  _handle: number;\n  _handleOpen: boolean = true;\n  _writeInProgress: boolean = false;\n  _pendingClose: boolean = false;\n  _outOffset: number = 0;\n  _chunkSize: number = 16384;\n  _defaultFlushFlag: number;\n  _finishFlushFlag: number;\n  _kError: Error | null = null;\n  // `rejectGarbageAfterEnd` (DecompressionStream's inflaters): input after the end of the data\n  // is an error.\n  _rejectGarbage: boolean = false;\n  bytesWritten: number = 0;\n  // The handle's write in progress (`handle.buffer`, `handle.cb`, ...).\n  _hBuffer: Uint8Array = new Uint8Array(0);\n  // The callback of the chunk in progress (`__TSR_DONE_*`, 0 none).\n  _hCb: number = 0;\n  _hAvailOutBefore: number = 0;\n  _hAvailInBefore: number = 0;\n  _hInOff: number = 0;\n  _hFlushFlag: number = 0;\n  _hLater: boolean = false;\n\n  // ---- listeners ----\n  _onData: __TsrNodeListeners<(chunk: Buffer) => void> = new __TsrNodeListeners<(chunk: Buffer) => void>();\n  _onError: __TsrNodeListeners<(error: Error) => void> = new __TsrNodeListeners<(error: Error) => void>();\n  _onEnd: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onFinish: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onClose: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onDrain: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onPause: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onResume: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onUnpipe: __TsrNodeListeners<(source: __TsrNodeZlib) => void> = new __TsrNodeListeners<(source: __TsrNodeZlib) => void>();\n\n  // `new Gzip(options)` and the others: `mode` is Node.js's zlib mode (1 DEFLATE to 9\n  // BROTLI_ENCODE), `handle` its handle (`__tsrZlibStreamOpen`).\n  constructor(mode: number, handle: number) {\n    this._mode = mode;\n    this._family = mode >= 10 ? 2 : mode >= 8 ? 1 : 0;\n    this._handle = handle;\n    // Z_NO_FLUSH and Z_FINISH, BROTLI_OPERATION_PROCESS and BROTLI_OPERATION_FINISH, or\n    // ZSTD_e_continue and ZSTD_e_end.\n    this._defaultFlushFlag = 0;\n    this._finishFlushFlag = this._family === 0 ? 4 : 2;\n    // Transform: the readable side's sync guard is unset.\n    this._r &= ~__TSR_R_SYNC;\n  }\n\n  // ---- the public methods ----\n\n  write(chunk: Uint8Array, callback?: (error: Error | null) => void): boolean {\n    let cb: __TsrNodeCallback | null = null;\n    if (callback !== undefined) {\n      cb = new __TsrNodeCallback();\n      cb.fn = callback;\n    }\n    return __tsrNodeWrite(this, chunk, cb) === null && this._lastWriteResult;\n  }\n\n  // `write(buffer)` (the front end calls this for a Buffer).\n  _writeBuffer(chunk: Buffer, callback?: (error: Error | null) => void): boolean {\n    return this.write(new Uint8Array(chunk), callback);\n  }\n\n  // `write(text)` (the front end calls this for a string): its UTF-8 bytes.\n  _writeText(chunk: string, callback?: (error: Error | null) => void): boolean {\n    return this.write(new TextEncoder().encode(chunk), callback);\n  }\n  _lastWriteResult: boolean = false;\n\n  end(chunk?: Uint8Array, callback?: (error: Error | null) => void): __TsrNodeZlib {\n    let cb: __TsrNodeCallback | null = null;\n    if (callback !== undefined) {\n      cb = new __TsrNodeCallback();\n      cb.fn = callback;\n    }\n    return __tsrNodeEnd(this, chunk === undefined ? null : chunk, cb);\n  }\n\n  // `end(buffer)` (the front end calls this for a Buffer).\n  _endBuffer(chunk: Buffer, callback?: (error: Error | null) => void): __TsrNodeZlib {\n    return this.end(new Uint8Array(chunk), callback);\n  }\n\n  // `end(text)` (the front end calls this for a string).\n  _endText(chunk: string, callback?: (error: Error | null) => void): __TsrNodeZlib {\n    return this.end(new TextEncoder().encode(chunk), callback);\n  }\n\n  destroy(error?: Error): __TsrNodeZlib {\n    // (An if, not `error === undefined ? null : error`: the compiler makes that conditional an\n    // Error whose thrown value is null.)\n    if (error === undefined) __tsrNodeWritableDestroy(this, null);\n    else __tsrNodeWritableDestroy(this, error);\n    return this;\n  }\n\n  pause(): __TsrNodeZlib {\n    __tsrNodePause(this);\n    return this;\n  }\n\n  resume(): __TsrNodeZlib {\n    __tsrNodeResume(this);\n    return this;\n  }\n\n  isPaused(): boolean {\n    const state = this._r;\n    return (state & __TSR_R_PAUSED) !== 0 || (state & (__TSR_R_HAS_FLOWING | __TSR_R_FLOWING)) === __TSR_R_HAS_FLOWING;\n  }\n\n  pipe(dest: __TsrNodeZlib): __TsrNodeZlib {\n    return __tsrNodePipe(this, dest, true);\n  }\n\n  unpipe(): __TsrNodeZlib {\n    return __tsrNodeUnpipe(this, null);\n  }\n\n  // ZlibBase's `close(callback)`: `finished(this, callback)`, then `destroy()`.\n  close(callback?: (error: Error | undefined) => void): void {\n    if (callback !== undefined) {\n      const eos = new __TsrNodeEos(this, true, true, __TSR_EOS_USER);\n      eos.user = callback;\n      __tsrNodeEos(eos);\n    }\n    __tsrNodeWritableDestroy(this, null);\n  }\n\n  get destroyed(): boolean {\n    return (this._r & __TSR_DESTROYED) !== 0 && (this._w & __TSR_DESTROYED) !== 0;\n  }\n\n  get closed(): boolean {\n    return (this._r & __TSR_CLOSED) !== 0;\n  }\n\n  get readable(): boolean {\n    const r = this._r;\n    return (r & (__TSR_DESTROYED | __TSR_ERROR_EMITTED | __TSR_R_END_EMITTED)) === 0;\n  }\n\n  get writable(): boolean {\n    const w = this._w;\n    return (w & (__TSR_DESTROYED | __TSR_ERRORED | __TSR_W_ENDING | __TSR_W_ENDED)) === 0;\n  }\n\n  get readableEnded(): boolean {\n    return (this._r & __TSR_R_END_EMITTED) !== 0;\n  }\n\n  get readableFlowing(): boolean | null {\n    const state = this._r;\n    if ((state & __TSR_R_HAS_FLOWING) === 0) return null;\n    return (state & __TSR_R_FLOWING) !== 0;\n  }\n\n  get readableLength(): number {\n    return this._rLength;\n  }\n\n  get writableEnded(): boolean {\n    return (this._w & __TSR_W_ENDING) !== 0;\n  }\n\n  get writableFinished(): boolean {\n    return (this._w & __TSR_W_FINISHED) !== 0;\n  }\n\n  get writableLength(): number {\n    return this._wLength;\n  }\n\n  get writableNeedDrain(): boolean {\n    return (this._w & (__TSR_DESTROYED | __TSR_W_ENDING | __TSR_W_NEED_DRAIN)) === __TSR_W_NEED_DRAIN;\n  }\n\n  // ---- events ----\n\n  _on_data(listener: (chunk: Buffer) => void, once: boolean): __TsrNodeZlib {\n    __tsrNodeAddData(this, listener, once);\n    return this;\n  }\n  _on_error(listener: (error: Error) => void, once: boolean): __TsrNodeZlib {\n    this._onError.add(listener, once, false);\n    return this;\n  }\n  _on_end(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onEnd.add(listener, once, false);\n    return this;\n  }\n  _on_finish(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onFinish.add(listener, once, false);\n    return this;\n  }\n  _on_close(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onClose.add(listener, once, false);\n    return this;\n  }\n  _on_drain(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onDrain.add(listener, once, false);\n    return this;\n  }\n  _on_pause(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onPause.add(listener, once, false);\n    return this;\n  }\n  _on_resume(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onResume.add(listener, once, false);\n    return this;\n  }\n}\n\n// A list without the stream at `index` (`Array.prototype.splice`).\nfunction __tsrNodeRemoveAt(list: __TsrNodeZlib[], index: number): __TsrNodeZlib[] {\n  const rest: __TsrNodeZlib[] = [];\n  for (let i = 0; i < list.length; i++) {\n    if (i !== index) rest.push(list[i]!);\n  }\n  return rest;\n}\n\n// The index of a stream in a list (`Array.prototype.indexOf`).\nfunction __tsrNodeIndexOf(list: __TsrNodeZlib[], stream: __TsrNodeZlib): number {\n  for (let i = 0; i < list.length; i++) {\n    if (list[i] === stream) return i;\n  }\n  return -1;\n}\n\n// EventEmitter's `emit`: the listeners as they are when it starts, a `once` listener removed\n// before it runs.\nfunction __tsrNodeEmitVoid(list: __TsrNodeListeners<() => void>): boolean {\n  if (list.count === 0) return false;\n  const listeners = list.list.slice();\n  for (const entry of listeners) {\n    if (entry.once) list.remove(entry.id);\n    const fn = entry.fn;\n    fn();\n  }\n  return true;\n}\n\nfunction __tsrNodeEmitData(stream: __TsrNodeZlib, chunk: Uint8Array): void {\n  const list = stream._onData;\n  if (list.count === 0) return;\n  const listeners = list.list.slice();\n  const buffer = Buffer.from(chunk);\n  for (const entry of listeners) {\n    if (entry.once) {\n      list.remove(entry.id);\n      if (list.count === 0) stream._r &= ~__TSR_R_DATA_LISTENING;\n    }\n    const fn = entry.fn;\n    fn(buffer);\n  }\n}\n\n// An 'error' event without a listener throws the error, as EventEmitter does.\nfunction __tsrNodeEmitError(stream: __TsrNodeZlib, error: Error): void {\n  const list = stream._onError;\n  if (list.count === 0) throw error;\n  const listeners = list.list.slice();\n  for (const entry of listeners) {\n    if (entry.once) list.remove(entry.id);\n    const hook = entry.hook;\n    if (hook !== null) {\n      __tsrNodeRunHook(hook, error);\n    } else {\n      const fn = entry.fn;\n      fn(error);\n    }\n  }\n}\n\nfunction __tsrNodeEmitUnpipe(dest: __TsrNodeZlib, source: __TsrNodeZlib): void {\n  const list = dest._onUnpipe;\n  if (list.count === 0) return;\n  const listeners = list.list.slice();\n  for (const entry of listeners) {\n    if (entry.once) list.remove(entry.id);\n    const fn = entry.fn;\n    fn(source);\n  }\n}\n\n// A step the runtime runs in a later tick (`process.nextTick`) or turn (`setImmediate`), with\n// what it needs.\nconst __TSR_TICK_EMIT_READABLE = 1;\nconst __TSR_TICK_MAYBE_READ_MORE = 2;\nconst __TSR_TICK_RESUME = 3;\nconst __TSR_TICK_END_READABLE = 4;\nconst __TSR_TICK_ONWRITE_ERROR = 5;\nconst __TSR_TICK_AFTER_WRITE = 6;\nconst __TSR_TICK_AFTER_WRITE_INFO = 7;\nconst __TSR_TICK_FINISH = 8;\nconst __TSR_TICK_FINISH_MAYBE = 9;\nconst __TSR_TICK_ERROR_BUFFER = 10;\nconst __TSR_TICK_EMIT_ERROR_CLOSE = 11;\nconst __TSR_TICK_EMIT_CLOSE = 12;\nconst __TSR_TICK_ONWRITE = 13;\nconst __TSR_TICK_CHUNK_DONE = 14;\nconst __TSR_TICK_PASS = 15;\n\nclass __TsrNodeTick {\n  stream: __TsrNodeZlib;\n  kind: number;\n  error: Error | null = null;\n  cb: __TsrNodeCallback | null = null;\n  count: number = 0;\n  info: __TsrNodeAfterWriteTickInfo | null = null;\n  input: Uint8Array = new Uint8Array(0);\n  flush: number = 0;\n  availOut: number = 0;\n\n  constructor(stream: __TsrNodeZlib, kind: number) {\n    this.stream = stream;\n    this.kind = kind;\n  }\n\n  run(): void {\n    __tsrNodeRunTick(this);\n  }\n}\n\nfunction __tsrNodeNextTick(stream: __TsrNodeZlib, kind: number): __TsrNodeTick {\n  const tick = new __TsrNodeTick(stream, kind);\n  process.nextTick(() => tick.run());\n  return tick;\n}\n\nfunction __tsrNodeRunTick(tick: __TsrNodeTick): void {\n  const stream = tick.stream;\n  const kind = tick.kind;\n  if (kind === __TSR_TICK_EMIT_READABLE) __tsrNodeEmitReadableNow(stream);\n  else if (kind === __TSR_TICK_MAYBE_READ_MORE) __tsrNodeMaybeReadMoreNow(stream);\n  else if (kind === __TSR_TICK_RESUME) __tsrNodeResumeNow(stream);\n  else if (kind === __TSR_TICK_END_READABLE) __tsrNodeEndReadableNow(stream);\n  else if (kind === __TSR_TICK_ONWRITE_ERROR) {\n    const error = tick.error;\n    if (error !== null) __tsrNodeOnwriteError(stream, error, tick.cb);\n  } else if (kind === __TSR_TICK_AFTER_WRITE) __tsrNodeAfterWrite(stream, tick.count, tick.cb);\n  else if (kind === __TSR_TICK_AFTER_WRITE_INFO) {\n    // afterWriteTick\n    stream._w &= ~__TSR_W_AFTER_WRITE_TICK_INFO;\n    stream._wAfterWriteTickInfo = null;\n    const info = tick.info;\n    if (info !== null) __tsrNodeAfterWrite(stream, info.count, info.cb);\n  } else if (kind === __TSR_TICK_FINISH) __tsrNodeFinish(stream);\n  else if (kind === __TSR_TICK_FINISH_MAYBE) {\n    if (__tsrNodeNeedFinish(stream)) __tsrNodeFinish(stream);\n    else stream._wPendingcb--;\n  } else if (kind === __TSR_TICK_ERROR_BUFFER) __tsrNodeErrorBuffer(stream);\n  else if (kind === __TSR_TICK_EMIT_ERROR_CLOSE) {\n    const error = tick.error;\n    if (error !== null) __tsrNodeEmitErrorNT(stream, error);\n    __tsrNodeEmitCloseNT(stream);\n  } else if (kind === __TSR_TICK_EMIT_CLOSE) __tsrNodeEmitCloseNT(stream);\n  else if (kind === __TSR_TICK_ONWRITE) __tsrNodeOnwrite(stream, null);\n  else if (kind === __TSR_TICK_CHUNK_DONE) __tsrNodeChunkDone(stream, tick.count);\n  else if (kind === __TSR_TICK_PASS) __tsrNodePassDone(stream, tick.input, tick.flush, tick.availOut);\n}\n\n// ---- readable.js ----\n\n// `Readable.prototype.on('data', fn)`.\nfunction __tsrNodeAddData(stream: __TsrNodeZlib, listener: (chunk: Buffer) => void, once: boolean): number {\n  const id = stream._onData.add(listener, once, false);\n  stream._r |= __TSR_R_DATA_LISTENING;\n  if ((stream._r & (__TSR_R_HAS_FLOWING | __TSR_R_FLOWING)) !== __TSR_R_HAS_FLOWING) {\n    __tsrNodeResume(stream);\n  }\n  return id;\n}\n\nfunction __tsrNodeRemoveData(stream: __TsrNodeZlib, id: number): void {\n  stream._onData.remove(id);\n  if (stream._onData.count === 0) stream._r &= ~__TSR_R_DATA_LISTENING;\n}\n\nfunction __tsrNodeCanPushMore(stream: __TsrNodeZlib): boolean {\n  return (stream._r & __TSR_R_ENDED) === 0 && (stream._rLength < stream._rHighWaterMark || stream._rLength === 0);\n}\n\n// `push(chunk)` (`readableAddChunkPushByteMode`); `null` ends the stream.\nfunction __tsrNodePush(stream: __TsrNodeZlib, chunk: Uint8Array | null): boolean {\n  if (chunk === null) {\n    stream._r &= ~__TSR_R_READING;\n    __tsrNodeOnEofChunk(stream);\n    return false;\n  }\n  if (chunk.length <= 0) {\n    stream._r &= ~__TSR_R_READING;\n    __tsrNodeMaybeReadMore(stream);\n    return __tsrNodeCanPushMore(stream);\n  }\n  if ((stream._r & __TSR_R_ENDED) !== 0) {\n    __tsrNodeErrorOrDestroy(stream, __tsrError_ERR_STREAM_PUSH_AFTER_EOF(), false);\n    return false;\n  }\n  if ((stream._r & (__TSR_DESTROYED | __TSR_ERRORED)) !== 0) {\n    return false;\n  }\n  stream._r &= ~__TSR_R_READING;\n  __tsrNodeAddChunk(stream, chunk);\n  return __tsrNodeCanPushMore(stream);\n}\n\nfunction __tsrNodeClearAwaitDrain(stream: __TsrNodeZlib): void {\n  // (`awaitDrainWriters.clear()` for a set, `= null` otherwise.)\n  stream._rAwaitDrain = [];\n}\n\nfunction __tsrNodeAddChunk(stream: __TsrNodeZlib, chunk: Uint8Array): void {\n  if ((stream._r & (__TSR_R_FLOWING | __TSR_R_SYNC | __TSR_R_DATA_LISTENING)) === (__TSR_R_FLOWING | __TSR_R_DATA_LISTENING)\n      && stream._rLength === 0) {\n    __tsrNodeClearAwaitDrain(stream);\n    stream._r |= __TSR_R_DATA_EMITTED;\n    __tsrNodeEmitData(stream, chunk);\n  } else {\n    stream._rLength += chunk.length;\n    stream._rBuffer.push(chunk);\n    if ((stream._r & __TSR_R_NEED_READABLE) !== 0) __tsrNodeEmitReadable(stream);\n  }\n  __tsrNodeMaybeReadMore(stream);\n}\n\nfunction __tsrNodeHowMuchToRead(stream: __TsrNodeZlib, n: number): number {\n  if (n <= 0 || (stream._rLength === 0 && (stream._r & __TSR_R_ENDED) !== 0)) return 0;\n  if (Number.isNaN(n)) {\n    // Only flow one buffer at a time.\n    if ((stream._r & __TSR_R_FLOWING) !== 0 && stream._rLength !== 0) return stream._rBuffer[stream._rBufferIndex]!.length;\n    return stream._rLength;\n  }\n  if (n <= stream._rLength) return n;\n  return (stream._r & __TSR_R_ENDED) !== 0 ? stream._rLength : 0;\n}\n\n// `read()` (`n` NaN) and `read(0)`, the only reads a zlib stream's own code makes.\nfunction __tsrNodeRead(stream: __TsrNodeZlib, nOrig: number): Uint8Array | null {\n  let n = nOrig;\n  if (n !== 0) stream._r &= ~__TSR_R_EMITTED_READABLE;\n  if (n === 0 && (stream._r & __TSR_R_NEED_READABLE) !== 0\n      && ((stream._rHighWaterMark !== 0 ? stream._rLength >= stream._rHighWaterMark : stream._rLength > 0)\n        || (stream._r & __TSR_R_ENDED) !== 0)) {\n    if (stream._rLength === 0 && (stream._r & __TSR_R_ENDED) !== 0) __tsrNodeEndReadable(stream);\n    else __tsrNodeEmitReadable(stream);\n    return null;\n  }\n  n = __tsrNodeHowMuchToRead(stream, n);\n  if (n === 0 && (stream._r & __TSR_R_ENDED) !== 0) {\n    if (stream._rLength === 0) __tsrNodeEndReadable(stream);\n    return null;\n  }\n  let doRead = (stream._r & __TSR_R_NEED_READABLE) !== 0;\n  if (stream._rLength === 0 || stream._rLength - n < stream._rHighWaterMark) doRead = true;\n  // (Node.js sets doRead to false when reading, ended, destroyed, errored or not constructed.)\n  if ((stream._r & (__TSR_R_READING | __TSR_R_ENDED | __TSR_DESTROYED | __TSR_ERRORED | __TSR_CONSTRUCTED)) === __TSR_CONSTRUCTED\n      && doRead) {\n    stream._r |= __TSR_R_READING | __TSR_R_SYNC;\n    if (stream._rLength === 0) stream._r |= __TSR_R_NEED_READABLE;\n    __tsrNodeTransformRead(stream);\n    stream._r &= ~__TSR_R_SYNC;\n    if ((stream._r & __TSR_R_READING) === 0) n = __tsrNodeHowMuchToRead(stream, nOrig);\n  }\n  let ret: Uint8Array | null = null;\n  if (n > 0) ret = __tsrNodeFromList(stream, n);\n  if (ret === null) {\n    if (stream._rLength <= stream._rHighWaterMark) stream._r |= __TSR_R_NEED_READABLE;\n    n = 0;\n  } else {\n    stream._rLength -= n;\n    __tsrNodeClearAwaitDrain(stream);\n  }\n  if (stream._rLength === 0) {\n    if ((stream._r & __TSR_R_ENDED) === 0) stream._r |= __TSR_R_NEED_READABLE;\n    if (nOrig !== n && (stream._r & __TSR_R_ENDED) !== 0) __tsrNodeEndReadable(stream);\n  }\n  if (ret !== null && (stream._r & (__TSR_ERROR_EMITTED | __TSR_CLOSE_EMITTED)) === 0) {\n    stream._r |= __TSR_R_DATA_EMITTED;\n    __tsrNodeEmitData(stream, ret);\n  }\n  return ret;\n}\n\n// `fromList(n, state)`. The stream's own reads take a whole number of buffers: the first in\n// flowing mode, else all of them.\nfunction __tsrNodeFromList(stream: __TsrNodeZlib, n: number): Uint8Array | null {\n  if (stream._rLength === 0) return null;\n  const idx = stream._rBufferIndex;\n  const len = stream._rBuffer.length;\n  if (n >= stream._rLength && len - idx !== 1) {\n    const ret = new Uint8Array(stream._rLength);\n    let i = 0;\n    for (let at = idx; at < len; at++) {\n      ret.set(stream._rBuffer[at]!, i);\n      i += stream._rBuffer[at]!.length;\n    }\n    stream._rBuffer = [];\n    stream._rBufferIndex = 0;\n    return ret;\n  }\n  const first = stream._rBuffer[idx]!.slice();\n  if (idx + 1 === len) {\n    stream._rBuffer = [];\n    stream._rBufferIndex = 0;\n  } else {\n    stream._rBufferIndex = idx + 1;\n  }\n  return first;\n}\n\nfunction __tsrNodeOnEofChunk(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_ENDED) !== 0) return;\n  stream._r |= __TSR_R_ENDED;\n  if ((stream._r & __TSR_R_SYNC) !== 0) {\n    __tsrNodeEmitReadable(stream);\n  } else {\n    stream._r &= ~__TSR_R_NEED_READABLE;\n    stream._r |= __TSR_R_EMITTED_READABLE;\n    __tsrNodeEmitReadableNow(stream);\n  }\n}\n\nfunction __tsrNodeEmitReadable(stream: __TsrNodeZlib): void {\n  stream._r &= ~__TSR_R_NEED_READABLE;\n  if ((stream._r & __TSR_R_EMITTED_READABLE) === 0) {\n    stream._r |= __TSR_R_EMITTED_READABLE;\n    __tsrNodeNextTick(stream, __TSR_TICK_EMIT_READABLE);\n  }\n}\n\n// `emitReadable_` (no 'readable' listeners: the event itself has none to run).\nfunction __tsrNodeEmitReadableNow(stream: __TsrNodeZlib): void {\n  if ((stream._r & (__TSR_DESTROYED | __TSR_ERRORED)) === 0 && (stream._rLength !== 0 || (stream._r & __TSR_R_ENDED) !== 0)) {\n    stream._r &= ~__TSR_R_EMITTED_READABLE;\n  }\n  if ((stream._r & (__TSR_R_FLOWING | __TSR_R_ENDED)) === 0 && stream._rLength <= stream._rHighWaterMark) {\n    stream._r |= __TSR_R_NEED_READABLE;\n  }\n  __tsrNodeFlow(stream);\n}\n\nfunction __tsrNodeMaybeReadMore(stream: __TsrNodeZlib): void {\n  if ((stream._r & (__TSR_R_READING_MORE | __TSR_R_READING | __TSR_CONSTRUCTED)) === __TSR_CONSTRUCTED) {\n    stream._r |= __TSR_R_READING_MORE;\n    __tsrNodeNextTick(stream, __TSR_TICK_MAYBE_READ_MORE);\n  }\n}\n\nfunction __tsrNodeMaybeReadMoreNow(stream: __TsrNodeZlib): void {\n  while ((stream._r & (__TSR_R_READING | __TSR_R_ENDED)) === 0\n      && (stream._rLength < stream._rHighWaterMark || ((stream._r & __TSR_R_FLOWING) !== 0 && stream._rLength === 0))) {\n    const len = stream._rLength;\n    __tsrNodeRead(stream, 0);\n    if (len === stream._rLength) break;\n  }\n  stream._r &= ~__TSR_R_READING_MORE;\n}\n\nfunction __tsrNodeResume(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_FLOWING) === 0) {\n    stream._r |= __TSR_R_HAS_FLOWING;\n    if ((stream._r & __TSR_R_READABLE_LISTENING) === 0) stream._r |= __TSR_R_FLOWING;\n    else stream._r &= ~__TSR_R_FLOWING;\n    if ((stream._r & __TSR_R_RESUME_SCHEDULED) === 0) {\n      stream._r |= __TSR_R_RESUME_SCHEDULED;\n      __tsrNodeNextTick(stream, __TSR_TICK_RESUME);\n    }\n  }\n  stream._r |= __TSR_R_HAS_PAUSED;\n  stream._r &= ~__TSR_R_PAUSED;\n}\n\nfunction __tsrNodeResumeNow(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_READING) === 0) __tsrNodeRead(stream, 0);\n  stream._r &= ~__TSR_R_RESUME_SCHEDULED;\n  __tsrNodeEmitVoid(stream._onResume);\n  __tsrNodeFlow(stream);\n  if ((stream._r & (__TSR_R_FLOWING | __TSR_R_READING)) === __TSR_R_FLOWING) __tsrNodeRead(stream, 0);\n}\n\nfunction __tsrNodePause(stream: __TsrNodeZlib): void {\n  if ((stream._r & (__TSR_R_HAS_FLOWING | __TSR_R_FLOWING)) !== __TSR_R_HAS_FLOWING) {\n    stream._r |= __TSR_R_HAS_FLOWING;\n    stream._r &= ~__TSR_R_FLOWING;\n    __tsrNodeEmitVoid(stream._onPause);\n  }\n  stream._r |= __TSR_R_HAS_PAUSED | __TSR_R_PAUSED;\n}\n\nfunction __tsrNodeFlow(stream: __TsrNodeZlib): void {\n  while ((stream._r & __TSR_R_FLOWING) !== 0 && __tsrNodeRead(stream, NaN) !== null);\n}\n\nfunction __tsrNodeEndReadable(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_END_EMITTED) === 0) {\n    stream._r |= __TSR_R_ENDED;\n    __tsrNodeNextTick(stream, __TSR_TICK_END_READABLE);\n  }\n}\n\nfunction __tsrNodeEndReadableNow(stream: __TsrNodeZlib): void {\n  if ((stream._r & (__TSR_ERRORED | __TSR_CLOSE_EMITTED | __TSR_R_END_EMITTED)) === 0 && stream._rLength === 0) {\n    stream._r |= __TSR_R_END_EMITTED;\n    __tsrNodeEmitVoid(stream._onEnd);\n    // (A zlib stream allows half-open: its writable side is not ended here.)\n    if ((stream._r & __TSR_AUTO_DESTROY) !== 0) {\n      // A duplex stream is destroyed once its writable side has finished too.\n      const autoDestroy = (stream._w & __TSR_AUTO_DESTROY) !== 0 && (stream._w & __TSR_W_FINISHED) !== 0;\n      if (autoDestroy) __tsrNodeWritableDestroy(stream, null);\n    }\n  }\n}\n\n// `src.pipe(dest)`: the state its listeners share (`doEnd`: end the destination when the source\n// ends; pipeline's pipe does that itself).\nclass __TsrNodePipe {\n  src: __TsrNodeZlib;\n  dest: __TsrNodeZlib;\n  doEnd: boolean;\n  cleanedUp: boolean = false;\n  ondrainSet: boolean = false;\n  endId: number = -1;\n  ondrainId: number = -1;\n  closeId: number = -1;\n  finishId: number = -1;\n  errorId: number = -1;\n  unpipeId: number = -1;\n  dataId: number = -1;\n\n  constructor(src: __TsrNodeZlib, dest: __TsrNodeZlib, doEnd: boolean) {\n    this.src = src;\n    this.dest = dest;\n    this.doEnd = doEnd;\n  }\n\n  unpipe(): void {\n    __tsrNodeUnpipe(this.src, this.dest);\n  }\n\n  // `endFn`: `onend` (end the destination) or `unpipe`.\n  endFn(): void {\n    if (this.doEnd) __tsrNodeEnd(this.dest, null, null);\n    else this.unpipe();\n  }\n\n  // pipeOnDrain\n  ondrain(): void {\n    const src = this.src;\n    if (!src._rAwaitDrainSet && src._rAwaitDrain.length === 1 && src._rAwaitDrain[0] === this.dest) {\n      src._rAwaitDrain = [];\n    } else if ((src._r & __TSR_R_MULTI_AWAIT_DRAIN) !== 0) {\n      const index = __tsrNodeIndexOf(src._rAwaitDrain, this.dest);\n      if (index >= 0) src._rAwaitDrain = __tsrNodeRemoveAt(src._rAwaitDrain, index);\n    }\n    if (src._rAwaitDrain.length === 0 && (src._r & __TSR_R_DATA_LISTENING) !== 0) __tsrNodeResume(src);\n  }\n\n  cleanup(): void {\n    const src = this.src;\n    const dest = this.dest;\n    dest._onClose.remove(this.closeId);\n    dest._onFinish.remove(this.finishId);\n    if (this.ondrainSet) dest._onDrain.remove(this.ondrainId);\n    dest._onError.remove(this.errorId);\n    dest._onUnpipe.remove(this.unpipeId);\n    src._onEnd.remove(this.endId);\n    __tsrNodeRemoveData(src, this.dataId);\n    this.cleanedUp = true;\n    if (this.ondrainSet && (src._rAwaitDrainSet || src._rAwaitDrain.length !== 0) && (dest._w & __TSR_W_NEED_DRAIN) !== 0) {\n      this.ondrain();\n    }\n  }\n\n  onunpipe(readable: __TsrNodeZlib): void {\n    if (readable === this.src && !this.cleanedUp) this.cleanup();\n  }\n\n  pause(): void {\n    const src = this.src;\n    const dest = this.dest;\n    if (!this.cleanedUp) {\n      if (src._rPipes.length === 1 && src._rPipes[0] === dest) {\n        src._rAwaitDrain = [dest];\n        src._rAwaitDrainSet = false;\n        src._r &= ~__TSR_R_MULTI_AWAIT_DRAIN;\n      } else if (src._rPipes.length > 1 && __tsrNodeIndexOf(src._rPipes, dest) >= 0) {\n        if (__tsrNodeIndexOf(src._rAwaitDrain, dest) < 0) src._rAwaitDrain.push(dest);\n      }\n      __tsrNodePause(src);\n    }\n    if (!this.ondrainSet) {\n      this.ondrainSet = true;\n      const pipe = this;\n      this.ondrainId = dest._onDrain.add(() => pipe.ondrain(), false, false);\n    }\n  }\n\n  ondata(chunk: Buffer): void {\n    const ret = this.dest._writeBuffer(chunk);\n    if (ret === false) this.pause();\n  }\n\n  onclose(): void {\n    this.dest._onFinish.remove(this.finishId);\n    this.unpipe();\n  }\n\n  onfinish(): void {\n    this.dest._onClose.remove(this.closeId);\n    this.unpipe();\n  }\n}\n\nfunction __tsrNodePipeOnError(pipe: __TsrNodePipe, error: Error): void {\n  const dest = pipe.dest;\n  pipe.unpipe();\n  dest._onError.remove(pipe.errorId);\n  if (dest._onError.count === 0) {\n    if ((dest._w & __TSR_ERROR_EMITTED) === 0) __tsrNodeErrorOrDestroy(dest, error, false);\n    else __tsrNodeEmitError(dest, error);\n  }\n}\n\nfunction __tsrNodePipe(src: __TsrNodeZlib, dest: __TsrNodeZlib, doEnd: boolean): __TsrNodeZlib {\n  if (src._rPipes.length === 1 && (src._r & __TSR_R_MULTI_AWAIT_DRAIN) === 0) {\n    src._r |= __TSR_R_MULTI_AWAIT_DRAIN;\n    src._rAwaitDrainSet = true;\n  }\n  src._rPipes.push(dest);\n  const pipe = new __TsrNodePipe(src, dest, doEnd);\n  if ((src._r & __TSR_R_END_EMITTED) !== 0) process.nextTick(() => pipe.endFn());\n  else pipe.endId = src._onEnd.add(() => pipe.endFn(), true, false);\n  pipe.unpipeId = dest._onUnpipe.add((readable: __TsrNodeZlib) => pipe.onunpipe(readable), false, false);\n  pipe.dataId = __tsrNodeAddData(src, (chunk: Buffer) => pipe.ondata(chunk), false);\n  // The destination's error handler runs before the program's (prependListener).\n  const hook = new __TsrNodeHook(__TSR_HOOK_PIPE);\n  hook.pipe = pipe;\n  pipe.errorId = __tsrNodeAddErrorHook(dest, hook, false, true);\n  pipe.closeId = dest._onClose.add(() => pipe.onclose(), true, false);\n  pipe.finishId = dest._onFinish.add(() => pipe.onfinish(), true, false);\n  // (`dest.emit('pipe', src)`: no listeners.)\n  if (dest.writableNeedDrain === true) {\n    pipe.pause();\n  } else if ((src._r & __TSR_R_FLOWING) === 0) {\n    __tsrNodeResume(src);\n  }\n  return dest;\n}\n\nfunction __tsrNodeUnpipe(src: __TsrNodeZlib, dest: __TsrNodeZlib | null): __TsrNodeZlib {\n  if (src._rPipes.length === 0) return src;\n  if (dest === null) {\n    const dests = src._rPipes.slice();\n    src._rPipes = [];\n    __tsrNodePause(src);\n    for (let i = 0; i < dests.length; i++) __tsrNodeEmitUnpipe(dests[i]!, src);\n    return src;\n  }\n  const index = __tsrNodeIndexOf(src._rPipes, dest);\n  if (index === -1) return src;\n  src._rPipes = __tsrNodeRemoveAt(src._rPipes, index);\n  if (src._rPipes.length === 0) __tsrNodePause(src);\n  __tsrNodeEmitUnpipe(dest, src);\n  return src;\n}\n\n// ---- writable.js ----\n\n// `_write(stream, chunk, encoding, cb)`: null, or the error of a write after the end.\nfunction __tsrNodeWrite(stream: __TsrNodeZlib, chunk: Uint8Array, cb: __TsrNodeCallback | null): Error | null {\n  let err: Error | null = null;\n  if ((stream._w & __TSR_W_ENDING) !== 0) err = __tsrError_ERR_STREAM_WRITE_AFTER_END();\n  else if ((stream._w & __TSR_DESTROYED) !== 0) err = __tsrError_ERR_STREAM_DESTROYED('write');\n  if (err !== null) {\n    const error = err;\n    if (cb !== null) {\n      const callback = cb;\n      process.nextTick(() => callback.call(error));\n    }\n    __tsrNodeErrorOrDestroy(stream, error, true);\n    stream._lastWriteResult = false;\n    return error;\n  }\n  stream._wPendingcb++;\n  stream._lastWriteResult = __tsrNodeWriteOrBuffer(stream, chunk, cb);\n  return null;\n}\n\nfunction __tsrNodeWriteOrBuffer(stream: __TsrNodeZlib, chunk: Uint8Array, callback: __TsrNodeCallback | null): boolean {\n  const len = chunk.length;\n  stream._wLength += len;\n  if ((stream._w & (__TSR_W_WRITING | __TSR_ERRORED | __TSR_CONSTRUCTED)) !== __TSR_CONSTRUCTED) {\n    if ((stream._w & __TSR_W_BUFFERED) === 0) {\n      stream._w |= __TSR_W_BUFFERED;\n      stream._wBuffered = [];\n    }\n    stream._wBuffered.push(new __TsrNodeWriteRequest(chunk, callback));\n    if ((stream._w & __TSR_W_ALL_NOOP) !== 0 && callback !== null) stream._w &= ~__TSR_W_ALL_NOOP;\n  } else {\n    stream._wWritelen = len;\n    stream._wWritecb = callback;\n    stream._w |= __TSR_W_WRITING | __TSR_W_SYNC | __TSR_W_EXPECT_WRITE_CB;\n    __tsrNodeTransformWrite(stream, chunk);\n    stream._w &= ~__TSR_W_SYNC;\n  }\n  const ret = stream._wLength < stream._wHighWaterMark || stream._wLength === 0;\n  if (!ret) stream._w |= __TSR_W_NEED_DRAIN;\n  return ret && (stream._w & (__TSR_DESTROYED | __TSR_ERRORED)) === 0;\n}\n\nfunction __tsrNodeDoWrite(stream: __TsrNodeZlib, len: number, chunk: Uint8Array, cb: __TsrNodeCallback | null): void {\n  stream._wWritelen = len;\n  stream._wWritecb = cb;\n  stream._w |= __TSR_W_WRITING | __TSR_W_SYNC | __TSR_W_EXPECT_WRITE_CB;\n  if ((stream._w & __TSR_DESTROYED) !== 0) __tsrNodeOnwrite(stream, __tsrError_ERR_STREAM_DESTROYED('write'));\n  else __tsrNodeTransformWrite(stream, chunk);\n  stream._w &= ~__TSR_W_SYNC;\n}\n\nfunction __tsrNodeOnwriteError(stream: __TsrNodeZlib, er: Error, cb: __TsrNodeCallback | null): void {\n  --stream._wPendingcb;\n  if (cb !== null) cb.call(er);\n  __tsrNodeErrorBuffer(stream);\n  __tsrNodeErrorOrDestroy(stream, er, false);\n}\n\n// `state.onwrite(er)`.\nfunction __tsrNodeOnwrite(stream: __TsrNodeZlib, er: Error | null): void {\n  if ((stream._w & __TSR_W_EXPECT_WRITE_CB) === 0) {\n    __tsrNodeErrorOrDestroy(stream, __tsrError_ERR_MULTIPLE_CALLBACK(), false);\n    return;\n  }\n  const sync = (stream._w & __TSR_W_SYNC) !== 0;\n  const cb = stream._wWritecb;\n  stream._wWritecb = null;\n  stream._w &= ~(__TSR_W_WRITING | __TSR_W_EXPECT_WRITE_CB);\n  stream._wLength -= stream._wWritelen;\n  stream._wWritelen = 0;\n  if (er !== null) {\n    const error = er;\n    if ((stream._w & __TSR_ERRORED) === 0) {\n      stream._wErrored = error;\n      stream._w |= __TSR_ERRORED;\n    }\n    if ((stream._r & __TSR_ERRORED) === 0) {\n      stream._rErrored = error;\n      stream._r |= __TSR_ERRORED;\n    }\n    if (sync) {\n      const tick = __tsrNodeNextTick(stream, __TSR_TICK_ONWRITE_ERROR);\n      tick.error = error;\n      tick.cb = cb;\n    }\n    else __tsrNodeOnwriteError(stream, error, cb);\n  } else {\n    if ((stream._w & __TSR_W_BUFFERED) !== 0) __tsrNodeClearBuffer(stream);\n    if (sync) {\n      const needDrain = (stream._w & __TSR_W_NEED_DRAIN) !== 0 && stream._wLength === 0;\n      // (Node.js tests `state & kDestroyed !== 0`, which is the object mode bit.)\n      const needTick = needDrain || (stream._w & __TSR_OBJECT_MODE) !== 0 || cb !== null;\n      if (cb === null) {\n        if ((stream._w & __TSR_W_AFTER_WRITE_PENDING) === 0 && needTick) {\n          __tsrNodeNextTick(stream, __TSR_TICK_AFTER_WRITE).count = 1;\n          stream._w |= __TSR_W_AFTER_WRITE_PENDING;\n        } else {\n          stream._wPendingcb--;\n          if ((stream._w & __TSR_W_ENDING) !== 0) __tsrNodeFinishMaybe(stream, true);\n        }\n      } else {\n        // (Node.js counts writes with the same callback in one tick here. A zlib stream's\n        // transform calls back after its pass, never synchronously, so this branch is not\n        // reached with one tick pending.)\n        if (needTick) {\n          const next = new __TsrNodeAfterWriteTickInfo(1, cb);\n          stream._wAfterWriteTickInfo = next;\n          __tsrNodeNextTick(stream, __TSR_TICK_AFTER_WRITE_INFO).info = next;\n          stream._w |= __TSR_W_AFTER_WRITE_PENDING | __TSR_W_AFTER_WRITE_TICK_INFO;\n        } else {\n          stream._wPendingcb--;\n          if ((stream._w & __TSR_W_ENDING) !== 0) __tsrNodeFinishMaybe(stream, true);\n        }\n      }\n    } else {\n      __tsrNodeAfterWrite(stream, 1, cb);\n    }\n  }\n}\n\nfunction __tsrNodeAfterWrite(stream: __TsrNodeZlib, count: number, cb: __TsrNodeCallback | null): void {\n  stream._w &= ~__TSR_W_AFTER_WRITE_PENDING;\n  const needDrain = (stream._w & (__TSR_W_ENDING | __TSR_W_NEED_DRAIN | __TSR_DESTROYED)) === __TSR_W_NEED_DRAIN && stream._wLength === 0;\n  if (needDrain) {\n    stream._w &= ~__TSR_W_NEED_DRAIN;\n    __tsrNodeEmitVoid(stream._onDrain);\n  }\n  let left = count;\n  while (left-- > 0) {\n    stream._wPendingcb--;\n    if (cb !== null) cb.call(null);\n  }\n  if ((stream._w & __TSR_DESTROYED) !== 0) __tsrNodeErrorBuffer(stream);\n  if ((stream._w & __TSR_W_ENDING) !== 0) __tsrNodeFinishMaybe(stream, true);\n}\n\nfunction __tsrNodeErrorBuffer(stream: __TsrNodeZlib): void {\n  if ((stream._w & __TSR_W_WRITING) !== 0) return;\n  if ((stream._w & __TSR_W_BUFFERED) !== 0) {\n    for (let n = stream._wBufferedIndex; n < stream._wBuffered.length; ++n) {\n      const request = stream._wBuffered[n]!;\n      if (request.taken) continue;\n      stream._wLength -= request.chunk.length;\n      const callback = request.callback;\n      const errored = stream._wErrored;\n      if (callback !== null) callback.call(errored !== null ? errored : __tsrError_ERR_STREAM_DESTROYED('write'));\n    }\n  }\n  const errored = stream._wErrored;\n  __tsrNodeCallFinishedCallbacks(stream, errored !== null ? errored : __tsrError_ERR_STREAM_DESTROYED('end'));\n  __tsrNodeResetBuffer(stream);\n}\n\nfunction __tsrNodeResetBuffer(stream: __TsrNodeZlib): void {\n  stream._wBuffered = [];\n  stream._wBufferedIndex = 0;\n  stream._w |= __TSR_W_ALL_BUFFERS | __TSR_W_ALL_NOOP;\n  stream._w &= ~__TSR_W_BUFFERED;\n}\n\nfunction __tsrNodeClearBuffer(stream: __TsrNodeZlib): void {\n  if ((stream._w & (__TSR_DESTROYED | __TSR_W_BUFFER_PROCESSING | __TSR_W_BUFFERED | __TSR_CONSTRUCTED))\n      !== (__TSR_W_BUFFERED | __TSR_CONSTRUCTED)) return;\n  const bufferedIndex = stream._wBufferedIndex;\n  const bufferedLength = stream._wBuffered.length - bufferedIndex;\n  if (bufferedLength === 0) return;\n  let i = bufferedIndex;\n  stream._w |= __TSR_W_BUFFER_PROCESSING;\n  do {\n    // (Node.js clears the entry it takes.)\n    const request = stream._wBuffered[i++]!;\n    request.taken = true;\n    __tsrNodeDoWrite(stream, request.chunk.length, request.chunk, request.callback);\n  } while (i < stream._wBuffered.length && (stream._w & __TSR_W_WRITING) === 0);\n  if (i === stream._wBuffered.length) __tsrNodeResetBuffer(stream);\n  else stream._wBufferedIndex = i;\n  stream._w &= ~__TSR_W_BUFFER_PROCESSING;\n}\n\n// `end(chunk, cb)`.\nfunction __tsrNodeEnd(stream: __TsrNodeZlib, chunk: Uint8Array | null, cb: __TsrNodeCallback | null): __TsrNodeZlib {\n  let err: Error | null = null;\n  if (chunk !== null) err = __tsrNodeWrite(stream, chunk, null);\n  if (err !== null) {\n    // (The write's error.)\n  } else if ((stream._w & (__TSR_W_ENDING | __TSR_ERRORED)) === 0) {\n    stream._w |= __TSR_W_ENDING;\n    __tsrNodeFinishMaybe(stream, true);\n    stream._w |= __TSR_W_ENDED;\n  } else if ((stream._w & __TSR_W_FINISHED) !== 0) {\n    err = __tsrError_ERR_STREAM_ALREADY_FINISHED('end');\n  } else if ((stream._w & __TSR_DESTROYED) !== 0) {\n    err = __tsrError_ERR_STREAM_DESTROYED('end');\n  }\n  if (cb !== null) {\n    const callback = cb;\n    const errored = stream._wErrored;\n    if (err !== null) {\n      const error = err;\n      process.nextTick(() => callback.call(error));\n    } else if ((stream._w & __TSR_ERRORED) !== 0 && errored !== null) {\n      process.nextTick(() => callback.call(errored));\n    } else if ((stream._w & __TSR_W_FINISHED) !== 0) {\n      process.nextTick(() => callback.call(null));\n    } else {\n      stream._w |= __TSR_W_ON_FINISHED;\n      stream._wOnFinished.push(callback);\n    }\n  }\n  return stream;\n}\n\nfunction __tsrNodeNeedFinish(stream: __TsrNodeZlib): boolean {\n  return (stream._w & (__TSR_W_ENDING | __TSR_DESTROYED | __TSR_CONSTRUCTED | __TSR_W_FINISHED | __TSR_W_WRITING\n    | __TSR_ERROR_EMITTED | __TSR_CLOSE_EMITTED | __TSR_ERRORED | __TSR_W_BUFFERED)) === (__TSR_W_ENDING | __TSR_CONSTRUCTED)\n    && stream._wLength === 0;\n}\n\nfunction __tsrNodeOnFinish(stream: __TsrNodeZlib, err: Error | null): void {\n  if ((stream._w & __TSR_W_PREFINISHED) !== 0) {\n    __tsrNodeErrorOrDestroy(stream, err !== null ? err : __tsrError_ERR_MULTIPLE_CALLBACK(), false);\n    return;\n  }\n  stream._wPendingcb--;\n  if (err !== null) {\n    __tsrNodeCallFinishedCallbacks(stream, err);\n    __tsrNodeErrorOrDestroy(stream, err, (stream._w & __TSR_W_SYNC) !== 0);\n  } else if (__tsrNodeNeedFinish(stream)) {\n    stream._w |= __TSR_W_PREFINISHED;\n    // 'prefinish': Transform's listener (the only one).\n    __tsrNodeTransformPrefinish(stream);\n    stream._wPendingcb++;\n    __tsrNodeNextTick(stream, __TSR_TICK_FINISH);\n  }\n}\n\nfunction __tsrNodePrefinish(stream: __TsrNodeZlib): void {\n  if ((stream._w & (__TSR_W_PREFINISHED | __TSR_W_FINAL_CALLED)) !== 0) return;\n  if ((stream._w & __TSR_DESTROYED) === 0) {\n    // ZlibBase's `_final` calls back at once.\n    stream._w |= __TSR_W_FINAL_CALLED | __TSR_W_SYNC;\n    stream._wPendingcb++;\n    __tsrNodeOnFinish(stream, null);\n    stream._w &= ~__TSR_W_SYNC;\n  } else {\n    stream._w |= __TSR_W_FINAL_CALLED | __TSR_W_PREFINISHED;\n    // 'prefinish': Transform's listener (the only one).\n    __tsrNodeTransformPrefinish(stream);\n  }\n}\n\nfunction __tsrNodeFinishMaybe(stream: __TsrNodeZlib, sync: boolean): void {\n  if (__tsrNodeNeedFinish(stream)) {\n    __tsrNodePrefinish(stream);\n    if (stream._wPendingcb === 0) {\n      if (sync) {\n        stream._wPendingcb++;\n        __tsrNodeNextTick(stream, __TSR_TICK_FINISH_MAYBE);\n      } else if (__tsrNodeNeedFinish(stream)) {\n        stream._wPendingcb++;\n        __tsrNodeFinish(stream);\n      }\n    }\n  }\n}\n\nfunction __tsrNodeFinish(stream: __TsrNodeZlib): void {\n  stream._wPendingcb--;\n  stream._w |= __TSR_W_FINISHED;\n  __tsrNodeCallFinishedCallbacks(stream, null);\n  __tsrNodeEmitVoid(stream._onFinish);\n  if ((stream._w & __TSR_AUTO_DESTROY) !== 0) {\n    const autoDestroy = (stream._r & __TSR_AUTO_DESTROY) !== 0 && (stream._r & __TSR_R_END_EMITTED) !== 0;\n    if (autoDestroy) __tsrNodeWritableDestroy(stream, null);\n  }\n}\n\nfunction __tsrNodeCallFinishedCallbacks(stream: __TsrNodeZlib, err: Error | null): void {\n  if ((stream._w & __TSR_W_ON_FINISHED) === 0) return;\n  const callbacks = stream._wOnFinished.slice();\n  stream._wOnFinished = [];\n  stream._w &= ~__TSR_W_ON_FINISHED;\n  for (let i = 0; i < callbacks.length; i++) {\n    callbacks[i]!.call(err);\n  }\n}\n\n// ---- destroy.js ----\n\n// `Writable.prototype.destroy` (a Duplex's).\nfunction __tsrNodeWritableDestroy(stream: __TsrNodeZlib, err: Error | null): void {\n  if ((stream._w & (__TSR_W_BUFFERED | __TSR_W_ON_FINISHED)) !== 0 && (stream._w & __TSR_DESTROYED) === 0) {\n    __tsrNodeNextTick(stream, __TSR_TICK_ERROR_BUFFER);\n  }\n  __tsrNodeDestroy(stream, err);\n}\n\nfunction __tsrNodeCheckError(stream: __TsrNodeZlib, err: Error | null): void {\n  if (err !== null) {\n    if ((stream._w & __TSR_ERRORED) === 0) {\n      stream._wErrored = err;\n      stream._w |= __TSR_ERRORED;\n    }\n    if ((stream._r & __TSR_ERRORED) === 0) {\n      stream._rErrored = err;\n      stream._r |= __TSR_ERRORED;\n    }\n  }\n}\n\nfunction __tsrNodeDestroy(stream: __TsrNodeZlib, err: Error | null): void {\n  if ((stream._w & __TSR_DESTROYED) !== 0 || (stream._r & __TSR_DESTROYED) !== 0) return;\n  __tsrNodeCheckError(stream, err);\n  stream._w |= __TSR_DESTROYED;\n  stream._r |= __TSR_DESTROYED;\n  // `_destroy`: ZlibBase's closes the handle, then calls back.\n  __tsrNodeZlibClose(stream);\n  __tsrNodeCheckError(stream, err);\n  stream._w |= __TSR_CLOSED;\n  stream._r |= __TSR_CLOSED;\n  if (err !== null) {\n    __tsrNodeNextTick(stream, __TSR_TICK_EMIT_ERROR_CLOSE).error = err;\n  } else {\n    __tsrNodeNextTick(stream, __TSR_TICK_EMIT_CLOSE);\n  }\n}\n\nfunction __tsrNodeEmitCloseNT(stream: __TsrNodeZlib): void {\n  stream._w |= __TSR_CLOSE_EMITTED;\n  stream._r |= __TSR_CLOSE_EMITTED;\n  if ((stream._w & __TSR_EMIT_CLOSE) !== 0 || (stream._r & __TSR_EMIT_CLOSE) !== 0) __tsrNodeEmitVoid(stream._onClose);\n}\n\nfunction __tsrNodeEmitErrorNT(stream: __TsrNodeZlib, err: Error): void {\n  if ((stream._w & __TSR_ERROR_EMITTED) !== 0 || (stream._r & __TSR_ERROR_EMITTED) !== 0) return;\n  stream._w |= __TSR_ERROR_EMITTED;\n  stream._r |= __TSR_ERROR_EMITTED;\n  __tsrNodeEmitError(stream, err);\n}\n\nfunction __tsrNodeErrorOrDestroy(stream: __TsrNodeZlib, err: Error, sync: boolean): void {\n  if ((stream._w & __TSR_DESTROYED) !== 0 || (stream._r & __TSR_DESTROYED) !== 0) return;\n  // Zlib streams destroy themselves (autoDestroy).\n  __tsrNodeWritableDestroy(stream, err);\n}\n\n// ---- transform.js ----\n\nfunction __tsrNodeTransformPrefinish(stream: __TsrNodeZlib): void {\n  // `final`: ZlibBase's `_flush` writes an empty chunk with the finishing flush.\n  if (!stream.destroyed) {\n    // (ZlibBase's transform never calls back with an error: an error destroys the stream.)\n    __tsrNodeZlibTransform(stream, new Uint8Array(0), __TSR_DONE_FLUSH);\n  } else {\n    __tsrNodePush(stream, null);\n  }\n}\n\n// `Transform.prototype._write`.\nfunction __tsrNodeTransformWrite(stream: __TsrNodeZlib, chunk: Uint8Array): void {\n  stream._writeLength = stream._rLength;\n  __tsrNodeZlibTransform(stream, chunk, __TSR_DONE_WRITE);\n}\n\n// The callback `_transform` gets from `_write` (the readable side's length then is\n// `_writeLength`).\nfunction __tsrNodeTransformWriteDone(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_ENDED) !== 0) {\n    __tsrNodeNextTick(stream, __TSR_TICK_ONWRITE);\n  } else if ((stream._w & __TSR_W_ENDED) !== 0 || stream._writeLength === stream._rLength || stream._rLength < stream._rHighWaterMark) {\n    __tsrNodeOnwrite(stream, null);\n  } else {\n    stream._kCallback = true;\n  }\n}\n\n// What a chunk's processing calls back when its passes are done (`_transform`'s callback).\nconst __TSR_DONE_WRITE = 1;\nconst __TSR_DONE_FLUSH = 2;\n\n// `_transform`'s callback with an error: the write's `onwrite(er)`; `final`'s (called from\n// 'prefinish' without a callback) destroys the stream.\nfunction __tsrNodeChunkFailed(stream: __TsrNodeZlib, kind: number, err: Error): void {\n  if (kind === __TSR_DONE_WRITE) __tsrNodeOnwrite(stream, err);\n  else if (kind === __TSR_DONE_FLUSH) __tsrNodeWritableDestroy(stream, err);\n}\n\nfunction __tsrNodeChunkDone(stream: __TsrNodeZlib, kind: number): void {\n  if (kind === __TSR_DONE_WRITE) __tsrNodeTransformWriteDone(stream);\n  else if (kind === __TSR_DONE_FLUSH) __tsrNodePush(stream, null);\n}\n\n// `_read`: ZlibBase's next pass when it waits for the readable side, then\n// `Transform.prototype._read`.\nfunction __tsrNodeTransformRead(stream: __TsrNodeZlib): void {\n  if (stream._readHook) {\n    stream._readHook = false;\n    stream._hAvailOutBefore = stream._chunkSize - stream._outOffset;\n    __tsrNodeHandleWrite(stream);\n  }\n  if (stream._kCallback) {\n    stream._kCallback = false;\n    __tsrNodeOnwrite(stream, null);\n  }\n}\n\n// ---- zlib.js ----\n\n// `ZlibBase.prototype._transform`: the finishing flush for the last chunk.\nfunction __tsrNodeZlibTransform(stream: __TsrNodeZlib, chunk: Uint8Array, cb: number): void {\n  let flushFlag = stream._defaultFlushFlag;\n  if ((stream._w & __TSR_W_ENDING) !== 0 && stream._wLength === chunk.length) {\n    // maxFlush(flush, finishFlush): the finishing flush is the stronger.\n    flushFlag = stream._finishFlushFlag;\n  }\n  __tsrNodeProcessChunk(stream, chunk, flushFlag, cb);\n}\n\nfunction __tsrNodeProcessChunk(stream: __TsrNodeZlib, chunk: Uint8Array, flushFlag: number, cb: number): void {\n  if (!stream._handleOpen) {\n    __tsrNodeNextTick(stream, __TSR_TICK_CHUNK_DONE).count = cb;\n    return;\n  }\n  stream._hBuffer = chunk;\n  stream._hCb = cb;\n  stream._hAvailOutBefore = stream._chunkSize - stream._outOffset;\n  stream._hAvailInBefore = chunk.length;\n  stream._hInOff = 0;\n  stream._hFlushFlag = flushFlag;\n  stream._hLater = false;\n  __tsrNodeHandleWrite(stream);\n}\n\n// `handle.write(...)`: one pass, which Node.js's thread pool runs; it completes in a later turn\n// of the event loop.\nfunction __tsrNodeHandleWrite(stream: __TsrNodeZlib): void {\n  stream._writeInProgress = true;\n  const input = stream._hBuffer.slice(stream._hInOff, stream._hInOff + stream._hAvailInBefore);\n  // A later pass of the same chunk is marked (+16) for the Brotli encoder, which encodes the\n  // chunk at its first pass.\n  const flush = stream._hFlushFlag + (stream._hLater ? 16 : 0);\n  stream._hLater = true;\n  const availOut = stream._hAvailOutBefore;\n  const tick = new __TsrNodeTick(stream, __TSR_TICK_PASS);\n  tick.input = input;\n  tick.flush = flush;\n  tick.availOut = availOut;\n  __tsrZlibHandleTurn(() => tick.run());\n}\n\n// The pass, run on the thread pool, and `AfterThreadPoolWork`.\nfunction __tsrNodePassDone(stream: __TsrNodeZlib, input: Uint8Array, flush: number, availOut: number): void {\n  const availInAfter = __tsrNodeHandlePass(stream, flush, input, availOut);\n  stream._writeInProgress = false;\n  if (availInAfter < 0) {\n    // `CheckError()` failed: `onerror` (zlibOnError).\n    const error = __tsrNodeHandleError(stream);\n    __tsrNodeWritableDestroy(stream, error);\n    stream._kError = error;\n    if (stream._pendingClose) __tsrNodeHandleClose(stream);\n    return;\n  }\n  const out = __tsrNodeHandleOutput(stream);\n  __tsrNodeProcessCallback(stream, availInAfter, availOut - out.length, out);\n  if (stream._pendingClose) __tsrNodeHandleClose(stream);\n}\n\nfunction __tsrNodeProcessCallback(stream: __TsrNodeZlib, availInAfter: number, availOutAfter: number, out: Uint8Array): void {\n  if (stream.destroyed) {\n    const cb = stream._hCb;\n    stream._hCb = 0;\n    __tsrNodeChunkDone(stream, cb);\n    return;\n  }\n  const inDelta = stream._hAvailInBefore - availInAfter;\n  stream.bytesWritten += inDelta;\n  const have = stream._hAvailOutBefore - availOutAfter;\n  let streamBufferIsFull = false;\n  if (have > 0) {\n    stream._outOffset += have;\n    streamBufferIsFull = !__tsrNodePush(stream, out);\n  }\n  if (stream.destroyed) {\n    const cb = stream._hCb;\n    stream._hCb = 0;\n    __tsrNodeChunkDone(stream, cb);\n    return;\n  }\n  if (availOutAfter === 0 || stream._outOffset >= stream._chunkSize) {\n    stream._hAvailOutBefore = stream._chunkSize;\n    stream._outOffset = 0;\n  }\n  if (availOutAfter === 0) {\n    // Not done: another pass.\n    stream._hInOff += inDelta;\n    stream._hAvailInBefore = availInAfter;\n    if (!streamBufferIsFull) {\n      stream._hAvailOutBefore = stream._chunkSize - stream._outOffset;\n      __tsrNodeHandleWrite(stream);\n    } else {\n      // The next pass waits for the readable side to be read (`self._read`).\n      stream._readHook = true;\n    }\n    return;\n  }\n  if (availInAfter > 0) {\n    // Input left with room for output: the stream ended early.\n    if (stream._rejectGarbage) {\n      const err = __tsrError_ERR_TRAILING_JUNK_AFTER_STREAM_END();\n      __tsrNodeWritableDestroy(stream, err);\n      const failed = stream._hCb;\n      stream._hCb = 0;\n      __tsrNodeChunkFailed(stream, failed, err);\n      return;\n    }\n    __tsrNodePush(stream, null);\n  }\n  const cb = stream._hCb;\n  stream._hCb = 0;\n  __tsrNodeChunkDone(stream, cb);\n}\n\nfunction __tsrNodeZlibClose(stream: __TsrNodeZlib): void {\n  if (!stream._handleOpen) return;\n  stream._handleOpen = false;\n  if (stream._writeInProgress) stream._pendingClose = true;\n  else __tsrNodeHandleClose(stream);\n}\n\nfunction __tsrNodeHandleClose(stream: __TsrNodeZlib): void {\n  stream._pendingClose = false;\n  const family = stream._family;\n  if (family === 0) __tsrZlibHandleClose(stream._handle); // family zlib\n  if (family === 1) __tsrBrotliHandleClose(stream._handle); // family brotli\n  if (family === 2) __tsrZstdHandleClose(stream._handle); // family zstd\n}\n\n// The handle's operations, by family. src/node-streams.mjs drops the lines (marked `// family`)\n// of the families the program does not use, whose host code would otherwise be built in.\nfunction __tsrNodeHandlePass(stream: __TsrNodeZlib, flush: number, input: Uint8Array, availOut: number): number {\n  const family = stream._family;\n  if (family === 0) return __tsrZlibHandleWrite(stream._handle, flush, input, availOut); // family zlib\n  if (family === 1) return __tsrBrotliHandleWrite(stream._handle, flush, input, availOut); // family brotli\n  if (family === 2) return __tsrZstdHandleWrite(stream._handle, flush, input, availOut); // family zstd\n  return -1;\n}\n\nfunction __tsrNodeHandleOutput(stream: __TsrNodeZlib): Uint8Array {\n  const family = stream._family;\n  if (family === 0) return __tsrZlibHandleOutput(stream._handle); // family zlib\n  if (family === 1) return __tsrBrotliHandleOutput(stream._handle); // family brotli\n  if (family === 2) return __tsrZstdHandleOutput(stream._handle); // family zstd\n  return new Uint8Array(0);\n}\n\nfunction __tsrNodeHandleError(stream: __TsrNodeZlib): Error {\n  const family = stream._family;\n  if (family === 0) return __tsrZlibHandleError(stream._handle); // family zlib\n  if (family === 1) return __tsrBrotliHandleError(stream._handle); // family brotli\n  if (family === 2) return __tsrZstdHandleError(stream._handle); // family zstd\n  return new Error('no handle');\n}\n\n// ---- the runtime's own 'error' listeners ----\n\n// An 'error' listener of the runtime (pipe's, end-of-stream's or pipeline's) as an object, run by\n// `__tsrNodeRunHook`, so the error goes on as the Error it is.\nconst __TSR_HOOK_PIPE = 1;\nconst __TSR_HOOK_EOS = 2;\nconst __TSR_HOOK_PIPELINE_STREAM = 3;\nconst __TSR_HOOK_PIPELINE_FINISH = 4;\n\nclass __TsrNodeHook {\n  kind: number;\n  pipe: __TsrNodePipe | null = null;\n  eos: __TsrNodeEos | null = null;\n  pipeline: __TsrNodePipeline | null = null;\n  constructor(kind: number) {\n    this.kind = kind;\n  }\n}\n\nfunction __tsrNodeAddErrorHook(stream: __TsrNodeZlib, hook: __TsrNodeHook, once: boolean, prepend: boolean): number {\n  const id = stream._onError.add((error: Error): void => {}, once, prepend);\n  stream._onError.hook(id, hook);\n  return id;\n}\n\nfunction __tsrNodeRunHook(hook: __TsrNodeHook, error: Error): void {\n  if (hook.kind === __TSR_HOOK_PIPE) {\n    const pipe = hook.pipe;\n    if (pipe !== null) __tsrNodePipeOnError(pipe, error);\n  } else if (hook.kind === __TSR_HOOK_EOS) {\n    const eos = hook.eos;\n    if (eos !== null) __tsrNodeEosCall(eos, error);\n  } else if (hook.kind === __TSR_HOOK_PIPELINE_STREAM) {\n    // pipeline's `onError`.\n    const pipeline = hook.pipeline;\n    if (pipeline !== null && error.name !== 'AbortError' && __tsrNodeErrorCode(error) !== 'ERR_STREAM_PREMATURE_CLOSE') {\n      __tsrNodePipelineFinishImpl(pipeline, error, false);\n    }\n  } else {\n    const pipeline = hook.pipeline;\n    if (pipeline !== null) __tsrNodePipelineFinish(pipeline, error);\n  }\n}\n\n// ---- end-of-stream.js ----\n\n// What `eos(stream, options, callback)` calls back: the program's callback (`close`), pipeline's\n// destroyer, pipeline's `finish`, or pipeline's pipe's handling of the source's end.\nconst __TSR_EOS_USER = 0;\nconst __TSR_EOS_DESTROYER = 1;\nconst __TSR_EOS_FINISH = 2;\nconst __TSR_EOS_PIPE_SOURCE = 3;\n\nclass __TsrNodeEos {\n  stream: __TsrNodeZlib;\n  readable: boolean;\n  writable: boolean;\n  kind: number;\n  // (Called as Node.js calls it: with no argument when the stream finished.)\n  user: ((error: Error | undefined) => void) | null = null;\n  destroyer: __TsrNodeDestroyer | null = null;\n  pipeline: __TsrNodePipeline | null = null;\n  willEmitClose: boolean = false;\n  writableFinished: boolean = false;\n  readableFinished: boolean = false;\n  called: boolean = false;\n  done: boolean = false;\n  endId: number = -1;\n  finishId: number = -1;\n  errorId: number = -1;\n  closeId: number = -1;\n\n  constructor(stream: __TsrNodeZlib, readable: boolean, writable: boolean, kind: number) {\n    this.stream = stream;\n    this.readable = readable;\n    this.writable = writable;\n    this.kind = kind;\n  }\n\n  // The cleanup function eos returns.\n  run(): void {\n    this.done = true;\n    const stream = this.stream;\n    stream._onFinish.remove(this.finishId);\n    stream._onEnd.remove(this.endId);\n    stream._onError.remove(this.errorId);\n    stream._onClose.remove(this.closeId);\n  }\n\n  onfinish(): void {\n    this.writableFinished = true;\n    if (this.stream.destroyed) this.willEmitClose = false;\n    if (this.willEmitClose && (!this.stream.readable || this.readable)) return;\n    if (!this.readable || this.readableFinished) __tsrNodeEosCall(this, null);\n  }\n\n  onend(): void {\n    this.readableFinished = true;\n    if (this.stream.destroyed) this.willEmitClose = false;\n    if (this.willEmitClose && (!this.stream.writable || this.writable)) return;\n    if (!this.writable || this.writableFinished) __tsrNodeEosCall(this, null);\n  }\n\n  onclose(): void {\n    const stream = this.stream;\n    const errored = stream._wErrored !== null ? stream._wErrored : stream._rErrored;\n    if (errored !== null) {\n      __tsrNodeEosCall(this, errored);\n      return;\n    }\n    if (this.readable && !this.readableFinished && !__tsrNodeReadableFinished(stream)) {\n      __tsrNodeEosCall(this, __tsrError_ERR_STREAM_PREMATURE_CLOSE());\n      return;\n    }\n    if (this.writable && !this.writableFinished && !__tsrNodeWritableFinished(stream)) {\n      __tsrNodeEosCall(this, __tsrError_ERR_STREAM_PREMATURE_CLOSE());\n      return;\n    }\n    __tsrNodeEosCall(this, null);\n  }\n\n  onclosed(): void {\n    const stream = this.stream;\n    __tsrNodeEosCall(this, stream._wErrored !== null ? stream._wErrored : stream._rErrored);\n  }\n}\n\nfunction __tsrNodeReadableFinished(stream: __TsrNodeZlib): boolean {\n  if ((stream._r & __TSR_ERRORED) !== 0) return false;\n  return (stream._r & __TSR_R_END_EMITTED) !== 0 || ((stream._r & __TSR_R_ENDED) !== 0 && stream._rLength === 0);\n}\n\nfunction __tsrNodeWritableFinished(stream: __TsrNodeZlib): boolean {\n  if ((stream._w & __TSR_W_FINISHED) !== 0) return true;\n  if ((stream._w & __TSR_ERRORED) !== 0) return false;\n  return (stream._w & __TSR_W_ENDED) !== 0 && stream._wLength === 0;\n}\n\n// The callback (once; not after the cleanup).\nfunction __tsrNodeEosCall(eos: __TsrNodeEos, error: Error | null): void {\n  if (eos.called || eos.done) return;\n  eos.called = true;\n  if (eos.kind === __TSR_EOS_USER) {\n    const callback = eos.user;\n    if (callback !== null) {\n      if (error === null) callback(undefined);\n      else callback(error);\n    }\n  } else if (eos.kind === __TSR_EOS_DESTROYER) {\n    const destroyer = eos.destroyer;\n    if (destroyer !== null) destroyer.finished = error === null;\n  } else if (eos.kind === __TSR_EOS_FINISH) {\n    const pipeline = eos.pipeline;\n    if (pipeline !== null) __tsrNodePipelineFinish(pipeline, error);\n  } else {\n    const pipeline = eos.pipeline;\n    if (pipeline !== null) __tsrNodePipelineSourceDone(pipeline, eos.stream, error);\n  }\n}\n\n// `eos(stream, { readable, writable }, callback)` of a zlib stream (readable and writable, so\n// it emits 'close' once both sides allow it).\nfunction __tsrNodeEos(eos: __TsrNodeEos): __TsrNodeEos {\n  const stream = eos.stream;\n  const readable = eos.readable;\n  const writable = eos.writable;\n  eos.willEmitClose = (stream._w & __TSR_AUTO_DESTROY) !== 0 && (stream._w & __TSR_EMIT_CLOSE) !== 0\n    && (stream._w & __TSR_CLOSED) === 0 && readable && writable;\n  eos.writableFinished = __tsrNodeWritableFinished(stream);\n  eos.readableFinished = __tsrNodeReadableFinished(stream);\n  eos.endId = stream._onEnd.add(() => eos.onend(), false, false);\n  eos.finishId = stream._onFinish.add(() => eos.onfinish(), false, false);\n  const hook = new __TsrNodeHook(__TSR_HOOK_EOS);\n  hook.eos = eos;\n  eos.errorId = __tsrNodeAddErrorHook(stream, hook, false, false);\n  eos.closeId = stream._onClose.add(() => eos.onclose(), false, false);\n  const willEmitClose = eos.willEmitClose;\n  if ((stream._r & __TSR_CLOSED) !== 0) {\n    process.nextTick(() => eos.onclose());\n  } else if ((stream._w & __TSR_ERROR_EMITTED) !== 0 || (stream._r & __TSR_ERROR_EMITTED) !== 0) {\n    if (!willEmitClose) process.nextTick(() => eos.onclosed());\n  } else if (!readable && (!willEmitClose || stream.readable && !__tsrNodeReadableFinished(stream))\n      && (eos.writableFinished || !stream.writable) && stream._wPendingcb === 0) {\n    process.nextTick(() => eos.onclosed());\n  } else if (!writable && (!willEmitClose || stream.writable && (stream._w & __TSR_W_ENDING) === 0)\n      && (eos.readableFinished || !stream.readable)) {\n    process.nextTick(() => eos.onclosed());\n  }\n  return eos;\n}\n\n// ---- pipeline.js ----\n\n// pipeline's `destroyer(stream, reading, writing)`.\nclass __TsrNodeDestroyer {\n  stream: __TsrNodeZlib;\n  finished: boolean = false;\n  constructor(stream: __TsrNodeZlib) {\n    this.stream = stream;\n  }\n\n  onclose(): void {\n    this.finished = true;\n  }\n}\n\nfunction __tsrNodeDestroyerDestroy(destroyer: __TsrNodeDestroyer, err: Error | null): void {\n  if (destroyer.finished) return;\n  destroyer.finished = true;\n  // destroyImpl.destroyer: a destroyed stream is left alone.\n  const stream = destroyer.stream;\n  if (stream.destroyed) return;\n  __tsrNodeWritableDestroy(stream, err !== null ? err : __tsrError_ERR_STREAM_DESTROYED('pipe'));\n}\n\nclass __TsrNodePipeline {\n  callback: (error: Error | undefined) => void;\n  callbackCalled: boolean = false;\n  error: Error | null = null;\n  destroys: __TsrNodeDestroyer[] = [];\n  // The cleanups run when the pipeline finishes without an error: end-of-stream cleanups and\n  // 'error' listeners to remove.\n  cleanups: __TsrNodeEos[] = [];\n  errorStreams: __TsrNodeZlib[] = [];\n  errorIds: number[] = [];\n  finishCount: number = 0;\n  constructor(callback: (error: Error | undefined) => void) {\n    this.callback = callback;\n  }\n\n  callBack(): void {\n    __tsrNodePipelineCallBack(this);\n  }\n\n  finishOk(): void {\n    __tsrNodePipelineFinish(this, null);\n  }\n}\n\nfunction __tsrNodePipelineFinish(pipeline: __TsrNodePipeline, err: Error | null): void {\n  pipeline.finishCount--;\n  __tsrNodePipelineFinishImpl(pipeline, err, pipeline.finishCount === 0);\n}\n\nfunction __tsrNodePipelineFinishImpl(pipeline: __TsrNodePipeline, err: Error | null, final: boolean): void {\n  const current = pipeline.error;\n  if (err !== null && (current === null || __tsrNodeErrorCode(current) === 'ERR_STREAM_PREMATURE_CLOSE')) pipeline.error = err;\n  if (pipeline.error === null && !final) return;\n  const destroys = pipeline.destroys.slice();\n  pipeline.destroys = [];\n  for (const destroyer of destroys) __tsrNodeDestroyerDestroy(destroyer, pipeline.error);\n  if (final) {\n    if (pipeline.error === null) {\n      for (const cleanup of pipeline.cleanups) cleanup.run();\n      for (let i = 0; i < pipeline.errorStreams.length; i++) pipeline.errorStreams[i]!._onError.remove(pipeline.errorIds[i]!);\n    }\n    process.nextTick(() => pipeline.callBack());\n  }\n}\n\nfunction __tsrNodePipelineCallBack(pipeline: __TsrNodePipeline): void {\n  if (pipeline.callbackCalled) return;\n  pipeline.callbackCalled = true;\n  const callback = pipeline.callback;\n  // `process.nextTick(callback, error)`: `error` is undefined unless the pipeline failed.\n  const error = pipeline.error;\n  if (error === null) callback(undefined);\n  else callback(error);\n}\n\n// `pipeline(...streams, callback)` of zlib streams.\nfunction __tsrNodePipeline(streams: __TsrNodeZlib[], callback: (error: Error | undefined) => void): __TsrNodeZlib {\n  const pipeline = new __TsrNodePipeline(callback);\n  let ret: __TsrNodeZlib = streams[0]!;\n  for (let i = 0; i < streams.length; i++) {\n    const stream = streams[i]!;\n    const reading = i < streams.length - 1;\n    const writing = i > 0;\n    const isLastStream = i === streams.length - 1;\n    if (i + 1 < streams.length) {\n      const next = streams[i + 1]!;\n      if (next.closed || next.destroyed) throw __tsrError_ERR_STREAM_UNABLE_TO_PIPE();\n    }\n    // destroyer(stream, reading, writing)\n    const destroyer = new __TsrNodeDestroyer(stream);\n    stream._onClose.add(() => destroyer.onclose(), false, false);\n    const eos = new __TsrNodeEos(stream, reading, writing, __TSR_EOS_DESTROYER);\n    eos.destroyer = destroyer;\n    __tsrNodeEos(eos);\n    pipeline.destroys.push(destroyer);\n    if (stream.readable && isLastStream) pipeline.cleanups.push(eos);\n    const hook = new __TsrNodeHook(__TSR_HOOK_PIPELINE_STREAM);\n    hook.pipeline = pipeline;\n    const errorId = __tsrNodeAddErrorHook(stream, hook, false, false);\n    if (stream.readable && isLastStream) {\n      pipeline.errorStreams.push(stream);\n      pipeline.errorIds.push(errorId);\n    }\n    if (i > 0) {\n      pipeline.finishCount += 2;\n      const cleanup = __tsrNodePipelinePipe(pipeline, ret, stream);\n      if (stream.readable && isLastStream) pipeline.cleanups.push(cleanup);\n    }\n    ret = stream;\n  }\n  return ret;\n}\n\n// pipeline's `pipe(src, dst, finish, finishOnlyHandleError, { end: true })`.\nclass __TsrNodePipelineEnd {\n  pipeline: __TsrNodePipeline;\n  dst: __TsrNodeZlib;\n  ended: boolean = false;\n\n  constructor(pipeline: __TsrNodePipeline, dst: __TsrNodeZlib) {\n    this.pipeline = pipeline;\n    this.dst = dst;\n  }\n\n  onclose(): void {\n    if (!this.ended) __tsrNodePipelineFinishImpl(this.pipeline, __tsrError_ERR_STREAM_PREMATURE_CLOSE(), false);\n  }\n\n  endFn(): void {\n    this.ended = true;\n    __tsrNodeEnd(this.dst, null, null);\n  }\n}\n\nfunction __tsrNodePipelinePipe(pipeline: __TsrNodePipeline, src: __TsrNodeZlib, dst: __TsrNodeZlib): __TsrNodeEos {\n  const state = new __TsrNodePipelineEnd(pipeline, dst);\n  dst._onClose.add(() => state.onclose(), false, false);\n  __tsrNodePipe(src, dst, false);\n  if (__tsrNodeReadableFinished(src)) process.nextTick(() => state.endFn());\n  else src._onEnd.add(() => state.endFn(), true, false);\n  const source = new __TsrNodeEos(src, true, false, __TSR_EOS_PIPE_SOURCE);\n  source.pipeline = pipeline;\n  __tsrNodeEos(source);\n  const destination = new __TsrNodeEos(dst, false, true, __TSR_EOS_FINISH);\n  destination.pipeline = pipeline;\n  return __tsrNodeEos(destination);\n}\n\n// The end of the source of pipeline's pipe: a premature close of a source that has ended waits\n// for its 'end' (or 'error').\nfunction __tsrNodePipelineSourceDone(pipeline: __TsrNodePipeline, src: __TsrNodeZlib, err: Error | null): void {\n  if (err !== null && __tsrNodeErrorCode(err) === 'ERR_STREAM_PREMATURE_CLOSE'\n      && (src._r & __TSR_R_ENDED) !== 0 && (src._r & __TSR_ERRORED) === 0 && (src._r & __TSR_ERROR_EMITTED) === 0) {\n    src._onEnd.add(() => pipeline.finishOk(), true, false);\n    const hook = new __TsrNodeHook(__TSR_HOOK_PIPELINE_FINISH);\n    hook.pipeline = pipeline;\n    __tsrNodeAddErrorHook(src, hook, true, false);\n  } else {\n    __tsrNodePipelineFinish(pipeline, err);\n  }\n}\n\n// `finished(stream, callback)` of node:stream (end-of-stream's `eos` with no options): the\n// cleanup function it returns removes its listeners, after which the callback is not called.\nfunction __tsrNodeFinished(stream: __TsrNodeZlib, callback: (error: Error | undefined) => void): () => void {\n  const eos = new __TsrNodeEos(stream, true, true, __TSR_EOS_USER);\n  eos.user = callback;\n  __tsrNodeEos(eos);\n  return (): void => eos.run();\n}\n\n// @web-adapters: the rest is added only to a program that names CompressionStream or\n// DecompressionStream.\n// ---- for Node.js's webstreams adapters (CompressionStream, DecompressionStream) ----\n\n// `isFinished(stream)` of lib/internal/streams/utils.js.\nfunction __tsrNodeIsFinished(stream: __TsrNodeZlib): boolean {\n  if (stream.destroyed) return true;\n  // isReadable: readable and not finished (an errored stream has not finished reading).\n  const readFinished = (stream._r & __TSR_ERRORED) === 0 && (stream._r & __TSR_R_END_EMITTED) !== 0;\n  if (stream.readable && !readFinished) return false;\n  // isWritable: writable and not ended.\n  const writeEnded = __tsrNodeIsWritableEnded(stream);\n  if (stream.writable && !writeEnded) return false;\n  return true;\n}\n\n// `isWritableEnded(stream)` of lib/internal/streams/utils.js.\nfunction __tsrNodeIsWritableEnded(stream: __TsrNodeZlib): boolean {\n  if (stream.writableEnded) return true;\n  if ((stream._w & __TSR_ERRORED) !== 0) return false;\n  return (stream._w & __TSR_W_ENDED) !== 0;\n}\n\n// `destroyer(stream, err)` of lib/internal/streams/destroy.js (node:stream's `destroy`), with the\n// reason a web stream was cancelled or aborted with: a falsy reason destroys an unfinished stream\n// with an AbortError.\nfunction __tsrNodeDestroyStream(stream: __TsrNodeZlib, reason: unknown): void {\n  if (stream.destroyed) return;\n  let err: Error | null = null;\n  if (__tsrZlibReasonTruthy(reason)) err = __tsrZlibReasonError(reason);\n  else if (!__tsrNodeIsFinished(stream)) err = __tsrZlibAbortError();\n  __tsrNodeWritableDestroy(stream, err);\n}\n\n// `lazyZlib().createDeflate()` and the others, as `CompressionStream` (`compress`) and\n// `DecompressionStream` make them for a format: 0 'deflate', 1 'deflate-raw', 2 'gzip',\n// 3 'brotli'. DecompressionStream's zlib inflaters reject garbage after the end.\nfunction __tsrNodeZlibForFormat(compress: boolean, format: number): __TsrNodeZlib {\n  if (compress) {\n    if (format === 0) return new __TsrNodeZlib(1, __tsrZlibStreamOpen(1, undefined, 'createDeflate')); // family zlib\n    if (format === 1) return new __TsrNodeZlib(5, __tsrZlibStreamOpen(5, undefined, 'createDeflateRaw')); // family zlib\n    if (format === 2) return new __TsrNodeZlib(3, __tsrZlibStreamOpen(3, undefined, 'createGzip')); // family zlib\n    if (format === 3) return new __TsrNodeZlib(9, __tsrZlibStreamOpen(9, undefined, 'createBrotliCompress')); // family brotli\n  } else {\n    if (format === 0) return __tsrNodeRejectingGarbage(new __TsrNodeZlib(2, __tsrZlibStreamOpen(2, undefined, 'createInflate'))); // family zlib\n    if (format === 1) return new __TsrNodeZlib(6, __tsrZlibStreamOpen(6, undefined, 'createInflateRaw')); // family zlib\n    if (format === 2) return __tsrNodeRejectingGarbage(new __TsrNodeZlib(4, __tsrZlibStreamOpen(4, undefined, 'createGunzip'))); // family zlib\n    if (format === 3) return new __TsrNodeZlib(8, __tsrZlibStreamOpen(8, undefined, 'createBrotliDecompress')); // family brotli\n  }\n  throw new Error('ts-to-rust: this compression format is not compiled');\n}\n\nfunction __tsrNodeRejectingGarbage(stream: __TsrNodeZlib): __TsrNodeZlib {\n  stream._rejectGarbage = true;\n  return stream;\n}\n".replace(/^(?:\/\/[^\n]*\n)+/u, "");
+var RUNTIME = "// node:zlib's stream classes (`createGzip()`, `createInflate()`, ...), `pipe` and node:stream's\n// `pipeline`, compiled with the program that uses them (src/node-streams.mjs adds this file).\n//\n// A port of Node.js 24's stream machinery for these streams: `lib/internal/streams/readable.js`,\n// `writable.js`, `transform.js`, `duplex.js`, `destroy.js`, `end-of-stream.js` and\n// `pipeline.js`, with `lib/zlib.js`'s `ZlibBase` on top, function for function and in the same\n// order, so events, callbacks and ticks come in Node.js's order. Only what a zlib stream uses is\n// here: byte mode, no encodings, no `readable` event, no `read(n)`, no cork. Each zlib stream is\n// a Transform whose `_transform` writes to the zlib handle (native/src/host/zlib.rs), which works\n// in passes as Node.js's does on its thread pool: each pass runs in a later turn of the event\n// loop (an immediate) and its callback, `processCallback`, pushes the bytes it produced.\n// Listeners are kept per event, in the order they were added, as EventEmitter keeps them.\n\n// The handle for Node.js's mode (1 DEFLATE to 9 BROTLI_ENCODE, 10 ZSTD_COMPRESS and 11\n// ZSTD_DECOMPRESS), the options packed at compile time.\ndeclare function __tsrZlibStreamOpen(mode: number, options: object | undefined, name: string): number;\ndeclare function __tsrZlibHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;\ndeclare function __tsrZlibHandleOutput(handle: number): Uint8Array;\ndeclare function __tsrZlibHandleError(handle: number): Error;\ndeclare function __tsrZlibHandleTurn(callback: () => void): void;\ndeclare function __tsrZlibHandleClose(handle: number): void;\ndeclare function __tsrBrotliHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;\ndeclare function __tsrBrotliHandleOutput(handle: number): Uint8Array;\ndeclare function __tsrBrotliHandleError(handle: number): Error;\ndeclare function __tsrBrotliHandleClose(handle: number): void;\ndeclare function __tsrZstdHandleWrite(handle: number, flush: number, input: Uint8Array, availOut: number): number;\ndeclare function __tsrZstdHandleOutput(handle: number): Uint8Array;\ndeclare function __tsrZstdHandleError(handle: number): Error;\ndeclare function __tsrZstdHandleClose(handle: number): void;\n// Node.js's AbortError, and `handleKnownInternalErrors` of its webstreams adapters.\ndeclare function __tsrZlibAbortError(): Error;\ndeclare function __tsrZlibWebAdapted(error: Error): Error;\n// Whether a cancel or abort reason (any value) is truthy, and the reason as the error the stream\n// is destroyed with.\ndeclare function __tsrZlibReasonTruthy(reason: unknown): boolean;\ndeclare function __tsrZlibReasonError(reason: unknown): Error;\n\n// Node.js's internal errors (the compiler gives each the code its function is named for).\nfunction __tsrError_ERR_STREAM_WRITE_AFTER_END(): Error {\n  return new Error('write after end');\n}\nfunction __tsrError_ERR_STREAM_DESTROYED(name: string): Error {\n  return new Error(`Cannot call ${name} after a stream was destroyed`);\n}\nfunction __tsrError_ERR_STREAM_PUSH_AFTER_EOF(): Error {\n  return new Error('stream.push() after EOF');\n}\nfunction __tsrError_ERR_MULTIPLE_CALLBACK(): Error {\n  return new Error('Callback called multiple times');\n}\nfunction __tsrError_ERR_STREAM_ALREADY_FINISHED(name: string): Error {\n  return new Error(`Cannot call ${name} after a stream was finished`);\n}\nfunction __tsrError_ERR_STREAM_PREMATURE_CLOSE(): Error {\n  return new Error('Premature close');\n}\nfunction __tsrError_ERR_STREAM_UNABLE_TO_PIPE(): Error {\n  return new Error('Cannot pipe to a closed or destroyed stream');\n}\nfunction __tsrError_ERR_TRAILING_JUNK_AFTER_STREAM_END(): Error {\n  return new TypeError('Trailing junk found after the end of the compressed stream');\n}\n\nfunction __tsrNodeErrorCode(error: Error): string {\n  const code = (error as { code?: unknown }).code;\n  return typeof code === 'string' ? code : '';\n}\n\n// The state bits (lib/internal/streams/utils.js, readable.js, writable.js).\nconst __TSR_OBJECT_MODE = 1; // 1 << 0\nconst __TSR_ERROR_EMITTED = 2; // 1 << 1\nconst __TSR_AUTO_DESTROY = 4; // 1 << 2\nconst __TSR_EMIT_CLOSE = 8; // 1 << 3\nconst __TSR_DESTROYED = 16; // 1 << 4\nconst __TSR_CLOSED = 32; // 1 << 5\nconst __TSR_CLOSE_EMITTED = 64; // 1 << 6\nconst __TSR_ERRORED = 128; // 1 << 7\nconst __TSR_CONSTRUCTED = 256; // 1 << 8\n\nconst __TSR_R_ENDED = 512; // 1 << 9\nconst __TSR_R_END_EMITTED = 1024; // 1 << 10\nconst __TSR_R_READING = 2048; // 1 << 11\nconst __TSR_R_SYNC = 4096; // 1 << 12\nconst __TSR_R_NEED_READABLE = 8192; // 1 << 13\nconst __TSR_R_EMITTED_READABLE = 16384; // 1 << 14\nconst __TSR_R_READABLE_LISTENING = 32768; // 1 << 15\nconst __TSR_R_RESUME_SCHEDULED = 65536; // 1 << 16\nconst __TSR_R_MULTI_AWAIT_DRAIN = 131072; // 1 << 17\nconst __TSR_R_READING_MORE = 262144; // 1 << 18\nconst __TSR_R_DATA_EMITTED = 524288; // 1 << 19\nconst __TSR_R_DEFAULT_UTF8 = 1048576; // 1 << 20\nconst __TSR_R_HAS_FLOWING = 8388608; // 1 << 23\nconst __TSR_R_FLOWING = 16777216; // 1 << 24\nconst __TSR_R_HAS_PAUSED = 33554432; // 1 << 25\nconst __TSR_R_PAUSED = 67108864; // 1 << 26\nconst __TSR_R_DATA_LISTENING = 134217728; // 1 << 27\n\nconst __TSR_W_SYNC = 512; // 1 << 9\nconst __TSR_W_FINAL_CALLED = 1024; // 1 << 10\nconst __TSR_W_NEED_DRAIN = 2048; // 1 << 11\nconst __TSR_W_ENDING = 4096; // 1 << 12\nconst __TSR_W_FINISHED = 8192; // 1 << 13\nconst __TSR_W_DECODE_STRINGS = 16384; // 1 << 14\nconst __TSR_W_WRITING = 32768; // 1 << 15\nconst __TSR_W_BUFFER_PROCESSING = 65536; // 1 << 16\nconst __TSR_W_PREFINISHED = 131072; // 1 << 17\nconst __TSR_W_ALL_BUFFERS = 262144; // 1 << 18\nconst __TSR_W_ALL_NOOP = 524288; // 1 << 19\nconst __TSR_W_ON_FINISHED = 1048576; // 1 << 20\nconst __TSR_W_DEFAULT_UTF8 = 16777216; // 1 << 24\nconst __TSR_W_EXPECT_WRITE_CB = 67108864; // 1 << 26\nconst __TSR_W_AFTER_WRITE_TICK_INFO = 134217728; // 1 << 27\nconst __TSR_W_AFTER_WRITE_PENDING = 268435456; // 1 << 28\nconst __TSR_W_BUFFERED = 536870912; // 1 << 29\nconst __TSR_W_ENDED = 1073741824; // 1 << 30\n\n// A listener: its function, whether `once` added it, and a number that identifies it for\n// `removeListener` (EventEmitter compares functions; the runtime's own listeners are removed by\n// this number).\nclass __TsrNodeListener<F> {\n  fn: F;\n  once: boolean;\n  id: number;\n  // The runtime's own 'error' listener, if this is one.\n  hook: __TsrNodeHook | null = null;\n  constructor(fn: F, once: boolean, id: number) {\n    this.fn = fn;\n    this.once = once;\n    this.id = id;\n  }\n}\n\nlet __tsrNodeListenerIds = 0;\n\n// One event's listeners, in the order they were added (`prepend`: `prependListener`).\nclass __TsrNodeListeners<F> {\n  list: __TsrNodeListener<F>[] = [];\n\n  add(fn: F, once: boolean, prepend: boolean): number {\n    const id = __tsrNodeListenerIds++;\n    const entry = new __TsrNodeListener<F>(fn, once, id);\n    if (prepend) {\n      const list: __TsrNodeListener<F>[] = [entry];\n      for (const other of this.list) list.push(other);\n      this.list = list;\n    } else {\n      this.list.push(entry);\n    }\n    return id;\n  }\n\n  hook(id: number, hook: __TsrNodeHook): void {\n    for (const entry of this.list) {\n      if (entry.id === id) entry.hook = hook;\n    }\n  }\n\n  remove(id: number): void {\n    this.list = this.list.filter((entry: __TsrNodeListener<F>) => entry.id !== id);\n  }\n\n  get count(): number {\n    return this.list.length;\n  }\n}\n\n// A write's or end's callback (an object, so the runtime can keep it and hand it on).\nclass __TsrNodeCallback {\n  fn: ((error: Error | null) => void) | null = null;\n\n  call(error: Error | null): void {\n    const fn = this.fn;\n    if (fn !== null) fn(error);\n  }\n}\n\nclass __TsrNodeWriteRequest {\n  taken: boolean = false;\n  chunk: Uint8Array;\n  callback: __TsrNodeCallback | null;\n  constructor(chunk: Uint8Array, callback: __TsrNodeCallback | null) {\n    this.chunk = chunk;\n    this.callback = callback;\n  }\n}\n\nclass __TsrNodeAfterWriteTickInfo {\n  count: number;\n  cb: __TsrNodeCallback | null;\n  constructor(count: number, cb: __TsrNodeCallback | null) {\n    this.count = count;\n    this.cb = cb;\n  }\n}\n\nclass __TsrNodeZlib {\n  // ---- Readable state ----\n  _r: number = __TSR_EMIT_CLOSE | __TSR_AUTO_DESTROY | __TSR_CONSTRUCTED | __TSR_R_SYNC | __TSR_R_DEFAULT_UTF8;\n  _rHighWaterMark: number = 16384;\n  _rBuffer: Uint8Array[] = [];\n  _rBufferIndex: number = 0;\n  _rLength: number = 0;\n  _rPipes: __TsrNodeZlib[] = [];\n  // `awaitDrainWriters`: null, one writer, or (kMultiAwaitDrain) a set of them.\n  _rAwaitDrain: __TsrNodeZlib[] = [];\n  _rAwaitDrainSet: boolean = false;\n  _rErrored: Error | null = null;\n\n  // ---- Writable state ----\n  _w: number = __TSR_W_SYNC | __TSR_CONSTRUCTED | __TSR_EMIT_CLOSE | __TSR_AUTO_DESTROY | __TSR_W_DECODE_STRINGS | __TSR_W_DEFAULT_UTF8;\n  _wHighWaterMark: number = 16384;\n  _wLength: number = 0;\n  _wWritelen: number = 0;\n  _wWritecb: __TsrNodeCallback | null = null;\n  _wBuffered: __TsrNodeWriteRequest[] = [];\n  _wBufferedIndex: number = 0;\n  _wPendingcb: number = 0;\n  _wErrored: Error | null = null;\n  _wOnFinished: __TsrNodeCallback[] = [];\n  _wAfterWriteTickInfo: __TsrNodeAfterWriteTickInfo | null = null;\n\n  allowHalfOpen: boolean = true;\n\n  // ---- Transform ----\n  // `kCallback`: the write callback waits for a read (it is `onwrite(null)`).\n  _kCallback: boolean = false;\n  // The readable side's length when `_write` started.\n  _writeLength: number = 0;\n  // ZlibBase's replaced `_read`: the next pass of a write waits for a read.\n  _readHook: boolean = false;\n\n  // ---- ZlibBase ----\n  _mode: number;\n  // The handle's family: 0 zlib, 1 Brotli, 2 Zstandard.\n  _family: number;\n  _handle: number;\n  _handleOpen: boolean = true;\n  _writeInProgress: boolean = false;\n  _pendingClose: boolean = false;\n  _outOffset: number = 0;\n  _chunkSize: number = 16384;\n  _defaultFlushFlag: number;\n  _finishFlushFlag: number;\n  _kError: Error | null = null;\n  // `rejectGarbageAfterEnd` (DecompressionStream's inflaters): input after the end of the data\n  // is an error.\n  _rejectGarbage: boolean = false;\n  bytesWritten: number = 0;\n  // The handle's write in progress (`handle.buffer`, `handle.cb`, ...).\n  _hBuffer: Uint8Array = new Uint8Array(0);\n  // The callback of the chunk in progress (`__TSR_DONE_*`, 0 none).\n  _hCb: number = 0;\n  _hAvailOutBefore: number = 0;\n  _hAvailInBefore: number = 0;\n  _hInOff: number = 0;\n  _hFlushFlag: number = 0;\n  _hLater: boolean = false;\n\n  // ---- listeners ----\n  _onData: __TsrNodeListeners<(chunk: Buffer) => void> = new __TsrNodeListeners<(chunk: Buffer) => void>();\n  _onError: __TsrNodeListeners<(error: Error) => void> = new __TsrNodeListeners<(error: Error) => void>();\n  _onEnd: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onFinish: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onClose: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onDrain: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onPause: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onResume: __TsrNodeListeners<() => void> = new __TsrNodeListeners<() => void>();\n  _onUnpipe: __TsrNodeListeners<(source: __TsrNodeZlib) => void> = new __TsrNodeListeners<(source: __TsrNodeZlib) => void>();\n\n  // `new Gzip(options)` and the others: `mode` is Node.js's zlib mode (1 DEFLATE to 9\n  // BROTLI_ENCODE), `handle` its handle (`__tsrZlibStreamOpen`).\n  constructor(mode: number, handle: number) {\n    this._mode = mode;\n    this._family = mode >= 10 ? 2 : mode >= 8 ? 1 : 0;\n    this._handle = handle;\n    // Z_NO_FLUSH and Z_FINISH, BROTLI_OPERATION_PROCESS and BROTLI_OPERATION_FINISH, or\n    // ZSTD_e_continue and ZSTD_e_end.\n    this._defaultFlushFlag = 0;\n    this._finishFlushFlag = this._family === 0 ? 4 : 2;\n    // Transform: the readable side's sync guard is unset.\n    this._r &= ~__TSR_R_SYNC;\n  }\n\n  // ---- the public methods ----\n\n  write(chunk: Uint8Array, callback?: (error: Error | null) => void): boolean {\n    let cb: __TsrNodeCallback | null = null;\n    if (callback !== undefined) {\n      cb = new __TsrNodeCallback();\n      cb.fn = callback;\n    }\n    return __tsrNodeWrite(this, chunk, cb) === null && this._lastWriteResult;\n  }\n\n  // `write(buffer)` (the front end calls this for a Buffer).\n  _writeBuffer(chunk: Buffer, callback?: (error: Error | null) => void): boolean {\n    return this.write(new Uint8Array(chunk), callback);\n  }\n\n  // `write(text)` (the front end calls this for a string): its UTF-8 bytes.\n  _writeText(chunk: string, callback?: (error: Error | null) => void): boolean {\n    return this.write(new TextEncoder().encode(chunk), callback);\n  }\n  _lastWriteResult: boolean = false;\n\n  end(chunk?: Uint8Array, callback?: (error: Error | null) => void): __TsrNodeZlib {\n    let cb: __TsrNodeCallback | null = null;\n    if (callback !== undefined) {\n      cb = new __TsrNodeCallback();\n      cb.fn = callback;\n    }\n    return __tsrNodeEnd(this, chunk === undefined ? null : chunk, cb);\n  }\n\n  // `end(buffer)` (the front end calls this for a Buffer).\n  _endBuffer(chunk: Buffer, callback?: (error: Error | null) => void): __TsrNodeZlib {\n    return this.end(new Uint8Array(chunk), callback);\n  }\n\n  // `end(text)` (the front end calls this for a string).\n  _endText(chunk: string, callback?: (error: Error | null) => void): __TsrNodeZlib {\n    return this.end(new TextEncoder().encode(chunk), callback);\n  }\n\n  destroy(error?: Error): __TsrNodeZlib {\n    // No error destroys with null, as Node.js's `destroy()` does.\n    if (error === undefined) __tsrNodeWritableDestroy(this, null);\n    else __tsrNodeWritableDestroy(this, error);\n    return this;\n  }\n\n  pause(): __TsrNodeZlib {\n    __tsrNodePause(this);\n    return this;\n  }\n\n  resume(): __TsrNodeZlib {\n    __tsrNodeResume(this);\n    return this;\n  }\n\n  isPaused(): boolean {\n    const state = this._r;\n    return (state & __TSR_R_PAUSED) !== 0 || (state & (__TSR_R_HAS_FLOWING | __TSR_R_FLOWING)) === __TSR_R_HAS_FLOWING;\n  }\n\n  pipe(dest: __TsrNodeZlib): __TsrNodeZlib {\n    return __tsrNodePipe(this, dest, true);\n  }\n\n  unpipe(): __TsrNodeZlib {\n    return __tsrNodeUnpipe(this, null);\n  }\n\n  // ZlibBase's `close(callback)`: `finished(this, callback)`, then `destroy()`.\n  close(callback?: (error: Error | undefined) => void): void {\n    if (callback !== undefined) {\n      const eos = new __TsrNodeEos(this, true, true, __TSR_EOS_USER);\n      eos.user = callback;\n      __tsrNodeEos(eos);\n    }\n    __tsrNodeWritableDestroy(this, null);\n  }\n\n  get destroyed(): boolean {\n    return (this._r & __TSR_DESTROYED) !== 0 && (this._w & __TSR_DESTROYED) !== 0;\n  }\n\n  get closed(): boolean {\n    return (this._r & __TSR_CLOSED) !== 0;\n  }\n\n  get readable(): boolean {\n    const r = this._r;\n    return (r & (__TSR_DESTROYED | __TSR_ERROR_EMITTED | __TSR_R_END_EMITTED)) === 0;\n  }\n\n  get writable(): boolean {\n    const w = this._w;\n    return (w & (__TSR_DESTROYED | __TSR_ERRORED | __TSR_W_ENDING | __TSR_W_ENDED)) === 0;\n  }\n\n  get readableEnded(): boolean {\n    return (this._r & __TSR_R_END_EMITTED) !== 0;\n  }\n\n  get readableFlowing(): boolean | null {\n    const state = this._r;\n    if ((state & __TSR_R_HAS_FLOWING) === 0) return null;\n    return (state & __TSR_R_FLOWING) !== 0;\n  }\n\n  get readableLength(): number {\n    return this._rLength;\n  }\n\n  get writableEnded(): boolean {\n    return (this._w & __TSR_W_ENDING) !== 0;\n  }\n\n  get writableFinished(): boolean {\n    return (this._w & __TSR_W_FINISHED) !== 0;\n  }\n\n  get writableLength(): number {\n    return this._wLength;\n  }\n\n  get writableNeedDrain(): boolean {\n    return (this._w & (__TSR_DESTROYED | __TSR_W_ENDING | __TSR_W_NEED_DRAIN)) === __TSR_W_NEED_DRAIN;\n  }\n\n  // ---- events ----\n\n  _on_data(listener: (chunk: Buffer) => void, once: boolean): __TsrNodeZlib {\n    __tsrNodeAddData(this, listener, once);\n    return this;\n  }\n  _on_error(listener: (error: Error) => void, once: boolean): __TsrNodeZlib {\n    this._onError.add(listener, once, false);\n    return this;\n  }\n  _on_end(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onEnd.add(listener, once, false);\n    return this;\n  }\n  _on_finish(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onFinish.add(listener, once, false);\n    return this;\n  }\n  _on_close(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onClose.add(listener, once, false);\n    return this;\n  }\n  _on_drain(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onDrain.add(listener, once, false);\n    return this;\n  }\n  _on_pause(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onPause.add(listener, once, false);\n    return this;\n  }\n  _on_resume(listener: () => void, once: boolean): __TsrNodeZlib {\n    this._onResume.add(listener, once, false);\n    return this;\n  }\n}\n\n// A list without the stream at `index` (`Array.prototype.splice`).\nfunction __tsrNodeRemoveAt(list: __TsrNodeZlib[], index: number): __TsrNodeZlib[] {\n  const rest: __TsrNodeZlib[] = [];\n  for (let i = 0; i < list.length; i++) {\n    if (i !== index) rest.push(list[i]!);\n  }\n  return rest;\n}\n\n// The index of a stream in a list (`Array.prototype.indexOf`).\nfunction __tsrNodeIndexOf(list: __TsrNodeZlib[], stream: __TsrNodeZlib): number {\n  for (let i = 0; i < list.length; i++) {\n    if (list[i] === stream) return i;\n  }\n  return -1;\n}\n\n// EventEmitter's `emit`: the listeners as they are when it starts, a `once` listener removed\n// before it runs.\nfunction __tsrNodeEmitVoid(list: __TsrNodeListeners<() => void>): boolean {\n  if (list.count === 0) return false;\n  const listeners = list.list.slice();\n  for (const entry of listeners) {\n    if (entry.once) list.remove(entry.id);\n    const fn = entry.fn;\n    fn();\n  }\n  return true;\n}\n\nfunction __tsrNodeEmitData(stream: __TsrNodeZlib, chunk: Uint8Array): void {\n  const list = stream._onData;\n  if (list.count === 0) return;\n  const listeners = list.list.slice();\n  const buffer = Buffer.from(chunk);\n  for (const entry of listeners) {\n    if (entry.once) {\n      list.remove(entry.id);\n      if (list.count === 0) stream._r &= ~__TSR_R_DATA_LISTENING;\n    }\n    const fn = entry.fn;\n    fn(buffer);\n  }\n}\n\n// An 'error' event without a listener throws the error, as EventEmitter does.\nfunction __tsrNodeEmitError(stream: __TsrNodeZlib, error: Error): void {\n  const list = stream._onError;\n  if (list.count === 0) throw error;\n  const listeners = list.list.slice();\n  for (const entry of listeners) {\n    if (entry.once) list.remove(entry.id);\n    const hook = entry.hook;\n    if (hook !== null) {\n      __tsrNodeRunHook(hook, error);\n    } else {\n      const fn = entry.fn;\n      fn(error);\n    }\n  }\n}\n\nfunction __tsrNodeEmitUnpipe(dest: __TsrNodeZlib, source: __TsrNodeZlib): void {\n  const list = dest._onUnpipe;\n  if (list.count === 0) return;\n  const listeners = list.list.slice();\n  for (const entry of listeners) {\n    if (entry.once) list.remove(entry.id);\n    const fn = entry.fn;\n    fn(source);\n  }\n}\n\n// A step the runtime runs in a later tick (`process.nextTick`) or turn (`setImmediate`), with\n// what it needs.\nconst __TSR_TICK_EMIT_READABLE = 1;\nconst __TSR_TICK_MAYBE_READ_MORE = 2;\nconst __TSR_TICK_RESUME = 3;\nconst __TSR_TICK_END_READABLE = 4;\nconst __TSR_TICK_ONWRITE_ERROR = 5;\nconst __TSR_TICK_AFTER_WRITE = 6;\nconst __TSR_TICK_AFTER_WRITE_INFO = 7;\nconst __TSR_TICK_FINISH = 8;\nconst __TSR_TICK_FINISH_MAYBE = 9;\nconst __TSR_TICK_ERROR_BUFFER = 10;\nconst __TSR_TICK_EMIT_ERROR_CLOSE = 11;\nconst __TSR_TICK_EMIT_CLOSE = 12;\nconst __TSR_TICK_ONWRITE = 13;\nconst __TSR_TICK_CHUNK_DONE = 14;\nconst __TSR_TICK_PASS = 15;\n\nclass __TsrNodeTick {\n  stream: __TsrNodeZlib;\n  kind: number;\n  error: Error | null = null;\n  cb: __TsrNodeCallback | null = null;\n  count: number = 0;\n  info: __TsrNodeAfterWriteTickInfo | null = null;\n  input: Uint8Array = new Uint8Array(0);\n  flush: number = 0;\n  availOut: number = 0;\n\n  constructor(stream: __TsrNodeZlib, kind: number) {\n    this.stream = stream;\n    this.kind = kind;\n  }\n\n  run(): void {\n    __tsrNodeRunTick(this);\n  }\n}\n\nfunction __tsrNodeNextTick(stream: __TsrNodeZlib, kind: number): __TsrNodeTick {\n  const tick = new __TsrNodeTick(stream, kind);\n  process.nextTick(() => tick.run());\n  return tick;\n}\n\nfunction __tsrNodeRunTick(tick: __TsrNodeTick): void {\n  const stream = tick.stream;\n  const kind = tick.kind;\n  if (kind === __TSR_TICK_EMIT_READABLE) __tsrNodeEmitReadableNow(stream);\n  else if (kind === __TSR_TICK_MAYBE_READ_MORE) __tsrNodeMaybeReadMoreNow(stream);\n  else if (kind === __TSR_TICK_RESUME) __tsrNodeResumeNow(stream);\n  else if (kind === __TSR_TICK_END_READABLE) __tsrNodeEndReadableNow(stream);\n  else if (kind === __TSR_TICK_ONWRITE_ERROR) {\n    const error = tick.error;\n    if (error !== null) __tsrNodeOnwriteError(stream, error, tick.cb);\n  } else if (kind === __TSR_TICK_AFTER_WRITE) __tsrNodeAfterWrite(stream, tick.count, tick.cb);\n  else if (kind === __TSR_TICK_AFTER_WRITE_INFO) {\n    // afterWriteTick\n    stream._w &= ~__TSR_W_AFTER_WRITE_TICK_INFO;\n    stream._wAfterWriteTickInfo = null;\n    const info = tick.info;\n    if (info !== null) __tsrNodeAfterWrite(stream, info.count, info.cb);\n  } else if (kind === __TSR_TICK_FINISH) __tsrNodeFinish(stream);\n  else if (kind === __TSR_TICK_FINISH_MAYBE) {\n    if (__tsrNodeNeedFinish(stream)) __tsrNodeFinish(stream);\n    else stream._wPendingcb--;\n  } else if (kind === __TSR_TICK_ERROR_BUFFER) __tsrNodeErrorBuffer(stream);\n  else if (kind === __TSR_TICK_EMIT_ERROR_CLOSE) {\n    const error = tick.error;\n    if (error !== null) __tsrNodeEmitErrorNT(stream, error);\n    __tsrNodeEmitCloseNT(stream);\n  } else if (kind === __TSR_TICK_EMIT_CLOSE) __tsrNodeEmitCloseNT(stream);\n  else if (kind === __TSR_TICK_ONWRITE) __tsrNodeOnwrite(stream, null);\n  else if (kind === __TSR_TICK_CHUNK_DONE) __tsrNodeChunkDone(stream, tick.count);\n  else if (kind === __TSR_TICK_PASS) __tsrNodePassDone(stream, tick.input, tick.flush, tick.availOut);\n}\n\n// ---- readable.js ----\n\n// `Readable.prototype.on('data', fn)`.\nfunction __tsrNodeAddData(stream: __TsrNodeZlib, listener: (chunk: Buffer) => void, once: boolean): number {\n  const id = stream._onData.add(listener, once, false);\n  stream._r |= __TSR_R_DATA_LISTENING;\n  if ((stream._r & (__TSR_R_HAS_FLOWING | __TSR_R_FLOWING)) !== __TSR_R_HAS_FLOWING) {\n    __tsrNodeResume(stream);\n  }\n  return id;\n}\n\nfunction __tsrNodeRemoveData(stream: __TsrNodeZlib, id: number): void {\n  stream._onData.remove(id);\n  if (stream._onData.count === 0) stream._r &= ~__TSR_R_DATA_LISTENING;\n}\n\nfunction __tsrNodeCanPushMore(stream: __TsrNodeZlib): boolean {\n  return (stream._r & __TSR_R_ENDED) === 0 && (stream._rLength < stream._rHighWaterMark || stream._rLength === 0);\n}\n\n// `push(chunk)` (`readableAddChunkPushByteMode`); `null` ends the stream.\nfunction __tsrNodePush(stream: __TsrNodeZlib, chunk: Uint8Array | null): boolean {\n  if (chunk === null) {\n    stream._r &= ~__TSR_R_READING;\n    __tsrNodeOnEofChunk(stream);\n    return false;\n  }\n  if (chunk.length <= 0) {\n    stream._r &= ~__TSR_R_READING;\n    __tsrNodeMaybeReadMore(stream);\n    return __tsrNodeCanPushMore(stream);\n  }\n  if ((stream._r & __TSR_R_ENDED) !== 0) {\n    __tsrNodeErrorOrDestroy(stream, __tsrError_ERR_STREAM_PUSH_AFTER_EOF(), false);\n    return false;\n  }\n  if ((stream._r & (__TSR_DESTROYED | __TSR_ERRORED)) !== 0) {\n    return false;\n  }\n  stream._r &= ~__TSR_R_READING;\n  __tsrNodeAddChunk(stream, chunk);\n  return __tsrNodeCanPushMore(stream);\n}\n\nfunction __tsrNodeClearAwaitDrain(stream: __TsrNodeZlib): void {\n  // (`awaitDrainWriters.clear()` for a set, `= null` otherwise.)\n  stream._rAwaitDrain = [];\n}\n\nfunction __tsrNodeAddChunk(stream: __TsrNodeZlib, chunk: Uint8Array): void {\n  if ((stream._r & (__TSR_R_FLOWING | __TSR_R_SYNC | __TSR_R_DATA_LISTENING)) === (__TSR_R_FLOWING | __TSR_R_DATA_LISTENING)\n      && stream._rLength === 0) {\n    __tsrNodeClearAwaitDrain(stream);\n    stream._r |= __TSR_R_DATA_EMITTED;\n    __tsrNodeEmitData(stream, chunk);\n  } else {\n    stream._rLength += chunk.length;\n    stream._rBuffer.push(chunk);\n    if ((stream._r & __TSR_R_NEED_READABLE) !== 0) __tsrNodeEmitReadable(stream);\n  }\n  __tsrNodeMaybeReadMore(stream);\n}\n\nfunction __tsrNodeHowMuchToRead(stream: __TsrNodeZlib, n: number): number {\n  if (n <= 0 || (stream._rLength === 0 && (stream._r & __TSR_R_ENDED) !== 0)) return 0;\n  if (Number.isNaN(n)) {\n    // Only flow one buffer at a time.\n    if ((stream._r & __TSR_R_FLOWING) !== 0 && stream._rLength !== 0) return stream._rBuffer[stream._rBufferIndex]!.length;\n    return stream._rLength;\n  }\n  if (n <= stream._rLength) return n;\n  return (stream._r & __TSR_R_ENDED) !== 0 ? stream._rLength : 0;\n}\n\n// `read()` (`n` NaN) and `read(0)`, the only reads a zlib stream's own code makes.\nfunction __tsrNodeRead(stream: __TsrNodeZlib, nOrig: number): Uint8Array | null {\n  let n = nOrig;\n  if (n !== 0) stream._r &= ~__TSR_R_EMITTED_READABLE;\n  if (n === 0 && (stream._r & __TSR_R_NEED_READABLE) !== 0\n      && ((stream._rHighWaterMark !== 0 ? stream._rLength >= stream._rHighWaterMark : stream._rLength > 0)\n        || (stream._r & __TSR_R_ENDED) !== 0)) {\n    if (stream._rLength === 0 && (stream._r & __TSR_R_ENDED) !== 0) __tsrNodeEndReadable(stream);\n    else __tsrNodeEmitReadable(stream);\n    return null;\n  }\n  n = __tsrNodeHowMuchToRead(stream, n);\n  if (n === 0 && (stream._r & __TSR_R_ENDED) !== 0) {\n    if (stream._rLength === 0) __tsrNodeEndReadable(stream);\n    return null;\n  }\n  let doRead = (stream._r & __TSR_R_NEED_READABLE) !== 0;\n  if (stream._rLength === 0 || stream._rLength - n < stream._rHighWaterMark) doRead = true;\n  // (Node.js sets doRead to false when reading, ended, destroyed, errored or not constructed.)\n  if ((stream._r & (__TSR_R_READING | __TSR_R_ENDED | __TSR_DESTROYED | __TSR_ERRORED | __TSR_CONSTRUCTED)) === __TSR_CONSTRUCTED\n      && doRead) {\n    stream._r |= __TSR_R_READING | __TSR_R_SYNC;\n    if (stream._rLength === 0) stream._r |= __TSR_R_NEED_READABLE;\n    __tsrNodeTransformRead(stream);\n    stream._r &= ~__TSR_R_SYNC;\n    if ((stream._r & __TSR_R_READING) === 0) n = __tsrNodeHowMuchToRead(stream, nOrig);\n  }\n  let ret: Uint8Array | null = null;\n  if (n > 0) ret = __tsrNodeFromList(stream, n);\n  if (ret === null) {\n    if (stream._rLength <= stream._rHighWaterMark) stream._r |= __TSR_R_NEED_READABLE;\n    n = 0;\n  } else {\n    stream._rLength -= n;\n    __tsrNodeClearAwaitDrain(stream);\n  }\n  if (stream._rLength === 0) {\n    if ((stream._r & __TSR_R_ENDED) === 0) stream._r |= __TSR_R_NEED_READABLE;\n    if (nOrig !== n && (stream._r & __TSR_R_ENDED) !== 0) __tsrNodeEndReadable(stream);\n  }\n  if (ret !== null && (stream._r & (__TSR_ERROR_EMITTED | __TSR_CLOSE_EMITTED)) === 0) {\n    stream._r |= __TSR_R_DATA_EMITTED;\n    __tsrNodeEmitData(stream, ret);\n  }\n  return ret;\n}\n\n// `fromList(n, state)`. The stream's own reads take a whole number of buffers: the first in\n// flowing mode, else all of them.\nfunction __tsrNodeFromList(stream: __TsrNodeZlib, n: number): Uint8Array | null {\n  if (stream._rLength === 0) return null;\n  const idx = stream._rBufferIndex;\n  const len = stream._rBuffer.length;\n  if (n >= stream._rLength && len - idx !== 1) {\n    const ret = new Uint8Array(stream._rLength);\n    let i = 0;\n    for (let at = idx; at < len; at++) {\n      ret.set(stream._rBuffer[at]!, i);\n      i += stream._rBuffer[at]!.length;\n    }\n    stream._rBuffer = [];\n    stream._rBufferIndex = 0;\n    return ret;\n  }\n  const first = stream._rBuffer[idx]!.slice();\n  if (idx + 1 === len) {\n    stream._rBuffer = [];\n    stream._rBufferIndex = 0;\n  } else {\n    stream._rBufferIndex = idx + 1;\n  }\n  return first;\n}\n\nfunction __tsrNodeOnEofChunk(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_ENDED) !== 0) return;\n  stream._r |= __TSR_R_ENDED;\n  if ((stream._r & __TSR_R_SYNC) !== 0) {\n    __tsrNodeEmitReadable(stream);\n  } else {\n    stream._r &= ~__TSR_R_NEED_READABLE;\n    stream._r |= __TSR_R_EMITTED_READABLE;\n    __tsrNodeEmitReadableNow(stream);\n  }\n}\n\nfunction __tsrNodeEmitReadable(stream: __TsrNodeZlib): void {\n  stream._r &= ~__TSR_R_NEED_READABLE;\n  if ((stream._r & __TSR_R_EMITTED_READABLE) === 0) {\n    stream._r |= __TSR_R_EMITTED_READABLE;\n    __tsrNodeNextTick(stream, __TSR_TICK_EMIT_READABLE);\n  }\n}\n\n// `emitReadable_` (no 'readable' listeners: the event itself has none to run).\nfunction __tsrNodeEmitReadableNow(stream: __TsrNodeZlib): void {\n  if ((stream._r & (__TSR_DESTROYED | __TSR_ERRORED)) === 0 && (stream._rLength !== 0 || (stream._r & __TSR_R_ENDED) !== 0)) {\n    stream._r &= ~__TSR_R_EMITTED_READABLE;\n  }\n  if ((stream._r & (__TSR_R_FLOWING | __TSR_R_ENDED)) === 0 && stream._rLength <= stream._rHighWaterMark) {\n    stream._r |= __TSR_R_NEED_READABLE;\n  }\n  __tsrNodeFlow(stream);\n}\n\nfunction __tsrNodeMaybeReadMore(stream: __TsrNodeZlib): void {\n  if ((stream._r & (__TSR_R_READING_MORE | __TSR_R_READING | __TSR_CONSTRUCTED)) === __TSR_CONSTRUCTED) {\n    stream._r |= __TSR_R_READING_MORE;\n    __tsrNodeNextTick(stream, __TSR_TICK_MAYBE_READ_MORE);\n  }\n}\n\nfunction __tsrNodeMaybeReadMoreNow(stream: __TsrNodeZlib): void {\n  while ((stream._r & (__TSR_R_READING | __TSR_R_ENDED)) === 0\n      && (stream._rLength < stream._rHighWaterMark || ((stream._r & __TSR_R_FLOWING) !== 0 && stream._rLength === 0))) {\n    const len = stream._rLength;\n    __tsrNodeRead(stream, 0);\n    if (len === stream._rLength) break;\n  }\n  stream._r &= ~__TSR_R_READING_MORE;\n}\n\nfunction __tsrNodeResume(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_FLOWING) === 0) {\n    stream._r |= __TSR_R_HAS_FLOWING;\n    if ((stream._r & __TSR_R_READABLE_LISTENING) === 0) stream._r |= __TSR_R_FLOWING;\n    else stream._r &= ~__TSR_R_FLOWING;\n    if ((stream._r & __TSR_R_RESUME_SCHEDULED) === 0) {\n      stream._r |= __TSR_R_RESUME_SCHEDULED;\n      __tsrNodeNextTick(stream, __TSR_TICK_RESUME);\n    }\n  }\n  stream._r |= __TSR_R_HAS_PAUSED;\n  stream._r &= ~__TSR_R_PAUSED;\n}\n\nfunction __tsrNodeResumeNow(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_READING) === 0) __tsrNodeRead(stream, 0);\n  stream._r &= ~__TSR_R_RESUME_SCHEDULED;\n  __tsrNodeEmitVoid(stream._onResume);\n  __tsrNodeFlow(stream);\n  if ((stream._r & (__TSR_R_FLOWING | __TSR_R_READING)) === __TSR_R_FLOWING) __tsrNodeRead(stream, 0);\n}\n\nfunction __tsrNodePause(stream: __TsrNodeZlib): void {\n  if ((stream._r & (__TSR_R_HAS_FLOWING | __TSR_R_FLOWING)) !== __TSR_R_HAS_FLOWING) {\n    stream._r |= __TSR_R_HAS_FLOWING;\n    stream._r &= ~__TSR_R_FLOWING;\n    __tsrNodeEmitVoid(stream._onPause);\n  }\n  stream._r |= __TSR_R_HAS_PAUSED | __TSR_R_PAUSED;\n}\n\nfunction __tsrNodeFlow(stream: __TsrNodeZlib): void {\n  while ((stream._r & __TSR_R_FLOWING) !== 0 && __tsrNodeRead(stream, NaN) !== null);\n}\n\nfunction __tsrNodeEndReadable(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_END_EMITTED) === 0) {\n    stream._r |= __TSR_R_ENDED;\n    __tsrNodeNextTick(stream, __TSR_TICK_END_READABLE);\n  }\n}\n\nfunction __tsrNodeEndReadableNow(stream: __TsrNodeZlib): void {\n  if ((stream._r & (__TSR_ERRORED | __TSR_CLOSE_EMITTED | __TSR_R_END_EMITTED)) === 0 && stream._rLength === 0) {\n    stream._r |= __TSR_R_END_EMITTED;\n    __tsrNodeEmitVoid(stream._onEnd);\n    // (A zlib stream allows half-open: its writable side is not ended here.)\n    if ((stream._r & __TSR_AUTO_DESTROY) !== 0) {\n      // A duplex stream is destroyed once its writable side has finished too.\n      const autoDestroy = (stream._w & __TSR_AUTO_DESTROY) !== 0 && (stream._w & __TSR_W_FINISHED) !== 0;\n      if (autoDestroy) __tsrNodeWritableDestroy(stream, null);\n    }\n  }\n}\n\n// `src.pipe(dest)`: the state its listeners share (`doEnd`: end the destination when the source\n// ends; pipeline's pipe does that itself).\nclass __TsrNodePipe {\n  src: __TsrNodeZlib;\n  dest: __TsrNodeZlib;\n  doEnd: boolean;\n  cleanedUp: boolean = false;\n  ondrainSet: boolean = false;\n  endId: number = -1;\n  ondrainId: number = -1;\n  closeId: number = -1;\n  finishId: number = -1;\n  errorId: number = -1;\n  unpipeId: number = -1;\n  dataId: number = -1;\n\n  constructor(src: __TsrNodeZlib, dest: __TsrNodeZlib, doEnd: boolean) {\n    this.src = src;\n    this.dest = dest;\n    this.doEnd = doEnd;\n  }\n\n  unpipe(): void {\n    __tsrNodeUnpipe(this.src, this.dest);\n  }\n\n  // `endFn`: `onend` (end the destination) or `unpipe`.\n  endFn(): void {\n    if (this.doEnd) __tsrNodeEnd(this.dest, null, null);\n    else this.unpipe();\n  }\n\n  // pipeOnDrain\n  ondrain(): void {\n    const src = this.src;\n    if (!src._rAwaitDrainSet && src._rAwaitDrain.length === 1 && src._rAwaitDrain[0] === this.dest) {\n      src._rAwaitDrain = [];\n    } else if ((src._r & __TSR_R_MULTI_AWAIT_DRAIN) !== 0) {\n      const index = __tsrNodeIndexOf(src._rAwaitDrain, this.dest);\n      if (index >= 0) src._rAwaitDrain = __tsrNodeRemoveAt(src._rAwaitDrain, index);\n    }\n    if (src._rAwaitDrain.length === 0 && (src._r & __TSR_R_DATA_LISTENING) !== 0) __tsrNodeResume(src);\n  }\n\n  cleanup(): void {\n    const src = this.src;\n    const dest = this.dest;\n    dest._onClose.remove(this.closeId);\n    dest._onFinish.remove(this.finishId);\n    if (this.ondrainSet) dest._onDrain.remove(this.ondrainId);\n    dest._onError.remove(this.errorId);\n    dest._onUnpipe.remove(this.unpipeId);\n    src._onEnd.remove(this.endId);\n    __tsrNodeRemoveData(src, this.dataId);\n    this.cleanedUp = true;\n    if (this.ondrainSet && (src._rAwaitDrainSet || src._rAwaitDrain.length !== 0) && (dest._w & __TSR_W_NEED_DRAIN) !== 0) {\n      this.ondrain();\n    }\n  }\n\n  onunpipe(readable: __TsrNodeZlib): void {\n    if (readable === this.src && !this.cleanedUp) this.cleanup();\n  }\n\n  pause(): void {\n    const src = this.src;\n    const dest = this.dest;\n    if (!this.cleanedUp) {\n      if (src._rPipes.length === 1 && src._rPipes[0] === dest) {\n        src._rAwaitDrain = [dest];\n        src._rAwaitDrainSet = false;\n        src._r &= ~__TSR_R_MULTI_AWAIT_DRAIN;\n      } else if (src._rPipes.length > 1 && __tsrNodeIndexOf(src._rPipes, dest) >= 0) {\n        if (__tsrNodeIndexOf(src._rAwaitDrain, dest) < 0) src._rAwaitDrain.push(dest);\n      }\n      __tsrNodePause(src);\n    }\n    if (!this.ondrainSet) {\n      this.ondrainSet = true;\n      const pipe = this;\n      this.ondrainId = dest._onDrain.add(() => pipe.ondrain(), false, false);\n    }\n  }\n\n  ondata(chunk: Buffer): void {\n    const ret = this.dest._writeBuffer(chunk);\n    if (ret === false) this.pause();\n  }\n\n  onclose(): void {\n    this.dest._onFinish.remove(this.finishId);\n    this.unpipe();\n  }\n\n  onfinish(): void {\n    this.dest._onClose.remove(this.closeId);\n    this.unpipe();\n  }\n}\n\nfunction __tsrNodePipeOnError(pipe: __TsrNodePipe, error: Error): void {\n  const dest = pipe.dest;\n  pipe.unpipe();\n  dest._onError.remove(pipe.errorId);\n  if (dest._onError.count === 0) {\n    if ((dest._w & __TSR_ERROR_EMITTED) === 0) __tsrNodeErrorOrDestroy(dest, error, false);\n    else __tsrNodeEmitError(dest, error);\n  }\n}\n\nfunction __tsrNodePipe(src: __TsrNodeZlib, dest: __TsrNodeZlib, doEnd: boolean): __TsrNodeZlib {\n  if (src._rPipes.length === 1 && (src._r & __TSR_R_MULTI_AWAIT_DRAIN) === 0) {\n    src._r |= __TSR_R_MULTI_AWAIT_DRAIN;\n    src._rAwaitDrainSet = true;\n  }\n  src._rPipes.push(dest);\n  const pipe = new __TsrNodePipe(src, dest, doEnd);\n  if ((src._r & __TSR_R_END_EMITTED) !== 0) process.nextTick(() => pipe.endFn());\n  else pipe.endId = src._onEnd.add(() => pipe.endFn(), true, false);\n  pipe.unpipeId = dest._onUnpipe.add((readable: __TsrNodeZlib) => pipe.onunpipe(readable), false, false);\n  pipe.dataId = __tsrNodeAddData(src, (chunk: Buffer) => pipe.ondata(chunk), false);\n  // The destination's error handler runs before the program's (prependListener).\n  const hook = new __TsrNodeHook(__TSR_HOOK_PIPE);\n  hook.pipe = pipe;\n  pipe.errorId = __tsrNodeAddErrorHook(dest, hook, false, true);\n  pipe.closeId = dest._onClose.add(() => pipe.onclose(), true, false);\n  pipe.finishId = dest._onFinish.add(() => pipe.onfinish(), true, false);\n  // (`dest.emit('pipe', src)`: no listeners.)\n  if (dest.writableNeedDrain === true) {\n    pipe.pause();\n  } else if ((src._r & __TSR_R_FLOWING) === 0) {\n    __tsrNodeResume(src);\n  }\n  return dest;\n}\n\nfunction __tsrNodeUnpipe(src: __TsrNodeZlib, dest: __TsrNodeZlib | null): __TsrNodeZlib {\n  if (src._rPipes.length === 0) return src;\n  if (dest === null) {\n    const dests = src._rPipes.slice();\n    src._rPipes = [];\n    __tsrNodePause(src);\n    for (let i = 0; i < dests.length; i++) __tsrNodeEmitUnpipe(dests[i]!, src);\n    return src;\n  }\n  const index = __tsrNodeIndexOf(src._rPipes, dest);\n  if (index === -1) return src;\n  src._rPipes = __tsrNodeRemoveAt(src._rPipes, index);\n  if (src._rPipes.length === 0) __tsrNodePause(src);\n  __tsrNodeEmitUnpipe(dest, src);\n  return src;\n}\n\n// ---- writable.js ----\n\n// `_write(stream, chunk, encoding, cb)`: null, or the error of a write after the end.\nfunction __tsrNodeWrite(stream: __TsrNodeZlib, chunk: Uint8Array, cb: __TsrNodeCallback | null): Error | null {\n  let err: Error | null = null;\n  if ((stream._w & __TSR_W_ENDING) !== 0) err = __tsrError_ERR_STREAM_WRITE_AFTER_END();\n  else if ((stream._w & __TSR_DESTROYED) !== 0) err = __tsrError_ERR_STREAM_DESTROYED('write');\n  if (err !== null) {\n    const error = err;\n    if (cb !== null) {\n      const callback = cb;\n      process.nextTick(() => callback.call(error));\n    }\n    __tsrNodeErrorOrDestroy(stream, error, true);\n    stream._lastWriteResult = false;\n    return error;\n  }\n  stream._wPendingcb++;\n  stream._lastWriteResult = __tsrNodeWriteOrBuffer(stream, chunk, cb);\n  return null;\n}\n\nfunction __tsrNodeWriteOrBuffer(stream: __TsrNodeZlib, chunk: Uint8Array, callback: __TsrNodeCallback | null): boolean {\n  const len = chunk.length;\n  stream._wLength += len;\n  if ((stream._w & (__TSR_W_WRITING | __TSR_ERRORED | __TSR_CONSTRUCTED)) !== __TSR_CONSTRUCTED) {\n    if ((stream._w & __TSR_W_BUFFERED) === 0) {\n      stream._w |= __TSR_W_BUFFERED;\n      stream._wBuffered = [];\n    }\n    stream._wBuffered.push(new __TsrNodeWriteRequest(chunk, callback));\n    if ((stream._w & __TSR_W_ALL_NOOP) !== 0 && callback !== null) stream._w &= ~__TSR_W_ALL_NOOP;\n  } else {\n    stream._wWritelen = len;\n    stream._wWritecb = callback;\n    stream._w |= __TSR_W_WRITING | __TSR_W_SYNC | __TSR_W_EXPECT_WRITE_CB;\n    __tsrNodeTransformWrite(stream, chunk);\n    stream._w &= ~__TSR_W_SYNC;\n  }\n  const ret = stream._wLength < stream._wHighWaterMark || stream._wLength === 0;\n  if (!ret) stream._w |= __TSR_W_NEED_DRAIN;\n  return ret && (stream._w & (__TSR_DESTROYED | __TSR_ERRORED)) === 0;\n}\n\nfunction __tsrNodeDoWrite(stream: __TsrNodeZlib, len: number, chunk: Uint8Array, cb: __TsrNodeCallback | null): void {\n  stream._wWritelen = len;\n  stream._wWritecb = cb;\n  stream._w |= __TSR_W_WRITING | __TSR_W_SYNC | __TSR_W_EXPECT_WRITE_CB;\n  if ((stream._w & __TSR_DESTROYED) !== 0) __tsrNodeOnwrite(stream, __tsrError_ERR_STREAM_DESTROYED('write'));\n  else __tsrNodeTransformWrite(stream, chunk);\n  stream._w &= ~__TSR_W_SYNC;\n}\n\nfunction __tsrNodeOnwriteError(stream: __TsrNodeZlib, er: Error, cb: __TsrNodeCallback | null): void {\n  --stream._wPendingcb;\n  if (cb !== null) cb.call(er);\n  __tsrNodeErrorBuffer(stream);\n  __tsrNodeErrorOrDestroy(stream, er, false);\n}\n\n// `state.onwrite(er)`.\nfunction __tsrNodeOnwrite(stream: __TsrNodeZlib, er: Error | null): void {\n  if ((stream._w & __TSR_W_EXPECT_WRITE_CB) === 0) {\n    __tsrNodeErrorOrDestroy(stream, __tsrError_ERR_MULTIPLE_CALLBACK(), false);\n    return;\n  }\n  const sync = (stream._w & __TSR_W_SYNC) !== 0;\n  const cb = stream._wWritecb;\n  stream._wWritecb = null;\n  stream._w &= ~(__TSR_W_WRITING | __TSR_W_EXPECT_WRITE_CB);\n  stream._wLength -= stream._wWritelen;\n  stream._wWritelen = 0;\n  if (er !== null) {\n    const error = er;\n    if ((stream._w & __TSR_ERRORED) === 0) {\n      stream._wErrored = error;\n      stream._w |= __TSR_ERRORED;\n    }\n    if ((stream._r & __TSR_ERRORED) === 0) {\n      stream._rErrored = error;\n      stream._r |= __TSR_ERRORED;\n    }\n    if (sync) {\n      const tick = __tsrNodeNextTick(stream, __TSR_TICK_ONWRITE_ERROR);\n      tick.error = error;\n      tick.cb = cb;\n    }\n    else __tsrNodeOnwriteError(stream, error, cb);\n  } else {\n    if ((stream._w & __TSR_W_BUFFERED) !== 0) __tsrNodeClearBuffer(stream);\n    if (sync) {\n      const needDrain = (stream._w & __TSR_W_NEED_DRAIN) !== 0 && stream._wLength === 0;\n      // (Node.js tests `state & kDestroyed !== 0`, which is the object mode bit.)\n      const needTick = needDrain || (stream._w & __TSR_OBJECT_MODE) !== 0 || cb !== null;\n      if (cb === null) {\n        if ((stream._w & __TSR_W_AFTER_WRITE_PENDING) === 0 && needTick) {\n          __tsrNodeNextTick(stream, __TSR_TICK_AFTER_WRITE).count = 1;\n          stream._w |= __TSR_W_AFTER_WRITE_PENDING;\n        } else {\n          stream._wPendingcb--;\n          if ((stream._w & __TSR_W_ENDING) !== 0) __tsrNodeFinishMaybe(stream, true);\n        }\n      } else {\n        // (Node.js counts writes with the same callback in one tick here. A zlib stream's\n        // transform calls back after its pass, never synchronously, so this branch is not\n        // reached with one tick pending.)\n        if (needTick) {\n          const next = new __TsrNodeAfterWriteTickInfo(1, cb);\n          stream._wAfterWriteTickInfo = next;\n          __tsrNodeNextTick(stream, __TSR_TICK_AFTER_WRITE_INFO).info = next;\n          stream._w |= __TSR_W_AFTER_WRITE_PENDING | __TSR_W_AFTER_WRITE_TICK_INFO;\n        } else {\n          stream._wPendingcb--;\n          if ((stream._w & __TSR_W_ENDING) !== 0) __tsrNodeFinishMaybe(stream, true);\n        }\n      }\n    } else {\n      __tsrNodeAfterWrite(stream, 1, cb);\n    }\n  }\n}\n\nfunction __tsrNodeAfterWrite(stream: __TsrNodeZlib, count: number, cb: __TsrNodeCallback | null): void {\n  stream._w &= ~__TSR_W_AFTER_WRITE_PENDING;\n  const needDrain = (stream._w & (__TSR_W_ENDING | __TSR_W_NEED_DRAIN | __TSR_DESTROYED)) === __TSR_W_NEED_DRAIN && stream._wLength === 0;\n  if (needDrain) {\n    stream._w &= ~__TSR_W_NEED_DRAIN;\n    __tsrNodeEmitVoid(stream._onDrain);\n  }\n  let left = count;\n  while (left-- > 0) {\n    stream._wPendingcb--;\n    if (cb !== null) cb.call(null);\n  }\n  if ((stream._w & __TSR_DESTROYED) !== 0) __tsrNodeErrorBuffer(stream);\n  if ((stream._w & __TSR_W_ENDING) !== 0) __tsrNodeFinishMaybe(stream, true);\n}\n\nfunction __tsrNodeErrorBuffer(stream: __TsrNodeZlib): void {\n  if ((stream._w & __TSR_W_WRITING) !== 0) return;\n  if ((stream._w & __TSR_W_BUFFERED) !== 0) {\n    for (let n = stream._wBufferedIndex; n < stream._wBuffered.length; ++n) {\n      const request = stream._wBuffered[n]!;\n      if (request.taken) continue;\n      stream._wLength -= request.chunk.length;\n      const callback = request.callback;\n      const errored = stream._wErrored;\n      if (callback !== null) callback.call(errored !== null ? errored : __tsrError_ERR_STREAM_DESTROYED('write'));\n    }\n  }\n  const errored = stream._wErrored;\n  __tsrNodeCallFinishedCallbacks(stream, errored !== null ? errored : __tsrError_ERR_STREAM_DESTROYED('end'));\n  __tsrNodeResetBuffer(stream);\n}\n\nfunction __tsrNodeResetBuffer(stream: __TsrNodeZlib): void {\n  stream._wBuffered = [];\n  stream._wBufferedIndex = 0;\n  stream._w |= __TSR_W_ALL_BUFFERS | __TSR_W_ALL_NOOP;\n  stream._w &= ~__TSR_W_BUFFERED;\n}\n\nfunction __tsrNodeClearBuffer(stream: __TsrNodeZlib): void {\n  if ((stream._w & (__TSR_DESTROYED | __TSR_W_BUFFER_PROCESSING | __TSR_W_BUFFERED | __TSR_CONSTRUCTED))\n      !== (__TSR_W_BUFFERED | __TSR_CONSTRUCTED)) return;\n  const bufferedIndex = stream._wBufferedIndex;\n  const bufferedLength = stream._wBuffered.length - bufferedIndex;\n  if (bufferedLength === 0) return;\n  let i = bufferedIndex;\n  stream._w |= __TSR_W_BUFFER_PROCESSING;\n  do {\n    // (Node.js clears the entry it takes.)\n    const request = stream._wBuffered[i++]!;\n    request.taken = true;\n    __tsrNodeDoWrite(stream, request.chunk.length, request.chunk, request.callback);\n  } while (i < stream._wBuffered.length && (stream._w & __TSR_W_WRITING) === 0);\n  if (i === stream._wBuffered.length) __tsrNodeResetBuffer(stream);\n  else stream._wBufferedIndex = i;\n  stream._w &= ~__TSR_W_BUFFER_PROCESSING;\n}\n\n// `end(chunk, cb)`.\nfunction __tsrNodeEnd(stream: __TsrNodeZlib, chunk: Uint8Array | null, cb: __TsrNodeCallback | null): __TsrNodeZlib {\n  let err: Error | null = null;\n  if (chunk !== null) err = __tsrNodeWrite(stream, chunk, null);\n  if (err !== null) {\n    // (The write's error.)\n  } else if ((stream._w & (__TSR_W_ENDING | __TSR_ERRORED)) === 0) {\n    stream._w |= __TSR_W_ENDING;\n    __tsrNodeFinishMaybe(stream, true);\n    stream._w |= __TSR_W_ENDED;\n  } else if ((stream._w & __TSR_W_FINISHED) !== 0) {\n    err = __tsrError_ERR_STREAM_ALREADY_FINISHED('end');\n  } else if ((stream._w & __TSR_DESTROYED) !== 0) {\n    err = __tsrError_ERR_STREAM_DESTROYED('end');\n  }\n  if (cb !== null) {\n    const callback = cb;\n    const errored = stream._wErrored;\n    if (err !== null) {\n      const error = err;\n      process.nextTick(() => callback.call(error));\n    } else if ((stream._w & __TSR_ERRORED) !== 0 && errored !== null) {\n      process.nextTick(() => callback.call(errored));\n    } else if ((stream._w & __TSR_W_FINISHED) !== 0) {\n      process.nextTick(() => callback.call(null));\n    } else {\n      stream._w |= __TSR_W_ON_FINISHED;\n      stream._wOnFinished.push(callback);\n    }\n  }\n  return stream;\n}\n\nfunction __tsrNodeNeedFinish(stream: __TsrNodeZlib): boolean {\n  return (stream._w & (__TSR_W_ENDING | __TSR_DESTROYED | __TSR_CONSTRUCTED | __TSR_W_FINISHED | __TSR_W_WRITING\n    | __TSR_ERROR_EMITTED | __TSR_CLOSE_EMITTED | __TSR_ERRORED | __TSR_W_BUFFERED)) === (__TSR_W_ENDING | __TSR_CONSTRUCTED)\n    && stream._wLength === 0;\n}\n\nfunction __tsrNodeOnFinish(stream: __TsrNodeZlib, err: Error | null): void {\n  if ((stream._w & __TSR_W_PREFINISHED) !== 0) {\n    __tsrNodeErrorOrDestroy(stream, err !== null ? err : __tsrError_ERR_MULTIPLE_CALLBACK(), false);\n    return;\n  }\n  stream._wPendingcb--;\n  if (err !== null) {\n    __tsrNodeCallFinishedCallbacks(stream, err);\n    __tsrNodeErrorOrDestroy(stream, err, (stream._w & __TSR_W_SYNC) !== 0);\n  } else if (__tsrNodeNeedFinish(stream)) {\n    stream._w |= __TSR_W_PREFINISHED;\n    // 'prefinish': Transform's listener (the only one).\n    __tsrNodeTransformPrefinish(stream);\n    stream._wPendingcb++;\n    __tsrNodeNextTick(stream, __TSR_TICK_FINISH);\n  }\n}\n\nfunction __tsrNodePrefinish(stream: __TsrNodeZlib): void {\n  if ((stream._w & (__TSR_W_PREFINISHED | __TSR_W_FINAL_CALLED)) !== 0) return;\n  if ((stream._w & __TSR_DESTROYED) === 0) {\n    // ZlibBase's `_final` calls back at once.\n    stream._w |= __TSR_W_FINAL_CALLED | __TSR_W_SYNC;\n    stream._wPendingcb++;\n    __tsrNodeOnFinish(stream, null);\n    stream._w &= ~__TSR_W_SYNC;\n  } else {\n    stream._w |= __TSR_W_FINAL_CALLED | __TSR_W_PREFINISHED;\n    // 'prefinish': Transform's listener (the only one).\n    __tsrNodeTransformPrefinish(stream);\n  }\n}\n\nfunction __tsrNodeFinishMaybe(stream: __TsrNodeZlib, sync: boolean): void {\n  if (__tsrNodeNeedFinish(stream)) {\n    __tsrNodePrefinish(stream);\n    if (stream._wPendingcb === 0) {\n      if (sync) {\n        stream._wPendingcb++;\n        __tsrNodeNextTick(stream, __TSR_TICK_FINISH_MAYBE);\n      } else if (__tsrNodeNeedFinish(stream)) {\n        stream._wPendingcb++;\n        __tsrNodeFinish(stream);\n      }\n    }\n  }\n}\n\nfunction __tsrNodeFinish(stream: __TsrNodeZlib): void {\n  stream._wPendingcb--;\n  stream._w |= __TSR_W_FINISHED;\n  __tsrNodeCallFinishedCallbacks(stream, null);\n  __tsrNodeEmitVoid(stream._onFinish);\n  if ((stream._w & __TSR_AUTO_DESTROY) !== 0) {\n    const autoDestroy = (stream._r & __TSR_AUTO_DESTROY) !== 0 && (stream._r & __TSR_R_END_EMITTED) !== 0;\n    if (autoDestroy) __tsrNodeWritableDestroy(stream, null);\n  }\n}\n\nfunction __tsrNodeCallFinishedCallbacks(stream: __TsrNodeZlib, err: Error | null): void {\n  if ((stream._w & __TSR_W_ON_FINISHED) === 0) return;\n  const callbacks = stream._wOnFinished.slice();\n  stream._wOnFinished = [];\n  stream._w &= ~__TSR_W_ON_FINISHED;\n  for (let i = 0; i < callbacks.length; i++) {\n    callbacks[i]!.call(err);\n  }\n}\n\n// ---- destroy.js ----\n\n// `Writable.prototype.destroy` (a Duplex's).\nfunction __tsrNodeWritableDestroy(stream: __TsrNodeZlib, err: Error | null): void {\n  if ((stream._w & (__TSR_W_BUFFERED | __TSR_W_ON_FINISHED)) !== 0 && (stream._w & __TSR_DESTROYED) === 0) {\n    __tsrNodeNextTick(stream, __TSR_TICK_ERROR_BUFFER);\n  }\n  __tsrNodeDestroy(stream, err);\n}\n\nfunction __tsrNodeCheckError(stream: __TsrNodeZlib, err: Error | null): void {\n  if (err !== null) {\n    if ((stream._w & __TSR_ERRORED) === 0) {\n      stream._wErrored = err;\n      stream._w |= __TSR_ERRORED;\n    }\n    if ((stream._r & __TSR_ERRORED) === 0) {\n      stream._rErrored = err;\n      stream._r |= __TSR_ERRORED;\n    }\n  }\n}\n\nfunction __tsrNodeDestroy(stream: __TsrNodeZlib, err: Error | null): void {\n  if ((stream._w & __TSR_DESTROYED) !== 0 || (stream._r & __TSR_DESTROYED) !== 0) return;\n  __tsrNodeCheckError(stream, err);\n  stream._w |= __TSR_DESTROYED;\n  stream._r |= __TSR_DESTROYED;\n  // `_destroy`: ZlibBase's closes the handle, then calls back.\n  __tsrNodeZlibClose(stream);\n  __tsrNodeCheckError(stream, err);\n  stream._w |= __TSR_CLOSED;\n  stream._r |= __TSR_CLOSED;\n  if (err !== null) {\n    __tsrNodeNextTick(stream, __TSR_TICK_EMIT_ERROR_CLOSE).error = err;\n  } else {\n    __tsrNodeNextTick(stream, __TSR_TICK_EMIT_CLOSE);\n  }\n}\n\nfunction __tsrNodeEmitCloseNT(stream: __TsrNodeZlib): void {\n  stream._w |= __TSR_CLOSE_EMITTED;\n  stream._r |= __TSR_CLOSE_EMITTED;\n  if ((stream._w & __TSR_EMIT_CLOSE) !== 0 || (stream._r & __TSR_EMIT_CLOSE) !== 0) __tsrNodeEmitVoid(stream._onClose);\n}\n\nfunction __tsrNodeEmitErrorNT(stream: __TsrNodeZlib, err: Error): void {\n  if ((stream._w & __TSR_ERROR_EMITTED) !== 0 || (stream._r & __TSR_ERROR_EMITTED) !== 0) return;\n  stream._w |= __TSR_ERROR_EMITTED;\n  stream._r |= __TSR_ERROR_EMITTED;\n  __tsrNodeEmitError(stream, err);\n}\n\nfunction __tsrNodeErrorOrDestroy(stream: __TsrNodeZlib, err: Error, sync: boolean): void {\n  if ((stream._w & __TSR_DESTROYED) !== 0 || (stream._r & __TSR_DESTROYED) !== 0) return;\n  // Zlib streams destroy themselves (autoDestroy).\n  __tsrNodeWritableDestroy(stream, err);\n}\n\n// ---- transform.js ----\n\nfunction __tsrNodeTransformPrefinish(stream: __TsrNodeZlib): void {\n  // `final`: ZlibBase's `_flush` writes an empty chunk with the finishing flush.\n  if (!stream.destroyed) {\n    // (ZlibBase's transform never calls back with an error: an error destroys the stream.)\n    __tsrNodeZlibTransform(stream, new Uint8Array(0), __TSR_DONE_FLUSH);\n  } else {\n    __tsrNodePush(stream, null);\n  }\n}\n\n// `Transform.prototype._write`.\nfunction __tsrNodeTransformWrite(stream: __TsrNodeZlib, chunk: Uint8Array): void {\n  stream._writeLength = stream._rLength;\n  __tsrNodeZlibTransform(stream, chunk, __TSR_DONE_WRITE);\n}\n\n// The callback `_transform` gets from `_write` (the readable side's length then is\n// `_writeLength`).\nfunction __tsrNodeTransformWriteDone(stream: __TsrNodeZlib): void {\n  if ((stream._r & __TSR_R_ENDED) !== 0) {\n    __tsrNodeNextTick(stream, __TSR_TICK_ONWRITE);\n  } else if ((stream._w & __TSR_W_ENDED) !== 0 || stream._writeLength === stream._rLength || stream._rLength < stream._rHighWaterMark) {\n    __tsrNodeOnwrite(stream, null);\n  } else {\n    stream._kCallback = true;\n  }\n}\n\n// What a chunk's processing calls back when its passes are done (`_transform`'s callback).\nconst __TSR_DONE_WRITE = 1;\nconst __TSR_DONE_FLUSH = 2;\n\n// `_transform`'s callback with an error: the write's `onwrite(er)`; `final`'s (called from\n// 'prefinish' without a callback) destroys the stream.\nfunction __tsrNodeChunkFailed(stream: __TsrNodeZlib, kind: number, err: Error): void {\n  if (kind === __TSR_DONE_WRITE) __tsrNodeOnwrite(stream, err);\n  else if (kind === __TSR_DONE_FLUSH) __tsrNodeWritableDestroy(stream, err);\n}\n\nfunction __tsrNodeChunkDone(stream: __TsrNodeZlib, kind: number): void {\n  if (kind === __TSR_DONE_WRITE) __tsrNodeTransformWriteDone(stream);\n  else if (kind === __TSR_DONE_FLUSH) __tsrNodePush(stream, null);\n}\n\n// `_read`: ZlibBase's next pass when it waits for the readable side, then\n// `Transform.prototype._read`.\nfunction __tsrNodeTransformRead(stream: __TsrNodeZlib): void {\n  if (stream._readHook) {\n    stream._readHook = false;\n    stream._hAvailOutBefore = stream._chunkSize - stream._outOffset;\n    __tsrNodeHandleWrite(stream);\n  }\n  if (stream._kCallback) {\n    stream._kCallback = false;\n    __tsrNodeOnwrite(stream, null);\n  }\n}\n\n// ---- zlib.js ----\n\n// `ZlibBase.prototype._transform`: the finishing flush for the last chunk.\nfunction __tsrNodeZlibTransform(stream: __TsrNodeZlib, chunk: Uint8Array, cb: number): void {\n  let flushFlag = stream._defaultFlushFlag;\n  if ((stream._w & __TSR_W_ENDING) !== 0 && stream._wLength === chunk.length) {\n    // maxFlush(flush, finishFlush): the finishing flush is the stronger.\n    flushFlag = stream._finishFlushFlag;\n  }\n  __tsrNodeProcessChunk(stream, chunk, flushFlag, cb);\n}\n\nfunction __tsrNodeProcessChunk(stream: __TsrNodeZlib, chunk: Uint8Array, flushFlag: number, cb: number): void {\n  if (!stream._handleOpen) {\n    __tsrNodeNextTick(stream, __TSR_TICK_CHUNK_DONE).count = cb;\n    return;\n  }\n  stream._hBuffer = chunk;\n  stream._hCb = cb;\n  stream._hAvailOutBefore = stream._chunkSize - stream._outOffset;\n  stream._hAvailInBefore = chunk.length;\n  stream._hInOff = 0;\n  stream._hFlushFlag = flushFlag;\n  stream._hLater = false;\n  __tsrNodeHandleWrite(stream);\n}\n\n// `handle.write(...)`: one pass, which Node.js's thread pool runs; it completes in a later turn\n// of the event loop.\nfunction __tsrNodeHandleWrite(stream: __TsrNodeZlib): void {\n  stream._writeInProgress = true;\n  const input = stream._hBuffer.slice(stream._hInOff, stream._hInOff + stream._hAvailInBefore);\n  // A later pass of the same chunk is marked (+16) for the Brotli encoder, which encodes the\n  // chunk at its first pass.\n  const flush = stream._hFlushFlag + (stream._hLater ? 16 : 0);\n  stream._hLater = true;\n  const availOut = stream._hAvailOutBefore;\n  const tick = new __TsrNodeTick(stream, __TSR_TICK_PASS);\n  tick.input = input;\n  tick.flush = flush;\n  tick.availOut = availOut;\n  __tsrZlibHandleTurn(() => tick.run());\n}\n\n// The pass, run on the thread pool, and `AfterThreadPoolWork`.\nfunction __tsrNodePassDone(stream: __TsrNodeZlib, input: Uint8Array, flush: number, availOut: number): void {\n  const availInAfter = __tsrNodeHandlePass(stream, flush, input, availOut);\n  stream._writeInProgress = false;\n  if (availInAfter < 0) {\n    // `CheckError()` failed: `onerror` (zlibOnError).\n    const error = __tsrNodeHandleError(stream);\n    __tsrNodeWritableDestroy(stream, error);\n    stream._kError = error;\n    if (stream._pendingClose) __tsrNodeHandleClose(stream);\n    return;\n  }\n  const out = __tsrNodeHandleOutput(stream);\n  __tsrNodeProcessCallback(stream, availInAfter, availOut - out.length, out);\n  if (stream._pendingClose) __tsrNodeHandleClose(stream);\n}\n\nfunction __tsrNodeProcessCallback(stream: __TsrNodeZlib, availInAfter: number, availOutAfter: number, out: Uint8Array): void {\n  if (stream.destroyed) {\n    const cb = stream._hCb;\n    stream._hCb = 0;\n    __tsrNodeChunkDone(stream, cb);\n    return;\n  }\n  const inDelta = stream._hAvailInBefore - availInAfter;\n  stream.bytesWritten += inDelta;\n  const have = stream._hAvailOutBefore - availOutAfter;\n  let streamBufferIsFull = false;\n  if (have > 0) {\n    stream._outOffset += have;\n    streamBufferIsFull = !__tsrNodePush(stream, out);\n  }\n  if (stream.destroyed) {\n    const cb = stream._hCb;\n    stream._hCb = 0;\n    __tsrNodeChunkDone(stream, cb);\n    return;\n  }\n  if (availOutAfter === 0 || stream._outOffset >= stream._chunkSize) {\n    stream._hAvailOutBefore = stream._chunkSize;\n    stream._outOffset = 0;\n  }\n  if (availOutAfter === 0) {\n    // Not done: another pass.\n    stream._hInOff += inDelta;\n    stream._hAvailInBefore = availInAfter;\n    if (!streamBufferIsFull) {\n      stream._hAvailOutBefore = stream._chunkSize - stream._outOffset;\n      __tsrNodeHandleWrite(stream);\n    } else {\n      // The next pass waits for the readable side to be read (`self._read`).\n      stream._readHook = true;\n    }\n    return;\n  }\n  if (availInAfter > 0) {\n    // Input left with room for output: the stream ended early.\n    if (stream._rejectGarbage) {\n      const err = __tsrError_ERR_TRAILING_JUNK_AFTER_STREAM_END();\n      __tsrNodeWritableDestroy(stream, err);\n      const failed = stream._hCb;\n      stream._hCb = 0;\n      __tsrNodeChunkFailed(stream, failed, err);\n      return;\n    }\n    __tsrNodePush(stream, null);\n  }\n  const cb = stream._hCb;\n  stream._hCb = 0;\n  __tsrNodeChunkDone(stream, cb);\n}\n\nfunction __tsrNodeZlibClose(stream: __TsrNodeZlib): void {\n  if (!stream._handleOpen) return;\n  stream._handleOpen = false;\n  if (stream._writeInProgress) stream._pendingClose = true;\n  else __tsrNodeHandleClose(stream);\n}\n\nfunction __tsrNodeHandleClose(stream: __TsrNodeZlib): void {\n  stream._pendingClose = false;\n  const family = stream._family;\n  if (family === 0) __tsrZlibHandleClose(stream._handle); // family zlib\n  if (family === 1) __tsrBrotliHandleClose(stream._handle); // family brotli\n  if (family === 2) __tsrZstdHandleClose(stream._handle); // family zstd\n}\n\n// The handle's operations, by family. src/node-streams.mjs drops the lines (marked `// family`)\n// of the families the program does not use, whose host code would otherwise be built in.\nfunction __tsrNodeHandlePass(stream: __TsrNodeZlib, flush: number, input: Uint8Array, availOut: number): number {\n  const family = stream._family;\n  if (family === 0) return __tsrZlibHandleWrite(stream._handle, flush, input, availOut); // family zlib\n  if (family === 1) return __tsrBrotliHandleWrite(stream._handle, flush, input, availOut); // family brotli\n  if (family === 2) return __tsrZstdHandleWrite(stream._handle, flush, input, availOut); // family zstd\n  return -1;\n}\n\nfunction __tsrNodeHandleOutput(stream: __TsrNodeZlib): Uint8Array {\n  const family = stream._family;\n  if (family === 0) return __tsrZlibHandleOutput(stream._handle); // family zlib\n  if (family === 1) return __tsrBrotliHandleOutput(stream._handle); // family brotli\n  if (family === 2) return __tsrZstdHandleOutput(stream._handle); // family zstd\n  return new Uint8Array(0);\n}\n\nfunction __tsrNodeHandleError(stream: __TsrNodeZlib): Error {\n  const family = stream._family;\n  if (family === 0) return __tsrZlibHandleError(stream._handle); // family zlib\n  if (family === 1) return __tsrBrotliHandleError(stream._handle); // family brotli\n  if (family === 2) return __tsrZstdHandleError(stream._handle); // family zstd\n  return new Error('no handle');\n}\n\n// ---- the runtime's own 'error' listeners ----\n\n// An 'error' listener of the runtime (pipe's, end-of-stream's or pipeline's) as an object, run by\n// `__tsrNodeRunHook`, so the error goes on as the Error it is.\nconst __TSR_HOOK_PIPE = 1;\nconst __TSR_HOOK_EOS = 2;\nconst __TSR_HOOK_PIPELINE_STREAM = 3;\nconst __TSR_HOOK_PIPELINE_FINISH = 4;\n\nclass __TsrNodeHook {\n  kind: number;\n  pipe: __TsrNodePipe | null = null;\n  eos: __TsrNodeEos | null = null;\n  pipeline: __TsrNodePipeline | null = null;\n  constructor(kind: number) {\n    this.kind = kind;\n  }\n}\n\nfunction __tsrNodeAddErrorHook(stream: __TsrNodeZlib, hook: __TsrNodeHook, once: boolean, prepend: boolean): number {\n  const id = stream._onError.add((error: Error): void => {}, once, prepend);\n  stream._onError.hook(id, hook);\n  return id;\n}\n\nfunction __tsrNodeRunHook(hook: __TsrNodeHook, error: Error): void {\n  if (hook.kind === __TSR_HOOK_PIPE) {\n    const pipe = hook.pipe;\n    if (pipe !== null) __tsrNodePipeOnError(pipe, error);\n  } else if (hook.kind === __TSR_HOOK_EOS) {\n    const eos = hook.eos;\n    if (eos !== null) __tsrNodeEosCall(eos, error);\n  } else if (hook.kind === __TSR_HOOK_PIPELINE_STREAM) {\n    // pipeline's `onError`.\n    const pipeline = hook.pipeline;\n    if (pipeline !== null && error.name !== 'AbortError' && __tsrNodeErrorCode(error) !== 'ERR_STREAM_PREMATURE_CLOSE') {\n      __tsrNodePipelineFinishImpl(pipeline, error, false);\n    }\n  } else {\n    const pipeline = hook.pipeline;\n    if (pipeline !== null) __tsrNodePipelineFinish(pipeline, error);\n  }\n}\n\n// ---- end-of-stream.js ----\n\n// What `eos(stream, options, callback)` calls back: the program's callback (`close`), pipeline's\n// destroyer, pipeline's `finish`, or pipeline's pipe's handling of the source's end.\nconst __TSR_EOS_USER = 0;\nconst __TSR_EOS_DESTROYER = 1;\nconst __TSR_EOS_FINISH = 2;\nconst __TSR_EOS_PIPE_SOURCE = 3;\n\nclass __TsrNodeEos {\n  stream: __TsrNodeZlib;\n  readable: boolean;\n  writable: boolean;\n  kind: number;\n  // (Called as Node.js calls it: with no argument when the stream finished.)\n  user: ((error: Error | undefined) => void) | null = null;\n  destroyer: __TsrNodeDestroyer | null = null;\n  pipeline: __TsrNodePipeline | null = null;\n  willEmitClose: boolean = false;\n  writableFinished: boolean = false;\n  readableFinished: boolean = false;\n  called: boolean = false;\n  done: boolean = false;\n  endId: number = -1;\n  finishId: number = -1;\n  errorId: number = -1;\n  closeId: number = -1;\n\n  constructor(stream: __TsrNodeZlib, readable: boolean, writable: boolean, kind: number) {\n    this.stream = stream;\n    this.readable = readable;\n    this.writable = writable;\n    this.kind = kind;\n  }\n\n  // The cleanup function eos returns.\n  run(): void {\n    this.done = true;\n    const stream = this.stream;\n    stream._onFinish.remove(this.finishId);\n    stream._onEnd.remove(this.endId);\n    stream._onError.remove(this.errorId);\n    stream._onClose.remove(this.closeId);\n  }\n\n  onfinish(): void {\n    this.writableFinished = true;\n    if (this.stream.destroyed) this.willEmitClose = false;\n    if (this.willEmitClose && (!this.stream.readable || this.readable)) return;\n    if (!this.readable || this.readableFinished) __tsrNodeEosCall(this, null);\n  }\n\n  onend(): void {\n    this.readableFinished = true;\n    if (this.stream.destroyed) this.willEmitClose = false;\n    if (this.willEmitClose && (!this.stream.writable || this.writable)) return;\n    if (!this.writable || this.writableFinished) __tsrNodeEosCall(this, null);\n  }\n\n  onclose(): void {\n    const stream = this.stream;\n    const errored = stream._wErrored !== null ? stream._wErrored : stream._rErrored;\n    if (errored !== null) {\n      __tsrNodeEosCall(this, errored);\n      return;\n    }\n    if (this.readable && !this.readableFinished && !__tsrNodeReadableFinished(stream)) {\n      __tsrNodeEosCall(this, __tsrError_ERR_STREAM_PREMATURE_CLOSE());\n      return;\n    }\n    if (this.writable && !this.writableFinished && !__tsrNodeWritableFinished(stream)) {\n      __tsrNodeEosCall(this, __tsrError_ERR_STREAM_PREMATURE_CLOSE());\n      return;\n    }\n    __tsrNodeEosCall(this, null);\n  }\n\n  onclosed(): void {\n    const stream = this.stream;\n    __tsrNodeEosCall(this, stream._wErrored !== null ? stream._wErrored : stream._rErrored);\n  }\n}\n\nfunction __tsrNodeReadableFinished(stream: __TsrNodeZlib): boolean {\n  if ((stream._r & __TSR_ERRORED) !== 0) return false;\n  return (stream._r & __TSR_R_END_EMITTED) !== 0 || ((stream._r & __TSR_R_ENDED) !== 0 && stream._rLength === 0);\n}\n\nfunction __tsrNodeWritableFinished(stream: __TsrNodeZlib): boolean {\n  if ((stream._w & __TSR_W_FINISHED) !== 0) return true;\n  if ((stream._w & __TSR_ERRORED) !== 0) return false;\n  return (stream._w & __TSR_W_ENDED) !== 0 && stream._wLength === 0;\n}\n\n// The callback (once; not after the cleanup).\nfunction __tsrNodeEosCall(eos: __TsrNodeEos, error: Error | null): void {\n  if (eos.called || eos.done) return;\n  eos.called = true;\n  if (eos.kind === __TSR_EOS_USER) {\n    const callback = eos.user;\n    if (callback !== null) {\n      if (error === null) callback(undefined);\n      else callback(error);\n    }\n  } else if (eos.kind === __TSR_EOS_DESTROYER) {\n    const destroyer = eos.destroyer;\n    if (destroyer !== null) destroyer.finished = error === null;\n  } else if (eos.kind === __TSR_EOS_FINISH) {\n    const pipeline = eos.pipeline;\n    if (pipeline !== null) __tsrNodePipelineFinish(pipeline, error);\n  } else {\n    const pipeline = eos.pipeline;\n    if (pipeline !== null) __tsrNodePipelineSourceDone(pipeline, eos.stream, error);\n  }\n}\n\n// `eos(stream, { readable, writable }, callback)` of a zlib stream (readable and writable, so\n// it emits 'close' once both sides allow it).\nfunction __tsrNodeEos(eos: __TsrNodeEos): __TsrNodeEos {\n  const stream = eos.stream;\n  const readable = eos.readable;\n  const writable = eos.writable;\n  eos.willEmitClose = (stream._w & __TSR_AUTO_DESTROY) !== 0 && (stream._w & __TSR_EMIT_CLOSE) !== 0\n    && (stream._w & __TSR_CLOSED) === 0 && readable && writable;\n  eos.writableFinished = __tsrNodeWritableFinished(stream);\n  eos.readableFinished = __tsrNodeReadableFinished(stream);\n  eos.endId = stream._onEnd.add(() => eos.onend(), false, false);\n  eos.finishId = stream._onFinish.add(() => eos.onfinish(), false, false);\n  const hook = new __TsrNodeHook(__TSR_HOOK_EOS);\n  hook.eos = eos;\n  eos.errorId = __tsrNodeAddErrorHook(stream, hook, false, false);\n  eos.closeId = stream._onClose.add(() => eos.onclose(), false, false);\n  const willEmitClose = eos.willEmitClose;\n  if ((stream._r & __TSR_CLOSED) !== 0) {\n    process.nextTick(() => eos.onclose());\n  } else if ((stream._w & __TSR_ERROR_EMITTED) !== 0 || (stream._r & __TSR_ERROR_EMITTED) !== 0) {\n    if (!willEmitClose) process.nextTick(() => eos.onclosed());\n  } else if (!readable && (!willEmitClose || stream.readable && !__tsrNodeReadableFinished(stream))\n      && (eos.writableFinished || !stream.writable) && stream._wPendingcb === 0) {\n    process.nextTick(() => eos.onclosed());\n  } else if (!writable && (!willEmitClose || stream.writable && (stream._w & __TSR_W_ENDING) === 0)\n      && (eos.readableFinished || !stream.readable)) {\n    process.nextTick(() => eos.onclosed());\n  }\n  return eos;\n}\n\n// ---- pipeline.js ----\n\n// pipeline's `destroyer(stream, reading, writing)`.\nclass __TsrNodeDestroyer {\n  stream: __TsrNodeZlib;\n  finished: boolean = false;\n  constructor(stream: __TsrNodeZlib) {\n    this.stream = stream;\n  }\n\n  onclose(): void {\n    this.finished = true;\n  }\n}\n\nfunction __tsrNodeDestroyerDestroy(destroyer: __TsrNodeDestroyer, err: Error | null): void {\n  if (destroyer.finished) return;\n  destroyer.finished = true;\n  // destroyImpl.destroyer: a destroyed stream is left alone.\n  const stream = destroyer.stream;\n  if (stream.destroyed) return;\n  __tsrNodeWritableDestroy(stream, err !== null ? err : __tsrError_ERR_STREAM_DESTROYED('pipe'));\n}\n\nclass __TsrNodePipeline {\n  callback: (error: Error | undefined) => void;\n  callbackCalled: boolean = false;\n  error: Error | null = null;\n  destroys: __TsrNodeDestroyer[] = [];\n  // The cleanups run when the pipeline finishes without an error: end-of-stream cleanups and\n  // 'error' listeners to remove.\n  cleanups: __TsrNodeEos[] = [];\n  errorStreams: __TsrNodeZlib[] = [];\n  errorIds: number[] = [];\n  finishCount: number = 0;\n  constructor(callback: (error: Error | undefined) => void) {\n    this.callback = callback;\n  }\n\n  callBack(): void {\n    __tsrNodePipelineCallBack(this);\n  }\n\n  finishOk(): void {\n    __tsrNodePipelineFinish(this, null);\n  }\n}\n\nfunction __tsrNodePipelineFinish(pipeline: __TsrNodePipeline, err: Error | null): void {\n  pipeline.finishCount--;\n  __tsrNodePipelineFinishImpl(pipeline, err, pipeline.finishCount === 0);\n}\n\nfunction __tsrNodePipelineFinishImpl(pipeline: __TsrNodePipeline, err: Error | null, final: boolean): void {\n  const current = pipeline.error;\n  if (err !== null && (current === null || __tsrNodeErrorCode(current) === 'ERR_STREAM_PREMATURE_CLOSE')) pipeline.error = err;\n  if (pipeline.error === null && !final) return;\n  const destroys = pipeline.destroys.slice();\n  pipeline.destroys = [];\n  for (const destroyer of destroys) __tsrNodeDestroyerDestroy(destroyer, pipeline.error);\n  if (final) {\n    if (pipeline.error === null) {\n      for (const cleanup of pipeline.cleanups) cleanup.run();\n      for (let i = 0; i < pipeline.errorStreams.length; i++) pipeline.errorStreams[i]!._onError.remove(pipeline.errorIds[i]!);\n    }\n    process.nextTick(() => pipeline.callBack());\n  }\n}\n\nfunction __tsrNodePipelineCallBack(pipeline: __TsrNodePipeline): void {\n  if (pipeline.callbackCalled) return;\n  pipeline.callbackCalled = true;\n  const callback = pipeline.callback;\n  // `process.nextTick(callback, error)`: `error` is undefined unless the pipeline failed.\n  const error = pipeline.error;\n  if (error === null) callback(undefined);\n  else callback(error);\n}\n\n// `pipeline(...streams, callback)` of zlib streams.\nfunction __tsrNodePipeline(streams: __TsrNodeZlib[], callback: (error: Error | undefined) => void): __TsrNodeZlib {\n  const pipeline = new __TsrNodePipeline(callback);\n  let ret: __TsrNodeZlib = streams[0]!;\n  for (let i = 0; i < streams.length; i++) {\n    const stream = streams[i]!;\n    const reading = i < streams.length - 1;\n    const writing = i > 0;\n    const isLastStream = i === streams.length - 1;\n    if (i + 1 < streams.length) {\n      const next = streams[i + 1]!;\n      if (next.closed || next.destroyed) throw __tsrError_ERR_STREAM_UNABLE_TO_PIPE();\n    }\n    // destroyer(stream, reading, writing)\n    const destroyer = new __TsrNodeDestroyer(stream);\n    stream._onClose.add(() => destroyer.onclose(), false, false);\n    const eos = new __TsrNodeEos(stream, reading, writing, __TSR_EOS_DESTROYER);\n    eos.destroyer = destroyer;\n    __tsrNodeEos(eos);\n    pipeline.destroys.push(destroyer);\n    if (stream.readable && isLastStream) pipeline.cleanups.push(eos);\n    const hook = new __TsrNodeHook(__TSR_HOOK_PIPELINE_STREAM);\n    hook.pipeline = pipeline;\n    const errorId = __tsrNodeAddErrorHook(stream, hook, false, false);\n    if (stream.readable && isLastStream) {\n      pipeline.errorStreams.push(stream);\n      pipeline.errorIds.push(errorId);\n    }\n    if (i > 0) {\n      pipeline.finishCount += 2;\n      const cleanup = __tsrNodePipelinePipe(pipeline, ret, stream);\n      if (stream.readable && isLastStream) pipeline.cleanups.push(cleanup);\n    }\n    ret = stream;\n  }\n  return ret;\n}\n\n// pipeline's `pipe(src, dst, finish, finishOnlyHandleError, { end: true })`.\nclass __TsrNodePipelineEnd {\n  pipeline: __TsrNodePipeline;\n  dst: __TsrNodeZlib;\n  ended: boolean = false;\n\n  constructor(pipeline: __TsrNodePipeline, dst: __TsrNodeZlib) {\n    this.pipeline = pipeline;\n    this.dst = dst;\n  }\n\n  onclose(): void {\n    if (!this.ended) __tsrNodePipelineFinishImpl(this.pipeline, __tsrError_ERR_STREAM_PREMATURE_CLOSE(), false);\n  }\n\n  endFn(): void {\n    this.ended = true;\n    __tsrNodeEnd(this.dst, null, null);\n  }\n}\n\nfunction __tsrNodePipelinePipe(pipeline: __TsrNodePipeline, src: __TsrNodeZlib, dst: __TsrNodeZlib): __TsrNodeEos {\n  const state = new __TsrNodePipelineEnd(pipeline, dst);\n  dst._onClose.add(() => state.onclose(), false, false);\n  __tsrNodePipe(src, dst, false);\n  if (__tsrNodeReadableFinished(src)) process.nextTick(() => state.endFn());\n  else src._onEnd.add(() => state.endFn(), true, false);\n  const source = new __TsrNodeEos(src, true, false, __TSR_EOS_PIPE_SOURCE);\n  source.pipeline = pipeline;\n  __tsrNodeEos(source);\n  const destination = new __TsrNodeEos(dst, false, true, __TSR_EOS_FINISH);\n  destination.pipeline = pipeline;\n  return __tsrNodeEos(destination);\n}\n\n// The end of the source of pipeline's pipe: a premature close of a source that has ended waits\n// for its 'end' (or 'error').\nfunction __tsrNodePipelineSourceDone(pipeline: __TsrNodePipeline, src: __TsrNodeZlib, err: Error | null): void {\n  if (err !== null && __tsrNodeErrorCode(err) === 'ERR_STREAM_PREMATURE_CLOSE'\n      && (src._r & __TSR_R_ENDED) !== 0 && (src._r & __TSR_ERRORED) === 0 && (src._r & __TSR_ERROR_EMITTED) === 0) {\n    src._onEnd.add(() => pipeline.finishOk(), true, false);\n    const hook = new __TsrNodeHook(__TSR_HOOK_PIPELINE_FINISH);\n    hook.pipeline = pipeline;\n    __tsrNodeAddErrorHook(src, hook, true, false);\n  } else {\n    __tsrNodePipelineFinish(pipeline, err);\n  }\n}\n\n// `finished(stream, callback)` of node:stream (end-of-stream's `eos` with no options): the\n// cleanup function it returns removes its listeners, after which the callback is not called.\nfunction __tsrNodeFinished(stream: __TsrNodeZlib, callback: (error: Error | undefined) => void): () => void {\n  const eos = new __TsrNodeEos(stream, true, true, __TSR_EOS_USER);\n  eos.user = callback;\n  __tsrNodeEos(eos);\n  return (): void => eos.run();\n}\n\n// @web-adapters: the rest is added only to a program that names CompressionStream or\n// DecompressionStream.\n// ---- for Node.js's webstreams adapters (CompressionStream, DecompressionStream) ----\n\n// `isFinished(stream)` of lib/internal/streams/utils.js.\nfunction __tsrNodeIsFinished(stream: __TsrNodeZlib): boolean {\n  if (stream.destroyed) return true;\n  // isReadable: readable and not finished (an errored stream has not finished reading).\n  const readFinished = (stream._r & __TSR_ERRORED) === 0 && (stream._r & __TSR_R_END_EMITTED) !== 0;\n  if (stream.readable && !readFinished) return false;\n  // isWritable: writable and not ended.\n  const writeEnded = __tsrNodeIsWritableEnded(stream);\n  if (stream.writable && !writeEnded) return false;\n  return true;\n}\n\n// `isWritableEnded(stream)` of lib/internal/streams/utils.js.\nfunction __tsrNodeIsWritableEnded(stream: __TsrNodeZlib): boolean {\n  if (stream.writableEnded) return true;\n  if ((stream._w & __TSR_ERRORED) !== 0) return false;\n  return (stream._w & __TSR_W_ENDED) !== 0;\n}\n\n// `destroyer(stream, err)` of lib/internal/streams/destroy.js (node:stream's `destroy`), with the\n// reason a web stream was cancelled or aborted with: a falsy reason destroys an unfinished stream\n// with an AbortError.\nfunction __tsrNodeDestroyStream(stream: __TsrNodeZlib, reason: unknown): void {\n  if (stream.destroyed) return;\n  let err: Error | null = null;\n  if (__tsrZlibReasonTruthy(reason)) err = __tsrZlibReasonError(reason);\n  else if (!__tsrNodeIsFinished(stream)) err = __tsrZlibAbortError();\n  __tsrNodeWritableDestroy(stream, err);\n}\n\n// `lazyZlib().createDeflate()` and the others, as `CompressionStream` (`compress`) and\n// `DecompressionStream` make them for a format: 0 'deflate', 1 'deflate-raw', 2 'gzip',\n// 3 'brotli'. DecompressionStream's zlib inflaters reject garbage after the end.\nfunction __tsrNodeZlibForFormat(compress: boolean, format: number): __TsrNodeZlib {\n  if (compress) {\n    if (format === 0) return new __TsrNodeZlib(1, __tsrZlibStreamOpen(1, undefined, 'createDeflate')); // family zlib\n    if (format === 1) return new __TsrNodeZlib(5, __tsrZlibStreamOpen(5, undefined, 'createDeflateRaw')); // family zlib\n    if (format === 2) return new __TsrNodeZlib(3, __tsrZlibStreamOpen(3, undefined, 'createGzip')); // family zlib\n    if (format === 3) return new __TsrNodeZlib(9, __tsrZlibStreamOpen(9, undefined, 'createBrotliCompress')); // family brotli\n  } else {\n    if (format === 0) return __tsrNodeRejectingGarbage(new __TsrNodeZlib(2, __tsrZlibStreamOpen(2, undefined, 'createInflate'))); // family zlib\n    if (format === 1) return new __TsrNodeZlib(6, __tsrZlibStreamOpen(6, undefined, 'createInflateRaw')); // family zlib\n    if (format === 2) return __tsrNodeRejectingGarbage(new __TsrNodeZlib(4, __tsrZlibStreamOpen(4, undefined, 'createGunzip'))); // family zlib\n    if (format === 3) return new __TsrNodeZlib(8, __tsrZlibStreamOpen(8, undefined, 'createBrotliDecompress')); // family brotli\n  }\n  throw new Error('ts-to-rust: this compression format is not compiled');\n}\n\nfunction __tsrNodeRejectingGarbage(stream: __TsrNodeZlib): __TsrNodeZlib {\n  stream._rejectGarbage = true;\n  return stream;\n}\n".replace(/^(?:\/\/[^\n]*\n)+/u, "");
 var ZLIB_MODULES = /* @__PURE__ */ new Set(["node:zlib", "zlib"]);
 var STREAM_MODULES = /* @__PURE__ */ new Set(["node:stream", "stream"]);
 var STREAM_PROMISES_MODULES = /* @__PURE__ */ new Set(["node:stream/promises", "stream/promises"]);
@@ -29833,6 +29901,63 @@ var CONCRETE = /* @__PURE__ */ new Set([
 ]);
 var hasNodeUtil = (text2) => /\bfrom\s*['"](?:node:)?util['"]|require\s*\(\s*['"](?:node:)?util['"]/u.test(text2);
 var TYPE_FLAGS = typescript_default.TypeFormatFlags.NoTruncation | typescript_default.TypeFormatFlags.UseFullyQualifiedType;
+function moduleTypeText(checker, type, node, flags = TYPE_FLAGS) {
+  const localDeclaration = (symbol) => Boolean(symbol?.declarations?.some((declaration) => (typescript_default.isTypeAliasDeclaration(declaration) || typescript_default.isInterfaceDeclaration(declaration) || typescript_default.isClassLike(declaration) || typescript_default.isTypeParameterDeclaration(declaration)) && !typescript_default.isSourceFile(declaration.parent) && !typescript_default.isModuleBlock(declaration.parent)));
+  const seen = /* @__PURE__ */ new Set();
+  const mentionsLocal = (item) => {
+    if (seen.has(item)) return false;
+    seen.add(item);
+    try {
+      if (localDeclaration(item.aliasSymbol) || localDeclaration(item.symbol)) return true;
+      if (item.isUnionOrIntersection()) return item.types.some(mentionsLocal);
+      if (item.aliasTypeArguments?.some(mentionsLocal)) return true;
+      if (item.objectFlags & typescript_default.ObjectFlags.Reference && checker.getTypeArguments(item).some(mentionsLocal)) return true;
+      if (item.flags & typescript_default.TypeFlags.Object && !(item.objectFlags & typescript_default.ObjectFlags.Reference) && item.symbol?.flags & typescript_default.SymbolFlags.TypeLiteral) {
+        return item.getProperties().some((property2) => mentionsLocal(checker.getTypeOfSymbolAtLocation(property2, node)));
+      }
+      return false;
+    } finally {
+      seen.delete(item);
+    }
+  };
+  const paren = (text2) => /[|&]/u.test(text2) && !/^[[{(]/u.test(text2) ? `(${text2})` : text2;
+  const write = (item) => {
+    if (!mentionsLocal(item)) return checker.typeToString(item, node, flags);
+    if (item.isUnion()) return item.types.map((part) => paren(write(part))).join(" | ");
+    if (item.isIntersection()) return item.types.map((part) => paren(write(part))).join(" & ");
+    if (localDeclaration(item.symbol) && !(item.symbol.flags & (typescript_default.SymbolFlags.Interface | typescript_default.SymbolFlags.TypeLiteral))) return void 0;
+    if (checker.isArrayType(item)) {
+      const element = write(checker.getTypeArguments(item)[0]);
+      return element === void 0 ? void 0 : `${item.symbol?.name === "ReadonlyArray" ? "readonly " : ""}(${element})[]`;
+    }
+    if (checker.isTupleType(item)) {
+      const flagsOf = item.target.elementFlags;
+      const parts = checker.getTypeArguments(item).map((part, index) => {
+        const text2 = write(part);
+        if (text2 === void 0) return void 0;
+        return flagsOf[index] & typescript_default.ElementFlags.Rest ? `...(${text2})[]` : flagsOf[index] & typescript_default.ElementFlags.Optional ? `(${text2})?` : text2;
+      });
+      return parts.includes(void 0) ? void 0 : `${item.target.readonly ? "readonly " : ""}[${parts.join(", ")}]`;
+    }
+    if (item.objectFlags & typescript_default.ObjectFlags.Reference && !localDeclaration(item.symbol)) {
+      const args = checker.getTypeArguments(item).map(write);
+      return args.includes(void 0) || !item.symbol ? void 0 : `${item.symbol.name}<${args.join(", ")}>`;
+    }
+    if (!(item.flags & typescript_default.TypeFlags.Object) || item.getCallSignatures().length || item.getConstructSignatures().length || checker.getIndexInfosOfType(item).length) return void 0;
+    const fields = [];
+    for (const property2 of item.getProperties()) {
+      if (!/^[A-Za-z_$][\w$]*$/u.test(property2.name)) return void 0;
+      const declaration = property2.valueDeclaration;
+      const readonly = declaration && typescript_default.getCombinedModifierFlags(declaration) & typescript_default.ModifierFlags.Readonly ? "readonly " : "";
+      const optional = property2.flags & typescript_default.SymbolFlags.Optional;
+      const text2 = write(checker.getTypeOfSymbolAtLocation(property2, node));
+      if (text2 === void 0) return void 0;
+      fields.push(`${readonly}${property2.name}${optional ? "?" : ""}: ${text2};`);
+    }
+    return `{ ${fields.join(" ")} }`;
+  };
+  return write(type);
+}
 var OBJECT_MEMBERS = "the members of a set or the keys of a map are objects, which Node.js matches deeply rather than by identity";
 function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
   let changed = false;
@@ -29847,7 +29972,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
   return changed;
   function deepTools(call) {
     const unsupported3 = (why = "its values are of types compiled code cannot compare as Node.js does") => fail3(call, `util.isDeepStrictEqual of these values is unsupported: ${why}`);
-    const text2 = (type) => checker.typeToString(type, call, TYPE_FLAGS);
+    const text2 = (type) => moduleTypeText(checker, type, call) ?? unsupported3("its values are of a type declared in the function that generated code cannot name");
     const library = (type) => {
       const declarations2 = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
       return declarations2.length > 0 && declarations2.every((decl) => decl.getSourceFile().isDeclarationFile);
@@ -30344,7 +30469,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
     }
     function callbackifiedCall(target, parameters, result, use) {
       const library = (type) => (type.symbol?.declarations ?? []).length > 0 && type.symbol.declarations.every((decl) => decl.getSourceFile().isDeclarationFile);
-      const typeText = (type) => checker.typeToString(type, use, TYPE_FLAGS);
+      const typeText = (type) => moduleTypeText(checker, type, use) ?? fail3(use, "a callbackified function of a type declared in the function is unsupported (generated code cannot name it)");
       if (use.arguments.length !== parameters.length + 1) {
         fail3(use, `a callbackified function takes the function's ${parameters.length} argument(s), then the callback`);
       }
@@ -30428,7 +30553,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
       if (fn.typeParameters?.length) fail3(target, "util.deprecate of a generic function is unsupported");
       const signatures = checker.getTypeAtLocation(target).getCallSignatures();
       if (signatures.length !== 1) fail3(target, "util.deprecate takes a function with one signature");
-      const typeText = (type) => checker.typeToString(type, call, TYPE_FLAGS);
+      const typeText = (type) => moduleTypeText(checker, type, call) ?? fail3(call, "util.deprecate of a function of a type declared in the function is unsupported (generated code cannot name it)");
       const params = [];
       const args = [];
       for (const [index, parameter] of fn.parameters.entries()) {
@@ -30509,8 +30634,9 @@ ${lines.map((line) => "  " + line).join("\n")}
                 "return true;"
               ];
             }
+            // The same Date is equal to itself even when invalid (Node.js checks identity first).
             case "date":
-              return ["return a.getTime() === b.getTime();"];
+              return ["return a === b || a.getTime() === b.getTime();"];
             case "typed": {
               if (nameOf2(tx) !== nameOf2(ty)) unsupported3("they are typed arrays of different types");
               const element = /^Big/u.test(nameOf2(tx)) ? "bigint" : "number";
@@ -30695,7 +30821,7 @@ ${lines.map((line) => "  " + line).join("\n")}
           return name;
         }
         if (kind === "date") {
-          emit(name, ["return a.getTime() === b.getTime();"]);
+          emit(name, ["return a === b || a.getTime() === b.getTime();"]);
           return name;
         }
         if (kind === "typed") {
@@ -31594,6 +31720,10 @@ function lowerConstructorValues({ program, checker, files, entry, fail: fail3, e
       }
       if ((typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node)) && isValueSite(node)) {
         const info = classNamed(node);
+        if (info && typescript_default.canHaveDecorators(info.node) && typescript_default.getDecorators(info.node)?.length && classNames && !classNames.get("\0decorated class values")) {
+          deferred.push(node);
+          return;
+        }
         if (info) {
           let family = contextFamily(node);
           if (info.local && (family === "own" || family?.static)) family = "skip";
@@ -31629,6 +31759,7 @@ function lowerConstructorValues({ program, checker, files, entry, fail: fail3, e
   };
   if (deferred.length && classNames) {
     classNames.set("\0deferred class values", true);
+    classNames.set("\0decorated class values", true);
     return false;
   }
   if (deferred.length) fail3(deferred[0], `${deferred[0].text} holds the class a mixin call made, and passing or storing it as a class value is unsupported here`);
@@ -32945,6 +33076,20 @@ var outermost = (node) => {
   while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
 };
+var valueRead = (use) => {
+  const parent = use.parent;
+  if (typescript_default.isExpressionStatement(parent) || typescript_default.isVoidExpression(parent)) return false;
+  if (typescript_default.isForStatement(parent) && (parent.incrementor === use || parent.initializer === use)) return false;
+  if (typescript_default.isBinaryExpression(parent)) {
+    const kind = parent.operatorToken.kind;
+    if (kind === K18.CommaToken) return parent.right === use && valueRead(outermost(parent));
+    if ([K18.AmpersandAmpersandToken, K18.BarBarToken, K18.QuestionQuestionToken].includes(kind)) {
+      return parent.left === use || valueRead(outermost(parent));
+    }
+  }
+  if (typescript_default.isConditionalExpression(parent) && parent.condition !== use) return valueRead(outermost(parent));
+  return true;
+};
 var isFunctionLike2 = (node) => typescript_default.isFunctionDeclaration(node) || typescript_default.isFunctionExpression(node) || typescript_default.isArrowFunction(node) || typescript_default.isMethodDeclaration(node) || typescript_default.isConstructorDeclaration(node) || typescript_default.isGetAccessorDeclaration(node) || typescript_default.isSetAccessorDeclaration(node);
 var isDestructuring = (node) => typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K18.EqualsToken && (typescript_default.isArrayLiteralExpression(strip3(node.left)) || typescript_default.isObjectLiteralExpression(strip3(node.left)));
 var statementPlace = (node) => typescript_default.isBlock(node.parent) || typescript_default.isSourceFile(node.parent) || typescript_default.isCaseClause(node.parent) || typescript_default.isDefaultClause(node.parent) || typescript_default.isModuleBlock(node.parent);
@@ -33352,7 +33497,11 @@ function destructuringAssignment(context, node) {
     if (!claim(context, outer)) return true;
     let loop = outer;
     while (typescript_default.isLabeledStatement(loop)) loop = loop.statement;
-    commaAssignment(context, node, outer, { loop: typescript_default.isForStatement(loop) ? loop : void 0, where: "used as a value here", needValue: true });
+    commaAssignment(context, node, outer, {
+      loop: typescript_default.isForStatement(loop) ? loop : void 0,
+      where: "used as a value here",
+      needValue: valueRead(use)
+    });
     return true;
   }
   const { statements, value } = lowerDestructuring(context, node, true);
@@ -33636,6 +33785,11 @@ function commaAssignment(context, node, outer, { loop, head, where, needValue = 
       fail3(source.node ?? pattern, `a destructuring assignment ${where} takes arrays, tuples and objects (an iterator would run code between its parts)`);
     }
     let from = source.temp;
+    if (!from && !needValue && array && made && typescript_default.isIdentifier(made)) {
+      const symbol = checker.getSymbolAtLocation(made);
+      const assigned2 = parts.some((part) => !part.omitted && typescript_default.isIdentifier(part.target) && checker.getSymbolAtLocation(part.target) === symbol);
+      if (symbol && !assigned2) from = text2(made);
+    }
     if (!from) {
       from = temp(typeText(type));
       steps.push(`${from} = ${text2(source.node)}`);
@@ -34476,10 +34630,14 @@ function collect2(files, checker, assigned2, fail3) {
       return name;
     };
     const context = { file, checker, assigned: assigned2, fail: fail3, fresh, list, classes, used };
+    const calls = [];
     (function visit(node) {
       if (methodArgument(context, node) || functionProperty(context, node) || functionText(context, node)) return;
+      const call = immediateCall(node);
+      if (call) calls.push(call);
       typescript_default.forEachChild(node, visit);
     })(file);
+    for (const call of calls.sort((a, b) => a.end - b.end)) nameImmediateCall(context, call);
     if (list.length) edits.set(file, list);
   }
   return edits;
@@ -34578,7 +34736,7 @@ function methodArgument(context, node) {
   if (!declarations2.length) return false;
   const declared = declarations2[0];
   const fromLib = isLibFile2(declared.getSourceFile());
-  if (typescript_default.isIdentifier(node) && !fromLib) return false;
+  if (typescript_default.isIdentifier(node) && !fromLib) return promiseCallback(context, node, symbol, declarations2);
   const place = callbackCall(context, node);
   if (!place) return false;
   const label = node.getText(context.file);
@@ -34665,6 +34823,82 @@ function ${bind}(object: ${texts[0]}): ${texts[1]} { return (${names.join(", ")}
     start: node.getStart(context.file),
     end: node.end,
     text: `(${names.join(", ")}) => ${label}(${names.join(", ")})`
+  });
+  return true;
+}
+function immediateCall(node) {
+  if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isParenthesizedExpression(node.expression)) return void 0;
+  const fn = strip4(node.expression);
+  if (!(typescript_default.isArrowFunction(fn) || typescript_default.isFunctionExpression(fn)) || fn.asteriskToken || fn.typeParameters?.length) return void 0;
+  let statement = node.parent;
+  for (; statement && !typescript_default.isStatement(statement); statement = statement.parent) {
+    if (typescript_default.isFunctionLike(statement) || typescript_default.isClassLike(statement) || typescript_default.isClassStaticBlockDeclaration(statement)) return void 0;
+  }
+  if (!statement || typescript_default.isIterationStatement(statement, true) || typescript_default.isFunctionDeclaration(statement) || typescript_default.isClassDeclaration(statement)) return void 0;
+  const parent = statement.parent;
+  if (!(typescript_default.isBlock(parent) || typescript_default.isSourceFile(parent) || typescript_default.isModuleBlock(parent) || typescript_default.isCaseClause(parent) || typescript_default.isDefaultClause(parent))) return void 0;
+  return { statement, callee: node.expression, fn, end: node.expression.end };
+}
+function editedParts(context, start, end, taken) {
+  const parts = [];
+  let at = start;
+  const inside4 = context.list.filter((edit) => !taken.has(edit) && edit.end > start && edit.start < end);
+  if (inside4.some((edit) => edit.start < start || edit.end > end)) return void 0;
+  for (const edit of inside4.sort((a, b) => a.start - b.start || (a.start === a.end ? 0 : 1) - (b.start === b.end ? 0 : 1))) {
+    if (edit.start < at) return void 0;
+    if (edit.start > at) parts.push({ text: context.file.text.slice(at, edit.start), origin: at, verbatim: true });
+    for (const part of edit.parts ?? [{ text: edit.text }]) parts.push({ ...part, origin: part.origin ?? edit.origin ?? edit.start });
+    at = edit.end;
+    taken.add(edit);
+  }
+  if (at < end) parts.push({ text: context.file.text.slice(at, end), origin: at, verbatim: true });
+  return parts;
+}
+function nameImmediateCall(context, { statement, callee, fn }) {
+  const { file } = context;
+  const start = statement.getStart(file);
+  const taken = /* @__PURE__ */ new Set();
+  const before = editedParts(context, start, callee.getStart(file), taken);
+  const body = before && editedParts(context, fn.getStart(file), fn.end, taken);
+  if (!body) return;
+  if (context.list.some((edit) => !taken.has(edit) && edit.start < callee.end && edit.end > callee.getStart(file))) return;
+  context.list.splice(0, context.list.length, ...context.list.filter((edit) => !taken.has(edit)));
+  const name = context.fresh("__tsr_call");
+  const line = file.text.lastIndexOf("\n", start - 1) + 1;
+  const indent = /^[ \t]*$/u.test(file.text.slice(line, start)) ? file.text.slice(line, start) : " ";
+  const parts = [{ text: `const ${name} = ` }, ...body, { text: `;
+${indent}` }, ...before, { text: name }];
+  context.list.push({ start, end: callee.end, origin: start, parts, text: parts.map((part) => part.text).join("") });
+}
+function promiseCallback(context, node, symbol, declarations2) {
+  const call = node.parent;
+  if (!typescript_default.isCallExpression(call) || !call.arguments.includes(node)) return false;
+  const callee = strip4(call.expression);
+  if (!typescript_default.isPropertyAccessExpression(callee) || !["then", "catch", "finally"].includes(callee.name.text)) return false;
+  if (context.assigned.has(symbol)) return false;
+  const place = callbackCall(context, node);
+  if (!place?.lib || place.array) return false;
+  let fn;
+  if (declarations2.every(typescript_default.isFunctionDeclaration)) fn = declarations2.find((item) => item.body);
+  else if (declarations2.length === 1 && typescript_default.isVariableDeclaration(declarations2[0]) && declarations2[0].parent.flags & typescript_default.NodeFlags.Const && declarations2[0].initializer && declarations2[0].getSourceFile() === context.file && declarations2[0].end < node.getStart(context.file)) {
+    const value = strip4(declarations2[0].initializer);
+    if (typescript_default.isArrowFunction(value) || typescript_default.isFunctionExpression(value)) fn = value;
+  }
+  if (!fn || fn.asteriskToken || ownParameters(fn).some((parameter) => parameter.dotDotDotToken)) return false;
+  const supplied = contextualCount(context, node);
+  if (supplied === void 0) return false;
+  const parameters = ownParameters(fn).slice(0, supplied);
+  const names = parameters.map(() => context.fresh());
+  const typed = parameters.map((parameter, index) => {
+    let text2 = parameter.type && parameter.getSourceFile() === context.file ? parameter.type.getText(context.file) : context.checker.typeToString(context.checker.getTypeAtLocation(parameter), void 0, typescript_default.TypeFormatFlags.NoTruncation);
+    if (/\bimport\(/u.test(text2)) return names[index];
+    if (parameter.questionToken) text2 += " | undefined";
+    return `${names[index]}: ${text2}`;
+  });
+  context.list.push({
+    start: node.getStart(context.file),
+    end: node.end,
+    text: `(${typed.join(", ")}) => ${node.text}(${names.join(", ")})`
   });
   return true;
 }
@@ -38413,6 +38647,7 @@ var READS_ONLY = new Set([...KEEPS_LENGTH].filter((name) => !["push", "unshift",
 var INDEXED = /* @__PURE__ */ new Set(["forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "flatMap"]);
 var SEARCHES = /* @__PURE__ */ new Set(["indexOf", "lastIndexOf", "findIndex", "findLastIndex"]);
 var MATH_INTEGER = /* @__PURE__ */ new Set(["floor", "ceil", "trunc", "round"]);
+var ASSUMED_BITS = 512;
 var LIBRARY_READS = /* @__PURE__ */ new Set([
   "log",
   "info",
@@ -38469,8 +38704,23 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
       const base = pathOf(node.expression);
       return base && [...base, node.name.text];
     }
+    if (typescript_default.isElementAccessExpression(node) && !node.questionDotToken) {
+      const base = pathOf(node.expression);
+      const argument = strip6(node.argumentExpression);
+      const value = literal(argument);
+      if (!base) return void 0;
+      if (isInteger2(value) && value >= 0) return [...base, indexPart(value)];
+      const symbol = typescript_default.isIdentifier(argument) && symbolOf2(argument);
+      return symbol ? [...base, indexPart(symbol)] : void 0;
+    }
     return void 0;
   }
+  const indexParts = /* @__PURE__ */ new Map();
+  function indexPart(key) {
+    if (!indexParts.has(key)) indexParts.set(key, { index: key });
+    return indexParts.get(key);
+  }
+  const isIndexPart = (part) => typeof part === "object" && part !== null && "index" in part;
   const samePath = (left, right) => Boolean(left && right) && left.length === right.length && left.every((part, i) => part === right[i]);
   const isPath = (node, path) => samePath(pathOf(node), path);
   const isLength = (node, path) => {
@@ -38537,53 +38787,185 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     }
   }
   const facts = /* @__PURE__ */ new Map();
+  const computing = [];
+  const NO_FACTS = { integer: false, nonNegative: false, bits: Infinity };
   function numberFacts(declaration) {
     if (facts.has(declaration)) return facts.get(declaration);
-    facts.set(declaration, { integer: false, nonNegative: false });
-    let result = { integer: false, nonNegative: false };
-    if (typescript_default.isParameter(declaration)) {
-      result = callbackIndex(declaration) && !writesOf(declaration).length ? { integer: true, nonNegative: true } : result;
-    } else if (indexLoop(declaration)) {
-      result = writesOf(declaration).length ? result : { integer: true, nonNegative: true };
-    } else if (typescript_default.isVariableDeclaration(declaration) && typescript_default.isIdentifier(declaration.name)) {
-      if (declaration.initializer) {
-        let integer2 = isIntegral(declaration.initializer);
-        let nonNegative = isNonNegative(declaration.initializer);
-        for (const write of isConst(declaration) ? [] : writesOf(declaration)) {
-          if (typescript_default.isPrefixUnaryExpression(write) || typescript_default.isPostfixUnaryExpression(write)) {
-            if (write.operator === K23.MinusMinusToken) nonNegative = false;
-          } else if (typescript_default.isBinaryExpression(write)) {
-            const kind = write.operatorToken.kind;
-            if (kind === K23.EqualsToken || kind === K23.PlusEqualsToken || kind === K23.AsteriskEqualsToken) {
-              integer2 &&= isIntegral(write.right);
-              nonNegative &&= isNonNegative(write.right);
-            } else if (kind === K23.MinusEqualsToken) {
-              integer2 &&= isIntegral(write.right);
-              nonNegative = false;
-            } else if ([
-              K23.BarEqualsToken,
-              K23.AmpersandEqualsToken,
-              K23.CaretEqualsToken,
-              K23.LessThanLessThanEqualsToken,
-              K23.GreaterThanGreaterThanEqualsToken
-            ].includes(kind)) {
-              nonNegative &&= kind === K23.AmpersandEqualsToken && isNonNegative(write.right);
-            } else if (kind === K23.GreaterThanGreaterThanGreaterThanEqualsToken) {
-            } else {
-              integer2 = false;
-              nonNegative = false;
-            }
-          } else {
-            integer2 = false;
-            nonNegative = false;
-          }
-        }
-        result = { integer: integer2, nonNegative };
-      }
+    const at = computing.findIndex((frame2) => frame2.declaration === declaration);
+    if (at >= 0) {
+      for (let i = at + 1; i < computing.length; i++) computing[i].assumes = true;
+      return { integer: true, nonNegative: true, bits: ASSUMED_BITS };
     }
-    facts.set(declaration, result);
+    const frame = { declaration, assumes: false };
+    computing.push(frame);
+    let result;
+    try {
+      result = declarationFacts(declaration);
+    } finally {
+      computing.pop();
+    }
+    if (!frame.assumes) facts.set(declaration, result);
     return result;
   }
+  function declarationFacts(declaration) {
+    if (typescript_default.isParameter(declaration)) {
+      if (writesOf(declaration).length) return NO_FACTS;
+      if (callbackIndex(declaration)) return { integer: true, nonNegative: true, bits: 32 };
+      return callerFacts(declaration) ?? NO_FACTS;
+    }
+    if (indexLoop(declaration)) return writesOf(declaration).length ? NO_FACTS : { integer: true, nonNegative: true, bits: 32 };
+    if (typescript_default.isPropertyDeclaration(declaration)) return fieldFacts(declaration) ?? NO_FACTS;
+    if (!typescript_default.isVariableDeclaration(declaration) || !typescript_default.isIdentifier(declaration.name) || !declaration.initializer) return NO_FACTS;
+    const symbol = symbolOf2(declaration.name);
+    return valueFacts(
+      declaration.initializer,
+      isConst(declaration) ? [] : writesOf(declaration),
+      (node) => typescript_default.isIdentifier(strip6(node)) && symbolOf2(strip6(node)) === symbol
+    );
+  }
+  function valueFacts(initial, writes2, same) {
+    let integer2 = isIntegral(initial);
+    let nonNegative = isNonNegative(initial);
+    let bits = bitsOf(initial);
+    let step = -Infinity;
+    for (const write of writes2) {
+      if (typescript_default.isPrefixUnaryExpression(write) || typescript_default.isPostfixUnaryExpression(write)) {
+        if (write.operator === K23.MinusMinusToken) nonNegative = false;
+        step = Math.max(step, 1);
+        continue;
+      }
+      if (!typescript_default.isBinaryExpression(write)) return NO_FACTS;
+      const kind = write.operatorToken.kind;
+      const right = write.right;
+      const stepped = kind === K23.EqualsToken ? steppedBy(right, same) : void 0;
+      if (stepped) {
+        integer2 &&= isIntegral(stepped.term) && isNumber(stepped.term);
+        nonNegative &&= !stepped.down && isNonNegative(stepped.term);
+        step = Math.max(step, bitsOf(stepped.term));
+      } else if (kind === K23.EqualsToken) {
+        integer2 &&= isIntegral(right);
+        nonNegative &&= isNonNegative(right);
+        bits = Math.max(bits, bitsOf(right));
+      } else if (kind === K23.PlusEqualsToken || kind === K23.MinusEqualsToken) {
+        integer2 &&= isIntegral(right) && isNumber(right);
+        nonNegative &&= kind === K23.PlusEqualsToken && isNonNegative(right);
+        step = Math.max(step, bitsOf(right));
+      } else if (kind === K23.AsteriskEqualsToken) {
+        integer2 &&= isIntegral(right);
+        nonNegative &&= isNonNegative(right);
+        bits = Infinity;
+      } else if ([
+        K23.BarEqualsToken,
+        K23.AmpersandEqualsToken,
+        K23.CaretEqualsToken,
+        K23.LessThanLessThanEqualsToken,
+        K23.GreaterThanGreaterThanEqualsToken
+      ].includes(kind)) {
+        nonNegative &&= kind === K23.AmpersandEqualsToken && isNonNegative(right);
+        bits = Math.max(bits, 32);
+      } else if (kind === K23.GreaterThanGreaterThanGreaterThanEqualsToken) {
+        bits = Math.max(bits, 32);
+      } else return NO_FACTS;
+    }
+    if (step > -Infinity) bits = Math.max(bits, step + 55);
+    return { integer: integer2, nonNegative, bits: bits <= ASSUMED_BITS ? bits : Infinity };
+  }
+  function steppedBy(node, same) {
+    node = strip6(node);
+    if (!typescript_default.isBinaryExpression(node) || !isNumber(node.left) || !isNumber(node.right)) return void 0;
+    const kind = node.operatorToken.kind;
+    if (kind === K23.PlusToken && same(node.left)) return { term: node.right, down: false };
+    if (kind === K23.PlusToken && same(node.right)) return { term: node.left, down: false };
+    if (kind === K23.MinusToken && same(node.left)) return { term: node.right, down: true };
+    return void 0;
+  }
+  const references = /* @__PURE__ */ new Map();
+  function referencesOf(symbol, name) {
+    if (references.has(symbol)) return references.get(symbol);
+    const found = [];
+    for (const file of sourceFiles()) {
+      (function scan(node) {
+        if (node !== name && (typescript_default.isIdentifier(node) || typescript_default.isPrivateIdentifier(node) || typescript_default.isStringLiteralLike(node) && typescript_default.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node) && symbolOf2(node) === symbol) found.push(node);
+        typescript_default.forEachChild(node, scan);
+      })(file);
+    }
+    references.set(symbol, found);
+    return found;
+  }
+  const referenceSite = (node) => outermost2(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node || typescript_default.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node ? node.parent : node);
+  function callerFacts(parameter) {
+    const fn = parameter.parent;
+    if (parameter.dotDotDotToken || parameter.questionToken || !typescript_default.isIdentifier(parameter.name) || !fn.body) return void 0;
+    const exported = fn.modifiers?.some((m) => m.kind === K23.ExportKeyword || m.kind === K23.DefaultKeyword);
+    if (!(typescript_default.isFunctionDeclaration(fn) && fn.name && !exported || typescript_default.isMethodDeclaration(fn) && typescript_default.isPrivateIdentifier(fn.name))) return void 0;
+    const symbol = symbolOf2(fn.name);
+    if (!symbol || symbol.declarations?.length !== 1) return void 0;
+    const position = fn.parameters.indexOf(parameter);
+    let integer2 = true;
+    let nonNegative = true;
+    let bits = 0;
+    for (const reference of referencesOf(symbol, fn.name)) {
+      const site = referenceSite(reference);
+      const call = site.parent;
+      if (!typescript_default.isCallExpression(call) || call.expression !== site || call.arguments.slice(0, position + 1).some(typescript_default.isSpreadElement)) return void 0;
+      let argument = call.arguments[position];
+      if (!argument || typescript_default.isIdentifier(strip6(argument)) && strip6(argument).text === "undefined") argument = parameter.initializer;
+      if (!argument || !isNumber(argument)) return void 0;
+      integer2 &&= isIntegral(argument);
+      nonNegative &&= isNonNegative(argument);
+      bits = Math.max(bits, bitsOf(argument));
+    }
+    return { integer: integer2, nonNegative, bits };
+  }
+  function fieldFacts(declaration) {
+    if (!declaration.initializer || declaration.questionToken || declaration.exclamationToken) return void 0;
+    if (declaration.modifiers?.some((m) => [K23.StaticKeyword, K23.DeclareKeyword, K23.AbstractKeyword].includes(m.kind))) return void 0;
+    if (!typescript_default.isPrivateIdentifier(declaration.name) && !hiddenField(declaration)) return void 0;
+    const symbol = symbolOf2(declaration.name);
+    if (!symbol) return void 0;
+    const writes2 = [];
+    for (const reference of referencesOf(symbol, declaration.name)) {
+      const site = referenceSite(reference);
+      if (!isWriteTarget2(site)) continue;
+      const parent = site.parent;
+      if (typescript_default.isBinaryExpression(parent) && parent.left === site || typescript_default.isPrefixUnaryExpression(parent) || typescript_default.isPostfixUnaryExpression(parent)) writes2.push(parent);
+      else return void 0;
+    }
+    const same = (node) => {
+      node = strip6(node);
+      return (typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && symbolOf2(typescript_default.isPropertyAccessExpression(node) ? node.name : node.argumentExpression) === symbol;
+    };
+    return valueFacts(declaration.initializer, writes2, same);
+  }
+  function hiddenField(declaration) {
+    const owner = declaration.parent;
+    if (!typescript_default.isIdentifier(declaration.name) || !declaration.modifiers?.some((m) => m.kind === K23.PrivateKeyword)) return false;
+    if (!typescript_default.isClassLike(owner) || owner.heritageClauses?.some((clause) => clause.token === K23.ExtendsKeyword)) return false;
+    for (const member of owner.members) {
+      if (member === declaration) break;
+      if (typescript_default.isPropertyDeclaration(member) && member.initializer && runsOtherCode(member.initializer)) return false;
+    }
+    const symbol = symbolOf2(declaration.name);
+    let reached = false;
+    for (const file of sourceFiles()) {
+      (function scan(node) {
+        if (reached) return;
+        if (typescript_default.isElementAccessExpression(node) && !typescript_default.isStringLiteralLike(strip6(node.argumentExpression)) && !typescript_default.isNumericLiteral(strip6(node.argumentExpression))) {
+          const type = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+          if (checker.getPropertyOfType(type, declaration.name.text) === symbol) reached = true;
+        }
+        if (typescript_default.isPropertyAccessExpression(node) && typescript_default.isIdentifier(node.expression) && ["Object", "Reflect"].includes(node.expression.text) && ["assign", "defineProperty", "defineProperties", "set", "setPrototypeOf"].includes(node.name.text)) reached = true;
+        typescript_default.forEachChild(node, scan);
+      })(file);
+    }
+    return !reached;
+  }
+  const fieldOf = (node) => {
+    node = strip6(node);
+    if (!typescript_default.isPropertyAccessExpression(node) || node.questionDotToken) return void 0;
+    const declaration = symbolOf2(node.name)?.valueDeclaration;
+    return declaration && typescript_default.isPropertyDeclaration(declaration) ? declaration : void 0;
+  };
   function callbackIndex(parameter) {
     const fn = parameter.parent;
     if (!typescript_default.isArrowFunction(fn) && !typescript_default.isFunctionExpression(fn)) return false;
@@ -38614,6 +38996,7 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     const value = literal(node);
     if (value !== void 0) return isInteger2(value);
     if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "length") return true;
+    if (fieldOf(node)) return numberFacts(fieldOf(node)).integer;
     if (typescript_default.isIdentifier(node)) {
       const declaration = declarationOf2(node);
       return Boolean(declaration && numberFacts(declaration).integer);
@@ -38693,6 +39076,7 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     const value = literal(node);
     if (value !== void 0) return value >= 0;
     if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "length") return true;
+    if (fieldOf(node)) return numberFacts(fieldOf(node)).nonNegative;
     if (typescript_default.isIdentifier(node)) {
       const declaration = declarationOf2(node);
       return Boolean(declaration && numberFacts(declaration).nonNegative);
@@ -38707,7 +39091,7 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
       if (kind === K23.PlusToken || kind === K23.AsteriskToken || kind === K23.SlashToken) {
         return isNumber(node.left) && isNumber(node.right) && isNonNegative(node.left) && isNonNegative(node.right);
       }
-      if (kind === K23.PercentToken) return isNumber(node.left) && isNonNegative(node.left) && isInteger2(literal(node.right)) && literal(node.right) !== 0;
+      if (kind === K23.PercentToken) return isNumber(node.left) && isNumber(node.right) && isNonNegative(node.left);
       if (kind === K23.GreaterThanGreaterThanToken) return isNonNegative(node.left) && isIntegral(node.left) && isUint31(node.left);
       return false;
     }
@@ -38722,6 +39106,85 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
       if (method === "max") return args.some((arg) => !typescript_default.isSpreadElement(arg) && isNonNegative(arg)) && !args.some(typescript_default.isSpreadElement);
     }
     return false;
+  }
+  function bitsOf(node) {
+    node = strip6(node);
+    const value = literal(node);
+    if (value !== void 0) return Number.isInteger(value) ? Math.ceil(Math.log2(Math.abs(value) + 1)) : Infinity;
+    if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "length" && hasLength(node.expression)) return 32;
+    if (fieldOf(node)) return numberFacts(fieldOf(node)).bits;
+    if (typescript_default.isIdentifier(node)) {
+      const declaration = declarationOf2(node);
+      return declaration ? numberFacts(declaration).bits : Infinity;
+    }
+    if (typescript_default.isBinaryExpression(node)) {
+      const kind = node.operatorToken.kind;
+      if ([
+        K23.BarToken,
+        K23.AmpersandToken,
+        K23.CaretToken,
+        K23.LessThanLessThanToken,
+        K23.GreaterThanGreaterThanToken,
+        K23.GreaterThanGreaterThanGreaterThanToken
+      ].includes(kind)) return 32;
+      if (!isNumber(node.left) || !isNumber(node.right)) return Infinity;
+      const left = bitsOf(node.left);
+      if (kind === K23.PlusToken || kind === K23.MinusToken) return Math.max(left, bitsOf(node.right)) + 1;
+      if (kind === K23.AsteriskToken) return left + bitsOf(node.right);
+      if (kind === K23.PercentToken) return left < Infinity && nonZero(node.right) ? Math.min(left, bitsOf(node.right)) : Infinity;
+      return Infinity;
+    }
+    if (typescript_default.isPrefixUnaryExpression(node)) {
+      if (node.operator === K23.TildeToken) return 32;
+      if (node.operator === K23.MinusToken || node.operator === K23.PlusToken) return isNumber(node.operand) ? bitsOf(node.operand) : Infinity;
+      return Infinity;
+    }
+    if (typescript_default.isConditionalExpression(node)) return Math.max(bitsOf(node.whenTrue), bitsOf(node.whenFalse));
+    if (typescript_default.isCallExpression(node)) {
+      const method = mathCall(node);
+      const args = node.arguments;
+      if (method && MATH_INTEGER.has(method)) return args.length === 1 ? realBits(args[0]) : Infinity;
+      if (method === "abs") return args.length === 1 ? bitsOf(args[0]) : Infinity;
+      if (method === "min" || method === "max") return args.length && !args.some(typescript_default.isSpreadElement) ? Math.max(...args.map(bitsOf)) : Infinity;
+      if (typescript_default.isPropertyAccessExpression(strip6(node.expression)) && SEARCHES.has(strip6(node.expression).name.text) && hasLength(strip6(node.expression).expression)) return 32;
+      const returnedValue = returnedLiteral2(node);
+      if (returnedValue !== void 0) return Math.ceil(Math.log2(returnedValue + 1));
+    }
+    return Infinity;
+  }
+  function realBits(node) {
+    node = strip6(node);
+    const value = literal(node);
+    if (value !== void 0) return Number.isFinite(value) ? Math.ceil(Math.log2(Math.abs(value) + 1)) : Infinity;
+    if (typescript_default.isCallExpression(node) && mathCall(node) === "random" && !node.arguments.length) return 1;
+    if (typescript_default.isBinaryExpression(node) && isNumber(node.left) && isNumber(node.right)) {
+      const kind = node.operatorToken.kind;
+      if (kind === K23.PlusToken || kind === K23.MinusToken) return Math.max(realBits(node.left), realBits(node.right)) + 1;
+      if (kind === K23.AsteriskToken) return realBits(node.left) + realBits(node.right);
+      if (kind === K23.SlashToken) return Math.abs(literal(node.right) ?? 0) >= 1 ? realBits(node.left) : Infinity;
+    }
+    if (typescript_default.isPrefixUnaryExpression(node) && node.operator === K23.MinusToken && isNumber(node.operand)) return realBits(node.operand);
+    return bitsOf(node);
+  }
+  function hasLength(node) {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    return checker.isArrayType(type) || checker.isTupleType(type) || Boolean(type.flags & typescript_default.TypeFlags.StringLike);
+  }
+  function nonZero(node) {
+    node = strip6(node);
+    const value = literal(node);
+    if (value !== void 0) return value !== 0 && Number.isFinite(value);
+    let length = node;
+    let site = node;
+    const declaration = typescript_default.isIdentifier(node) && declarationOf2(node);
+    if (declaration && typescript_default.isVariableDeclaration(declaration) && isConst(declaration) && declaration.initializer) {
+      length = strip6(declaration.initializer);
+      site = declaration.initializer;
+    }
+    if (!typescript_default.isPropertyAccessExpression(length) || length.name.text !== "length" || !hasLength(length.expression)) return false;
+    const path = pathOf(length.expression);
+    const regions = path && lengthFloor(path, site, 1);
+    return Boolean(regions) && steady(regions, path);
   }
   const isUint31 = (node) => {
     node = strip6(node);
@@ -38820,16 +39283,18 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
   function pathUses(region, path) {
     const exact = [];
     const prefixes = [];
+    const isPrefix = (found) => Boolean(found) && found.length <= path.length && found.every((part, i) => part === path[i]);
     (function scan(node) {
-      if (typescript_default.isIdentifier(node) || node.kind === K23.ThisKeyword || typescript_default.isPropertyAccessExpression(node)) {
+      if (typescript_default.isIdentifier(node) || node.kind === K23.ThisKeyword || typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) {
         const found = pathOf(node);
-        if (found && found.length <= path.length && found.every((part, i) => part === path[i])) {
+        if (isPrefix(found)) {
           if (found.length === path.length) {
             if (!(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node)) exact.push(node);
             return;
           }
-          if (!(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.expression === node)) prefixes.push(node);
-          else if (isWriteTarget2(outermost2(node))) prefixes.push(node);
+          const access = outermost2(node).parent;
+          const on = (typescript_default.isPropertyAccessExpression(access) || typescript_default.isElementAccessExpression(access)) && outermost2(access.expression) === outermost2(node);
+          if (!on || !isPrefix(pathOf(access)) || isWriteTarget2(outermost2(node))) prefixes.push(node);
         }
       }
       typescript_default.forEachChild(node, scan);
@@ -38871,13 +39336,31 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     const declaration = symbolOf2(identifier)?.declarations?.[0];
     return Boolean(declaration && isLibrary(declaration.getSourceFile()));
   };
+  let exempt;
   function steady(regions, path) {
     const alone = isolated(path);
     return regions.every((region) => {
       const { exact, prefixes } = pathUses(region, path);
       if (prefixes.some((use) => isWriteTarget2(outermost2(use)))) return false;
-      if (exact.some((use) => useOf(use) !== "keep")) return false;
+      if (exact.some((use) => useOf(use) !== "keep" && outermost2(use).parent !== exempt)) return false;
+      if (path.some(isIndexPart) && !sameElement(region, path, prefixes)) return false;
       return alone || !runsOtherCode(region) && !shortensAlias(region, path);
+    });
+  }
+  function sameElement(region, path, prefixes) {
+    for (const part of path) {
+      if (!isIndexPart(part) || typeof part.index === "number") continue;
+      const declaration = part.index.valueDeclaration;
+      if (!declaration || !(typescript_default.isVariableDeclaration(declaration) || typescript_default.isParameter(declaration) || typescript_default.isBindingElement(declaration))) return false;
+      if (!isConst(declaration) && writesOf(declaration).some((write) => contains(region, write))) return false;
+    }
+    return prefixes.every((use) => {
+      const found = pathOf(use);
+      if (!found || !isIndexPart(path[found.length])) return true;
+      const site = outermost2(use);
+      const access = site.parent;
+      if (typescript_default.isElementAccessExpression(access) && access.expression === site) return !isWriteTarget2(outermost2(access));
+      return useOf(use, true) === "keep";
     });
   }
   function shortensAlias(region, path) {
@@ -38886,12 +39369,18 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
       const other = pathOf(node);
       return Boolean(other) && !samePath(other, path) && isolated(other);
     };
+    const indexed = path.some(isIndexPart);
+    const changes = indexed ? ["pop", "shift", "splice", "sort", "reverse", "fill", "copyWithin", "unshift"] : ["pop", "shift", "splice"];
     (function scan(node) {
       if (found) return;
-      if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(strip6(node.expression)) && ["pop", "shift", "splice"].includes(strip6(node.expression).name.text) && !own(strip6(node.expression).expression)) found = true;
+      if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(strip6(node.expression)) && changes.includes(strip6(node.expression).name.text) && !own(strip6(node.expression).expression)) found = true;
       else if (typescript_default.isPropertyAccessExpression(node) && isWriteTarget2(outermost2(node))) {
         const name = node.name.text;
-        if (name === "length" ? !own(node.expression) : name === path[path.length - 1]) found = true;
+        if (node !== exempt && (name === "length" ? !own(node.expression) : name === path[path.length - 1])) found = true;
+      } else if (indexed && typescript_default.isElementAccessExpression(node) && isWriteTarget2(outermost2(node))) {
+        const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+        const members = type.isUnion() ? type.types : [type];
+        if (members.some((member) => checker.isArrayType(member) || checker.isTupleType(member) || member.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.TypeParameter | typescript_default.TypeFlags.NonPrimitive))) found = true;
       } else if (typescript_default.isDeleteExpression(node)) found = true;
       typescript_default.forEachChild(node, scan);
     })(region);
@@ -39017,13 +39506,12 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     const root2 = rootOf(path[0].valueDeclaration);
     return Boolean(root2) && rootOf(other[0].valueDeclaration) === root2;
   }
-  function upperIn(test, index, path, site, negated = false) {
+  function upperIn(test, index, path, site, negated = false, strict = false) {
     test = strip6(test);
     if (typescript_default.isBinaryExpression(test) && test.operatorToken.kind === (negated ? K23.BarBarToken : K23.AmpersandAmpersandToken)) {
-      return upperIn(test.left, index, path, site, negated) ?? upperIn(test.right, index, path, site, negated);
+      return upperIn(test.left, index, path, site, negated, strict) ?? upperIn(test.right, index, path, site, negated, strict);
     }
-    if (negated && typescript_default.isPrefixUnaryExpression(test) && test.operator === K23.ExclamationToken) return upperIn(test.operand, index, path, site, false);
-    if (!negated && typescript_default.isPrefixUnaryExpression(test) && test.operator === K23.ExclamationToken) return upperIn(test.operand, index, path, site, true);
+    if (typescript_default.isPrefixUnaryExpression(test) && test.operator === K23.ExclamationToken) return upperIn(test.operand, index, path, site, !negated, strict);
     if (!negated && literal(index) === 0) {
       const match = lengthMatches(test, path, site);
       if (match) return match;
@@ -39058,7 +39546,7 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
       return lengthMatches(right, path, site);
     }
     if (kind === K23.LessThanEqualsToken) {
-      if (atLeast(left, index)) {
+      if (!strict && atLeast(left, index)) {
         const match = lengthMatches(right, path, site);
         if (match) return match;
       }
@@ -39105,6 +39593,16 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     if (searched && (kind === K23.EqualsEqualsEqualsToken || kind === K23.EqualsEqualsToken) && (isIndex2(left) && literal(right) === -1 || isIndex2(right) && literal(left) === -1)) return true;
     return false;
   }
+  function breaksOut(loop) {
+    let found = false;
+    (function scan(node, nested) {
+      if (found || isFunction(node)) return;
+      if (typescript_default.isBreakStatement(node) && (node.label || !nested)) found = true;
+      const inner = nested || node !== loop.statement && (typescript_default.isIterationStatement(node, false) || typescript_default.isSwitchStatement(node));
+      typescript_default.forEachChild(node, (child) => scan(child, inner));
+    })(loop.statement, false);
+    return found || typescript_default.isLabeledStatement(loop.parent);
+  }
   function exits(statement) {
     if (typescript_default.isReturnStatement(statement) || typescript_default.isThrowStatement(statement) || typescript_default.isBreakStatement(statement) || typescript_default.isContinueStatement(statement)) return true;
     if (typescript_default.isBlock(statement)) return statement.statements.length > 0 && exits(statement.statements[statement.statements.length - 1]);
@@ -39140,28 +39638,33 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
           if (typescript_default.isIfStatement(statement) && !statement.elseStatement && exits(statement.thenStatement)) {
             found.push({ test: statement.expression, negated: true, regions: between(statement, site) });
           }
+          const test = typescript_default.isWhileStatement(statement) ? statement.expression : typescript_default.isForStatement(statement) ? statement.condition : void 0;
+          if (test && !breaksOut(statement)) found.push({ test, negated: true, regions: between(statement, site) });
         }
       }
     }
     return found;
   }
-  function inside4(index, path, site) {
+  function inside4(index, path, site, strict = false) {
     index = counted(index);
     const declaration = typescript_default.isIdentifier(index) ? declarationOf2(index) : void 0;
     let upper;
     const unchanged = (regions) => !declaration || isConst(declaration) || !assignedIn(regions, declaration, site);
     let integral = isIntegral(index);
     let lower = integral && isNonNegative(index);
+    let number = bitsOf(index) < Infinity;
     if (!integral) {
       if (!declaration) return void 0;
       integral = guards(site).some((guard) => unchanged(guard.regions) && integerIn(guard.test, index, guard.negated));
       if (!integral) return void 0;
+      number = true;
     }
     let searched = false;
     if (declaration && typescript_default.isVariableDeclaration(declaration) && isConst(declaration) && declaration.initializer && functionOf(declaration) === functionOf(site)) {
       const init = strip6(declaration.initializer);
       if (typescript_default.isCallExpression(init) && typescript_default.isPropertyAccessExpression(strip6(init.expression)) && SEARCHES.has(strip6(init.expression).name.text) && isPath(strip6(init.expression).expression, path) && checker.isArrayType(checker.getNonNullableType(checker.getTypeAtLocation(strip6(init.expression).expression)))) {
         searched = true;
+        number = true;
         upper = { regions: between(declaration, site) };
       }
     }
@@ -39173,6 +39676,7 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
       const receiver = pathOf(strip6(call.expression).expression);
       if (samePath(receiver, path) || samePath(ownPath, path) && receiver && steady([declaration.parent.body], receiver)) {
         upper = { regions: [declaration.parent.body] };
+        number = true;
       }
     }
     const iterated = declaration && indexLoop(declaration);
@@ -39189,13 +39693,113 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     for (const guard of guards(site)) {
       if (!unchanged(guard.regions)) continue;
       if (!upper) {
-        const match = upperIn(guard.test, index, path, site, guard.negated);
+        const match = upperIn(guard.test, index, path, site, guard.negated, strict);
         if (match) upper = { regions: [...guard.regions, ...match.from ? between(match.from, site) : []] };
+        if (match && !guard.negated) number = true;
       }
-      if (!lower && lowerIn(guard.test, index, searched, guard.negated)) lower = true;
+      if (!lower && lowerIn(guard.test, index, searched, guard.negated)) {
+        lower = true;
+        if (!guard.negated) number = true;
+      }
     }
-    if (!upper || !lower) return void 0;
+    if (!upper || !lower || !number) return void 0;
     return upper.regions;
+  }
+  function lengthFloor(path, site, count) {
+    if (count <= 0) return [];
+    const made = madeLength(path, site);
+    if (made?.count !== void 0 && !made.from && made.count >= count) return [];
+    if (lengthBefore(site, path) >= count) return [];
+    for (const guard of guards(site)) {
+      const found = floorIn(guard.test, path, site, guard.negated);
+      if (found && found.count >= count) return [...guard.regions, ...found.from ? between(found.from, site) : []];
+    }
+    return void 0;
+  }
+  function floorIn(test, path, site, negated = false) {
+    test = strip6(test);
+    if (typescript_default.isBinaryExpression(test) && test.operatorToken.kind === (negated ? K23.BarBarToken : K23.AmpersandAmpersandToken)) {
+      const left2 = floorIn(test.left, path, site, negated);
+      const right2 = floorIn(test.right, path, site, negated);
+      return !left2 || right2 && right2.count > left2.count ? right2 : left2;
+    }
+    if (typescript_default.isPrefixUnaryExpression(test) && test.operator === K23.ExclamationToken) return floorIn(test.operand, path, site, !negated);
+    const length = (node) => literal(node) === void 0 ? lengthMatches(node, path, site) : void 0;
+    const at = (match, count) => match && { count, from: match.from };
+    if (!negated && length(test)) return at(length(test), 1);
+    if (!typescript_default.isBinaryExpression(test)) return void 0;
+    let kind = test.operatorToken.kind;
+    let { left, right } = test;
+    if (kind === K23.GreaterThanToken || kind === K23.GreaterThanEqualsToken) {
+      [left, right] = [right, left];
+      kind = kind === K23.GreaterThanToken ? K23.LessThanToken : K23.LessThanEqualsToken;
+    }
+    if (negated) {
+      if (kind === K23.LessThanToken) [left, right, kind] = [right, left, K23.LessThanEqualsToken];
+      else if (kind === K23.LessThanEqualsToken) [left, right, kind] = [right, left, K23.LessThanToken];
+      else if (kind === K23.ExclamationEqualsEqualsToken || kind === K23.ExclamationEqualsToken) kind = K23.EqualsEqualsEqualsToken;
+      else if (kind === K23.EqualsEqualsEqualsToken || kind === K23.EqualsEqualsToken) kind = K23.ExclamationEqualsEqualsToken;
+      else return void 0;
+    }
+    const least = (node) => {
+      const value2 = literal(node);
+      if (value2 !== void 0) return value2;
+      return isNonNegative(node) && (!negated || bitsOf(node) < Infinity) ? 0 : void 0;
+    };
+    if (kind === K23.EqualsEqualsEqualsToken || kind === K23.EqualsEqualsToken) {
+      const value2 = literal(right) ?? literal(left);
+      const match = length(literal(right) !== void 0 ? left : right);
+      return isInteger2(value2) && value2 > 0 ? at(match, value2) : void 0;
+    }
+    if (kind === K23.ExclamationEqualsEqualsToken || kind === K23.ExclamationEqualsToken) {
+      if (literal(right) === 0) return at(length(left), 1);
+      if (literal(left) === 0) return at(length(right), 1);
+      return void 0;
+    }
+    const value = least(left);
+    if (value === void 0 || Number.isNaN(value)) return void 0;
+    if (kind === K23.LessThanToken) return at(length(right), Math.floor(value) + 1);
+    if (kind === K23.LessThanEqualsToken) return at(length(right), Math.ceil(value));
+    return void 0;
+  }
+  function fromEnd(index, path, site) {
+    index = strip6(index);
+    if (!typescript_default.isBinaryExpression(index) || index.operatorToken.kind !== K23.MinusToken) return void 0;
+    const terms = [];
+    let base = index;
+    while (typescript_default.isBinaryExpression(base) && base.operatorToken.kind === K23.MinusToken) {
+      terms.push(base.right);
+      base = strip6(base.left);
+    }
+    const flat = [];
+    for (const term of terms) {
+      const part = strip6(term);
+      if (typescript_default.isBinaryExpression(part) && part.operatorToken.kind === K23.PlusToken) flat.push(part.left, part.right);
+      else flat.push(part);
+    }
+    const count = flat.filter((term) => literal(term) !== void 0).reduce((sum, term) => sum + literal(term), 0);
+    const names = flat.filter((term) => literal(term) === void 0);
+    const match = literal(base) === void 0 ? lengthMatches(base, path, site) : void 0;
+    if (!match || !isInteger2(count) || flat.some((term) => literal(term) !== void 0 && !(literal(term) >= 0))) return void 0;
+    const fromMatch = match.from ? between(match.from, site) : [];
+    if (!names.length) {
+      const regions2 = count >= 1 ? lengthFloor(path, site, count) : void 0;
+      return regions2 && [...regions2, ...fromMatch];
+    }
+    if (names.length !== 1 || count !== 1 || !typescript_default.isIdentifier(strip6(names[0]))) return void 0;
+    const regions = inside4(strip6(names[0]), path, site, true);
+    return regions && [...regions, ...fromMatch];
+  }
+  function ring(index, path, site) {
+    index = strip6(index);
+    if (!typescript_default.isBinaryExpression(index) || index.operatorToken.kind !== K23.PercentToken) return void 0;
+    const match = lengthMatches(index.right, path, site);
+    if (!match || !(bitsOf(index.left) < Infinity) || !isNonNegative(index.left)) return void 0;
+    const fromMatch = match.from ? between(match.from, site) : [];
+    const value = literal(index.right);
+    if (value !== void 0) return isInteger2(value) && value >= 1 ? fromMatch : void 0;
+    const regions = lengthFloor(path, site, 1);
+    return regions && [...regions, ...fromMatch];
   }
   function integerIn(test, index, negated = false) {
     test = strip6(test);
@@ -39213,7 +39817,9 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     const path = pathOf(access.expression);
     const index = strip6(access.argumentExpression);
     if (path && (isLength(index, path) || lengthPlus(index, path))) return true;
-    return indexValued(index, access);
+    if (indexValued(index, access)) return true;
+    const end = path && (fromEnd(index, path, access) ?? ring(index, path, access));
+    return Boolean(end) && steady([...end, access.argumentExpression], path);
   }
   const counted = (node) => {
     node = strip6(node);
@@ -39307,6 +39913,8 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
     }
     const regions = inside4(index, path, access);
     if (regions && steady([...regions, ...after], path)) return true;
+    const end = fromEnd(index, path, access) ?? ring(index, path, access);
+    if (end && steady([...end, ...after, access.argumentExpression], path)) return true;
     return appendingLoop(access, path, write);
   }
   function appendIndex(access, path) {
@@ -39347,6 +39955,14 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
         }
         if (!steady([statement], path)) count = 0;
       }
+      for (let at = holder; at && at !== access && (at === holder || !levels.some((level) => level.block === at)); ) {
+        const next = childToward(at, access);
+        if (!next) break;
+        typescript_default.forEachChild(at, (child2) => {
+          if (child2.end <= next.pos && !steady([child2], path)) count = 0;
+        });
+        at = next;
+      }
       for (let at = holder; at && at !== access && contains(holder, at); at = childToward(at, access)) {
         if (typescript_default.isIterationStatement(at, false) && !steady([at], path)) count = 0;
       }
@@ -39362,12 +39978,34 @@ function createBounds({ checker, isLibrary, sourceFiles }) {
   }
   function shortens(node) {
     if (appendingLength(node)) return true;
+    const target = strip6(typescript_default.isBinaryExpression(node) ? node.left : node.operand ?? node);
+    exempt = target;
+    try {
+      return lengthChange(node);
+    } finally {
+      exempt = void 0;
+    }
+  }
+  function lengthChange(node) {
+    const decrement = (typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && node.operator === K23.MinusMinusToken;
+    if (decrement || typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K23.MinusEqualsToken) {
+      const target2 = strip6(decrement ? node.operand : node.left);
+      const count = decrement ? 1 : literal(node.right);
+      const path2 = typescript_default.isPropertyAccessExpression(target2) && target2.name.text === "length" && pathOf(target2.expression);
+      if (!path2 || !isInteger2(count) || count < 0) return false;
+      const regions = lengthFloor(path2, node, count);
+      return Boolean(regions) && steady(decrement ? regions : [...regions, node.right], path2);
+    }
     if (!typescript_default.isBinaryExpression(node) || node.operatorToken.kind !== K23.EqualsToken) return false;
     if (literal(node.right) === 0) return true;
     const target = strip6(node.left);
     const path = typescript_default.isPropertyAccessExpression(target) && pathOf(target.expression);
     if (!path) return false;
     const right = strip6(node.right);
+    const end = fromEnd(right, path, node);
+    if (end && steady([...end, right], path)) return true;
+    const kept2 = inside4(right, path, node);
+    if (kept2 && steady([...kept2, right], path)) return true;
     const atMost = (value) => {
       const match = lengthMatches(value, path, node);
       return match && steady(match.from ? between(match.from, node) : [], path);
@@ -39588,10 +40226,36 @@ function createHoles(ctx) {
     const uses = usesOf(symbol, owner.body);
     if (uses.some((use) => nested(use, owner))) return false;
     if (typescript_default.isForOfStatement(parent) && parent.expression === site && !parent.awaitModifier) {
-      return !uses.some((use) => use.pos >= parent.statement.pos && use.end <= parent.statement.end);
+      return !uses.some((use) => use.pos >= parent.statement.pos && use.end <= parent.statement.end && changingUse(use));
     }
     if (!typescript_default.isVariableDeclaration(parent) || parent.initializer !== site || !typescript_default.isIdentifier(parent.name)) return false;
-    return usedNoMore(call, symbol, owner);
+    if (usedNoMore(call, symbol, owner)) return true;
+    for (let at = call.parent; at && at !== owner; at = at.parent) if (typescript_default.isIterationStatement(at, false)) return false;
+    const kept = usesOf(symbolOf2(parent.name), owner.body, parent.name);
+    return !uses.some((use) => use.pos >= call.end && changingUse(use)) && !kept.some((use) => nested(use, owner) || changingUse(use));
+  }
+  function changingUse(use) {
+    const parent = parentOf(use);
+    const site = outermost2(use);
+    if (typescript_default.isElementAccessExpression(parent) && outermost2(parent.expression) === site) {
+      const above = outermost2(parent).parent;
+      return typescript_default.isDeleteExpression(above) || isIncrement(above) || typescript_default.isBinaryExpression(above) && above.left === outermost2(parent) && typescript_default.isAssignmentOperator(above.operatorToken.kind);
+    }
+    if (typescript_default.isPropertyAccessExpression(parent) && outermost2(parent.expression) === site) {
+      const access = outermost2(parent);
+      if (parent.name.text === "length") {
+        return isIncrement(access.parent) || typescript_default.isBinaryExpression(access.parent) && access.parent.left === access && typescript_default.isAssignmentOperator(access.parent.operatorToken.kind);
+      }
+      return CHANGES.has(parent.name.text) || !READS.has(parent.name.text);
+    }
+    if (typescript_default.isCallExpression(parent) && parent.arguments.some((arg) => outermost2(arg) === site)) {
+      if (isConsoleOutput(parent) || builtinCall(parent, "JSON", "stringify") || builtinCall(parent, "Array", "from") || builtinCall(parent, "Object", "hasOwn")) return false;
+      const { fn } = programFunction(parent);
+      const parameter = fn?.parameters[parent.arguments.findIndex((arg) => outermost2(arg) === site)];
+      return !parameter || lent.has(parameter);
+    }
+    if (typescript_default.isBinaryExpression(parent) && parent.left === site && typescript_default.isAssignmentOperator(parent.operatorToken.kind)) return true;
+    return false;
   }
   function usedNoMore(call, symbol, owner) {
     const uses = usesOf(symbol, owner.body);
@@ -39651,12 +40315,14 @@ function createHoles(ctx) {
           continue;
         }
         if (typescript_default.isCallExpression(access.parent) && access.parent.expression === access && (READS.has(name) || CHANGES.has(name))) {
-          if (param && ["sort", "reverse", "shift"].includes(name)) unsupported3(`cannot use ${name} in a function it is passed to; ${name} it where it is declared`);
           if (CHANGES.has(name)) change();
           if (name === "push" && access.parent.arguments.some(storesUndefined)) unsupported3("cannot store undefined (a hole and undefined would be told apart)");
           if (name === "push" && access.parent.arguments.some(typescript_default.isSpreadElement)) unsupported3("cannot push spread values");
-          if ((name === "sort" || name === "reverse") && !typescript_default.isExpressionStatement(access.parent.parent) && !sortedRead(access.parent) && (param || !keptSorted(access.parent, symbolOf2(use), owner))) {
-            unsupported3(`can be ${name === "sort" ? "sorted" : "reversed"} as a value only to read the result at once (${[...SORTED_READS].join(", ")}, JSON.stringify, a spread or Array.from), to iterate it with for...of when the loop does not use the array, or to initialize a local when the array is used no more (the result is the array itself, which would be shared); otherwise ${name} it as a statement first`);
+          if ((name === "sort" || name === "reverse") && param && !typescript_default.isExpressionStatement(access.parent.parent)) {
+            unsupported3(`can be ${name === "sort" ? "sorted" : "reversed"} only as a statement in a function it is passed to`);
+          }
+          if ((name === "sort" || name === "reverse") && !typescript_default.isExpressionStatement(access.parent.parent) && !sortedRead(access.parent) && !keptSorted(access.parent, symbolOf2(use), owner)) {
+            unsupported3(`can be ${name === "sort" ? "sorted" : "reversed"} as a value only to read the result at once (${[...SORTED_READS].join(", ")}, JSON.stringify, a spread or Array.from), to iterate it with for...of when the loop does not change the array, or to initialize a local when the array is used no more, or when neither changes afterwards and the statement is not in a loop (the result is the array itself, which the two would share); otherwise ${name} it as a statement first`);
           }
           continue;
         }
@@ -39687,7 +40353,7 @@ function createHoles(ctx) {
         unsupported3(`cannot be returned here: ${problem}`);
       }
       if (param && typescript_default.isReturnStatement(returned)) {
-        if (lent.has(param) || both) unsupported3("cannot be returned by a function that changes it, or stores undefined in it (the caller would share it)");
+        if (both) unsupported3("cannot be returned when it stores undefined alongside holes");
         const problem = resultProblem(returned, owner);
         if (problem) unsupported3(`cannot be returned here: ${problem}`);
         returnedParams.add(param);
@@ -39753,6 +40419,193 @@ function createHoles(ctx) {
     const signature2 = checker.getSignatureFromDeclaration(fn);
     if (!signature2 || !checker.isArrayType(checker.getReturnTypeOfSignature(signature2))) return "the function must return an array type";
     return void 0;
+  }
+  const places = /* @__PURE__ */ new Map();
+  const placeValues = /* @__PURE__ */ new Map();
+  function placeDeclaration(node) {
+    node = stripParens3(node);
+    if (typescript_default.isIdentifier(node)) {
+      let symbol2 = checker.getSymbolAtLocation(node);
+      if (symbol2 && symbol2.flags & typescript_default.SymbolFlags.Alias) symbol2 = checker.getAliasedSymbol(symbol2);
+      const decl2 = symbol2?.valueDeclaration;
+      return decl2 && moduleArray(decl2) ? decl2 : void 0;
+    }
+    if (!typescript_default.isPropertyAccessExpression(node) || node.questionDotToken) return void 0;
+    const symbol = checker.getSymbolAtLocation(node.name);
+    const declarations2 = symbol?.declarations ?? [];
+    const decl = declarations2[0];
+    return declarations2.length === 1 && typescript_default.isPropertyDeclaration(decl) && typescript_default.isClassLike(decl.parent) ? decl : void 0;
+  }
+  const moduleArray = (decl) => typescript_default.isVariableDeclaration(decl) && typescript_default.isIdentifier(decl.name) && Boolean(decl.initializer) && typescript_default.isVariableDeclarationList(decl.parent) && Boolean(decl.parent.flags & typescript_default.NodeFlags.BlockScoped) && !(decl.parent.flags & typescript_default.NodeFlags.Using) && typescript_default.isVariableStatement(decl.parent.parent) && typescript_default.isSourceFile(decl.parent.parent.parent) && typescript_default.isArrayLiteralExpression(stripParens3(ctx.stripAssertions(decl.initializer)));
+  function placeDeclared(decl) {
+    if (places.has(decl)) return places.get(decl);
+    places.set(decl, void 0);
+    const info = analyzePlace(decl);
+    places.set(decl, info);
+    return info;
+  }
+  function analyzePlace(decl) {
+    if (fromPackage(decl) || decl.getSourceFile().isDeclarationFile || !typescript_default.isPropertyDeclaration(decl) && !moduleArray(decl)) return void 0;
+    if (!typescript_default.isIdentifier(decl.name) && !typescript_default.isPrivateIdentifier(decl.name)) return void 0;
+    if (decl.parent.typeParameters?.length) return void 0;
+    const data = typescript_default.isVariableDeclaration(decl);
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    const declaredType2 = symbol && checker.getTypeOfSymbol(symbol);
+    if (!declaredType2 || !checker.isArrayType(declaredType2) || decl.questionToken) return void 0;
+    const sites = [];
+    const others = [];
+    for (const file of ctx.sourceFiles()) {
+      if (file.isDeclarationFile || /[\\/]node_modules[\\/]/u.test(file.fileName)) continue;
+      (function scan(node) {
+        let target = (typescript_default.isIdentifier(node) || typescript_default.isPrivateIdentifier(node)) && node !== decl.name && checker.getSymbolAtLocation(node);
+        if (target && target.flags & typescript_default.SymbolFlags.Alias && data) target = checker.getAliasedSymbol(target);
+        if (target && target === symbol) {
+          if (data) {
+            if (typescript_default.isImportSpecifier(node.parent) || typescript_default.isExportSpecifier(node.parent) || typescript_default.isImportClause(node.parent)) {
+            } else if (typescript_default.isShorthandPropertyAssignment(node.parent)) others.push(node);
+            else sites.push(node);
+          } else if (typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node && !node.parent.questionDotToken) sites.push(node.parent);
+          else others.push(node);
+        } else if (typescript_default.isStringLiteralLike(node) && typescript_default.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node && checker.getTypeAtLocation(node.parent.expression).getProperty(node.text) === symbol) {
+          others.push(node);
+        } else if (typescript_default.isBindingElement(node) && typescript_default.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
+          const key = node.propertyName ?? node.name;
+          const name = typescript_default.isIdentifier(key) || typescript_default.isStringLiteralLike(key) ? key.text : void 0;
+          if (name !== void 0 && checker.getTypeAtLocation(node.parent).getProperty(name) === symbol) others.push(node);
+        }
+        typescript_default.forEachChild(node, scan);
+      })(file);
+    }
+    const init = decl.initializer && stripParens3(ctx.stripAssertions(decl.initializer));
+    let reason;
+    if (init && typescript_default.isArrayLiteralExpression(init) && init.elements.some(typescript_default.isOmittedExpression)) reason = "an array literal with holes";
+    else if (init && isArrayConstructor(init) && !ctx.filledArray(init)) reason = "new Array(n) without a fill";
+    for (const site of sites) {
+      const parent = parentOf(site);
+      const above = outermost2(site).parent;
+      if (typescript_default.isBinaryExpression(above) && above.left === outermost2(site) && above.operatorToken.kind === K24.EqualsToken) {
+        const value = stripParens3(ctx.stripAssertions(above.right));
+        if (typescript_default.isArrayLiteralExpression(value) && value.elements.some(typescript_default.isOmittedExpression)) reason ??= "an array literal with holes";
+        else if (isArrayConstructor(value) && !ctx.filledArray(value)) reason ??= "new Array(n) without a fill";
+      }
+      if (typescript_default.isElementAccessExpression(parent) && outermost2(parent.expression) === outermost2(site)) {
+        const access = outermost2(parent);
+        const write2 = access.parent;
+        if (typescript_default.isDeleteExpression(write2)) reason ??= "delete of an element";
+        else if ((typescript_default.isBinaryExpression(write2) && write2.left === access && typescript_default.isAssignmentOperator(write2.operatorToken.kind) || isIncrement(write2)) && (lengthPlus(parent.argumentExpression, site) || !bounds.within(parent))) reason ??= "a write at an index that may be past the end";
+      } else if (typescript_default.isPropertyAccessExpression(parent) && parent.name.text === "length") {
+        const access = outermost2(parent);
+        const change = access.parent;
+        if (isIncrement(change) || typescript_default.isBinaryExpression(change) && change.left === access && typescript_default.isAssignmentOperator(change.operatorToken.kind) && !bounds.shortens(change)) reason ??= "a length change that may grow it";
+      }
+    }
+    if (!reason) return void 0;
+    const what = `${data ? "module data" : "a field"} that may have holes (${reason})`;
+    const element = elementOf2(ctx.unshared(ctx.valueType(declaredType2)));
+    const base = definedOf2(element) ?? element;
+    if (!element || base === "dyn") fail3(decl, `${what} needs an array of typed elements`);
+    if (!base || nullishOf2(base) || definedOf2(base) || base === "undefined" || base === "unit" || holdsNull(declaredType2)) {
+      fail3(decl, `${what} needs an array of defined elements (holes read as undefined)`);
+    }
+    const type = arrayOf2(optionalOf3(base));
+    if (ctx.isShared(type)) fail3(decl, `${what}: an array with holes cannot share its kind with arrays of optional elements another reference holds`);
+    for (const other of others) fail3(other, `${what} can only be read and changed through ${data ? "its name" : "its property (`this.items`, `box.items`)"}`);
+    if (init) placeValue(init, decl, what);
+    for (const site of sites) checkPlace(site, decl, what, base);
+    return { type, element, base, reason, decl, symbol };
+  }
+  function placeValue(value, decl, what) {
+    if (typescript_default.isArrayLiteralExpression(value) && !value.elements.some(typescript_default.isSpreadElement) || isArrayConstructor(value)) {
+      if (typescript_default.isArrayLiteralExpression(value) && value.elements.some(mayStoreUndefined)) fail3(value, `${what} cannot store undefined (a hole and undefined would be told apart)`);
+      placeValues.set(value, decl);
+      return;
+    }
+    fail3(value, `${what} can only be given an array literal (without spreads) or new Array(n)`);
+  }
+  function checkPlace(site, decl, what, base) {
+    const parent = parentOf(site);
+    const at = outermost2(site);
+    const unsupported3 = (message) => fail3(site, `${what} ${message}`);
+    const isWrite2 = (node) => typescript_default.isBinaryExpression(node.parent) && node.parent.left === node && typescript_default.isAssignmentOperator(node.parent.operatorToken.kind);
+    if (typescript_default.isElementAccessExpression(parent) && outermost2(parent.expression) === at) {
+      const access = outermost2(parent);
+      const above = access.parent;
+      if (typescript_default.isDeleteExpression(above)) {
+        if (!typescript_default.isExpressionStatement(above.parent)) unsupported3("supports delete only as a statement");
+      } else if (isWrite2(access)) {
+        const compound = above.operatorToken.kind !== K24.EqualsToken;
+        if (compound && (base !== "f64" || !COMPOUND.has(above.operatorToken.kind) || above.operatorToken.kind === K24.AsteriskAsteriskEqualsToken)) {
+          unsupported3("supports compound element assignments only of numbers, with arithmetic operators other than **= or bitwise operators");
+        }
+        if (!isStatement(above)) unsupported3("supports element writes only as statements");
+        if (!compound && mayStoreUndefined(above.right)) unsupported3("cannot store undefined (a hole and undefined would be told apart)");
+        if (!bounds.isIndex(parent)) unsupported3(INDEX_NEEDED);
+      } else if (isIncrement(above)) {
+        if (base !== "f64") unsupported3("can increment or decrement only number elements");
+        if (!isStatement(above)) unsupported3("supports element increments only as statements");
+        if (!bounds.isIndex(parent)) unsupported3(INDEX_NEEDED);
+      }
+      return;
+    }
+    if (typescript_default.isPropertyAccessExpression(parent) && outermost2(parent.expression) === at) {
+      const name = parent.name.text;
+      const access = outermost2(parent);
+      if (name === "length") {
+        if (isWrite2(access)) {
+          const kind = access.parent.operatorToken.kind;
+          if (kind !== K24.EqualsToken && !COMPOUND.has(kind)) unsupported3("supports `length = n` and arithmetic or bitwise compound length changes");
+          if (!isStatement(access.parent)) unsupported3("supports length changes only as statements");
+        } else if (isIncrement(access.parent) && !isStatement(access.parent)) unsupported3("supports length changes only as statements");
+        return;
+      }
+      if (typescript_default.isCallExpression(access.parent) && access.parent.expression === access && (READS.has(name) || CHANGES.has(name))) {
+        const call = access.parent;
+        if (name === "push" && call.arguments.some(mayStoreUndefined)) unsupported3("cannot store undefined (a hole and undefined would be told apart)");
+        if (name === "push" && call.arguments.some(typescript_default.isSpreadElement)) unsupported3("cannot push spread values");
+        if ((name === "sort" || name === "reverse") && !typescript_default.isExpressionStatement(call.parent)) {
+          unsupported3(`can be ${name === "sort" ? "sorted" : "reversed"} only as a statement (the result is the array itself)`);
+        }
+        if (["find", "findIndex", "findLast", "findLastIndex"].includes(name)) {
+          const callback = call.arguments[0] && stripParens3(call.arguments[0]);
+          if (callback && typescript_default.isFunctionLike(callback) && callback.parameters.length > 2) unsupported3(`cannot take the array as an argument of the ${name} callback`);
+        }
+        return;
+      }
+      unsupported3(`cannot use ${name} (supported: indexing, length, ${[...READS, ...CHANGES].join(", ")})`);
+    }
+    if (isWrite2(at) && at.parent.operatorToken.kind === K24.EqualsToken) {
+      if (!isStatement(at.parent)) unsupported3("can be assigned only as a statement");
+      placeValue(stripParens3(ctx.stripAssertions(at.parent.right)), decl, what);
+      return;
+    }
+    if (typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K24.InKeyword && outermost2(parent.right) === at) return;
+    if (typescript_default.isCallExpression(parent) && builtinCall(parent, "Object", "hasOwn") && outermost2(parent.arguments[0] ?? parent) === at) return;
+    if (typescript_default.isForOfStatement(parent) && outermost2(parent.expression) === at && !parent.awaitModifier) return;
+    if (typescript_default.isSpreadElement(parent) && typescript_default.isArrayLiteralExpression(parent.parent)) return;
+    if (typescript_default.isCallExpression(parent) && (builtinCall(parent, "Array", "from") || builtinCall(parent, "JSON", "stringify")) && parent.arguments.length === 1 && outermost2(parent.arguments[0]) === at) return;
+    if (typescript_default.isCallExpression(parent) && parent.arguments.some((arg) => outermost2(arg) === at) && isConsoleOutput(parent)) return;
+    unsupported3("can only be indexed, measured, iterated, spread, given to Array.from, JSON.stringify or console output, used with its array methods or given a new array literal; it cannot be stored, passed or returned");
+  }
+  function lowerPlaceValue(node, locals) {
+    const decl = placeValues.get(node);
+    if (!decl) return void 0;
+    const { type } = placeDeclared(decl);
+    const element = definedOf2(elementOf2(type));
+    if (typescript_default.isArrayLiteralExpression(node)) {
+      const items = node.elements.map((item) => typescript_default.isOmittedExpression(item) ? hole(element) : ctx.coerce(ctx.owned(ctx.expression(item, locals), item), optionalOf3(element), item));
+      return { type, ir: { kind: "arrayliteral", type, items } };
+    }
+    const length = ctx.coerce(ctx.expression(node.arguments[0], locals), "f64", node.arguments[0]);
+    return { type, ir: { kind: "arrayfill", type, length, value: hole(element) } };
+  }
+  const fieldType = (decl) => placeDeclared(decl)?.type;
+  function placeInput(node, locals) {
+    const decl = placeDeclaration(node);
+    const info = decl && placeDeclared(decl);
+    if (!info) return void 0;
+    const local = ctx.constructorLocal(stripParens3(node));
+    if (local) return { name: local, type: info.type, holes: info.element, mutable: true };
+    return { type: info.type, holes: info.element, place: info, node: stripParens3(node) };
   }
   const parameters = /* @__PURE__ */ new Map();
   const given = /* @__PURE__ */ new Set();
@@ -39853,7 +40706,7 @@ function createHoles(ctx) {
     }
     if (typescript_default.isPropertyAccessExpression(parent) && parent.name.text === "length") {
       const access = outermost2(parent);
-      return typescript_default.isBinaryExpression(access.parent) && access.parent.left === access && typescript_default.isAssignmentOperator(access.parent.operatorToken.kind) || isIncrement(access.parent);
+      return (typescript_default.isBinaryExpression(access.parent) && access.parent.left === access && typescript_default.isAssignmentOperator(access.parent.operatorToken.kind) || isIncrement(access.parent)) && (fromPackage(use) || !bounds.shortens(access.parent));
     }
     return false;
   }
@@ -39925,6 +40778,7 @@ function createHoles(ctx) {
     const declaration2 = typescript_default.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
     if (declaration2 && typescript_default.isVariableDeclaration(declaration2) && declared(declaration2)) return;
     if (declaration2 && typescript_default.isParameter(declaration2) && lent.has(declaration2)) return;
+    if (placeDeclaration(receiver) && placeDeclared(placeDeclaration(receiver))) return;
     fail3(node, "a write past the end of an array would leave holes, and this array cannot hold them (only a const or let local of a function made by an array literal, new Array(n) or map, or a parameter of a module function that the program calls directly with such locals, can; see docs/language/arrays.md#holes)");
   }
   function checkBounds(node) {
@@ -39966,6 +40820,7 @@ function createHoles(ctx) {
     const declaration2 = typescript_default.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
     if (declaration2 && typescript_default.isVariableDeclaration(declaration2) && declared(declaration2)) return false;
     if (declaration2 && typescript_default.isParameter(declaration2) && (lent.has(declaration2) || parameters.get(declaration2))) return false;
+    if (placeDeclaration(receiver) && placeDeclared(placeDeclaration(receiver))) return false;
     return true;
   }
   function failBounds(node, array, what) {
@@ -40194,15 +41049,16 @@ function createHoles(ctx) {
     ];
   }
   function update(node, locals) {
+    const placed = placeUpdate(node, locals);
+    if (placed) return placed;
     const op = typescript_default.isBinaryExpression(node) ? node.operatorToken.kind === K24.EqualsToken ? "=" : COMPOUND.get(node.operatorToken.kind) : isIncrement(node) ? node.operator === K24.PlusPlusToken ? "+=" : "-=" : void 0;
     const target = typescript_default.isDeleteExpression(node) ? stripParens3(node.expression) : typescript_default.isBinaryExpression(node) && op ? stripParens3(node.left) : op ? stripParens3(node.operand) : void 0;
     if (!target) return void 0;
     const isDelete = typescript_default.isDeleteExpression(node);
     const access = isDelete ? typescript_default.isElementAccessExpression(target) && target : typescript_default.isPropertyAccessExpression(target) && target.name.text === "length" && target;
     if (!access) return void 0;
-    const receiver = stripParens3(access.expression);
-    const local = typescript_default.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
-    if (!local?.holes) return void 0;
+    const local = holeyInput(access.expression, locals);
+    if (!local?.name) return void 0;
     const element = definedOf2(elementOf2(local.type));
     const length = { kind: "arraylength", input: variable(local.name) };
     if (isDelete) {
@@ -40235,22 +41091,146 @@ function createHoles(ctx) {
       { kind: "while", test: binary("<", length, variable(n)), body: [{ kind: "push", name: local.name, value: hole(element) }] }
     ];
   }
+  function placeUpdate(node, locals) {
+    const op = typescript_default.isBinaryExpression(node) ? node.operatorToken.kind === K24.EqualsToken ? "=" : COMPOUND.get(node.operatorToken.kind) : isIncrement(node) ? node.operator === K24.PlusPlusToken ? "+=" : "-=" : void 0;
+    const strip6 = (part) => {
+      part = stripParens3(part);
+      return typescript_default.isNonNullExpression(part) ? strip6(part.expression) : part;
+    };
+    const target = typescript_default.isDeleteExpression(node) ? strip6(node.expression) : typescript_default.isBinaryExpression(node) && op ? strip6(node.left) : op ? strip6(node.operand) : void 0;
+    let access;
+    let kind;
+    if (target && typescript_default.isElementAccessExpression(target)) {
+      access = target;
+      kind = typescript_default.isDeleteExpression(node) ? "delete" : "write";
+    } else if (target && !typescript_default.isDeleteExpression(node) && typescript_default.isPropertyAccessExpression(target) && target.name.text === "length") {
+      access = target;
+      kind = "length";
+    } else if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && ["sort", "reverse", "pop", "shift"].includes(node.expression.name.text)) {
+      access = node.expression;
+      kind = node.expression.name.text;
+    }
+    if (!access) return void 0;
+    if (kind === "pop" || kind === "shift") {
+      const local = holeyInput(access.expression, locals);
+      if (local?.name) {
+        const removed = ctx.expression(node, locals);
+        return [{ kind: "let", name: fresh("dropped"), type: removed.type, mutable: false, value: removed.ir }];
+      }
+    }
+    const place = placeInput(access.expression, locals);
+    if (!place) return void 0;
+    if (place.name) {
+      if (kind === "write") return write(access, typescript_default.isBinaryExpression(node) ? node.right : void 0, place, locals, op);
+      if (kind !== "delete" && kind !== "length") fail3(node, `${kind} of a field with holes in a constructor, before the object exists, is unsupported`);
+      return void 0;
+    }
+    ctx.checkFieldWrite(access, [typescript_default.isElementAccessExpression(access) && access.argumentExpression, node.right, ...node.arguments ?? []].filter(Boolean));
+    const element = definedOf2(elementOf2(place.type));
+    const length = () => ({ kind: "arraylength", input: ctx.expression(access.expression, locals).ir });
+    const change = (op2, args) => ({ kind: "expr", value: { kind: "mutate", target: ctx.placeTarget(access.expression, locals), op: op2, args } });
+    if (kind === "pop" || kind === "shift") {
+      if (node.arguments.length) fail3(node, `${kind} takes no arguments`);
+      return [change(kind, [])];
+    }
+    if (kind === "sort" || kind === "reverse") {
+      const input = ctx.expression(access.expression, locals);
+      const array = fresh("array");
+      const local = { name: array, type: place.type, holes: place.holes };
+      if (kind === "reverse") {
+        if (node.arguments.length) fail3(node, "reverse takes no arguments");
+        return [
+          { kind: "let", name: array, type: place.type, mutable: false, value: { kind: "arraysort", input: input.ir, reverse: true } },
+          change("writeback", [{ kind: "move", name: array }])
+        ];
+      }
+      if (node.arguments.length > 1) fail3(node, "sort takes at most a comparator");
+      if (!node.arguments.length && !["text", "f64", "bool"].includes(place.place.base)) {
+        fail3(node, "sort without a comparator compares strings; supported for string, number and boolean arrays");
+      }
+      const symbol = place.place.symbol;
+      if (node.arguments.length) {
+        (function scan(child) {
+          if ((typescript_default.isIdentifier(child) || typescript_default.isPrivateIdentifier(child)) && checker.getSymbolAtLocation(child) === symbol) fail3(child, "a sort comparator cannot use the array it sorts");
+          typescript_default.forEachChild(child, scan);
+        })(node.arguments[0]);
+      }
+      const compare2 = node.arguments.length ? ctx.comparator(node, locals) : void 0;
+      return [
+        { kind: "let", name: array, type: place.type, mutable: true, value: input.ir },
+        ...sort(local, compare2, node),
+        change("writeback", [{ kind: "move", name: array }])
+      ];
+    }
+    if (kind === "delete") {
+      const index2 = ctx.expression(access.argumentExpression, locals);
+      if (index2.type !== "f64") fail3(access.argumentExpression, "delete of an array element needs a numeric index");
+      return [change("holedelete", [index2.ir])];
+    }
+    if (kind === "length") {
+      const current = fresh("current");
+      const before2 = op === "=" ? [] : [{ kind: "let", name: current, type: "f64", mutable: false, value: length() }];
+      const amount = node.right ? ctx.coerce(ctx.expression(node.right, locals), "f64", node.right) : num(1);
+      const value2 = op === "=" ? amount : combine(op, variable(current), amount);
+      const n = fresh("length");
+      return [
+        ...before2,
+        { kind: "let", name: n, type: "f64", mutable: false, value: value2 },
+        {
+          kind: "if",
+          test: binary("!==", binary(">>>", variable(n), num(0)), variable(n)),
+          yes: [{ kind: "throw", value: { kind: "newerror", name: "RangeError", message: text("Invalid array length") } }]
+        },
+        change("holelength", [variable(n)])
+      ];
+    }
+    const index = ctx.expression(access.argumentExpression, locals);
+    if (index.type !== "f64") fail3(access.argumentExpression, "element writes need a numeric index");
+    const i = fresh("index");
+    const v = fresh("value");
+    const before = [{ kind: "let", name: i, type: "f64", mutable: false, value: index.ir }];
+    let value;
+    if (op === "=") value = ctx.coerce(ctx.owned(ctx.expression(node.right, locals), node.right), optionalOf3(element), node.right);
+    else {
+      if (element !== "f64") fail3(access, "compound assignment of an element of an array that may have holes needs numbers");
+      const old = fresh("old");
+      before.push({
+        kind: "let",
+        name: old,
+        type: "optionalnumber",
+        mutable: false,
+        value: { kind: "arrayat", input: ctx.expression(access.expression, locals).ir, index: variable(i) }
+      });
+      const amount = node.right ? ctx.coerce(ctx.expression(node.right, locals), "f64", node.right) : num(1);
+      const read = {
+        kind: "conditional",
+        test: { kind: "isundefined", value: variable(old), negate: false },
+        yes: { kind: "nonfinite", value: "nan" },
+        no: { kind: "unwrap", value: variable(old) }
+      };
+      value = ctx.coerce({ type: "f64", ir: combine(op, read, amount) }, optionalOf3(element), access);
+    }
+    return [...before, { kind: "let", name: v, type: optionalOf3(element), mutable: false, value }, change("holeset", [variable(i), variable(v)])];
+  }
   function has2(arrayNode, keyNode, locals) {
-    const receiver = stripParens3(arrayNode);
-    const local = typescript_default.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
-    if (!local?.holes) return void 0;
+    const local = holeyInput(arrayNode, locals);
+    if (!local) return void 0;
+    const keyFirst = typescript_default.isBinaryExpression(keyNode.parent) && keyNode.parent.left === keyNode;
+    let input;
+    if (!local.name && !keyFirst) input = ctx.expression(arrayNode, locals);
     const key = ctx.expression(keyNode, locals);
     if (key.type !== "f64") fail3(keyNode, "membership in an array with holes needs a numeric index");
+    if (!local.name) input ??= ctx.expression(arrayNode, locals);
     return { type: "bool", ir: {
       kind: "isundefined",
       negate: true,
-      value: { kind: "arrayat", input: variable(local.name), index: key.ir }
+      value: { kind: "arrayat", input: local.name ? variable(local.name) : input.ir, index: key.ir }
     } };
   }
   const holeyInput = (node, locals) => {
     const receiver = stripParens3(node);
     const local = typescript_default.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
-    return local?.holes ? local : void 0;
+    return local?.holes ? local : placeInput(receiver, locals);
   };
   function skipping(callback, element, skip, type) {
     const slot = fresh("slot");
@@ -40446,7 +41426,7 @@ function createHoles(ctx) {
     return { kind: "bind", name: count, value: { kind: "arraylength", input: variable(local.name) }, then: made };
   }
   function reverse(local, statement) {
-    const reversed = { kind: "arraysort", input: { kind: "move", name: local.name }, reverse: true };
+    const reversed = { kind: "arraysort", input: { kind: local.parameter ? "copy" : "move", name: local.name }, reverse: true };
     return statement ? [{ kind: "assign", name: local.name, op: "=", value: reversed }] : { kind: "assignvalue", name: local.name, value: reversed };
   }
   const FLAT_READS = /* @__PURE__ */ new Set(["join", "slice", "keys", "entries", "values", "find", "findIndex", "findLast", "findLastIndex"]);
@@ -40484,7 +41464,7 @@ function createHoles(ctx) {
     return Boolean(declaration2 && typescript_default.isParameter(declaration2) && parameters.get(declaration2) && typescript_default.isReturnStatement(returnOf(outermost2(node))));
   }
   const lentParameter = (parameter) => (prepare(), lent.has(parameter));
-  return { returnedParameter, lentParameter, liveMap, declared, declaration, write, update, has: has2, callbackMethod, search, sort, holeyInput, parameterType, parameterHoles, resultType, holeyValue, sortValue, reverse, undefinedToo, baseOf, prepare, flatRead };
+  return { returnedParameter, lentParameter, liveMap, declared, declaration, write, update, has: has2, callbackMethod, search, sort, holeyInput, parameterType, parameterHoles, resultType, holeyValue, sortValue, reverse, undefinedToo, baseOf, prepare, flatRead, fieldType, valueOf: lowerPlaceValue, isValue: (node) => placeValues.has(node) };
 }
 
 // src/regex.mjs
@@ -43030,7 +44010,7 @@ function createBufferViews(ctx) {
     if (args.some((arg) => ts.isSpreadElement(arg))) fail3(node, "spread arguments are unsupported");
     if (name === "isLockFree") return host("views.lock_free", [number(args[0], locals, "the size")], "bool");
     if (name === "waitAsync") {
-      fail3(node, "Atomics.waitAsync is unsupported: Node.js settles its promise from a task of its platform, whose order among timers compiled code does not reproduce");
+      fail3(node, "Atomics.waitAsync is unsupported: Node.js settles its promise from V8 platform tasks; a timeout's order among timers depends on how long Node.js took to start, and settling through Atomics.notify is not implemented");
     }
     if (!ATOMICS.has(name)) fail3(node, `Atomics.${name} is unsupported`);
     const kind = kindAt(args[0]);
@@ -43079,8 +44059,9 @@ function createBufferViews(ctx) {
       }
       return void 0;
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
-      const kind = kindAt(node.expression);
+    const chained = ts.isPropertyAccessExpression(node) && node.questionDotToken && ctx.plainLink?.(node);
+    if (ts.isPropertyAccessExpression(node) && (!node.questionDotToken || chained)) {
+      const kind = chained ? kindOfType(checker.getNonNullableType(checker.getTypeAtLocation(node.expression))) : kindAt(node.expression);
       if (!kind) return void 0;
       const member = node.name.text;
       if (kind === "buffer") {
@@ -44923,6 +45904,7 @@ function segmenterSpec(locales, options) {
 }
 
 // src/transpile.mjs
+var ERROR_PRINT = "cannot be printed: Node.js prints an Error with its stack trace, which holds the path of the file where the program runs and line numbers inside Node.js that differ between Node.js versions; print error.message or String(error) instead";
 var K27 = typescript_default.SyntaxKind;
 var LOCAL_CLASS = "class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)";
 var NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
@@ -45662,6 +46644,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     coerce: (value, target, node) => coerce(value, target, node),
     condition: (node, locals) => condition(node, locals),
     insideCaughtBlock: (node) => insideCaughtBlock(node),
+    plainLink: (node) => plainLinks.has(node),
     bigintOperation: (op, left, right) => bigintOperation(op, left, right),
     sourceFiles: () => program.getSourceFiles().filter((file) => !file.isDeclarationFile && !isDefaultLibrary(file))
   });
@@ -45713,7 +46696,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     mapReadsLive: (call) => mapReadsLive(call),
     entrySource: () => source,
     sourceFiles: () => [...modules.keys()],
-    isLibrary: (file) => file.isDeclarationFile || isDefaultLibrary(file)
+    isLibrary: (file) => file.isDeclarationFile || isDefaultLibrary(file),
+    // Fields with holes: a constructor's field local, the target of a change of the field, the
+    // operands of a change (which cannot replace the array first), and a sort comparator.
+    constructorLocal: (access) => {
+      const member = typescript_default.isPropertyAccessExpression(access) && memberAt(access, true);
+      return member?.kind === "field" ? ctorFieldLocal(access.expression, member) : void 0;
+    },
+    placeTarget: (access, locals) => {
+      access = stripParens3(access);
+      if (typescript_default.isPropertyAccessExpression(access)) return fieldTarget(access, memberAt(access), locals);
+      const binding = symbols.get(targetSymbol(access));
+      if (!binding?.state) fail2(access, "module data that may have holes needs a module array that functions change");
+      usedData.add(binding);
+      return { kind: "static", name: binding.irName };
+    },
+    checkFieldWrite: (left, operands) => {
+      const effects = { direct: /* @__PURE__ */ new Set(), callees: /* @__PURE__ */ new Set() };
+      for (const operand of operands) scanEffects(operand, effects);
+      if (effects.callees.size || effects.direct.has(ALL_FIELDS)) fail2(left, "changes of an array field need operands that cannot replace the array");
+    },
+    comparator: (call, locals) => (type) => lowerCallback(call.arguments[0], locals, { element: type, result: "f64", owner: "sort" })
   });
   const selectedMembers = /* @__PURE__ */ new Map();
   const {
@@ -47534,6 +48537,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const widened = widenedArray(value, target, node);
     if (widened) return widened;
     if (nullishOf(definedOf(target) ?? "")) return { kind: "some", value: toNullish(value, definedOf(target), node) };
+    if (promisedOf(value.type) && promisedOf(target) && node) {
+      fail2(node, `a ${checker.typeToString(checker.getTypeAtLocation(node))} used where a promise of a wider type is expected (${target} rather than ${value.type}) is unsupported: converting it would make another promise, one job later; make the promise hold the wider type (an async function, or Promise.resolve<T>(...) with the wider T)`);
+    }
     fail2(node, `expected ${target}, got ${value.type === "undefined" ? "undefined" : value.type}` + uncheckedHint(node, definedOf(value.type) === target));
   }
   function canWidenRecord(from, to, seen = /* @__PURE__ */ new Set()) {
@@ -48224,6 +49230,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!initializer && !definedOf(type) && !assignedAtTopLevel(declaration)) {
       fail2(declaration, "module state without an initializer must admit undefined, or be assigned by top-level code");
     }
+    type = holes.fieldType(declaration) ?? type;
     const name = moduleBindingName(declaration.name);
     return {
       declaration,
@@ -48329,7 +49336,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return validateData(node.right);
     }
     if (typescript_default.isPropertyAccessExpression(node) && !q(node)) return validateData(node.expression);
-    if (typescript_default.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
+    if (typescript_default.isArrayLiteralExpression(node)) return node.elements.forEach((item) => typescript_default.isOmittedExpression(item) && holes.isValue(node) || validateData(item));
     if (typescript_default.isTemplateExpression(node)) return node.templateSpans.forEach((span) => validateData(span.expression));
     if (typescript_default.isSpreadElement(node)) return validateData(node.expression);
     if (isFunctionValue2(node)) return;
@@ -48736,6 +49743,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (typescript_default.isVariableDeclaration(declaration) && declaration.initializer && typescript_default.isArrowFunction(declaration.initializer) && typescript_default.isSourceFile(declaration.parent.parent?.parent) && (declaration.parent.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Const) return declaration.initializer;
     return void 0;
   }
+  const narrowedOverloads = /* @__PURE__ */ new Set();
   function overloadSignature(declaration) {
     const symbol = declaration.name && checker.getSymbolAtLocation(declaration.name);
     const implementation = symbol?.declarations?.find((other) => other !== declaration && other.kind === declaration.kind && other.body);
@@ -48745,10 +49753,33 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail2(declaration, "overloads of a generic function or method are unsupported");
     }
     const expected = result(implementation);
-    if (!expected || result(declaration) !== expected) {
-      fail2(declaration, "an overload must return the type its implementation returns: calls run the implementation, and its result would not be narrowed to the overload's return type");
+    const own = result(declaration);
+    if (expected && own === expected) return true;
+    const members = (type) => {
+      if (!type || nullishOf(type)) return void 0;
+      const defined = definedOf(type);
+      const inner = defined ?? type;
+      const parts = unionOf(inner) ? unionAt(inner)?.members : [inner];
+      return parts && (defined ? [...parts, "undefined"] : parts);
+    };
+    const wide = members(expected);
+    const narrow = members(own);
+    if (wide && narrow && wide.length > narrow.length && narrow.every((member) => wide.includes(member))) {
+      narrowedOverloads.add(declaration);
+      return true;
     }
-    return true;
+    fail2(declaration, "an overload must return the type its implementation returns, or a member of the union it returns: calls run the implementation, and its result could not be narrowed to the overload's return type");
+  }
+  function overloadResult(node, value) {
+    const signature2 = checker.getResolvedSignature(node);
+    if (!signature2?.declaration || !narrowedOverloads.has(signature2.declaration)) return value;
+    const target = valueType(checker.getReturnTypeOfSignature(signature2));
+    if (!target || value.type === target) return value;
+    if (definedOf(value.type) === target) {
+      if (insideCaughtBlock(node)) fail2(node, "a call of an overload removing undefined from its implementation's result inside a try block with a catch clause is unsupported");
+      return { type: target, ir: { kind: "unwrap", value: value.ir } };
+    }
+    return { type: target, ir: unionNarrowed(value, target, node) };
   }
   function declareCallable(owner, nameNode, implementation, moduleIndex, exported, defaultSymbol) {
     if (!nameNode && !defaultSymbol || !implementation.body || implementation.modifiers?.some((modifier) => modifier.kind !== K27.ExportKeyword && modifier.kind !== K27.DefaultKeyword && modifier.kind !== K27.AsyncKeyword)) {
@@ -49475,6 +50506,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         } else if (typeof value === "bigint") {
           literal = { type: "bigint", value: String(value) };
         } else {
+          const initializer = stripParens3(owner.initializer);
+          const then = typescript_default.isCallExpression(initializer) && checker.getTypeAtLocation(initializer).getProperty("then");
+          if (then && checker.getTypeOfSymbolAtLocation(then, initializer).getCallSignatures().length) {
+            fail2(owner.initializer, `a module constant holding the thenable object a call made (${initializer.getText()}) is unsupported: the compiler keeps module constants as data, which cannot hold this object's methods; write the object literal at module level, or make it in the function that awaits it`);
+          }
           throw error;
         }
       }
@@ -50203,6 +51239,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (claimed) return claimed;
     let value = lowerExpression(node, locals);
     if (typescript_default.isCallExpression(node)) liveUnsupported(node);
+    if (typescript_default.isCallExpression(node) && value?.type) value = overloadResult(node, value);
     if (isHoleSlot(value?.type) && (["arrayat", "arraypop"].includes(value.ir.kind) || value.ir.kind === "mutate" && ["pop", "shift"].includes(value.ir.op))) {
       value = { type: definedOf(value.type), ir: { kind: "nullish", op: "flatten", value: value.ir } };
     }
@@ -50576,6 +51613,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const parent = at.parent;
     if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at) {
       if (parent.name.text === "length" && typescript_default.isBinaryExpression(parent.parent) && typescript_default.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent) return false;
+      if (parent.name.text === "length" && (typescript_default.isPrefixUnaryExpression(parent.parent) || typescript_default.isPostfixUnaryExpression(parent.parent)) && (parent.parent.operator === K27.PlusPlusToken || parent.parent.operator === K27.MinusMinusToken)) return false;
       if (sharedCollections.has("typed<view>") && typescript_default.isCallExpression(parent.parent) && typeAt(at).symbol?.name === "DataView") return false;
       return !CHANGING_METHODS2.has(parent.name.text);
     }
@@ -50662,6 +51700,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let superArgumentCount;
   function lowerExpression(node, locals) {
     if (indexedViews.has(node)) return dynamic.dataReason(node, locals);
+    const placed = holes.valueOf(node, locals);
+    if (placed) return placed;
     const viewed = views.expression(node, locals);
     if (viewed) return viewed;
     if (namespaceValues.arguments.has(node)) return { type: "f64", ir: namespaceId(node, locals) };
@@ -52392,12 +53432,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!type && (yes.type === DYN || no.type === DYN) && checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.Any) type = DYN;
       if (!type) fail2(node, "conditional branches need a common supported type");
       if ([yes.type, no.type].some((arm) => funcOf(definedOf(arm) ?? arm)) || [yes.ir, no.ir].some((arm) => arm?.kind === "closure")) type = toFunc(type) ?? type;
-      const placed = (arm, armNode) => definedOf(type) && arm.ir?.kind === "variable" && isCollection(arm.type) ? owned(arm, armNode) : arm;
+      const placed2 = (arm, armNode) => definedOf(type) && arm.ir?.kind === "variable" && isCollection(arm.type) ? owned(arm, armNode) : arm;
       return { type, ir: {
         kind: "conditional",
         test: test.ir,
-        yes: coerce(placed(yes, node.whenTrue), type, node.whenTrue),
-        no: coerce(placed(no, node.whenFalse), type, node.whenFalse)
+        yes: coerce(placed2(yes, node.whenTrue), type, node.whenTrue),
+        no: coerce(placed2(no, node.whenFalse), type, node.whenFalse)
       } };
     }
     if (typescript_default.isCallExpression(node)) {
@@ -53592,7 +54632,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (root2 && !sharedCollectionOf(irType)) {
       if (inspectClasses.has(root2)) return { t: "ref", id: inspectClasses.get(root2).id };
       const hierarchy = classList.filter((info) => info.root.name === root2 && !info.template);
-      if (!hierarchy.length || hierarchy.some((info) => info.root === errorRoot || info.synthetic)) unsupported3("this object");
+      if (hierarchy.some((info) => info.root === errorRoot)) fail2(node, `an Error ${ERROR_PRINT}`);
+      if (!hierarchy.length || hierarchy.some((info) => info.synthetic)) unsupported3("this object");
       const entry = { id: inspectTable.length, shape: { t: "class", root: root2, classes: [] }, conversions: /* @__PURE__ */ new Set() };
       if (hierarchy.some((info) => info.members.has("__test") && info.members.has("__new"))) {
         entry.classValue = true;
@@ -53625,7 +54666,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const symbol = field.decl && (typescript_default.isParameter(field.decl) ? checker.getSymbolsOfParameterPropertyDeclaration(field.decl, field.key).find((item) => item.flags & typescript_default.SymbolFlags.Property) : field.decl.symbol);
           const declared = symbol ? checker.getTypeOfSymbol(symbol) : void 0;
           if (!declared) unsupported3(`an object with the field ${field.key}`);
-          return { field: field.ir, ...field.key !== field.ir ? { key: field.key } : {}, v: inspectShape(declared, field.type, node) };
+          let shape = inspectShape(declared, field.type, node);
+          if (typescript_default.isPropertyDeclaration(field.decl) && holes.fieldType(field.decl)) shape = { t: "array", v: { t: "hole", v: shape.v.v } };
+          return { field: field.ir, ...field.key !== field.ir ? { key: field.key } : {}, v: shape };
         });
         const accessors = [];
         const keys = new Set(fields.map((field) => field.key ?? field.field));
@@ -53645,6 +54688,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { t: "ref", id: entry.id };
     }
     if (irType === DYN) unsupported3("a dynamically typed value");
+    if (irType === "error") fail2(node, `an Error ${ERROR_PRINT}`);
     unsupported3(sharedRecordOf(irType) ? "a record whose fields change" : "this value");
   }
   function inspectHazards(shape) {
@@ -55057,7 +56101,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!moved && (!statement || !local || !elementOf(local.type)) && !local?.holes) {
         failShared(node, shareableKind(local?.type ?? valueType(receiverType)), `${target.name.text} changes the array in place and returns it (JavaScript would share it); use a copy such as [...items].${target.name.text}(), or change a local array as a statement`);
       }
-      if (local.parameter || local.loopBorrow) failShared(receiver, shareableKind(local.type), "only a local array the function owns can be sorted in place");
+      if (local.parameter && !(local.holes && local.changes) || local.loopBorrow) failShared(receiver, shareableKind(local.type), "only a local array the function owns can be sorted in place");
       if (iterating.has(symbol)) fail2(node, "an array cannot change while for...of iterates it");
       for (const arg of node.arguments) {
         (function scan(child) {
@@ -55247,6 +56291,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if ((op === "find" || op === "findlast") && nullishOf(callType) && definedOf(element)) ir2.op = op === "find" ? "findnullable" : "findlastnullable";
     if (reduce) ir2.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
+    if ((op === "find" || op === "findlast") && callType === "unit") return { type: "unit", ir: constantAfter(UNIT, ir2) };
     if (guarded && (op === "find" || op === "findlast")) {
       return dynamic.unbox({ type: DYN, ir: dynamic.fromOptional(ir2) }, guarded, node);
     }
@@ -56715,7 +57760,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     const holeyShift = name === "shift" && !node.arguments.length && holes.holeyInput(target.expression, locals);
-    if (holeyShift && !holeyShift.parameter) {
+    if (holeyShift && (!holeyShift.parameter || holeyShift.changes)) {
       if (iterating.has(checker.getSymbolAtLocation(stripParens3(target.expression)))) fail2(node, "an array cannot change while for...of iterates it");
       const removed = { kind: "arraysplice", name: holeyShift.name, start: numberIr("f64", "0"), count: numberIr("f64", "1"), items: [] };
       return { type: elementRead(holeyShift.type), ir: { kind: "arrayat", input: removed, index: numberIr("f64", "0") } };
@@ -57644,6 +58689,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ["islamic-tbla", { kind: "islamic-tbla", starts: [[-1e8, 0, false]] }],
     // (native/src/date.rs carries ICU's Umm al-Qura month lengths of AH 1300 to 1600.)
     ["islamic-umalqura", { kind: "islamic-umalqura", starts: [[-1e8, 0, false]] }],
+    // ICU's `islamic-rgsa` calendar is its astronomical `islamic` calendar. These and the
+    // Chinese and Dangi calendars run a port of ICU's astronomy (native/src/date_astronomy.rs).
+    ["islamic", { kind: "islamic-astronomical", starts: [[-1e8, 0, false]] }],
+    ["islamic-rgsa", { kind: "islamic-astronomical", starts: [[-1e8, 0, false]] }],
+    ["chinese", { kind: "chinese", starts: [[-1e8, 0, false]] }],
+    ["dangi", { kind: "dangi", starts: [[-1e8, 0, false]] }],
     ["coptic", { kind: "alexandrian", starts: [[-1e8, 1, true], [-615558, 0, false]] }],
     ["ethiopic", { kind: "alexandrian", starts: [[-1e8, -5776, false], [-716367, -276, false]] }],
     ["ethioaa", { kind: "alexandrian", starts: [[-1e8, -5776, false]] }],
@@ -57653,6 +58704,68 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   ]);
   function hebrewMonth(year, month) {
     return month + (((7 * year + 1) % 19 + 19) % 19 < 7 ? 12 : 0);
+  }
+  const CHINESE_TYPES = ["relatedYear", "yearName", "year", "month", "day"];
+  function chineseSamples(rule, reference) {
+    if (rule.chinese) return rule.chinese;
+    const read = (t) => {
+      const parts = reference.formatToParts(t);
+      const get = (type) => parts.find((p) => p.type === type)?.value ?? "";
+      const related = Number(get("relatedYear"));
+      return {
+        related,
+        cycle: ((related + 2636) % 60 + 60) % 60 + 1,
+        month: parseInt(get("month"), 10),
+        leap: get("month").endsWith("bis"),
+        day: Number(get("day"))
+      };
+    };
+    const years = /* @__PURE__ */ new Map(), days = /* @__PURE__ */ new Map(), months = /* @__PURE__ */ new Map(), leaps = /* @__PURE__ */ new Map();
+    for (let year = 1984; year < 2044; year++) years.set(read(Date.UTC(year, 6, 15)).cycle, Date.UTC(year, 6, 15));
+    for (let i = 0; i < 400; i++) {
+      const t = Date.UTC(2024, 0, 1 + i);
+      const date = read(t);
+      if (date.leap) continue;
+      if (!days.has(date.day)) days.set(date.day, t);
+      if (!months.has(date.month)) months.set(date.month, t);
+    }
+    for (let t = Date.UTC(1900, 0, 1); t < Date.UTC(2100, 0, 1); t += 10 * 864e5) {
+      const date = read(t);
+      if (date.leap && !leaps.has(date.month)) leaps.set(date.month, t);
+    }
+    rule.chinese = { read, years, days, months, leaps };
+    return rule.chinese;
+  }
+  const CHINESE_WEEK_PROBES = {
+    chinese: [
+      [24292283, false],
+      [24292283, false],
+      [24152041, false],
+      [24152041, false],
+      [24152041, false],
+      [24293374, true],
+      [24292283, false]
+    ],
+    dangi: [
+      [24435476, false],
+      [24298130, false],
+      [24296682, false],
+      [24295206, false],
+      [24293758, false],
+      [24293758, false],
+      [24293758, false]
+    ]
+  };
+  function chineseWeek(rule, format, locale) {
+    const first = new Intl.Locale(locale).getWeekInfo().firstDay % 7 + 1;
+    const [day, withOne] = CHINESE_WEEK_PROBES[rule.kind][first - 1];
+    let formats = true;
+    try {
+      format.formatToParts(day * 864e5);
+    } catch {
+      formats = false;
+    }
+    return [first, formats === withOne ? 1 : 4];
   }
   function calendarMonths(rule, reference, sample) {
     if (rule.samples) return rule.samples;
@@ -58924,7 +60037,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       month: "numeric",
       day: "numeric"
     });
-    const months = rule && rule.kind !== "hybrid" ? calendarMonths(rule, reference, sample) : void 0;
+    const chinese = rule?.kind === "chinese" || rule?.kind === "dangi" ? chineseSamples(rule, reference) : void 0;
+    const months = rule && rule.kind !== "hybrid" && !chinese ? calendarMonths(rule, reference, sample) : void 0;
     if (months?.includes(void 0)) fail2(node, "Unsupported Date months for " + resolved.calendar);
     const shape = format.formatToParts(months?.[0] ?? sample);
     const normalize2 = parts ? (text2) => text2 : (text2) => text2.replaceAll("\u202F", " ");
@@ -58943,9 +60057,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const localize2 = (number) => number.replace(/\d/gu, (digit) => digits[Number(digit)]);
     const gematria = hebrew && shape.some((p) => ["day", "year"].includes(p.type) && /[א-ת]/u.test(p.value)) && new Intl.DateTimeFormat("he", { calendar: "hebrew", dateStyle: "long", timeZone: "UTC" });
     let calendar;
-    if (rule && (hebrew || shape.some((p) => [...date, "era"].includes(p.type)))) {
+    if (rule && (hebrew || chinese || shape.some((p) => [...date, "era"].includes(p.type)))) {
       const eraIndex = shape.findIndex((p) => p.type === "era");
-      const yearIndex = shape.findIndex((p) => p.type === "year");
+      const yearIndex = shape.findIndex((p) => p.type === (chinese ? "relatedYear" : "year"));
+      if (chinese && eraIndex >= 0) unsupported3("era");
       const starts = rule.starts ?? japaneseEraStarts();
       const eras = starts.map(([day, origin, reverse]) => [
         day,
@@ -58954,11 +60069,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         eraIndex < 0 ? "" : normalize2(probe(day * 864e5)[eraIndex].value)
       ]);
       const first = yearIndex >= 0 && resolved.calendar === "japanese" ? normalize2(probe(Date.UTC(2019, 4, 1))[yearIndex].value) : "";
-      const negative = yearIndex >= 0 && resolved.calendar !== "roc" ? [...normalize2(probe(-864e13)[yearIndex].value)].filter((c) => !digits.includes(c)).join("") : "";
+      const negative = yearIndex >= 0 && resolved.calendar !== "roc" ? [...normalize2(probe(chinese ? Date.UTC(-500, 6) : -864e13)[yearIndex].value)].filter((c) => !digits.includes(c)).join("") : "";
       calendar = { kind: rule.kind, eras, first: [...first].some((c) => !digits.includes(c)) ? first : "", negative };
       if (hebrew) {
         calendar.overflow = format.format(68455172 * 864e5);
         calendar.gematria = !!gematria;
+      }
+      if (chinese) {
+        calendar.week = chineseWeek(rule, format, resolved.locale);
+        const failing = [];
+        for (let i = 0; i < 400 && failing.length < 5; i++) {
+          const t = (1e8 - 997 * i) * 864e5;
+          try {
+            format.formatToParts(t);
+          } catch {
+            failing.push(t);
+          }
+        }
+        if (!failing.length) unsupported3("far dates");
+        calendar.overflow = format.format(failing[0]);
+        if (failing.some((t) => format.format(t) !== calendar.overflow)) unsupported3("far dates");
       }
     }
     const fields = shape.map(({ type, value }, index) => {
@@ -58998,6 +60128,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         };
       }
       if (type === "literal") return { kind: "literal", value: normalize2(value) };
+      if (chinese && CHINESE_TYPES.includes(type)) {
+        if (type === "relatedYear") return { kind: "number", field: "year", two: false };
+        const field2 = type === "yearName" ? "year" : type;
+        const samples = { year: chinese.years, month: chinese.months, day: chinese.days }[field2];
+        const names = Array.from({ length: field2 === "year" ? 60 : field2 === "month" ? 12 : 30 }, (_, i) => {
+          if (!samples.has(i + 1)) unsupported3(type);
+          return name(samples.get(i + 1));
+        });
+        if (field2 !== "month") return { kind: "cyclic", field: field2, names };
+        let pattern;
+        for (const [month, t] of chinese.leaps) {
+          const text2 = name(t);
+          const at = text2.indexOf(names[month - 1]);
+          if (at < 0) unsupported3("leap month");
+          pattern ??= [text2.slice(0, at), text2.slice(at + names[month - 1].length)];
+          if (pattern[0] + names[month - 1] + pattern[1] !== text2) unsupported3("leap month");
+        }
+        if (!pattern) unsupported3("leap month");
+        return { kind: "cyclic", field: field2, names: [...names, ...names.map((month) => pattern[0] + month + pattern[1])] };
+      }
       if (type === "month" && (hebrew || ![...value].every((char) => digits.includes(char)))) {
         return { kind: "month", names: months ? months.map(name) : Array.from({ length: 12 }, (_, i) => name(Date.UTC(2024, i, 3))) };
       }
@@ -59016,6 +60166,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: "number", field, two: [...value].length === 2 };
     });
     const check = (t) => {
+      if (chinese) {
+        try {
+          format.formatToParts(t);
+          chinese.read(t);
+        } catch {
+          return;
+        }
+      }
       const d = new Date(t);
       const year = d.getUTCFullYear();
       const hour = d.getUTCHours(), minute = d.getUTCMinutes(), second = d.getUTCSeconds();
@@ -59036,6 +60194,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         if (hebrew) values2.month = hebrewMonth(values2.year, values2.month);
       }
+      const lunar = chinese?.read(t);
+      if (lunar) values2.year = lunar.related;
       const observed = probe(t);
       for (const [i, part] of fields.entries()) {
         if (shape[i].type === "timeZoneName") continue;
@@ -59053,6 +60213,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           case "fraction":
             text2 = localize2(String(d.getUTCMilliseconds()).padStart(3, "0").slice(0, part.digits));
+            break;
+          case "cyclic":
+            text2 = part.names[part.field === "year" ? lunar.cycle - 1 : part.field === "day" ? lunar.day - 1 : lunar.month - 1 + (lunar.leap ? 12 : 0)];
             break;
           case "era":
             text2 = calendar ? calendar.eras.findLast(([day]) => day * 864e5 <= t)[3] : part.names[Number(year > 0)];
@@ -59079,6 +60242,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const t of [0, Date.UTC(-1, 0), -621672192e5, -864e13, 864e13]) check(t);
     if (calendar) {
       for (const t of months ?? []) check(t);
+      for (const samples of chinese ? [chinese.years, chinese.days, chinese.months, chinese.leaps] : []) {
+        for (const t of samples.values()) check(t);
+      }
       for (const [day] of calendar.eras.slice(1)) {
         check(day * 864e5 - 1);
         check(day * 864e5);
@@ -63012,6 +64178,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (kind && numericTyped(kind)) {
       failShared(bare, kind, "writing an element of a typed array read from another value changes the one it holds; JavaScript shares it");
     }
+    if (kind && elementOf(kind) && typescript_default.isElementAccessExpression(bare)) {
+      failShared(bare, kind, "writing an element of an array read from another array changes the one it holds; JavaScript shares it");
+    }
   }
   function returnedValue(node) {
     for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
@@ -63440,6 +64609,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const local = locals.get(checker.getSymbolAtLocation(node));
     return local?.type === "error" && !local.caught ? local : void 0;
   }
+  const reasonFields = /* @__PURE__ */ new Set();
   function rejectionReason(node, locals) {
     const caught = caughtBase(node, locals);
     if (caught) return { kind: "caughterror", name: caught.name };
@@ -63451,6 +64621,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: "unwrap", value: { kind: "variable", name: optional.name } };
     }
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && !reasonFields.has(node) && !mayBeEmpty(checker.getTypeAtLocation(node)) && valueType(checker.getTypeAtLocation(node)) === "error" && !builtinErrorMember(node)) {
+      reasonFields.add(node);
+      try {
+        const value = expression(node, locals);
+        if (value.type === "error") return value.ir;
+        if (definedOf(value.type) === "error") return { kind: "unwrap", value: value.ir };
+      } finally {
+        reasonFields.delete(node);
+      }
+    }
     if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "cause" && builtinErrorMember(node)) {
       const base = rejectionReason(node.expression, locals);
       if (base) return { kind: "errorpart", value: base, part: "cause" };
@@ -64278,6 +65458,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     })(declaration.parent.parent.parent);
     return only;
   }
+  function consoleArgument(parent, child) {
+    return typescript_default.isCallExpression(parent) && parent.arguments.includes(child) && typescript_default.isPropertyAccessExpression(parent.expression) && typescript_default.isIdentifier(parent.expression.expression) && parent.expression.expression.text === "console" && builtin(parent.expression.expression);
+  }
   function caughtValue(node, locals) {
     const local = locals.get(checker.getSymbolAtLocation(node));
     const primitive2 = primitivePart(node);
@@ -64312,6 +65495,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (contextual && contextual.flags & (typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.Any) && streamsRuntimeNode(child)) {
         return { type: DYN, ir: { kind: "caught", name: local.name, part: "data" } };
       }
+      if (consoleArgument(parent, child)) fail2(node, `a caught error ${ERROR_PRINT}`);
       fail2(node, "a caught error can only be used through message, name, String(error), instanceof or throw");
     }
     return { type: "caught", ir: { kind: "caughtvalue", name: local.name }, caught: local };
@@ -64643,6 +65827,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const ir2 = call.operatorToken.kind === K27.AmpersandAmpersandToken ? test.ir : { kind: "unary", op: "!", value: test.ir };
         if (constantOf(ir2) !== void 0) return constantOf(ir2) ? updateIr(call.right, locals) : [];
         return [{ kind: "if", test: ir2, yes: updateIr(call.right, locals) }];
+      }
+      if (typescript_default.isConditionalExpression(call)) {
+        const test = condition(call.condition, locals);
+        const branch = (part) => {
+          const bare = stripParens3(part);
+          return typescript_default.isIdentifier(bare) || typescript_default.isLiteralExpression(bare) || [K27.NullKeyword, K27.TrueKeyword, K27.FalseKeyword].includes(bare.kind) ? [] : updateIr(part, locals);
+        };
+        if (constantOf(test.ir) !== void 0) return branch(constantOf(test.ir) ? call.whenTrue : call.whenFalse);
+        return [{ kind: "if", test: test.ir, yes: branch(call.whenTrue), no: branch(call.whenFalse) }];
       }
       const fallback = fallbackCall(call, locals, true);
       if (fallback) return [fallback.statement];
@@ -65045,6 +66238,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: typescript_default.isBreakStatement(node) ? "break" : "continue" }];
     }
     if (typescript_default.isClassDeclaration(node)) fail2(node, LOCAL_CLASS.replace("class expressions are", "class declarations in functions are"));
+    if (typescript_default.isTypeAliasDeclaration(node) || typescript_default.isInterfaceDeclaration(node)) return [];
     fail2(node, "unsupported statement: " + K27[node.kind]);
   }
   {
@@ -66704,6 +67898,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         type = toFunc(type);
         if (!type || hasFn(type)) fail2(member, "a function-valued field needs an owned signature");
         if (type === "bytes" || type === "dataview") fail2(member, "fields holding a Uint8Array or DataView are unsupported");
+        type = holes.fieldType(member) ?? type;
         if (isStatic) {
           const field2 = {
             kind: "static",
@@ -67590,6 +68785,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const info = sharedCollections.size ? handleAt(receiver, locals) : void 0;
         if (info && elementOf(info.sharedCollection)) {
           const value = coerce(expression(update.right, locals), "f64", update.right);
+          return [{ kind: "expr", value: { kind: "mutate", target: handle(receiver), op: "setlength", args: [value] } }];
+        }
+        const kind = !info && shareableKind(safeValueType(typeAt(receiver)));
+        if (kind && elementOf(kind)) failShared(receiver, kind, "setting array length is supported on shared arrays");
+      }
+    }
+    const decrement = (typescript_default.isPrefixUnaryExpression(update) || typescript_default.isPostfixUnaryExpression(update)) && update.operator === K27.MinusMinusToken;
+    if (decrement || typescript_default.isBinaryExpression(update) && update.operatorToken.kind === K27.MinusEqualsToken) {
+      const left = stripParens3(decrement ? update.operand : update.left);
+      if (typescript_default.isPropertyAccessExpression(left) && !q(left) && left.name.text === "length" && !arrayClassAt(stripParens3(left.expression))) {
+        const receiver = stripParens3(left.expression);
+        const info = sharedCollections.size ? handleAt(receiver, locals) : void 0;
+        const plain = (node) => typescript_default.isIdentifier(node) || node.kind === K27.ThisKeyword || typescript_default.isPropertyAccessExpression(node) && !q(node) && plain(stripParens3(node.expression));
+        if (info && elementOf(info.sharedCollection) && plain(receiver)) {
+          const current = { kind: "arraylength", input: { kind: "load", target: handle(receiver) } };
+          const by = decrement ? { kind: "literal", type: "f64", value: "1" } : coerce(expression(update.right, locals), "f64", update.right);
+          const value = { kind: "binary", op: "-", left: current, right: by };
           return [{ kind: "expr", value: { kind: "mutate", target: handle(receiver), op: "setlength", args: [value] } }];
         }
         const kind = !info && shareableKind(safeValueType(typeAt(receiver)));
@@ -69729,7 +70941,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (tag !== "[object Array]") return void 0;
       const items = [];
       for (let index = 0; index < value.length; index++) {
-        if (!Object.hasOwn(value, index)) return void 0;
+        if (!Object.hasOwn(value, index)) {
+          if (depth > 0 || !node?.parent || !typescript_default.isVariableDeclaration(node.parent) || !holes.fieldType(node.parent)) return void 0;
+          items.push({ kind: "undefined", type: element });
+          continue;
+        }
         const item = materialize2(value[index], element, node, depth + 1);
         if (!item) return void 0;
         items.push(item);
