@@ -98,6 +98,6 @@ export function run(): string {
 
 test('typed array from() outside the supported forms fails at conversion', async t => {
   await rejects(t, [
-    ['thisArg', 'export function f(): number { return Uint8Array.from([1], (v) => v, undefined).length; }\n', /takes a source and an optional mapping function/u],
+    ['thisArg', 'export function f(): number { return Uint8Array.from([1], (v) => v, { v: 1 }).length; }\n', /takes a source and an optional mapping function/u],
   ]);
 });

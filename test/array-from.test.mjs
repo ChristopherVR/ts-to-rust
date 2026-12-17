@@ -109,7 +109,7 @@ test('Array.from with a mapping function fails closed', t => {
     ['a generator with a thisArg', `function* g(): Generator<number> { yield 1; }
 export function f(): number { return Array.from(g(), x => x + 1, {}).length; }`,
     /Array\.from takes an iterable and an optional mapping function/u],
-    ['a thisArg', `export function f(xs: number[]): number { return Array.from(xs, x => x, undefined).length; }`,
+    ['a thisArg', `export function f(xs: number[]): number { return Array.from(xs, x => x, { xs }).length; }`,
     /Array\.from takes an iterable and an optional mapping function/u],
   ]);
 });
