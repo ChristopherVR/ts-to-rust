@@ -558,6 +558,34 @@ export async function aborted(): Promise<string> {
 `);
 });
 
+// A program with node:zlib streams and DecompressionStream shares one zlib stream runtime.
+test('node:zlib streams and DecompressionStream in one program as in Node.js', async t => {
+  await matchesNode(t, `import { createGzip } from 'node:zlib';
+export async function both(): Promise<string> {
+  const log: string[] = [];
+  const gzip = createGzip();
+  const parts: Uint8Array<ArrayBuffer>[] = [];
+  gzip.on('data', (chunk: Buffer) => { parts.push(new Uint8Array(chunk)); });
+  await new Promise<void>((resolve) => { gzip.on('end', () => resolve()); gzip.end('shared runtime '.repeat(50)); });
+  log.push('gzip parts ' + String(parts.length));
+  const ds = new DecompressionStream('gzip');
+  const writer = ds.writable.getWriter();
+  for (const part of parts) writer.write(part).then(() => log.push('w'), () => log.push('w failed'));
+  writer.close().then(() => log.push('closed'), () => log.push('close failed'));
+  const reader = ds.readable.getReader();
+  let text = '';
+  for (;;) {
+    const r = await reader.read();
+    if (r.done) break;
+    text += new TextDecoder().decode(r.value);
+    log.push('r ' + String(r.value.byteLength));
+  }
+  log.push(String(text === 'shared runtime '.repeat(50)));
+  return log.join(',');
+}
+`);
+});
+
 test('stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
     ['a BYOB read into a wider typed array', "export async function f(): Promise<number> { const s = new ReadableStream({ type: 'bytes' }); const r = await s.getReader({ mode: 'byob' }).read(new Uint16Array(2)); return r.done ? 0 : 1; }",

@@ -58,9 +58,10 @@ const WEB_COMPRESSION = /\b(?:CompressionStream|DecompressionStream)\b/u;
 
 // The runtime with only the handle families `families` names (`zlib`, `brotli`, `zstd`): the
 // others are left out (the Brotli coders are large, and Zstandard is a C library that needs a C
-// compiler). src/streams.mjs adds it for CompressionStream and DecompressionStream.
-export function nodeZlibRuntime(families) {
-  let runtime = RUNTIME;
+// compiler). With `web`, it keeps its part for Node.js's webstreams adapters, which
+// src/streams.mjs builds CompressionStream and DecompressionStream with.
+export function nodeZlibRuntime(families, web) {
+  let runtime = web ? RUNTIME : RUNTIME.slice(0, RUNTIME.indexOf('// @web-adapters:'));
   for (const [family, name] of [['zlib', 'Zlib'], ['brotli', 'Brotli'], ['zstd', 'Zstd']]) {
     if (families[family]) continue;
     runtime = runtime.replace(new RegExp(`^[^\\n]*// family ${family}\\n`, 'gmu'), '');
@@ -89,12 +90,13 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
   const [[file, families]] = users;
   // CompressionStream and DecompressionStream (src/streams.mjs) are built on this runtime too:
   // with them, it keeps the zlib and Brotli handles.
-  if ([...files].some(other => !other.isDeclarationFile && !program.isSourceFileDefaultLibrary(other) && WEB_COMPRESSION.test(other.text))) {
+  const web = [...files].some(other => !other.isDeclarationFile && !program.isSourceFileDefaultLibrary(other) && WEB_COMPRESSION.test(other.text));
+  if (web) {
     families.zlib = true;
     families.brotli = true;
   }
   const at = afterImports(file);
-  edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families) + '\n', order: -1 });
+  edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families, web) + '\n', order: -1 });
   return true;
 
   function lowerFile(file) {

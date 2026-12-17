@@ -378,7 +378,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     if (zlibHome && zlibHome !== home) {
       fail(zlibHome, 'node:zlib streams and CompressionStream or DecompressionStream in different modules are unsupported; keep the code that makes them in one module');
     }
-    if (!zlibHome) runtime += '\n' + nodeZlibRuntime({ zlib: true, brotli: brotliStreams || brotliDecoderStreams, zstd: false });
+    if (!zlibHome) runtime += '\n' + nodeZlibRuntime({ zlib: true, brotli: brotliStreams || brotliDecoderStreams, zstd: false }, true);
   }
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
   const homeList = edits.get(home);

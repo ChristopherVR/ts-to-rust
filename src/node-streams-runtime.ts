@@ -1933,6 +1933,8 @@ function __tsrNodeFinished(stream: __TsrNodeZlib, callback: (error: Error | unde
   return (): void => eos.run();
 }
 
+// @web-adapters: the rest is added only to a program that names CompressionStream or
+// DecompressionStream.
 // ---- for Node.js's webstreams adapters (CompressionStream, DecompressionStream) ----
 
 // `isFinished(stream)` of lib/internal/streams/utils.js.
