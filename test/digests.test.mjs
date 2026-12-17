@@ -68,7 +68,7 @@ function wordIndex(round: number, i: number): number {
 }
 
 function transform(state: number[], x: readonly number[]): void {
-  const r = [...state];
+  const r = [state[0]!, state[1]!, state[2]!, state[3]!];
   for (let i = 0; i < 64; i++) {
     const round = i >> 4;
     const shifts = SHIFTS[round]!;
@@ -82,7 +82,7 @@ function transform(state: number[], x: readonly number[]): void {
   }
   const original = state;
   const sums = [0, 1, 2, 3].map(i => add32(original[i]!, r[i]!));
-  for (let i = 0; i < 4; i++) state[i] = sums[i]!;
+  for (let i = 0; i < state.length; i++) state[i] = sums[i]!;
 }
 
 export function md5(message: Uint8Array): Uint8Array {

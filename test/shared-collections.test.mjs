@@ -185,7 +185,7 @@ export function mapValues(): string {
   }
   const again = byEdge.get(0)!;
   const popped = again.pop();
-  again[0] = { pt: 9, t: 9 };
+  if (again.length > 0) again[0] = { pt: 9, t: 9 };
   return [result.join(','), byEdge.get(0)!.map((e) => e.pt + '@' + e.t).join('/'), String(popped?.pt),
     String(again === byEdge.get(0)), String(byEdge.get(2) === byEdge.get(0))].join(' ');
 }
@@ -498,7 +498,7 @@ export function compound(): string {
   const xs = [1, 2, 3];
   const ys = xs;
   let i = 0;
-  ys[i++]! += 10;
+  if (i < ys.length) ys[i++]! += 10;
   ys[2]! *= 3;
   ys[3]! -= 1;
   xs[1]! %= 5;
@@ -682,14 +682,14 @@ export function bitwiseAndPowArrays(): string {
   const xs = [0b1101, 0b1010, 0b0110, 1, -8, -1, 2, 3];
   const ys = xs;
   let i = 0;
-  ys[i++]! &= 0b0111;       // 0b0101 = 5
-  ys[i++]! |= 0b0101;       // 0b1111 = 15
-  ys[i++]! ^= 0b1111;       // 0b1001 = 9
-  ys[i++]! <<= 35;          // 1 << (35 & 31) = 8
-  ys[i++]! >>= 1;           // -4
-  ys[i++]! >>>= 1;          // 2147483647
-  ys[i++]! **= 10;          // 1024
-  ys[i++]! **= 0.5;         // sqrt(3)
+  if (i < ys.length) ys[i++]! &= 0b0111;       // 0b0101 = 5
+  if (i < ys.length) ys[i++]! |= 0b0101;       // 0b1111 = 15
+  if (i < ys.length) ys[i++]! ^= 0b1111;       // 0b1001 = 9
+  if (i < ys.length) ys[i++]! <<= 35;          // 1 << (35 & 31) = 8
+  if (i < ys.length) ys[i++]! >>= 1;           // -4
+  if (i < ys.length) ys[i++]! >>>= 1;          // 2147483647
+  if (i < ys.length) ys[i++]! **= 10;          // 1024
+  if (i < ys.length) ys[i++]! **= 0.5;         // sqrt(3)
   // Out-of-bounds at end (reads undefined -> NaN)
   const zs = [5];
   const ws = zs;
@@ -937,7 +937,7 @@ export function arrFE(): string {
   const a = [1, 2, 3];
   const b = a;
   const log: string[] = [];
-  a.forEach((x, i) => { log.push(i + ':' + x); if (i === 0) { b.push(9); b[2] = 7; } });
+  a.forEach((x, i) => { log.push(i + ':' + x); if (i === 0) { b.push(9); if (b.length > 2) b[2] = 7; } });
   return log.join(',') + ' ' + a.join();
 }
 function grow(m: Map<number, string>, k: number): void { m.set(k, 'n' + k); }
@@ -990,7 +990,7 @@ export function reduces(): string {
   const kept = a.filter((x) => { if (x === 2) b.splice(0, 1); return x > 1; });
   const some = a.some((x) => { b.push(x); return x > 100; });
   const right = a.reduceRight((acc, x) => { if (b.length > 3) b.shift(); return acc + ',' + x; }, '');
-  const flat = a.flatMap((x) => { if (x === 2) b.length = 1; return [x, x]; });
+  const flat = a.flatMap((x) => { if (x === 2) b.length = Math.min(b.length, 1); return [x, x]; });
   return [String(total), kept.join(), String(some), right, flat.join(), a.join()].join(" ");
 }
 export function stringsLive(): string {

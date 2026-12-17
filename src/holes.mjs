@@ -23,9 +23,13 @@
 // parameter only reads the caller's array; other calls pass a dense array as a copy. Any other
 // use (storing it, aliasing it, assigning it again) fails at conversion.
 import ts from 'typescript';
+import { createBounds } from './array-bounds.mjs';
 
 const K = ts.SyntaxKind;
 const LIVE_MAP = 'the map result of a shared array its callback may change';
+// A write of an index that is not an array index (`a[-1]`, `a[1.5]`) sets a plain property.
+const INDEX_NEEDED = 'needs an element write whose index is an integer from 0: an integer literal, a length, a counter that only counts up from 0,'
+  + ' or a variable tested with `i >= 0` (and, unless it is computed from integers, `Number.isInteger(i)`); JavaScript would set a plain property for another index';
 
 // The methods a hole-holding local may call. The second set changes it.
 const READS = new Set(['forEach', 'map', 'filter', 'some', 'every', 'reduce', 'reduceRight', 'flatMap', 'find',
@@ -58,6 +62,8 @@ const mentions = (ir, name) => ir === name || Boolean(ir) && typeof ir === 'obje
 
 export function createHoles(ctx) {
   const { checker, fail, stripParens, elementOf, definedOf, nullishOf, optionalOf, arrayOf } = ctx;
+  // Which element writes stay inside their array or at its end.
+  const bounds = createBounds({ checker, isLibrary: ctx.isLibrary, sourceFiles: ctx.sourceFiles });
   // Per declaration: `undefined` (not holey) or { type, element, base, mutated, reason }.
   const decided = new Map();
   let tempId = 0;
@@ -164,10 +170,13 @@ export function createHoles(ctx) {
         const access = outermost(parent);
         const above = access.parent;
         if (ts.isDeleteExpression(above)) reason ??= 'delete of an element';
-        else if (ts.isBinaryExpression(above) && above.left === access && above.operatorToken.kind === K.EqualsToken) {
+        else if (ts.isBinaryExpression(above) && above.left === access && ts.isAssignmentOperator(above.operatorToken.kind) || isIncrement(above)) {
           const index = stripParens(parent.argumentExpression);
           if (plusLength(index, symbol)) reason ??= 'a write past the end';
           else if (literalLength !== undefined && ts.isNumericLiteral(index) && Number(index.text) > literalLength) reason ??= 'a write past the end';
+          // A write that may land past the end (src/array-bounds.mjs). (Packages compiled from
+          // JavaScript keep their own forms.)
+          else if (!fromPackage(decl) && !bounds.within(parent)) reason ??= 'a write at an index that may be past the end';
         }
       } else if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
         const access = outermost(parent);
@@ -300,10 +309,12 @@ export function createHoles(ctx) {
           }
           if (!isStatement(above)) unsupported('supports element writes only as statements');
           if (!compound && storesUndefined(above.right)) unsupported('cannot store undefined (a hole and undefined would be told apart)');
+          if (!fromPackage(use) && !bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
           change();
         } else if (isIncrement(above)) {
           if (base !== 'f64') unsupported('can increment or decrement only number elements');
           if (!isStatement(above)) unsupported('supports element increments only as statements');
+          if (!fromPackage(use) && !bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
           change();
         }
         continue;
@@ -488,6 +499,7 @@ export function createHoles(ctx) {
       (function scan(node) {
         const target = pastEnd(node);
         if (target) checkPastEnd(target, node);
+        else checkBounds(node);
         ts.forEachChild(node, scan);
       })(file);
     }
@@ -567,6 +579,7 @@ export function createHoles(ctx) {
   }
   const plainArrayParameter = parameter => ts.isIdentifier(parameter.name) && !parameter.dotDotDotToken && !parameter.initializer
     && !parameter.questionToken && checker.isArrayType(checker.getTypeAtLocation(parameter));
+  const fromPackage = node => /[\\/]node_modules[\\/]/u.test(node.getSourceFile().fileName);
   // Whether a use of an array leaves holes: `delete a[i]`, a length change, or a write past the end.
   function makesHoles(use, symbol) {
     const parent = parentOf(use);
@@ -574,8 +587,8 @@ export function createHoles(ctx) {
     if (ts.isElementAccessExpression(parent) && outermost(parent.expression) === site) {
       const above = outermost(parent).parent;
       if (ts.isDeleteExpression(above)) return true;
-      return ts.isBinaryExpression(above) && above.left === outermost(parent) && ts.isAssignmentOperator(above.operatorToken.kind)
-        && plusLength(parent.argumentExpression, symbol);
+      return (ts.isBinaryExpression(above) && above.left === outermost(parent) && ts.isAssignmentOperator(above.operatorToken.kind) || isIncrement(above))
+        && (plusLength(parent.argumentExpression, symbol) || !fromPackage(use) && !bounds.within(parent));
     }
     if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
       const access = outermost(parent);
@@ -670,6 +683,61 @@ export function createHoles(ctx) {
     fail(node, 'a write past the end of an array would leave holes, and this array cannot hold them'
       + ' (only a const or let local of a function made by an array literal, new Array(n) or map, or a parameter of a module function'
       + ' that the program calls directly with such locals, can; see docs/language/arrays.md#holes)');
+  }
+  // A write that may land past the end of an array that cannot have holes (`a[i] = x` with `i`
+  // known only at run time, `a.length = n`) fails here: the dense array cannot hold the holes
+  // JavaScript would leave.
+  function checkBounds(node) {
+    const assigned = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) ? stripParens(node.left)
+      : isIncrement(node) ? stripParens(node.operand) : undefined;
+    const target = assigned && ts.isNonNullExpression(assigned) ? stripParens(assigned.expression) : assigned;
+    let array;
+    let what;
+    if (target && ts.isElementAccessExpression(target)) {
+      if (bounds.within(target)) return;
+      array = target.expression;
+      what = 'an element write whose index may be past the end of the array';
+    } else if (target && ts.isPropertyAccessExpression(target) && target.name.text === 'length') {
+      if (bounds.shortens(node)) return;
+      array = target.expression;
+      what = 'a length change that may grow the array or set an invalid length';
+    } else {
+      // Destructuring targets (`[a[i], a[j]] = [a[j], a[i]]`).
+      if (!(ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken && (ts.isArrayLiteralExpression(stripParens(node.left)) || ts.isObjectLiteralExpression(stripParens(node.left))))) return;
+      (function scan(part) {
+        part = stripParens(part);
+        if (ts.isNonNullExpression(part)) part = stripParens(part.expression);
+        if (ts.isElementAccessExpression(part)) {
+          if (!bounds.within(part) && denseArray(part.expression, node)) failBounds(part, part.expression, 'an element write whose index may be past the end of the array');
+        } else if (ts.isArrayLiteralExpression(part)) part.elements.forEach(scan);
+        else if (ts.isSpreadElement(part)) scan(part.expression);
+        else if (ts.isObjectLiteralExpression(part)) part.properties.forEach(property => ts.isPropertyAssignment(property) && scan(property.initializer));
+        else if (ts.isBinaryExpression(part) && part.operatorToken.kind === K.EqualsToken) scan(part.left);
+      })(node.left);
+      return;
+    }
+    if (denseArray(array, node)) failBounds(node, array, what);
+  }
+  // Whether an array expression is one without holes (the holey ones handle every write).
+  function denseArray(array, node) {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(array));
+    if (!checker.isArrayType(type)) return false;
+    // Dynamically typed arrays keep their own holes (src/dynamic.mjs).
+    const element = checker.getTypeArguments(type)[0];
+    if (!element || element.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
+    // (Generic code is analyzed for each instance.)
+    for (let at = node; at; at = at.parent) if (at.typeParameters?.length) return false;
+    const receiver = stripParens(ctx.stripAssertions(array));
+    const declaration = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
+    if (declaration && ts.isVariableDeclaration(declaration) && declared(declaration)) return false;
+    if (declaration && ts.isParameter(declaration) && (lent.has(declaration) || parameters.get(declaration))) return false;
+    return true;
+  }
+  function failBounds(node, array, what) {
+    fail(node, `${what} is unsupported: JavaScript would leave holes in it (or set a plain property), and this array cannot hold them`
+      + ' (write inside the array or at its end, `a[a.length] = x` or push; only a const or let local of a function made by an array literal,'
+      + ' new Array(n) or map, or a parameter of a module function the program calls directly with such locals, can hold holes;'
+      + ' see docs/language/arrays.md#holes)');
   }
   let preparing = false;
   function parameterInfo(parameter) {

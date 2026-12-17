@@ -713,7 +713,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     isShared: type => sharedCollections.has(type), coerce: (value, target, node) => coerce(value, target, node),
     owned: (value, node) => owned(value, node), expression: (node, locals) => expression(node, locals),
     reassigned: name => reassigned(name), bindLocal: (node, value, locals) => bindLocal(node, value, locals),
-    mapReadsLive: call => mapReadsLive(call), entrySource: () => source, sourceFiles: () => [...modules.keys()] });
+    mapReadsLive: call => mapReadsLive(call), entrySource: () => source, sourceFiles: () => [...modules.keys()],
+    isLibrary: file => file.isDeclarationFile || isDefaultLibrary(file) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
     importGroupReads, staticModules, asyncStatements, valueImports } = discoverModules(source,
@@ -27545,6 +27546,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     Object.assign(item, substituteCount(item));
   }
+  // Every program checks its writes past the end of arrays (src/holes.mjs), with or without
+  // functions taking parameters.
+  holes.prepare();
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
