@@ -49,6 +49,8 @@ const HOST_TYPES = new Map([
   ['PluralRules', { type: 'host<pluralrules>', members: { select: 'function', selectRange: 'function', resolvedOptions: 'function' } }],
   ['ListFormat', { type: 'host<listformat>', members: { format: 'function', formatToParts: 'function', resolvedOptions: 'function' } }],
   ['DisplayNames', { type: 'host<displaynames>', members: { of: 'function', resolvedOptions: 'function' } }],
+  ['Collator', { type: 'host<collator>', members: { compare: 'function', resolvedOptions: 'function' } }],
+  ['Segmenter', { type: 'host<segmenter>', members: { segment: 'function', resolvedOptions: 'function' } }],
   ['RelativeTimeFormat', { type: 'host<relativetimeformat>', members: { format: 'function', formatToParts: 'function', resolvedOptions: 'function' } }],
   ['DateTimeFormat', { type: 'host<datetimeformat>', members: { format: 'function', formatToParts: 'function',
     formatRange: 'function', formatRangeToParts: 'function', resolvedOptions: 'function' } }],

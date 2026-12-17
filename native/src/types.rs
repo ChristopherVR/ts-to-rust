@@ -151,10 +151,13 @@ pub(crate) enum Host {
     ListFormat,
     RelativeTimeFormat,
     DisplayNames,
+    /// `Intl.Collator` and `Intl.Segmenter` (ICU4X, native/src/host/icu.rs).
+    Collator,
+    Segmenter,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 34] = [
+    const ALL: [(Self, &'static str, &'static str); 36] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -284,6 +287,12 @@ impl Host {
             Self::DisplayNames,
             "displaynames",
             "self::__tsr_host_intl::DisplayNames",
+        ),
+        (Self::Collator, "collator", "self::__tsr_host_icu::Collator"),
+        (
+            Self::Segmenter,
+            "segmenter",
+            "self::__tsr_host_icu::Segmenter",
         ),
     ];
 

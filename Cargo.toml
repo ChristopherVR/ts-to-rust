@@ -25,6 +25,7 @@ include = [
     "/package.json",
     "/native/src/**/*.rs",
     "/native/src/**/*.js",
+    "/native/src/**/*.bin",
     "/native/frontend/ts-to-rust.mjs",
     "/src/host-node.d.ts",
     "/src/host-date.d.ts",

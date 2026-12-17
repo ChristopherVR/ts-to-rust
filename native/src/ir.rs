@@ -40,6 +40,26 @@ pub(crate) struct Module {
     /// unset: the program checks them before its exported functions run.
     #[serde(default)]
     pub environment: Vec<EnvironmentAssumption>,
+    /// The ICU4X data of the program's collators and segmenters (see `IcuData`).
+    #[serde(default)]
+    pub icu: IcuData,
+}
+
+/// The collators and segmenters a program uses, resolved at conversion (src/icu-data.mjs), and
+/// the data payloads they load (native/src/host/icu.rs).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IcuData {
+    /// The payloads, by their index in native/src/host/icu_data.bin; specs name them by their
+    /// position here.
+    #[serde(default)]
+    pub payloads: Vec<usize>,
+    /// Collator specs (`locale|collation|caseFirst|sensitivity|numeric|requests`).
+    #[serde(default)]
+    pub collators: Vec<String>,
+    /// Segmenter specs (`granularity|locale|requests`).
+    #[serde(default)]
+    pub segmenters: Vec<String>,
 }
 
 /// An environment variable a package module read while it loaded (`process.env.NAME`).

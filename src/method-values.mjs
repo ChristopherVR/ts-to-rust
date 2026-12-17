@@ -165,6 +165,7 @@ const resolveAlias = (checker, symbol) => symbol && symbol.flags & ts.SymbolFlag
 function stableReceiver(context, node) {
   node = strip(node);
   if (node.kind === K.ThisKeyword) return true;
+  if (literalIntl(context, node)) return true;
   if (!ts.isIdentifier(node)) return false;
   const symbol = context.checker.getSymbolAtLocation(node);
   if (!symbol || context.assigned.has(symbol)) return false;
@@ -176,6 +177,30 @@ function stableReceiver(context, node) {
   if (ts.isVariableDeclaration(declaration)) return Boolean(declaration.initializer) || Boolean(declaration.parent.flags & ts.NodeFlags.Const);
   return ts.isParameter(declaration) || ts.isClassDeclaration(declaration) || ts.isFunctionDeclaration(declaration)
     || ts.isModuleDeclaration(declaration) || ts.isEnumDeclaration(declaration) || ts.isSourceFile(declaration);
+}
+
+// `new Intl.Collator('de')` and other constructions of an Intl object with a bound method (see
+// BOUND) from literals: making it again for each call is not observable.
+function literalIntl(context, node) {
+  if (!ts.isNewExpression(node) && !ts.isCallExpression(node)) return false;
+  const callee = strip(node.expression);
+  if (!ts.isPropertyAccessExpression(callee) || !BOUND.has(callee.name.text)) return false;
+  const owner = strip(callee.expression);
+  const symbol = ts.isIdentifier(owner) && owner.text === 'Intl' && context.checker.getSymbolAtLocation(owner);
+  if (!symbol?.declarations?.length || !symbol.declarations.every(item => isLibFile(item.getSourceFile()))) return false;
+  const literal = value => {
+    value = strip(value);
+    if (ts.isStringLiteralLike(value) || ts.isNumericLiteral(value) || value.kind === K.TrueKeyword
+      || value.kind === K.FalseKeyword) return true;
+    if (ts.isIdentifier(value) && value.text === 'undefined') return true;
+    if (ts.isArrayLiteralExpression(value)) return value.elements.every(literal);
+    if (ts.isObjectLiteralExpression(value)) {
+      return value.properties.every(property => ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name)
+        && literal(property.initializer));
+    }
+    return false;
+  };
+  return (node.arguments ?? []).every(literal);
 }
 
 // Whether a function body reads `this`, `super` or `arguments` (its own, not a nested function's).

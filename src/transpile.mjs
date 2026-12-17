@@ -24,7 +24,7 @@ import { createHoles } from './holes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
-import { IntlUnsupported, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec } from './intl.mjs';
+import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
 const K = ts.SyntaxKind;
 const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
@@ -66,15 +66,19 @@ function intlPartLiteral(declaration) {
 const INTL_RECORDS = ['NumberFormatPart', 'NumberRangeFormatPart', 'DateTimeFormatPart', 'DateTimeRangeFormatPart',
   'ResolvedNumberFormatOptions', 'ResolvedDateTimeFormatOptions', 'ResolvedPluralRulesOptions',
   'ResolvedRelativeTimeFormatOptions', 'ResolvedCollatorOptions', 'ResolvedListFormatOptions',
-  'ResolvedDisplayNamesOptions', 'ResolvedSegmenterOptions', 'RelativeTimeFormatPart'];
+  'ResolvedDisplayNamesOptions', 'ResolvedSegmenterOptions', 'RelativeTimeFormatPart', 'SegmentData'];
 // The methods of a formatter without a run-time value (src/transpile.mjs, `inlinedBinding`), and
 // whether each declaration binds one (by declaration node).
 const INLINED_METHODS = { NumberFormat: ['format', 'formatToParts', 'formatRange', 'formatRangeToParts', 'resolvedOptions'], PluralRules: ['select', 'resolvedOptions'],
   DateTimeFormat: ['format', 'formatToParts', 'formatRange', 'formatRangeToParts', 'resolvedOptions'], RelativeTimeFormat: ['format', 'formatToParts', 'resolvedOptions'], ListFormat: ['format', 'formatToParts', 'resolvedOptions'],
-  DisplayNames: ['of', 'resolvedOptions'] };
+  DisplayNames: ['of', 'resolvedOptions'], Collator: ['compare', 'resolvedOptions'], Segmenter: ['segment', 'resolvedOptions'] };
 const inlinedBindings = new WeakMap();
 // The Intl constructors whose objects the compiler resolves at conversion (no run-time value).
-const INTL_CONSTRUCTORS = ['DateTimeFormat', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'DisplayNames'];
+const INTL_CONSTRUCTORS = ['DateTimeFormat', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'DisplayNames',
+  'Collator', 'Segmenter'];
+// Intl constructors the runtime implements with ICU4X (native/src/host/icu.rs): a spec names a
+// collator or segmenter by number.
+const ICU_CONSTRUCTORS = ['Collator', 'Segmenter'];
 // The options each kind of locale formatting accepts, and the types of their values.
 const DATE_OPTIONS = { label: 'Date locale', keys: ['year', 'month', 'day', 'hour', 'minute', 'second', 'weekday', 'era',
   'fractionalSecondDigits', 'dayPeriod', 'hour12', 'hourCycle', 'dateStyle', 'timeStyle', 'timeZone', 'timeZoneName',
@@ -90,6 +94,9 @@ const RELATIVE_OPTIONS = { label: 'Intl.RelativeTimeFormat', keys: ['localeMatch
 const DISPLAY_OPTIONS = { label: 'Intl.DisplayNames', keys: ['localeMatcher', 'style', 'type', 'fallback', 'languageDisplay'],
   bool: [], number: [] };
 const LIST_OPTIONS = { label: 'Intl.ListFormat', keys: ['localeMatcher', 'type', 'style'], bool: [], number: [] };
+const COLLATOR_OPTIONS = { label: 'Intl.Collator', keys: ['localeMatcher', 'usage', 'sensitivity', 'ignorePunctuation',
+  'numeric', 'caseFirst', 'collation'], bool: ['ignorePunctuation', 'numeric'], number: [] };
+const SEGMENTER_OPTIONS = { label: 'Intl.Segmenter', keys: ['localeMatcher', 'granularity'], bool: [], number: [] };
 const PLURAL_OPTIONS = { label: 'Intl.PluralRules', keys: ['localeMatcher', 'type', 'roundingMode', 'roundingPriority',
   'trailingZeroDisplay', ...DIGIT_OPTIONS], bool: [], number: DIGIT_OPTIONS };
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
@@ -687,6 +694,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const plainLinks = new Set();
   const chainValues = new Map();
   let chainCount = 0;
+  // The program's collators and segmenters (native/src/host/icu.rs): their specs, and the data
+  // payloads they load by their index in native/src/host/icu_data.bin, in the order of first use.
+  const icuData = { payloads: [], collators: [], segmenters: [] };
+  // The number of the collator or segmenter of spec `text` (see src/intl.mjs's collatorSpec):
+  // its payloads renumbered by their position in the program's list.
+  function icuSpecIndex(kind, text) {
+    const fields = text.split('|');
+    fields.push(fields.pop().split(';').map(entry => {
+      const parts = entry.split(',');
+      const payload = Number(parts[3]);
+      if (!icuData.payloads.includes(payload)) icuData.payloads.push(payload);
+      parts[3] = String(icuData.payloads.indexOf(payload));
+      return parts.join(',');
+    }).join(';'));
+    const list = kind === 'Collator' ? icuData.collators : icuData.segmenters;
+    const spec = fields.join('|');
+    if (!list.includes(spec)) list.push(spec);
+    return numberIr('f64', String(list.indexOf(spec)));
+  }
   const q = node => Boolean(node.questionDotToken) && !plainLinks.has(node);
   // Function types (by the declaration of their call signature) -> the parameters a function
   // passed as that type changes in place: unified with the functions passed, so callers lend
@@ -1945,6 +1971,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (parts.size === 1 && [...parts][0] && hasFn([...parts][0])) return [...parts][0];
     }
     if (dynamic.isDynamic(type)) return DYN;
+    const segments = segmentsType(type);
+    if (segments) return segments;
     const handle = interop.valueType(type) ?? host.valueType(type);
     if (handle) return handle;
     const promised = promises.valueType(type);
@@ -12767,9 +12795,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ops[name]) {
       if (name === 'split' && (!node.arguments.length || regexOf(node.arguments[0]))) return undefined;
+      // With locales or options, `Intl.Collator(locales, options).compare(text, that)`.
       if (name === 'localeCompare' && node.arguments.length > 1) {
-        fail(node, 'localeCompare with locales or options needs Intl, which is unsupported; without them, '
-          + 'ASCII strings compare by ICU root collation');
+        const [that, ...rest] = node.arguments;
+        if (node.arguments.some(ts.isSpreadElement)) fail(node, 'localeCompare takes a string, locales and options');
+        const input = expression(target.expression, locals);
+        const other = expression(that, locals);
+        if (other.type !== 'text') fail(that, 'localeCompare takes a string');
+        const collator = Object.create(node, { arguments: { value: rest } });
+        return { type: 'f64', ir: intlLocaleCall(collator, 'Collator', [input.ir, other.ir], locals, undefined, 'compare') };
       }
       const [op, types] = ops[name];
       const input = expression(target.expression, locals);
@@ -13491,6 +13525,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return false;
   }
   function dateTimeFormatExpression(node, locals) {
+    // The defined base of an optional chain (`segments.containing(i)?.segment`) is its value.
+    if (chainValues.has(node)) return undefined;
     const options = resolvedOptionRead(node);
     if (options) return options;
     if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && dateTimeFormatConstruction(node)) return formatterValue(node, locals);
@@ -13499,6 +13535,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const callee = stripParens(node.expression);
     if (!ts.isPropertyAccessExpression(callee) || q(callee)) return undefined;
     const target = stripParens(callee.expression);
+    if (callee.name.text === 'containing' && segmentsType(checker.getTypeAtLocation(target))) return segmentsContaining(node, target, locals);
     const construction = dateTimeFormatConstruction(target) ?? boundDateTimeFormat(target);
     if (!construction) return formatterValueCall(node, callee.name.text, target, locals);
     if (intlKind(construction) !== 'DateTimeFormat') return intlFormatterCall(node, callee.name.text, construction, locals);
@@ -13551,27 +13588,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const spec = intlLocaleCall(args, kind, undefined, locals, undefined, 'spec');
       const [type, op] = { NumberFormat: ['host<numberformat>', 'intl.numberFormatNew'], PluralRules: ['host<pluralrules>', 'intl.pluralRulesNew'],
         ListFormat: ['host<listformat>', 'intl.listFormatNew'], RelativeTimeFormat: ['host<relativetimeformat>', 'intl.relativeTimeFormatNew'],
-        DisplayNames: ['host<displaynames>', 'intl.displayNamesNew'] }[kind];
+        DisplayNames: ['host<displaynames>', 'intl.displayNamesNew'], Collator: ['host<collator>', 'intl.collatorNew'],
+        Segmenter: ['host<segmenter>', 'intl.segmenterNew'] }[kind];
       return { type, ir: { kind: 'host', op, args: [spec] } };
     }
     return { type: 'host<datetimeformat>', ir: dateLocaleCall(args, 'format', undefined, locals, 'value') };
   }
-  // Intl.Collator and Intl.Segmenter need ICU's collation and segmentation data, which the runtime
-  // does not carry: a use of one fails with this message.
+  // A use of Intl.Collator or Intl.Segmenter other than those the lowering knows fails with this
+  // message.
   function unavailableIntl(node) {
     const receiver = ts.isPropertyAccessExpression(node) ? stripParens(node.expression) : node;
     const symbol = checker.getTypeAtLocation(receiver)?.symbol;
     const name = symbol?.name;
     if (!['Collator', 'Segmenter'].includes(name) || symbol.parent?.name !== 'Intl') return;
-    fail(node, name === 'Collator'
-      ? 'Intl.Collator is not supported: the runtime has no ICU collation data (use localeCompare without locales or options for ASCII text)'
-      : 'Intl.Segmenter is not supported: the runtime has no ICU segmentation data');
+    fail(node, `this use of Intl.${name} is not supported: make one with new Intl.${name}(locales, options) and call its `
+      + (name === 'Collator' ? 'compare(a, b) or resolvedOptions()' : 'segment(text) or resolvedOptions()'));
   }
   // A method call on a formatter value.
   function formatterValueCall(node, method, target, locals) {
     const kind = { 'host<numberformat>': 'NumberFormat', 'host<pluralrules>': 'PluralRules',
       'host<datetimeformat>': 'DateTimeFormat', 'host<listformat>': 'ListFormat',
-      'host<relativetimeformat>': 'RelativeTimeFormat', 'host<displaynames>': 'DisplayNames' }[valueType(typeAt(target))];
+      'host<relativetimeformat>': 'RelativeTimeFormat', 'host<displaynames>': 'DisplayNames', 'host<collator>': 'Collator',
+      'host<segmenter>': 'Segmenter' }[valueType(typeAt(target))];
     if (!kind) return undefined;
     if (method === 'resolvedOptions') {
       const construction = constDateTimeFormat(target);
@@ -13588,6 +13626,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: list.type, ir: bind(list.ir) };
     }
     if (kind === 'RelativeTimeFormat') return relativeValueCall(node, method, locals, formatter, bind);
+    if (kind === 'Collator') {
+      const [a, b] = collatorArguments(node, method, locals);
+      return { type: 'f64', ir: bind({ kind: 'host', op: 'intl.collatorCompareWith', args: [a.ir, b.ir, formatter] }) };
+    }
+    if (kind === 'Segmenter') {
+      const text = segmentArgument(node, method, locals);
+      const segments = segmentRecords(node, text.ir, input => ({ kind: 'host', op: 'intl.segmentWith', args: [input, formatter] }));
+      return { type: segments.type, ir: bind(segments.ir) };
+    }
     if (kind === 'DisplayNames') {
       if (method !== 'of') fail(node, `Intl.DisplayNames.prototype.${method} is not supported; use of(code)`);
       if (!arg || more.length || ts.isSpreadElement(arg)) fail(node, 'of takes one code');
@@ -13865,6 +13912,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return ranged === 'range' ? { type: 'text', ir } : partRecords(node, ir);
     }
     if (kind === 'ListFormat') return listFormatCall(node, method, construction, locals);
+    if (kind === 'Collator' || kind === 'Segmenter') {
+      // The constructor's arguments run before the method's own.
+      for (const arg of node.arguments) {
+        if (!isPure(arg) && !literalDateTimeFormat(construction)) {
+          fail(arg, `${method} of an Intl.${kind} with computed arguments takes a variable or literal`);
+        }
+      }
+      if (kind === 'Collator') {
+        const [a, b] = collatorArguments(node, method, locals);
+        return { type: 'f64', ir: intlLocaleCall(args, kind, [a.ir, b.ir], locals, undefined, 'compare') };
+      }
+      const text = segmentArgument(node, method, locals);
+      return segmentRecords(node, text.ir, input => intlLocaleCall(args, kind, input, locals, undefined, 'segment'));
+    }
     if (kind === 'DisplayNames') {
       if (method !== 'of') fail(node, `Intl.DisplayNames.prototype.${method} is not supported; use of(code)`);
       const [code, ...rest] = node.arguments;
@@ -13920,6 +13981,203 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ? { kind: 'host', op: parts ? 'intl.listFormatParts' : 'intl.listFormat', args: [list.ir, spec] }
       : { kind: 'host', op: parts ? 'intl.listFormatPartsWith' : 'intl.listFormatWith', args: [list.ir, formatter] };
     return parts ? partRecords(node, ir) : { type: 'text', ir };
+  }
+  // The two strings of an Intl.Collator's `compare(a, b)`.
+  function collatorArguments(node, method, locals) {
+    if (method !== 'compare') fail(node, `Intl.Collator.prototype.${method} is not supported; use compare(a, b)`);
+    if (node.arguments.length !== 2 || node.arguments.some(ts.isSpreadElement)) fail(node, 'compare takes two strings');
+    return node.arguments.map(arg => {
+      const value = expression(arg, locals);
+      if (value.type !== 'text') fail(arg, 'compare takes two strings');
+      return value;
+    });
+  }
+  // The string of an Intl.Segmenter's `segment(text)`.
+  function segmentArgument(node, method, locals) {
+    if (method !== 'segment') fail(node, `Intl.Segmenter.prototype.${method} is not supported; use segment(text)`);
+    const [arg, ...more] = node.arguments;
+    if (!arg || more.length || ts.isSpreadElement(arg)) fail(node, 'segment takes one string');
+    const value = expression(arg, locals);
+    if (value.type !== 'text') fail(arg, 'segment takes a string');
+    return value;
+  }
+  // The segments of `segment(text)`, an array of `Intl.SegmentData` records (see segmentsType),
+  // from the runtime's list (`list` of the text's variable), whose items are each segment's
+  // index in two code units followed by its text (native/src/host/icu.rs). The text runs first.
+  function segmentRecords(node, text, list) {
+    checkSegmentsUses();
+    const type = valueType(typeAt(node));
+    const element = type && elementOf(type);
+    const fields = element && recordFields(element);
+    if (!fields || fields.some(field => !['segment', 'index', 'input', 'isWordLike'].includes(field.name))) {
+      fail(node, 'the segments of an Intl.Segmenter must be typed as Intl.Segments');
+    }
+    const input = '__tsr_segment_input' + chainCount++;
+    const item = { kind: 'variable', name: '__tsr_segment' + chainCount++ };
+    const value = field => {
+      if (field.name === 'segment') return { kind: 'host', op: 'intl.segmentText', args: [item] };
+      if (field.name === 'index') return { kind: 'host', op: 'intl.segmentIndex', args: [item] };
+      // The program never reads a segment's input: each holds none (see segmentInputRead).
+      if (field.name === 'input') return segmentInputRead() ? { kind: 'variable', name: input } : { kind: 'textliteral', units: [] };
+      return { kind: 'undefined', type: field.type, annotated: true };
+    };
+    const record = recordLiteral(element, fields.map(value));
+    return { type, ir: { kind: 'bind', name: input, value: text, then: { kind: 'arraycallback', op: 'map',
+      input: list({ kind: 'variable', name: input }),
+      callback: { type: element, element: item.name, body: [{ kind: 'return', value: record }] } } } };
+  }
+  // `Intl.Segments` (an Intl.Segmenter's `segment(text)`) is the array of its segments' records:
+  // iterating it (for...of, spread, Array.from) gives the segments in order, and `containing`
+  // finds one (see segmentsContaining).
+  function segmentsType(type) {
+    if (type.symbol?.name !== 'Segments' || type.symbol.parent?.name !== 'Intl') return undefined;
+    const containing = checker.getPropertyOfType(type, 'containing');
+    const signature = containing && checker.getTypeOfSymbol(containing).getCallSignatures()[0];
+    const data = signature && checker.getNonNullableType(checker.getReturnTypeOfSignature(signature));
+    const element = data && valueType(data);
+    return element ? arrayOf(element) : undefined;
+  }
+  // `segments.containing(index)`: the segment that holds the code unit at the index
+  // (ToIntegerOrInfinity, so NaN and a missing index are 0), or undefined.
+  function segmentsContaining(node, target, locals) {
+    const [arg, ...more] = node.arguments;
+    if (more.length || arg && ts.isSpreadElement(arg)) fail(node, 'containing takes one index');
+    const list = expression(target, locals);
+    const element = elementOf(list.type);
+    if (!element) fail(target, 'containing needs the segments of an Intl.Segmenter');
+    let index = numberIr('f64', '0');
+    if (arg) {
+      const value = expression(arg, locals);
+      if (value.type !== 'f64') fail(arg, 'containing takes a number');
+      index = value.ir;
+    }
+    const name = '__tsr_segments' + chainCount++;
+    const at = { kind: 'variable', name: '__tsr_segment_at' + chainCount++ };
+    const item = { kind: 'variable', name: '__tsr_segment' + chainCount++ };
+    const start = { kind: 'field', input: item, name: 'index' };
+    const end = { kind: 'binary', op: '+', left: start, right: { kind: 'textlength', input: { kind: 'field', input: item, name: 'segment' } } };
+    const test = { kind: 'binary', op: '&&', left: { kind: 'binary', op: '<=', left: start, right: at },
+      right: { kind: 'binary', op: '<', left: at, right: end } };
+    // A local is read in place; a new list (`segment(text).containing(i)`) is bound first.
+    const named = list.ir.kind === 'variable';
+    const found = { kind: 'bind', name: at.name, value: { kind: 'host', op: 'intl.segmentPosition', args: [index] },
+      then: { kind: 'arraycallback', op: 'find', input: named ? list.ir : { kind: 'variable', name },
+        callback: { type: 'bool', element: item.name, body: [{ kind: 'return', value: test }] } } };
+    return { type: optionalOf(element), ir: named ? found : { kind: 'bind', name, value: list.ir, then: found } };
+  }
+  // The segments of `segment(text)` are an array (see segmentsType), which JavaScript's
+  // `Intl.Segments` object is not: each use of one is iterating it (for...of, spread,
+  // Array.from), `containing`, or holding it (a variable, a function's argument or result).
+  let segmentsChecked = false;
+  function checkSegmentsUses() {
+    if (segmentsChecked) return;
+    segmentsChecked = true;
+    const isSegments = node => {
+      const type = checker.getTypeAtLocation(node);
+      const parts = type.isUnion() ? type.types : [type];
+      return parts.some(part => part.symbol?.name === 'Segments' && part.symbol.parent?.name === 'Intl');
+    };
+    const allowed = node => {
+      let at = node;
+      while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+      const parent = at.parent;
+      if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) return true;
+      if (ts.isForOfStatement(parent) && parent.expression === at) return true;
+      if (ts.isSpreadElement(parent) && ts.isArrayLiteralExpression(parent.parent)) return true;
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === at) return parent.name.text === 'containing';
+      if (ts.isVariableDeclaration(parent) && parent.initializer === at) return ts.isIdentifier(parent.name);
+      if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === at) return true;
+      if (ts.isCallExpression(parent) && parent.arguments.includes(at)) {
+        const callee = stripParens(parent.expression);
+        if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'Array'
+            && callee.name.text === 'from') return parent.arguments[0] === at;
+        const declaration = checker.getResolvedSignature(parent)?.declaration;
+        return Boolean(declaration) && !isDefaultLibrary(declaration.getSourceFile());
+      }
+      return false;
+    };
+    const visit = node => {
+      if (ts.isTypeNode(node)) return;
+      const name = ts.isIdentifier(node) && (ts.isDeclaration(node.parent) || ts.isPropertyAccessExpression(node.parent))
+        && node.parent.name === node;
+      if (ts.isExpression(node) && !name && isSegments(node) && !allowed(node)) {
+        fail(node, 'the segments of Intl.Segmenter.segment(text) can only be iterated (for...of, spread, Array.from), '
+          + 'searched with containing(index), or held in a variable or passed to or returned from a function');
+      }
+      ts.forEachChild(node, visit);
+    };
+    for (const file of program.getSourceFiles()) if (!file.isDeclarationFile && !isDefaultLibrary(file)) visit(file);
+  }
+  // Whether the program can read the `input` of a segment (see segmentRecords): a segment, or a
+  // list or `Intl.Segments` of them, is used other than by reading `segment`, `index` or
+  // `isWordLike`, iterating, indexing or destructuring without `input`. Then each holds the text.
+  let segmentInputFound;
+  function segmentInputRead() {
+    if (segmentInputFound !== undefined) return segmentInputFound;
+    const holds = type => {
+      if (!type) return false;
+      if (type.isUnion() || type.isIntersection()) return type.types.some(holds);
+      if (['SegmentData', 'Segments'].includes(type.symbol?.name) && type.symbol.parent?.name === 'Intl') return true;
+      if (checker.isArrayType(type) || checker.isTupleType(type)) return checker.getTypeArguments(type).some(holds);
+      return false;
+    };
+    const SAFE_METHODS = new Set(['map', 'filter', 'forEach', 'find', 'findLast', 'some', 'every', 'findIndex',
+      'findLastIndex', 'flatMap', 'slice', 'at', 'toReversed', 'reverse', 'containing', 'reduce', 'reduceRight']);
+    const read = node => {
+      let at = node;
+      while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+      const parent = at.parent;
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === at) {
+        const name = parent.name.text;
+        return name === 'input' || !['segment', 'index', 'isWordLike', 'length'].includes(name) && !SAFE_METHODS.has(name);
+      }
+      if (ts.isElementAccessExpression(parent) && parent.expression === at) {
+        const key = parent.argumentExpression;
+        if (ts.isStringLiteralLike(key)) return !['segment', 'index', 'isWordLike'].includes(key.text);
+        return !(checker.getTypeAtLocation(key).flags & ts.TypeFlags.NumberLike);
+      }
+      if (ts.isForOfStatement(parent) && parent.expression === at) return false;
+      if (ts.isSpreadElement(parent) && ts.isArrayLiteralExpression(parent.parent)) return false;
+      if (ts.isVariableDeclaration(parent) && parent.initializer === at) {
+        if (!ts.isObjectBindingPattern(parent.name)) return !holds(checker.getTypeAtLocation(parent.name));
+        return parent.name.elements.some(element => element.dotDotDotToken || (element.propertyName ?? element.name).getText() === 'input');
+      }
+      // A parameter of a segment type is scanned where the function uses it.
+      if (ts.isCallExpression(parent) && parent.arguments.includes(at)) {
+        const callee = stripParens(parent.expression);
+        if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'Array'
+          && callee.name.text === 'from' && parent.arguments[0] === at) return false;
+        const declaration = checker.getResolvedSignature(parent)?.declaration;
+        const parameter = declaration && !isDefaultLibrary(declaration.getSourceFile()) && !declaration.typeParameters
+          && declaration.parameters?.[parent.arguments.indexOf(at)];
+        return !parameter || Boolean(parameter.dotDotDotToken) || !holds(checker.getTypeAtLocation(parameter.name));
+      }
+      if ((ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === at)) {
+        const owner = ts.findAncestor(parent, ts.isFunctionLike);
+        const signature = owner && checker.getSignatureFromDeclaration(owner);
+        return !signature || Boolean(owner.typeParameters) || !holds(checker.getReturnTypeOfSignature(signature));
+      }
+      return true;
+    };
+    const visit = node => {
+      if (segmentInputFound || ts.isTypeNode(node)) return;
+      if (ts.isExpression(node) && !ts.isOmittedExpression(node) && holds(checker.getTypeAtLocation(node))
+          && !(ts.isIdentifier(node) && (ts.isDeclaration(node.parent) && node.parent.name === node))
+          && !ts.isParenthesizedExpression(node.parent) && read(node)) {
+        segmentInputFound = true;
+        return;
+      }
+      // A destructuring parameter or for...of binding that takes `input` (or the rest).
+      if (ts.isObjectBindingPattern(node) && holds(checker.getTypeAtLocation(node))
+          && node.elements.some(element => element.dotDotDotToken || (element.propertyName ?? element.name).getText() === 'input')) {
+        segmentInputFound = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    segmentInputFound = false;
+    for (const file of program.getSourceFiles()) if (!file.isDeclarationFile && !isDefaultLibrary(file)) visit(file);
+    return segmentInputFound;
   }
   // `format(value, unit)` and `formatToParts(value, unit)` of an Intl.RelativeTimeFormat value
   // (`formatter`, a variable holding it, bound by `bind`): it holds the spec of every unit, and the
@@ -14087,6 +14345,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return exactNumbersFound;
   }
   function intlSpec(kind, locales, options, typed = false, ranges = false, exact = false) {
+    if (kind === 'Collator') return collatorSpec(locales, options);
+    if (kind === 'Segmenter') return segmenterSpec(locales, options);
     if (kind === 'RelativeTimeFormat') {
       // A formatter value (a typed spec without a unit) holds every unit's spec.
       if (!options?.__unit) return typed ? relativeTimeValueSpec(locales, options) : { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
@@ -14116,14 +14376,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const display = parts === 'display';
     const spec = parts === 'spec' || display;
     const range = parts === 'range' || parts === 'rangeParts';
-    const listed = parts && !spec && parts !== 'range';
+    // 'compare': Intl.Collator's `compare` of the two strings `value`; Intl.Segmenter's
+    // `segment(value)` is its list of segments. Their specs are numbers (see icuSpecIndex).
+    const compare = parts === 'compare';
+    const icu = ICU_CONSTRUCTORS.includes(kind);
+    const numbered = icu && (spec || compare);
+    const listed = parts && !spec && parts !== 'range' && !compare;
     const [locales] = node.arguments;
     const label = kind !== 'NumberFormat' ? 'Intl.' + kind : 'Number locale formatting';
     const arg = locales && stripAssertions(locales);
     const requested = arg && ts.isArrayLiteralExpression(arg) ? arg.elements.map(e => stripAssertions(e)) : [arg];
     const number = '__tsr_locale_number' + chainCount++;
     const input = { kind: 'variable', name: number };
-    const bindings = spec ? [] : range ? [{ name: number, value: value[0] }, { name: number + '_end', value: value[1] }]
+    const bindings = spec ? [] : range || compare ? [{ name: number, value: value[0] }, { name: number + '_end', value: value[1] }]
       : [{ name: number, value }];
     const end = { kind: 'variable', name: number + '_end' };
     const candidates = [];
@@ -14138,7 +14403,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const tag of DEFAULT_LOCALES) {
         candidates.push({ test: { kind: 'binary', op: '===', left: { kind: 'variable', name }, right: literal(tag) }, tag });
       }
-      candidates.unsupported = { kind: 'host', op: listed ? 'locale.unsupportedList' : 'locale.unsupported',
+      candidates.unsupported = { kind: 'host', op: numbered ? 'locale.unsupportedNumber' : listed ? 'locale.unsupportedList' : 'locale.unsupported',
         args: [{ kind: 'variable', name }] };
     }
     if (!defaultLocale && !requested.length) invalid();
@@ -14171,7 +14436,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!fallback) fail(node, `Unsupported ${label} locale: include an available fallback after the locale choices`);
     const schema = { PluralRules: PLURAL_OPTIONS, RelativeTimeFormat: RELATIVE_OPTIONS, ListFormat: LIST_OPTIONS,
-      DisplayNames: DISPLAY_OPTIONS }[kind] ?? NUMBER_OPTIONS;
+      DisplayNames: DISPLAY_OPTIONS, Collator: COLLATOR_OPTIONS, Segmenter: SEGMENTER_OPTIONS }[kind] ?? NUMBER_OPTIONS;
     const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings, schema);
     // Intl.RelativeTimeFormat's unit: a literal or a finite union of literals, chosen like an option.
     if (unit) {
@@ -14189,9 +14454,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fields.push({ key: '__unit', choices: members.map(t => t.value), name, optional: false });
       }
     }
-    const computed = bindings.length > (spec ? 0 : range ? 2 : 1);
+    const computed = bindings.length > (spec ? 0 : range || compare ? 2 : 1);
     const failure = (name, message) => ({ kind: 'expect',
-      value: { kind: 'undefined', type: listed ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true },
+      value: { kind: 'undefined', type: numbered ? 'optionalnumber' : listed ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true },
       error: { kind: 'newerror', name, message: literal(message) } });
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes
       : { kind: 'conditional', test, yes, no };
@@ -14213,7 +14478,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return failure(error.name, error.message);
         }
         if (display) return text === undefined ? { kind: 'undefined', type: 'optionaltext', annotated: true } : { kind: 'some', value: literal(text) };
-        if (spec) return literal(text);
+        if (spec) return icu ? icuSpecIndex(kind, text) : literal(text);
+        if (kind === 'Collator') return { kind: 'host', op: 'intl.collatorCompare', args: [input, end, icuSpecIndex(kind, text)] };
+        if (kind === 'Segmenter') return { kind: 'host', op: 'intl.segment', args: [input, icuSpecIndex(kind, text)] };
         if (range) {
           const op = parts === 'range' ? 'intl.numberRange' : 'intl.numberRangeParts';
           return checkedRange([input, end], { kind: 'host', op, args: [input, end, literal(text)] }, parts === 'rangeParts');
@@ -26076,7 +26343,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ...(inspectTable.length ? { inspect: inspectTable } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}),
     ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}),
-    ...(environment.length ? { environment } : {}) };
+    ...(environment.length ? { environment } : {}),
+    ...(icuData.payloads.length ? { icu: icuData } : {}) };
   if (interopIr && sharedCollections.size && [...JSON.stringify(interopIr).matchAll(/class<([A-Za-z0-9]+)>/gu)]
     .some(match => sharedCollectionByName.has(match[1]))) {
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);

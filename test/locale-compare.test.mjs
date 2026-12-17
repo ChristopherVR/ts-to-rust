@@ -1,7 +1,8 @@
 // String.prototype.localeCompare without locales or options (ICU root collation) on ASCII
-// strings compared with Node, including random cross-checks.
+// strings compared with Node, including random cross-checks. With locales or options it is
+// Intl.Collator's compare (test/intl-icu.test.mjs).
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const SOURCE = `
 export function fixed(): string {
@@ -39,11 +40,4 @@ export function random(): string {
 
 test('localeCompare on ASCII strings matches JavaScript', async t => {
   await compareStrings(t, SOURCE, ['fixed', 'random']);
-});
-
-test('localeCompare with locales or options fails at conversion', async t => {
-  await rejects(t, [
-    ['locales', "export function f(a: string, b: string): number { return a.localeCompare(b, 'en'); }\n", /localeCompare with locales or options needs Intl/u],
-    ['options', "export function f(a: string, b: string): number { return a.localeCompare(b, undefined, { numeric: true }); }\n", /localeCompare with locales or options needs Intl/u],
-  ]);
 });

@@ -11,6 +11,8 @@
 // double's exact binary value: `(1.005).toLocaleString('en', { maximumFractionDigits: 2 })` is
 // `1.01`, where `(1.005).toFixed(2)` is `1.00`.
 
+import { COLLATION, GRAPHEME, SENTENCE, SENTENCE_TAILORING } from './icu-data.mjs';
+
 export class IntlUnsupported extends Error {}
 
 const unsupported = message => { throw new IntlUnsupported(message); };
@@ -958,4 +960,65 @@ export function displayNamesValueSpec(locales, options) {
   }
   const text = ['D1', type, resolved.fallback, ...entries.map(entry => entry.join('\u0002'))].join('\u0001');
   return { text, resolved };
+}
+
+// --- Intl.Collator and Intl.Segmenter -----------------------------------------------------------
+//
+// The run-time collator and segmenters are ICU4X's (native/src/host/icu.rs), with the data
+// requests and payloads src/icu-data.mjs records for each locale (scripts/icu-data.mjs). A spec
+// names the settings Node.js's ICU resolves and the requests, with payloads by their index in
+// native/src/host/icu_data.bin (the front end renumbers them per program). ICU4X 2.4 was checked
+// against Node.js on random text (scripts/icu-check.mjs); what it does differently fails here.
+
+// The locale without its Unicode extension, and the extension's keywords.
+function splitLocale(locale) {
+  const [base, extension] = locale.split(/-u-/u);
+  const keywords = {};
+  let key;
+  for (const part of (extension ?? '').split('-').filter(Boolean)) {
+    if (part.length === 2) keywords[key = part] = '';
+    else if (key) keywords[key] = keywords[key] ? keywords[key] + '-' + part : part;
+  }
+  return { base, keywords };
+}
+
+// The languages whose collation moves the conjunct ksha, which ICU4X does not do (measured over
+// every string of one or two letters, with and without a virama, in each Brahmic script:
+// scripts/icu-check.mjs).
+const KSHA_TAILORED = new Set(['as', 'kok', 'mr', 'or']);
+
+// `new Intl.Collator(locales, options)` (and `localeCompare(that, locales, options)`).
+export function collatorSpec(locales, options) {
+  const resolved = new Intl.Collator(locales, options).resolvedOptions();
+  if (resolved.usage === 'search') {
+    unsupported('usage: \'search\' is not supported: ICU4X orders Hangul jamo differently from Node.js\'s ICU in search collation');
+  }
+  if (resolved.ignorePunctuation) {
+    unsupported('ignorePunctuation (the default for Thai) is not supported: ICU4X ignores a punctuation or space character before a spacing combining mark, which Node.js\'s ICU does not');
+  }
+  const { base, keywords } = splitLocale(resolved.locale);
+  if (KSHA_TAILORED.has(new Intl.Locale(base).language)) {
+    unsupported('ICU4X does not apply this language\'s tailoring of the conjunct ksha (क्ष, ক্ষ, କ୍ଷ), '
+      + 'which Node.js\'s ICU sorts after the other consonant clusters; ICU4X leaves it where the root collation puts it');
+  }
+  const collation = keywords.co ?? '';
+  if (collation === 'emoji') unsupported('the emoji collation is not supported: ICU4X orders emoji sequences differently from Node.js\'s ICU');
+  const requests = COLLATION[base]?.[collation];
+  if (requests === undefined) unsupported(`there is no collation data for ${resolved.locale}`);
+  const text = [base, collation, resolved.caseFirst, resolved.sensitivity, resolved.numeric ? 1 : 0, requests].join('|');
+  return { text, resolved };
+}
+
+// `new Intl.Segmenter(locales, options)`: grapheme and sentence granularity.
+export function segmenterSpec(locales, options) {
+  const resolved = new Intl.Segmenter(locales, options).resolvedOptions();
+  if (resolved.granularity === 'word') {
+    unsupported('word segmentation is not supported: ICU4X finds different word boundaries from Node.js\'s ICU '
+      + '(next to Hangul, and in Japanese, Chinese and Thai dictionary segmentation) and a different isWordLike');
+  }
+  const { base } = splitLocale(resolved.locale);
+  if (resolved.granularity === 'grapheme') return { text: ['grapheme', base, GRAPHEME].join('|'), resolved };
+  const tailoring = SENTENCE_TAILORING[new Intl.Locale(base).language];
+  const requests = tailoring === undefined ? SENTENCE : `${SENTENCE};11,*,,${tailoring}`;
+  return { text: ['sentence', base, requests].join('|'), resolved };
 }

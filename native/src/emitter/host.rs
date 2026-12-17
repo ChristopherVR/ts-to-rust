@@ -381,6 +381,14 @@ fn display_names() -> Scalar {
     Scalar::host(Host::DisplayNames)
 }
 
+fn collator() -> Scalar {
+    Scalar::host(Host::Collator)
+}
+
+fn segmenter() -> Scalar {
+    Scalar::host(Host::Segmenter)
+}
+
 fn performance_entries() -> Scalar {
     Scalar::array(performance_entry()).expect("an array of performance entries")
 }
@@ -425,6 +433,7 @@ const PATH: &str = "__tsr_host_path";
 const LOCALTIME: &str = "__tsr_host_localtime";
 const LOCALE: &str = "__tsr_host_locale";
 const INTL: &str = "__tsr_host_intl";
+pub(super) const ICU: &str = "__tsr_host_icu";
 const PROCESS: &str = "__tsr_host_process";
 const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
@@ -585,6 +594,34 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     ),
     // Intl.NumberFormat and Intl.PluralRules with specs resolved at conversion (src/intl.mjs).
     (INTL, include_str!("../host/intl.rs"), &[]),
+    // Intl.Collator and Intl.Segmenter on ICU4X, with the data the front end chose (followed
+    // by `__tsr_host_icu_data`, see `icu_data`).
+    (
+        ICU,
+        include_str!("../host/icu.rs"),
+        &[
+            (
+                None,
+                &[
+                    r#"icu_locale_core = { version = "=2.4.0", features = ["alloc"] }"#,
+                    r#"icu_provider = { version = "=2.4.0", features = ["deserialize_postcard_1", "serde", "sync"] }"#,
+                ],
+            ),
+            (
+                Some("host_collator"),
+                &[
+                    r#"icu_collator = { version = "=2.4.1", default-features = false, features = ["serde"] }"#,
+                    r#"icu_normalizer = "=2.4.0""#,
+                ],
+            ),
+            (
+                Some("host_segmenter"),
+                &[
+                    r#"icu_segmenter = { version = "=2.4.0", default-features = false, features = ["serde"] }"#,
+                ],
+            ),
+        ],
+    ),
     (
         LOCALTIME,
         concat!(
@@ -1752,6 +1789,87 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "intl.collatorNew",
+        ICU,
+        "Collator::new",
+        Some("host_collator"),
+        [Number],
+        Returns::Type(collator),
+        false
+    ),
+    op!(
+        "intl.collatorCompare",
+        ICU,
+        "collator_compare",
+        Some("host_collator"),
+        [Text, Text, Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "intl.collatorCompareWith",
+        ICU,
+        "collator_compare_with",
+        Some("host_collator"),
+        [Text, Text, Value(collator)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "intl.segmenterNew",
+        ICU,
+        "Segmenter::new",
+        Some("host_segmenter"),
+        [Number],
+        Returns::Type(segmenter),
+        false
+    ),
+    op!(
+        "intl.segment",
+        ICU,
+        "segment",
+        Some("host_segmenter"),
+        [Text, Number],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.segmentWith",
+        ICU,
+        "segment_with",
+        Some("host_segmenter"),
+        [Text, Value(segmenter)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.segmentIndex",
+        ICU,
+        "segment_index",
+        None,
+        [Text],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "intl.segmentText",
+        ICU,
+        "segment_text",
+        None,
+        [Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.segmentPosition",
+        ICU,
+        "segment_position",
+        None,
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
         "intl.partFieldOptional",
         INTL,
         "part_field_optional",
@@ -1893,6 +2011,15 @@ const OPS: &[Op] = &[
         None,
         [Text],
         Returns::Type(texts),
+        false
+    ),
+    op!(
+        "locale.unsupportedNumber",
+        LOCALE,
+        "unsupported_number",
+        None,
+        [Text],
+        Returns::Type(number),
         false
     ),
     op!(
@@ -5614,6 +5741,66 @@ pub(crate) fn op(name: &str) -> Option<&'static Op> {
     OPS.iter().find(|op| op.name == name)
 }
 
+/// The ICU4X data payloads, collation and segmentation data the compiler carries
+/// (scripts/icu-data.mjs): a count, each payload's end offset, then the payloads.
+static ICU_PAYLOADS: &[u8] = include_bytes!("../host/icu_data.bin");
+
+/// `__tsr_host_icu_data`: the program's collator and segmenter specs and the payloads they load
+/// (base64, decoded by `__tsr_host_icu` on first use).
+fn icu_data(icu: &crate::ir::IcuData) -> String {
+    let word = |at: usize| {
+        let bytes = &ICU_PAYLOADS[at..at + 4];
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+    };
+    let count = word(0);
+    let start = 4 + 4 * count;
+    let mut out = String::from(
+        "\n/// The data of `__tsr_host_icu`: generated by icu4x-datagen 2.3.0 from CLDR 48.2 and Unicode 17\n\
+         /// (Unicode, Inc., Unicode License v3: https://www.unicode.org/license.txt).\n\
+         pub mod __tsr_host_icu_data {\n    #![allow(dead_code)]\n\n",
+    );
+    let specs = |name: &str, list: &[String]| {
+        let mut text = format!("    pub static {name}: [&str; {}] = [\n", list.len());
+        for spec in list {
+            text.push_str(&format!("        {spec:?},\n"));
+        }
+        text + "    ];\n"
+    };
+    out.push_str(&specs("COLLATORS", &icu.collators));
+    out.push_str(&specs("SEGMENTERS", &icu.segmenters));
+    out.push_str(&format!(
+        "    pub static PAYLOADS: [&str; {}] = [\n",
+        icu.payloads.len()
+    ));
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for &index in &icu.payloads {
+        let from = if index == 0 {
+            0
+        } else {
+            word(4 + 4 * (index - 1))
+        };
+        let bytes = &ICU_PAYLOADS[start + from..start + word(4 + 4 * index)];
+        let mut encoded = String::with_capacity(bytes.len() / 3 * 4 + 4);
+        for chunk in bytes.chunks(3) {
+            let bits = chunk.iter().enumerate().fold(0_u32, |bits, (at, byte)| {
+                bits | u32::from(*byte) << (16 - 8 * at)
+            });
+            for at in 0..=chunk.len() {
+                encoded.push(char::from(ALPHABET[(bits >> (18 - 6 * at) & 63) as usize]));
+            }
+        }
+        out.push_str("        \"");
+        for (at, line) in encoded.as_bytes().chunks(96).enumerate() {
+            if at > 0 {
+                out.push_str("\\\n         ");
+            }
+            out.push_str(std::str::from_utf8(line).expect("base64"));
+        }
+        out.push_str("\",\n");
+    }
+    out + "    ];\n}\n"
+}
+
 /// The in-place operations of `Stmt::HostUpdate`: the operation, its runtime and fragment, and
 /// the Rust function taking the other arguments and then the typed array as a mutable slice.
 const UPDATES: &[(&str, &str, &str, &[Param])] = &[(
@@ -6306,6 +6493,9 @@ impl Emitter<'_> {
             }
             out.push('\n');
             super::emit_helper(&mut out, source, &enabled, module, module);
+            if *module == ICU {
+                out.push_str(&icu_data(self.icu));
+            }
             for (fragment, needs) in *fragments {
                 if fragment.is_none_or(|fragment| enabled.contains(fragment)) {
                     crates.extend_from_slice(needs);

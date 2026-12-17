@@ -384,9 +384,6 @@ export function looked(): string {
 
 test('Intl formats that cannot match ICU fail at conversion', async t => {
   await rejects(t, [
-    ['collator', "export function f(a: string, b: string): number { return new Intl.Collator('en').compare(a, b); }\n", /Intl.Collator is not supported: the runtime has no ICU collation data/u],
-    ['sort by collator', "export function f(a: string[]): string[] { return a.sort(new Intl.Collator('de').compare); }\n", /Intl.Collator is not supported/u],
-    ['segmenter', "export function f(a: string): number { return [...new Intl.Segmenter('en').segment(a)].length; }\n", /Intl.Segmenter is not supported: the runtime has no ICU segmentation data/u],
     ['display language code', "export function f(a: string): string { return new Intl.DisplayNames('en', { type: 'language' }).of(a) ?? ''; }\n",
       /the names of language codes known only at run time are unbounded/u],
     ['display calendar value', "export function f(): Intl.DisplayNames { return new Intl.DisplayNames('en', { type: 'calendar' }); }\n", /the names of calendar codes known only at run time are unbounded/u],
