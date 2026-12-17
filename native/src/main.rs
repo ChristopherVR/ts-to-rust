@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     // Expressions nest as deeply as the source does (long `+` chains, callbacks inside
     // callbacks), and the emitter recurses over them: give it a generous stack.
     let outcome = std::thread::Builder::new()
-        .stack_size(256 * 1024 * 1024)
+        .stack_size(ts_to_rust::EMITTER_STACK_BYTES)
         .spawn(|| run().map_err(|error| error.to_string()))
         .expect("spawning the emitter thread")
         .join()

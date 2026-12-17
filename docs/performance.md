@@ -38,3 +38,13 @@ node scripts/bench-compiler.mjs --compiler ../baseline --rounds 5
 ```
 
 The driver builds release emitters before timing. Each conversion starts a fresh Node process, checks the project and writes Rust. The driver verifies that repeated conversions with each compiler produce identical output. It reports median milliseconds and saves the samples in `target/bench/compiler/timings.json`. Compiling the generated Rust is a separate build step.
+
+## Large and deeply nested programs
+
+Conversion time grows with the size of the program. A file of about 5,000 lines with a few hundred classes and functions converts in a few seconds, and twice the lines take about twice as long. About half of that time is TypeScript checking the program.
+
+Long chains and deep nesting also convert. `test/deep-expressions.test.mjs` checks chains of a few thousand links: a `+` chain of numbers or strings, `&&`, `||` and `??` chains, an `else if` ladder and nested conditional expressions. Each case must compile, match Node.js and finish well inside a time limit.
+
+- The compiler reads the type of an operator from its operands' types. TypeScript does not keep the type it computes for an expression. Asking it for the type of each link in a chain made the work grow with the cube of the chain's length, or exponentially for a `+` chain in module data. The emitter had the same problem with the operand types of `+` chains.
+- A deeply nested file converts on a worker thread with a 512 MB stack. The command line checks how deeply the entry file nests before it starts. A file that nests more than about 200 levels goes straight to the worker. Any conversion that runs out of stack on the main thread is retried there. The emitter runs on a thread with a 1 GiB stack and accepts IR nested up to 4,096 levels. Deeper IR fails with a message that names the depth.
+- TypeScript's own checking still grows faster than the program on some chains. It narrows a variable again for each earlier test of it, so `a === 1 ? ... : a === 2 ? ...` with a few hundred links takes TypeScript itself tens of seconds. Conversion takes about as long as `tsc` takes on the same file.

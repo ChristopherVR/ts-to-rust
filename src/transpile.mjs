@@ -602,6 +602,82 @@ function failShared(node, kind, message) {
   }
 }
 
+// TypeScript does not keep the type it computes for an expression: asking for the type of each
+// link of a long chain (`a === 1 || a === 2 || ...`) checks the whole chain again each time, with
+// the narrowing of every operand, so a chain of a few hundred links took minutes. The checker of
+// a lowering remembers each node's type, and forms the type of a comparison (`boolean`), of `&&`
+// and `||` of booleans, of `+` and arithmetic of strings and numbers, and of `??` and `?:` of
+// primitives from its operands' types, as TypeScript's checker does. The intrinsic types and
+// unions come from the checker of the operands' types: a package unit has a checker of its own
+// (src/package-units.mjs).
+const rememberingCheckers = new WeakMap();
+function rememberTypes(checker) {
+  if (rememberingCheckers.has(checker)) return rememberingCheckers.get(checker);
+  const typeAtLocation = node => checker.getTypeAtLocation(node);
+  const types = new WeakMap();
+  const comparisons = new Set([K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken,
+    K.EqualsEqualsToken, K.ExclamationEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken,
+    K.InstanceOfKeyword, K.InKeyword]);
+  const arithmetic = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken]);
+  const numeric = ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral;
+  const nullish = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
+  const parts = type => type.isUnion() ? type.types : [type];
+  // Every member of the type has one of the flags.
+  const all = (type, flags) => parts(type).every(part => part.flags & flags);
+  const operand = node => typeOf(ts.skipParentheses(node));
+  const formed = node => {
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      if (comparisons.has(op)) return operand(node.left).checker?.getBooleanType();
+      const left = operand(node.left);
+      const own = left.checker;
+      if (!own) return undefined;
+      if (op === K.AmpersandAmpersandToken || op === K.BarBarToken) {
+        const boolean = own.getBooleanType();
+        return left === boolean && operand(node.right) === boolean ? boolean : undefined;
+      }
+      const right = operand(node.right);
+      if (arithmetic.has(op)) {
+        if (all(left, numeric) && all(right, numeric)) return own.getNumberType();
+        if (op === K.PlusToken && (all(left, ts.TypeFlags.StringLike) || all(right, ts.TypeFlags.StringLike))) return own.getStringType();
+        return undefined;
+      }
+      // The defined part of the left side and the right side, or the left side when it is
+      // never null or undefined.
+      if (op === K.QuestionQuestionToken && all(left, ts.TypeFlags.Primitive) && all(right, ts.TypeFlags.Primitive)) {
+        return parts(left).some(part => part.flags & nullish)
+          ? own.getUnionType([own.getNonNullableType(left), right], 2 /* UnionReduction.Subtype */) : left;
+      }
+      return undefined;
+    }
+    if (ts.isConditionalExpression(node)) {
+      // Primitives only: an object literal's type is fresh in the union, and regular when asked
+      // for alone.
+      const whenTrue = typeOf(node.whenTrue);
+      const whenFalse = typeOf(node.whenFalse);
+      if (!whenTrue.checker || !all(whenTrue, ts.TypeFlags.Primitive) || !all(whenFalse, ts.TypeFlags.Primitive)) return undefined;
+      return whenTrue.checker.getUnionType([whenTrue, whenFalse], 2 /* UnionReduction.Subtype */);
+    }
+    return undefined;
+  };
+  const typeOf = node => {
+    let type = types.get(node);
+    if (type !== undefined) return type;
+    if (node.parent) type = formed(node);
+    type ??= typeAtLocation(node);
+    types.set(node, type);
+    return type;
+  };
+  const getTypeAtLocation = node => node ? typeOf(node) : typeAtLocation(node);
+  // The checker as it is, but for this one question. Its methods do not use `this`; the
+  // checker of package units (src/package-units.mjs) is a proxy too.
+  const remembering = new Proxy(checker, {
+    get: (target, property) => property === 'getTypeAtLocation' ? getTypeAtLocation : target[property],
+  });
+  rememberingCheckers.set(checker, remembering);
+  return remembering;
+}
+
 function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
@@ -612,7 +688,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     primitiveSeen = true;
     if (claimedTextRead && !primitiveReasons) throw PRIMITIVE_REASONS;
   };
-  const checker = units ? units.checker : program.getTypeChecker();
+  const checker = rememberTypes(units ? units.checker : program.getTypeChecker());
   const isDefaultLibrary = file => isDateDeclarationFile(file)
     || isNodeTypesDeclaration(file)
     || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
@@ -4996,11 +5072,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return textUnits(text);
       }
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken) {
+        // Each side is read once: reading it again for the arithmetic below would make a long
+        // `+` chain take exponential time.
         const lhs = read(node.left);
         const rhs = read(node.right);
         if (lhs.type === 'text' || rhs.type === 'text') {
           return textUnits(textValue(lhs, node.left) + textValue(rhs, node.right));
         }
+        if (lhs.type !== 'f64') fail(node.left, 'module arithmetic requires numbers, not coercion');
+        if (rhs.type !== 'f64') fail(node.right, 'module arithmetic requires numbers, not coercion');
+        return foldNumber(node, Number(lhs.value) + Number(rhs.value));
       }
       if (ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind)) {
         const lhs = numberValue(node.left);
@@ -17041,6 +17122,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && host.isGlobalFunction(value.expression);
     };
     if (isTimerCall(node)) return true;
+    // An operator's result is read from its operands where it can be: asking TypeScript for the
+    // type of each `&&`, `||` or `==` in a long chain checks the whole chain again each time.
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      if (op === K.AmpersandAmpersandToken || op === K.BarBarToken || op === K.QuestionQuestionToken) {
+        // The result is the right operand, or a truthy (defined) left one: a Timeout needs a
+        // Timeout on the right, or a right side that never completes.
+        if (!timerHandle(node.right) && !(typeAt(node.right).flags & ts.TypeFlags.Never)) return false;
+      } else if (op !== K.CommaToken && !(op >= K.FirstAssignment && op <= K.LastAssignment)) {
+        // Comparison and arithmetic give a boolean, a number, a string or a bigint.
+        return false;
+      }
+    }
     if (typeAt(node).getSymbol()?.name === 'Timeout' || ['Timeout', 'NodeTimeoutHandle', 'NodeImmediateHandle'].includes(typeAt(node).aliasSymbol?.name)) return true;
     if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return false;
     const symbol = checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name);
@@ -23689,9 +23783,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (tops.length < 2 || tops.some(info => info === errorRoot || info.synthetic)) return;
       for (const other of tops.slice(1)) join(tops[0], other);
     };
+    // Whether a conditional can give an object: one of its branches can. Its own type is the
+    // union of theirs, but TypeScript checks a whole `a ? b : c ? d : ...` chain again for each
+    // link it is asked about.
+    const branchObjects = new WeakMap();
+    const mayHoldObject = node => {
+      node = ts.skipParentheses(node);
+      if (!ts.isConditionalExpression(node)) {
+        const type = checker.getTypeAtLocation(node);
+        return (type.isUnion() ? type.types : [type]).some(part => !(part.flags & ts.TypeFlags.Primitive));
+      }
+      let known = branchObjects.get(node);
+      if (known === undefined) {
+        known = mayHoldObject(node.whenTrue) || mayHoldObject(node.whenFalse);
+        branchObjects.set(node, known);
+      }
+      return known;
+    };
     for (const module of modules.keys()) {
       (function scan(node) {
-        if (ts.isUnionTypeNode(node) || ts.isConditionalExpression(node)) consider(checker.getTypeAtLocation(node));
+        if (ts.isConditionalExpression(node) && !mayHoldObject(node)) {
+          // Nothing to consider.
+        } else if (ts.isUnionTypeNode(node) || ts.isConditionalExpression(node)) consider(checker.getTypeAtLocation(node));
         ts.forEachChild(node, scan);
       })(module);
     }

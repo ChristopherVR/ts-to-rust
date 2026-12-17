@@ -217,6 +217,8 @@ pub(crate) struct Emitter<'m> {
     classes: HashMap<&'m str, ClassInfo<'m>>,
     /// Class names in declaration order.
     class_order: Vec<&'m str>,
+    /// The classes of each hierarchy by its root, in declaration order (see `hierarchy`).
+    hierarchies: std::cell::OnceCell<HashMap<String, Vec<&'m str>>>,
     /// Locals declared without a value (fields under construction), by emitted name.
     declared: RefCell<HashSet<String>>,
     /// The current function declares such locals.
@@ -509,6 +511,7 @@ impl<'m> Emitter<'m> {
             captured: RefCell::default(),
             classes,
             class_order,
+            hierarchies: std::cell::OnceCell::new(),
             declared: RefCell::default(),
             declares: std::cell::Cell::new(false),
             unread_let: std::cell::Cell::new(false),
@@ -6957,7 +6960,50 @@ impl<'m> Emitter<'m> {
         {
             return Ok(local.ty);
         }
+        if let Expr::Binary { op, left, right } = expression
+            && let Some(ty) = self.binary_type(*op, left, right, scope)?
+        {
+            return Ok(ty);
+        }
         Ok(self.expression(expression, scope)?.ty)
+    }
+
+    /// The type of a binary operation, read from its operator and operand types without rendering
+    /// it, as `render_with_effect` decides it; None where only rendering tells. Rendering an
+    /// operation asks for its operands' types first, so a type that rendered each operand would
+    /// make a long chain such as `a + b + c + ...` take exponential time.
+    fn binary_type(
+        &self,
+        op: Binary,
+        left: &Expr,
+        right: &Expr,
+        scope: &Scopes,
+    ) -> Result<Option<Scalar>> {
+        Ok(match op {
+            // Every comparison and logical operator renders as a boolean, bigint operands
+            // included.
+            Binary::Lt
+            | Binary::Le
+            | Binary::Gt
+            | Binary::Ge
+            | Binary::Eq
+            | Binary::Ne
+            | Binary::RustEq
+            | Binary::RustNe
+            | Binary::And
+            | Binary::Or => Some(Scalar::Bool),
+            // Arithmetic is a number unless an operand is a bigint.
+            _ => {
+                let bigint = Scalar::bigint();
+                if self.expression_type(left, scope)? == bigint
+                    || self.expression_type(right, scope)? == bigint
+                {
+                    None
+                } else {
+                    Some(Scalar::F64)
+                }
+            }
+        })
     }
 
     fn array_module(&self) -> &str {
@@ -10880,15 +10926,23 @@ impl<'m> Emitter<'m> {
             }
             Expr::TextConcat { left, right } => {
                 self.require_helpers(&["concat", "text_vec"]);
-                let left = self
-                    .expression(left, scope)?
+                // A long `a + b + c + ...` nests to the left: walk down the chain here instead of
+                // recursing once per link, which would run out of stack for a few thousand.
+                let mut rights = vec![&**right];
+                let mut first = &**left;
+                while let Expr::TextConcat { left, right } = first {
+                    rights.push(right);
+                    first = left;
+                }
+                let mut rust = self
+                    .expression(first, scope)?
                     .expect(Scalar::Text, "string concat left")?;
-                let right = self.text_view(right, scope)?;
-                let module = self.text_module();
-                (
-                    Scalar::Text,
-                    format!("self::{module}::concat({left}, {right})"),
-                )
+                let module = self.text_module().to_owned();
+                for right in rights.into_iter().rev() {
+                    let right = self.text_view(right, scope)?;
+                    rust = format!("self::{module}::concat({rust}, {right})");
+                }
+                (Scalar::Text, rust)
             }
             Expr::DecodeText {
                 encoding,

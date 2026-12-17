@@ -88,15 +88,22 @@ fn protocol_requires_a_known_version_and_has_no_raw_code_node() {
 #[test]
 fn deeply_nested_ir_compiles_up_to_its_depth_limit() {
     // A choice among a few hundred cases (a union of Intl locales) nests deeper than
-    // serde_json's default limit of 128.
+    // serde_json's default limit of 128, and a long `+` chain in the source as deep as it is
+    // long. Built as text: a `serde_json::Value` this deep would overflow the test's stack.
     let nested = |depth: usize| {
-        let mut value = number("1.0");
-        for _ in 0..depth {
-            value = json!({"kind": "group", "value": value});
-        }
-        module(vec![return_value(value)]).to_string()
+        let deep = format!(
+            "{}{}{}",
+            r#"{"kind":"group","value":"#.repeat(depth),
+            number("1.0"),
+            "}".repeat(depth)
+        );
+        module(vec![return_value(json!("DEEP"))])
+            .to_string()
+            .replace(r#""DEEP""#, &deep)
     };
     assert!(ts_to_rust::emit(&nested(400)).is_ok());
+    // The stack holds the deepest IR the limit lets through, also in a debug build.
+    assert!(ts_to_rust::emit(&nested(ts_to_rust::MAX_IR_DEPTH - 20)).is_ok());
     let error = ts_to_rust::emit(&nested(ts_to_rust::MAX_IR_DEPTH + 10))
         .unwrap_err()
         .to_string();

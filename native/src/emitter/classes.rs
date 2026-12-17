@@ -203,25 +203,35 @@ impl<'m> Emitter<'m> {
         false
     }
 
+    /// The classes of a hierarchy, in declaration order. Indexed once: a program of many
+    /// classes would otherwise scan them all for each field it reads.
+    pub(super) fn hierarchy(&self, root: &str) -> &[&'m str] {
+        let hierarchies = self.hierarchies.get_or_init(|| {
+            let mut hierarchies: HashMap<String, Vec<&'m str>> = HashMap::new();
+            for name in &self.class_order {
+                hierarchies
+                    .entry(self.classes[name].root.clone())
+                    .or_default()
+                    .push(name);
+            }
+            hierarchies
+        });
+        hierarchies.get(root).map_or(&[], Vec::as_slice)
+    }
+
     /// The concrete classes of a hierarchy, in declaration order.
     pub(super) fn variants(&self, root: &str) -> Vec<&'m str> {
-        self.class_order
+        self.hierarchy(root)
             .iter()
             .copied()
-            .filter(|name| {
-                let info = &self.classes[name];
-                info.root == root && !info.is_abstract
-            })
+            .filter(|name| !self.classes[name].is_abstract)
             .collect()
     }
 
     /// A field of a hierarchy by its IR name: its type, Rust name, and declaring class.
     pub(super) fn class_field(&self, root: &str, name: &str) -> Result<(Scalar, String, &'m str)> {
-        for class in &self.class_order {
+        for class in self.hierarchy(root) {
             let info = &self.classes[class];
-            if info.root != root {
-                continue;
-            }
             let own = info.chain.len() - info.base.map_or(0, |base| self.classes[base].chain.len());
             if let Some((field, emitted)) = info.chain[info.chain.len() - own..]
                 .iter()
@@ -236,9 +246,10 @@ impl<'m> Emitter<'m> {
     /// The handle types, object enums and field accessors of every hierarchy.
     pub(super) fn class_types(&self) -> Result<()> {
         let mut roots: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
         for name in &self.class_order {
             let root = self.classes[name].root.as_str();
-            if !roots.contains(&root) {
+            if seen.insert(root) {
                 roots.push(root);
             }
         }
@@ -276,8 +287,8 @@ impl<'m> Emitter<'m> {
                 "\n/// A shared handle to an instance of a class in the `{root}` hierarchy.\npub type {root} = self::__tsr_object::Handle<{object}>;"
             )
             .expect("writing to a String");
-            for name in &self.class_order {
-                if *name != root && self.classes[name].root == root {
+            for name in self.hierarchy(root) {
+                if *name != root {
                     writeln!(text, "#[allow(dead_code)]\npub type {name} = {root};")
                         .expect("writing to a String");
                 }
@@ -315,11 +326,8 @@ impl<'m> Emitter<'m> {
             }
             text.push_str("}\n");
             let mut accessors = String::new();
-            for name in &self.class_order {
+            for name in self.hierarchy(root) {
                 let info = &self.classes[name];
-                if info.root != root {
-                    continue;
-                }
                 let inherited = info.base.map_or(0, |base| self.classes[base].chain.len());
                 for (field, emitted) in &info.chain[inherited..] {
                     let holders = variants
