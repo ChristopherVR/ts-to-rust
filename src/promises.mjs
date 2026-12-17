@@ -875,7 +875,7 @@ export function createPromiseLowering(ctx) {
     const [argument] = awaited.aliasSymbol?.name === 'Awaited' ? awaited.aliasTypeArguments ?? [] : [];
     if (!argument || !(argument.flags & ts.TypeFlags.TypeParameter)) return undefined;
     const value = ctx.valueType(argument);
-    return value && !promisedOf(value) && !value.startsWith('class<') ? value : undefined;
+    return value && !/promise<|class<|dyn|func</u.test(value) ? value : undefined;
   }
 
   const compiling = new Set();
