@@ -25,7 +25,7 @@ pub type EventLog = self::__tsr_object::Handle<EventLogTsrObject>;
 
 /// Instances of the `EventLog` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum EventLogTsrObject {
     EventLog {
         events: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>,

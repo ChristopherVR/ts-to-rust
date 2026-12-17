@@ -134,7 +134,7 @@ pub type DOMException = JsError;
 
 /// Instances of the `JsError` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum JsErrorTsrObject {
     DOMException {
         name: ::std::vec::Vec<::core::primitive::u16>,
@@ -184,7 +184,7 @@ pub type NodeList = self::__tsr_object::Handle<NodeListTsrObject>;
 
 /// Instances of the `NodeList` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum NodeListTsrObject {
     NodeList {
         tsr_index: self::__tsr_dict::Dict<::core::option::Option<Node>>,
@@ -238,7 +238,7 @@ pub type NamedNodeMap = self::__tsr_object::Handle<NamedNodeMapTsrObject>;
 
 /// Instances of the `NamedNodeMap` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum NamedNodeMapTsrObject {
     NamedNodeMap {
         tsr_index: self::__tsr_dict::Dict<::core::option::Option<Node>>,
@@ -334,7 +334,7 @@ pub type DOMImplementation = self::__tsr_object::Handle<DOMImplementationTsrObje
 
 /// Instances of the `DOMImplementation` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum DOMImplementationTsrObject {
     DOMImplementation {},
 }
@@ -366,7 +366,7 @@ pub type ProcessingInstruction = Node;
 
 /// Instances of the `Node` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum NodeTsrObject {
     Node {
         tsr_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>,
@@ -1600,7 +1600,7 @@ pub type XMLSerializer = self::__tsr_object::Handle<XMLSerializerTsrObject>;
 
 /// Instances of the `XMLSerializer` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum XMLSerializerTsrObject {
     XMLSerializer {},
 }
@@ -1612,7 +1612,7 @@ pub type SharedArray3 = self::__tsr_object::Handle<SharedArray3TsrObject>;
 
 /// Instances of the `SharedArray3` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum SharedArray3TsrObject {
     SharedArray3 {
         items: ::std::vec::Vec<Record>,
@@ -1640,7 +1640,7 @@ pub type SharedArray1 = self::__tsr_object::Handle<SharedArray1TsrObject>;
 
 /// Instances of the `SharedArray1` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum SharedArray1TsrObject {
     SharedArray1 {
         items: ::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>,
@@ -1668,7 +1668,7 @@ pub type SharedDict2 = self::__tsr_object::Handle<SharedDict2TsrObject>;
 
 /// Instances of the `SharedDict2` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum SharedDict2TsrObject {
     SharedDict2 {
         items: self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>,
@@ -1696,7 +1696,7 @@ pub type SharedDict1 = self::__tsr_object::Handle<SharedDict1TsrObject>;
 
 /// Instances of the `SharedDict1` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum SharedDict1TsrObject {
     SharedDict1 {
         items: self::__tsr_dict::Dict<::core::option::Option<Node>>,

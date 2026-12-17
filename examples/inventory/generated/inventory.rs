@@ -35,7 +35,7 @@ pub type OutOfStockError = JsError;
 
 /// Instances of the `JsError` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum JsErrorTsrObject {
     InventoryError {
         name: ::std::vec::Vec<::core::primitive::u16>,
@@ -94,7 +94,7 @@ pub type Perishable = Item;
 
 /// Instances of the `Item` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum ItemTsrObject {
     Book {
         sku: ::std::vec::Vec<::core::primitive::u16>,
@@ -187,7 +187,7 @@ pub type Inventory = self::__tsr_object::Handle<InventoryTsrObject>;
 
 /// Instances of the `Inventory` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum InventoryTsrObject {
     Inventory {
         items: self::__tsr_map::Map<::std::vec::Vec<::core::primitive::u16>, Item>,

@@ -11,7 +11,7 @@ pub type TextStats = self::__tsr_object::Handle<TextStatsTsrObject>;
 
 /// Instances of the `TextStats` hierarchy: one variant per concrete class, holding the
 /// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
 pub enum TextStatsTsrObject {
     TextStats {
         counts: self::__tsr_map::Map<::std::vec::Vec<::core::primitive::u16>, f64>,
