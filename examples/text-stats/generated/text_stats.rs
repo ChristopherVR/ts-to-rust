@@ -2317,6 +2317,8 @@ pub mod __tsr_object {
         trace: fn(&S, &mut Tracer),
         /// The locals the body moved out of its future while it is suspended (see `spill`).
         spilled: Mutex<Option<Arc<dyn Traced>>>,
+        /// The locals nested functions borrow, which the body keeps in cells (see `local`).
+        locals: Mutex<Vec<Weak<dyn Traced>>>,
     }
 
     impl<S: Send + Sync> Traced for FrameBox<S> {
@@ -2328,6 +2330,41 @@ pub mod __tsr_object {
             {
                 spilled.trace(tracer);
             }
+            if let Ok(locals) = self.locals.try_lock() {
+                for local in locals.iter() {
+                    // Only the body's cell and this upgrade: a cell held more often than that
+                    // is not traced, so its objects count as held from outside.
+                    if let Some(local) = local.upgrade()
+                        && Arc::strong_count(&local) == 2
+                    {
+                        local.trace(tracer);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A local of a suspending body that nested functions borrow (see `Frame::local`).
+    struct LocalCell<V> {
+        value: V,
+        trace: fn(&V, &mut Tracer),
+    }
+
+    impl<V: Send + Sync> Traced for LocalCell<V> {
+        fn trace(&self, tracer: &mut Tracer) {
+            (self.trace)(&self.value, tracer);
+        }
+    }
+
+    /// The cell of a local nested functions borrow: the body owns it, and reads the value
+    /// through a borrow of it (see `Frame::local`).
+    pub struct FrameLocal<V>(Arc<LocalCell<V>>);
+
+    impl<V> ::core::ops::Deref for FrameLocal<V> {
+        type Target = V;
+        #[inline]
+        fn deref(&self) -> &V {
+            &self.0.value
         }
     }
 
@@ -2377,7 +2414,23 @@ pub mod __tsr_object {
                 value,
                 trace,
                 spilled: Mutex::new(None),
+                locals: Mutex::new(Vec::new()),
             }))
+        }
+
+        /// Keeps a local that nested functions borrow (so the body cannot move it into the
+        /// frame when it suspends) in a cell the body owns and the frame traces while the
+        /// body is its only holder. The value never changes: the body and the functions read
+        /// it through a borrow of the cell, so the handles it holds are the cell's own.
+        pub fn local<V: Send + Sync + 'static>(&self, value: V, trace: fn(&V, &mut Tracer)) -> FrameLocal<V> {
+            let cell = Arc::new(LocalCell { value, trace });
+            let traced: Arc<dyn Traced> = cell.clone();
+            let mut locals = self.0.locals.lock().unwrap_or_else(PoisonError::into_inner);
+            // Cells of locals that went out of scope (a loop declares one per iteration).
+            locals.retain(|local| local.strong_count() > 0);
+            locals.push(Arc::downgrade(&traced));
+            drop(locals);
+            FrameLocal(cell)
         }
 
         /// Moves the locals a suspending body keeps across an `await` or a `yield` out of its

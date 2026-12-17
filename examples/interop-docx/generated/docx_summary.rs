@@ -449,6 +449,63 @@ pub mod __tsr_js {
             id: u64,
             result: Result<Value, Thrown>,
         },
+        /// Read, write or list the properties of held value `id`, a value the package threw
+        /// that stays in JavaScript (see `JsReason`).
+        Foreign {
+            id: u64,
+            op: ForeignOp,
+            reply: mpsc::Sender<Reply>,
+        },
+    }
+
+    /// What `Msg::Foreign` does: a property's value and an assigned value travel as the data of
+    /// an error (a primitive, plain data, or a further held value).
+    enum ForeignOp {
+        Get(Vec<u16>),
+        Set(Vec<u16>, Thrown),
+        Has(Vec<u16>, bool),
+        Delete(Vec<u16>),
+        Keys,
+        Entries,
+    }
+
+    /// A caught value's property read, write or own enumerable entries, run in JavaScript when
+    /// the package threw it and it is not plain data (getters and setters run there, as in
+    /// Node.js); `None` for every other caught value.
+    fn foreign(reason: &Thrown, op: ForeignOp) -> Option<Result<Data, Thrown>> {
+        let JsReason(object) = reason.instance_object::<JsReason>()?;
+        let id = object.id();
+        Some(exchange(|reply| Msg::Foreign { id, op, reply }, &mut []).map(|value| match value {
+            Value::Reason(thrown) => data::reason_value(&thrown),
+            _ => Data::Undefined,
+        }))
+    }
+
+    fn foreign_get(reason: &Thrown, key: &[u16]) -> Option<Result<Data, Thrown>> {
+        foreign(reason, ForeignOp::Get(key.to_vec()))
+    }
+
+    fn foreign_set(reason: &Thrown, key: &[u16], item: &Data) -> Option<Result<(), Thrown>> {
+        foreign(reason, ForeignOp::Set(key.to_vec(), data::into_reason(item.clone()))).map(|result| result.map(|_| ()))
+    }
+
+    fn foreign_has(reason: &Thrown, key: &[u16], own: bool) -> Option<Result<bool, Thrown>> {
+        foreign(reason, ForeignOp::Has(key.to_vec(), own)).map(|result| result.map(|found| matches!(found, Data::Bool(true))))
+    }
+
+    fn foreign_delete(reason: &Thrown, key: &[u16]) -> Option<Result<bool, Thrown>> {
+        foreign(reason, ForeignOp::Delete(key.to_vec())).map(|result| result.map(|done| matches!(done, Data::Bool(true))))
+    }
+
+    fn foreign_keys(reason: &Thrown) -> Option<Result<Vec<Vec<u16>>, Thrown>> {
+        foreign(reason, ForeignOp::Keys).map(|result| Ok(result?.entries()?.into_iter().map(|(_, key)| key.as_text()).collect()))
+    }
+
+    fn foreign_entries(reason: &Thrown) -> Option<Result<Vec<(Vec<u16>, Data)>, Thrown>> {
+        foreign(reason, ForeignOp::Entries).map(|result| {
+            let flat: Vec<Data> = result?.entries()?.into_iter().map(|(_, item)| item).collect();
+            Ok(flat.chunks_exact(2).map(|pair| (pair[0].as_text(), pair[1].clone())).collect())
+        })
     }
 
     enum Reply {
@@ -496,6 +553,14 @@ pub mod __tsr_js {
 
     /// Starts the JavaScript thread on first use.
     pub fn start(bundle: &'static Bundle) {
+        let _ = data::FOREIGN.set(data::Foreign {
+            get: foreign_get,
+            set: foreign_set,
+            entries: foreign_entries,
+            keys: foreign_keys,
+            has: foreign_has,
+            delete: foreign_delete,
+        });
         ENGINE.get_or_init(|| {
             let (sender, receiver) = mpsc::channel();
             ::std::thread::Builder::new()
@@ -886,6 +951,11 @@ pub mod __tsr_js {
     },
     programReasonKey: value => programKeys.get(value),
     hasOwn: (object, key) => Object.prototype.hasOwnProperty.call(object, key),
+    readKey: (object, key) => object[key],
+    writeKey(object, key, value) { 'use strict'; object[key] = value; },
+    hasKey: (object, key, own) => own ? Object.hasOwn(object, key) : key in object,
+    deleteKey(object, key) { 'use strict'; return delete object[key]; },
+    ownKeys: object => Object.keys(object),
     // Read descriptors, never getters. Each object gets one row even if it
     // occurs in several properties or points back to an ancestor.
     reasonGraph(roots, maxLength) {
@@ -13375,6 +13445,7 @@ module.exports = {
                     self.method::<()>("lifecycle", (event,)).map_err(|e| self.thrown(e))?;
                     if event == "beforeExit" { self.drain() } else { Ok(Value::Undefined) }
                 }),
+                Msg::Foreign { id, op, reply } => self.respond(&reply, || self.foreign(id, op)),
                 Msg::Task { id, reply } => self.respond(&reply, || {
                     self.method::<()>("runTask", (id as f64,))
                         .map(|()| Value::Undefined)
@@ -13389,6 +13460,49 @@ module.exports = {
                         Err(thrown) => (false, self.error_value(thrown)),
                     };
                     let _ = self.method::<()>("resolveRust", (id as f64, ok, value));
+                }
+            }
+        }
+
+        /// `Msg::Foreign` on the JavaScript thread.
+        fn foreign(&self, id: u64, op: ForeignOp) -> Result<Value, Thrown> {
+            let object: q::Value = self.method("get", (id as f64,)).map_err(|e| self.thrown(e))?;
+            let carried = |value: Data| Value::Reason(Arc::new(data::into_reason(value)));
+            match op {
+                ForeignOp::Get(key) => {
+                    let key = self.string(key).map_err(|e| self.thrown(e))?;
+                    let value: q::Value = self.method("readKey", (object, key)).map_err(|e| self.thrown(e))?;
+                    Ok(carried(data::reason_value(&self.describe(value))))
+                }
+                ForeignOp::Set(key, item) => {
+                    let key = self.string(key).map_err(|e| self.thrown(e))?;
+                    let item = self.write_data(Some(&data::reason_value(&item))).map_err(|e| self.thrown(e))?;
+                    self.method::<()>("writeKey", (object, key, item)).map_err(|e| self.thrown(e))?;
+                    Ok(Value::Undefined)
+                }
+                ForeignOp::Has(key, own) => {
+                    let key = self.string(key).map_err(|e| self.thrown(e))?;
+                    let found: bool = self.method("hasKey", (object, key, own)).map_err(|e| self.thrown(e))?;
+                    Ok(carried(Data::Bool(found)))
+                }
+                ForeignOp::Delete(key) => {
+                    let key = self.string(key).map_err(|e| self.thrown(e))?;
+                    let done: bool = self.method("deleteKey", (object, key)).map_err(|e| self.thrown(e))?;
+                    Ok(carried(Data::Bool(done)))
+                }
+                ForeignOp::Keys => {
+                    let keys: Vec<q::Value> = self.method("ownKeys", (object,)).map_err(|e| self.thrown(e))?;
+                    let keys = keys.iter().map(|key| self.units(key).map(Data::Text)).collect::<Result<Vec<_>, _>>()?;
+                    Ok(carried(Data::array(keys)))
+                }
+                ForeignOp::Entries => {
+                    let flat: Vec<q::Value> = self.method("entries", (object,)).map_err(|e| self.thrown(e))?;
+                    let mut items = Vec::with_capacity(flat.len());
+                    for pair in flat.chunks_exact(2) {
+                        items.push(Data::Text(self.units(&pair[0])?));
+                        items.push(data::reason_value(&self.describe(pair[1].clone())));
+                    }
+                    Ok(carried(Data::array(items)))
                 }
             }
         }
@@ -38530,6 +38644,9 @@ pub mod __tsr_host_console {
         Set(Vec<Value>),
         /// An object already open on the path from the inspected value to here (its `id`).
         Circular(usize),
+        /// A class without own enumerable properties, as `getClassBase` writes it
+        /// (`[class Dog extends Animal]`).
+        Class(&'static str),
     }
 
     /// Console arguments: the values `util.format` takes.
@@ -38806,6 +38923,7 @@ pub mod __tsr_host_console {
                     out.push(110);
                 }
                 Value::Symbol(text) => out.extend_from_slice(text),
+                Value::Class(text) => push(&mut out, text),
                 Value::Text(text) => out = self.format_string(text),
                 Value::Circular(id) => {
                     let index = match self.circular.iter().position(|known| known == id) {
@@ -39330,7 +39448,7 @@ pub mod __tsr_host_console {
     /// nothing), or `Err` for a circular structure.
     fn json_write(value: &Value, out: &mut Vec<u16>) -> Result<bool, ()> {
         match value {
-            Value::Undefined | Value::Hole | Value::Symbol(_) => return Ok(false),
+            Value::Undefined | Value::Hole | Value::Symbol(_) | Value::Class(_) => return Ok(false),
             Value::Null => push(out, "null"),
             Value::Bool(value) => push(out, if *value { "true" } else { "false" }),
             Value::Number(n) if n.is_finite() => out.extend(super::__tsr_int_ops::number_text(*n)),
@@ -39397,7 +39515,8 @@ pub mod __tsr_host_console {
             Value::Bool(value) => units(if *value { "true" } else { "false" }),
             Value::Number(n) => super::__tsr_int_ops::number_text(*n),
             Value::Text(text) | Value::BigInt(text) | Value::Symbol(text) => text.clone(),
-            Value::Date(..) => return None,
+            // A class's string is its source text (the front end rejects it).
+            Value::Date(..) | Value::Class(_) => return None,
             Value::Array(items) | Value::Typed(_, _, items) => {
                 let mut out = Vec::new();
                 for (index, item) in items.iter().enumerate() {
@@ -40187,6 +40306,21 @@ pub mod __tsr_dyn {
 
     type Thrown = super::__tsr_error::Error;
 
+    /// How the interop runtime reads, writes and lists the properties of a caught value the
+    /// package threw that stays in JavaScript (an object with a custom prototype, accessors or
+    /// symbol keys, or an `Error`): `None` for other caught values. Reads run its getters.
+    pub struct Foreign {
+        pub get: fn(&Thrown, &[u16]) -> Option<Result<Value, Thrown>>,
+        pub set: fn(&Thrown, &[u16], &Value) -> Option<Result<(), Thrown>>,
+        pub entries: fn(&Thrown) -> Option<Result<Vec<(Vec<u16>, Value)>, Thrown>>,
+        pub keys: fn(&Thrown) -> Option<Result<Vec<Vec<u16>>, Thrown>>,
+        /// `key in value` (`own`: `Object.hasOwn(value, key)`).
+        pub has: fn(&Thrown, &[u16], bool) -> Option<Result<bool, Thrown>>,
+        pub delete: fn(&Thrown, &[u16]) -> Option<Result<bool, Thrown>>,
+    }
+
+    pub static FOREIGN: ::std::sync::OnceLock<Foreign> = ::std::sync::OnceLock::new();
+
     // Keep the shared handle in the exception. In particular, converting an
     // array to text at throw time would both lose changes and run too early.
     pub fn into_reason(value: Value) -> Thrown {
@@ -40643,6 +40777,9 @@ pub mod __tsr_dyn {
                     }
                 }
                 Self::Reason(reason) => {
+                    if let Some(read) = FOREIGN.get().and_then(|foreign| (foreign.get)(reason, key)) {
+                        return read;
+                    }
                     if reason.reason().is_none() {
                         if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
@@ -40678,6 +40815,11 @@ pub mod __tsr_dyn {
 
         /// `value[key] = item` (strict mode).
         pub fn set(&self, key: &[u16], item: Value) -> Result<(), Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(written) = FOREIGN.get().and_then(|foreign| (foreign.set)(reason, key, &item))
+            {
+                return written;
+            }
             match self {
                 Self::Object(object) => {
                     let mut object = write(object);
@@ -40772,6 +40914,11 @@ pub mod __tsr_dyn {
 
         /// `delete value[key]` (strict mode).
         pub fn delete(&self, key: &[u16]) -> Result<bool, Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(deleted) = FOREIGN.get().and_then(|foreign| (foreign.delete)(reason, key))
+            {
+                return deleted;
+            }
             match self {
                 Self::Object(object) => {
                     write(object).remove(key);
@@ -40805,6 +40952,11 @@ pub mod __tsr_dyn {
 
         /// `key in value`.
         pub fn has(&self, key: &[u16]) -> Result<bool, Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(found) = FOREIGN.get().and_then(|foreign| (foreign.has)(reason, key, false))
+            {
+                return found;
+            }
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
@@ -40825,6 +40977,11 @@ pub mod __tsr_dyn {
 
         /// `Object.hasOwn(value, key)`.
         pub fn has_own(&self, key: &[u16]) -> Result<bool, Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(found) = FOREIGN.get().and_then(|foreign| (foreign.has)(reason, key, true))
+            {
+                return found;
+            }
             Ok(match self {
                 Self::Undefined | Self::Null => return Err(not_object()),
                 Self::Object(object) => read(object).get(key).is_some(),
@@ -40950,6 +41107,11 @@ pub mod __tsr_dyn {
 
         /// `Object.keys(value)`.
         pub fn keys(&self) -> Result<Vec<Vec<u16>>, Thrown> {
+            if let Self::Reason(reason) = self
+                && let Some(keys) = FOREIGN.get().and_then(|foreign| (foreign.keys)(reason))
+            {
+                return keys;
+            }
             Ok(self.entries()?.into_iter().map(|(key, _)| key).collect())
         }
 
@@ -40985,7 +41147,10 @@ pub mod __tsr_dyn {
                     .map(|(index, &unit)| (number_text(index as f64), Value::Text(::std::vec![unit])))
                     .collect(),
                 Self::Undefined | Self::Null => return Err(not_object()),
-                Self::Reason(reason) => reason_properties(reason),
+                Self::Reason(reason) => match FOREIGN.get().and_then(|foreign| (foreign.entries)(reason)) {
+                    Some(entries) => entries?,
+                    None => reason_properties(reason),
+                },
                 Self::Bool(_) | Self::Number(_) | Self::Function(_) => Vec::new(),
             })
         }
@@ -41488,8 +41653,23 @@ pub mod __tsr_dyn {
                 Some(replacer) => replacer(holder.clone(), &key.text(), value)?,
                 None => value,
             };
-            // A Node.js error serializes its own enumerable properties (`code`, `errno`, ...).
+            // A Node.js error serializes its own enumerable properties (`code`, `errno`, ...), and
+            // so does a value the package threw, read in JavaScript (after its `toJSON`, which
+            // is unsupported).
+            let foreign = match (&value, FOREIGN.get()) {
+                (Value::Reason(reason), Some(foreign)) => match (foreign.get)(reason, &units("toJSON")) {
+                    Some(to_json) => {
+                        if !matches!(to_json?, Value::Undefined) {
+                            panic!("JSON.stringify of a value the package threw that has toJSON is unsupported");
+                        }
+                        (foreign.entries)(reason).transpose()?
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
             let value = match &value {
+                _ if foreign.is_some() => Value::object(foreign.unwrap_or_default()),
                 Value::Reason(reason) if !reason_properties(reason).is_empty() => {
                     Value::object(reason_properties(reason))
                 }
@@ -42720,6 +42900,22 @@ pub mod __tsr_async {
         ::core::marker::PhantomData
     }
 
+    /// How the collector traces the values `Promise.all` gathered: not at all.
+    type Values = ::core::marker::PhantomData<()>;
+
+    /// Lets the promise a combinator settles trace the values it gathered.
+    fn trace_gathered<R, F>(_: &Promise<R>, _: &Arc<Mutex<Gather<F>>>, _: Values) {}
+
+    /// What a queued reaction keeps of the settled promise it reacts to: nothing.
+    type Reacted<T> = ::core::marker::PhantomData<fn(T)>;
+
+    fn reacted<T>(_: &Promise<T>, _: &Result<T, Error>) -> Reacted<T> {
+        ::core::marker::PhantomData
+    }
+
+    /// A rejected promise's unhandled-rejection check let go of it.
+    fn released<T>(_: &Arc<Shared<T>>) {}
+
     /// Marks a suspended computation (an async function, an async generator) as polled with
     /// `waker` until `leave_waiting`.
     pub fn enter_waiting<W: ?Sized>(_: &Arc<W>, _: &Waker) {}
@@ -42730,6 +42926,8 @@ pub mod __tsr_async {
     /// A rejected promise, checked for a handler once the microtask queue is empty.
     trait Tracked: Send + Sync {
         fn unhandled(&self) -> Option<Error>;
+        /// The check let go of the promise.
+        fn released(self: Arc<Self>);
     }
 
     type Restart = Box<dyn Fn() -> Job + Send>;
@@ -43238,6 +43436,10 @@ pub mod __tsr_async {
                 _ => None,
             }
         }
+
+        fn released(self: Arc<Self>) {
+            released(&self);
+        }
     }
 
     impl<T: Clone + Send + 'static> Promise<T> {
@@ -43330,7 +43532,12 @@ pub mod __tsr_async {
             let (reactions, observers) = self.transition(&outcome);
             for reaction in reactions {
                 let outcome = outcome.clone();
-                enqueue(Box::new(move || reaction(outcome)));
+                let reacted = reacted(self, &outcome);
+                enqueue(Box::new(move || {
+                    // Kept until the reaction ran.
+                    let _reacted = reacted;
+                    reaction(outcome);
+                }));
             }
             for observer in observers {
                 observer(outcome.clone());
@@ -43513,7 +43720,11 @@ pub mod __tsr_async {
                 State::Rejected(error) => Err(error.clone()),
             };
             drop(inner);
-            enqueue(Box::new(move || reaction(ready)));
+            let reacted = reacted(self, &ready);
+            enqueue(Box::new(move || {
+                let _reacted = reacted;
+                reaction(ready);
+            }));
         }
 
         /// The settled outcome, if any.
@@ -43703,7 +43914,7 @@ pub mod __tsr_async {
     /// `Promise.all(promises)`: fulfilled with every value in order once all fulfill, or
     /// rejected with the first rejection.
     pub fn all<T: Clone + Send + 'static>(promises: Vec<Promise<T>>) -> Promise<Vec<T>> {
-        gather_array(promises.iter().map(Promise::erased).collect())
+        gather_array(promises.iter().map(Promise::erased).collect(), Values::default())
     }
 
     pub fn all_settled<T: Clone + Send + 'static, R: Clone + Send + 'static>(
@@ -43715,15 +43926,23 @@ pub mod __tsr_async {
                 .iter()
                 .map(|promise| promise.settled(map))
                 .collect(),
+            Values::default(),
         )
     }
 
-    fn gather_array<T: Clone + Send + 'static>(promises: Vec<Erased>) -> Promise<Vec<T>> {
-        all_erased(promises, |mut values| {
-            (0..values.len())
-                .map(|index| take::<T>(&mut values, index))
-                .collect()
-        })
+    fn gather_array<T: Clone + Send + 'static>(
+        promises: Vec<Erased>,
+        traced: Values,
+    ) -> Promise<Vec<T>> {
+        gather(
+            promises,
+            |mut values| {
+                (0..values.len())
+                    .map(|index| take::<T>(&mut values, index))
+                    .collect()
+            },
+            traced,
+        )
     }
 
     struct Gather<F> {
@@ -43754,6 +43973,15 @@ pub mod __tsr_async {
         promises: Vec<Erased>,
         finish: impl FnOnce(Vec<Option<AnyValue>>) -> R + Send + 'static,
     ) -> Promise<R> {
+        gather(promises, finish, Values::default())
+    }
+
+    /// `all_erased`, with how the collector traces the values gathered.
+    fn gather<R: Clone + Send + 'static>(
+        promises: Vec<Erased>,
+        finish: impl FnOnce(Vec<Option<AnyValue>>) -> R + Send + 'static,
+        traced: Values,
+    ) -> Promise<R> {
         let result = Promise::pending();
         let count = promises.len();
         let gather = Arc::new(Mutex::new(Gather {
@@ -43761,6 +43989,7 @@ pub mod __tsr_async {
             remaining: 1,
             finish: Some(finish),
         }));
+        trace_gathered(&result, &gather, traced);
         for (index, promise) in promises.into_iter().enumerate() {
             lock(&gather).remaining += 1;
             let gather = Arc::clone(&gather);
@@ -44155,6 +44384,12 @@ pub mod __tsr_async {
         }
     }
 
+    /// Where Node.js would do something compiled code does not reproduce (src/node-util.mjs
+    /// writes the call): a panic naming it, rather than a different result.
+    pub fn unsupported(message: &[u16]) {
+        panic!("{}", String::from_utf16_lossy(message));
+    }
+
     /// Node.js's `insert`: appends a timer to the list of its whole-millisecond duration,
     /// making the list if there is none.
     fn insert(id: u64, timeout: f64, start: f64, background: bool, job: Job) {
@@ -44511,6 +44746,7 @@ pub mod __tsr_async {
             if let Some(error) = promise.unhandled() {
                 unhandled_rejection(&error);
             }
+            promise.released();
         }
     }
 
