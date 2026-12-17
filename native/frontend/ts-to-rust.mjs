@@ -5295,6 +5295,8 @@ var HOST_TYPES = new Map([
   } }],
   ["PluralRules", { type: "host<pluralrules>", members: { select: "function", selectRange: "function", resolvedOptions: "function" } }],
   ["ListFormat", { type: "host<listformat>", members: { format: "function", formatToParts: "function", resolvedOptions: "function" } }],
+  ["DisplayNames", { type: "host<displaynames>", members: { of: "function", resolvedOptions: "function" } }],
+  ["RelativeTimeFormat", { type: "host<relativetimeformat>", members: { format: "function", formatToParts: "function", resolvedOptions: "function" } }],
   ["DateTimeFormat", { type: "host<datetimeformat>", members: {
     format: "function",
     formatToParts: "function",
@@ -5530,6 +5532,29 @@ var HOST_MODULES = /* @__PURE__ */ new Set([
 var MILESTONES = ["nodeStart", "v8Start", "environment", "loopStart", "loopExit", "bootstrapComplete"];
 var ZLIB_DECOMPRESSIONS = /* @__PURE__ */ new Map([["inflateSync", 0], ["inflateRawSync", 1], ["gunzipSync", 2], ["unzipSync", 3]]);
 var ZLIB_CALLBACKS = /* @__PURE__ */ new Map([["inflate", 0], ["inflateRaw", 1], ["gunzip", 2], ["unzip", 3], ["brotliDecompress", void 0]]);
+var ZLIB_COMPRESSIONS = /* @__PURE__ */ new Map([["deflateSync", 0], ["deflateRawSync", 1], ["gzipSync", 2]]);
+var ZLIB_COMPRESSION_CALLBACKS = /* @__PURE__ */ new Map([["deflate", 0], ["deflateRaw", 1], ["gzip", 2]]);
+var ZLIB_OPTIONS = { level: [-1, 9, -1], windowBits: [8, 15, 15], memLevel: [1, 9, 8], strategy: [0, 4, 0] };
+var ZLIB_CONSTANTS = {
+  Z_NO_COMPRESSION: 0,
+  Z_BEST_SPEED: 1,
+  Z_BEST_COMPRESSION: 9,
+  Z_DEFAULT_COMPRESSION: -1,
+  Z_FILTERED: 1,
+  Z_HUFFMAN_ONLY: 2,
+  Z_RLE: 3,
+  Z_FIXED: 4,
+  Z_DEFAULT_STRATEGY: 0,
+  Z_MIN_WINDOWBITS: 8,
+  Z_MAX_WINDOWBITS: 15,
+  Z_DEFAULT_WINDOWBITS: 15,
+  Z_MIN_MEMLEVEL: 1,
+  Z_MAX_MEMLEVEL: 9,
+  Z_DEFAULT_MEMLEVEL: 8,
+  Z_MIN_LEVEL: -1,
+  Z_MAX_LEVEL: 9,
+  Z_DEFAULT_LEVEL: -1
+};
 var NODE_DIGESTS = [
   ["md5", "rsa-md5", "md5withrsaencryption", "ssl3-md5"],
   ["sha1", "sha-1", "rsa-sha1", "sha1withrsaencryption", "ssl3-sha1", "rsa-sha1-2"],
@@ -6686,7 +6711,12 @@ function createHost(ctx) {
     ["__tsrInflaterWrite", ["zlib.inflaterWrite", ["f64", "bytes"], "f64"]],
     ["__tsrInflaterFinish", ["zlib.inflaterFinish", ["f64"], "f64"]],
     ["__tsrInflaterChunk", ["zlib.inflaterChunk", ["f64"], "typed<u8>"]],
-    ["__tsrInflaterClose", ["zlib.inflaterClose", ["f64"], "void"]]
+    ["__tsrInflaterClose", ["zlib.inflaterClose", ["f64"], "void"]],
+    ["__tsrDeflaterOpen", ["zlib.deflaterOpen", ["f64"], "f64"]],
+    ["__tsrDeflaterWrite", ["zlib.deflaterWrite", ["f64", "bytes"], "f64"]],
+    ["__tsrDeflaterFinish", ["zlib.deflaterFinish", ["f64"], "f64"]],
+    ["__tsrDeflaterChunk", ["zlib.deflaterChunk", ["f64"], "typed<u8>"]],
+    ["__tsrDeflaterClose", ["zlib.deflaterClose", ["f64"], "void"]]
   ]);
   function inflaterCall(node, locals) {
     if (!typescript_default.isIdentifier(node.expression) || !INFLATER_OPS.has(node.expression.text)) return void 0;
@@ -6726,10 +6756,70 @@ function createHost(ctx) {
       const value = args[1] ? lower(args[1], locals, "f64", "the starting value") : bits(0);
       return host("zlib.crc32", [data(args[0]), value], "f64");
     }
-    if (/^(deflate|deflateRaw|gzip|brotliCompress|zstdCompress)(Sync)?$|^create(Deflate|DeflateRaw|Gzip|BrotliCompress)$/u.test(name)) {
-      fail3(node, `${name} of node:zlib is not supported: Node.js's compressed bytes come from its own zlib build and cannot be reproduced`);
+    if (ZLIB_COMPRESSIONS.has(name)) {
+      if (args.length !== 1 && args.length !== 2) fail3(node, `${name} takes the data and optional options`);
+      const mode = ZLIB_COMPRESSIONS.get(name);
+      return host("zlib.compress", [bits(zlibOptions(args[1], mode, name)), data(args[0])], "host<buffer>");
+    }
+    if (ZLIB_COMPRESSION_CALLBACKS.has(name)) {
+      if (args.length !== 2 && args.length !== 3) fail3(node, `${name} takes the data, optional options and a callback`);
+      const mode = ZLIB_COMPRESSION_CALLBACKS.get(name);
+      const options = bits(zlibOptions(args.length === 3 ? args[1] : void 0, mode, name));
+      const input = data(args[0]);
+      const callback = zlibCallback(args.at(-1), locals, name);
+      return host("zlib.compressCallback" + (callback.optional ? "Optional" : ""), [options, input, callback.ir], "void");
+    }
+    if (/^(brotliCompress|zstdCompress)(Sync)?$|^create(BrotliCompress|ZstdCompress)$/u.test(name)) {
+      fail3(node, `${name} of node:zlib is not supported: Node.js compresses with its bundled C library, and no Rust port produces its bytes (the brotli crate 8.0.4 matched Node.js's Brotli 1.2.0 on 110 of 200 inputs)`);
+    }
+    if (/^create(Deflate|DeflateRaw|Gzip)$/u.test(name)) {
+      fail3(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${name.slice(6, 7).toLowerCase() + name.slice(7)}Sync, its callback form or CompressionStream`);
     }
     fail3(node, `${name} of node:zlib is not supported by the host layer`);
+  }
+  function zlibOptions(arg, mode, name) {
+    const values = Object.fromEntries(Object.entries(ZLIB_OPTIONS).map(([key, [, , fallback]]) => [key, fallback]));
+    if (arg) {
+      const bare = strip5(arg);
+      if (!typescript_default.isObjectLiteralExpression(bare)) {
+        fail3(arg, `the options of ${name} must be an object literal of level, windowBits, memLevel and strategy`);
+      }
+      for (const prop of bare.properties) {
+        const key = prop.name && (typescript_default.isIdentifier(prop.name) || typescript_default.isStringLiteral(prop.name)) ? prop.name.text : void 0;
+        if (!typescript_default.isPropertyAssignment(prop) || !key || !Object.hasOwn(ZLIB_OPTIONS, key)) {
+          fail3(prop, `${name} supports the options level, windowBits, memLevel and strategy`);
+        }
+        const value = zlibOptionValue(prop.initializer);
+        if (value === void 0) {
+          fail3(prop.initializer, `the ${key} option of ${name} must be a number literal or a node:zlib constant`);
+        }
+        const [min, max] = ZLIB_OPTIONS[key];
+        const low = key === "windowBits" && mode === 2 ? 9 : min;
+        if (!Number.isInteger(value) || value < low || value > max) {
+          fail3(prop.initializer, `the ${key} option of ${name} must be an integer from ${low} to ${max} (Node.js throws a RangeError)`);
+        }
+        values[key] = value;
+      }
+    }
+    const level = values.level === -1 ? 6 : values.level;
+    const windowBits = mode === 1 && values.windowBits === 8 ? 9 : values.windowBits;
+    return mode | level << 2 | windowBits << 6 | values.memLevel << 10 | values.strategy << 14;
+  }
+  function zlibOptionValue(expr) {
+    const bare = strip5(expr);
+    if (typescript_default.isNumericLiteral(bare)) return Number(bare.text);
+    if (typescript_default.isPrefixUnaryExpression(bare) && bare.operator === typescript_default.SyntaxKind.MinusToken && typescript_default.isNumericLiteral(bare.operand)) {
+      return -Number(bare.operand.text);
+    }
+    if (typescript_default.isPropertyAccessExpression(bare) && Object.hasOwn(ZLIB_CONSTANTS, bare.name.text)) {
+      const owner = bare.expression;
+      const isConstants = typescript_default.isPropertyAccessExpression(owner) ? owner.name.text === "constants" : typescript_default.isIdentifier(owner) && owner.text === "constants";
+      const declaration = checker.getSymbolAtLocation(bare)?.declarations?.[0];
+      if (isConstants && declaration && /[\\/]@types[\\/]node[\\/]|[\\/]host-node\.d\.ts$/u.test(declaration.getSourceFile().fileName)) {
+        return ZLIB_CONSTANTS[bare.name.text];
+      }
+    }
+    return void 0;
   }
   function performanceExpression(node, locals) {
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && !(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) {
@@ -8182,6 +8272,8 @@ function createHost(ctx) {
       if (inflater) return inflater;
       const formatted = utilFormatCall(node, locals);
       if (formatted) return formatted;
+      const deprecation = deprecationCall(node, locals);
+      if (deprecation) return deprecation;
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
     }
@@ -8959,6 +9051,18 @@ function createHost(ctx) {
     if (inspect && node.arguments.some(typescript_default.isSpreadElement)) fail3(node, "util.inspect takes a single primitive value");
     const args = consoleArguments([...node.arguments], locals, inspect ? "util.inspect" : "util.format", inspect ? { formatFree: true } : void 0);
     return host(inspect ? "console.inspect" : "console.format", args, "text");
+  }
+  function deprecationCall(node, locals) {
+    if (!typescript_default.isIdentifier(node.expression) || node.expression.text !== "__tsrDeprecationWarning") return void 0;
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!declaration || !typescript_default.isFunctionDeclaration(declaration) || declaration.body || !declaration.modifiers?.some((modifier) => modifier.kind === typescript_default.SyntaxKind.DeclareKeyword)) return void 0;
+    const [id, hasCode, message, code] = node.arguments;
+    return host("util.deprecationWarning", [
+      bits(Number(id.text)),
+      bits(hasCode.kind === typescript_default.SyntaxKind.TrueKeyword ? 1 : 0),
+      lower(message, locals, "text", "the deprecation message"),
+      lower(code, locals, "text", "the deprecation code")
+    ], "void");
   }
   function domException(node, locals) {
     node = strip5(node);
@@ -26964,7 +27068,7 @@ function weakSetClass(name, element, fill) {
 // src/streams.mjs
 import { dirname as dirname11, relative as relative7 } from "node:path";
 var K13 = typescript_default.SyntaxKind;
-var RUNTIME = "// The WHATWG streams runtime the compiler adds to a program that constructs streams (see\n// src/streams.mjs and docs/language/host-apis.md#streams). It is compiled with the program, so it\n// is ordinary TypeScript the compiler supports; each function follows its counterpart in\n// Node.js's lib/internal/webstreams (readablestream.js, writablestream.js, transformstream.js),\n// with the same promises, reactions and microtasks in the same order, so the program sees\n// Node.js's job ordering. The program's underlying sources, sinks and transformers reach it in\n// a canonical shape (`startSync`/`startAsync`, ...) the rewrite makes from the object literal\n// written in the constructor call: a synchronous callback and one returning a promise settle\n// after different numbers of jobs.\n//\n// The names below are the ones the rewrite substitutes for the standard library's.\n\nclass __TsrDeferred<T> {\n  promise: Promise<T> = new Promise<T>(() => {});\n  resolve: (value: T) => void = () => {};\n  reject: (reason: unknown) => void = () => {};\n  pending = true;\n  constructor() {\n    const self: __TsrDeferred<T> = this;\n    this.promise = new Promise<T>((resolve, reject) => {\n      self.resolve = (value: T) => { self.pending = false; resolve(value); };\n      self.reject = (reason: unknown) => { self.pending = false; reject(reason); };\n    });\n  }\n}\n\nclass __TsrVoidDeferred {\n  promise: Promise<void> = Promise.resolve();\n  resolve: () => void = () => {};\n  // Resolving with a promise: the deferred follows it (two jobs after it settles).\n  resolveWith: (value: Promise<void>) => void = () => {};\n  reject: (reason: unknown) => void = () => {};\n  // Node.js tests a promise's state (`isPromisePending`) or whether it has resolving functions.\n  pending = true;\n  constructor(settled = false, reason: unknown = undefined, rejected = false) {\n    if (settled) {\n      this.pending = false;\n      this.promise = rejected ? Promise.reject(reason) : Promise.resolve();\n    } else {\n      const self: __TsrVoidDeferred = this;\n      this.promise = new Promise<void>((resolve, reject) => {\n        self.resolve = () => { self.pending = false; resolve(); };\n        self.resolveWith = (value: Promise<void>) => { self.pending = false; resolve(value); };\n        self.reject = (reason: unknown) => { self.pending = false; reject(reason); };\n      });\n    }\n  }\n}\n\n// An async function returning the promise `call` returns (createPromiseCallback): the result\n// follows it, two jobs after it settles; a throw rejects.\nfunction __tsrPromiseCall(call: () => Promise<void>): Promise<void> {\n  return new Promise<void>(resolve => resolve(call()));\n}\n\n// An async function calling the synchronous `call`.\nfunction __tsrVoidCall(call: () => void): Promise<void> {\n  return new Promise<void>(resolve => {\n    call();\n    resolve();\n  });\n}\n\n// setPromiseHandled: a reaction that marks the promise handled (Node.js adds one).\nfunction __tsrHandled(promise: Promise<void>): void {\n  promise.then(() => {}, () => {});\n}\n\n// Node.js's internal errors: the compiler gives an error built in a function named\n// `__tsrError_<code>` that code (`TypeError [ERR_INVALID_STATE]: ...` as a string).\nfunction __tsrError_ERR_INVALID_STATE(message: string): TypeError {\n  return new TypeError('Invalid state: ' + message);\n}\n\nfunction __tsrError_ERR_INVALID_ARG_VALUE(name: string, value: number): RangeError {\n  // (`util.inspect` of a number, as Node.js shows it.)\n  const shown = value === 0 && 1 / value < 0 ? '-0' : String(value);\n  return new RangeError(`The ${name} is invalid. Received ${shown}`);\n}\n\nfunction __tsrStateError(message: string): TypeError {\n  return __tsrError_ERR_INVALID_STATE(message);\n}\n\nfunction __tsrHighWaterMark(value: number | undefined, fallback: number): number {\n  if (value === undefined) return fallback;\n  const number = +value;\n  if (Number.isNaN(number) || number < 0) {\n    throw __tsrError_ERR_INVALID_ARG_VALUE(\"property 'strategy.highWaterMark'\", number);\n  }\n  return number;\n}\n\ninterface __TsrQueuingStrategy<T> {\n  highWaterMark?: number;\n  size?: (chunk: T) => number;\n}\n\nclass __TsrQueueEntry<T> {\n  value: T;\n  size: number;\n  close: boolean;\n  constructor(value: T, size: number, close: boolean) {\n    this.value = value;\n    this.size = size;\n    this.close = close;\n  }\n}\n\nfunction __tsrChunkSize(size: number): number {\n  const number = +size;\n  if (Number.isNaN(number) || number < 0 || number === Infinity) {\n    throw __tsrError_ERR_INVALID_ARG_VALUE(\"argument 'size'\", number);\n  }\n  return number;\n}\n\ntype __TsrReadResult<T> = { value: T; done: false } | { value: undefined; done: true };\n\nclass __TsrReadRequest<T> {\n  chunk: (value: T) => void;\n  close: () => void;\n  error: (reason: unknown) => void;\n  constructor(chunk: (value: T) => void, close: () => void, error: (reason: unknown) => void) {\n    this.chunk = chunk;\n    this.close = close;\n    this.error = error;\n  }\n}\n\ninterface __TsrUnderlyingSource<T> {\n  // A byte stream (`type: 'bytes'`) read by default readers: Node.js's ReadableByteStreamController\n  // then runs the default controller's steps (no pull-into descriptors exist without a BYOB reader\n  // or autoAllocateChunkSize), with a high water mark of 0 by default, the queue measured in bytes\n  // (the rewrite passes the byte length as the strategy's size) and its own state errors.\n  bytes?: boolean;\n  startSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;\n  startAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;\n  pullSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;\n  pullAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;\n  cancelSync?: (reason: unknown) => void;\n  cancelAsync?: (reason: unknown) => Promise<void>;\n}\n\ninterface __TsrPipeOptions {\n  preventClose?: boolean;\n  preventAbort?: boolean;\n  preventCancel?: boolean;\n  signal?: AbortSignal;\n}\n\ninterface __TsrReadableWritablePair<T, W> {\n  readable: __TsrReadableStream<T>;\n  writable: __TsrWritableStream<W>;\n}\n\nclass __TsrReadableStream<T> {\n  _state: 'readable' | 'closed' | 'errored' = 'readable';\n  _disturbed = false;\n  _reader: __TsrReadableStreamDefaultReader<T> | undefined = undefined;\n  _storedError: unknown = undefined;\n  _controllerSlot: __TsrReadableStreamDefaultController<T> | undefined = undefined;\n\n  constructor(source: __TsrUnderlyingSource<T> = {}, strategy: __TsrQueuingStrategy<T> = {}) {\n    const size = strategy.size;\n    const bytes = source.bytes === true;\n    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, bytes ? 0 : 1);\n    const controller = this._controller;\n    controller._bytes = bytes;\n    controller._highWaterMark = highWaterMark;\n    controller._sizeAlgorithm = size;\n    const pullSync = source.pullSync;\n    const pullAsync = source.pullAsync;\n    const cancelSync = source.cancelSync;\n    const cancelAsync = source.cancelAsync;\n    // createPromiseCallback: an async function calling the callback.\n    if (pullAsync !== undefined) controller._pullAlgorithm = (): Promise<void> => __tsrPromiseCall(() => pullAsync(controller));\n    else if (pullSync !== undefined) controller._pullAlgorithm = (): Promise<void> => __tsrVoidCall(() => pullSync(controller));\n    if (cancelAsync !== undefined) controller._cancelAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => cancelAsync(reason));\n    else if (cancelSync !== undefined) controller._cancelAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => cancelSync(reason));\n    const startAsync = source.startAsync;\n    const startSync = source.startSync;\n    let started: Promise<void>;\n    if (startAsync !== undefined) {\n      const result = startAsync(controller);\n      started = new Promise<void>(resolve => resolve(result));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      started = new Promise<void>(resolve => resolve());\n    }\n    controller._start(started);\n  }\n\n  get _controller(): __TsrReadableStreamDefaultController<T> {\n    let controller = this._controllerSlot;\n    if (controller === undefined) {\n      controller = new __TsrReadableStreamDefaultController<T>(this);\n      this._controllerSlot = controller;\n    }\n    return controller;\n  }\n\n  get locked(): boolean {\n    return this._reader !== undefined;\n  }\n\n  cancel(reason: unknown = undefined): Promise<void> {\n    if (this._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));\n    return __tsrReadableStreamCancel(this, reason);\n  }\n\n  getReader(): __TsrReadableStreamDefaultReader<T> {\n    return new __TsrReadableStreamDefaultReader<T>(this);\n  }\n\n  _pipeThroughStream<O>(transform: __TsrTransformStream<T, O>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {\n    return this.pipeThrough<O>({ readable: transform.readable, writable: transform.writable }, options);\n  }\n\n  pipeThrough<O>(transform: __TsrReadableWritablePair<O, T>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {\n    const readable = transform.readable;\n    const writable = transform.writable;\n    const preventAbort = options.preventAbort;\n    const preventCancel = options.preventCancel;\n    const preventClose = options.preventClose;\n    const signal = options.signal;\n    if (this._reader !== undefined) throw __tsrStateError('The ReadableStream is locked');\n    if (writable._writer !== undefined) throw __tsrStateError('The WritableStream is locked');\n    const promise = __tsrReadableStreamPipeTo<T>(this, writable, preventClose === true, preventAbort === true,\n      preventCancel === true, signal);\n    __tsrHandled(promise);\n    return readable;\n  }\n\n  pipeTo(destination: __TsrWritableStream<T>, options: __TsrPipeOptions = {}): Promise<void> {\n    const preventAbort = options.preventAbort;\n    const preventCancel = options.preventCancel;\n    const preventClose = options.preventClose;\n    const signal = options.signal;\n    if (this._reader !== undefined) return Promise.reject(__tsrStateError('The ReadableStream is locked'));\n    if (destination._writer !== undefined) return Promise.reject(__tsrStateError('The WritableStream is locked'));\n    return __tsrReadableStreamPipeTo<T>(this, destination, preventClose === true, preventAbort === true,\n      preventCancel === true, signal);\n  }\n\n  tee(): [__TsrReadableStream<T>, __TsrReadableStream<T>] {\n    return __tsrReadableStreamTee<T>(this);\n  }\n\n  values(options: { preventCancel?: boolean } = {}): __TsrReadableStreamAsyncIterator<T> {\n    const preventCancel = options.preventCancel === true;\n    return new __TsrReadableStreamAsyncIterator<T>(new __TsrReadableStreamDefaultReader<T>(this), preventCancel);\n  }\n\n  [Symbol.asyncIterator](): __TsrReadableStreamAsyncIterator<T> {\n    return this.values();\n  }\n}\n\n// createReadableStream: a stream of algorithms rather than a source (tee, transform).\nfunction __tsrCreateReadableStream<T>(start: () => Promise<void> | undefined, pull: () => Promise<void>,\n    cancel: (reason: unknown) => Promise<void>, highWaterMark: number,\n    size: ((chunk: T) => number) | undefined): __TsrReadableStream<T> {\n  const stream = new __TsrReadableStream<T>({ startSync: (controller: __TsrReadableStreamDefaultController<T>) => {\n    controller._pullAlgorithm = pull;\n    controller._cancelAlgorithm = cancel;\n    controller._startResult = start();\n  } }, size === undefined ? { highWaterMark } : { highWaterMark, size });\n  return stream;\n}\n\n// ReadableStream.from(asyncGenerator) (readableStreamFromIterable): a stream pulling the\n// generator. Cancelling returns it with undefined rather than the reason, which a generator\n// cannot observe (but for a reason that is a promise, which Node.js's generator awaits).\nfunction __tsrReadableStreamFrom<T>(iterator: AsyncGenerator<T, unknown, undefined>): __TsrReadableStream<T> {\n  const streams: __TsrReadableStream<T>[] = [];\n  const stream = __tsrCreateReadableStream<T>(() => undefined,\n    (): Promise<void> => __tsrPromiseCall(() => iterator.next().then((result: IteratorResult<T, unknown>) => {\n      const controller = streams[0]!._controller;\n      if (result.done) __tsrReadableStreamDefaultControllerClose<T>(controller);\n      else __tsrReadableStreamDefaultControllerEnqueue<T>(controller, result.value);\n    })),\n    (reason: unknown): Promise<void> => __tsrPromiseCall(() => iterator.return(undefined).then(() => {})), 0, undefined);\n  streams.push(stream);\n  return stream;\n}\n\nclass __TsrReadableStreamDefaultReader<T> {\n  _stream: __TsrReadableStream<T> | undefined = undefined;\n  _readRequests: __TsrReadRequest<T>[] = [];\n  _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n\n  constructor(stream: __TsrReadableStream<T>) {\n    if (stream._reader !== undefined) throw __tsrStateError('ReadableStream is locked');\n    this._stream = stream;\n    stream._reader = this;\n    if (stream._state === 'readable') this._close = new __TsrVoidDeferred();\n    else if (stream._state === 'closed') this._close = new __TsrVoidDeferred(true);\n    else {\n      this._close = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._close.promise);\n    }\n  }\n\n  read(): Promise<__TsrReadResult<T>> {\n    if (this._stream === undefined) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));\n    const deferred = new __TsrDeferred<__TsrReadResult<T>>();\n    __tsrReadableStreamDefaultReaderRead<T>(this, new __TsrReadRequest<T>(\n      (value: T) => deferred.resolve({ value: value, done: false }),\n      () => deferred.resolve({ value: undefined, done: true }),\n      (reason: unknown) => deferred.reject(reason)));\n    return deferred.promise;\n  }\n\n  releaseLock(): void {\n    if (this._stream === undefined) return;\n    __tsrReadableStreamDefaultReaderRelease<T>(this);\n  }\n\n  get closed(): Promise<void> {\n    return this._close.promise;\n  }\n\n  cancel(reason: unknown = undefined): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));\n    return __tsrReadableStreamCancel<T>(stream, reason);\n  }\n}\n\nclass __TsrReadableStreamAsyncIterator<T> {\n  _reader: __TsrReadableStreamDefaultReader<T>;\n  _preventCancel: boolean;\n  _done = false;\n  _current: Promise<IteratorResult<T, undefined>> | undefined = undefined;\n  _started = false;\n\n  constructor(reader: __TsrReadableStreamDefaultReader<T>, preventCancel: boolean) {\n    this._reader = reader;\n    this._preventCancel = preventCancel;\n  }\n\n  _nextSteps(): Promise<IteratorResult<T, undefined>> {\n    if (this._done) return Promise.resolve<IteratorResult<T, undefined>>({ done: true, value: undefined });\n    if (this._reader._stream === undefined) {\n      return Promise.reject(__tsrStateError('The reader is not bound to a ReadableStream'));\n    }\n    const deferred = new __TsrDeferred<IteratorResult<T, undefined>>();\n    const self: __TsrReadableStreamAsyncIterator<T> = this;\n    __tsrReadableStreamDefaultReaderRead<T>(this._reader, new __TsrReadRequest<T>(\n      (value: T) => {\n        self._current = undefined;\n        deferred.resolve({ value: value, done: false });\n      },\n      () => {\n        self._current = undefined;\n        self._done = true;\n        __tsrReadableStreamReaderGenericRelease<T>(self._reader);\n        deferred.resolve({ done: true, value: undefined });\n      },\n      (reason: unknown) => {\n        self._current = undefined;\n        self._done = true;\n        __tsrReadableStreamReaderGenericRelease<T>(self._reader);\n        deferred.reject(reason);\n      }));\n    return deferred.promise;\n  }\n\n  async _returnSteps(): Promise<IteratorResult<T, undefined>> {\n    if (this._done) return { done: true, value: undefined };\n    this._done = true;\n    const reader = this._reader;\n    if (reader._stream === undefined) throw __tsrStateError('The reader is not bound to a ReadableStream');\n    if (!this._preventCancel) {\n      const result = __tsrReadableStreamCancel<T>(reader._stream, undefined);\n      __tsrReadableStreamReaderGenericRelease<T>(reader);\n      await result;\n      return { done: true, value: undefined };\n    }\n    __tsrReadableStreamReaderGenericRelease<T>(reader);\n    return { done: true, value: undefined };\n  }\n\n  next(): Promise<IteratorResult<T, undefined>> {\n    // Node.js delays the first read by a job.\n    if (!this._started) {\n      this._current = Promise.resolve<IteratorResult<T, undefined>>({ done: true, value: undefined });\n      this._started = true;\n    }\n    const current = this._current;\n    const next = current !== undefined\n      ? current.then(() => this._nextSteps(), () => this._nextSteps())\n      : this._nextSteps();\n    this._current = next;\n    return next;\n  }\n\n  return(): Promise<IteratorResult<T, undefined>> {\n    this._started = true;\n    const current = this._current;\n    const next = current !== undefined\n      ? current.then(() => this._returnSteps(), () => this._returnSteps())\n      : this._returnSteps();\n    this._current = next;\n    return next;\n  }\n\n  [Symbol.asyncIterator](): __TsrReadableStreamAsyncIterator<T> {\n    return this;\n  }\n}\n\nclass __TsrReadableStreamDefaultController<T> {\n  _stream: __TsrReadableStream<T>;\n  _queue: __TsrQueueEntry<T>[] = [];\n  _queueTotalSize = 0;\n  _started = false;\n  _closeRequested = false;\n  _pullAgain = false;\n  _pulling = false;\n  _highWaterMark = 1;\n  _sizeAlgorithm: ((chunk: T) => number) | undefined = undefined;\n  _pullAlgorithm: (() => Promise<void>) | undefined = undefined;\n  _cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  // A byte stream's controller (ReadableByteStreamController).\n  _bytes = false;\n  // The start result of a stream made of algorithms (`__tsrCreateReadableStream`).\n  _startResult: Promise<void> | undefined = undefined;\n\n  constructor(stream: __TsrReadableStream<T>) {\n    this._stream = stream;\n  }\n\n  _start(started: Promise<void>): void {\n    const result = this._startResult;\n    const promise = result !== undefined ? new Promise<void>(resolve => resolve(result)) : started;\n    promise.then(() => {\n      this._started = true;\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(this);\n    }, (error: unknown) => __tsrReadableStreamDefaultControllerError<T>(this, error));\n  }\n\n  get desiredSize(): number | null {\n    return __tsrReadableStreamDefaultControllerGetDesiredSize<T>(this);\n  }\n\n  close(): void {\n    if (this._bytes) __tsrReadableByteStreamControllerCheck<T>(this);\n    if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {\n      throw __tsrStateError('Controller is already closed');\n    }\n    __tsrReadableStreamDefaultControllerClose<T>(this);\n  }\n\n  enqueue(chunk: T): void {\n    if (this._bytes) {\n      // The size is the chunk's byte length.\n      const size = this._sizeAlgorithm;\n      if (size !== undefined && size(chunk) === 0) throw __tsrStateError('chunk ArrayBuffer is zero-length or detached');\n      __tsrReadableByteStreamControllerCheck<T>(this);\n    }\n    if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {\n      throw __tsrStateError('Controller is already closed');\n    }\n    __tsrReadableStreamDefaultControllerEnqueue<T>(this, chunk);\n  }\n\n  error(error: unknown = undefined): void {\n    __tsrReadableStreamDefaultControllerError<T>(this, error);\n  }\n}\n\n// ReadableByteStreamController's close and enqueue: their state errors.\nfunction __tsrReadableByteStreamControllerCheck<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (controller._closeRequested) throw __tsrStateError('Controller is already closed');\n  if (controller._stream._state !== 'readable') throw __tsrStateError('ReadableStream is already closed');\n}\n\n// The type the rewrite gives ReadableByteStreamController.\ntype __TsrReadableByteStreamController = __TsrReadableStreamDefaultController<Uint8Array>;\n\nfunction __tsrReadableStreamCancel<T>(stream: __TsrReadableStream<T>, reason: unknown): Promise<void> {\n  stream._disturbed = true;\n  if (stream._state === 'closed') return Promise.resolve();\n  if (stream._state === 'errored') return Promise.reject(stream._storedError);\n  __tsrReadableStreamClose<T>(stream);\n  const controller = stream._controller;\n  controller._queue = [];\n  controller._queueTotalSize = 0;\n  const cancel = controller._cancelAlgorithm;\n  const result = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n  return result.then(() => {});\n}\n\nfunction __tsrReadableStreamClose<T>(stream: __TsrReadableStream<T>): void {\n  stream._state = 'closed';\n  const reader = stream._reader;\n  if (reader === undefined) return;\n  reader._close.resolve();\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.close();\n}\n\nfunction __tsrReadableStreamError<T>(stream: __TsrReadableStream<T>, error: unknown): void {\n  stream._state = 'errored';\n  stream._storedError = error;\n  const reader = stream._reader;\n  if (reader === undefined) return;\n  __tsrHandled(reader._close.promise);\n  reader._close.reject(error);\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.error(error);\n}\n\nfunction __tsrReadableStreamDefaultReaderRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {\n  __tsrReadableStreamReaderGenericRelease<T>(reader);\n  const error = __tsrStateError('Releasing reader');\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.error(error);\n}\n\nfunction __tsrReadableStreamReaderGenericRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {\n  const stream = reader._stream;\n  if (stream === undefined) return;\n  const released = __tsrStateError('Reader released');\n  if (stream._state === 'readable') reader._close.reject(released);\n  else reader._close = new __TsrVoidDeferred(true, released, true);\n  __tsrHandled(reader._close.promise);\n  stream._reader = undefined;\n  reader._stream = undefined;\n}\n\nfunction __tsrReadableStreamDefaultReaderRead<T>(reader: __TsrReadableStreamDefaultReader<T>,\n    request: __TsrReadRequest<T>): void {\n  const stream = reader._stream;\n  if (stream === undefined) return;\n  stream._disturbed = true;\n  if (stream._state === 'closed') request.close();\n  else if (stream._state === 'errored') request.error(stream._storedError);\n  else __tsrReadableStreamDefaultControllerPullSteps<T>(stream._controller, request);\n}\n\nfunction __tsrReadableStreamDefaultControllerClose<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;\n  // (A byte stream's controller closes an empty queue without marking the close requested.)\n  if (!controller._bytes || controller._queue.length) controller._closeRequested = true;\n  if (!controller._queue.length) {\n    __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n    __tsrReadableStreamClose<T>(controller._stream);\n  }\n}\n\nfunction __tsrReadableStreamDefaultControllerEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>,\n    chunk: T): void {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;\n  const stream = controller._stream;\n  const reader = stream._reader;\n  if (reader !== undefined && reader._readRequests.length) {\n    const request = reader._readRequests.shift();\n    if (request !== undefined) request.chunk(chunk);\n  } else {\n    try {\n      const size = controller._sizeAlgorithm;\n      const chunkSize = __tsrChunkSize(size !== undefined ? size(chunk) : 1);\n      controller._queue.push(new __TsrQueueEntry<T>(chunk, chunkSize, false));\n      controller._queueTotalSize += chunkSize;\n    } catch (error) {\n      __tsrReadableStreamDefaultControllerError<T>(controller, error);\n      throw error;\n    }\n  }\n  __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n}\n\nfunction __tsrReadableStreamDefaultControllerHasBackpressure<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  return !__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller);\n}\n\nfunction __tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  return !controller._closeRequested && controller._stream._state === 'readable';\n}\n\nfunction __tsrReadableStreamDefaultControllerGetDesiredSize<T>(controller: __TsrReadableStreamDefaultController<T>): number | null {\n  const state = controller._stream._state;\n  if (state === 'errored') return null;\n  if (state === 'closed') return 0;\n  return controller._highWaterMark - controller._queueTotalSize;\n}\n\nfunction __tsrReadableStreamDefaultControllerShouldCallPull<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller) || !controller._started) return false;\n  const reader = controller._stream._reader;\n  if (reader !== undefined && reader._readRequests.length) return true;\n  return controller._highWaterMark - controller._queueTotalSize > 0;\n}\n\nfunction __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (!__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller)) return;\n  if (controller._pulling) {\n    controller._pullAgain = true;\n    return;\n  }\n  controller._pulling = true;\n  const pull = controller._pullAlgorithm;\n  const result = pull !== undefined ? pull() : Promise.resolve();\n  result.then(() => {\n    controller._pulling = false;\n    if (controller._pullAgain) {\n      controller._pullAgain = false;\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n    }\n  }, (error: unknown) => __tsrReadableStreamDefaultControllerError<T>(controller, error));\n}\n\nfunction __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  controller._pullAlgorithm = undefined;\n  controller._cancelAlgorithm = undefined;\n  controller._sizeAlgorithm = undefined;\n}\n\nfunction __tsrReadableStreamDefaultControllerError<T>(controller: __TsrReadableStreamDefaultController<T>,\n    error: unknown): void {\n  const stream = controller._stream;\n  if (stream._state === 'readable') {\n    controller._queue = [];\n    controller._queueTotalSize = 0;\n    __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n    __tsrReadableStreamError<T>(stream, error);\n  }\n}\n\nfunction __tsrReadableStreamDefaultControllerPullSteps<T>(controller: __TsrReadableStreamDefaultController<T>,\n    request: __TsrReadRequest<T>): void {\n  const stream = controller._stream;\n  const entry = controller._queue.shift();\n  if (entry !== undefined) {\n    controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n    if (controller._closeRequested && !controller._queue.length) {\n      __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n      __tsrReadableStreamClose<T>(stream);\n    } else {\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n    }\n    request.chunk(entry.value);\n    return;\n  }\n  const reader = stream._reader;\n  if (reader !== undefined) reader._readRequests.push(request);\n  __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n}\n\nfunction __tsrReadableStreamTee<T>(stream: __TsrReadableStream<T>): [__TsrReadableStream<T>, __TsrReadableStream<T>] {\n  const tee = new __TsrTee<T>(stream, new __TsrReadableStreamDefaultReader<T>(stream));\n  const branch1 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel1(reason), 1, undefined);\n  const branch2 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel2(reason), 1, undefined);\n  tee.branch1 = branch1;\n  tee.branch2 = branch2;\n  tee.reader._close.promise.then(undefined, (error: unknown) => tee.errored(error));\n  return [branch1, branch2];\n}\n\nclass __TsrTee<T> {\n  stream: __TsrReadableStream<T>;\n  reader: __TsrReadableStreamDefaultReader<T>;\n  reading = false;\n  canceled1 = false;\n  canceled2 = false;\n  reason1: unknown = undefined;\n  reason2: unknown = undefined;\n  branch1: __TsrReadableStream<T> | undefined = undefined;\n  branch2: __TsrReadableStream<T> | undefined = undefined;\n  cancelPromise = new __TsrVoidDeferred();\n\n  constructor(stream: __TsrReadableStream<T>, reader: __TsrReadableStreamDefaultReader<T>) {\n    this.stream = stream;\n    this.reader = reader;\n  }\n\n  pull(): Promise<void> {\n    if (this.reading) return Promise.resolve();\n    this.reading = true;\n    const tee: __TsrTee<T> = this;\n    __tsrReadableStreamDefaultReaderRead<T>(this.reader, new __TsrReadRequest<T>(\n      (value: T) => queueMicrotask(() => tee.chunk(value)),\n      // The process.nextTick is Node.js's (nodejs/node#39758), not the specification's.\n      () => process.nextTick(() => tee.close()),\n      () => {\n        tee.reading = false;\n      }));\n    return Promise.resolve();\n  }\n\n  chunk(value: T): void {\n    this.reading = false;\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (!this.canceled1 && branch1 !== undefined) __tsrReadableStreamDefaultControllerEnqueue<T>(branch1._controller, value);\n    if (!this.canceled2 && branch2 !== undefined) __tsrReadableStreamDefaultControllerEnqueue<T>(branch2._controller, value);\n  }\n\n  close(): void {\n    this.reading = false;\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (!this.canceled1 && branch1 !== undefined) __tsrReadableStreamDefaultControllerClose<T>(branch1._controller);\n    if (!this.canceled2 && branch2 !== undefined) __tsrReadableStreamDefaultControllerClose<T>(branch2._controller);\n    if (!this.canceled1 || !this.canceled2) this.cancelPromise.resolve();\n  }\n\n  errored(error: unknown): void {\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (branch1 !== undefined) __tsrReadableStreamDefaultControllerError<T>(branch1._controller, error);\n    if (branch2 !== undefined) __tsrReadableStreamDefaultControllerError<T>(branch2._controller, error);\n    if (!this.canceled1 || !this.canceled2) this.cancelPromise.resolve();\n  }\n\n  cancelBoth(): void {\n    const composite: unknown[] = [this.reason1, this.reason2];\n    this.cancelPromise.resolveWith(__tsrReadableStreamCancel<T>(this.stream, composite));\n  }\n\n  cancel1(reason: unknown): Promise<void> {\n    this.canceled1 = true;\n    this.reason1 = reason;\n    if (this.canceled2) this.cancelBoth();\n    return this.cancelPromise.promise;\n  }\n\n  cancel2(reason: unknown): Promise<void> {\n    this.canceled2 = true;\n    this.reason2 = reason;\n    if (this.canceled1) this.cancelBoth();\n    return this.cancelPromise.promise;\n  }\n}\n\n// ---- WritableStream\n\ninterface __TsrUnderlyingSink<W> {\n  startSync?: (controller: __TsrWritableStreamDefaultController<W>) => void;\n  startAsync?: (controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;\n  writeSync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => void;\n  writeAsync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;\n  closeSync?: () => void;\n  closeAsync?: () => Promise<void>;\n  abortSync?: (reason: unknown) => void;\n  abortAsync?: (reason: unknown) => Promise<void>;\n}\n\n// A queued write (its processing, with the chunk) or the close sentinel.\nclass __TsrWriteEntry {\n  size: number;\n  close: boolean;\n  process: () => void;\n  constructor(size: number, close: boolean, process: () => void) {\n    this.size = size;\n    this.close = close;\n    this.process = process;\n  }\n}\n\nclass __TsrPendingAbort {\n  abort: __TsrVoidDeferred;\n  reason: unknown;\n  wasAlreadyErroring: boolean;\n  constructor(abort: __TsrVoidDeferred, reason: unknown, wasAlreadyErroring: boolean) {\n    this.abort = abort;\n    this.reason = reason;\n    this.wasAlreadyErroring = wasAlreadyErroring;\n  }\n}\n\nclass __TsrWritableStream<W> {\n  _state: 'writable' | 'erroring' | 'errored' | 'closed' = 'writable';\n  _storedError: unknown = undefined;\n  _writer: __TsrWritableStreamDefaultWriter<W> | undefined = undefined;\n  _backpressure = false;\n  _closeRequest: __TsrVoidDeferred | undefined = undefined;\n  _inFlightWriteRequest: __TsrVoidDeferred | undefined = undefined;\n  _inFlightCloseRequest: __TsrVoidDeferred | undefined = undefined;\n  _pendingAbortRequest: __TsrPendingAbort | undefined = undefined;\n  _writeRequests: __TsrVoidDeferred[] = [];\n  _controllerSlot: __TsrWritableStreamDefaultController<W> | undefined = undefined;\n\n  constructor(sink: __TsrUnderlyingSink<W> = {}, strategy: __TsrQueuingStrategy<W> = {}) {\n    const size = strategy.size;\n    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, 1);\n    const controller = this._controller;\n    controller._highWaterMark = highWaterMark;\n    controller._sizeAlgorithm = size;\n    const writeSync = sink.writeSync;\n    const writeAsync = sink.writeAsync;\n    const closeSync = sink.closeSync;\n    const closeAsync = sink.closeAsync;\n    const abortSync = sink.abortSync;\n    const abortAsync = sink.abortAsync;\n    if (writeAsync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrPromiseCall(() => writeAsync(chunk, controller));\n    else if (writeSync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrVoidCall(() => writeSync(chunk, controller));\n    if (closeAsync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrPromiseCall(() => closeAsync());\n    else if (closeSync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrVoidCall(() => closeSync());\n    if (abortAsync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => abortAsync(reason));\n    else if (abortSync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => abortSync(reason));\n    __tsrWritableStreamUpdateBackpressure<W>(this, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n    const startAsync = sink.startAsync;\n    const startSync = sink.startSync;\n    let started: Promise<void>;\n    if (startAsync !== undefined) {\n      const result = startAsync(controller);\n      started = new Promise<void>(resolve => resolve(result));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      started = new Promise<void>(resolve => resolve());\n    }\n    controller._start(started);\n  }\n\n  get _controller(): __TsrWritableStreamDefaultController<W> {\n    let controller = this._controllerSlot;\n    if (controller === undefined) {\n      controller = new __TsrWritableStreamDefaultController<W>(this);\n      this._controllerSlot = controller;\n    }\n    return controller;\n  }\n\n  get locked(): boolean {\n    return this._writer !== undefined;\n  }\n\n  abort(reason: unknown = undefined): Promise<void> {\n    if (this._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n    return __tsrWritableStreamAbort<W>(this, reason);\n  }\n\n  close(): Promise<void> {\n    if (this._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n    if (__tsrWritableStreamCloseQueuedOrInFlight<W>(this)) {\n      return Promise.reject(__tsrStateError('Failure closing WritableStream'));\n    }\n    return __tsrWritableStreamClose<W>(this);\n  }\n\n  getWriter(): __TsrWritableStreamDefaultWriter<W> {\n    return new __TsrWritableStreamDefaultWriter<W>(this);\n  }\n}\n\n// createWritableStream: a stream of algorithms (transform streams).\nfunction __tsrCreateWritableStream<W>(start: () => Promise<void>, write: (chunk: W) => Promise<void>,\n    close: () => Promise<void>, abort: (reason: unknown) => Promise<void>, highWaterMark: number,\n    size: ((chunk: W) => number) | undefined): __TsrWritableStream<W> {\n  return new __TsrWritableStream<W>({ startSync: (controller: __TsrWritableStreamDefaultController<W>) => {\n    controller._writeAlgorithm = write;\n    controller._closeAlgorithm = close;\n    controller._abortAlgorithm = abort;\n    controller._startResult = start();\n  } }, size === undefined ? { highWaterMark } : { highWaterMark, size });\n}\n\nclass __TsrWritableStreamDefaultWriter<W> {\n  _stream: __TsrWritableStream<W> | undefined = undefined;\n  _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n  _ready: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n\n  constructor(stream: __TsrWritableStream<W>) {\n    if (stream._writer !== undefined) throw __tsrStateError('WritableStream is locked');\n    this._stream = stream;\n    stream._writer = this;\n    const state = stream._state;\n    if (state === 'writable') {\n      if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && stream._backpressure) this._ready = new __TsrVoidDeferred();\n      else this._ready = new __TsrVoidDeferred(true);\n      this._close = new __TsrVoidDeferred();\n    } else if (state === 'erroring') {\n      this._ready = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._ready.promise);\n      this._close = new __TsrVoidDeferred();\n    } else if (state === 'closed') {\n      this._ready = new __TsrVoidDeferred(true);\n      this._close = new __TsrVoidDeferred(true);\n    } else {\n      this._ready = new __TsrVoidDeferred(true, stream._storedError, true);\n      this._close = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._ready.promise);\n      __tsrHandled(this._close.promise);\n    }\n  }\n\n  get closed(): Promise<void> {\n    return this._close.promise;\n  }\n\n  get desiredSize(): number | null {\n    const stream = this._stream;\n    if (stream === undefined) throw __tsrStateError('Writer is not bound to a WritableStream');\n    if (stream._state === 'errored' || stream._state === 'erroring') return null;\n    if (stream._state === 'closed') return 0;\n    return __tsrWritableStreamDefaultControllerGetDesiredSize<W>(stream._controller);\n  }\n\n  get ready(): Promise<void> {\n    return this._ready.promise;\n  }\n\n  abort(reason: unknown = undefined): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    return __tsrWritableStreamAbort<W>(stream, reason);\n  }\n\n  close(): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream)) {\n      return Promise.reject(__tsrStateError('Failure to close WritableStream'));\n    }\n    return __tsrWritableStreamClose<W>(stream);\n  }\n\n  releaseLock(): void {\n    if (this._stream === undefined) return;\n    __tsrWritableStreamDefaultWriterRelease<W>(this);\n  }\n\n  write(chunk: W): Promise<void> {\n    if (this._stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    return __tsrWritableStreamDefaultWriterWrite<W>(this, chunk);\n  }\n}\n\nclass __TsrWritableStreamDefaultController<W> {\n  _stream: __TsrWritableStream<W>;\n  _queue: __TsrWriteEntry[] = [];\n  _queueTotalSize = 0;\n  _started = false;\n  _highWaterMark = 1;\n  _sizeAlgorithm: ((chunk: W) => number) | undefined = undefined;\n  _writeAlgorithm: ((chunk: W) => Promise<void>) | undefined = undefined;\n  _closeAlgorithm: (() => Promise<void>) | undefined = undefined;\n  _abortAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  _startResult: Promise<void> | undefined = undefined;\n  // Node.js's controller has an AbortController the stream's abort aborts; it is made when its\n  // signal is first read (aborted then with the first reason, if the stream was aborted).\n  _abortController: AbortController | undefined = undefined;\n  _aborted = false;\n  _abortReason: unknown = undefined;\n\n  constructor(stream: __TsrWritableStream<W>) {\n    this._stream = stream;\n  }\n\n  get signal(): AbortSignal {\n    let controller = this._abortController;\n    if (controller === undefined) {\n      controller = new AbortController();\n      this._abortController = controller;\n      if (this._aborted) controller.abort(this._abortReason);\n    }\n    return controller.signal;\n  }\n\n  _abort(reason: unknown): void {\n    if (!this._aborted) {\n      this._aborted = true;\n      this._abortReason = reason;\n    }\n    const controller = this._abortController;\n    if (controller !== undefined) controller.abort(reason);\n  }\n\n  _start(started: Promise<void>): void {\n    const result = this._startResult;\n    const promise = result !== undefined ? new Promise<void>(resolve => resolve(result)) : started;\n    const stream = this._stream;\n    promise.then(() => {\n      this._started = true;\n      __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(this);\n    }, (error: unknown) => {\n      this._started = true;\n      __tsrWritableStreamDealWithRejection<W>(stream, error);\n    });\n  }\n\n  error(error: unknown = undefined): void {\n    if (this._stream._state !== 'writable') return;\n    __tsrWritableStreamDefaultControllerError<W>(this, error);\n  }\n}\n\nfunction __tsrWritableStreamAbort<W>(stream: __TsrWritableStream<W>, reason: unknown): Promise<void> {\n  const state = stream._state;\n  if (state === 'closed' || state === 'errored') return Promise.resolve();\n  stream._controller._abort(reason);\n  const pending = stream._pendingAbortRequest;\n  if (pending !== undefined) return pending.abort.promise;\n  let wasAlreadyErroring = false;\n  let abortReason = reason;\n  if (state === 'erroring') {\n    wasAlreadyErroring = true;\n    abortReason = undefined;\n  }\n  const abort = new __TsrVoidDeferred();\n  stream._pendingAbortRequest = new __TsrPendingAbort(abort, abortReason, wasAlreadyErroring);\n  if (!wasAlreadyErroring) __tsrWritableStreamStartErroring<W>(stream, abortReason);\n  return abort.promise;\n}\n\nfunction __tsrWritableStreamClose<W>(stream: __TsrWritableStream<W>): Promise<void> {\n  const state = stream._state;\n  if (state === 'closed' || state === 'errored') return Promise.reject(__tsrStateError('WritableStream is closed'));\n  const request = new __TsrVoidDeferred();\n  stream._closeRequest = request;\n  const writer = stream._writer;\n  if (writer !== undefined && stream._backpressure && state === 'writable') writer._ready.resolve();\n  const controller = stream._controller;\n  controller._queue.push(new __TsrWriteEntry(0, true, () => {}));\n  __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n  return request.promise;\n}\n\nfunction __tsrWritableStreamUpdateBackpressure<W>(stream: __TsrWritableStream<W>, backpressure: boolean): void {\n  const writer = stream._writer;\n  if (writer !== undefined && stream._backpressure !== backpressure) {\n    if (backpressure) writer._ready = new __TsrVoidDeferred();\n    else writer._ready.resolve();\n  }\n  stream._backpressure = backpressure;\n}\n\nfunction __tsrWritableStreamStartErroring<W>(stream: __TsrWritableStream<W>, reason: unknown): void {\n  const controller = stream._controller;\n  stream._state = 'erroring';\n  stream._storedError = reason;\n  const writer = stream._writer;\n  if (writer !== undefined) __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer, reason);\n  if (!__tsrWritableStreamHasOperationMarkedInFlight<W>(stream) && controller._started) {\n    __tsrWritableStreamFinishErroring<W>(stream);\n  }\n}\n\nfunction __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream: __TsrWritableStream<W>): void {\n  const closeRequest = stream._closeRequest;\n  if (closeRequest !== undefined) {\n    closeRequest.reject(stream._storedError);\n    stream._closeRequest = undefined;\n  }\n  const writer = stream._writer;\n  if (writer !== undefined) {\n    __tsrHandled(writer._close.promise);\n    writer._close.reject(stream._storedError);\n  }\n}\n\nfunction __tsrWritableStreamHasOperationMarkedInFlight<W>(stream: __TsrWritableStream<W>): boolean {\n  return stream._inFlightWriteRequest !== undefined || stream._inFlightCloseRequest !== undefined;\n}\n\nfunction __tsrWritableStreamFinishInFlightWriteWithError<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  const request = stream._inFlightWriteRequest;\n  if (request !== undefined) request.reject(error);\n  stream._inFlightWriteRequest = undefined;\n  __tsrWritableStreamDealWithRejection<W>(stream, error);\n}\n\nfunction __tsrWritableStreamFinishInFlightWrite<W>(stream: __TsrWritableStream<W>): void {\n  const request = stream._inFlightWriteRequest;\n  if (request !== undefined) request.resolve();\n  stream._inFlightWriteRequest = undefined;\n}\n\nfunction __tsrWritableStreamFinishInFlightCloseWithError<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  const request = stream._inFlightCloseRequest;\n  if (request !== undefined) request.reject(error);\n  stream._inFlightCloseRequest = undefined;\n  const pending = stream._pendingAbortRequest;\n  if (pending !== undefined) {\n    pending.abort.reject(error);\n    stream._pendingAbortRequest = undefined;\n  }\n  __tsrWritableStreamDealWithRejection<W>(stream, error);\n}\n\nfunction __tsrWritableStreamFinishInFlightClose<W>(stream: __TsrWritableStream<W>): void {\n  const request = stream._inFlightCloseRequest;\n  if (request !== undefined) request.resolve();\n  stream._inFlightCloseRequest = undefined;\n  if (stream._state === 'erroring') {\n    stream._storedError = undefined;\n    const pending = stream._pendingAbortRequest;\n    if (pending !== undefined) {\n      pending.abort.resolve();\n      stream._pendingAbortRequest = undefined;\n    }\n  }\n  stream._state = 'closed';\n  const writer = stream._writer;\n  if (writer !== undefined) writer._close.resolve();\n}\n\nfunction __tsrWritableStreamFinishErroring<W>(stream: __TsrWritableStream<W>): void {\n  stream._state = 'errored';\n  const controller = stream._controller;\n  controller._queue = [];\n  controller._queueTotalSize = 0;\n  const storedError = stream._storedError;\n  const requests = stream._writeRequests.slice();\n  stream._writeRequests = [];\n  for (const request of requests) request.reject(storedError);\n  const abortRequest = stream._pendingAbortRequest;\n  if (abortRequest === undefined) {\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n    return;\n  }\n  stream._pendingAbortRequest = undefined;\n  if (abortRequest.wasAlreadyErroring) {\n    abortRequest.abort.reject(storedError);\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n    return;\n  }\n  const abort = controller._abortAlgorithm;\n  const result = abort !== undefined ? abort(abortRequest.reason) : Promise.resolve();\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  result.then(() => {\n    abortRequest.abort.resolve();\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n  }, (error: unknown) => {\n    abortRequest.abort.reject(error);\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n  });\n}\n\nfunction __tsrWritableStreamDealWithRejection<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  if (stream._state === 'writable') {\n    __tsrWritableStreamStartErroring<W>(stream, error);\n    return;\n  }\n  __tsrWritableStreamFinishErroring<W>(stream);\n}\n\nfunction __tsrWritableStreamCloseQueuedOrInFlight<W>(stream: __TsrWritableStream<W>): boolean {\n  return stream._closeRequest !== undefined || stream._inFlightCloseRequest !== undefined;\n}\n\nfunction __tsrWritableStreamDefaultWriterWrite<W>(writer: __TsrWritableStreamDefaultWriter<W>, chunk: W): Promise<void> {\n  const stream = writer._stream;\n  if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n  const controller = stream._controller;\n  const chunkSize = __tsrWritableStreamDefaultControllerGetChunkSize<W>(controller, chunk);\n  if (stream !== writer._stream) return Promise.reject(__tsrStateError('Mismatched WritableStreams'));\n  const state = stream._state;\n  if (state === 'errored') return Promise.reject(stream._storedError);\n  if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) || state === 'closed') {\n    return Promise.reject(__tsrStateError('WritableStream is closed'));\n  }\n  if (state === 'erroring') return Promise.reject(stream._storedError);\n  const request = new __TsrVoidDeferred();\n  stream._writeRequests.push(request);\n  __tsrWritableStreamDefaultControllerWrite<W>(controller, chunk, chunkSize);\n  return request.promise;\n}\n\nfunction __tsrWritableStreamDefaultWriterRelease<W>(writer: __TsrWritableStreamDefaultWriter<W>): void {\n  const stream = writer._stream;\n  if (stream === undefined) return;\n  const released = __tsrStateError('Writer has been released');\n  __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer, released);\n  __tsrWritableStreamDefaultWriterEnsureClosedPromiseRejected<W>(writer, released);\n  stream._writer = undefined;\n  writer._stream = undefined;\n}\n\nfunction __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer: __TsrWritableStreamDefaultWriter<W>,\n    error: unknown): void {\n  if (writer._ready.pending) writer._ready.reject(error);\n  else writer._ready = new __TsrVoidDeferred(true, error, true);\n  __tsrHandled(writer._ready.promise);\n}\n\nfunction __tsrWritableStreamDefaultWriterEnsureClosedPromiseRejected<W>(writer: __TsrWritableStreamDefaultWriter<W>,\n    error: unknown): void {\n  if (writer._close.pending) writer._close.reject(error);\n  else writer._close = new __TsrVoidDeferred(true, error, true);\n  __tsrHandled(writer._close.promise);\n}\n\nfunction __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<W>(writer: __TsrWritableStreamDefaultWriter<W>): Promise<void> {\n  const stream = writer._stream;\n  if (stream === undefined) return Promise.resolve();\n  const state = stream._state;\n  if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) || state === 'closed') return Promise.resolve();\n  if (state === 'errored') return Promise.reject(stream._storedError);\n  return __tsrWritableStreamClose<W>(stream);\n}\n\nfunction __tsrWritableStreamDefaultControllerWrite<W>(controller: __TsrWritableStreamDefaultController<W>, chunk: W,\n    chunkSize: number): void {\n  try {\n    const size = __tsrChunkSize(chunkSize);\n    controller._queue.push(new __TsrWriteEntry(size, false,\n      () => __tsrWritableStreamDefaultControllerProcessWrite<W>(controller, chunk)));\n    controller._queueTotalSize += size;\n  } catch (error) {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller, error);\n    return;\n  }\n  const stream = controller._stream;\n  if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && stream._state === 'writable') {\n    __tsrWritableStreamUpdateBackpressure<W>(stream, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n  }\n  __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n}\n\nfunction __tsrWritableStreamDefaultControllerProcessWrite<W>(controller: __TsrWritableStreamDefaultController<W>,\n    chunk: W): void {\n  const stream = controller._stream;\n  stream._inFlightWriteRequest = stream._writeRequests.shift();\n  const write = controller._writeAlgorithm;\n  const result = write !== undefined ? write(chunk) : Promise.resolve();\n  result.then(() => {\n    __tsrWritableStreamFinishInFlightWrite<W>(stream);\n    const state = stream._state;\n    const entry = controller._queue.shift();\n    if (entry !== undefined) controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n    if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && state === 'writable') {\n      __tsrWritableStreamUpdateBackpressure<W>(stream, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n    }\n    __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n  }, (error: unknown) => {\n    if (stream._state === 'writable') __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n    __tsrWritableStreamFinishInFlightWriteWithError<W>(stream, error);\n  });\n}\n\nfunction __tsrWritableStreamDefaultControllerProcessClose<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  const stream = controller._stream;\n  stream._inFlightCloseRequest = stream._closeRequest;\n  stream._closeRequest = undefined;\n  const entry = controller._queue.shift();\n  if (entry !== undefined) controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n  const close = controller._closeAlgorithm;\n  const sinkClosePromise = close !== undefined ? close() : Promise.resolve();\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  sinkClosePromise.then(() => __tsrWritableStreamFinishInFlightClose<W>(stream),\n    (error: unknown) => __tsrWritableStreamFinishInFlightCloseWithError<W>(stream, error));\n}\n\nfunction __tsrWritableStreamDefaultControllerGetDesiredSize<W>(controller: __TsrWritableStreamDefaultController<W>): number {\n  return controller._highWaterMark - controller._queueTotalSize;\n}\n\nfunction __tsrWritableStreamDefaultControllerGetChunkSize<W>(controller: __TsrWritableStreamDefaultController<W>,\n    chunk: W): number {\n  const size = controller._sizeAlgorithm;\n  if (size === undefined) return 1;\n  try {\n    return size(chunk);\n  } catch (error) {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller, error);\n    return 1;\n  }\n}\n\nfunction __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller: __TsrWritableStreamDefaultController<W>,\n    error: unknown): void {\n  if (controller._stream._state === 'writable') __tsrWritableStreamDefaultControllerError<W>(controller, error);\n}\n\nfunction __tsrWritableStreamDefaultControllerError<W>(controller: __TsrWritableStreamDefaultController<W>,\n    error: unknown): void {\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  __tsrWritableStreamStartErroring<W>(controller._stream, error);\n}\n\nfunction __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  controller._writeAlgorithm = undefined;\n  controller._closeAlgorithm = undefined;\n  controller._abortAlgorithm = undefined;\n  controller._sizeAlgorithm = undefined;\n}\n\nfunction __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller: __TsrWritableStreamDefaultController<W>): boolean {\n  return __tsrWritableStreamDefaultControllerGetDesiredSize<W>(controller) <= 0;\n}\n\nfunction __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  const stream = controller._stream;\n  if (!controller._started || stream._inFlightWriteRequest !== undefined) return;\n  if (stream._state === 'erroring') {\n    __tsrWritableStreamFinishErroring<W>(stream);\n    return;\n  }\n  const entry = controller._queue[0];\n  if (entry === undefined) return;\n  if (entry.close) __tsrWritableStreamDefaultControllerProcessClose<W>(controller);\n  else entry.process();\n}\n\n// ---- pipeTo\n\n// The actions a pipe shuts down with.\nconst __TSR_ABORT_DEST = 0;\nconst __TSR_CANCEL_SOURCE = 1;\nconst __TSR_CLOSE_DEST = 2;\n// The pipe's signal aborted: abort the destination and cancel the source, as not prevented.\nconst __TSR_SIGNAL_ACTIONS = 3;\n\nclass __TsrPipeState {\n  currentWrite: Promise<void> = Promise.resolve();\n  shuttingDown = false;\n}\n\nclass __TsrPipe<T> {\n  source: __TsrReadableStream<T>;\n  dest: __TsrWritableStream<T>;\n  reader: __TsrReadableStreamDefaultReader<T>;\n  writer: __TsrWritableStreamDefaultWriter<T>;\n  preventClose: boolean;\n  preventAbort: boolean;\n  preventCancel: boolean;\n  state = new __TsrPipeState();\n  promise = new __TsrVoidDeferred();\n  signal: AbortSignal | undefined = undefined;\n  abortListener: () => void = () => {};\n\n  constructor(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>, reader: __TsrReadableStreamDefaultReader<T>,\n      writer: __TsrWritableStreamDefaultWriter<T>, preventClose: boolean, preventAbort: boolean, preventCancel: boolean) {\n    this.source = source;\n    this.dest = dest;\n    this.reader = reader;\n    this.writer = writer;\n    this.preventClose = preventClose;\n    this.preventAbort = preventAbort;\n    this.preventCancel = preventCancel;\n  }\n\n  finalize(rejected: boolean, error: unknown): void {\n    __tsrWritableStreamDefaultWriterRelease<T>(this.writer);\n    __tsrReadableStreamReaderGenericRelease<T>(this.reader);\n    const signal = this.signal;\n    if (signal !== undefined) signal.removeEventListener('abort', this.abortListener);\n    if (rejected) this.promise.reject(error);\n    else this.promise.resolve();\n  }\n\n  action(kind: number, error: unknown): Promise<void> {\n    if (kind === __TSR_SIGNAL_ACTIONS) {\n      const promises: Promise<void>[] = [];\n      if (!this.preventAbort) {\n        promises.push(this.dest._state === 'writable' ? __tsrWritableStreamAbort<T>(this.dest, error) : Promise.resolve());\n      }\n      if (!this.preventCancel) {\n        promises.push(this.source._state === 'readable' ? __tsrReadableStreamCancel<T>(this.source, error) : Promise.resolve());\n      }\n      return __tsrSafePromiseAll(promises);\n    }\n    if (kind === __TSR_ABORT_DEST) return __tsrWritableStreamAbort<T>(this.dest, error);\n    if (kind === __TSR_CANCEL_SOURCE) return __tsrReadableStreamCancel<T>(this.source, error);\n    return __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<T>(this.writer);\n  }\n\n  complete(kind: number, actionError: unknown, rejected: boolean, originalError: unknown): void {\n    this.action(kind, actionError).then(() => this.finalize(rejected, originalError),\n      (error: unknown) => this.finalize(true, error));\n  }\n\n  shutdownWithAnAction(kind: number, actionError: unknown, rejected: boolean, originalError: unknown): void {\n    if (this.state.shuttingDown) return;\n    this.state.shuttingDown = true;\n    if (this.dest._state === 'writable' && !__tsrWritableStreamCloseQueuedOrInFlight<T>(this.dest)) {\n      __tsrPipeWaitForCurrentWrite(this.state).then(() => this.complete(kind, actionError, rejected, originalError),\n        (error: unknown) => this.finalize(true, error));\n      return;\n    }\n    this.complete(kind, actionError, rejected, originalError);\n  }\n\n  shutdown(rejected: boolean, error: unknown): void {\n    if (this.state.shuttingDown) return;\n    this.state.shuttingDown = true;\n    if (this.dest._state === 'writable' && !__tsrWritableStreamCloseQueuedOrInFlight<T>(this.dest)) {\n      __tsrPipeWaitForCurrentWrite(this.state).then(() => this.finalize(rejected, error),\n        (failure: unknown) => this.finalize(true, failure));\n      return;\n    }\n    this.finalize(rejected, error);\n  }\n\n  sourceErrored(error: unknown): void {\n    if (!this.preventAbort) this.shutdownWithAnAction(__TSR_ABORT_DEST, error, true, error);\n    else this.shutdown(true, error);\n  }\n\n  destErrored(error: unknown): void {\n    if (!this.preventCancel) this.shutdownWithAnAction(__TSR_CANCEL_SOURCE, error, true, error);\n    else this.shutdown(true, error);\n  }\n\n  // abortAlgorithm: the signal's reason (a DOMException or the program's value) is the error.\n  aborted(reason: unknown): void {\n    this.shutdownWithAnAction(__TSR_SIGNAL_ACTIONS, reason, true, reason);\n  }\n\n  sourceClosed(): void {\n    if (!this.preventClose) this.shutdownWithAnAction(__TSR_CLOSE_DEST, undefined, false, undefined);\n    else this.shutdown(false, undefined);\n  }\n}\n\nclass __TsrPipeCount {\n  value = 1;\n}\n\n// SafePromiseAll: each promise followed by a promise of Node.js's SafePromise, all of them by\n// SafePromise.all (as Promise.all settles), and that by the result.\nfunction __tsrSafePromiseAll(promises: Promise<void>[]): Promise<void> {\n  return new Promise<void>((resolve, reject) => {\n    const all = new __TsrVoidDeferred();\n    const remaining = new __TsrPipeCount();\n    for (const promise of promises) {\n      const wrapped = new Promise<void>((done, fail) => { promise.then(() => done(), (error: unknown) => fail(error)); });\n      remaining.value++;\n      wrapped.then(() => {\n        remaining.value--;\n        if (remaining.value === 0) all.resolve();\n      }, (error: unknown) => all.reject(error));\n    }\n    remaining.value--;\n    if (remaining.value === 0) all.resolve();\n    all.promise.then(() => resolve(), (error: unknown) => reject(error));\n  });\n}\n\nfunction __tsrReadableStreamPipeTo<T>(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>,\n    preventClose: boolean, preventAbort: boolean, preventCancel: boolean,\n    signal: AbortSignal | undefined): Promise<void> {\n  // The reader and writer throw (and the pipe rejects) only when the stream is locked.\n  if (source._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));\n  if (dest._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n  const reader = new __TsrReadableStreamDefaultReader<T>(source);\n  const writer = new __TsrWritableStreamDefaultWriter<T>(dest);\n  source._disturbed = true;\n  const pipe = new __TsrPipe<T>(source, dest, reader, writer, preventClose, preventAbort, preventCancel);\n  if (signal !== undefined) {\n    if (signal.aborted) {\n      pipe.aborted(signal.reason);\n      return pipe.promise.promise;\n    }\n    // addAbortListener: a listener run once.\n    pipe.signal = signal;\n    pipe.abortListener = () => pipe.aborted(signal.reason);\n    signal.addEventListener('abort', pipe.abortListener, { once: true });\n  }\n  __tsrHandled(__tsrPipeRun<T>(pipe.state, reader, writer));\n  // watchErrored(source), watchErrored(dest), watchClosed(source)\n  if (source._state === 'errored') pipe.sourceErrored(source._storedError);\n  else reader._close.promise.then(undefined, (error: unknown) => pipe.sourceErrored(error));\n  if (dest._state === 'errored') pipe.destErrored(dest._storedError);\n  else writer._close.promise.then(undefined, (error: unknown) => pipe.destErrored(error));\n  if (source._state === 'closed') pipe.sourceClosed();\n  else reader._close.promise.then(() => pipe.sourceClosed(), () => {});\n  if (__tsrWritableStreamCloseQueuedOrInFlight<T>(dest) || dest._state === 'closed') {\n    const error = __tsrStateError('Destination WritableStream is closed');\n    if (!preventCancel) pipe.shutdownWithAnAction(__TSR_CANCEL_SOURCE, error, true, error);\n    else pipe.shutdown(true, error);\n  }\n  return pipe.promise.promise;\n}\n\nasync function __tsrPipeWaitForCurrentWrite(state: __TsrPipeState): Promise<void> {\n  const write = state.currentWrite;\n  await write;\n  if (write !== state.currentWrite) await __tsrPipeWaitForCurrentWrite(state);\n}\n\nasync function __tsrPipeStep<T>(state: __TsrPipeState, reader: __TsrReadableStreamDefaultReader<T>,\n    writer: __TsrWritableStreamDefaultWriter<T>): Promise<boolean> {\n  if (state.shuttingDown) return true;\n  await writer._ready.promise;\n  const done = new __TsrDeferred<boolean>();\n  __tsrReadableStreamDefaultReaderRead<T>(reader, new __TsrReadRequest<T>(\n    (chunk: T) => {\n      state.currentWrite = __tsrWritableStreamDefaultWriterWrite<T>(writer, chunk);\n      __tsrHandled(state.currentWrite);\n      done.resolve(false);\n    },\n    () => done.resolve(true),\n    (error: unknown) => done.reject(error)));\n  return done.promise;\n}\n\nasync function __tsrPipeRun<T>(state: __TsrPipeState, reader: __TsrReadableStreamDefaultReader<T>,\n    writer: __TsrWritableStreamDefaultWriter<T>): Promise<void> {\n  while (!await __tsrPipeStep<T>(state, reader, writer));\n}\n\n// ---- TransformStream\n\ninterface __TsrTransformer<I, O> {\n  startSync?: (controller: __TsrTransformStreamDefaultController<O>) => void;\n  startAsync?: (controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  transformSync?: (chunk: I, controller: __TsrTransformStreamDefaultController<O>) => void;\n  transformAsync?: (chunk: I, controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  flushSync?: (controller: __TsrTransformStreamDefaultController<O>) => void;\n  flushAsync?: (controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  cancelSync?: (reason: unknown) => void;\n  cancelAsync?: (reason: unknown) => Promise<void>;\n}\n\n// A transform stream's state; the stream's sides reach it through their algorithms.\nclass __TsrTransformState<I, O> {\n  readable: __TsrReadableStream<O> | undefined = undefined;\n  writable: __TsrWritableStream<I> | undefined = undefined;\n  backpressure = false;\n  backpressureChange: __TsrVoidDeferred | undefined = undefined;\n  transformAlgorithm: ((chunk: I) => Promise<void>) | undefined = undefined;\n  flushAlgorithm: (() => Promise<void>) | undefined = undefined;\n  cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  finishPromise: Promise<void> | undefined = undefined;\n}\n\nclass __TsrTransformStream<I, O> {\n  _state: __TsrTransformState<I, O>;\n  _controller: __TsrTransformStreamDefaultController<O>;\n\n  constructor(transformer: __TsrTransformer<I, O> = {}, writableStrategy: __TsrQueuingStrategy<I> = {},\n      readableStrategy: __TsrQueuingStrategy<O> = {}) {\n    const readableHighWaterMark = __tsrHighWaterMark(readableStrategy.highWaterMark, 0);\n    const readableSize = readableStrategy.size;\n    const writableHighWaterMark = __tsrHighWaterMark(writableStrategy.highWaterMark, 1);\n    const writableSize = writableStrategy.size;\n    const startPromise = new __TsrVoidDeferred();\n    const state = new __TsrTransformState<I, O>();\n    state.writable = __tsrCreateWritableStream<I>((): Promise<void> => startPromise.promise,\n      (chunk: I) => __tsrTransformStreamDefaultSinkWriteAlgorithm<I, O>(state, chunk),\n      () => __tsrTransformStreamDefaultSinkCloseAlgorithm<I, O>(state),\n      (reason: unknown) => __tsrTransformStreamDefaultSinkAbortAlgorithm<I, O>(state, reason),\n      writableHighWaterMark, writableSize);\n    const readable = __tsrCreateReadableStream<O>((): Promise<void> => startPromise.promise,\n      () => __tsrTransformStreamDefaultSourcePullAlgorithm<I, O>(state),\n      (reason: unknown) => __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(state, reason),\n      readableHighWaterMark, readableSize);\n    state.readable = readable;\n    __tsrTransformStreamSetBackpressure<I, O>(state, true);\n    const controller = new __TsrTransformStreamDefaultController<O>(readable,\n      (error: unknown) => __tsrTransformStreamError<I, O>(state, error),\n      () => __tsrTransformStreamDefaultControllerTerminate<I, O>(state),\n      (chunk: O) => __tsrTransformStreamDefaultControllerEnqueue<I, O>(state, chunk));\n    this._state = state;\n    this._controller = controller;\n    const transformSync = transformer.transformSync;\n    const transformAsync = transformer.transformAsync;\n    const flushSync = transformer.flushSync;\n    const flushAsync = transformer.flushAsync;\n    const cancelSync = transformer.cancelSync;\n    const cancelAsync = transformer.cancelAsync;\n    if (transformAsync !== undefined) state.transformAlgorithm = (chunk: I): Promise<void> => __tsrPromiseCall(() => transformAsync(chunk, controller));\n    else if (transformSync !== undefined) state.transformAlgorithm = (chunk: I): Promise<void> => __tsrVoidCall(() => transformSync(chunk, controller));\n    if (flushAsync !== undefined) state.flushAlgorithm = (): Promise<void> => __tsrPromiseCall(() => flushAsync(controller));\n    else if (flushSync !== undefined) state.flushAlgorithm = (): Promise<void> => __tsrVoidCall(() => flushSync(controller));\n    else state.flushAlgorithm = (): Promise<void> => __tsrVoidCall(() => {});\n    if (cancelAsync !== undefined) state.cancelAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => cancelAsync(reason));\n    else if (cancelSync !== undefined) state.cancelAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => cancelSync(reason));\n    else state.cancelAlgorithm = (): Promise<void> => __tsrVoidCall(() => {});\n    const startAsync = transformer.startAsync;\n    const startSync = transformer.startSync;\n    if (startAsync !== undefined) {\n      startPromise.resolveWith(startAsync(controller));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      startPromise.resolve();\n    }\n  }\n\n  get readable(): __TsrReadableStream<O> {\n    return this._state.readable!;\n  }\n\n  get writable(): __TsrWritableStream<I> {\n    return this._state.writable!;\n  }\n}\n\nclass __TsrTransformStreamDefaultController<O> {\n  _readable: __TsrReadableStream<O>;\n  _error: (error: unknown) => void;\n  _terminate: () => void;\n  _enqueue: (chunk: O) => void;\n  constructor(readable: __TsrReadableStream<O>, error: (error: unknown) => void, terminate: () => void,\n      enqueue: (chunk: O) => void) {\n    this._readable = readable;\n    this._error = error;\n    this._terminate = terminate;\n    this._enqueue = enqueue;\n  }\n\n  get desiredSize(): number | null {\n    return __tsrReadableStreamDefaultControllerGetDesiredSize<O>(this._readable._controller);\n  }\n\n  enqueue(chunk: O): void {\n    this._enqueue(chunk);\n  }\n\n  error(reason: unknown = undefined): void {\n    this._error(reason);\n  }\n\n  terminate(): void {\n    this._terminate();\n  }\n}\n\nfunction __tsrTransformStreamError<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrReadableStreamDefaultControllerError<O>(stream.readable!._controller, error);\n  __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, error);\n}\n\nfunction __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(stream.writable!._controller, error);\n  __tsrTransformStreamUnblockWrite<I, O>(stream);\n}\n\nfunction __tsrTransformStreamUnblockWrite<I, O>(stream: __TsrTransformState<I, O>): void {\n  if (stream.backpressure) __tsrTransformStreamSetBackpressure<I, O>(stream, false);\n}\n\nfunction __tsrTransformStreamSetBackpressure<I, O>(stream: __TsrTransformState<I, O>, backpressure: boolean): void {\n  const change = stream.backpressureChange;\n  if (change !== undefined) change.resolve();\n  stream.backpressureChange = new __TsrVoidDeferred();\n  stream.backpressure = backpressure;\n}\n\nfunction __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream: __TsrTransformState<I, O>): void {\n  stream.transformAlgorithm = undefined;\n  stream.flushAlgorithm = undefined;\n  stream.cancelAlgorithm = undefined;\n}\n\nfunction __tsrTransformStreamDefaultControllerEnqueue<I, O>(stream: __TsrTransformState<I, O>, chunk: O): void {\n  const readable = stream.readable!;\n  const readableController = readable._controller;\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<O>(readableController)) {\n    throw __tsrStateError('Unable to enqueue');\n  }\n  try {\n    __tsrReadableStreamDefaultControllerEnqueue<O>(readableController, chunk);\n  } catch (error) {\n    __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, error);\n    throw readable._storedError;\n  }\n  const backpressure = __tsrReadableStreamDefaultControllerHasBackpressure<O>(readableController);\n  if (backpressure !== stream.backpressure) __tsrTransformStreamSetBackpressure<I, O>(stream, true);\n}\n\nfunction __tsrTransformStreamDefaultControllerError<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrTransformStreamError<I, O>(stream, error);\n}\n\nasync function __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream: __TsrTransformState<I, O>,\n    chunk: I): Promise<void> {\n  try {\n    const transform = stream.transformAlgorithm;\n    if (transform !== undefined) return await transform(chunk);\n  } catch (error) {\n    __tsrTransformStreamError<I, O>(stream, error);\n    throw error;\n  }\n}\n\nfunction __tsrTransformStreamDefaultControllerTerminate<I, O>(stream: __TsrTransformState<I, O>): void {\n  __tsrReadableStreamDefaultControllerClose<O>(stream.readable!._controller);\n  __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, __tsrStateError('TransformStream has been terminated'));\n}\n\nfunction __tsrTransformStreamDefaultSinkWriteAlgorithm<I, O>(stream: __TsrTransformState<I, O>, chunk: I): Promise<void> {\n  const change = stream.backpressureChange;\n  if (stream.backpressure && change !== undefined) {\n    return change.promise.then(() => {\n      const writable = stream.writable!;\n      if (writable._state === 'erroring') throw writable._storedError;\n      return __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream, chunk);\n    });\n  }\n  return __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream, chunk);\n}\n\nasync function __tsrTransformStreamDefaultSinkAbortAlgorithm<I, O>(stream: __TsrTransformState<I, O>,\n    reason: unknown): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const readable = stream.readable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const cancel = stream.cancelAlgorithm;\n  const cancelPromise = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  cancelPromise.then(() => {\n    if (readable._state === 'errored') deferred.reject(readable._storedError);\n    else {\n      __tsrReadableStreamDefaultControllerError<O>(readable._controller, reason);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrReadableStreamDefaultControllerError<O>(readable._controller, error);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\nfunction __tsrTransformStreamDefaultSinkCloseAlgorithm<I, O>(stream: __TsrTransformState<I, O>): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const readable = stream.readable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const flush = stream.flushAlgorithm;\n  const flushPromise = flush !== undefined ? flush() : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  flushPromise.then(() => {\n    if (readable._state === 'errored') deferred.reject(readable._storedError);\n    else {\n      __tsrReadableStreamDefaultControllerClose<O>(readable._controller);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrReadableStreamDefaultControllerError<O>(readable._controller, error);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\nfunction __tsrTransformStreamDefaultSourcePullAlgorithm<I, O>(stream: __TsrTransformState<I, O>): Promise<void> {\n  __tsrTransformStreamSetBackpressure<I, O>(stream, false);\n  const change = stream.backpressureChange;\n  return change !== undefined ? change.promise : Promise.resolve();\n}\n\nfunction __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(stream: __TsrTransformState<I, O>,\n    reason: unknown): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const writable = stream.writable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const cancel = stream.cancelAlgorithm;\n  const cancelPromise = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  cancelPromise.then(() => {\n    if (writable._state === 'errored') deferred.reject(writable._storedError);\n    else {\n      __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(writable._controller, reason);\n      __tsrTransformStreamUnblockWrite<I, O>(stream);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(writable._controller, error);\n    __tsrTransformStreamUnblockWrite<I, O>(stream);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\n// `DecompressionStream`: Node.js's zlib stream behind a readable and a writable side. The\n// inflater (native/src/host/zlib.rs) decodes each write in Node.js's passes, so the chunks are\n// Node.js's; a write is decoded in a later turn of the event loop, as Node.js's thread pool does.\ndeclare function __tsrInflaterOpen(format: number): number;\ndeclare function __tsrInflaterWrite(inflater: number, chunk: Uint8Array): number;\ndeclare function __tsrInflaterFinish(inflater: number): number;\ndeclare function __tsrInflaterChunk(inflater: number): Uint8Array;\ndeclare function __tsrInflaterClose(inflater: number): void;\n\nfunction __tsrInflaterTurn(): Promise<void> {\n  return new Promise<void>((resolve) => { setImmediate(() => resolve()); });\n}\n\nasync function __tsrInflaterWriteChunk(inflater: number, chunk: Uint8Array,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  // Node.js's zlib stream reports an error from the data by erroring both sides; the write\n  // itself succeeds.\n  let count = 0;\n  try {\n    count = __tsrInflaterWrite(inflater, chunk);\n  } catch (error) {\n    // The passes before the error still pushed their chunks.\n    for (;;) {\n      const chunk = __tsrInflaterChunk(inflater);\n      if (!chunk.length) break;\n      controller.enqueue(chunk);\n    }\n    __tsrInflaterClose(inflater);\n    controller.error(error);\n    return;\n  }\n  for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));\n}\n\nasync function __tsrInflaterFlush(inflater: number,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  let count = 0;\n  try {\n    count = __tsrInflaterFinish(inflater);\n  } finally {\n    // (An error ends the stream: its inflater is no longer needed.)\n    for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));\n    __tsrInflaterClose(inflater);\n  }\n}\n\n// A format computed at run time (of a union of the formats): the inflater's mode.\nfunction __tsrDecompressionFormat(format: string): number {\n  return format === 'deflate' ? 0 : format === 'deflate-raw' ? 1 : 2;\n}\n\nclass __TsrDecompressionStream {\n  _transform: __TsrTransformStream<Uint8Array, Uint8Array>;\n  constructor(format: number) {\n    const inflater = __tsrInflaterOpen(format);\n    // Node.js's adapters: the writable side counts chunks up to the zlib stream's 16 KiB\n    // high water mark, the readable side counts bytes up to it.\n    this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({\n      transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrInflaterWriteChunk(inflater, chunk.slice(), controller),\n      flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrInflaterFlush(inflater, controller),\n      cancelSync: (reason: unknown): void => { __tsrInflaterClose(inflater); },\n    }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });\n  }\n\n  get readable(): __TsrReadableStream<Uint8Array> {\n    return this._transform.readable;\n  }\n\n  get writable(): __TsrWritableStream<Uint8Array> {\n    return this._transform.writable;\n  }\n}\n".replace(/^(?:\/\/[^\n]*\n)+/u, "");
+var RUNTIME = "// The WHATWG streams runtime the compiler adds to a program that constructs streams (see\n// src/streams.mjs and docs/language/host-apis.md#streams). It is compiled with the program, so it\n// is ordinary TypeScript the compiler supports; each function follows its counterpart in\n// Node.js's lib/internal/webstreams (readablestream.js, writablestream.js, transformstream.js),\n// with the same promises, reactions and microtasks in the same order, so the program sees\n// Node.js's job ordering. The program's underlying sources, sinks and transformers reach it in\n// a canonical shape (`startSync`/`startAsync`, ...) the rewrite makes from the object literal\n// written in the constructor call: a synchronous callback and one returning a promise settle\n// after different numbers of jobs.\n//\n// The names below are the ones the rewrite substitutes for the standard library's.\n\nclass __TsrDeferred<T> {\n  promise: Promise<T> = new Promise<T>(() => {});\n  resolve: (value: T) => void = () => {};\n  reject: (reason: unknown) => void = () => {};\n  pending = true;\n  constructor() {\n    const self: __TsrDeferred<T> = this;\n    this.promise = new Promise<T>((resolve, reject) => {\n      self.resolve = (value: T) => { self.pending = false; resolve(value); };\n      self.reject = (reason: unknown) => { self.pending = false; reject(reason); };\n    });\n  }\n}\n\nclass __TsrVoidDeferred {\n  promise: Promise<void> = Promise.resolve();\n  resolve: () => void = () => {};\n  // Resolving with a promise: the deferred follows it (two jobs after it settles).\n  resolveWith: (value: Promise<void>) => void = () => {};\n  reject: (reason: unknown) => void = () => {};\n  // Node.js tests a promise's state (`isPromisePending`) or whether it has resolving functions.\n  pending = true;\n  constructor(settled = false, reason: unknown = undefined, rejected = false) {\n    if (settled) {\n      this.pending = false;\n      this.promise = rejected ? Promise.reject(reason) : Promise.resolve();\n    } else {\n      const self: __TsrVoidDeferred = this;\n      this.promise = new Promise<void>((resolve, reject) => {\n        self.resolve = () => { self.pending = false; resolve(); };\n        self.resolveWith = (value: Promise<void>) => { self.pending = false; resolve(value); };\n        self.reject = (reason: unknown) => { self.pending = false; reject(reason); };\n      });\n    }\n  }\n}\n\n// An async function returning the promise `call` returns (createPromiseCallback): the result\n// follows it, two jobs after it settles; a throw rejects.\nfunction __tsrPromiseCall(call: () => Promise<void>): Promise<void> {\n  return new Promise<void>(resolve => resolve(call()));\n}\n\n// An async function calling the synchronous `call`.\nfunction __tsrVoidCall(call: () => void): Promise<void> {\n  return new Promise<void>(resolve => {\n    call();\n    resolve();\n  });\n}\n\n// setPromiseHandled: a reaction that marks the promise handled (Node.js adds one).\nfunction __tsrHandled(promise: Promise<void>): void {\n  promise.then(() => {}, () => {});\n}\n\n// Node.js's internal errors: the compiler gives an error built in a function named\n// `__tsrError_<code>` that code (`TypeError [ERR_INVALID_STATE]: ...` as a string).\nfunction __tsrError_ERR_INVALID_STATE(message: string): TypeError {\n  return new TypeError('Invalid state: ' + message);\n}\n\nfunction __tsrError_ERR_INVALID_ARG_VALUE(name: string, value: number): RangeError {\n  // (`util.inspect` of a number, as Node.js shows it.)\n  const shown = value === 0 && 1 / value < 0 ? '-0' : String(value);\n  return new RangeError(`The ${name} is invalid. Received ${shown}`);\n}\n\nfunction __tsrStateError(message: string): TypeError {\n  return __tsrError_ERR_INVALID_STATE(message);\n}\n\nfunction __tsrHighWaterMark(value: number | undefined, fallback: number): number {\n  if (value === undefined) return fallback;\n  const number = +value;\n  if (Number.isNaN(number) || number < 0) {\n    throw __tsrError_ERR_INVALID_ARG_VALUE(\"property 'strategy.highWaterMark'\", number);\n  }\n  return number;\n}\n\ninterface __TsrQueuingStrategy<T> {\n  highWaterMark?: number;\n  size?: (chunk: T) => number;\n}\n\nclass __TsrQueueEntry<T> {\n  value: T;\n  size: number;\n  close: boolean;\n  constructor(value: T, size: number, close: boolean) {\n    this.value = value;\n    this.size = size;\n    this.close = close;\n  }\n}\n\nfunction __tsrChunkSize(size: number): number {\n  const number = +size;\n  if (Number.isNaN(number) || number < 0 || number === Infinity) {\n    throw __tsrError_ERR_INVALID_ARG_VALUE(\"argument 'size'\", number);\n  }\n  return number;\n}\n\ntype __TsrReadResult<T> = { value: T; done: false } | { value: undefined; done: true };\n\nclass __TsrReadRequest<T> {\n  chunk: (value: T) => void;\n  close: () => void;\n  error: (reason: unknown) => void;\n  constructor(chunk: (value: T) => void, close: () => void, error: (reason: unknown) => void) {\n    this.chunk = chunk;\n    this.close = close;\n    this.error = error;\n  }\n}\n\ninterface __TsrUnderlyingSource<T> {\n  // A byte stream (`type: 'bytes'`) read by default readers: Node.js's ReadableByteStreamController\n  // then runs the default controller's steps (no pull-into descriptors exist without a BYOB reader\n  // or autoAllocateChunkSize), with a high water mark of 0 by default, the queue measured in bytes\n  // (the rewrite passes the byte length as the strategy's size) and its own state errors.\n  bytes?: boolean;\n  startSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;\n  startAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;\n  pullSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;\n  pullAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;\n  cancelSync?: (reason: unknown) => void;\n  cancelAsync?: (reason: unknown) => Promise<void>;\n}\n\ninterface __TsrPipeOptions {\n  preventClose?: boolean;\n  preventAbort?: boolean;\n  preventCancel?: boolean;\n  signal?: AbortSignal;\n}\n\ninterface __TsrReadableWritablePair<T, W> {\n  readable: __TsrReadableStream<T>;\n  writable: __TsrWritableStream<W>;\n}\n\nclass __TsrReadableStream<T> {\n  _state: 'readable' | 'closed' | 'errored' = 'readable';\n  _disturbed = false;\n  _reader: __TsrReadableStreamDefaultReader<T> | undefined = undefined;\n  _storedError: unknown = undefined;\n  _controllerSlot: __TsrReadableStreamDefaultController<T> | undefined = undefined;\n\n  constructor(source: __TsrUnderlyingSource<T> = {}, strategy: __TsrQueuingStrategy<T> = {}) {\n    const size = strategy.size;\n    const bytes = source.bytes === true;\n    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, bytes ? 0 : 1);\n    const controller = this._controller;\n    controller._bytes = bytes;\n    controller._highWaterMark = highWaterMark;\n    controller._sizeAlgorithm = size;\n    const pullSync = source.pullSync;\n    const pullAsync = source.pullAsync;\n    const cancelSync = source.cancelSync;\n    const cancelAsync = source.cancelAsync;\n    // createPromiseCallback: an async function calling the callback.\n    if (pullAsync !== undefined) controller._pullAlgorithm = (): Promise<void> => __tsrPromiseCall(() => pullAsync(controller));\n    else if (pullSync !== undefined) controller._pullAlgorithm = (): Promise<void> => __tsrVoidCall(() => pullSync(controller));\n    if (cancelAsync !== undefined) controller._cancelAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => cancelAsync(reason));\n    else if (cancelSync !== undefined) controller._cancelAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => cancelSync(reason));\n    const startAsync = source.startAsync;\n    const startSync = source.startSync;\n    let started: Promise<void>;\n    if (startAsync !== undefined) {\n      const result = startAsync(controller);\n      started = new Promise<void>(resolve => resolve(result));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      started = new Promise<void>(resolve => resolve());\n    }\n    controller._start(started);\n  }\n\n  get _controller(): __TsrReadableStreamDefaultController<T> {\n    let controller = this._controllerSlot;\n    if (controller === undefined) {\n      controller = new __TsrReadableStreamDefaultController<T>(this);\n      this._controllerSlot = controller;\n    }\n    return controller;\n  }\n\n  get locked(): boolean {\n    return this._reader !== undefined;\n  }\n\n  cancel(reason: unknown = undefined): Promise<void> {\n    if (this._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));\n    return __tsrReadableStreamCancel(this, reason);\n  }\n\n  getReader(): __TsrReadableStreamDefaultReader<T> {\n    return new __TsrReadableStreamDefaultReader<T>(this);\n  }\n\n  _pipeThroughStream<O>(transform: __TsrTransformStream<T, O>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {\n    return this.pipeThrough<O>({ readable: transform.readable, writable: transform.writable }, options);\n  }\n\n  pipeThrough<O>(transform: __TsrReadableWritablePair<O, T>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {\n    const readable = transform.readable;\n    const writable = transform.writable;\n    const preventAbort = options.preventAbort;\n    const preventCancel = options.preventCancel;\n    const preventClose = options.preventClose;\n    const signal = options.signal;\n    if (this._reader !== undefined) throw __tsrStateError('The ReadableStream is locked');\n    if (writable._writer !== undefined) throw __tsrStateError('The WritableStream is locked');\n    const promise = __tsrReadableStreamPipeTo<T>(this, writable, preventClose === true, preventAbort === true,\n      preventCancel === true, signal);\n    __tsrHandled(promise);\n    return readable;\n  }\n\n  pipeTo(destination: __TsrWritableStream<T>, options: __TsrPipeOptions = {}): Promise<void> {\n    const preventAbort = options.preventAbort;\n    const preventCancel = options.preventCancel;\n    const preventClose = options.preventClose;\n    const signal = options.signal;\n    if (this._reader !== undefined) return Promise.reject(__tsrStateError('The ReadableStream is locked'));\n    if (destination._writer !== undefined) return Promise.reject(__tsrStateError('The WritableStream is locked'));\n    return __tsrReadableStreamPipeTo<T>(this, destination, preventClose === true, preventAbort === true,\n      preventCancel === true, signal);\n  }\n\n  tee(): [__TsrReadableStream<T>, __TsrReadableStream<T>] {\n    return __tsrReadableStreamTee<T>(this);\n  }\n\n  values(options: { preventCancel?: boolean } = {}): __TsrReadableStreamAsyncIterator<T> {\n    const preventCancel = options.preventCancel === true;\n    return new __TsrReadableStreamAsyncIterator<T>(new __TsrReadableStreamDefaultReader<T>(this), preventCancel);\n  }\n\n  [Symbol.asyncIterator](): __TsrReadableStreamAsyncIterator<T> {\n    return this.values();\n  }\n}\n\n// createReadableStream: a stream of algorithms rather than a source (tee, transform).\nfunction __tsrCreateReadableStream<T>(start: () => Promise<void> | undefined, pull: () => Promise<void>,\n    cancel: (reason: unknown) => Promise<void>, highWaterMark: number,\n    size: ((chunk: T) => number) | undefined): __TsrReadableStream<T> {\n  const stream = new __TsrReadableStream<T>({ startSync: (controller: __TsrReadableStreamDefaultController<T>) => {\n    controller._pullAlgorithm = pull;\n    controller._cancelAlgorithm = cancel;\n    controller._startResult = start();\n  } }, size === undefined ? { highWaterMark } : { highWaterMark, size });\n  return stream;\n}\n\n// ReadableStream.from(asyncGenerator) (readableStreamFromIterable): a stream pulling the\n// generator. Cancelling returns it with undefined rather than the reason, which a generator\n// cannot observe (but for a reason that is a promise, which Node.js's generator awaits).\nfunction __tsrReadableStreamFrom<T>(iterator: AsyncGenerator<T, unknown, undefined>): __TsrReadableStream<T> {\n  const streams: __TsrReadableStream<T>[] = [];\n  const stream = __tsrCreateReadableStream<T>(() => undefined,\n    (): Promise<void> => __tsrPromiseCall(() => iterator.next().then((result: IteratorResult<T, unknown>) => {\n      const controller = streams[0]!._controller;\n      if (result.done) __tsrReadableStreamDefaultControllerClose<T>(controller);\n      else __tsrReadableStreamDefaultControllerEnqueue<T>(controller, result.value);\n    })),\n    (reason: unknown): Promise<void> => __tsrPromiseCall(() => iterator.return(undefined).then(() => {})), 0, undefined);\n  streams.push(stream);\n  return stream;\n}\n\nclass __TsrReadableStreamDefaultReader<T> {\n  _stream: __TsrReadableStream<T> | undefined = undefined;\n  _readRequests: __TsrReadRequest<T>[] = [];\n  _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n\n  constructor(stream: __TsrReadableStream<T>) {\n    if (stream._reader !== undefined) throw __tsrStateError('ReadableStream is locked');\n    this._stream = stream;\n    stream._reader = this;\n    if (stream._state === 'readable') this._close = new __TsrVoidDeferred();\n    else if (stream._state === 'closed') this._close = new __TsrVoidDeferred(true);\n    else {\n      this._close = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._close.promise);\n    }\n  }\n\n  read(): Promise<__TsrReadResult<T>> {\n    if (this._stream === undefined) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));\n    const deferred = new __TsrDeferred<__TsrReadResult<T>>();\n    __tsrReadableStreamDefaultReaderRead<T>(this, new __TsrReadRequest<T>(\n      (value: T) => deferred.resolve({ value: value, done: false }),\n      () => deferred.resolve({ value: undefined, done: true }),\n      (reason: unknown) => deferred.reject(reason)));\n    return deferred.promise;\n  }\n\n  releaseLock(): void {\n    if (this._stream === undefined) return;\n    __tsrReadableStreamDefaultReaderRelease<T>(this);\n  }\n\n  get closed(): Promise<void> {\n    return this._close.promise;\n  }\n\n  cancel(reason: unknown = undefined): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));\n    return __tsrReadableStreamCancel<T>(stream, reason);\n  }\n}\n\nclass __TsrReadableStreamAsyncIterator<T> {\n  _reader: __TsrReadableStreamDefaultReader<T>;\n  _preventCancel: boolean;\n  _done = false;\n  _current: Promise<IteratorResult<T, undefined>> | undefined = undefined;\n  _started = false;\n\n  constructor(reader: __TsrReadableStreamDefaultReader<T>, preventCancel: boolean) {\n    this._reader = reader;\n    this._preventCancel = preventCancel;\n  }\n\n  _nextSteps(): Promise<IteratorResult<T, undefined>> {\n    if (this._done) return Promise.resolve<IteratorResult<T, undefined>>({ done: true, value: undefined });\n    if (this._reader._stream === undefined) {\n      return Promise.reject(__tsrStateError('The reader is not bound to a ReadableStream'));\n    }\n    const deferred = new __TsrDeferred<IteratorResult<T, undefined>>();\n    const self: __TsrReadableStreamAsyncIterator<T> = this;\n    __tsrReadableStreamDefaultReaderRead<T>(this._reader, new __TsrReadRequest<T>(\n      (value: T) => {\n        self._current = undefined;\n        deferred.resolve({ value: value, done: false });\n      },\n      () => {\n        self._current = undefined;\n        self._done = true;\n        __tsrReadableStreamReaderGenericRelease<T>(self._reader);\n        deferred.resolve({ done: true, value: undefined });\n      },\n      (reason: unknown) => {\n        self._current = undefined;\n        self._done = true;\n        __tsrReadableStreamReaderGenericRelease<T>(self._reader);\n        deferred.reject(reason);\n      }));\n    return deferred.promise;\n  }\n\n  async _returnSteps(): Promise<IteratorResult<T, undefined>> {\n    if (this._done) return { done: true, value: undefined };\n    this._done = true;\n    const reader = this._reader;\n    if (reader._stream === undefined) throw __tsrStateError('The reader is not bound to a ReadableStream');\n    if (!this._preventCancel) {\n      const result = __tsrReadableStreamCancel<T>(reader._stream, undefined);\n      __tsrReadableStreamReaderGenericRelease<T>(reader);\n      await result;\n      return { done: true, value: undefined };\n    }\n    __tsrReadableStreamReaderGenericRelease<T>(reader);\n    return { done: true, value: undefined };\n  }\n\n  next(): Promise<IteratorResult<T, undefined>> {\n    // Node.js delays the first read by a job.\n    if (!this._started) {\n      this._current = Promise.resolve<IteratorResult<T, undefined>>({ done: true, value: undefined });\n      this._started = true;\n    }\n    const current = this._current;\n    const next = current !== undefined\n      ? current.then(() => this._nextSteps(), () => this._nextSteps())\n      : this._nextSteps();\n    this._current = next;\n    return next;\n  }\n\n  return(): Promise<IteratorResult<T, undefined>> {\n    this._started = true;\n    const current = this._current;\n    const next = current !== undefined\n      ? current.then(() => this._returnSteps(), () => this._returnSteps())\n      : this._returnSteps();\n    this._current = next;\n    return next;\n  }\n\n  [Symbol.asyncIterator](): __TsrReadableStreamAsyncIterator<T> {\n    return this;\n  }\n}\n\nclass __TsrReadableStreamDefaultController<T> {\n  _stream: __TsrReadableStream<T>;\n  _queue: __TsrQueueEntry<T>[] = [];\n  _queueTotalSize = 0;\n  _started = false;\n  _closeRequested = false;\n  _pullAgain = false;\n  _pulling = false;\n  _highWaterMark = 1;\n  _sizeAlgorithm: ((chunk: T) => number) | undefined = undefined;\n  _pullAlgorithm: (() => Promise<void>) | undefined = undefined;\n  _cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  // A byte stream's controller (ReadableByteStreamController).\n  _bytes = false;\n  // The start result of a stream made of algorithms (`__tsrCreateReadableStream`).\n  _startResult: Promise<void> | undefined = undefined;\n\n  constructor(stream: __TsrReadableStream<T>) {\n    this._stream = stream;\n  }\n\n  _start(started: Promise<void>): void {\n    const result = this._startResult;\n    const promise = result !== undefined ? new Promise<void>(resolve => resolve(result)) : started;\n    promise.then(() => {\n      this._started = true;\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(this);\n    }, (error: unknown) => __tsrReadableStreamDefaultControllerError<T>(this, error));\n  }\n\n  get desiredSize(): number | null {\n    return __tsrReadableStreamDefaultControllerGetDesiredSize<T>(this);\n  }\n\n  close(): void {\n    if (this._bytes) __tsrReadableByteStreamControllerCheck<T>(this);\n    if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {\n      throw __tsrStateError('Controller is already closed');\n    }\n    __tsrReadableStreamDefaultControllerClose<T>(this);\n  }\n\n  enqueue(chunk: T): void {\n    if (this._bytes) {\n      // The size is the chunk's byte length.\n      const size = this._sizeAlgorithm;\n      if (size !== undefined && size(chunk) === 0) throw __tsrStateError('chunk ArrayBuffer is zero-length or detached');\n      __tsrReadableByteStreamControllerCheck<T>(this);\n    }\n    if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {\n      throw __tsrStateError('Controller is already closed');\n    }\n    __tsrReadableStreamDefaultControllerEnqueue<T>(this, chunk);\n  }\n\n  error(error: unknown = undefined): void {\n    __tsrReadableStreamDefaultControllerError<T>(this, error);\n  }\n}\n\n// ReadableByteStreamController's close and enqueue: their state errors.\nfunction __tsrReadableByteStreamControllerCheck<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (controller._closeRequested) throw __tsrStateError('Controller is already closed');\n  if (controller._stream._state !== 'readable') throw __tsrStateError('ReadableStream is already closed');\n}\n\n// The type the rewrite gives ReadableByteStreamController.\ntype __TsrReadableByteStreamController = __TsrReadableStreamDefaultController<Uint8Array>;\n\nfunction __tsrReadableStreamCancel<T>(stream: __TsrReadableStream<T>, reason: unknown): Promise<void> {\n  stream._disturbed = true;\n  if (stream._state === 'closed') return Promise.resolve();\n  if (stream._state === 'errored') return Promise.reject(stream._storedError);\n  __tsrReadableStreamClose<T>(stream);\n  const controller = stream._controller;\n  controller._queue = [];\n  controller._queueTotalSize = 0;\n  const cancel = controller._cancelAlgorithm;\n  const result = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n  return result.then(() => {});\n}\n\nfunction __tsrReadableStreamClose<T>(stream: __TsrReadableStream<T>): void {\n  stream._state = 'closed';\n  const reader = stream._reader;\n  if (reader === undefined) return;\n  reader._close.resolve();\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.close();\n}\n\nfunction __tsrReadableStreamError<T>(stream: __TsrReadableStream<T>, error: unknown): void {\n  stream._state = 'errored';\n  stream._storedError = error;\n  const reader = stream._reader;\n  if (reader === undefined) return;\n  __tsrHandled(reader._close.promise);\n  reader._close.reject(error);\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.error(error);\n}\n\nfunction __tsrReadableStreamDefaultReaderRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {\n  __tsrReadableStreamReaderGenericRelease<T>(reader);\n  const error = __tsrStateError('Releasing reader');\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.error(error);\n}\n\nfunction __tsrReadableStreamReaderGenericRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {\n  const stream = reader._stream;\n  if (stream === undefined) return;\n  const released = __tsrStateError('Reader released');\n  if (stream._state === 'readable') reader._close.reject(released);\n  else reader._close = new __TsrVoidDeferred(true, released, true);\n  __tsrHandled(reader._close.promise);\n  stream._reader = undefined;\n  reader._stream = undefined;\n}\n\nfunction __tsrReadableStreamDefaultReaderRead<T>(reader: __TsrReadableStreamDefaultReader<T>,\n    request: __TsrReadRequest<T>): void {\n  const stream = reader._stream;\n  if (stream === undefined) return;\n  stream._disturbed = true;\n  if (stream._state === 'closed') request.close();\n  else if (stream._state === 'errored') request.error(stream._storedError);\n  else __tsrReadableStreamDefaultControllerPullSteps<T>(stream._controller, request);\n}\n\nfunction __tsrReadableStreamDefaultControllerClose<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;\n  // (A byte stream's controller closes an empty queue without marking the close requested.)\n  if (!controller._bytes || controller._queue.length) controller._closeRequested = true;\n  if (!controller._queue.length) {\n    __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n    __tsrReadableStreamClose<T>(controller._stream);\n  }\n}\n\nfunction __tsrReadableStreamDefaultControllerEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>,\n    chunk: T): void {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;\n  const stream = controller._stream;\n  const reader = stream._reader;\n  if (reader !== undefined && reader._readRequests.length) {\n    const request = reader._readRequests.shift();\n    if (request !== undefined) request.chunk(chunk);\n  } else {\n    try {\n      const size = controller._sizeAlgorithm;\n      const chunkSize = __tsrChunkSize(size !== undefined ? size(chunk) : 1);\n      controller._queue.push(new __TsrQueueEntry<T>(chunk, chunkSize, false));\n      controller._queueTotalSize += chunkSize;\n    } catch (error) {\n      __tsrReadableStreamDefaultControllerError<T>(controller, error);\n      throw error;\n    }\n  }\n  __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n}\n\nfunction __tsrReadableStreamDefaultControllerHasBackpressure<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  return !__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller);\n}\n\nfunction __tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  return !controller._closeRequested && controller._stream._state === 'readable';\n}\n\nfunction __tsrReadableStreamDefaultControllerGetDesiredSize<T>(controller: __TsrReadableStreamDefaultController<T>): number | null {\n  const state = controller._stream._state;\n  if (state === 'errored') return null;\n  if (state === 'closed') return 0;\n  return controller._highWaterMark - controller._queueTotalSize;\n}\n\nfunction __tsrReadableStreamDefaultControllerShouldCallPull<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller) || !controller._started) return false;\n  const reader = controller._stream._reader;\n  if (reader !== undefined && reader._readRequests.length) return true;\n  return controller._highWaterMark - controller._queueTotalSize > 0;\n}\n\nfunction __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (!__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller)) return;\n  if (controller._pulling) {\n    controller._pullAgain = true;\n    return;\n  }\n  controller._pulling = true;\n  const pull = controller._pullAlgorithm;\n  const result = pull !== undefined ? pull() : Promise.resolve();\n  result.then(() => {\n    controller._pulling = false;\n    if (controller._pullAgain) {\n      controller._pullAgain = false;\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n    }\n  }, (error: unknown) => __tsrReadableStreamDefaultControllerError<T>(controller, error));\n}\n\nfunction __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  controller._pullAlgorithm = undefined;\n  controller._cancelAlgorithm = undefined;\n  controller._sizeAlgorithm = undefined;\n}\n\nfunction __tsrReadableStreamDefaultControllerError<T>(controller: __TsrReadableStreamDefaultController<T>,\n    error: unknown): void {\n  const stream = controller._stream;\n  if (stream._state === 'readable') {\n    controller._queue = [];\n    controller._queueTotalSize = 0;\n    __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n    __tsrReadableStreamError<T>(stream, error);\n  }\n}\n\nfunction __tsrReadableStreamDefaultControllerPullSteps<T>(controller: __TsrReadableStreamDefaultController<T>,\n    request: __TsrReadRequest<T>): void {\n  const stream = controller._stream;\n  const entry = controller._queue.shift();\n  if (entry !== undefined) {\n    controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n    if (controller._closeRequested && !controller._queue.length) {\n      __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n      __tsrReadableStreamClose<T>(stream);\n    } else {\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n    }\n    request.chunk(entry.value);\n    return;\n  }\n  const reader = stream._reader;\n  if (reader !== undefined) reader._readRequests.push(request);\n  __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n}\n\nfunction __tsrReadableStreamTee<T>(stream: __TsrReadableStream<T>): [__TsrReadableStream<T>, __TsrReadableStream<T>] {\n  const tee = new __TsrTee<T>(stream, new __TsrReadableStreamDefaultReader<T>(stream));\n  const branch1 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel1(reason), 1, undefined);\n  const branch2 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel2(reason), 1, undefined);\n  tee.branch1 = branch1;\n  tee.branch2 = branch2;\n  tee.reader._close.promise.then(undefined, (error: unknown) => tee.errored(error));\n  return [branch1, branch2];\n}\n\nclass __TsrTee<T> {\n  stream: __TsrReadableStream<T>;\n  reader: __TsrReadableStreamDefaultReader<T>;\n  reading = false;\n  canceled1 = false;\n  canceled2 = false;\n  reason1: unknown = undefined;\n  reason2: unknown = undefined;\n  branch1: __TsrReadableStream<T> | undefined = undefined;\n  branch2: __TsrReadableStream<T> | undefined = undefined;\n  cancelPromise = new __TsrVoidDeferred();\n\n  constructor(stream: __TsrReadableStream<T>, reader: __TsrReadableStreamDefaultReader<T>) {\n    this.stream = stream;\n    this.reader = reader;\n  }\n\n  pull(): Promise<void> {\n    if (this.reading) return Promise.resolve();\n    this.reading = true;\n    const tee: __TsrTee<T> = this;\n    __tsrReadableStreamDefaultReaderRead<T>(this.reader, new __TsrReadRequest<T>(\n      (value: T) => queueMicrotask(() => tee.chunk(value)),\n      // The process.nextTick is Node.js's (nodejs/node#39758), not the specification's.\n      () => process.nextTick(() => tee.close()),\n      () => {\n        tee.reading = false;\n      }));\n    return Promise.resolve();\n  }\n\n  chunk(value: T): void {\n    this.reading = false;\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (!this.canceled1 && branch1 !== undefined) __tsrReadableStreamDefaultControllerEnqueue<T>(branch1._controller, value);\n    if (!this.canceled2 && branch2 !== undefined) __tsrReadableStreamDefaultControllerEnqueue<T>(branch2._controller, value);\n  }\n\n  close(): void {\n    this.reading = false;\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (!this.canceled1 && branch1 !== undefined) __tsrReadableStreamDefaultControllerClose<T>(branch1._controller);\n    if (!this.canceled2 && branch2 !== undefined) __tsrReadableStreamDefaultControllerClose<T>(branch2._controller);\n    if (!this.canceled1 || !this.canceled2) this.cancelPromise.resolve();\n  }\n\n  errored(error: unknown): void {\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (branch1 !== undefined) __tsrReadableStreamDefaultControllerError<T>(branch1._controller, error);\n    if (branch2 !== undefined) __tsrReadableStreamDefaultControllerError<T>(branch2._controller, error);\n    if (!this.canceled1 || !this.canceled2) this.cancelPromise.resolve();\n  }\n\n  cancelBoth(): void {\n    const composite: unknown[] = [this.reason1, this.reason2];\n    this.cancelPromise.resolveWith(__tsrReadableStreamCancel<T>(this.stream, composite));\n  }\n\n  cancel1(reason: unknown): Promise<void> {\n    this.canceled1 = true;\n    this.reason1 = reason;\n    if (this.canceled2) this.cancelBoth();\n    return this.cancelPromise.promise;\n  }\n\n  cancel2(reason: unknown): Promise<void> {\n    this.canceled2 = true;\n    this.reason2 = reason;\n    if (this.canceled1) this.cancelBoth();\n    return this.cancelPromise.promise;\n  }\n}\n\n// ---- WritableStream\n\ninterface __TsrUnderlyingSink<W> {\n  startSync?: (controller: __TsrWritableStreamDefaultController<W>) => void;\n  startAsync?: (controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;\n  writeSync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => void;\n  writeAsync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;\n  closeSync?: () => void;\n  closeAsync?: () => Promise<void>;\n  abortSync?: (reason: unknown) => void;\n  abortAsync?: (reason: unknown) => Promise<void>;\n}\n\n// A queued write (its processing, with the chunk) or the close sentinel.\nclass __TsrWriteEntry {\n  size: number;\n  close: boolean;\n  process: () => void;\n  constructor(size: number, close: boolean, process: () => void) {\n    this.size = size;\n    this.close = close;\n    this.process = process;\n  }\n}\n\nclass __TsrPendingAbort {\n  abort: __TsrVoidDeferred;\n  reason: unknown;\n  wasAlreadyErroring: boolean;\n  constructor(abort: __TsrVoidDeferred, reason: unknown, wasAlreadyErroring: boolean) {\n    this.abort = abort;\n    this.reason = reason;\n    this.wasAlreadyErroring = wasAlreadyErroring;\n  }\n}\n\nclass __TsrWritableStream<W> {\n  _state: 'writable' | 'erroring' | 'errored' | 'closed' = 'writable';\n  _storedError: unknown = undefined;\n  _writer: __TsrWritableStreamDefaultWriter<W> | undefined = undefined;\n  _backpressure = false;\n  _closeRequest: __TsrVoidDeferred | undefined = undefined;\n  _inFlightWriteRequest: __TsrVoidDeferred | undefined = undefined;\n  _inFlightCloseRequest: __TsrVoidDeferred | undefined = undefined;\n  _pendingAbortRequest: __TsrPendingAbort | undefined = undefined;\n  _writeRequests: __TsrVoidDeferred[] = [];\n  _controllerSlot: __TsrWritableStreamDefaultController<W> | undefined = undefined;\n\n  constructor(sink: __TsrUnderlyingSink<W> = {}, strategy: __TsrQueuingStrategy<W> = {}) {\n    const size = strategy.size;\n    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, 1);\n    const controller = this._controller;\n    controller._highWaterMark = highWaterMark;\n    controller._sizeAlgorithm = size;\n    const writeSync = sink.writeSync;\n    const writeAsync = sink.writeAsync;\n    const closeSync = sink.closeSync;\n    const closeAsync = sink.closeAsync;\n    const abortSync = sink.abortSync;\n    const abortAsync = sink.abortAsync;\n    if (writeAsync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrPromiseCall(() => writeAsync(chunk, controller));\n    else if (writeSync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrVoidCall(() => writeSync(chunk, controller));\n    if (closeAsync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrPromiseCall(() => closeAsync());\n    else if (closeSync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrVoidCall(() => closeSync());\n    if (abortAsync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => abortAsync(reason));\n    else if (abortSync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => abortSync(reason));\n    __tsrWritableStreamUpdateBackpressure<W>(this, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n    const startAsync = sink.startAsync;\n    const startSync = sink.startSync;\n    let started: Promise<void>;\n    if (startAsync !== undefined) {\n      const result = startAsync(controller);\n      started = new Promise<void>(resolve => resolve(result));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      started = new Promise<void>(resolve => resolve());\n    }\n    controller._start(started);\n  }\n\n  get _controller(): __TsrWritableStreamDefaultController<W> {\n    let controller = this._controllerSlot;\n    if (controller === undefined) {\n      controller = new __TsrWritableStreamDefaultController<W>(this);\n      this._controllerSlot = controller;\n    }\n    return controller;\n  }\n\n  get locked(): boolean {\n    return this._writer !== undefined;\n  }\n\n  abort(reason: unknown = undefined): Promise<void> {\n    if (this._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n    return __tsrWritableStreamAbort<W>(this, reason);\n  }\n\n  close(): Promise<void> {\n    if (this._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n    if (__tsrWritableStreamCloseQueuedOrInFlight<W>(this)) {\n      return Promise.reject(__tsrStateError('Failure closing WritableStream'));\n    }\n    return __tsrWritableStreamClose<W>(this);\n  }\n\n  getWriter(): __TsrWritableStreamDefaultWriter<W> {\n    return new __TsrWritableStreamDefaultWriter<W>(this);\n  }\n}\n\n// createWritableStream: a stream of algorithms (transform streams).\nfunction __tsrCreateWritableStream<W>(start: () => Promise<void>, write: (chunk: W) => Promise<void>,\n    close: () => Promise<void>, abort: (reason: unknown) => Promise<void>, highWaterMark: number,\n    size: ((chunk: W) => number) | undefined): __TsrWritableStream<W> {\n  return new __TsrWritableStream<W>({ startSync: (controller: __TsrWritableStreamDefaultController<W>) => {\n    controller._writeAlgorithm = write;\n    controller._closeAlgorithm = close;\n    controller._abortAlgorithm = abort;\n    controller._startResult = start();\n  } }, size === undefined ? { highWaterMark } : { highWaterMark, size });\n}\n\nclass __TsrWritableStreamDefaultWriter<W> {\n  _stream: __TsrWritableStream<W> | undefined = undefined;\n  _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n  _ready: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n\n  constructor(stream: __TsrWritableStream<W>) {\n    if (stream._writer !== undefined) throw __tsrStateError('WritableStream is locked');\n    this._stream = stream;\n    stream._writer = this;\n    const state = stream._state;\n    if (state === 'writable') {\n      if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && stream._backpressure) this._ready = new __TsrVoidDeferred();\n      else this._ready = new __TsrVoidDeferred(true);\n      this._close = new __TsrVoidDeferred();\n    } else if (state === 'erroring') {\n      this._ready = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._ready.promise);\n      this._close = new __TsrVoidDeferred();\n    } else if (state === 'closed') {\n      this._ready = new __TsrVoidDeferred(true);\n      this._close = new __TsrVoidDeferred(true);\n    } else {\n      this._ready = new __TsrVoidDeferred(true, stream._storedError, true);\n      this._close = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._ready.promise);\n      __tsrHandled(this._close.promise);\n    }\n  }\n\n  get closed(): Promise<void> {\n    return this._close.promise;\n  }\n\n  get desiredSize(): number | null {\n    const stream = this._stream;\n    if (stream === undefined) throw __tsrStateError('Writer is not bound to a WritableStream');\n    if (stream._state === 'errored' || stream._state === 'erroring') return null;\n    if (stream._state === 'closed') return 0;\n    return __tsrWritableStreamDefaultControllerGetDesiredSize<W>(stream._controller);\n  }\n\n  get ready(): Promise<void> {\n    return this._ready.promise;\n  }\n\n  abort(reason: unknown = undefined): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    return __tsrWritableStreamAbort<W>(stream, reason);\n  }\n\n  close(): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream)) {\n      return Promise.reject(__tsrStateError('Failure to close WritableStream'));\n    }\n    return __tsrWritableStreamClose<W>(stream);\n  }\n\n  releaseLock(): void {\n    if (this._stream === undefined) return;\n    __tsrWritableStreamDefaultWriterRelease<W>(this);\n  }\n\n  write(chunk: W): Promise<void> {\n    if (this._stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    return __tsrWritableStreamDefaultWriterWrite<W>(this, chunk);\n  }\n}\n\nclass __TsrWritableStreamDefaultController<W> {\n  _stream: __TsrWritableStream<W>;\n  _queue: __TsrWriteEntry[] = [];\n  _queueTotalSize = 0;\n  _started = false;\n  _highWaterMark = 1;\n  _sizeAlgorithm: ((chunk: W) => number) | undefined = undefined;\n  _writeAlgorithm: ((chunk: W) => Promise<void>) | undefined = undefined;\n  _closeAlgorithm: (() => Promise<void>) | undefined = undefined;\n  _abortAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  _startResult: Promise<void> | undefined = undefined;\n  // Node.js's controller has an AbortController the stream's abort aborts; it is made when its\n  // signal is first read (aborted then with the first reason, if the stream was aborted).\n  _abortController: AbortController | undefined = undefined;\n  _aborted = false;\n  _abortReason: unknown = undefined;\n\n  constructor(stream: __TsrWritableStream<W>) {\n    this._stream = stream;\n  }\n\n  get signal(): AbortSignal {\n    let controller = this._abortController;\n    if (controller === undefined) {\n      controller = new AbortController();\n      this._abortController = controller;\n      if (this._aborted) controller.abort(this._abortReason);\n    }\n    return controller.signal;\n  }\n\n  _abort(reason: unknown): void {\n    if (!this._aborted) {\n      this._aborted = true;\n      this._abortReason = reason;\n    }\n    const controller = this._abortController;\n    if (controller !== undefined) controller.abort(reason);\n  }\n\n  _start(started: Promise<void>): void {\n    const result = this._startResult;\n    const promise = result !== undefined ? new Promise<void>(resolve => resolve(result)) : started;\n    const stream = this._stream;\n    promise.then(() => {\n      this._started = true;\n      __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(this);\n    }, (error: unknown) => {\n      this._started = true;\n      __tsrWritableStreamDealWithRejection<W>(stream, error);\n    });\n  }\n\n  error(error: unknown = undefined): void {\n    if (this._stream._state !== 'writable') return;\n    __tsrWritableStreamDefaultControllerError<W>(this, error);\n  }\n}\n\nfunction __tsrWritableStreamAbort<W>(stream: __TsrWritableStream<W>, reason: unknown): Promise<void> {\n  const state = stream._state;\n  if (state === 'closed' || state === 'errored') return Promise.resolve();\n  stream._controller._abort(reason);\n  const pending = stream._pendingAbortRequest;\n  if (pending !== undefined) return pending.abort.promise;\n  let wasAlreadyErroring = false;\n  let abortReason = reason;\n  if (state === 'erroring') {\n    wasAlreadyErroring = true;\n    abortReason = undefined;\n  }\n  const abort = new __TsrVoidDeferred();\n  stream._pendingAbortRequest = new __TsrPendingAbort(abort, abortReason, wasAlreadyErroring);\n  if (!wasAlreadyErroring) __tsrWritableStreamStartErroring<W>(stream, abortReason);\n  return abort.promise;\n}\n\nfunction __tsrWritableStreamClose<W>(stream: __TsrWritableStream<W>): Promise<void> {\n  const state = stream._state;\n  if (state === 'closed' || state === 'errored') return Promise.reject(__tsrStateError('WritableStream is closed'));\n  const request = new __TsrVoidDeferred();\n  stream._closeRequest = request;\n  const writer = stream._writer;\n  if (writer !== undefined && stream._backpressure && state === 'writable') writer._ready.resolve();\n  const controller = stream._controller;\n  controller._queue.push(new __TsrWriteEntry(0, true, () => {}));\n  __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n  return request.promise;\n}\n\nfunction __tsrWritableStreamUpdateBackpressure<W>(stream: __TsrWritableStream<W>, backpressure: boolean): void {\n  const writer = stream._writer;\n  if (writer !== undefined && stream._backpressure !== backpressure) {\n    if (backpressure) writer._ready = new __TsrVoidDeferred();\n    else writer._ready.resolve();\n  }\n  stream._backpressure = backpressure;\n}\n\nfunction __tsrWritableStreamStartErroring<W>(stream: __TsrWritableStream<W>, reason: unknown): void {\n  const controller = stream._controller;\n  stream._state = 'erroring';\n  stream._storedError = reason;\n  const writer = stream._writer;\n  if (writer !== undefined) __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer, reason);\n  if (!__tsrWritableStreamHasOperationMarkedInFlight<W>(stream) && controller._started) {\n    __tsrWritableStreamFinishErroring<W>(stream);\n  }\n}\n\nfunction __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream: __TsrWritableStream<W>): void {\n  const closeRequest = stream._closeRequest;\n  if (closeRequest !== undefined) {\n    closeRequest.reject(stream._storedError);\n    stream._closeRequest = undefined;\n  }\n  const writer = stream._writer;\n  if (writer !== undefined) {\n    __tsrHandled(writer._close.promise);\n    writer._close.reject(stream._storedError);\n  }\n}\n\nfunction __tsrWritableStreamHasOperationMarkedInFlight<W>(stream: __TsrWritableStream<W>): boolean {\n  return stream._inFlightWriteRequest !== undefined || stream._inFlightCloseRequest !== undefined;\n}\n\nfunction __tsrWritableStreamFinishInFlightWriteWithError<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  const request = stream._inFlightWriteRequest;\n  if (request !== undefined) request.reject(error);\n  stream._inFlightWriteRequest = undefined;\n  __tsrWritableStreamDealWithRejection<W>(stream, error);\n}\n\nfunction __tsrWritableStreamFinishInFlightWrite<W>(stream: __TsrWritableStream<W>): void {\n  const request = stream._inFlightWriteRequest;\n  if (request !== undefined) request.resolve();\n  stream._inFlightWriteRequest = undefined;\n}\n\nfunction __tsrWritableStreamFinishInFlightCloseWithError<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  const request = stream._inFlightCloseRequest;\n  if (request !== undefined) request.reject(error);\n  stream._inFlightCloseRequest = undefined;\n  const pending = stream._pendingAbortRequest;\n  if (pending !== undefined) {\n    pending.abort.reject(error);\n    stream._pendingAbortRequest = undefined;\n  }\n  __tsrWritableStreamDealWithRejection<W>(stream, error);\n}\n\nfunction __tsrWritableStreamFinishInFlightClose<W>(stream: __TsrWritableStream<W>): void {\n  const request = stream._inFlightCloseRequest;\n  if (request !== undefined) request.resolve();\n  stream._inFlightCloseRequest = undefined;\n  if (stream._state === 'erroring') {\n    stream._storedError = undefined;\n    const pending = stream._pendingAbortRequest;\n    if (pending !== undefined) {\n      pending.abort.resolve();\n      stream._pendingAbortRequest = undefined;\n    }\n  }\n  stream._state = 'closed';\n  const writer = stream._writer;\n  if (writer !== undefined) writer._close.resolve();\n}\n\nfunction __tsrWritableStreamFinishErroring<W>(stream: __TsrWritableStream<W>): void {\n  stream._state = 'errored';\n  const controller = stream._controller;\n  controller._queue = [];\n  controller._queueTotalSize = 0;\n  const storedError = stream._storedError;\n  const requests = stream._writeRequests.slice();\n  stream._writeRequests = [];\n  for (const request of requests) request.reject(storedError);\n  const abortRequest = stream._pendingAbortRequest;\n  if (abortRequest === undefined) {\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n    return;\n  }\n  stream._pendingAbortRequest = undefined;\n  if (abortRequest.wasAlreadyErroring) {\n    abortRequest.abort.reject(storedError);\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n    return;\n  }\n  const abort = controller._abortAlgorithm;\n  const result = abort !== undefined ? abort(abortRequest.reason) : Promise.resolve();\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  result.then(() => {\n    abortRequest.abort.resolve();\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n  }, (error: unknown) => {\n    abortRequest.abort.reject(error);\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n  });\n}\n\nfunction __tsrWritableStreamDealWithRejection<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  if (stream._state === 'writable') {\n    __tsrWritableStreamStartErroring<W>(stream, error);\n    return;\n  }\n  __tsrWritableStreamFinishErroring<W>(stream);\n}\n\nfunction __tsrWritableStreamCloseQueuedOrInFlight<W>(stream: __TsrWritableStream<W>): boolean {\n  return stream._closeRequest !== undefined || stream._inFlightCloseRequest !== undefined;\n}\n\nfunction __tsrWritableStreamDefaultWriterWrite<W>(writer: __TsrWritableStreamDefaultWriter<W>, chunk: W): Promise<void> {\n  const stream = writer._stream;\n  if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n  const controller = stream._controller;\n  const chunkSize = __tsrWritableStreamDefaultControllerGetChunkSize<W>(controller, chunk);\n  if (stream !== writer._stream) return Promise.reject(__tsrStateError('Mismatched WritableStreams'));\n  const state = stream._state;\n  if (state === 'errored') return Promise.reject(stream._storedError);\n  if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) || state === 'closed') {\n    return Promise.reject(__tsrStateError('WritableStream is closed'));\n  }\n  if (state === 'erroring') return Promise.reject(stream._storedError);\n  const request = new __TsrVoidDeferred();\n  stream._writeRequests.push(request);\n  __tsrWritableStreamDefaultControllerWrite<W>(controller, chunk, chunkSize);\n  return request.promise;\n}\n\nfunction __tsrWritableStreamDefaultWriterRelease<W>(writer: __TsrWritableStreamDefaultWriter<W>): void {\n  const stream = writer._stream;\n  if (stream === undefined) return;\n  const released = __tsrStateError('Writer has been released');\n  __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer, released);\n  __tsrWritableStreamDefaultWriterEnsureClosedPromiseRejected<W>(writer, released);\n  stream._writer = undefined;\n  writer._stream = undefined;\n}\n\nfunction __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer: __TsrWritableStreamDefaultWriter<W>,\n    error: unknown): void {\n  if (writer._ready.pending) writer._ready.reject(error);\n  else writer._ready = new __TsrVoidDeferred(true, error, true);\n  __tsrHandled(writer._ready.promise);\n}\n\nfunction __tsrWritableStreamDefaultWriterEnsureClosedPromiseRejected<W>(writer: __TsrWritableStreamDefaultWriter<W>,\n    error: unknown): void {\n  if (writer._close.pending) writer._close.reject(error);\n  else writer._close = new __TsrVoidDeferred(true, error, true);\n  __tsrHandled(writer._close.promise);\n}\n\nfunction __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<W>(writer: __TsrWritableStreamDefaultWriter<W>): Promise<void> {\n  const stream = writer._stream;\n  if (stream === undefined) return Promise.resolve();\n  const state = stream._state;\n  if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) || state === 'closed') return Promise.resolve();\n  if (state === 'errored') return Promise.reject(stream._storedError);\n  return __tsrWritableStreamClose<W>(stream);\n}\n\nfunction __tsrWritableStreamDefaultControllerWrite<W>(controller: __TsrWritableStreamDefaultController<W>, chunk: W,\n    chunkSize: number): void {\n  try {\n    const size = __tsrChunkSize(chunkSize);\n    controller._queue.push(new __TsrWriteEntry(size, false,\n      () => __tsrWritableStreamDefaultControllerProcessWrite<W>(controller, chunk)));\n    controller._queueTotalSize += size;\n  } catch (error) {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller, error);\n    return;\n  }\n  const stream = controller._stream;\n  if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && stream._state === 'writable') {\n    __tsrWritableStreamUpdateBackpressure<W>(stream, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n  }\n  __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n}\n\nfunction __tsrWritableStreamDefaultControllerProcessWrite<W>(controller: __TsrWritableStreamDefaultController<W>,\n    chunk: W): void {\n  const stream = controller._stream;\n  stream._inFlightWriteRequest = stream._writeRequests.shift();\n  const write = controller._writeAlgorithm;\n  const result = write !== undefined ? write(chunk) : Promise.resolve();\n  result.then(() => {\n    __tsrWritableStreamFinishInFlightWrite<W>(stream);\n    const state = stream._state;\n    const entry = controller._queue.shift();\n    if (entry !== undefined) controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n    if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && state === 'writable') {\n      __tsrWritableStreamUpdateBackpressure<W>(stream, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n    }\n    __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n  }, (error: unknown) => {\n    if (stream._state === 'writable') __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n    __tsrWritableStreamFinishInFlightWriteWithError<W>(stream, error);\n  });\n}\n\nfunction __tsrWritableStreamDefaultControllerProcessClose<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  const stream = controller._stream;\n  stream._inFlightCloseRequest = stream._closeRequest;\n  stream._closeRequest = undefined;\n  const entry = controller._queue.shift();\n  if (entry !== undefined) controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n  const close = controller._closeAlgorithm;\n  const sinkClosePromise = close !== undefined ? close() : Promise.resolve();\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  sinkClosePromise.then(() => __tsrWritableStreamFinishInFlightClose<W>(stream),\n    (error: unknown) => __tsrWritableStreamFinishInFlightCloseWithError<W>(stream, error));\n}\n\nfunction __tsrWritableStreamDefaultControllerGetDesiredSize<W>(controller: __TsrWritableStreamDefaultController<W>): number {\n  return controller._highWaterMark - controller._queueTotalSize;\n}\n\nfunction __tsrWritableStreamDefaultControllerGetChunkSize<W>(controller: __TsrWritableStreamDefaultController<W>,\n    chunk: W): number {\n  const size = controller._sizeAlgorithm;\n  if (size === undefined) return 1;\n  try {\n    return size(chunk);\n  } catch (error) {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller, error);\n    return 1;\n  }\n}\n\nfunction __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller: __TsrWritableStreamDefaultController<W>,\n    error: unknown): void {\n  if (controller._stream._state === 'writable') __tsrWritableStreamDefaultControllerError<W>(controller, error);\n}\n\nfunction __tsrWritableStreamDefaultControllerError<W>(controller: __TsrWritableStreamDefaultController<W>,\n    error: unknown): void {\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  __tsrWritableStreamStartErroring<W>(controller._stream, error);\n}\n\nfunction __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  controller._writeAlgorithm = undefined;\n  controller._closeAlgorithm = undefined;\n  controller._abortAlgorithm = undefined;\n  controller._sizeAlgorithm = undefined;\n}\n\nfunction __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller: __TsrWritableStreamDefaultController<W>): boolean {\n  return __tsrWritableStreamDefaultControllerGetDesiredSize<W>(controller) <= 0;\n}\n\nfunction __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  const stream = controller._stream;\n  if (!controller._started || stream._inFlightWriteRequest !== undefined) return;\n  if (stream._state === 'erroring') {\n    __tsrWritableStreamFinishErroring<W>(stream);\n    return;\n  }\n  const entry = controller._queue[0];\n  if (entry === undefined) return;\n  if (entry.close) __tsrWritableStreamDefaultControllerProcessClose<W>(controller);\n  else entry.process();\n}\n\n// ---- pipeTo\n\n// The actions a pipe shuts down with.\nconst __TSR_ABORT_DEST = 0;\nconst __TSR_CANCEL_SOURCE = 1;\nconst __TSR_CLOSE_DEST = 2;\n// The pipe's signal aborted: abort the destination and cancel the source, as not prevented.\nconst __TSR_SIGNAL_ACTIONS = 3;\n\nclass __TsrPipeState {\n  currentWrite: Promise<void> = Promise.resolve();\n  shuttingDown = false;\n}\n\nclass __TsrPipe<T> {\n  source: __TsrReadableStream<T>;\n  dest: __TsrWritableStream<T>;\n  reader: __TsrReadableStreamDefaultReader<T>;\n  writer: __TsrWritableStreamDefaultWriter<T>;\n  preventClose: boolean;\n  preventAbort: boolean;\n  preventCancel: boolean;\n  state = new __TsrPipeState();\n  promise = new __TsrVoidDeferred();\n  signal: AbortSignal | undefined = undefined;\n  abortListener: () => void = () => {};\n\n  constructor(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>, reader: __TsrReadableStreamDefaultReader<T>,\n      writer: __TsrWritableStreamDefaultWriter<T>, preventClose: boolean, preventAbort: boolean, preventCancel: boolean) {\n    this.source = source;\n    this.dest = dest;\n    this.reader = reader;\n    this.writer = writer;\n    this.preventClose = preventClose;\n    this.preventAbort = preventAbort;\n    this.preventCancel = preventCancel;\n  }\n\n  finalize(rejected: boolean, error: unknown): void {\n    __tsrWritableStreamDefaultWriterRelease<T>(this.writer);\n    __tsrReadableStreamReaderGenericRelease<T>(this.reader);\n    const signal = this.signal;\n    if (signal !== undefined) signal.removeEventListener('abort', this.abortListener);\n    if (rejected) this.promise.reject(error);\n    else this.promise.resolve();\n  }\n\n  action(kind: number, error: unknown): Promise<void> {\n    if (kind === __TSR_SIGNAL_ACTIONS) {\n      const promises: Promise<void>[] = [];\n      if (!this.preventAbort) {\n        promises.push(this.dest._state === 'writable' ? __tsrWritableStreamAbort<T>(this.dest, error) : Promise.resolve());\n      }\n      if (!this.preventCancel) {\n        promises.push(this.source._state === 'readable' ? __tsrReadableStreamCancel<T>(this.source, error) : Promise.resolve());\n      }\n      return __tsrSafePromiseAll(promises);\n    }\n    if (kind === __TSR_ABORT_DEST) return __tsrWritableStreamAbort<T>(this.dest, error);\n    if (kind === __TSR_CANCEL_SOURCE) return __tsrReadableStreamCancel<T>(this.source, error);\n    return __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<T>(this.writer);\n  }\n\n  complete(kind: number, actionError: unknown, rejected: boolean, originalError: unknown): void {\n    this.action(kind, actionError).then(() => this.finalize(rejected, originalError),\n      (error: unknown) => this.finalize(true, error));\n  }\n\n  shutdownWithAnAction(kind: number, actionError: unknown, rejected: boolean, originalError: unknown): void {\n    if (this.state.shuttingDown) return;\n    this.state.shuttingDown = true;\n    if (this.dest._state === 'writable' && !__tsrWritableStreamCloseQueuedOrInFlight<T>(this.dest)) {\n      __tsrPipeWaitForCurrentWrite(this.state).then(() => this.complete(kind, actionError, rejected, originalError),\n        (error: unknown) => this.finalize(true, error));\n      return;\n    }\n    this.complete(kind, actionError, rejected, originalError);\n  }\n\n  shutdown(rejected: boolean, error: unknown): void {\n    if (this.state.shuttingDown) return;\n    this.state.shuttingDown = true;\n    if (this.dest._state === 'writable' && !__tsrWritableStreamCloseQueuedOrInFlight<T>(this.dest)) {\n      __tsrPipeWaitForCurrentWrite(this.state).then(() => this.finalize(rejected, error),\n        (failure: unknown) => this.finalize(true, failure));\n      return;\n    }\n    this.finalize(rejected, error);\n  }\n\n  sourceErrored(error: unknown): void {\n    if (!this.preventAbort) this.shutdownWithAnAction(__TSR_ABORT_DEST, error, true, error);\n    else this.shutdown(true, error);\n  }\n\n  destErrored(error: unknown): void {\n    if (!this.preventCancel) this.shutdownWithAnAction(__TSR_CANCEL_SOURCE, error, true, error);\n    else this.shutdown(true, error);\n  }\n\n  // abortAlgorithm: the signal's reason (a DOMException or the program's value) is the error.\n  aborted(reason: unknown): void {\n    this.shutdownWithAnAction(__TSR_SIGNAL_ACTIONS, reason, true, reason);\n  }\n\n  sourceClosed(): void {\n    if (!this.preventClose) this.shutdownWithAnAction(__TSR_CLOSE_DEST, undefined, false, undefined);\n    else this.shutdown(false, undefined);\n  }\n}\n\nclass __TsrPipeCount {\n  value = 1;\n}\n\n// SafePromiseAll: each promise followed by a promise of Node.js's SafePromise, all of them by\n// SafePromise.all (as Promise.all settles), and that by the result.\nfunction __tsrSafePromiseAll(promises: Promise<void>[]): Promise<void> {\n  return new Promise<void>((resolve, reject) => {\n    const all = new __TsrVoidDeferred();\n    const remaining = new __TsrPipeCount();\n    for (const promise of promises) {\n      const wrapped = new Promise<void>((done, fail) => { promise.then(() => done(), (error: unknown) => fail(error)); });\n      remaining.value++;\n      wrapped.then(() => {\n        remaining.value--;\n        if (remaining.value === 0) all.resolve();\n      }, (error: unknown) => all.reject(error));\n    }\n    remaining.value--;\n    if (remaining.value === 0) all.resolve();\n    all.promise.then(() => resolve(), (error: unknown) => reject(error));\n  });\n}\n\nfunction __tsrReadableStreamPipeTo<T>(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>,\n    preventClose: boolean, preventAbort: boolean, preventCancel: boolean,\n    signal: AbortSignal | undefined): Promise<void> {\n  // The reader and writer throw (and the pipe rejects) only when the stream is locked.\n  if (source._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));\n  if (dest._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n  const reader = new __TsrReadableStreamDefaultReader<T>(source);\n  const writer = new __TsrWritableStreamDefaultWriter<T>(dest);\n  source._disturbed = true;\n  const pipe = new __TsrPipe<T>(source, dest, reader, writer, preventClose, preventAbort, preventCancel);\n  if (signal !== undefined) {\n    if (signal.aborted) {\n      pipe.aborted(signal.reason);\n      return pipe.promise.promise;\n    }\n    // addAbortListener: a listener run once.\n    pipe.signal = signal;\n    pipe.abortListener = () => pipe.aborted(signal.reason);\n    signal.addEventListener('abort', pipe.abortListener, { once: true });\n  }\n  __tsrHandled(__tsrPipeRun<T>(pipe.state, reader, writer));\n  // watchErrored(source), watchErrored(dest), watchClosed(source)\n  if (source._state === 'errored') pipe.sourceErrored(source._storedError);\n  else reader._close.promise.then(undefined, (error: unknown) => pipe.sourceErrored(error));\n  if (dest._state === 'errored') pipe.destErrored(dest._storedError);\n  else writer._close.promise.then(undefined, (error: unknown) => pipe.destErrored(error));\n  if (source._state === 'closed') pipe.sourceClosed();\n  else reader._close.promise.then(() => pipe.sourceClosed(), () => {});\n  if (__tsrWritableStreamCloseQueuedOrInFlight<T>(dest) || dest._state === 'closed') {\n    const error = __tsrStateError('Destination WritableStream is closed');\n    if (!preventCancel) pipe.shutdownWithAnAction(__TSR_CANCEL_SOURCE, error, true, error);\n    else pipe.shutdown(true, error);\n  }\n  return pipe.promise.promise;\n}\n\nasync function __tsrPipeWaitForCurrentWrite(state: __TsrPipeState): Promise<void> {\n  const write = state.currentWrite;\n  await write;\n  if (write !== state.currentWrite) await __tsrPipeWaitForCurrentWrite(state);\n}\n\nasync function __tsrPipeStep<T>(state: __TsrPipeState, reader: __TsrReadableStreamDefaultReader<T>,\n    writer: __TsrWritableStreamDefaultWriter<T>): Promise<boolean> {\n  if (state.shuttingDown) return true;\n  await writer._ready.promise;\n  const done = new __TsrDeferred<boolean>();\n  __tsrReadableStreamDefaultReaderRead<T>(reader, new __TsrReadRequest<T>(\n    (chunk: T) => {\n      state.currentWrite = __tsrWritableStreamDefaultWriterWrite<T>(writer, chunk);\n      __tsrHandled(state.currentWrite);\n      done.resolve(false);\n    },\n    () => done.resolve(true),\n    (error: unknown) => done.reject(error)));\n  return done.promise;\n}\n\nasync function __tsrPipeRun<T>(state: __TsrPipeState, reader: __TsrReadableStreamDefaultReader<T>,\n    writer: __TsrWritableStreamDefaultWriter<T>): Promise<void> {\n  while (!await __tsrPipeStep<T>(state, reader, writer));\n}\n\n// ---- TransformStream\n\ninterface __TsrTransformer<I, O> {\n  startSync?: (controller: __TsrTransformStreamDefaultController<O>) => void;\n  startAsync?: (controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  transformSync?: (chunk: I, controller: __TsrTransformStreamDefaultController<O>) => void;\n  transformAsync?: (chunk: I, controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  flushSync?: (controller: __TsrTransformStreamDefaultController<O>) => void;\n  flushAsync?: (controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  cancelSync?: (reason: unknown) => void;\n  cancelAsync?: (reason: unknown) => Promise<void>;\n}\n\n// A transform stream's state; the stream's sides reach it through their algorithms.\nclass __TsrTransformState<I, O> {\n  readable: __TsrReadableStream<O> | undefined = undefined;\n  writable: __TsrWritableStream<I> | undefined = undefined;\n  backpressure = false;\n  backpressureChange: __TsrVoidDeferred | undefined = undefined;\n  transformAlgorithm: ((chunk: I) => Promise<void>) | undefined = undefined;\n  flushAlgorithm: (() => Promise<void>) | undefined = undefined;\n  cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  finishPromise: Promise<void> | undefined = undefined;\n}\n\nclass __TsrTransformStream<I, O> {\n  _state: __TsrTransformState<I, O>;\n  _controller: __TsrTransformStreamDefaultController<O>;\n\n  constructor(transformer: __TsrTransformer<I, O> = {}, writableStrategy: __TsrQueuingStrategy<I> = {},\n      readableStrategy: __TsrQueuingStrategy<O> = {}) {\n    const readableHighWaterMark = __tsrHighWaterMark(readableStrategy.highWaterMark, 0);\n    const readableSize = readableStrategy.size;\n    const writableHighWaterMark = __tsrHighWaterMark(writableStrategy.highWaterMark, 1);\n    const writableSize = writableStrategy.size;\n    const startPromise = new __TsrVoidDeferred();\n    const state = new __TsrTransformState<I, O>();\n    state.writable = __tsrCreateWritableStream<I>((): Promise<void> => startPromise.promise,\n      (chunk: I) => __tsrTransformStreamDefaultSinkWriteAlgorithm<I, O>(state, chunk),\n      () => __tsrTransformStreamDefaultSinkCloseAlgorithm<I, O>(state),\n      (reason: unknown) => __tsrTransformStreamDefaultSinkAbortAlgorithm<I, O>(state, reason),\n      writableHighWaterMark, writableSize);\n    const readable = __tsrCreateReadableStream<O>((): Promise<void> => startPromise.promise,\n      () => __tsrTransformStreamDefaultSourcePullAlgorithm<I, O>(state),\n      (reason: unknown) => __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(state, reason),\n      readableHighWaterMark, readableSize);\n    state.readable = readable;\n    __tsrTransformStreamSetBackpressure<I, O>(state, true);\n    const controller = new __TsrTransformStreamDefaultController<O>(readable,\n      (error: unknown) => __tsrTransformStreamError<I, O>(state, error),\n      () => __tsrTransformStreamDefaultControllerTerminate<I, O>(state),\n      (chunk: O) => __tsrTransformStreamDefaultControllerEnqueue<I, O>(state, chunk));\n    this._state = state;\n    this._controller = controller;\n    const transformSync = transformer.transformSync;\n    const transformAsync = transformer.transformAsync;\n    const flushSync = transformer.flushSync;\n    const flushAsync = transformer.flushAsync;\n    const cancelSync = transformer.cancelSync;\n    const cancelAsync = transformer.cancelAsync;\n    if (transformAsync !== undefined) state.transformAlgorithm = (chunk: I): Promise<void> => __tsrPromiseCall(() => transformAsync(chunk, controller));\n    else if (transformSync !== undefined) state.transformAlgorithm = (chunk: I): Promise<void> => __tsrVoidCall(() => transformSync(chunk, controller));\n    if (flushAsync !== undefined) state.flushAlgorithm = (): Promise<void> => __tsrPromiseCall(() => flushAsync(controller));\n    else if (flushSync !== undefined) state.flushAlgorithm = (): Promise<void> => __tsrVoidCall(() => flushSync(controller));\n    else state.flushAlgorithm = (): Promise<void> => __tsrVoidCall(() => {});\n    if (cancelAsync !== undefined) state.cancelAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => cancelAsync(reason));\n    else if (cancelSync !== undefined) state.cancelAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => cancelSync(reason));\n    else state.cancelAlgorithm = (): Promise<void> => __tsrVoidCall(() => {});\n    const startAsync = transformer.startAsync;\n    const startSync = transformer.startSync;\n    if (startAsync !== undefined) {\n      startPromise.resolveWith(startAsync(controller));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      startPromise.resolve();\n    }\n  }\n\n  get readable(): __TsrReadableStream<O> {\n    return this._state.readable!;\n  }\n\n  get writable(): __TsrWritableStream<I> {\n    return this._state.writable!;\n  }\n}\n\nclass __TsrTransformStreamDefaultController<O> {\n  _readable: __TsrReadableStream<O>;\n  _error: (error: unknown) => void;\n  _terminate: () => void;\n  _enqueue: (chunk: O) => void;\n  constructor(readable: __TsrReadableStream<O>, error: (error: unknown) => void, terminate: () => void,\n      enqueue: (chunk: O) => void) {\n    this._readable = readable;\n    this._error = error;\n    this._terminate = terminate;\n    this._enqueue = enqueue;\n  }\n\n  get desiredSize(): number | null {\n    return __tsrReadableStreamDefaultControllerGetDesiredSize<O>(this._readable._controller);\n  }\n\n  enqueue(chunk: O): void {\n    this._enqueue(chunk);\n  }\n\n  error(reason: unknown = undefined): void {\n    this._error(reason);\n  }\n\n  terminate(): void {\n    this._terminate();\n  }\n}\n\nfunction __tsrTransformStreamError<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrReadableStreamDefaultControllerError<O>(stream.readable!._controller, error);\n  __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, error);\n}\n\nfunction __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(stream.writable!._controller, error);\n  __tsrTransformStreamUnblockWrite<I, O>(stream);\n}\n\nfunction __tsrTransformStreamUnblockWrite<I, O>(stream: __TsrTransformState<I, O>): void {\n  if (stream.backpressure) __tsrTransformStreamSetBackpressure<I, O>(stream, false);\n}\n\nfunction __tsrTransformStreamSetBackpressure<I, O>(stream: __TsrTransformState<I, O>, backpressure: boolean): void {\n  const change = stream.backpressureChange;\n  if (change !== undefined) change.resolve();\n  stream.backpressureChange = new __TsrVoidDeferred();\n  stream.backpressure = backpressure;\n}\n\nfunction __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream: __TsrTransformState<I, O>): void {\n  stream.transformAlgorithm = undefined;\n  stream.flushAlgorithm = undefined;\n  stream.cancelAlgorithm = undefined;\n}\n\nfunction __tsrTransformStreamDefaultControllerEnqueue<I, O>(stream: __TsrTransformState<I, O>, chunk: O): void {\n  const readable = stream.readable!;\n  const readableController = readable._controller;\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<O>(readableController)) {\n    throw __tsrStateError('Unable to enqueue');\n  }\n  try {\n    __tsrReadableStreamDefaultControllerEnqueue<O>(readableController, chunk);\n  } catch (error) {\n    __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, error);\n    throw readable._storedError;\n  }\n  const backpressure = __tsrReadableStreamDefaultControllerHasBackpressure<O>(readableController);\n  if (backpressure !== stream.backpressure) __tsrTransformStreamSetBackpressure<I, O>(stream, true);\n}\n\nfunction __tsrTransformStreamDefaultControllerError<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrTransformStreamError<I, O>(stream, error);\n}\n\nasync function __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream: __TsrTransformState<I, O>,\n    chunk: I): Promise<void> {\n  try {\n    const transform = stream.transformAlgorithm;\n    if (transform !== undefined) return await transform(chunk);\n  } catch (error) {\n    __tsrTransformStreamError<I, O>(stream, error);\n    throw error;\n  }\n}\n\nfunction __tsrTransformStreamDefaultControllerTerminate<I, O>(stream: __TsrTransformState<I, O>): void {\n  __tsrReadableStreamDefaultControllerClose<O>(stream.readable!._controller);\n  __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, __tsrStateError('TransformStream has been terminated'));\n}\n\nfunction __tsrTransformStreamDefaultSinkWriteAlgorithm<I, O>(stream: __TsrTransformState<I, O>, chunk: I): Promise<void> {\n  const change = stream.backpressureChange;\n  if (stream.backpressure && change !== undefined) {\n    return change.promise.then(() => {\n      const writable = stream.writable!;\n      if (writable._state === 'erroring') throw writable._storedError;\n      return __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream, chunk);\n    });\n  }\n  return __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream, chunk);\n}\n\nasync function __tsrTransformStreamDefaultSinkAbortAlgorithm<I, O>(stream: __TsrTransformState<I, O>,\n    reason: unknown): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const readable = stream.readable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const cancel = stream.cancelAlgorithm;\n  const cancelPromise = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  cancelPromise.then(() => {\n    if (readable._state === 'errored') deferred.reject(readable._storedError);\n    else {\n      __tsrReadableStreamDefaultControllerError<O>(readable._controller, reason);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrReadableStreamDefaultControllerError<O>(readable._controller, error);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\nfunction __tsrTransformStreamDefaultSinkCloseAlgorithm<I, O>(stream: __TsrTransformState<I, O>): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const readable = stream.readable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const flush = stream.flushAlgorithm;\n  const flushPromise = flush !== undefined ? flush() : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  flushPromise.then(() => {\n    if (readable._state === 'errored') deferred.reject(readable._storedError);\n    else {\n      __tsrReadableStreamDefaultControllerClose<O>(readable._controller);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrReadableStreamDefaultControllerError<O>(readable._controller, error);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\nfunction __tsrTransformStreamDefaultSourcePullAlgorithm<I, O>(stream: __TsrTransformState<I, O>): Promise<void> {\n  __tsrTransformStreamSetBackpressure<I, O>(stream, false);\n  const change = stream.backpressureChange;\n  return change !== undefined ? change.promise : Promise.resolve();\n}\n\nfunction __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(stream: __TsrTransformState<I, O>,\n    reason: unknown): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const writable = stream.writable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const cancel = stream.cancelAlgorithm;\n  const cancelPromise = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  cancelPromise.then(() => {\n    if (writable._state === 'errored') deferred.reject(writable._storedError);\n    else {\n      __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(writable._controller, reason);\n      __tsrTransformStreamUnblockWrite<I, O>(stream);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(writable._controller, error);\n    __tsrTransformStreamUnblockWrite<I, O>(stream);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\n// `DecompressionStream`: Node.js's zlib stream behind a readable and a writable side. The\n// inflater (native/src/host/zlib.rs) decodes each write in Node.js's passes, so the chunks are\n// Node.js's; a write is decoded in a later turn of the event loop, as Node.js's thread pool does.\ndeclare function __tsrInflaterOpen(format: number): number;\ndeclare function __tsrInflaterWrite(inflater: number, chunk: Uint8Array): number;\ndeclare function __tsrInflaterFinish(inflater: number): number;\ndeclare function __tsrInflaterChunk(inflater: number): Uint8Array;\ndeclare function __tsrInflaterClose(inflater: number): void;\n\nfunction __tsrInflaterTurn(): Promise<void> {\n  return new Promise<void>((resolve) => { setImmediate(() => resolve()); });\n}\n\nasync function __tsrInflaterWriteChunk(inflater: number, chunk: Uint8Array,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  // Node.js's zlib stream reports an error from the data by erroring both sides; the write\n  // itself succeeds.\n  let count = 0;\n  try {\n    count = __tsrInflaterWrite(inflater, chunk);\n  } catch (error) {\n    // The passes before the error still pushed their chunks.\n    for (;;) {\n      const chunk = __tsrInflaterChunk(inflater);\n      if (!chunk.length) break;\n      controller.enqueue(chunk);\n    }\n    __tsrInflaterClose(inflater);\n    controller.error(error);\n    return;\n  }\n  for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));\n}\n\nasync function __tsrInflaterFlush(inflater: number,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  let count = 0;\n  try {\n    count = __tsrInflaterFinish(inflater);\n  } finally {\n    // (An error ends the stream: its inflater is no longer needed.)\n    for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));\n    __tsrInflaterClose(inflater);\n  }\n}\n\n// A format computed at run time (of a union of the formats): the inflater's mode.\nfunction __tsrDecompressionFormat(format: string): number {\n  return format === 'deflate' ? 0 : format === 'deflate-raw' ? 1 : 2;\n}\n\nclass __TsrDecompressionStream {\n  _transform: __TsrTransformStream<Uint8Array, Uint8Array>;\n  constructor(format: number) {\n    const inflater = __tsrInflaterOpen(format);\n    // Node.js's adapters: the writable side counts chunks up to the zlib stream's 16 KiB\n    // high water mark, the readable side counts bytes up to it.\n    this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({\n      transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrInflaterWriteChunk(inflater, chunk.slice(), controller),\n      flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrInflaterFlush(inflater, controller),\n      cancelSync: (reason: unknown): void => { __tsrInflaterClose(inflater); },\n    }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });\n  }\n\n  get readable(): __TsrReadableStream<Uint8Array> {\n    return this._transform.readable;\n  }\n\n  get writable(): __TsrWritableStream<Uint8Array> {\n    return this._transform.writable;\n  }\n}\n\n// `CompressionStream`: Node.js's zlib stream with default options behind a readable and a\n// writable side, as `DecompressionStream`. The deflater (native/src/host/zlib.rs) compresses each\n// write in Node.js's passes, so the chunks are Node.js's.\ndeclare function __tsrDeflaterOpen(format: number): number;\ndeclare function __tsrDeflaterWrite(deflater: number, chunk: Uint8Array): number;\ndeclare function __tsrDeflaterFinish(deflater: number): number;\ndeclare function __tsrDeflaterChunk(deflater: number): Uint8Array;\ndeclare function __tsrDeflaterClose(deflater: number): void;\n\nasync function __tsrDeflaterWriteChunk(deflater: number, chunk: Uint8Array,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  const count = __tsrDeflaterWrite(deflater, chunk);\n  for (let i = 0; i < count; i++) controller.enqueue(__tsrDeflaterChunk(deflater));\n}\n\nasync function __tsrDeflaterFlush(deflater: number,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  const count = __tsrDeflaterFinish(deflater);\n  for (let i = 0; i < count; i++) controller.enqueue(__tsrDeflaterChunk(deflater));\n  __tsrDeflaterClose(deflater);\n}\n\nclass __TsrCompressionStream {\n  _transform: __TsrTransformStream<Uint8Array, Uint8Array>;\n  constructor(format: number) {\n    const deflater = __tsrDeflaterOpen(format);\n    this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({\n      transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrDeflaterWriteChunk(deflater, chunk.slice(), controller),\n      flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrDeflaterFlush(deflater, controller),\n      cancelSync: (reason: unknown): void => { __tsrDeflaterClose(deflater); },\n    }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });\n  }\n\n  get readable(): __TsrReadableStream<Uint8Array> {\n    return this._transform.readable;\n  }\n\n  get writable(): __TsrWritableStream<Uint8Array> {\n    return this._transform.writable;\n  }\n}\n".replace(/^(?:\/\/[^\n]*\n)+/u, "");
 var NAMES = /* @__PURE__ */ new Map([
   ["ReadableStream", "__TsrReadableStream"],
   ["ReadableStreamDefaultReader", "__TsrReadableStreamDefaultReader"],
@@ -26979,7 +27083,8 @@ var NAMES = /* @__PURE__ */ new Map([
   ["QueuingStrategy", "__TsrQueuingStrategy"],
   ["StreamPipeOptions", "__TsrPipeOptions"],
   ["ReadableWritablePair", "__TsrReadableWritablePair"],
-  ["DecompressionStream", "__TsrDecompressionStream"]
+  ["DecompressionStream", "__TsrDecompressionStream"],
+  ["CompressionStream", "__TsrCompressionStream"]
 ]);
 var UNSUPPORTED = /* @__PURE__ */ new Map([
   ["ReadableStreamBYOBReader", "BYOB readers and requests are unsupported: they read into the reader's own buffer, whose views would need shared ArrayBuffers (see docs/language/host-apis.md#streams)"],
@@ -26988,8 +27093,7 @@ var UNSUPPORTED = /* @__PURE__ */ new Map([
   ["UnderlyingDefaultSource", "the standard library's UnderlyingDefaultSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call"],
   ["UnderlyingByteSource", "the standard library's UnderlyingByteSource type does not say which callbacks return promises; write the byte source in the ReadableStream constructor call"],
   ["UnderlyingSink", "the standard library's UnderlyingSink type does not say which callbacks return promises; give the sink its own type (a class or an object type) or write it in the WritableStream constructor call"],
-  ["Transformer", "the standard library's Transformer type does not say which callbacks return promises; give the transformer its own type (a class or an object type) or write it in the TransformStream constructor call"],
-  ["CompressionStream", "CompressionStream is unsupported: Node.js compresses with its own zlib build, whose output no Rust crate reproduces (see the Compression section of docs/language/host-apis.md)"]
+  ["Transformer", "the standard library's Transformer type does not say which callbacks return promises; give the transformer its own type (a class or an object type) or write it in the TransformStream constructor call"]
 ]);
 var MEMBERS2 = {
   ReadableStream: ["locked", "cancel", "getReader", "pipeThrough", "pipeTo", "tee", "values"],
@@ -27001,7 +27105,8 @@ var MEMBERS2 = {
   WritableStreamDefaultController: ["error", "signal"],
   TransformStream: ["readable", "writable"],
   TransformStreamDefaultController: ["desiredSize", "enqueue", "error", "terminate"],
-  DecompressionStream: ["readable", "writable"]
+  DecompressionStream: ["readable", "writable"],
+  CompressionStream: ["readable", "writable"]
 };
 var CALLBACKS = {
   ReadableStream: ["start", "pull", "cancel"],
@@ -27418,7 +27523,7 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
           if (from && !(name === "ReadableStream" && parent.name.text === "from" && typescript_default.isCallExpression(parent.parent))) {
             fail3(parent, `${name}.${parent.name.text} is unsupported`);
           }
-          if (constructed && !["ReadableStream", "WritableStream", "TransformStream", "DecompressionStream"].includes(name)) {
+          if (constructed && !["ReadableStream", "WritableStream", "TransformStream", "DecompressionStream", "CompressionStream"].includes(name)) {
             fail3(parent, `new ${name}(...) is unsupported`);
           }
           if (!constructed && !from) replace(node, NAMES.get(name));
@@ -27479,9 +27584,9 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
           for (const arg of args) typescript_default.forEachChild(arg, visit);
           return;
         }
-        if (name === "DecompressionStream") {
+        if (name === "DecompressionStream" || name === "CompressionStream") {
           const [format] = args;
-          const message = "DecompressionStream takes a format that is 'gzip', 'deflate' or 'deflate-raw' (a literal, or a string of a union of them)";
+          const message = `${name} takes a format that is 'gzip', 'deflate' or 'deflate-raw' (a literal, or a string of a union of them)`;
           if (!format || typescript_default.isSpreadElement(format) || args.length > 1) fail3(format ?? node, message);
           replace(node.expression, NAMES.get(name));
           if (typescript_default.isStringLiteralLike(format)) {
@@ -27551,9 +27656,9 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
             }
             if (owner === "ReadableStream" && (member === "pipeTo" || member === "pipeThrough")) pipeOptions(call.arguments[1]);
             const pair = call.arguments[0];
-            if (owner === "ReadableStream" && member === "pipeThrough" && pair && ["TransformStream", "DecompressionStream"].includes(interfaceOf(checker.getTypeAtLocation(pair)))) {
+            if (owner === "ReadableStream" && member === "pipeThrough" && pair && ["TransformStream", "DecompressionStream", "CompressionStream"].includes(interfaceOf(checker.getTypeAtLocation(pair)))) {
               replace(node.name, "_pipeThroughStream");
-              if (interfaceOf(checker.getTypeAtLocation(pair)) === "DecompressionStream") insert(pair.end, "._transform");
+              if (interfaceOf(checker.getTypeAtLocation(pair)) !== "TransformStream") insert(pair.end, "._transform");
             }
             if (owner === "ReadableStream" && member === "values" && call.arguments[0]) {
               const options = call.arguments[0];
@@ -27679,7 +27784,6 @@ var CONCRETE = /* @__PURE__ */ new Set([
   "Symbol"
 ]);
 var UNSUPPORTED2 = {
-  deprecate: "util.deprecate is unsupported: Node.js's warning names the process id, which compiled code cannot reproduce",
   inherits: "util.inherits is unsupported: it rewires prototypes, which compiled classes do not have; use class extends",
   callbackify: "util.callbackify is unsupported; call the async function and pass its result to the callback"
 };
@@ -27687,6 +27791,7 @@ var hasNodeUtil = (text2) => /\bfrom\s*['"](?:node:)?util['"]|require\s*\(\s*['"
 var TYPE_FLAGS = typescript_default.TypeFormatFlags.NoTruncation | typescript_default.TypeFormatFlags.UseFullyQualifiedType;
 function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
   let changed = false;
+  let deprecations = 0;
   for (const file of files) {
     if (!hasNodeUtil(file.text) || program.isSourceFileDefaultLibrary(file) || file.isDeclarationFile) continue;
     if (lowerFile(file)) changed = true;
@@ -27760,6 +27865,9 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
     const head = [...fsImports].map((name) => `import { ${name} as __tsr_promisified_${name} } from 'node:fs/promises';`);
     if (ambient.has("format")) head.push("declare function __tsrUtilFormat(...args: unknown[]): string;");
     if (ambient.has("inspect")) head.push("declare function __tsrUtilInspect(value: unknown): string;");
+    if (ambient.has("deprecate")) {
+      head.push("declare function __tsrDeprecationWarning(id: number, hasCode: boolean, message: string, code: string): void;");
+    }
     if (head.length) list.push({ start: at, end: at, text: head.join("\n") + "\n", order: -1 });
     if (helpers.length) list.push({ start: file.end, end: file.end, text: "\n" + helpers.join("\n") + "\n" });
     return true;
@@ -27780,7 +27888,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
         return;
       }
       const call = calledAt(ref);
-      const known = name === "promisify" || name === "format" || name === "inspect" || name === "isDeepStrictEqual" || path[0] === "types" && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
+      const known = name === "promisify" || name === "format" || name === "inspect" || name === "isDeepStrictEqual" || name === "deprecate" || path[0] === "types" && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
       if (!known) fail3(ref, `util.${name} is not supported by the host layer`);
       if (!call) fail3(ref, `util.${name} must be called directly`);
       if (call.arguments.some(typescript_default.isSpreadElement)) fail3(call, `spread arguments to util.${name} are unsupported`);
@@ -27797,6 +27905,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
         return;
       }
       if (name === "isDeepStrictEqual") return deepEqual(call);
+      if (name === "deprecate") return deprecated(call);
       return typeCheck(call, path[1]);
     }
     function promisified(call) {
@@ -27881,6 +27990,56 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
       }
       const callback = parameters >= 2 ? "(__tsr_error, __tsr_value) => { if (__tsr_error) { __tsr_reject(__tsr_error); return; } __tsr_resolve(__tsr_value); }" : "(__tsr_error) => { if (__tsr_error) { __tsr_reject(__tsr_error); return; } __tsr_resolve(); }";
       return `new Promise<${result}>((__tsr_resolve, __tsr_reject) => { ${target.text}(${[...args, callback].join(", ")}); })`;
+    }
+    function deprecated(call) {
+      const [target, message, code, options] = call.arguments.map((arg) => arg && typescript_default.skipParentheses(arg));
+      if (!target || !message || options) fail3(call, "util.deprecate takes a function, a message and an optional code");
+      const literal = (node) => typescript_default.isStringLiteral(node) || typescript_default.isNoSubstitutionTemplateLiteral(node);
+      if (!literal(message)) fail3(message, "the message of util.deprecate must be a string literal");
+      const hasCode = Boolean(code) && !(typescript_default.isIdentifier(code) && code.text === "undefined");
+      if (hasCode && !literal(code)) fail3(code, "the code of util.deprecate must be a string literal");
+      if (!hasCode) {
+        const declaration2 = call.parent;
+        if (!typescript_default.isVariableDeclaration(declaration2) || declaration2.initializer !== call || !(declaration2.parent.flags & typescript_default.NodeFlags.Const) || !typescript_default.isVariableStatement(declaration2.parent.parent) || !typescript_default.isSourceFile(declaration2.parent.parent.parent)) {
+          fail3(call, "util.deprecate without a code must initialize a top-level const (each wrapper Node.js makes warns once)");
+        }
+      }
+      const fail_ = () => fail3(target, "util.deprecate takes a function the program declares, by its name");
+      if (!typescript_default.isIdentifier(target)) fail_();
+      let symbol = checker.getSymbolAtLocation(target);
+      if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const declarations2 = symbol?.declarations ?? [];
+      const [declaration] = declarations2;
+      if (declarations2.length !== 1 || declaration.getSourceFile().isDeclarationFile) fail_();
+      const fn = typescript_default.isVariableDeclaration(declaration) ? declaration.initializer && typescript_default.skipParentheses(declaration.initializer) : declaration;
+      if (!fn || !(typescript_default.isFunctionDeclaration(fn) || typescript_default.isArrowFunction(fn) || typescript_default.isFunctionExpression(fn))) fail_();
+      if (typescript_default.isVariableDeclaration(declaration) && !(declaration.parent.flags & typescript_default.NodeFlags.Const)) fail_();
+      if (fn.typeParameters?.length) fail3(target, "util.deprecate of a generic function is unsupported");
+      const signatures = checker.getTypeAtLocation(target).getCallSignatures();
+      if (signatures.length !== 1) fail3(target, "util.deprecate takes a function with one signature");
+      const typeText = (type) => checker.typeToString(type, call, TYPE_FLAGS);
+      const params = [];
+      const args = [];
+      for (const [index, parameter] of fn.parameters.entries()) {
+        if (!typescript_default.isIdentifier(parameter.name)) fail3(parameter, "util.deprecate takes a function whose parameters are plain names");
+        if (parameter.name.text === "this") fail3(parameter, "util.deprecate of a function with a this parameter is unsupported");
+        const name = `__tsr_arg${index}`;
+        const type = typeText(checker.getTypeAtLocation(parameter.name));
+        if (parameter.dotDotDotToken) {
+          params.push(`...${name}: ${type}`);
+          args.push(`...${name}`);
+        } else {
+          params.push(`${name}${parameter.questionToken || parameter.initializer ? "?" : ""}: ${type}`);
+          args.push(name);
+        }
+      }
+      const result = typeText(signatures[0].getReturnType());
+      const id = deprecations++;
+      ambient.add("deprecate");
+      const warn = `__tsrDeprecationWarning(${id}, ${hasCode}, ${message.getText(file)}, ${hasCode ? code.getText(file) : "''"})`;
+      const wrapper = `(${params.join(", ")}): ${result} => { ${warn}; return ${target.text}(${args.join(", ")}); }`;
+      const bare = typescript_default.isVariableDeclaration(call.parent) && call.parent.initializer === call;
+      overrides2.set(call, () => bare ? wrapper : `(${wrapper})`);
     }
     function deepEqual(call) {
       if (call.arguments.length !== 2) fail3(call, "util.isDeepStrictEqual takes two values");
@@ -36800,6 +36959,10 @@ function pluralOperands(int, frac, e = 0) {
     const moved = frac.padEnd(e, "0");
     int = (int + moved.slice(0, e)).replace(/^0+(?=\d)/u, "");
     frac = moved.slice(e);
+  } else if (e < 0) {
+    const moved = int.padStart(1 - e, "0");
+    frac = moved.slice(e) + frac;
+    int = moved.slice(0, e).replace(/^0+(?=\d)/u, "");
   }
   const trimmed = frac.replace(/0+$/u, "");
   const fraction = (digits) => Number(digits.slice(0, 19) || "0");
@@ -36919,7 +37082,7 @@ function roundAt({ N, Q }, m, increment, mode, negative) {
     rem = 0n;
     den = 1n;
   } else {
-    den = 10n ** BigInt(m - Q);
+    den = 10n ** BigInt(Math.min(m - Q, N.toString().length + 2));
     U = N / den;
     rem = N % den;
   }
@@ -37012,13 +37175,26 @@ function group(int, { primary, secondary, minGrouping }) {
   return groups;
 }
 function quantity(spec, x) {
-  const negative = x < 0 || Object.is(x, -0);
+  const exact = typeof x === "object";
+  const negative = exact ? x.negative : x < 0 || Object.is(x, -0);
   const { type, increment } = spec.rounding;
-  let value = type === "f" && increment !== 1 && increment !== 5 ? approximate(x) : shortest(x);
+  let value = exact ? x : type === "f" && increment !== 1 && increment !== 5 ? approximate(x) : shortest(x);
   value = { N: value.N, Q: value.Q + spec.shift };
   let divisor = 0;
   let rounded;
-  if (spec.compact && value.N !== 0n) {
+  if (spec.scientific && value.N !== 0n) {
+    const mag = magnitude(value);
+    const exponentOf = (m) => m - (spec.scientific.interval > 1 ? (m % spec.scientific.interval + spec.scientific.interval) % spec.scientific.interval : 0);
+    divisor = exponentOf(mag);
+    rounded = applyRounding({ N: value.N, Q: value.Q - divisor }, spec.rounding, negative);
+    if (rounded.value.N !== 0n && magnitude(rounded.value) !== mag - divisor) {
+      const next = exponentOf(mag + 1);
+      if (next !== divisor) {
+        rounded = applyRounding({ N: rounded.value.N, Q: rounded.value.Q - (next - divisor) }, spec.rounding, negative);
+        divisor = next;
+      }
+    }
+  } else if (spec.compact && value.N !== 0n) {
     const mag = magnitude(value);
     divisor = divisorFor(spec, mag);
     rounded = applyRounding({ N: value.N, Q: value.Q - divisor }, spec.rounding, negative);
@@ -37033,7 +37209,7 @@ function quantity(spec, x) {
     rounded = applyRounding(value, spec.rounding, negative);
   }
   const zero = rounded.value.N === 0n;
-  const patternMag = zero ? 0 : Math.max(0, magnitude(rounded.value) + divisor);
+  const patternMag = zero || spec.scientific ? 0 : Math.max(0, magnitude(rounded.value) + divisor);
   const { int, frac } = displayed(rounded.value, rounded.minFraction, spec.rounding.minInt);
   return { negative, zero, int, frac, divisor, patternMag };
 }
@@ -37051,7 +37227,7 @@ function pluralKey(spec, { negative, int, frac, divisor }) {
 function numberText(spec, q) {
   return affixText(numberParts(spec, q));
 }
-function numberParts(spec, { int, frac }) {
+function numberParts(spec, { int, frac, divisor }) {
   const map = (text2) => text2.replace(/\d/gu, (d) => spec.digits[Number(d)]);
   const parts = [];
   for (const [index, run] of group(int, spec.grouping).entries()) {
@@ -37059,9 +37235,17 @@ function numberParts(spec, { int, frac }) {
     parts.push({ type: "integer", value: map(run) });
   }
   if (frac) parts.push({ type: "decimal", value: spec.decimal }, { type: "fraction", value: map(frac) });
+  if (spec.scientific) {
+    parts.push(
+      ...spec.scientific.separator,
+      ...divisor < 0 ? spec.scientific.minus : [],
+      { type: "exponentInteger", value: map(String(Math.abs(divisor))) }
+    );
+  }
   return parts;
 }
 function formatPartsModel(spec, x) {
+  if (typeof x === "object") return formatExactModel(spec, x);
   if (Number.isNaN(x)) return spec.nan;
   if (x === Infinity) return spec.infinity;
   if (x === -Infinity) return spec.negativeInfinity;
@@ -37069,12 +37253,80 @@ function formatPartsModel(spec, x) {
   const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
   return affixes && [...affixes[0], ...numberParts(spec, q), ...affixes[1]];
 }
+function formatExactModel(spec, x) {
+  const q = quantity(spec, x);
+  const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
+  return affixes && [...affixes[0], ...numberParts(spec, q), ...affixes[1]];
+}
+function exactValue(x) {
+  if (typeof x === "bigint") return { negative: x < 0n, N: x < 0n ? -x : x, Q: 0 };
+  const text2 = x.trim();
+  const number = Number(text2);
+  if (Number.isNaN(number)) return number;
+  if (/^0[box]/iu.test(text2)) return { negative: false, N: BigInt(text2), Q: 0 };
+  if (!Number.isFinite(number)) return number;
+  const [, sign, int = "", frac = "", exponent = "0"] = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/iu.exec(text2);
+  return { negative: sign === "-", N: BigInt(int + frac || "0"), Q: Number(exponent) - frac.length };
+}
+var EXACT_SAMPLES = [
+  "0",
+  "-0",
+  "1",
+  "-1",
+  "0.5",
+  "1.005",
+  "-1.005",
+  "2.5",
+  "-2.5",
+  "0.125",
+  "4.35",
+  "99.95",
+  "999999.5",
+  "9.995",
+  "123456789012345678901234567890.123456789",
+  "0.000000000000000000000001",
+  "1e21",
+  "-1e-7",
+  "12345678901234567890",
+  "1000000000000000000001",
+  "0x1F",
+  "0x" + "f".repeat(300),
+  "0b101",
+  "0o17",
+  "  42  ",
+  "",
+  ".5",
+  "5.",
+  "+5",
+  "abc",
+  "Infinity",
+  "-Infinity",
+  "1e400",
+  "-1e400",
+  "1e-30",
+  "-1e-400",
+  "1500",
+  "-0.0",
+  "0.001",
+  "1e6",
+  "2e6",
+  "999.9999",
+  "0.0045",
+  0n,
+  -1n,
+  7n,
+  10n ** 30n + 1n,
+  -(2n ** 70n),
+  999999999999999999999n,
+  1000n,
+  1500000n
+];
 function formatModel(spec, x) {
   const parts = formatPartsModel(spec, x);
   return parts && affixText(parts);
 }
 var affixText = (list) => list.map((p) => p.value).join("");
-var NUMERIC_PARTS = /* @__PURE__ */ new Set(["integer", "group", "decimal", "fraction"]);
+var NUMERIC_PARTS = /* @__PURE__ */ new Set(["integer", "group", "decimal", "fraction", "exponentSeparator", "exponentMinusSign", "exponentInteger"]);
 function split(parts) {
   const first = parts.findIndex((p) => NUMERIC_PARTS.has(p.type));
   let last = -1;
@@ -37082,7 +37334,8 @@ function split(parts) {
     if (NUMERIC_PARTS.has(p.type)) last = i;
   });
   if (first < 0) return void 0;
-  if (parts.slice(first, last + 1).some((p) => !NUMERIC_PARTS.has(p.type))) return void 0;
+  const separator = parts.findIndex((p) => p.type === "exponentSeparator");
+  if (parts.slice(first, last + 1).some((p, i) => !NUMERIC_PARTS.has(p.type) && !(p.type === "literal" && separator >= 0 && first + i > separator))) return void 0;
   return [plainParts(parts.slice(0, first)), affixText(parts.slice(first, last + 1)), plainParts(parts.slice(last + 1))];
 }
 var plainParts = (list) => list.map(({ type, value }) => ({ type, value }));
@@ -37220,9 +37473,9 @@ var DIGIT_OPTIONS = [
   "roundingPriority",
   "trailingZeroDisplay"
 ];
-function numberFormatSpec(locales, options, typed = false, ranges = false) {
+function numberFormatSpec(locales, options, typed = false, ranges = false, exact = false) {
   const format = new Intl.NumberFormat(locales, options);
-  const result = formatSpec(format, options, () => false, typed || ranges);
+  const result = formatSpec(format, options, () => false, typed || ranges, exact);
   return ranges ? { ...result, text: result.text + "" + rangeSpec(format, result.spec) } : result;
 }
 var RANGE_NUMERIC = /* @__PURE__ */ new Set([...NUMERIC_PARTS, "infinity"]);
@@ -37234,7 +37487,7 @@ function rangeEntry(spec, x) {
   }
   const q = quantity(spec, x);
   const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
-  return { key: text2(affixes[0]) + "" + text2(affixes[1]), number: numberParts(spec, q) };
+  return { key: text2(affixes[0]) + "" + text2(affixes[1]), number: numberParts(spec, q).filter((p) => RANGE_NUMERIC.has(p.type)) };
 }
 function rangeTemplate(parts, count) {
   const sections = [[]];
@@ -37308,11 +37561,16 @@ function rangeSpec(format, spec) {
     ...[...range.templates].map(([key, sections]) => ["T", ...key.split("\0"), ...sections.map(encode)].join("\x07"))
   ].join("");
 }
-function relativeTimeSpec(locales, options) {
+var RELATIVE_UNITS = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
+function relativeTimeValueSpec(locales, options) {
+  const specs = RELATIVE_UNITS.map((unit) => relativeTimeSpec(locales, { ...options, __unit: unit }, true));
+  return { text: specs.map((spec) => spec.text).join(""), resolved: specs[0].resolved };
+}
+function relativeTimeSpec(locales, options, typed = false) {
   const { __unit: unit, ...rest } = options ?? {};
   const relative10 = new Intl.RelativeTimeFormat(locales, rest);
   const resolved = relative10.resolvedOptions();
-  relative10.format(1, unit);
+  const singular = relative10.formatToParts(100, unit).find((part) => part.unit)?.unit ?? unit;
   const numbers = new Intl.NumberFormat(resolved.locale, { numberingSystem: resolved.numberingSystem });
   const format = {
     format: (x) => relative10.format(x, unit),
@@ -37329,8 +37587,8 @@ function relativeTimeSpec(locales, options) {
     if (skip(x) !== (want !== always.format(x, unit))) unsupported2(`${x} formats as ${JSON.stringify(want)}, unlike the model`);
     if (skip(x) && want !== specials.find(([k]) => k === autoOffset(x))[1]) unsupported2(`${x} formats as ${JSON.stringify(want)}`);
   }
-  const spec = formatSpec(format, {}, skip);
-  return { ...spec, text: [...specials.flat(), spec.text].join(""), resolved };
+  const spec = formatSpec(format, {}, skip, typed);
+  return { ...spec, text: [singular, ...specials.flat(), spec.text].join(""), resolved };
 }
 function autoOffset(x) {
   if (!(x > -2.1 && x < 2.1)) return void 0;
@@ -37338,11 +37596,8 @@ function autoOffset(x) {
   const rounded = Math.trunc(hundred < 0 ? hundred - 0.5 : hundred + 0.5);
   return rounded % 100 === 0 ? rounded / 100 : void 0;
 }
-function formatSpec(format, options, skip = () => false, typed = false) {
+function formatSpec(format, options, skip = () => false, typed = false, exact = false) {
   const resolved = format.resolvedOptions();
-  if (resolved.notation === "scientific" || resolved.notation === "engineering") {
-    unsupported2(`notation '${resolved.notation}' is not supported`);
-  }
   const compact = resolved.notation === "compact";
   const digits = [...new Intl.NumberFormat("en", {
     numberingSystem: resolved.numberingSystem,
@@ -37392,8 +37647,22 @@ function formatSpec(format, options, skip = () => false, typed = false) {
     negativeInfinity: special(-Infinity),
     rules: void 0,
     ruleText: "",
-    magnitudes: []
+    magnitudes: [],
+    scientific: void 0
   };
+  if (resolved.notation === "scientific" || resolved.notation === "engineering") {
+    const exponent = (x) => {
+      const parts = format.formatToParts(x);
+      const start = parts.findIndex((p) => p.type === "exponentSeparator");
+      const end = parts.findIndex((p) => p.type === "exponentInteger");
+      if (start < 0 || end < start) unsupported2(`${x} formats as ${JSON.stringify(format.format(x))}, which has no exponent`);
+      return plainParts(parts.slice(start, end));
+    };
+    const separator = exponent(1e5);
+    const negative = exponent(1e-5);
+    if (JSON.stringify(negative.slice(0, separator.length)) !== JSON.stringify(separator)) unsupported2("the exponent separator depends on its sign");
+    spec.scientific = { interval: resolved.notation === "engineering" ? 3 : 1, separator, minus: negative.slice(separator.length) };
+  }
   const affixesOf = (x) => {
     const parts = split(format.formatToParts(x));
     if (!parts) unsupported2(`${x} formats as ${JSON.stringify(format.format(x))}, which is not one run of digits`);
@@ -37450,6 +37719,13 @@ function formatSpec(format, options, skip = () => false, typed = false) {
       const expected = JSON.stringify(plainParts(format.formatToParts(x)));
       if (parts !== expected) unsupported2(`the parts of ${x} are ${expected}, but the model gives ${parts}`);
     }
+  }
+  for (const x of exact ? EXACT_SAMPLES : []) {
+    const value = exactValue(x);
+    const show = typeof x === "bigint" ? x + "n" : JSON.stringify(x);
+    const got = JSON.stringify(formatPartsModel(spec, value));
+    const want = JSON.stringify(plainParts(format.formatToParts(x)));
+    if (got !== want) unsupported2(`the parts of ${show} are ${want}, but the model gives ${got}`);
   }
   return { spec, text: serialize(spec), resolved };
 }
@@ -37513,7 +37789,7 @@ function serialize(spec) {
     text2(spec.negativeInfinity),
     [...spec.zero, ...spec.negativeZero].map(text2).join(""),
     spec.ruleText,
-    spec.compact ? 1 : 0,
+    spec.scientific ? ["s" + spec.scientific.interval, text2(spec.scientific.separator), text2(spec.scientific.minus)].join("") : spec.compact ? 1 : 0,
     ...magnitudes
   ].join("");
 }
@@ -37582,7 +37858,7 @@ function listFormatSpec(locales, options) {
     const segments = between(items);
     if (segments[0] || segments.at(-1)) unsupported2(`the list ${JSON.stringify(items)} formats as ${JSON.stringify(format.format(items))}`);
   }
-  const words = [
+  const words2 = [
     "",
     "i",
     "Ignacio",
@@ -37618,11 +37894,11 @@ function listFormatSpec(locales, options) {
     [],
     ["a"],
     [""],
-    ...words.map((word) => ["A", word]),
-    ...words.map((word) => ["A", "b", word]),
-    ...words.map((word) => ["A", word, "c", "d"])
+    ...words2.map((word) => ["A", word]),
+    ...words2.map((word) => ["A", "b", word]),
+    ...words2.map((word) => ["A", word, "c", "d"])
   ];
-  for (let i = 0; i < 80; i++) lists.push(Array.from({ length: Math.floor(random() * 7) }, () => words[Math.floor(random() * words.length)]));
+  for (let i = 0; i < 80; i++) lists.push(Array.from({ length: Math.floor(random() * 7) }, () => words2[Math.floor(random() * words2.length)]));
   for (const items of lists) {
     const got = JSON.stringify(listPartsModel(spec, items));
     const want = JSON.stringify(format.formatToParts(items));
@@ -37634,6 +37910,59 @@ function listFormatSpec(locales, options) {
     resolved,
     text: ["L1", spec.two.before, middle(spec.two.middle), spec.two.after, middle(spec.start), middle(spec.middle), middle(spec.end)].join("")
   };
+}
+var LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+var DATE_TIME_FIELDS = [
+  "era",
+  "year",
+  "quarter",
+  "month",
+  "weekOfYear",
+  "weekday",
+  "day",
+  "dayPeriod",
+  "hour",
+  "minute",
+  "second",
+  "timeZoneName"
+];
+function* words(length, first, rest) {
+  if (!length) {
+    yield "";
+    return;
+  }
+  for (const head of first) for (const tail of words(length - 1, rest, rest)) yield head + tail;
+}
+function displayNamesValueSpec(locales, options) {
+  const names = new Intl.DisplayNames(locales, options);
+  const resolved = names.resolvedOptions();
+  const none = new Intl.DisplayNames(locales, { ...options, fallback: "none" });
+  const { type } = resolved;
+  const lower = LETTERS.toLowerCase();
+  const digits = "0123456789";
+  const codes = {
+    region: () => [...words(2, LETTERS, LETTERS), ...words(3, digits, digits)],
+    script: () => words(4, LETTERS, lower),
+    currency: () => words(3, LETTERS, LETTERS),
+    dateTimeField: () => DATE_TIME_FIELDS
+  }[type];
+  if (!codes) unsupported2(`the names of ${type} codes known only at run time are unbounded; pass a literal code or a finite union of literal codes`);
+  const entries = [];
+  for (const code of codes()) {
+    const name = none.of(code);
+    if (name !== void 0) entries.push([code, name]);
+  }
+  const swap = (code) => [...code].map((c) => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()).join("");
+  for (const [code, name] of type === "dateTimeField" ? [] : entries) {
+    for (const variant of /* @__PURE__ */ new Set([code.toLowerCase(), code.toUpperCase(), swap(code)])) {
+      if (variant === code) continue;
+      const got = none.of(variant);
+      const want = type === "currency" ? name : void 0;
+      if (got !== want) unsupported2(`the name of ${JSON.stringify(variant)} is ${JSON.stringify(got)}, unlike that of ${JSON.stringify(code)}`);
+    }
+  }
+  const text2 = ["D1", type, resolved.fallback, ...entries.map((entry) => entry.join(""))].join("");
+  return { text: text2, resolved };
 }
 
 // src/transpile.mjs
@@ -39185,7 +39514,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const own = checker.getPropertyOfType(member, property2.name);
       return own && checker.getTypeOfSymbol(own).flags & (typescript_default.TypeFlags.StringLiteral | typescript_default.TypeFlags.NumberLiteral | typescript_default.TypeFlags.BooleanLiteral) && !(own.flags & typescript_default.SymbolFlags.Optional);
     }));
-    if (!discriminant) return void 0;
+    const relativePart = union2.aliasSymbol?.name === "RelativeTimeFormatPart" && union2.aliasSymbol.parent?.name === "Intl" && isDefaultLibrary(union2.aliasSymbol.declarations[0].getSourceFile());
+    if (!discriminant && !relativePart) return void 0;
     const fields = /* @__PURE__ */ new Map();
     for (const member of members) {
       if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return void 0;
@@ -39565,7 +39895,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (type.flags & (F2.Number | F2.NumberLiteral) && !(type.flags & F2.EnumLiteral)) return "f64";
     if (type.flags & (F2.Boolean | F2.BooleanLiteral)) return "bool";
-    if (type.flags & (F2.String | F2.StringLiteral)) return "text";
+    if (type.flags & (F2.String | F2.StringLiteral | F2.TemplateLiteral)) return "text";
     if (checker.isTupleType(type)) {
       const items = checker.getTypeArguments(type);
       const elements = new Set(items.map(ownedType));
@@ -45636,7 +45966,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     const tests = fields.map((field) => {
       const matches = matchesKey(field.name);
-      if (!(recordProperty(source2, field.name)?.flags & typescript_default.SymbolFlags.Optional)) return matches;
+      const property2 = recordProperty(source2, field.name);
+      if (property2 && !(property2.flags & typescript_default.SymbolFlags.Optional)) return matches;
       return {
         kind: "binary",
         op: "&&",
@@ -48457,8 +48788,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!typescript_default.isPropertyAccessExpression(target) || q(target)) return void 0;
     const name = target.name.text;
     const receiverType = valueType(typeAt(target.expression));
-    if (receiverType === "bigint" && (name === "toString" || name === "toLocaleString" && !node.arguments.length)) {
-      if (node.arguments.length > 1 || name === "toLocaleString") fail2(node, "bigint toString takes one radix");
+    if (receiverType === "bigint" && name === "toLocaleString") {
+      const value = exactNumberText(expression(target.expression, locals));
+      return { type: "text", ir: intlLocaleCall(node, "NumberFormat", value, locals, void 0, false, true) };
+    }
+    if (receiverType === "bigint" && name === "toString") {
+      if (node.arguments.length > 1) fail2(node, "bigint toString takes one radix");
       const radix = node.arguments[0] && !isUndefined(node.arguments[0]) ? expression(node.arguments[0], locals) : { type: "f64", ir: numberIr("f64", "10") };
       if (radix.type !== "f64") fail2(node, "toString radix must be a number");
       return { type: "text", ir: { kind: "bigintcall", op: "text", args: [expression(target.expression, locals).ir, radix.ir] } };
@@ -49434,6 +49769,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ["japanese", { kind: "hybrid" }],
     ["islamic-civil", { kind: "islamic-civil", starts: [[-1e8, 0, false]] }],
     ["islamic-tbla", { kind: "islamic-tbla", starts: [[-1e8, 0, false]] }],
+    // (native/src/date.rs carries ICU's Umm al-Qura month lengths of AH 1300 to 1600.)
+    ["islamic-umalqura", { kind: "islamic-umalqura", starts: [[-1e8, 0, false]] }],
     ["coptic", { kind: "alexandrian", starts: [[-1e8, 1, true], [-615558, 0, false]] }],
     ["ethiopic", { kind: "alexandrian", starts: [[-1e8, -5776, false], [-716367, -276, false]] }],
     ["ethioaa", { kind: "alexandrian", starts: [[-1e8, -5776, false]] }],
@@ -49486,7 +49823,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function moduleFormatter(declaration) {
     const construction = typescript_default.isVariableDeclaration(declaration) && declaration.initializer && dateTimeFormatConstruction(declaration.initializer);
     const statement = construction && declaration.parent.parent;
-    return Boolean(construction && typescript_default.isIdentifier(declaration.name) && declaration.parent.flags & typescript_default.NodeFlags.Const && typescript_default.isVariableStatement(statement) && typescript_default.isSourceFile(statement.parent) && declaration.parent.declarations.length === 1 && !statement.modifiers?.some((modifier) => modifier.kind === K24.ExportKeyword) && literalDateTimeFormat(construction) && intlKind(construction) !== "RelativeTimeFormat");
+    return Boolean(construction && typescript_default.isIdentifier(declaration.name) && declaration.parent.flags & typescript_default.NodeFlags.Const && typescript_default.isVariableStatement(statement) && typescript_default.isSourceFile(statement.parent) && declaration.parent.declarations.length === 1 && !statement.modifiers?.some((modifier) => modifier.kind === K24.ExportKeyword) && literalDateTimeFormat(construction));
   }
   function inlinedBinding(declaration) {
     if (inlinedBindings.has(declaration)) return inlinedBindings.get(declaration);
@@ -49538,10 +49875,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (formatter && typescript_default.isSourceFile(statement.parent) && statement.modifiers?.some((modifier) => modifier.kind === K24.ExportKeyword)) {
       fail2(statement, `an Intl.${intlKind(formatter)} cannot be exported from a module; export a function that makes one`);
     }
-    const relative10 = declarations2.map((d) => d.initializer && dateTimeFormatConstruction(d.initializer)).find((construction) => construction && intlKind(construction) === "RelativeTimeFormat");
-    if (relative10) {
-      fail2(relative10, "an Intl.RelativeTimeFormat is supported only as the receiver of format(value, unit) or resolvedOptions().property, bound alone by a const with literal locales and options");
-    }
     return false;
   }
   function dateTimeFormatExpression(node, locals) {
@@ -49582,7 +49915,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       kind: "conditional",
       test: { kind: "numbertest", op: "nan", value: { kind: "datecall", op: "gettime", args: [date] } },
       yes: { kind: "expect", value: { kind: "undefined", type: parts ? optionalOf2(arrayOf("text")) : "optionaltext", annotated: true }, error },
-      no: formatted
+      no: parts ? icuParts(formatted) : formatted
     };
     const bound = { kind: "bind", name, value: receiver, then: ir2 };
     return parts ? partRecords(node, bound) : { type: "text", ir: bound };
@@ -49597,17 +49930,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function formatterValue(construction, locals) {
     const kind = intlKind(construction);
     const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
-    if (kind === "NumberFormat" || kind === "PluralRules" || kind === "ListFormat") {
+    if (kind !== "DateTimeFormat") {
       const spec = intlLocaleCall(args, kind, void 0, locals, void 0, "spec");
       const [type, op] = {
         NumberFormat: ["host<numberformat>", "intl.numberFormatNew"],
         PluralRules: ["host<pluralrules>", "intl.pluralRulesNew"],
-        ListFormat: ["host<listformat>", "intl.listFormatNew"]
+        ListFormat: ["host<listformat>", "intl.listFormatNew"],
+        RelativeTimeFormat: ["host<relativetimeformat>", "intl.relativeTimeFormatNew"],
+        DisplayNames: ["host<displaynames>", "intl.displayNamesNew"]
       }[kind];
       return { type, ir: { kind: "host", op, args: [spec] } };
     }
-    if (kind === "DateTimeFormat") return { type: "host<datetimeformat>", ir: dateLocaleCall(args, "format", void 0, locals, "value") };
-    fail2(construction, `an Intl.${kind} is supported only as the receiver of ${kind === "DisplayNames" ? "of(code)" : "format(value, unit)"} or resolvedOptions()`);
+    return { type: "host<datetimeformat>", ir: dateLocaleCall(args, "format", void 0, locals, "value") };
   }
   function unavailableIntl(node) {
     const receiver = typescript_default.isPropertyAccessExpression(node) ? stripParens3(node.expression) : node;
@@ -49621,7 +49955,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       "host<numberformat>": "NumberFormat",
       "host<pluralrules>": "PluralRules",
       "host<datetimeformat>": "DateTimeFormat",
-      "host<listformat>": "ListFormat"
+      "host<listformat>": "ListFormat",
+      "host<relativetimeformat>": "RelativeTimeFormat",
+      "host<displaynames>": "DisplayNames"
     }[valueType(typeAt(target))];
     if (!kind) return void 0;
     if (method === "resolvedOptions") {
@@ -49637,6 +49973,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (kind === "ListFormat") {
       const list = listFormatCall(node, method, void 0, locals, formatter);
       return { type: list.type, ir: bind(list.ir) };
+    }
+    if (kind === "RelativeTimeFormat") return relativeValueCall(node, method, locals, formatter, bind);
+    if (kind === "DisplayNames") {
+      if (method !== "of") fail2(node, `Intl.DisplayNames.prototype.${method} is not supported; use of(code)`);
+      if (!arg || more.length || typescript_default.isSpreadElement(arg)) fail2(node, "of takes one code");
+      const code = expression(arg, locals);
+      if (code.type !== "text") fail2(arg, "of takes a string code");
+      return { type: "optionaltext", ir: bind(displayOf(code.ir, formatter, true)) };
     }
     if (kind !== "DateTimeFormat") {
       const expected = kind === "PluralRules" ? "select" : "format";
@@ -49654,6 +49998,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (method !== expected && !parts2) fail2(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}()`);
       if (!arg || more.length || typescript_default.isSpreadElement(arg)) fail2(node, `${method} takes one number`);
       const value = expression(arg, locals);
+      if (kind === "NumberFormat" && ["text", "bigint"].includes(value.type)) {
+        const ir4 = bind({ kind: "host", op: parts2 ? "intl.numberFormatTextPartsWith" : "intl.numberFormatTextWith", args: [exactNumberText(value), formatter] });
+        return parts2 ? partRecords(node, ir4) : { type: "text", ir: ir4 };
+      }
       if (value.type !== "f64") fail2(arg, `${method} takes a number`);
       const op = kind === "PluralRules" ? "intl.pluralSelectWith" : parts2 ? "intl.numberFormatPartsWith" : "intl.numberFormatWith";
       const ir3 = bind({ kind: "host", op, args: [value.ir, formatter] });
@@ -49677,9 +50025,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       kind: "conditional",
       test: { kind: "numbertest", op: "nan", value: time },
       yes: { kind: "expect", value: { kind: "undefined", type: parts ? optionalOf2(arrayOf("text")) : "optionaltext", annotated: true }, error },
-      no: { kind: "host", op: parts ? "intl.datePartsWith" : "intl.dateFormatWith", args: [time, formatter] }
+      no: parts ? icuParts({ kind: "host", op: "intl.datePartsWith", args: [time, formatter] }) : { kind: "host", op: "intl.dateFormatWith", args: [time, formatter] }
     } });
     return parts ? partRecords(node, ir2) : { type: "text", ir: ir2 };
+  }
+  function icuParts(ir2) {
+    const error = { kind: "newerror", name: "TypeError", message: { kind: "textliteral", units: [..."Internal error. Icu error."].map((c) => c.charCodeAt(0)) } };
+    return { kind: "expect", value: { kind: "host", op: "intl.someParts", args: [ir2] }, error };
   }
   function localeFormat(method, t, tags, options) {
     return method === "format" ? new Intl.DateTimeFormat(tags, options).format(t) : new Date(t)[method](tags, options);
@@ -49757,8 +50109,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: "conditional", test, yes: invalidDate(), no: thrown };
     };
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes : { kind: "conditional", test, yes, no };
-    function format({ tag }, options = config, index = 0) {
-      if (index === fields.length) {
+    function format({ tag }, options = config, index = 0, list2 = fields) {
+      if (list2[index]?.variants) {
+        const [yes, no] = list2[index].variants.map((variant) => format(
+          { tag },
+          { ...options, ...variant.config },
+          0,
+          [...variant.fields, ...list2.slice(index + 1)]
+        ));
+        return choose({ kind: "variable", name: list2[index].name }, yes, no);
+      }
+      if (index === list2.length) {
         if (fields.length) {
           try {
             localeFormat(method, 0, tag, options);
@@ -49768,12 +50129,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return { kind: "datecall", op, args, format: dateLocale(node, method, [tag], options, Boolean(parts), ranges) };
       }
-      const { key, choices, name, optional } = fields[index];
+      const { key, choices, name, optional } = list2[index];
       const variable2 = { kind: "variable", name };
       const left = optional ? { kind: "unwrap", value: variable2 } : variable2;
       let result2;
       for (const choice of choices) {
-        const branch = format({ tag }, choice === void 0 ? options : { ...options, [key]: choice }, index + 1);
+        const branch = format({ tag }, choice === void 0 ? options : { ...options, [key]: choice }, index + 1, list2);
         if (!result2) result2 = branch;
         else {
           const test = choice === void 0 ? { kind: "isundefined", value: variable2, negate: false } : choice === true ? left : {
@@ -49854,7 +50215,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
     if (method === "resolvedOptions") return resolvedOptionsObject(node, construction);
     const expected = kind === "PluralRules" ? "select" : "format";
-    const parts = kind === "NumberFormat" && method === "formatToParts";
+    const parts = (kind === "NumberFormat" || kind === "RelativeTimeFormat") && method === "formatToParts";
     if (kind === "NumberFormat" && ["formatRange", "formatRangeToParts"].includes(method)) {
       const [start, end] = numberRangeArguments(node, method, locals, !literalDateTimeFormat(construction));
       const ranged = method === "formatRange" ? "range" : "rangeParts";
@@ -49867,6 +50228,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const [code, ...rest] = node.arguments;
       if (!code || rest.length || typescript_default.isSpreadElement(code)) fail2(node, "of takes one code");
       if (!isPure(code) && !literalDateTimeFormat(construction)) fail2(code, "of of an Intl.DisplayNames with computed arguments takes a variable or literal code");
+      const plain = stripAssertions(code);
+      const codeType = checker.getTypeAtLocation(plain);
+      if (!typescript_default.isStringLiteralLike(plain) && !(codeType.isUnion() ? codeType.types : [codeType]).every((t) => t.isStringLiteral())) {
+        const table = intlLocaleCall(args, kind, void 0, locals, void 0, "spec");
+        const value2 = expression(code, locals);
+        if (value2.type !== "text") fail2(code, "of takes a string code");
+        const name = "__tsr_display_table" + chainCount++;
+        return { type: "optionaltext", ir: { kind: "bind", name, value: table, then: displayOf(value2.ir, { kind: "variable", name }, false) } };
+      }
       return { type: "optionaltext", ir: intlLocaleCall(args, kind, void 0, locals, code, "display") };
     }
     if (method !== expected && !parts) fail2(node, `Intl.${kind}.prototype.${method} is not supported; use ${expected}()`);
@@ -49880,9 +50250,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail2(arg, `${method} of an Intl.${kind} with computed arguments takes a variable or literal`);
     }
     const value = expression(arg, locals);
-    if (value.type !== "f64") fail2(arg, `${method} takes a number`);
-    if (parts) return partRecords(node, intlLocaleCall(args, kind, value.ir, locals, unit, true));
-    return { type: "text", ir: intlLocaleCall(args, kind, value.ir, locals, unit) };
+    const exact = kind === "NumberFormat" && ["text", "bigint"].includes(value.type);
+    if (value.type !== "f64" && !exact) fail2(arg, `${method} takes a number`);
+    const input = exact ? exactNumberText(value) : value.ir;
+    if (parts) return partRecords(node, intlLocaleCall(args, kind, input, locals, unit, true, exact));
+    return { type: "text", ir: intlLocaleCall(args, kind, input, locals, unit, false, exact) };
   }
   function listFormatCall(node, method, construction, locals, formatter) {
     const parts = method === "formatToParts";
@@ -49904,6 +50276,59 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     );
     const ir2 = construction ? { kind: "host", op: parts ? "intl.listFormatParts" : "intl.listFormat", args: [list.ir, spec] } : { kind: "host", op: parts ? "intl.listFormatPartsWith" : "intl.listFormatWith", args: [list.ir, formatter] };
     return parts ? partRecords(node, ir2) : { type: "text", ir: ir2 };
+  }
+  function relativeValueCall(node, method, locals, formatter, bind) {
+    const parts = method === "formatToParts";
+    if (method !== "format" && !parts) fail2(node, `Intl.RelativeTimeFormat.prototype.${method} is not supported; use format(value, unit)`);
+    const [arg, unit, ...more] = node.arguments;
+    if (!arg || !unit || more.length || node.arguments.some(typescript_default.isSpreadElement)) fail2(node, `${method} takes a number and a unit`);
+    const value = expression(arg, locals);
+    if (value.type !== "f64") fail2(arg, `${method} takes a number`);
+    const name = expression(unit, locals);
+    if (name.type !== "text") fail2(unit, `${method} takes a unit string`);
+    const [v, u, i] = ["__tsr_relative_value", "__tsr_relative_unit", "__tsr_relative_index"].map((n) => ({ kind: "variable", name: n + chainCount++ }));
+    const type = parts ? optionalOf2(arrayOf("text")) : "optionaltext";
+    const units2 = (text2) => ({ kind: "textliteral", units: [...text2].map((c) => c.charCodeAt(0)) });
+    const thrown = (message) => ({
+      kind: "expect",
+      value: { kind: "undefined", type, annotated: true },
+      error: { kind: "newerror", name: "RangeError", message }
+    });
+    const label = `Intl.RelativeTimeFormat.prototype.${method}()`;
+    const unitError = { kind: "textconcat", left: { kind: "textconcat", left: units2(`Invalid unit argument for ${label} '`), right: u }, right: units2("'") };
+    const checked = {
+      kind: "conditional",
+      test: { kind: "numbertest", op: "finite", value: v },
+      yes: {
+        kind: "conditional",
+        test: { kind: "binary", op: "<", left: i, right: numberIr("f64", "0") },
+        yes: thrown(unitError),
+        no: { kind: "host", op: parts ? "intl.relativeFormatPartsWith" : "intl.relativeFormatWith", args: [v, i, formatter] }
+      },
+      no: thrown(units2(`Value need to be finite number for ${label}`))
+    };
+    const ir2 = bind({ kind: "bind", name: v.name, value: value.ir, then: {
+      kind: "bind",
+      name: u.name,
+      value: name.ir,
+      then: { kind: "bind", name: i.name, value: { kind: "host", op: "intl.relativeUnit", args: [u] }, then: checked }
+    } });
+    return parts ? partRecords(node, ir2) : { type: "text", ir: ir2 };
+  }
+  function displayOf(code, table, held) {
+    const name = "__tsr_display_code" + chainCount++;
+    const variable2 = { kind: "variable", name };
+    const thrown = { kind: "some", value: {
+      kind: "expect",
+      value: { kind: "undefined", type: "optionaltext", annotated: true },
+      error: { kind: "newerror", name: "RangeError", message: { kind: "textliteral", units: [..."invalid_argument"].map((c) => c.charCodeAt(0)) } }
+    } };
+    return { kind: "bind", name, value: code, then: {
+      kind: "conditional",
+      test: { kind: "host", op: held ? "intl.displayValidWith" : "intl.displayValid", args: [variable2, table] },
+      yes: { kind: "host", op: held ? "intl.displayOfWith" : "intl.displayOf", args: [variable2, table] },
+      no: thrown
+    } };
   }
   function numberRangeArguments(node, method, locals, pure) {
     const args = node.arguments;
@@ -49984,14 +50409,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = valueType(typeAt(node));
     const element = type && elementOf(type);
     const fields = element && recordFields(element);
-    const names = ["type", "value", "source"];
-    if (!fields || fields.some((field) => !names.includes(field.name) || field.type !== "text")) {
-      fail2(node, "the parts of an Intl format must be typed as records of strings (type, value, source)");
+    const names = ["type", "value", "source", "unit"];
+    if (!fields || fields.some((field) => !names.includes(field.name) || field.type !== "text" && !(field.name === "unit" && field.type === "optionaltext"))) {
+      fail2(node, "the parts of an Intl format must be typed as records of strings (type, value, source, unit)");
     }
     const name = "__tsr_part" + chainCount++;
     const read = (field) => ({
       kind: "host",
-      op: "intl.partField",
+      op: field.type === "text" ? "intl.partField" : "intl.partFieldOptional",
       args: [{ kind: "literal", type: "f64", value: String(names.indexOf(field.name)) }, { kind: "variable", name }]
     });
     const record = recordLiteral(element, fields.map(read));
@@ -50013,20 +50438,37 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return void 0;
   }
-  function intlSpec(kind, locales, options, typed = false, ranges = false) {
+  function exactNumberText(value) {
+    return value.type === "bigint" ? { kind: "bigintcall", op: "text", args: [value.ir, numberIr("f64", "10")] } : value.ir;
+  }
+  let exactNumbersFound;
+  function exactNumbers() {
+    if (exactNumbersFound !== void 0) return exactNumbersFound;
+    exactNumbersFound = false;
+    const visit = (node) => {
+      if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && node.arguments.length === 1 && ["format", "formatToParts"].includes(node.expression.name.text) && checker.getTypeAtLocation(node.expression.expression)?.symbol?.name === "NumberFormat" && checker.getTypeAtLocation(node.arguments[0]).flags & (typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.BigIntLike)) {
+        exactNumbersFound = true;
+      }
+      if (!exactNumbersFound) typescript_default.forEachChild(node, visit);
+    };
+    for (const file of program.getSourceFiles()) if (!file.isDeclarationFile && !isDefaultLibrary(file)) visit(file);
+    return exactNumbersFound;
+  }
+  function intlSpec(kind, locales, options, typed = false, ranges = false, exact = false) {
     if (kind === "RelativeTimeFormat") {
-      if (!options?.__unit) return { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
-      return relativeTimeSpec(locales, options);
+      if (!options?.__unit) return typed ? relativeTimeValueSpec(locales, options) : { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
+      return relativeTimeSpec(locales, options, typed);
     }
     if (kind === "ListFormat") return listFormatSpec(locales, options);
     if (kind === "DisplayNames") {
       const { __unit: code, ...rest } = options ?? {};
+      if (code === void 0 && typed) return displayNamesValueSpec(locales, rest);
       const names = new Intl.DisplayNames(locales, rest);
       return { resolved: names.resolvedOptions(), text: code === void 0 ? void 0 : names.of(code) };
     }
-    return kind === "PluralRules" ? pluralRulesSpec(locales, options) : numberFormatSpec(locales, options, typed, ranges);
+    return kind === "PluralRules" ? pluralRulesSpec(locales, options) : numberFormatSpec(locales, options, typed, ranges, exact);
   }
-  function intlLocaleCall(node, kind, value, locals, unit, parts = false) {
+  function intlLocaleCall(node, kind, value, locals, unit, parts = false, exact = false) {
     const display = parts === "display";
     const spec = parts === "spec" || display;
     const range = parts === "range" || parts === "rangeParts";
@@ -50114,11 +50556,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       error: { kind: "newerror", name, message: literal(message) }
     });
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes : { kind: "conditional", test, yes, no };
-    function format({ tag }, options = config, index = 0) {
-      if (index === fields.length) {
+    function format({ tag }, options = config, index = 0, list = fields) {
+      if (list[index]?.variants) {
+        const [yes, no] = list[index].variants.map((variant) => format(
+          { tag },
+          { ...options, ...variant.config },
+          0,
+          [...variant.fields, ...list.slice(index + 1)]
+        ));
+        return choose({ kind: "variable", name: list[index].name }, yes, no);
+      }
+      if (index === list.length) {
         let text2;
         try {
-          text2 = intlSpec(kind, tag, options, Boolean(parts), range || spec && kind === "NumberFormat" && numberRanges()).text;
+          text2 = intlSpec(
+            kind,
+            tag,
+            options,
+            Boolean(parts),
+            range || spec && kind === "NumberFormat" && numberRanges(),
+            exact || spec && kind === "NumberFormat" && exactNumbers()
+          ).text;
         } catch (error) {
           if (error instanceof IntlUnsupported) fail2(node, `Unsupported ${label} for ${tag}: ${error.message}`);
           if (!computed) fail2(node, `Invalid ${label} options: ` + error.message);
@@ -50134,19 +50592,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return {
             kind: "conditional",
             test: { kind: "numbertest", op: "finite", value: input },
-            yes: { kind: "host", op: "intl.relativeFormat", args: [input, literal(text2)] },
-            no: failure("RangeError", "Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()")
+            yes: { kind: "host", op: parts ? "intl.relativeFormatParts" : "intl.relativeFormat", args: [input, literal(text2)] },
+            no: failure("RangeError", `Value need to be finite number for Intl.RelativeTimeFormat.prototype.${parts ? "formatToParts" : "format"}()`)
           };
         }
-        const op = kind === "PluralRules" ? "intl.pluralSelect" : kind === "ListFormat" ? parts ? "intl.listFormatParts" : "intl.listFormat" : parts ? "intl.numberFormatParts" : "intl.numberFormat";
+        const op = kind === "PluralRules" ? "intl.pluralSelect" : kind === "ListFormat" ? parts ? "intl.listFormatParts" : "intl.listFormat" : exact ? parts ? "intl.numberFormatTextParts" : "intl.numberFormatText" : parts ? "intl.numberFormatParts" : "intl.numberFormat";
         return { kind: "host", op, args: [input, literal(text2)] };
       }
-      const { key, choices, name, optional } = fields[index];
+      const { key, choices, name, optional } = list[index];
       const variable2 = { kind: "variable", name };
       const left = optional ? { kind: "unwrap", value: variable2 } : variable2;
       let result2;
       for (const choice of choices) {
-        const branch = format({ tag }, choice === void 0 ? options : { ...options, [key]: choice }, index + 1);
+        const branch = format({ tag }, choice === void 0 ? options : { ...options, [key]: choice }, index + 1, list);
         if (!result2) result2 = branch;
         else {
           const test = choice === void 0 ? { kind: "isundefined", value: variable2, negate: false } : choice === true ? left : {
@@ -50181,23 +50639,69 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fields = [];
     const seen = /* @__PURE__ */ new Set();
     let optionalRecord;
+    function override(key) {
+      delete config[key];
+      const index = fields.findIndex((field) => field.key === key);
+      if (index >= 0) fields.splice(index, 1);
+    }
     function option2(key, value, type, arg, optionalProperty = false) {
-      const parts = type.isUnion() ? type.types : [type];
+      const parts = Array.isArray(type) ? type.flatMap((t) => t.isUnion() ? t.types : [t]) : type.isUnion() ? type.types : [type];
       const optional = optionalProperty || parts.some((t) => t.flags & typescript_default.TypeFlags.Undefined);
       const present = parts.filter((t) => !(t.flags & typescript_default.TypeFlags.Undefined));
       const expected = schema.number.includes(key) ? "f64" : schema.bool.includes(key) && present.every((t) => t.flags & typescript_default.TypeFlags.BooleanLiteral) ? "bool" : "text";
       const invalid = () => fail2(value, `${schema.label} options require literal values or finite choices of the expected type`);
-      const choices = present.map((t) => {
+      const choices = [...new Set(present.map((t) => {
         if (expected === "bool" && t.flags & typescript_default.TypeFlags.BooleanLiteral) return t.intrinsicName === "true";
         if (expected === "f64" && t.isNumberLiteral() || expected === "text" && t.isStringLiteral()) return t.value;
         invalid();
-      });
+      }))];
       if (expected === "bool") choices.sort();
       if (optional) choices.push(void 0);
       if (arg.type !== (optional ? optionalOf2(expected) : expected) || !present.length) invalid();
       const name = "__tsr_locale_option" + chainCount++;
       (optionalRecord?.reads ?? bindings).push({ name, value: arg.ir });
       fields.push({ key, choices, name, optional });
+    }
+    if (object && typescript_default.isConditionalExpression(object)) {
+      conditionalOptions(object);
+      return { config, fields };
+    }
+    function conditionalOptions(conditional) {
+      const test = condition(conditional.condition, locals);
+      if (test.type !== "bool") fail2(conditional, "conditional requires a boolean test");
+      const name = "__tsr_locale_test" + chainCount++;
+      bindings.push({ name, value: test.ir });
+      const variants = [conditional.whenTrue, conditional.whenFalse].map((branch) => {
+        const object2 = stripAssertions(branch);
+        const chosen = { config: /* @__PURE__ */ Object.create(null), fields: [] };
+        if (isUndefined(object2) && object2.kind !== K24.NullKeyword) return chosen;
+        if (!typescript_default.isObjectLiteralExpression(object2)) fail2(branch, `${schema.label} options chosen by a condition must be object literals`);
+        const start = fields.length;
+        for (const property2 of object2.properties) {
+          const shorthand = typescript_default.isShorthandPropertyAssignment(property2);
+          const key = (typescript_default.isPropertyAssignment(property2) || shorthand) && property2.name.text;
+          if (!keys.includes(key)) fail2(property2, `Unsupported ${schema.label} option in a conditional`);
+          const value = stripAssertions(shorthand ? property2.name : property2.initializer);
+          if (value.kind !== K24.NullKeyword && isUndefined(value)) continue;
+          const literal = literalOption(key, value);
+          if (literal !== void 0) chosen.config[key] = literal;
+          else {
+            if (!isPure(value)) fail2(value, `${schema.label} options chosen by a condition take literals or pure values`);
+            option2(key, value, checker.getTypeAtLocation(value), expression(value, locals));
+          }
+        }
+        chosen.fields = fields.splice(start);
+        return chosen;
+      });
+      fields.push({ name, variants });
+    }
+    function literalOption(key, value) {
+      if (schema.bool.includes(key) && [typescript_default.SyntaxKind.TrueKeyword, typescript_default.SyntaxKind.FalseKeyword].includes(value.kind)) {
+        return value.kind === typescript_default.SyntaxKind.TrueKeyword;
+      }
+      if (schema.number.includes(key) && typescript_default.isNumericLiteral(value)) return Number(value.text);
+      if (textKey(key) && typescript_default.isStringLiteralLike(value)) return value.text;
+      return void 0;
     }
     if (object && !(typescript_default.isIdentifier(object) && isUndefined(object))) {
       if (!typescript_default.isObjectLiteralExpression(object)) {
@@ -50220,18 +50724,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { config, fields, optionalRecord };
       }
       for (const property2 of object.properties) {
+        if (typescript_default.isSpreadAssignment(property2)) {
+          const source2 = expression(property2.expression, locals);
+          const members = recordFields(source2.type);
+          if (!members || tupleOf(source2.type)) fail2(property2, `${schema.label} options can spread only a record`);
+          const type = checker.getNonNullableType(checker.getTypeAtLocation(property2.expression));
+          const name = "__tsr_date_options" + chainCount++;
+          bindings.push({ name, value: source2.ir });
+          for (const field of members) {
+            const symbol = type.getProperty(field.name);
+            if (!symbol || !keys.includes(field.name)) fail2(property2, `Unsupported ${schema.label} option: ` + field.name);
+            const fieldType = checker.getTypeOfSymbol(symbol);
+            const absent = symbol.flags & typescript_default.SymbolFlags.Optional || (fieldType.isUnion() ? fieldType.types : [fieldType]).some((t) => t.flags & typescript_default.TypeFlags.Undefined);
+            if (absent && seen.has(field.name)) fail2(property2, `a spread option that may be absent cannot override ${field.name}`);
+            override(field.name);
+            seen.add(field.name);
+            option2(field.name, property2, fieldType, { type: field.type, ir: recordRead(field, { kind: "variable", name }) }, Boolean(symbol.flags & typescript_default.SymbolFlags.Optional));
+          }
+          continue;
+        }
         const shorthand = typescript_default.isShorthandPropertyAssignment(property2);
         const key = (typescript_default.isPropertyAssignment(property2) || shorthand) && property2.name.text;
-        if (!keys.includes(key) || seen.has(key)) fail2(property2, `Unsupported or duplicate ${schema.label} option`);
+        if (!keys.includes(key)) fail2(property2, `Unsupported or duplicate ${schema.label} option`);
+        override(key);
         seen.add(key);
         const value = stripAssertions(shorthand ? property2.name : property2.initializer);
         if (value.kind !== K24.NullKeyword && isUndefined(value)) continue;
-        if (schema.bool.includes(key) && [typescript_default.SyntaxKind.TrueKeyword, typescript_default.SyntaxKind.FalseKeyword].includes(value.kind)) {
-          config[key] = value.kind === typescript_default.SyntaxKind.TrueKeyword;
-        } else if (schema.number.includes(key) && typescript_default.isNumericLiteral(value)) {
-          config[key] = Number(value.text);
-        } else if (textKey(key) && typescript_default.isStringLiteralLike(value)) {
-          config[key] = value.text;
+        const literal = literalOption(key, value);
+        if (literal !== void 0) {
+          config[key] = literal;
         } else {
           const local = shorthand && locals.get(checker.getShorthandAssignmentValueSymbol(property2));
           const scope = local ? new Map(locals).set(checker.getSymbolAtLocation(value), local) : locals;
@@ -50289,10 +50810,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (months?.includes(void 0)) fail2(node, "Unsupported Date months for " + resolved.calendar);
     const shape = format.formatToParts(months?.[0] ?? sample);
     const normalize2 = parts ? (text2) => text2 : (text2) => text2.replaceAll("\u202F", " ");
-    if (parts && hebrew) fail2(node, "formatToParts of the Hebrew calendar is unsupported");
-    if (parts && resolved.calendar === "coptic" && shape.some((p) => p.type === "era")) {
-      fail2(node, "formatToParts of Coptic eras is unsupported");
-    }
     const unsupported3 = (field) => fail2(node, "Unsupported Date " + field + " format for " + resolved.locale);
     const probe = (t) => {
       let fields2 = format.formatToParts(t);
@@ -51447,7 +51964,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return signature2.params.length ? [hint] : [];
   }
   function objectPrimitive(value, node, hint, exact = void 0) {
-    const text2 = (words) => ({ kind: "textliteral", units: Array.from(words, (char) => char.charCodeAt(0)) });
+    const text2 = (words2) => ({ kind: "textliteral", units: Array.from(words2, (char) => char.charCodeAt(0)) });
     const tagged = (tag2) => ({ type: "text", ir: {
       kind: "textconcat",
       left: { kind: "textconcat", left: text2("[object "), right: tag2 },
@@ -54186,8 +54703,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } }];
     }
     if (typescript_default.isIdentifier(bare)) {
-      const local = locals.get(checker.getSymbolAtLocation(bare));
-      if (local && !local.mutable && !local.parameter && numericTyped(local.type)) {
+      const symbol = checker.getSymbolAtLocation(bare);
+      const local = locals.get(symbol);
+      const loopElement = symbol?.valueDeclaration && typescript_default.isVariableDeclaration(symbol.valueDeclaration) && typescript_default.isVariableDeclarationList(symbol.valueDeclaration.parent) && typescript_default.isForOfStatement(symbol.valueDeclaration.parent.parent);
+      if (local && loopElement && !local.mutable && !local.parameter && numericTyped(local.type)) {
         failShared(bare, shareableKind(local.type), "getRandomValues fills the typed array a value holds; JavaScript shares it");
       }
       return void 0;
