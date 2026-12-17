@@ -1194,6 +1194,26 @@ export function createHost(ctx) {
     return lower(node, locals, 'bytes', what);
   }
 
+  // The streams runtime's incremental inflater (`DecompressionStream`, src/streams-runtime.ts):
+  // its ambient functions `__tsrInflater*`, each one host operation.
+  const INFLATER_OPS = new Map([
+    ['__tsrInflaterOpen', ['zlib.inflaterOpen', ['f64'], 'f64']],
+    ['__tsrInflaterWrite', ['zlib.inflaterWrite', ['f64', 'bytes'], 'f64']],
+    ['__tsrInflaterFinish', ['zlib.inflaterFinish', ['f64'], 'f64']],
+    ['__tsrInflaterChunk', ['zlib.inflaterChunk', ['f64'], 'typed<u8>']],
+    ['__tsrInflaterClose', ['zlib.inflaterClose', ['f64'], 'void']],
+  ]);
+  function inflaterCall(node, locals) {
+    if (!ts.isIdentifier(node.expression) || !INFLATER_OPS.has(node.expression.text)) return undefined;
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
+        || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
+    const [op, params, result] = INFLATER_OPS.get(node.expression.text);
+    if (node.arguments.length !== params.length) fail(node, `${node.expression.text} takes ${params.length} arguments`);
+    const args = node.arguments.map((arg, index) => lower(arg, locals, params[index], 'the inflater argument'));
+    return host(op, args, result);
+  }
+
   // `inflateSync(data)`, the other decompressions and `crc32` of node:zlib.
   function zlibCall(node, name, locals) {
     const args = node.arguments;
@@ -2763,6 +2783,8 @@ export function createHost(ctx) {
       if (pathObject(node) !== undefined) fail(node, 'a path module is not a value in compiled code; call its functions');
     }
     if (ts.isCallExpression(node)) {
+      const inflater = inflaterCall(node, locals);
+      if (inflater) return inflater;
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
     }

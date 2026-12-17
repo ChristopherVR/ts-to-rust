@@ -2637,6 +2637,51 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "zlib.inflaterOpen",
+        ZLIB,
+        "inflater_open",
+        Some("host_zlib_inflater"),
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.inflaterWrite",
+        ZLIB,
+        "inflater_write",
+        Some("host_zlib_inflater"),
+        [Number, Bytes],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.inflaterFinish",
+        ZLIB,
+        "inflater_finish",
+        Some("host_zlib_inflater"),
+        [Number],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.inflaterChunk",
+        ZLIB,
+        "inflater_chunk",
+        Some("host_zlib_inflater"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.inflaterClose",
+        ZLIB,
+        "inflater_close",
+        Some("host_zlib_inflater"),
+        [Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
         "zlib.crc32",
         ZLIB,
         "crc32",
@@ -5222,6 +5267,7 @@ impl Emitter<'_> {
                 "host_zlib_inflate_callback" => {
                     self.require_helpers(&["host_zlib_inflate", "host_zlib_callback"]);
                 }
+                "host_zlib_inflater" => self.require_helpers(&["host_zlib_inflate"]),
                 "host_brotli_callback" => {
                     self.require_helpers(&["host_brotli", "host_zlib_callback"])
                 }

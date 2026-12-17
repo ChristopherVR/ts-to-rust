@@ -670,6 +670,22 @@ impl Emitter<'_> {
                         "{{ let __tsr_errs = {errs}; let __tsr_msg = {message}; {ERROR}::aggregate(__tsr_errs, __tsr_msg) }}"
                     )
                 } else {
+                    // `Coded:ERR_INVALID_STATE:TypeError`: one of Node.js's internal errors (the
+                    // streams runtime's, see src/streams-runtime.ts).
+                    let coded = name
+                        .strip_prefix("Coded:")
+                        .and_then(|rest| rest.split_once(':'));
+                    if let Some((code, name)) = coded {
+                        let valid = ERRORS.contains(&name)
+                            && !code.is_empty()
+                            && code
+                                .bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+                        if !valid {
+                            return invalid(format!("unsupported coded error {code} {name}"));
+                        }
+                        return Ok(format!("{ERROR}::coded({name:?}, {code:?}, {message})"));
+                    }
                     // `new DOMException(message, name)` names any error (see src/host.mjs).
                     let (constructor, name) = match name.strip_prefix("DOMException:") {
                         Some(name) => ("dom_exception", name),

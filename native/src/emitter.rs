@@ -2374,8 +2374,23 @@ impl<'m> Emitter<'m> {
                 {
                     return invalid("only calls can be statements");
                 }
-                let rust = self.expression(value, scope)?.rust;
-                self.line(depth, &format!("{rust};"));
+                let emitted = self.expression(value, scope)?;
+                let rust = emitted.rust;
+                // `x?.f()` for its effect: its `if let` is the statement (the block around it
+                // with a trailing `;` would be an unnecessary operation).
+                let chained =
+                    matches!(value, Expr::OptionalChain { .. }) && emitted.ty == Scalar::Void;
+                let inner = rust
+                    .strip_prefix("{ ")
+                    .and_then(|rest| rest.strip_suffix(" }"))
+                    .filter(|inner| {
+                        chained && inner.starts_with("if let ::core::option::Option::Some(")
+                    });
+                if let Some(inner) = inner {
+                    self.line(depth, inner);
+                } else {
+                    self.line(depth, &format!("{rust};"));
+                }
             }
             Stmt::ForEach { input, callback }
                 if {
@@ -4798,7 +4813,8 @@ impl<'m> Emitter<'m> {
             }
             return self.record_borrow(arg, scope);
         }
-        if ty.element().is_some() {
+        // Arrays and typed arrays are lent as slices.
+        if ty.element().is_some() || ty.typed().is_some() {
             if self.expression_type(arg, scope)? != ty {
                 return invalid(format!("call argument requires {ty}"));
             }
@@ -8997,6 +9013,13 @@ impl<'m> Emitter<'m> {
                     return invalid("copy requires an array or dictionary");
                 }
                 let emitted = self.emitted_name(name, scope);
+                // A typed array, owned or a slice a function value was lent (`to_vec` copies both).
+                if local.ty.typed().is_some() {
+                    return Ok(Rendered {
+                        ty: local.ty,
+                        rust: format!("{emitted}.to_vec()"),
+                    });
+                }
                 // An owned local that never changes (a copy itself, such as an array read from a
                 // record into a `const`): another copy.
                 if !local.borrowed {
@@ -11187,6 +11210,10 @@ pub mod __tsr_error {
     // DOMException accepts arbitrary names, including the names of built-in errors.
     struct DomException;
 
+    // The code of one of Node.js's internal errors (`ERR_INVALID_STATE`), which its `toString`
+    // shows after the name: `TypeError [ERR_INVALID_STATE]: Invalid state: ...`.
+    struct NodeCode(&'static str);
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
@@ -11316,6 +11343,29 @@ pub mod __tsr_error {
             Self::object(name, message, DomException)
         }
 
+        /// One of Node.js's internal errors: a built-in error with a code.
+        pub fn coded(name: &str, code: &'static str, message: ::std::vec::Vec<u16>) -> Self {
+            Self::object(name.encode_utf16().collect(), message, NodeCode(code))
+        }
+
+        /// An error a built-in constructor made (Node.js's internal errors included).
+        pub fn is_builtin(&self) -> bool {
+            self.value.as_deref().is_none_or(|value| value.is::<NodeCode>())
+        }
+
+        /// `String(error)`: `Error.prototype.toString`, or Node.js's for an internal error.
+        pub fn to_text(&self) -> ::std::vec::Vec<u16> {
+            match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
+                ::core::option::Option::Some(NodeCode(code)) => {
+                    let mut text = self.name.clone();
+                    text.extend(::std::format!(" [{code}]: ").encode_utf16());
+                    text.extend_from_slice(&self.message);
+                    text
+                }
+                ::core::option::Option::None => text(&self.name, &self.message),
+            }
+        }
+
         pub fn is_dom_exception(&self) -> bool {
             self.value.as_deref().is_some_and(|value| value.is::<DomException>())
         }
@@ -11413,12 +11463,8 @@ pub mod __tsr_error {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
 __TSR_DATA_DISPLAY__
             // `Error.prototype.toString`: the name and the message, joined by `: ` when both
-            // are non-empty.
-            write_units(f, &self.name)?;
-            if !self.name.is_empty() && !self.message.is_empty() {
-                f.write_str(": ")?;
-            }
-            write_units(f, &self.message)
+            // are non-empty (Node.js's internal errors show their code too).
+            write_units(f, &self.to_text())
         }
     }
 

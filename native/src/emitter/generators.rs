@@ -206,18 +206,16 @@ impl Emitter<'_> {
                     } else {
                         ""
                     };
-                    let call = if takes_input && map.is_empty() {
-                        "__tsr_method.0".to_owned()
+                    // The wrapper holds the whole function value: its environment handle (a
+                    // closure's captures the collector traces) lives as long as the method.
+                    let (param, arg) = if takes_input {
+                        ("arg", "arg")
                     } else {
-                        let (param, arg) = if takes_input {
-                            ("arg", "arg")
-                        } else {
-                            ("_", "")
-                        };
-                        format!(
-                            "::std::sync::Arc::new(move |{param}| (__tsr_method.0)({arg}){map})"
-                        )
+                        ("_", "")
                     };
+                    let call = format!(
+                        "::std::sync::Arc::new(move |{param}| {{ let __tsr_method = &__tsr_method; (__tsr_method.0)({arg}){map} }})"
+                    );
                     Ok(format!(
                         "{{ {allow}let __tsr_method = {}; {call} }}",
                         func.rust

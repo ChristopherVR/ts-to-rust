@@ -1115,7 +1115,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       recursiveRecords.add(pending.name);
       return 'record<' + pending.name + '>';
     }
-    if (recordsByType.has(type)) return recordsByType.get(type);
+    // A generic type instantiated with type parameters (`Source<T>` inside generic code) is a
+    // record per instance: it is not cached by the type itself.
+    const open = typeSubst.size > 0 && openType(type);
+    if (!open && recordsByType.has(type)) return recordsByType.get(type);
     const F = ts.TypeFlags;
     // An intersection of plain object types (`Entry & { readonly category: Id }`) is one record.
     const index = symbolSignature(type);
@@ -1139,10 +1142,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const properties = checker.getPropertiesOfType(type);
     if (!properties.length) return undefined;
     const pending = { name: undefined };
-    recordsByType.set(type, undefined);
+    if (!open) recordsByType.set(type, undefined);
     pendingRecords.set(type, pending);
     try {
-      return buildRecord(type, pending, properties, index);
+      const record = buildRecord(type, pending, properties, index);
+      if (open) recordsByType.delete(type);
+      return record;
     } catch (error) {
       // A speculative type query can catch a sharing request. Do not cache
       // its unfinished record as an unsupported type for the next real use.
@@ -1152,6 +1157,67 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       pendingRecords.delete(type);
     }
   }
+  // Whether `type` names a type parameter in its type arguments.
+  function openType(type, depth = 0) {
+    if (depth > 6) return false;
+    if (type.flags & ts.TypeFlags.TypeParameter) return true;
+    if (type.isUnionOrIntersection()) return type.types.some(part => openType(part, depth + 1));
+    const args = [...type.aliasTypeArguments ?? [], ...type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : []];
+    return args.some(arg => openType(arg, depth + 1));
+  }
+  // A generic interface or alias instantiated with a Uint8Array (`Source<Uint8Array>`): its
+  // fields are the template's with the parameter as owned bytes, as generic code holds it (so
+  // a function field takes owned bytes in both).
+  function bytesTemplate(type) {
+    let params;
+    let args;
+    let generic;
+    if (type.aliasSymbol && type.aliasTypeArguments?.length) {
+      generic = checker.getDeclaredTypeOfSymbol(type.aliasSymbol);
+      params = generic.aliasTypeArguments;
+      args = type.aliasTypeArguments;
+    } else if (ts.getObjectFlags(type) & ts.ObjectFlags.Reference && type.target?.typeParameters?.length && type.target !== type) {
+      generic = type.target;
+      params = type.target.typeParameters;
+      args = checker.getTypeArguments(type);
+    }
+    if (!params || params.length !== args.length) return undefined;
+    const values = args.map(arg => valueType(arg));
+    if (!values.includes('bytes')) return undefined;
+    return property => {
+      const declared = checker.getPropertyOfType(generic, property.name);
+      if (!declared) return undefined;
+      const saved = typeSubst;
+      typeSubst = new Map([...saved, ...params.map((param, index) => [param, values[index]])]);
+      try {
+        return ownedType(checker.getTypeOfSymbol(declared));
+      } finally {
+        typeSubst = saved;
+      }
+    };
+  }
+  // Whether `node` is in a declaration of the streams runtime (src/streams-runtime.ts), whose
+  // top-level names all start with `__tsr` or `__Tsr`.
+  function streamsRuntimeNode(node) {
+    let top = node;
+    while (top.parent && !ts.isSourceFile(top.parent)) top = top.parent;
+    return (ts.isFunctionDeclaration(top) || ts.isClassDeclaration(top) || ts.isInterfaceDeclaration(top))
+      && /^__[Tt]sr/u.test(top.name?.text ?? '');
+  }
+  // The function type of a field `name: (...) => ...` of an object literal for a generic
+  // interface instantiated with a Uint8Array (see `bytesTemplate`).
+  function bytesTemplateField(fnNode) {
+    const property = fnNode.parent;
+    if (!property || !ts.isPropertyAssignment(property) || property.initializer !== fnNode
+        || !ts.isObjectLiteralExpression(property.parent)) return undefined;
+    const contextual = checker.getContextualType(property.parent);
+    if (!contextual) return undefined;
+    const record = checker.getNonNullableType(contextual);
+    const template = !record.isUnion() && bytesTemplate(record);
+    const symbol = template && checker.getPropertyOfType(record, property.name.getText());
+    const field = symbol && template(symbol);
+    return field && (definedOf(field) ?? field);
+  }
   function buildRecord(type, pending, properties, index) {
     const fields = [];
     const indexValue = index && ownedType(index.type);
@@ -1160,6 +1226,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A mapped type of function values (`Record<'a' | 'b', F>`) is a table of `fn` pointers (a
     // dictionary), not a record.
     const tableOfFunctions = ts.getObjectFlags(type) & ts.ObjectFlags.Mapped;
+    const template = bytesTemplate(type);
     for (const property of properties) {
       const key = property.declarations?.[0]?.name;
       const symbol = key && ts.isComputedPropertyName(key) && symbolField(key.expression);
@@ -1168,7 +1235,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         recordsByType.delete(type);
         return undefined;
       }
-      let field = ownedType(checker.getTypeOfSymbol(property));
+      let field = template ? template(property) : ownedType(checker.getTypeOfSymbol(property));
       if (field && property.flags & ts.SymbolFlags.Optional && !definedOf(field) && !nullishOf(field)) field = optionalOf(field);
       // A function-valued field (or a method member) holds an owned function value.
       if (field && !tableOfFunctions) field = toFunc(field);
@@ -1263,9 +1330,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const records = new Set((possible.length ? possible : fulfilled).map(settledRecord));
       return records.size === 1 ? [...records][0] : undefined;
     }
-    const key = union.aliasSymbol ?? union;
-    if (recordsByType.has(key)) return recordsByType.get(key);
-    recordsByType.set(key, undefined);
+    // A generic alias (`Result<T>`) is a record per instantiation.
+    const generic = Boolean(union.aliasTypeArguments?.length);
+    // An alias instantiated with type parameters (`Result<T>` inside generic code) resolves
+    // them per instance: no cache by the type itself.
+    const open = generic && union.aliasTypeArguments.some(arg => arg.flags & ts.TypeFlags.TypeParameter);
+    const key = generic ? union : union.aliasSymbol ?? union;
+    if (!open && recordsByType.has(key)) return recordsByType.get(key);
+    if (!open) recordsByType.set(key, undefined);
+    else if (openUnions.has(union)) return undefined;
+    if (open) openUnions.add(union);
+    try {
+      return unionRecordFields(union, members, generic, open, key);
+    } finally {
+      openUnions.delete(union);
+    }
+  }
+  const openUnions = new Set();
+  function unionRecordFields(union, members, generic, open, key) {
     // A property every member has with a literal type: a string, number or boolean (`ok: true`).
     const discriminant = checker.getPropertiesOfType(members[0]).find(property => members.every(member => {
       const own = checker.getPropertyOfType(member, property.name);
@@ -1279,18 +1361,37 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const property of checker.getPropertiesOfType(member)) {
         if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
             || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name)) return undefined;
-        const type = valueType(checker.getTypeOfSymbol(property));
+        const declared = checker.getTypeOfSymbol(property);
+        // A variant whose field is only `undefined` (`{ done: true; value: undefined }`): the
+        // field is absent there, optional in the record.
+        if (declared.flags & ts.TypeFlags.Undefined) {
+          const known = fields.get(property.name);
+          fields.set(property.name, { defined: known?.defined, optional: true, count: (known?.count ?? 0) + 1 });
+          continue;
+        }
+        const type = ownedType(declared);
         if (!type || type === 'bytes' || type === 'dataview' || hasFn(type)) return undefined;
         const defined = definedOf(type) ?? type;
         const known = fields.get(property.name);
+        if (known && known.defined === undefined) {
+          fields.set(property.name, { defined, optional: true, count: known.count + 1 });
+          continue;
+        }
         if (known && known.defined !== defined) return undefined;
         fields.set(property.name, { defined, optional: Boolean(known?.optional) || type !== defined
           || Boolean(property.flags & ts.SymbolFlags.Optional), count: (known?.count ?? 0) + 1 });
       }
     }
+    if ([...fields.values()].some(field => field.defined === undefined)) return undefined;
     const list = [...fields].map(([name, field]) => ({ name,
       type: field.optional || field.count < members.length ? optionalOf(field.defined) : field.defined }));
     if (list.some(field => !field.type)) return undefined;
+    // The instantiations of a generic alias with the same fields are one record.
+    const shapeKey = generic ? `${union.aliasSymbol.name}:${JSON.stringify(list)}` : undefined;
+    if (shapeKey && genericUnionRecords.has(shapeKey)) {
+      if (!open) recordsByType.set(key, genericUnionRecords.get(shapeKey));
+      return genericUnionRecords.get(shapeKey);
+    }
     const source = union.aliasSymbol?.name ?? 'Union';
     let base = source.replace(/[^A-Za-z0-9]/gu, '');
     base = /^[A-Za-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Union' + base;
@@ -1300,9 +1401,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     recordList.push({ name, fields: list });
     unionRecordNames.add(name);
     const result = 'record<' + name + '>';
-    recordsByType.set(key, result);
+    if (!open) recordsByType.set(key, result);
+    if (shapeKey) genericUnionRecords.set(shapeKey, result);
     return result;
   }
+  const genericUnionRecords = new Map();
 
   // A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`,
   // ...: fixed length, every element required, read by literal index or destructuring.
@@ -1595,7 +1698,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const constraint = checker.getBaseConstraintOfType(type);
         return constraint && constraint !== type ? valueType(constraint) : undefined;
       }
-      return typeSubst.get(type);
+      const argument = typeSubst.get(type);
+      // Generic code holds a Uint8Array argument as owned bytes, wherever it appears.
+      return argument === 'bytes' ? 'typed<u8>' : argument;
     }
     // `F['kind']` of a substituted type parameter: that property of the type it stands for.
     if (type.flags & F.IndexedAccess && type.objectType.flags & F.TypeParameter && type.indexType.isStringLiteral?.()) {
@@ -2527,6 +2632,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const index = currentFunction.parameters.indexOf(declaration);
       if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
       escaping.get(currentFunction).add(index);
+      return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
+    }
+    // A chunk parameter of a closure of the streams runtime (src/streams-runtime.ts): the runtime
+    // passes it chunks it owns (from its queues, or ones the program's calls handed over, which
+    // are checked where the program makes them).
+    if (!inlined && declaration && ts.isParameter(declaration) && streamsRuntimeNode(declaration)) {
       return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
     }
     if (!declaration || (!inlined && ts.isParameter(declaration))) {
@@ -3524,9 +3635,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const F = ts.TypeFlags;
     if (!declared || !actual) return;
     if (declared.flags & F.TypeParameter) {
-      const type = valueType(actual);
+      // (A Uint8Array is owned bytes in generic code, borrowed or not here.)
+      const type = heldMember(valueType(actual));
       if (!type) return;
-      if (subst.has(declared) && subst.get(declared) !== type) {
+      if (subst.has(declared) && heldMember(subst.get(declared)) !== type) {
         fail(undefined, 'a type parameter is used with two different types in one call');
       }
       subst.set(declared, type);
@@ -6038,10 +6150,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
+        // (A read typed by a bare type parameter proves nothing: its argument may be optional.)
         const declared = checker.getTypeOfSymbol(symbol);
+        const atNode = checker.getTypeAtLocation(node);
         if (definedOf(local.type) && ts.isIdentifier(node)
             && (mayBeEmpty(declared) || declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))
-            && !mayBeEmpty(checker.getTypeAtLocation(node))) {
+            && !mayBeEmpty(atNode) && !(atNode.flags & ts.TypeFlags.TypeParameter)) {
           return { type: definedOf(local.type), ir: { kind: 'unwrap', value: read.ir } };
         }
         return read;
@@ -8228,7 +8342,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || inlinedParams.has(symbol) || changingParams.has(symbol)) return undefined;
     // Only a borrowed Uint8Array parameter, which the call copies (a borrowed array is not
     // owned by this function, so keeping it would need the caller's array).
-    if (valueType(checker.getTypeAtLocation(declaration)) !== 'bytes') return undefined;
+    // (In generic code a Uint8Array argument is owned bytes; see `plainValueType`.)
+    const type = valueType(checker.getTypeAtLocation(declaration));
+    if (type !== 'bytes' && !(type === 'typed<u8>' && typeSubst.size)) return undefined;
     return { declaration: currentFunction, index: currentFunction.parameters.indexOf(declaration) };
   }
 
@@ -10447,7 +10563,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function closureExpression(fnNode, locals, expected, allowAsync = false,
     { anyDynamic = false, immediateGenerator = false, handler = false, parameters = fnNode.parameters } = {}) {
     if (parameters === fnNode.parameters) rejectThis(fnNode);
-    let type = expected;
+    let type = expected ?? bytesTemplateField(fnNode);
     if (!type) {
       const contextual = checker.getContextualType(fnNode);
       type = contextual && valueType(contextual);
@@ -10457,7 +10573,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const signature = fnOf(type);
     if (!signature) fail(fnNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(fnNode)));
     const async = promises.isAsync(fnNode);
-    if (async && !fnNode.asteriskToken && !(allowAsync && promisedOf(signature.result))) {
+    // An async function value where a function returning a promise is expected: its body is an
+    // async block owning copies of what it captures, as for an async callback.
+    if (async && !fnNode.asteriskToken && !promisedOf(signature.result)) {
       fail(fnNode, 'async function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
@@ -10524,7 +10642,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const callback = accepts && fnOf(declared);
       const compatible = callback?.result === 'void' && callback.params.length === 1
         && (unionOf(callback.params[0]) ?? callback.params).every(type => accepts.includes(type));
-      if (declared !== paramType && toFunc(declared) !== paramType && !compatible) {
+      // A Uint8Array parameter of a function generic code calls with owned bytes takes them.
+      const ownedBytesParam = declared === 'bytes' && paramType === 'typed<u8>';
+      if (declared !== paramType && toFunc(declared) !== paramType && !compatible && !ownedBytesParam) {
         fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
       }
       // A parameter the body assigns (`code -= 0x10000`) is a mutable local copy of the argument.
@@ -15708,6 +15828,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (reasonView(node, locals)) {
         return { type: DYN, ir: { kind: 'caught', name: local.name, part: 'data' } };
       }
+      // Passed where `unknown` is expected inside the streams runtime (an error it hands on to a
+      // stream, which only rethrows it or rejects with it): the dynamic value holding the reason.
+      const contextual = checker.getContextualType(child);
+      if (contextual && contextual.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any) && streamsRuntimeNode(child)) {
+        return { type: DYN, ir: { kind: 'caught', name: local.name, part: 'data' } };
+      }
       fail(node, 'a caught error can only be used through message, name, String(error), instanceof or throw');
     }
     return { type: 'caught', ir: { kind: 'caughtvalue', name: local.name }, caught: local };
@@ -16724,6 +16850,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The class compiled from a generic class for value types `args`: its fields, members and
   // signatures are those of the template with each type parameter replaced by its argument.
   function genericInstance(template, args, node) {
+    // (A Uint8Array argument is owned bytes in generic code; see `plainValueType`.)
+    args = args.map(heldMember);
     const key = JSON.stringify(args);
     const known = template.instances.get(key);
     if (known) return known;
@@ -17911,7 +18039,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const iterator = { type: factory.result, ir: { kind: 'call', name: factory.name, args: [value.ir, ...factory.args] } };
     if (generatorParts(iterator.type)?.async) return { iterator };
     const returned = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(member.decl));
-    info = classOf(iterator.type) && (returned.isThisType ? info : classInstance(returned));
+    // (A generic class's factory names its class with the class's own parameters: the
+    // instance it returns is the one the call's result type names.)
+    info = classOf(iterator.type) && (returned.isThisType ? info
+      : classInstance(returned) ?? classList.find(other => other.name === classOf(iterator.type)));
     if (!info) fail(member.decl, '[Symbol.asyncIterator]() must return an async iterator');
     const next = method('next');
     if (!next) fail(member.decl, 'an async iterator needs a next() method');
@@ -19742,6 +19873,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       liveLoops.set(parent, undefined);
       return;
     }
+    // The streams runtime never changes a chunk in place, and a chunk it reads out of its queue
+    // is no longer in it (src/streams-runtime.ts).
+    if (streamsRuntimeNode(node)) return;
     if ((effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) && member.class?.sharedCollection) {
       fail(node, 'reading a shared collection copies it, but the surrounding statement may change it in place while the copy '
         + 'is in use; read it in a separate statement, or copy it explicitly');
@@ -21284,7 +21418,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || ts.isCallExpression(argument) && !view || ts.isNewExpression(argument);
     // An argument nothing changes or compares by identity: the callee's copy reads the same.
     const exact = flatCollection(safeValueType(checker.getTypeAtLocation(check.node)) ?? '') && aliasesOf().copyExact(argument);
-    if (!fresh && !data && !check.last && !exact) {
+    // A chunk inside the streams runtime: it owns its chunks (the program's chunks are fresh,
+    // see src/streams.mjs).
+    const runtime = streamsRuntimeNode(check.node);
+    if (!fresh && !data && !check.last && !exact && !runtime) {
       const kind = shareableKind(safeValueType(checker.getTypeAtLocation(check.node)));
       if (returnedParams.get(check.declaration)?.has(check.index)) {
         failShared(check.node, kind, 'the callee returns this array or dictionary, which JavaScript would share with the result; pass a fresh value');

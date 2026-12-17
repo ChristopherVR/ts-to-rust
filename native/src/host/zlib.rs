@@ -163,6 +163,175 @@ pub mod __tsr_host_zlib {
     }
     // @end-helper
 
+    // @helper host_zlib_inflater
+    /// The inflaters of `DecompressionStream` (src/streams-runtime.ts), by number. Each is
+    /// Node.js's zlib stream with `rejectGarbageAfterEnd`: a write is decoded in passes into its
+    /// 16 KiB output buffer, every pass pushing the bytes it produced as one chunk; the buffer is
+    /// replaced once full (so chunk boundaries carry over from one write to the next).
+    struct Inflater {
+        mode: u32,
+        decoder: ::flate2::Decompress,
+        /// The bytes used of the current output buffer.
+        offset: usize,
+        ended: bool,
+        chunks: ::std::collections::VecDeque<Vec<u8>>,
+    }
+
+    static INFLATERS: ::std::sync::Mutex<::std::collections::BTreeMap<u64, Inflater>> =
+        ::std::sync::Mutex::new(::std::collections::BTreeMap::new());
+    static NEXT_INFLATER: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(1);
+
+    fn inflaters() -> ::std::sync::MutexGuard<'static, ::std::collections::BTreeMap<u64, Inflater>>
+    {
+        INFLATERS
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    /// A new inflater for `deflate` (0), `deflate-raw` (1) or `gzip` (2).
+    pub fn inflater_open(mode: f64) -> f64 {
+        let mode = if mode == 1.0 {
+            INFLATE_RAW
+        } else if mode == 2.0 {
+            GUNZIP
+        } else {
+            INFLATE
+        };
+        let id = NEXT_INFLATER.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
+        let inflater = Inflater {
+            mode,
+            decoder: decoder(mode),
+            offset: 0,
+            ended: false,
+            chunks: ::std::collections::VecDeque::new(),
+        };
+        inflaters().insert(id, inflater);
+        id as f64
+    }
+
+    /// Decodes `input` as one write of Node.js's stream (`finish`: its finishing write),
+    /// queueing a chunk per pass.
+    fn run(inflater: &mut Inflater, input: &[u8], finish: bool) -> Result<(), Error> {
+        const CHUNK: usize = 16_384;
+        let flush = if finish {
+            ::flate2::FlushDecompress::Finish
+        } else {
+            ::flate2::FlushDecompress::None
+        };
+        let mut rest = input;
+        loop {
+            // A pass: zlib fills what is left of the output buffer. Node.js's gunzip starts the
+            // next member within the pass when bytes follow the end of one and the first is not
+            // zero.
+            let room = CHUNK - inflater.offset;
+            let mut out: Vec<u8> = Vec::with_capacity(room);
+            let mut ended = false;
+            loop {
+                if inflater.ended {
+                    if inflater.mode == GUNZIP && rest.first().is_some_and(|&byte| byte != 0) {
+                        inflater.decoder = decoder(GUNZIP);
+                        inflater.ended = false;
+                    } else {
+                        ended = true;
+                        break;
+                    }
+                }
+                let read = inflater.decoder.total_in();
+                let status = match inflater.decoder.decompress_vec(rest, &mut out, flush) {
+                    Ok(status) => status,
+                    Err(error) if error.needs_dictionary().is_some() => {
+                        return Err(failure("Missing dictionary"));
+                    }
+                    Err(error) => return Err(failure(error.message().unwrap_or("Zlib error"))),
+                };
+                let consumed =
+                    usize::try_from(inflater.decoder.total_in() - read).expect("a consumed length");
+                rest = &rest[consumed..];
+                if status != ::flate2::Status::StreamEnd {
+                    break;
+                }
+                inflater.ended = true;
+                if out.len() == room {
+                    break;
+                }
+            }
+            let have = out.len();
+            if have > 0 {
+                inflater.chunks.push_back(out);
+            }
+            inflater.offset += have;
+            let full = have == room;
+            if full || inflater.offset >= CHUNK {
+                inflater.offset = 0;
+            }
+            if full {
+                continue;
+            }
+            if ended || inflater.ended {
+                // Input after the end: Node.js's stream with `rejectGarbageAfterEnd` fails (the
+                // raw stream has none, and ignores it).
+                if !rest.is_empty() && inflater.mode != INFLATE_RAW {
+                    return Err(Error::coded(
+                        "TypeError",
+                        "ERR_TRAILING_JUNK_AFTER_STREAM_END",
+                        "Trailing junk found after the end of the compressed stream"
+                            .encode_utf16()
+                            .collect(),
+                    ));
+                }
+                return Ok(());
+            }
+            if finish {
+                return Err(failure("unexpected end of file"));
+            }
+            return Ok(());
+        }
+    }
+
+    /// Node.js's adapter turns a zlib error into a `TypeError` without a message, caused by it.
+    fn adapted(error: Error) -> Error {
+        if error.name == "Error".encode_utf16().collect::<Vec<u16>>() {
+            Error::new("TypeError", Vec::new()).with_cause(error)
+        } else {
+            error
+        }
+    }
+
+    fn step(id: f64, input: &[u8], finish: bool) -> Result<f64, Error> {
+        let mut all = inflaters();
+        let Some(inflater) = all.get_mut(&(id as u64)) else {
+            return Ok(0.0);
+        };
+        match run(inflater, input, finish) {
+            Ok(()) => Ok(inflater.chunks.len() as f64),
+            // The chunks of the passes before the error are still pushed (`inflater_chunk`).
+            Err(error) => Err(adapted(error)),
+        }
+    }
+
+    /// One write: the number of chunks now queued.
+    pub fn inflater_write(id: f64, input: &[u8]) -> Result<f64, Error> {
+        step(id, input, false)
+    }
+
+    /// The end of the input (Node.js's finishing pass): the number of chunks now queued.
+    pub fn inflater_finish(id: f64) -> Result<f64, Error> {
+        step(id, &[], true)
+    }
+
+    /// The next queued chunk (empty when none is left: a pass pushes only bytes it produced).
+    pub fn inflater_chunk(id: f64) -> Vec<u8> {
+        inflaters()
+            .get_mut(&(id as u64))
+            .and_then(|inflater| inflater.chunks.pop_front())
+            .unwrap_or_default()
+    }
+
+    pub fn inflater_close(id: f64) {
+        inflaters().remove(&(id as u64));
+    }
+    // @end-helper
+
     // @helper host_brotli
     /// `brotliDecompressSync(data)`.
     pub fn brotli_decompress(input: &[u8]) -> Result<Buffer, Error> {
