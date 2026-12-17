@@ -35,6 +35,7 @@ const K = ts.SyntaxKind;
 const INNER = '#tsr_p';
 const NOOP = '() => {}';
 const PROMISE_STATICS = new Set(['all', 'allSettled', 'any', 'race', 'withResolvers', 'try']);
+const COMBINATORS = new Set(['any', 'race']);
 
 export function hasPromiseSubclasses(text) {
   return /\bextends\s+Promise\b|\b__tsr_derive\b/u.test(text);
@@ -88,14 +89,19 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     const name = node.name.text;
     const parameter = node.typeParameters?.length === 1 ? node.typeParameters[0] : undefined;
     const argument = heritage.typeArguments?.length === 1 ? heritage.typeArguments[0] : undefined;
-    if (!parameter || parameter.default || !argument || !ts.isTypeReferenceNode(argument) || argument.typeArguments
+    if (!node.typeParameters && argument) {
+      // `class N extends Promise<number>`: then constructs N for whatever value its callbacks
+      // return, so the class is written generic in its value, `N<__TSR_T = number>`, and `N`
+      // still names the objects holding numbers.
+      info.valueDefault = argument.getText(info.file);
+    } else if (!parameter || parameter.default || !argument || !ts.isTypeReferenceNode(argument) || argument.typeArguments
         || !ts.isIdentifier(argument.typeName) || argument.typeName.text !== parameter.name.text) {
-      fail(heritage, `${name} must be generic in its value, as class ${name}<T> extends Promise<T>: its then constructs ${name} for the value its callbacks return`);
+      fail(heritage, `${name} must be generic in its value, as class ${name}<T> extends Promise<T>, or name one value type, as class ${name} extends Promise<number>: its then constructs ${name} for the value its callbacks return`);
     }
     if (node.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword || ts.isDecorator(modifier))) {
       fail(node.name, `an abstract or decorated class extending Promise is unsupported`);
     }
-    info.typeParameter = parameter.name.text;
+    info.typeParameter = info.valueDefault ? '__TSR_T' : parameter.name.text;
     info.statics = new Set();
     info.speciesPromise = false;
     for (const member of node.members) {
@@ -187,6 +193,34 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     if (!value) fail(node, 'the value type of this promise is unknown');
     return checker.typeToString(value, call, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
   };
+  // `C.all(values)` and the other combinators, called with `this` the class: what the array holds
+  // decides how each value becomes an object of the class (PromiseResolve(C, value)): an object of
+  // the class itself is used as it is ('own'); a built-in promise ('promises') or a value that is
+  // no thenable ('values') is resolved into a new object. Their results are arrays (`V[]`).
+  const combinatorCall = (call, info, key) => {
+    const name = info.node.name.text;
+    const argument = call.arguments[0];
+    const type = checker.getTypeAtLocation(argument);
+    if (!checker.isArrayType(type) && !checker.isTupleType(type)) fail(argument, `${name}.${key} takes an array`);
+    const elements = checker.isTupleType(type) ? checker.getTypeArguments(type) : [checker.getTypeArguments(type)[0]];
+    const parts = elements.flatMap(element => element.isUnion() ? element.types : [element]);
+    const format = value => checker.typeToString(value, call, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
+    const valueOf = (is, kind) => {
+      if (!parts.length || !parts.every(is)) return undefined;
+      const values = new Set(parts.map(part => format(checker.getTypeArguments(part)[0])));
+      if (values.size !== 1) fail(argument, `${name}.${key} of ${kind} with different value types is unsupported`);
+      return [...values][0];
+    };
+    const own = valueOf(part => classOfType(part) === info, `objects of ${name}`);
+    if (own) return { kind: 'own', value: own };
+    if (parts.some(mentions)) fail(argument, `${name}.${key} of an array mixing objects of ${name} with other values is unsupported`);
+    const promises = valueOf(part => part.symbol?.name === 'Promise' && libraryOnly(part.symbol) && part.objectFlags & ts.ObjectFlags.Reference, 'promises');
+    if (promises) return { kind: 'promises', value: promises };
+    if (parts.some(thenable)) fail(argument, `${name}.${key} of an array mixing promises or thenables with other values is unsupported`);
+    if (elements.length !== 1) fail(argument, `${name}.${key} of a tuple of values is unsupported (pass an array)`);
+    return { kind: 'values', value: format(elements[0]) };
+  };
+  const helpers = [];
   const callRewrites = [];
   for (const file of files) {
     (function visit(node) {
@@ -228,10 +262,23 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         if (info && ts.isIdentifier(node.expression)) {
           if (PROMISE_STATICS.has(key) || ['resolve', 'reject'].includes(key)) {
             const call = node.parent;
-            if (!['resolve', 'reject'].includes(key) || !ts.isCallExpression(call) || call.expression !== node || call.arguments.length > 1) {
-              fail(node, `${owner.name}.${key} is unsupported (only ${owner.name}.resolve(value) and ${owner.name}.reject(reason) are)`);
+            if (!['resolve', 'reject', 'all', 'allSettled'].includes(key) && !COMBINATORS.has(key) || !ts.isCallExpression(call) || call.expression !== node
+                || call.arguments.length > 1 || call.arguments.some(ts.isSpreadElement) || COMBINATORS.has(key) && call.arguments.length !== 1) {
+              fail(node, `${owner.name}.${key} is unsupported (only ${owner.name}.resolve(value), ${owner.name}.reject(reason) and ${owner.name}.any and race of an array are)`);
             }
-            if (key === 'resolve' && call.arguments[0] && classOfType(checker.getTypeAtLocation(call.arguments[0])) === info) {
+            if (['all', 'allSettled'].includes(key)) {
+              fail(node, `${owner.name}.${key} is unsupported: its result is an object of ${owner.name} holding an array, which the class's constructor cannot pass through its executor (use Promise.${key})`);
+            }
+            if (COMBINATORS.has(key) && !info.written) {
+              // Before this rewrite TypeScript types the objects then, catch, finally, resolve and
+              // reject make as built-in promises: the call is written once they have the class's type.
+              if (info.speciesPromise) fail(node, `${owner.name}.${key} of a class whose species is Promise is unsupported`);
+            } else if (COMBINATORS.has(key)) {
+              const combinator = combinatorCall(call, info, key);
+              const helper = `__tsr_${info.node.name.text}_${key}_${helpers.length}`;
+              helpers.push({ file, text: combinatorText(info, key, combinator, helper) });
+              callRewrites.push({ node: call, text: emit => `${helper}(${emit(call.arguments[0])})` });
+            } else if (key === 'resolve' && call.arguments[0] && classOfType(checker.getTypeAtLocation(call.arguments[0])) === info) {
               // PromiseResolve returns an object of the class itself.
               callRewrites.push({ node: call, text: emit => emit(call.arguments[0]) });
             } else {
@@ -290,11 +337,6 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     }
     if (key === 'finally') {
       if (args.length !== 1) fail(call, 'finally takes one callback');
-      if (ts.findAncestor(call, ancestor => ancestor === receiver.node)) {
-        // thenFinally returns an object of the class, which in the class's own (generic) code the
-        // compiled then callback cannot resolve with.
-        fail(access.name, `finally inside ${name}'s own methods is unsupported (call it where the value type is known)`);
-      }
       const callback = call.arguments[0];
       const stripped = ts.isParenthesizedExpression(callback) ? callback.expression : callback;
       if (!ts.isArrowFunction(stripped) && !ts.isFunctionExpression(stripped) && !ts.isIdentifier(stripped)) {
@@ -326,6 +368,10 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     }
   }
   let changed = callRewrites.length > 0;
+  for (const { file, text } of helpers) {
+    changed = true;
+    edits.get(file).push({ start: file.end, end: file.end, text });
+  }
   for (const info of classes.values()) {
     if (info.written) continue;
     changed = true;
@@ -342,6 +388,26 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     return [...info.statics].sort().map(key => key === 'resolve'
       ? `\n${exported}function __tsr_${name}_resolve<__TSR_U>(value: __TSR_U): ${name}<__TSR_U> {\n  const made = new ${name}<__TSR_U>(${NOOP});\n  return made.__tsr_adopt(new Promise<__TSR_U>(resolve => resolve(value)));\n}`
       : `\n${exported}function __tsr_${name}_reject<__TSR_U>(reason: unknown): ${name}<__TSR_U> {\n  const made = new ${name}<__TSR_U>(${NOOP});\n  return made.__tsr_adopt(new Promise<__TSR_U>((_, reject) => reject(reason)));\n}`).join('');
+  }
+
+  // `C.all(items)` and the other combinators with `this` the class C, as the spec runs them: the
+  // capability is constructed first (NewPromiseCapability(C)); then for each item in order,
+  // PromiseResolve(C, item) (an object of the class as it is, else a new object resolved with the
+  // item, which for a promise takes a job to call its then) and its then, which constructs the
+  // class again and registers on the object's promise, as the built-in combinator registers on
+  // the same promises.
+  function combinatorText(info, key, { kind, value }, helper) {
+    const name = info.node.name.text;
+    const result = { all: `${value}[]`, allSettled: `PromiseSettledResult<${value}>[]`, any: value, race: value }[key];
+    const input = kind === 'own' ? `readonly ${name}<${value}>[]` : kind === 'promises' ? `readonly Promise<${value}>[]` : `readonly ${value}[]`;
+    const each = {
+      own: 'const derived = item.__tsr_derive<V>();\n    void derived;\n    inners.push(item.__tsr_inner());',
+      promises: `const resolved = new ${name}<V>(${NOOP});\n    const wrapped = new Promise<V>(resolve => resolve(item));\n    const derived = new ${name}<V>(${NOOP});\n    void resolved;\n    void derived;\n    inners.push(wrapped);`,
+      values: `const resolved = new ${name}<V>(${NOOP});\n    const derived = new ${name}<V>(${NOOP});\n    void resolved;\n    void derived;\n    inners.push(item);`,
+    }[kind].replaceAll('<V>', `<${value}>`);
+    return `\nfunction ${helper}(items: ${input}): ${name}<${result}> {\n  const made = new ${name}<${result}>(${NOOP});\n`
+      + `  const inners: ${kind === 'values' ? value : `Promise<${value}>`}[] = [];\n  for (const item of items) {\n    ${each}\n  }\n`
+      + `  return made.__tsr_adopt(Promise.${key}(inners));\n}\n`;
   }
 
   function classText(info) {
@@ -404,6 +470,7 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         // object's then sees, is never read).
         `__tsr_resolved<__TSR_X>(): ${name}<boolean> {\n    const made = new ${name}<boolean>(${NOOP});\n    made.${INNER} = Promise.resolve(true);\n    return made;\n  }`);
     }
-    return `${modifiers ? modifiers + ' ' : ''}class ${name}<${node.typeParameters[0].getText(file)}>${implemented ? ' ' + implemented : ''} {\n  ${[...generated, ...members].join('\n  ')}\n}`;
+    const parameters = info.valueDefault ? `__TSR_T = ${info.valueDefault}` : node.typeParameters[0].getText(file);
+    return `${modifiers ? modifiers + ' ' : ''}class ${name}<${parameters}>${implemented ? ' ' + implemented : ''} {\n  ${[...generated, ...members].join('\n  ')}\n}`;
   }
 }

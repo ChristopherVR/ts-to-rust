@@ -313,6 +313,30 @@ export function inside(): string { return run('a') + '|' + run('b'); }
 ` });
 });
 
+// A mixin applied in a function and used as a value is a class made each time the function runs
+// (src/local-classes.mjs), as the call makes one.
+test('mixin applications in functions used as values match JavaScript', t => {
+  matchesNode(t, { 'entry.ts': `
+type C = new (...args: any[]) => object;
+function Stamped<B extends C>(Base: B) { return class extends Base { stamp = 7; }; }
+function Named<B extends C>(Base: B) { return class Labelled extends Base { l = 2; }; }
+class User { constructor(public name: string = 'u') {} }
+function make() {
+  const Local = Stamped(User);
+  return Local;
+}
+function make2() { return Named(User); }
+function check(): boolean { const Local = Stamped(User); const o = new Local(); return o instanceof Local; }
+export function values(): string {
+  const A = make();
+  const B = make();
+  const a = new A('x');
+  const n = make2();
+  return \`\${A === B} \${a instanceof A} \${a instanceof B} \${a instanceof User} \${a.name} \${a.stamp} [\${A.name}] \${n.name} \${typeof A} \${new n('z').l} \${check()}\`;
+}
+` });
+});
+
 test('each mixin application is a class of its own, named as JavaScript names it', t => {
   matchesNode(t, { 'entry.ts': `
 type Ctor<T = {}> = new (...args: any[]) => T;
@@ -1782,8 +1806,8 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /calls may pass fewer/u],
     ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T) { return class extends Base { static k = 1; }; }\nclass B {}\nexport function f(): object { return new (M(B))(); }',
       /a function-local mixin cannot have static members/u],
-    ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T) { return class extends Base { k = 1; }; }\nclass B {}\nexport function f(): boolean { const Local = M(B); return new Local() instanceof Local; }',
-      /a function-local mixin class can only be constructed/u],
+    ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T, n: number) { return class extends Base { k = n; }; }\nclass B {}\nexport function f(n: number): boolean { const Local = M(B, n); return new Local() instanceof Local; }',
+      /a function-local mixin needs literal arguments besides the base class/u],
     ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T, n: number) { return class extends Base { k = n; }; }\nclass B {}\nfunction size(): number { return 3; }\nclass D extends M(B, size()) {}\nexport function f(): number { return new D().k; }',
       /arguments of a mixin other than its base must be literals, consts, or object and array literals/u],
     ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { class P { n(): number { return j; } } j++; t += new P().n(); } return t; }', /class declarations in functions are unsupported here/u],

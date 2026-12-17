@@ -18,7 +18,7 @@ import { written } from './decorators.mjs';
 
 const K = ts.SyntaxKind;
 
-export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses, instanceHooks = new Map(), nativeFields = true }) {
+export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses, instanceHooks = new Map(), nativeFields = true, classNames }) {
   const valueSites = classValueSites(checker, files);
   for (const file of files) {
     const found = [];
@@ -58,9 +58,10 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       const classSymbol = ts.isClassExpression(node) ? node.name ? checker.getSymbolAtLocation(node.name) : node.symbol : undefined;
       const symbol = returned ? classSymbol : checker.getSymbolAtLocation(binding);
       hoisted.set(node, { node, binding, statement, symbol, classSymbol, captures: [], uses: new Set(), instanceofs: [], returned,
-        values: new Set(returned ? [node] : []), valueNews: new Set(), valueTests: new Set(), nameReads: new Set(), typeofs: new Set(),
+        values: new Set(returned ? [node] : []), valueNews: new Set(), valueTests: new Set(), nameReads: new Set(), typeofs: new Set(), evaluated: new Set(),
         // The class's `name`: fixed by its declaration, the same for every run of it.
-        className: node.name?.text ?? (returned ? '' : binding.text) });
+        // A class src/mixins.mjs wrote for a mixin application has the class expression's name.
+        className: classNames?.get(`\0local\0${binding.text}`) ?? node.name?.text ?? (returned ? '' : binding.text) });
     }
     if (!hoisted.size) continue;
     // Variables the classes use that change after they are declared: each is held in a cell (an
@@ -156,6 +157,9 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     for (const item of hoisted.values()) {
       if (reasons.get(item)) continue;
       item.name = fresh(item.binding.text);
+      // How console output shows an object standing for a class (src/constructor-values.mjs).
+      const printed = classNames?.get(`\0print\0${item.binding.text}`);
+      if (printed) classNames.set(`\0print\0${item.name}`, printed);
       if (!item.needsEnv) continue;
       item.envClass = fresh(`${item.binding.text}_env`);
       item.envVar = fresh(`__tsr_${item.binding.text}_env`);
@@ -260,7 +264,11 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         return ts.isShorthandPropertyAssignment(node.parent) ? `${node.text}: ${cell.name}.value` : `${cell.name}.value`;
       }
       const described = lowered.find(item => item.nameReads.has(node) || item.typeofs.has(node));
-      if (described) return described.typeofs.has(node) ? "'function'" : JSON.stringify(described.className);
+      if (described) {
+        const text = described.typeofs.has(node) ? "'function'" : JSON.stringify(described.className);
+        // A call or `new` making the class value still runs, before the read.
+        return described.evaluated.has(node) ? `(${emitNode(node.expression, visit)}, ${text})` : text;
+      }
       const updated = visit === outside && inheritedUpdate(node, visit);
       if (updated) return updated;
       const owner = staticOwner(node);
@@ -925,11 +933,20 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       return undefined;
     }
 
-    // `C.name` and `typeof C` of a class value held by a variable, `this` or a property of them:
-    // the declaration's name and 'function', for every class the declaration makes.
+    // `C.name` and `typeof C` of a class value held by a variable, `this` or a property of them,
+    // or made by a call (`kennel('!').name`), which runs first: the declaration's name and
+    // 'function', for every class the declaration makes.
     function describes(item, node) {
       const parent = node.parent;
-      if (!stable(node)) return false;
+      let evaluated = false;
+      if (!stable(node)) {
+        // An expression with effects (a call making the class) runs, and then gives the same.
+        let inner = node;
+        while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+        if (!ts.isCallExpression(inner) && !ts.isNewExpression(inner)) return false;
+        evaluated = true;
+      }
+      if (evaluated && (ts.isTypeOfExpression(parent) || ts.isPropertyAccessExpression(parent) && parent.expression === node)) item.evaluated.add(parent);
       if (ts.isTypeOfExpression(parent)) {
         item.typeofs.add(parent);
         return true;

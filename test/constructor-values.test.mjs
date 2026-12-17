@@ -375,6 +375,74 @@ export function f(): string {
 `);
 });
 
+// A class inside an array or a Map prints as Node.js's util.inspect shows it (`getClassBase`).
+test('printing classes inside arrays and Maps matches Node.js', async t => {
+  await matchesNode(t, `class Animal { constructor(public name: string) {} }
+class Dog extends Animal {}
+class Base {}
+class Leaf extends Base {}
+type Ctor = new (name: string) => Animal;
+function kennel(): new (name: string) => Animal { return class extends Animal {}; }
+export function f(): string {
+  const list: Ctor[] = [Dog, Animal];
+  console.log(list);
+  const m = new Map<new (n: string) => Animal, number>([[Dog, 1], [Animal, 2]]);
+  console.log(m);
+  const made: Ctor[] = [kennel(), Dog];
+  console.log(made);
+  const leaves: (new () => Base)[] = [Leaf];
+  const nested: Ctor[][] = [[Dog], []];
+  console.log(leaves, nested);
+  const c: Ctor = Dog;
+  console.log(c);
+  console.log('%j %O', list, list);
+  const many: Ctor[] = [Dog, Dog, Dog, Animal, Animal, Animal, Dog, Dog, Dog, Dog, Animal];
+  console.log(many);
+  return '';
+}
+`);
+});
+
+// node:util in the module: the modules loading at compile time run the rewritten text, which
+// makes the objects standing for classes.
+test('classes inspected with node:util match Node.js', async t => {
+  await matchesNode(t, `import { inspect } from 'node:util';
+class Animal { constructor(public name: string) {} }
+class Dog extends Animal {}
+type Ctor = new (name: string) => Animal;
+export function f(): string {
+  const list: Ctor[] = [Dog, Animal];
+  console.log(list.length, inspect(list), inspect({ k: list }, { depth: 0 }));
+  return '';
+}
+`);
+});
+
+// A module-level mixin application is a class once src/mixins.mjs has written it: the classes as
+// values are made after that.
+test('mixin applications passed and stored as class values match Node.js', async t => {
+  await matchesNode(t, `type C = new (...args: any[]) => object;
+function M<B extends C>(Base: B) { return class extends Base { m = 1; }; }
+function Named<B extends C>(Base: B) { return class Labelled extends Base { l = 2; }; }
+class U { u = 1; }
+const A = M(U);
+const L = Named(A);
+function make(c: new () => U): U { return new c(); }
+export function f(): string {
+  const list: (new () => U)[] = [A, U, L];
+  console.log(list);
+  const made = make(A);
+  console.log(made instanceof A, made instanceof L, make(L) instanceof A);
+  const names = list.map(c => c.name);
+  const registry = new Map<string, new () => U>([['a', A], ['l', L]]);
+  const same = registry.get('l') === L;
+  const flags = [list[0] === A, list[2] === L, same];
+  console.log(names, flags);
+  return '';
+}
+`);
+});
+
 test('printing objects of mixin applications matches Node.js', async t => {
   await matchesNode(t, `type Ctor<T = {}> = new (...args: any[]) => T;
 function Tagged<B extends Ctor>(Base: B) { return class extends Base { tag = 't'; }; }
@@ -411,10 +479,14 @@ test('constructor values fail closed where they would differ', async t => {
       /constructed with \(\) here and with \(number\) elsewhere/u],
     ['typeof a generic class', 'class Box<T> { v: T[] = []; }\nfunction make(c: typeof Box): number { return new c<number>().v.length; }\nexport function f(): number { return make(Box); }',
       /a generic class as a value of its own type \(typeof Box\)/u],
-    ['class in a Map printed', 'class A {}\nexport function f(): void { const m = new Map<new () => A, number>([[A, 1]]); console.log(m); }',
-      /console output and util.inspect of a class inside another value are unsupported/u],
-    ['mixin application passed as a class value', 'type C = new (...args: any[]) => object;\nfunction M<B extends C>(Base: B) { return class extends Base { m = 1; }; }\nclass U { u = 1; }\nconst A = M(U);\nfunction make(c: new () => U): U { return new c(); }\nexport function f(): number { return make(A).u; }',
-      /A holds the class a mixin call made, and passing or storing it as a class value is unsupported/u],
+    ['class with static fields in an array printed', 'class A { static n = 1; }\nexport function f(): void { const l: (new () => A)[] = [A]; console.log(l); }',
+      /console output and util.inspect of a class which has static fields are unsupported/u],
+    ['class value printed with %s', 'class A {}\nexport function f(c: new () => A): void { console.log("%s", c); }\nexport function g(): void { f(A); }',
+      /a class \(its source text\) after a format string that may convert it with %s/u],
+    ['classes printed with %o', 'class A {}\nexport function f(): void { const l: (new () => A)[] = [A]; console.log("%o", l); }',
+      /a class after a format string that may convert it with %o/u],
+    ['classes inspected with showHidden', 'class A {}\nexport function f(): void { const l: (new () => A)[] = [A]; console.dir(l, { showHidden: true }); }',
+      /console.dir of a class with the showHidden option is unsupported/u],
     ['static read through a union', 'class A { static k = 1; a = 1; }\nclass B { static k = 2; b = 1; }\nexport function f(): number { let t = 0; for (const c of [A, B]) t += c.k; return t; }',
       /has no member k/u],
     ['inherited static written', 'class A { static n = 1; }\nclass B extends A {}\nfunction bump(c: typeof A): number { c.n = 5; return c.n; }\nexport function f(): number { return bump(A) + bump(B); }',

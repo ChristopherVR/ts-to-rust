@@ -407,6 +407,13 @@ impl Emitter<'_> {
                     let Some(class) = classes.iter().find(|class| class.class == variant) else {
                         return invalid(format!("inspect shape without the class {variant}"));
                     };
+                    if class.text {
+                        arms.push(format!(
+                            "{root}TsrObject::{variant} {{ .. }} => {VALUE}::Class({:?})",
+                            class.label
+                        ));
+                        continue;
+                    }
                     let Some(info) = self.classes.get(variant) else {
                         return invalid(format!("unknown class {variant}"));
                     };

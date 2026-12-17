@@ -106,6 +106,9 @@ pub mod __tsr_host_console {
         Set(Vec<Value>),
         /// An object already open on the path from the inspected value to here (its `id`).
         Circular(usize),
+        /// A class without own enumerable properties, as `getClassBase` writes it
+        /// (`[class Dog extends Animal]`).
+        Class(&'static str),
     }
 
     /// Console arguments: the values `util.format` takes.
@@ -386,6 +389,7 @@ pub mod __tsr_host_console {
                     out.push(110);
                 }
                 Value::Symbol(text) => out.extend_from_slice(text),
+                Value::Class(text) => push(&mut out, text),
                 Value::Text(text) => out = self.format_string(text),
                 Value::Circular(id) => {
                     let index = match self.circular.iter().position(|known| known == id) {
@@ -910,7 +914,7 @@ pub mod __tsr_host_console {
     /// nothing), or `Err` for a circular structure.
     fn json_write(value: &Value, out: &mut Vec<u16>) -> Result<bool, ()> {
         match value {
-            Value::Undefined | Value::Hole | Value::Symbol(_) => return Ok(false),
+            Value::Undefined | Value::Hole | Value::Symbol(_) | Value::Class(_) => return Ok(false),
             Value::Null => push(out, "null"),
             Value::Bool(value) => push(out, if *value { "true" } else { "false" }),
             Value::Number(n) if n.is_finite() => out.extend(super::__tsr_int_ops::number_text(*n)),
@@ -977,7 +981,8 @@ pub mod __tsr_host_console {
             Value::Bool(value) => units(if *value { "true" } else { "false" }),
             Value::Number(n) => super::__tsr_int_ops::number_text(*n),
             Value::Text(text) | Value::BigInt(text) | Value::Symbol(text) => text.clone(),
-            Value::Date(..) => return None,
+            // A class's string is its source text (the front end rejects it).
+            Value::Date(..) | Value::Class(_) => return None,
             Value::Array(items) | Value::Typed(_, _, items) => {
                 let mut out = Vec::new();
                 for (index, item) in items.iter().enumerate() {
