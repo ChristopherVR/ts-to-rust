@@ -837,6 +837,10 @@ impl<'m> Emitter<'m> {
                 runtime.replacen("    // @object-cycles\n", "", 1)
             };
             emitter.output.borrow_mut().push_str(&runtime);
+            if object_cycles {
+                let thrown = emitter.thrown_trace();
+                emitter.output.borrow_mut().push_str(&thrown);
+            }
         }
         if weak {
             if emitter.uses_global_name("__tsr_weak") {
@@ -2331,6 +2335,37 @@ impl<'m> Emitter<'m> {
                     .expect(*ty, "local initializer")?;
                     (ty.to_string(), expr)
                 };
+                // A local nested functions borrow, which a suspending body could not move into
+                // its frame: kept in a cell the frame traces.
+                if !*mutable
+                    && !unread
+                    && !*placeholder
+                    && let Some(lines) = self.frame_local(name, *ty)
+                {
+                    self.bind_local(
+                        scope,
+                        name,
+                        Local {
+                            ty: *ty,
+                            mutable: false,
+                            borrowed: true,
+                        },
+                    )?;
+                    let cell = self.fresh_local_name("__tsr_local", scope);
+                    let trace = lines
+                        .iter()
+                        .map(|line| format!("\n{line}"))
+                        .collect::<String>();
+                    let emitted = self.emitted_name(name, scope);
+                    self.line(
+                        depth,
+                        &format!(
+                            "let {cell} = __tsr_frame.local({expr}, |__tsr_v, __tsr_tracer| {{{trace}\n}});"
+                        ),
+                    );
+                    self.line(depth, &format!("let {emitted}: &{ty} = &{cell};"));
+                    return Ok(());
+                }
                 self.bind_local(
                     scope,
                     name,
@@ -2703,6 +2738,9 @@ impl<'m> Emitter<'m> {
                     yes = inner_yes;
                 }
                 self.open_if(depth, &condition, scope);
+                // The condition's temporaries end before its branches run: they borrow nothing
+                // a suspending body would move into its frame.
+                self.release_iterated();
                 self.block(yes, scope, result, depth, in_loop)?;
                 if let Some(no) = no
                     && !no.is_empty()

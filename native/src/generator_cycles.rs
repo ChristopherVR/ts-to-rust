@@ -11,6 +11,24 @@
     #[derive(Default)]
     struct GenFrame(Option<super::__tsr_object::Kept>);
 
+    /// The generator an erased adapter forwards to, in a frame the adapter's body reads it
+    /// through: the adapter traces it while suspended.
+    type Adapted<T, R, N> = super::__tsr_object::Frame<Gen<T, R, N>>;
+
+    fn adapted<T: Send + 'static, R: Send + 'static, N: Send + 'static>(
+        inner: Gen<T, R, N>,
+    ) -> (Adapted<T, R, N>, GenFrame) {
+        let frame = super::__tsr_object::Frame::new(inner, |inner, tracer| inner.trace(tracer));
+        let kept = frame.share().erased();
+        (frame, GenFrame(Some(kept)))
+    }
+
+    fn forwarded<T: Send + 'static, R: Send + 'static, N: Send + 'static>(
+        adapted: &Adapted<T, R, N>,
+    ) -> &Gen<T, R, N> {
+        adapted.get()
+    }
+
     impl<T: Send + 'static, R: Send + 'static, N: Send + 'static> super::__tsr_object::Erased
         for Shared<T, R, N>
     {

@@ -219,6 +219,17 @@ pub mod __tsr_agen {
     fn generator_node<T, R, N>(_: &Arc<Generator<T, R, N>>) -> GenNode {
         GenNode
     }
+
+    /// The promise a request settles, as the collector traces it from the generator's queue.
+    type Requested = ::core::marker::PhantomData<()>;
+
+    /// Notes the promise the request being made settles, for the generator queueing it.
+    fn requesting<U: Clone + Send + 'static>(_: &Promise<U>) {}
+
+    /// The promise noted by `requesting`, taken once.
+    fn requested() -> Requested {
+        ::core::marker::PhantomData
+    }
     // @suspended-frames-end
 
     /// Async generator objects compare by identity.
@@ -289,13 +300,17 @@ pub mod __tsr_agen {
         ) -> Result<Promise<U>, Error> {
             let promise = Promise::pending();
             let target = promise.clone();
-            self.0.resume(
+            requesting(&promise);
+            let resumed = self.0.resume(
                 how,
                 Box::new(move |outcome| match outcome {
                     Ok(step) => target.resolve_value(map(step)),
                     Err(error) => target.reject(error),
                 }),
-            )?;
+            );
+            // Another iterator queues no request.
+            let _ = requested();
+            resumed?;
             Ok(promise)
         }
 
@@ -310,7 +325,8 @@ pub mod __tsr_agen {
         {
             let promise = Promise::pending();
             let target = promise.clone();
-            self.0.promised_return(
+            requesting(&promise);
+            let resumed = self.0.promised_return(
                 Box::new(move |resume| {
                     value.subscribe(Box::new(move |result| resume(result.map(Into::into))))
                 }),
@@ -318,7 +334,9 @@ pub mod __tsr_agen {
                     Ok(step) => target.resolve_value(map(step)),
                     Err(error) => target.reject(error),
                 }),
-            )?;
+            );
+            let _ = requested();
+            resumed?;
             Ok(promise)
         }
 
@@ -457,6 +475,8 @@ pub mod __tsr_agen {
     struct Request<T, R, N> {
         completion: Option<Resume<N, AwaitReturn<R>>>,
         settle: Settle<T, R>,
+        /// The promise `settle` settles, which it holds once.
+        promise: Requested,
     }
 
     struct Machine<T, R, N> {
@@ -498,6 +518,7 @@ pub mod __tsr_agen {
             machine.queue.push_back(Request {
                 completion: Some(Resume::Return(value)),
                 settle,
+                promise: requested(),
             });
             match machine.state {
                 State::Start | State::Completed => {
@@ -528,6 +549,7 @@ pub mod __tsr_agen {
                     machine.queue.push_back(Request {
                         completion: Some(Resume::Next(sent)),
                         settle,
+                        promise: requested(),
                     });
                     if matches!(machine.state, State::Start | State::Suspended) {
                         drop(machine);
@@ -555,6 +577,7 @@ pub mod __tsr_agen {
                     machine.queue.push_back(Request {
                         completion: Some(Resume::Throw(error)),
                         settle,
+                        promise: requested(),
                     });
                     if matches!(machine.state, State::Suspended) {
                         drop(machine);

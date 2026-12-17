@@ -7,8 +7,10 @@
     // captured), the promise a `then` settles, and the async function an `await` resumes,
     // itself a node that passes its captured values (with the locals it moved into its frame
     // while it waits) and the promise it settles, and a combinator's reaction passes the promise
-    // the combinator settles. Everything else (other reactions, observers, a rejection, what a
-    // combinator gathered) stays untraced, so the objects it reaches count as held from outside.
+    // the combinator settles, which follows the values the combinator gathered. A rejected
+    // promise follows the class instance it was rejected with. Everything else (other
+    // reactions, observers) stays untraced, so the objects it reaches count as held from
+    // outside.
 
     /// What one reaction of a pending promise holds that the collector traces.
     enum Held {
@@ -16,6 +18,77 @@
         Frame(super::__tsr_object::FrameRef),
         /// A promise or an async function the reaction holds once.
         Node(::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>),
+        /// The values a combinator gathered so far, which the promise it settles traces
+        /// (every reaction holding them holds that promise too).
+        Values(::std::sync::Weak<dyn GatheredValues>, ValuesHook),
+    }
+
+    /// Passes the handles the values a combinator gathered hold (`AnyValue`s of the types
+    /// the emitter knows).
+    pub type ValuesHook = fn(&[Option<AnyValue>], &mut super::__tsr_object::Tracer);
+
+    /// How the collector traces the values `Promise.all` gathered.
+    type Values = Option<ValuesHook>;
+
+    /// The values a combinator gathered so far.
+    trait GatheredValues: Send + Sync {
+        fn trace_values(&self, hook: ValuesHook, tracer: &mut super::__tsr_object::Tracer);
+    }
+
+    impl<F: Send> GatheredValues for Mutex<Gather<F>> {
+        fn trace_values(&self, hook: ValuesHook, tracer: &mut super::__tsr_object::Tracer) {
+            // A busy lock: a value is arriving; the values count as held from outside.
+            if let Ok(gather) = self.try_lock() {
+                hook(&gather.values, tracer);
+            }
+        }
+    }
+
+    /// Lets the promise a combinator settles trace the values it gathered: the reactions
+    /// holding them each hold that promise (a pending one traces the promise, a queued one
+    /// holds it from outside), so they can only be garbage together with it.
+    fn trace_gathered<R: Clone + Send + 'static, F: Send + 'static>(
+        result: &Promise<R>,
+        gather: &Arc<Mutex<Gather<F>>>,
+        traced: Values,
+    ) {
+        if let Some(hook) = traced {
+            let values: ::std::sync::Weak<dyn GatheredValues> =
+                Arc::downgrade(gather) as ::std::sync::Weak<Mutex<Gather<F>>>;
+            lock(&result.0).frames.push(Held::Values(values, hook));
+        }
+    }
+
+    /// `Promise.all` whose result traces the values it gathered with `hook`.
+    pub fn all_traced<T: Clone + Send + 'static>(
+        promises: Vec<Promise<T>>,
+        hook: ValuesHook,
+    ) -> Promise<Vec<T>> {
+        gather_array(promises.iter().map(Promise::erased).collect(), Some(hook))
+    }
+
+    /// `Promise.allSettled` whose result traces the values it gathered with `hook`.
+    pub fn all_settled_traced<T: Clone + Send + 'static, R: Clone + Send + 'static>(
+        promises: Vec<Promise<T>>,
+        map: fn(Result<T, Error>) -> R,
+        hook: ValuesHook,
+    ) -> Promise<Vec<R>> {
+        gather_array(
+            promises
+                .iter()
+                .map(|promise| promise.settled(map))
+                .collect(),
+            Some(hook),
+        )
+    }
+
+    /// `all_erased` whose result traces the values it gathered with `hook`.
+    pub fn all_erased_traced<R: Clone + Send + 'static>(
+        promises: Vec<Erased>,
+        finish: impl FnOnce(Vec<Option<AnyValue>>) -> R + Send + 'static,
+        hook: ValuesHook,
+    ) -> Promise<R> {
+        gather(promises, finish, Some(hook))
     }
 
     type Frames = Vec<Held>;
@@ -71,8 +144,8 @@
     }
 
     /// What a combinator's reaction (`Promise.all`, `race`, `any`, `allSettled`) holds that the
-    /// collector traces: the promise it settles, which it holds once. What the combinator
-    /// gathered so far stays untraced.
+    /// collector traces: the promise it settles, which it holds once. That promise traces what
+    /// the combinator gathered so far when the program gave it a hook (see `all_traced`).
     fn settles<U: Clone + Send + 'static>(promise: &Promise<U>) -> Frames {
         ::std::vec![held_promise(promise)]
     }
@@ -85,6 +158,11 @@
                     if let Some(node) = node.upgrade() {
                         let node: Arc<dyn super::__tsr_object::Erased> = node;
                         tracer.visit_erased(&node);
+                    }
+                }
+                Held::Values(values, hook) => {
+                    if let Some(values) = values.upgrade() {
+                        values.trace_values(*hook, tracer);
                     }
                 }
             }
@@ -180,6 +258,12 @@
             TaskFrame(Some((frame.erased(), settles))),
         );
         promise
+    }
+
+    /// The promise as a node of the collection, for what holds it once and traces it (an
+    /// async generator's request, see `async_generator_cycles.rs`).
+    pub fn held_node<T: Clone + Send + 'static>(promise: &Promise<T>) -> Settles {
+        task_target(promise)
     }
 
     fn task_target<T: Clone + Send + 'static>(promise: &Promise<T>) -> Settles {
@@ -316,6 +400,7 @@
             match (&self.state, self.hook) {
                 (State::Fulfilled(value), Some(hook)) => hook(value, tracer),
                 (State::Pending(_), _) => trace_held(&self.frames, tracer),
+                (State::Rejected(error), _) => trace_error(error, tracer),
                 _ => {}
             }
         }
@@ -330,6 +415,69 @@
         }
     }
 
+    /// Passes the handles a rejection's thrown object holds (a class instance, see
+    /// `__tsr_thrown_trace`), and those of its cause and aggregated errors, each while only
+    /// this error holds it: a copy of the error elsewhere (a `catch` holding it) holds the
+    /// same value, so its objects count as held from outside.
+    fn trace_error(error: &Error, tracer: &mut super::__tsr_object::Tracer) {
+        for thrown in [&error.value, &error.instance].into_iter().flatten() {
+            if Arc::strong_count(thrown) == 1 {
+                super::__tsr_thrown_trace(&**thrown, tracer);
+            }
+        }
+        if let Some(cause) = &error.cause
+            && Arc::strong_count(cause) == 1
+        {
+            trace_error(cause, tracer);
+        }
+        if let Some(errors) = &error.errors
+            && Arc::strong_count(errors) == 1
+        {
+            for error in errors.iter() {
+                trace_error(error, tracer);
+            }
+        }
+    }
+
+    /// What a queued reaction keeps of the rejected promise it reacts to: its copy of the
+    /// error holds the thrown object too, so a collection meanwhile finds the promise alive;
+    /// once the reaction ran, the promise is a candidate again.
+    struct Reacted<T: Clone + Send + 'static>(Option<::std::sync::Weak<Shared<T>>>);
+
+    fn reacted<T: Clone + Send + 'static>(
+        promise: &Promise<T>,
+        outcome: &Result<T, Error>,
+    ) -> Reacted<T> {
+        Reacted(match outcome {
+            Err(error) if holds_thrown(error) => Some(Arc::downgrade(&promise.0)),
+            _ => None,
+        })
+    }
+
+    impl<T: Clone + Send + 'static> Drop for Reacted<T> {
+        fn drop(&mut self) {
+            if let Some(node) = self.0.take().and_then(|node| node.upgrade()) {
+                released(&node);
+            }
+        }
+    }
+
+    /// A rejected promise the unhandled-rejection check or a reaction let go of may now only
+    /// be held by a garbage cycle.
+    fn released<T: Clone + Send + 'static>(node: &Arc<Shared<T>>) {
+        if let Some(rebuffer) = node.rebuffer.get() {
+            rebuffer(node);
+        }
+    }
+
+    /// Whether a rejection's error can hold objects (see `trace_error`).
+    fn holds_thrown(error: &Error) -> bool {
+        error.value.is_some()
+            || error.instance.is_some()
+            || error.cause.is_some()
+            || error.errors.is_some()
+    }
+
     fn rebuffer<T: Clone + Send + 'static>(node: &Arc<Shared<T>>) {
         use super::__tsr_object::Erased as _;
         // A settled promise whose value the collector does not trace leads nowhere: as a
@@ -339,7 +487,7 @@
             Ok(inner) => match inner.state {
                 State::Pending(_) => true,
                 State::Fulfilled(_) => inner.hook.is_some(),
-                State::Rejected(_) => false,
+                State::Rejected(ref error) => holds_thrown(error),
             },
             Err(_) => true,
         };

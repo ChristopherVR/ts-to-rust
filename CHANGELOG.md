@@ -33,6 +33,11 @@ release workflow uses it as the GitHub release notes.
   and callback methods read a view live while the statement writes it. An optional view compares
   with a view by identity. A `SharedArrayBuffer` and `Atomics` (except `wait`) work as they do with
   one thread.
+- The cycle collector reclaims more cycles through suspended computations: a `const` object a
+  nested function captures (kept in a cell the frame traces), a local an `if` condition tests, a
+  `yield*` delegate, the values `Promise.all` and `Promise.allSettled` gathered before the other
+  inputs settle, the promises of requests waiting in an async generator's queue, the class
+  instance a promise was rejected with, and the adapter of an erased generator.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`

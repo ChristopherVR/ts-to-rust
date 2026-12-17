@@ -707,6 +707,35 @@ impl<'m> Emitter<'m> {
         (setup, reads)
     }
 
+    /// `__tsr_thrown_trace`, which passes the handle a rejected promise's error holds (the
+    /// thrown class instance, as `Error.value` or `Error.instance`) to a collection, for the
+    /// hierarchies on a cycle through suspended computations (see `promise_cycles.rs`).
+    pub(super) fn thrown_trace(&self) -> String {
+        let group = self.environments.suspended.borrow();
+        let mut roots: Vec<&String> = group
+            .iter()
+            .flatten()
+            .filter(|root| root.as_str() != FUNCTIONS && root.as_str() != SUSPENDED)
+            .collect();
+        roots.sort();
+        let (value, tracer) = if roots.is_empty() {
+            ("_", "_")
+        } else {
+            ("value", "tracer")
+        };
+        let body: String = roots
+            .iter()
+            .map(|root| {
+                format!(
+                    "    if let ::core::option::Option::Some(object) = value.downcast_ref::<self::{root}>() {{\n        object.trace(tracer);\n    }}\n"
+                )
+            })
+            .collect();
+        format!(
+            "\n/// Passes the handle a rejected promise's error holds (a thrown class instance) to a\n/// collection (see `__tsr_async::trace_error`).\nfn __tsr_thrown_trace({value}: &(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync), {tracer}: &mut self::__tsr_object::Tracer) {{\n{body}}}\n"
+        )
+    }
+
     /// The environment types closures use.
     pub(super) fn environment_types(&self) -> String {
         self.environments.text.borrow().clone()

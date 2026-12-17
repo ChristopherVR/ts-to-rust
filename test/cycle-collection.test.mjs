@@ -865,3 +865,320 @@ test('reference cycles through suspended locals and combinators are reclaimed', 
   run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);
   assert.deepEqual(run(executable, []).split(/\r?\n/u), expected);
 });
+
+// Cycles through what suspended bodies could not move into their frames before: a local a
+// nested function captures, a local an `if` condition tests, a `yield*` delegate (of a
+// generator and of an async generator), the values `Promise.all` and `allSettled` gathered
+// before the others settle, a request waiting in an async generator's queue, a rejected
+// promise's thrown object (an `Error` subclass and another class), and an erased generator
+// adapter. Then objects a FinalizationRegistry watches, cycles kept from outside that stay
+// usable, and bodies suspended and resumed while another thread's collections reach them.
+const HELD_SOURCE = `
+class Node {
+  children: Node[] = [];
+  parent: Node | undefined;
+  never = new Promise<number>(() => {});
+  nodes = new Promise<Node>(() => {});
+  task: Promise<number> | undefined;
+  walker: Generator<string> | undefined;
+  stream: AsyncGenerator<string> | undefined;
+  iter: Iterator<string> | undefined;
+  constructor(readonly label: string) {}
+  add(label: string): Node {
+    const child = new Node(label);
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+  async make(): Promise<Node> {
+    const made = new Node('m');
+    made.parent = this;
+    return made;
+  }
+  async captured(): Promise<number> {
+    const kid = new Node('kid');
+    kid.parent = this;
+    const size = () => kid.label.length + this.children.length;
+    const v = await this.never;
+    return v + size();
+  }
+  async tested(): Promise<number> {
+    const kid = new Node('t');
+    kid.parent = this;
+    if (kid.label.length > 0) {
+      await this.never;
+    }
+    return kid.label.length;
+  }
+  *walk(): Generator<string> {
+    for (const c of [...this.children]) yield c.label;
+  }
+  *delegating(): Generator<string> {
+    yield* this.walk();
+  }
+  async *items(): AsyncGenerator<string> {
+    yield String(await this.never);
+  }
+  async *relay(): AsyncGenerator<string> {
+    const kid = new Node('k');
+    kid.parent = this;
+    yield* this.items();
+    yield kid.label;
+  }
+  async gather(): Promise<number> {
+    const values = await Promise.all([this.make(), this.never]);
+    return values[0].label.length + values[1];
+  }
+  async gatherAll(): Promise<number> {
+    const values = await Promise.all([this.make(), this.nodes]);
+    return values.length;
+  }
+  async settle(): Promise<number> {
+    const values = await Promise.allSettled([this.make(), this.nodes]);
+    return values.length;
+  }
+  async fails(): Promise<number> {
+    throw new Failure(this);
+  }
+  async throws(): Promise<number> {
+    throw new Thrown(this);
+  }
+  *counted(): Generator<string, number> {
+    yield this.label;
+    return 1;
+  }
+}
+class Failure extends Error {
+  constructor(readonly node: Node) { super('failed ' + node.label); }
+}
+class Thrown {
+  constructor(readonly node: Node) {}
+}
+export async function held(n: number): Promise<number> {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const a = new Node('a');
+    a.task = a.captured();
+    const b = new Node('b');
+    b.task = b.tested();
+    const c = new Node('c');
+    c.add('x');
+    c.add('y');
+    c.walker = c.delegating();
+    total += c.walker.next().value === 'x' ? 1 : 0;
+    const d = new Node('d');
+    d.stream = d.relay();
+    void d.stream.next();
+    const e = new Node('e');
+    e.task = e.gather();
+    const f = new Node('f');
+    f.task = f.gatherAll();
+    const g = new Node('g');
+    g.task = g.settle();
+    const h = new Node('h');
+    h.task = h.fails();
+    h.task.catch(() => 0);
+    const k = new Node('k');
+    k.task = k.throws();
+    k.task.catch(() => 0);
+    const l = new Node('l');
+    const iter: Iterator<string> = l.counted();
+    l.iter = iter;
+    total += iter.next().done ? 0 : 1;
+    const q = new Node('q');
+    q.stream = q.items();
+    void q.stream.next();
+    void q.stream.next();
+  }
+  await Promise.resolve();
+  return total;
+}
+class Count { n = 0; }
+class Cleanup {
+  static count: Count | undefined;
+  static registry: FinalizationRegistry<number> | undefined;
+}
+export async function registered(n: number): Promise<void> {
+  const count = new Count();
+  const registry = new FinalizationRegistry<number>(() => { count.n++; });
+  Cleanup.count = count;
+  Cleanup.registry = registry;
+  for (let i = 0; i < n; i++) {
+    const a = new Node('a');
+    a.task = a.captured();
+    registry.register(a, i);
+    const c = new Node('c');
+    c.add('x');
+    c.walker = c.delegating();
+    c.walker.next();
+    registry.register(c, i);
+    const h = new Node('h');
+    h.task = h.fails();
+    h.task.catch(() => 0);
+    registry.register(h, i);
+  }
+}
+export async function cleanups(): Promise<number> {
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  const cleaned = Cleanup.count?.n ?? -1;
+  Cleanup.count = undefined;
+  Cleanup.registry = undefined;
+  return cleaned;
+}
+class Kept {
+  static node: Node | undefined;
+  static failed: Promise<number> | undefined;
+}
+export async function keep(): Promise<void> {
+  const root = new Node('kept');
+  root.add('first');
+  root.add('second');
+  root.add('third');
+  root.task = root.captured();
+  root.walker = root.delegating();
+  root.walker.next();
+  const failing = new Node('failing');
+  failing.add('child');
+  Kept.failed = failing.fails();
+  Kept.failed.catch(() => 0);
+  Kept.node = root;
+}
+export async function kept(): Promise<string> {
+  const walker = Kept.node?.walker;
+  const failed = Kept.failed;
+  if (!walker || !failed) return 'gone';
+  const step = walker.next();
+  let reason = 'none';
+  try {
+    await failed;
+  } catch (error) {
+    if (error instanceof Failure) reason = error.message + ' ' + error.node.children[0]!.label;
+  }
+  return (step.done ? 'done' : step.value) + ' ' + reason;
+}
+export function forget(): void { Kept.node = undefined; Kept.failed = undefined; }
+// Bodies suspended and resumed while another thread collects: each round awaits values a
+// combinator gathers, a captured local and a delegate stay with the body as it goes on.
+class Ticker {
+  children: Ticker[] = [];
+  parent: Ticker | undefined;
+  never = new Promise<number>(() => {});
+  task: Promise<number> | undefined;
+  constructor(readonly id: number) {}
+  async echo(): Promise<Ticker> {
+    const made = new Ticker(1);
+    made.parent = this;
+    return made;
+  }
+  async tick(rounds: number): Promise<number> {
+    const kid = new Ticker(2);
+    kid.parent = this;
+    const read = () => kid.id + this.id;
+    let total = 0;
+    for (let r = 0; r < rounds; r++) {
+      const values = await Promise.all([this.echo(), Promise.resolve(r)]);
+      total += read() + values[0].id + values[1];
+    }
+    return total + (await this.never);
+  }
+}
+class Shared { static recent: Ticker | undefined; }
+export async function churn(n: number): Promise<number> {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const t = new Ticker(i);
+    const c = new Ticker(1);
+    c.parent = t;
+    t.children.push(c);
+    t.task = t.tick(3);
+    Shared.recent = t;
+    const done = new Ticker(2);
+    total += await Promise.resolve(done.id);
+  }
+  Shared.recent = undefined;
+  return total;
+}
+export function steal(): number {
+  const t = Shared.recent;
+  return t ? t.children.length : 0;
+}
+`;
+
+const HELD_MAIN = `
+#[allow(dead_code, unused_imports)]
+mod generated;
+use generated::__tsr_object::{collect, live_objects};
+use std::sync::atomic::{AtomicBool, Ordering};
+static DONE: AtomicBool = AtomicBool::new(false);
+fn main() {
+    collect();
+    let base = live_objects();
+    println!("{}", generated::held(2000.0).unwrap());
+    collect();
+    assert_eq!(live_objects(), base, "cycles through locals, delegates, gathered values, requests and errors are reclaimed");
+    generated::registered(200.0).unwrap();
+    collect();
+    println!("cleaned {}", generated::cleanups().unwrap());
+    assert_eq!(live_objects(), base, "registered cycles are reclaimed");
+    generated::keep().unwrap();
+    let kept = live_objects() - base;
+    generated::held(500.0).unwrap();
+    collect();
+    assert_eq!(live_objects() - base, kept, "reachable cycles survive");
+    println!("{}", String::from_utf16(&generated::kept().unwrap()).unwrap());
+    generated::forget();
+    collect();
+    assert_eq!(live_objects(), base, "released cycles are reclaimed");
+    let thief = std::thread::spawn(|| {
+        let mut seen = 0.0;
+        while !DONE.load(Ordering::SeqCst) {
+            seen += generated::steal();
+            collect();
+        }
+        seen
+    });
+    println!("{}", generated::churn(3000.0).unwrap());
+    DONE.store(true, Ordering::SeqCst);
+    let _ = thief.join().unwrap();
+    collect();
+    assert_eq!(live_objects(), base, "cycles collected while other threads run are reclaimed");
+    println!("ok");
+}
+`;
+
+test('reference cycles through captured locals, delegates, gathered values and errors are reclaimed', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-held-cycles-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 240_000, windowsHide: true });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return result.stdout.trim();
+  };
+  writeFileSync(join(root, 'tsconfig.json'), TSCONFIG);
+  writeFileSync(join(root, 'entry.ts'), HELD_SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  // Node.js leaves when (and whether) it collects to its engine: every cleanup runs here.
+  const expected = [String(await js.held(2000)), 'cleaned 600'];
+  await js.keep();
+  expected.push(await js.kept(), String(await js.churn(3000)), 'ok');
+  const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+  frontEnd(root, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    ...(emitter ? ['--emitter', emitter] : [])]);
+  const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
+  // A captured local lives in a cell its frame traces; a delegate moves into the frame.
+  assert.match(generated, /= __tsr_frame\.local\(/u);
+  assert.match(generated, /__tsr_frame\.spill\(\(__tsr_inner,/u);
+  // Gathered values and thrown objects are traced.
+  assert.match(generated, /__tsr_async::all_erased_traced\(/u);
+  assert.match(generated, /__tsr_async::all_traced\(/u);
+  assert.match(generated, /__tsr_async::all_settled_traced\(/u);
+  assert.match(generated, /fn __tsr_thrown_trace\(value: /u);
+  writeFileSync(join(root, 'main.rs'), HELD_MAIN);
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);
+  assert.deepEqual(run(executable, []).split(/\r?\n/u), expected);
+});

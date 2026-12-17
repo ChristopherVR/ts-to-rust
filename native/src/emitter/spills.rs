@@ -29,6 +29,8 @@ pub(super) struct Suspending {
     statements: usize,
     /// Locals of the body that nested functions capture (they may borrow them).
     nested: HashSet<String>,
+    /// How many closures enclosed the body (code inside a nested closure is not the body's).
+    closures: usize,
     /// Whether the body moved locals into its frame at some suspension point.
     pub(super) used: bool,
 }
@@ -52,8 +54,15 @@ fn names(expr: &Expr) -> HashSet<String> {
 }
 
 fn suspends(expr: &Expr) -> bool {
-    matches!(expr, Expr::Await { .. } | Expr::Yield { .. })
+    matches!(
+        expr,
+        Expr::Await { .. } | Expr::Yield { .. } | Expr::YieldFrom { .. }
+    )
 }
+
+/// Where a `yield*` statement suspends (see `Emitter::spilling`): its delegate is evaluated
+/// first, and nothing of the statement is used around its suspensions.
+pub(super) const DELEGATION: usize = usize::MAX - 2;
 
 impl Enclosing {
     fn of(node: &Stmt) -> Self {
@@ -80,6 +89,7 @@ impl Enclosing {
             // `next()`.
             Stmt::Yield { .. } => Some((usize::MAX, HashSet::new())),
             Stmt::GenStep { .. } => Some((usize::MAX - 1, HashSet::new())),
+            Stmt::YieldFrom { .. } => Some((DELEGATION, HashSet::new())),
             _ => None,
         };
         let holds = match node {
@@ -145,6 +155,8 @@ impl Emitter<'_> {
             base: scope.frames.len().saturating_sub(1),
             statements: self.enclosing.borrow().len(),
             nested,
+            // Its own, which `body_text` pushes.
+            closures: self.captured.borrow().len() + 1,
             used: false,
         });
         true
@@ -166,6 +178,24 @@ impl Emitter<'_> {
         !self.suspending.borrow().is_empty() && self.frame_trace(ty, "_").is_some()
     }
 
+    /// The statements tracing a local `name` of type `ty` declared now, never reassigned,
+    /// when nested functions capture it in a suspending body: it goes in a cell the body owns
+    /// and its frame traces (`Frame::local`), which the body and the functions borrow, since
+    /// the body cannot move it into its frame while they may borrow it.
+    pub(super) fn frame_local(&self, name: &str, ty: Scalar) -> Option<Vec<String>> {
+        let mut suspending = self.suspending.borrow_mut();
+        let body = suspending.last_mut()?;
+        if body.closures != self.captured.borrow().len()
+            || !body.nested.contains(name)
+            || !ty.is_class()
+        {
+            return None;
+        }
+        let lines = self.frame_trace(ty, "__tsr_v")?;
+        body.used = true;
+        Some(lines)
+    }
+
     /// Records `node` as enclosing what is emitted next, inside a suspending body.
     pub(super) fn enter_statement(&self, node: &Stmt) -> bool {
         if self.suspending.borrow().is_empty() {
@@ -181,8 +211,9 @@ impl Emitter<'_> {
         }
     }
 
-    /// The innermost enclosing statement no longer borrows what its loop iterates (the loop
-    /// iterates a copy, see `spilled_loop`).
+    /// The innermost enclosing statement no longer borrows the locals it tested or iterated
+    /// (an `if` condition's temporaries end before its branches; a loop iterating a copy, see
+    /// `spilled_loop`).
     pub(super) fn release_iterated(&self) {
         if let Some(enclosing) = self.enclosing.borrow_mut().last_mut() {
             enclosing.holds.clear();
@@ -192,21 +223,34 @@ impl Emitter<'_> {
     /// The locals to move into the frame around the suspension `at` (the address of the
     /// `await` or `yield` expression, or `usize::MAX` for a `yield` statement): emitted names
     /// with the statements tracing each.
-    fn spilled(&self, at: usize, scope: &Scopes) -> Vec<(String, Vec<String>)> {
+    fn spilled(
+        &self,
+        at: usize,
+        scope: &Scopes,
+        extra: &[(&str, Scalar)],
+    ) -> Vec<(String, Vec<String>)> {
         let suspending = self.suspending.borrow();
         let Some(body) = suspending.last() else {
             return Vec::new();
         };
+        // Locals of the emitted code itself (a `yield*` delegate), which nothing borrows.
+        let mut spilled = Vec::new();
+        for (emitted, ty) in extra {
+            let position = spilled.len();
+            if let Some(lines) = self.frame_trace(*ty, &format!("__tsr_s.{position}")) {
+                spilled.push(((*emitted).to_owned(), lines));
+            }
+        }
         // A lock or an element read in place borrows locals across statements.
         if self.held.borrow().is_some() || !self.aliases.borrow().is_empty() {
-            return Vec::new();
+            return spilled;
         }
         let enclosing = self.enclosing.borrow();
         let Some(enclosing) = enclosing.get(body.statements..) else {
-            return Vec::new();
+            return spilled;
         };
         let Some(innermost) = enclosing.last() else {
-            return Vec::new();
+            return spilled;
         };
         let mut excluded: HashSet<&str> = body.nested.iter().map(String::as_str).collect();
         for statement in enclosing {
@@ -220,7 +264,6 @@ impl Emitter<'_> {
         }
         let moving = self.moving.borrow();
         let move_now = self.move_now.borrow();
-        let mut spilled = Vec::new();
         for (name, local, emitted) in scope.spillable(body.base) {
             if local.borrowed
                 || excluded.contains(name.as_str())
@@ -248,7 +291,21 @@ impl Emitter<'_> {
         suspend: &str,
         result: &str,
     ) -> Option<String> {
-        let spilled = self.spilled(at, scope);
+        self.spilling_with(at, scope, &[], value, suspend, result)
+    }
+
+    /// `spilling`, also moving `extra` (locals of the emitted code: emitted name and type, a
+    /// mutable binding) into the frame.
+    pub(super) fn spilling_with(
+        &self,
+        at: usize,
+        scope: &Scopes,
+        extra: &[(&str, Scalar)],
+        value: Option<&str>,
+        suspend: &str,
+        result: &str,
+    ) -> Option<String> {
+        let spilled = self.spilled(at, scope, extra);
         if spilled.is_empty() {
             return None;
         }
