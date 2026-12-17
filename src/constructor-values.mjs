@@ -284,19 +284,19 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   const familyText = (family, node, inScope) => {
     if (family.static) return family.name;
     const instance = family.instanceType;
-    const text = inScope ?? checker.typeToString(instance, node, ts.TypeFormatFlags.NoTruncation);
+    const text = inScope ?? instanceText(instance, node);
     return `${family.base.name}<${text}>`;
   };
   const sameFamily = (a, b) => a === b || Boolean(a && b && !a.static && !b.static && a.base === b.base
-    && checker.typeToString(a.instanceType) === checker.typeToString(b.instanceType));
+    && instanceText(a.instanceType) === instanceText(b.instanceType));
   // Whether a value of family `from` can be used as one of family `to`.
   const fits = (from, to) => sameFamily(from, to) || Boolean(from?.static && !to.static && from.base === to.base
-    && checker.typeToString(to.instanceType) === from.instance);
+    && instanceText(to.instanceType) === from.instance);
 
   // ---- The objects standing for classes: one per class and family.
   const objects = new Map();
   const objectFor = (info, family, site) => {
-    const instance = family.static ? family.instance : checker.typeToString(family.instanceType, undefined, ts.TypeFormatFlags.NoTruncation);
+    const instance = family.static ? family.instance : instanceText(family.instanceType);
     if (!family.static && !classInstanceText(family.instanceType)) {
       fail(site, `the instance type of a constructor type must be a class (here ${instance})`);
     }
@@ -327,6 +327,23 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     return object;
   };
   const instanceParts = type => type.isUnion() ? type.types : [type];
+  // Module-level class expressions bound to constants (`const Named = class Foo {}`) whose
+  // instance type the generated text names: as `Named`, declared as a type below.
+  const expressionAliases = new Set();
+  const instanceText = (type, node = undefined) => {
+    const parts = type.isUnion() ? type.types : [type];
+    const infoOf = part => {
+      const info = part.symbol && byStatic.get(part.symbol);
+      return info && !info.local && ts.isClassExpression(info.node) ? info : undefined;
+    };
+    if (!parts.some(infoOf)) return checker.typeToString(type, node, ts.TypeFormatFlags.NoTruncation);
+    return parts.map(part => {
+      const info = infoOf(part);
+      if (!info) return checker.typeToString(part, node, ts.TypeFormatFlags.NoTruncation);
+      expressionAliases.add(info);
+      return info.name;
+    }).join(' | ');
+  };
   const classInstanceText = type => instanceParts(type).every(part => Boolean(part.symbol && (classes.get(part.symbol) || byStatic.get(part.symbol))));
   const chainOf = info => {
     const chain = [];
@@ -372,7 +389,8 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     }
     if (ts.isVariableDeclaration(parent) && parent.initializer === outer && !parent.type) return 'own';
     const contextual = checker.getContextualType(outer);
-    if (contextual) return familyOf(contextual, site) ?? 'none';
+    // Where any value fits (`console.log([kennel(), Dog])`), the type TypeScript infers counts.
+    if (contextual && !(contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))) return familyOf(contextual, site) ?? 'none';
     const inferred = inferredType(outer);
     return inferred ? familyOf(inferred, site) ?? 'none' : 'none';
   };
@@ -404,9 +422,11 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         || ts.isBinaryExpression(parent) && [K.QuestionQuestionToken, K.BarBarToken].includes(parent.operatorToken.kind) && parent.right === outer) {
       return inferredType(parent, true, register);
     }
-    // An array literal or a choice of classes used in place (`[Dog, Cat].map(...)`): written with
-    // the type TypeScript infers for it.
-    if (nested && !ts.isAsExpression(parent) && !ts.isSatisfiesExpression(parent) && !checker.getContextualType(outer)) {
+    // An array literal or a choice of classes used in place (`[Dog, Cat].map(...)`, or where any
+    // value fits, as `console.log([Dog, Cat])`): written with the type TypeScript infers for it.
+    const contextual = checker.getContextualType(outer);
+    if (nested && !ts.isAsExpression(parent) && !ts.isSatisfiesExpression(parent)
+        && (!contextual || contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))) {
       const type = checker.getTypeAtLocation(outer);
       if (register) inferredHolders.set(outer, type);
       return type;
@@ -628,7 +648,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
     return ts.isIdentifier(node) || node.kind === K.ThisKeyword || ts.isPropertyAccessExpression(node) && stableText(node.expression);
   };
-  const instanceTextOf = family => family.static ? family.instance : checker.typeToString(family.instanceType, undefined, ts.TypeFormatFlags.NoTruncation);
+  const instanceTextOf = family => family.static ? family.instance : instanceText(family.instanceType);
   const memberOf = (family, key, node) => {
     const info = family.info;
     const symbol = checker.getPropertyOfType(checker.getTypeOfSymbol(info.symbol), key);
@@ -722,7 +742,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         if (!operandClass && !(operand.flags & ts.TypeFlags.TypeParameter)) {
           fail(node.left, 'instanceof of a class value needs an object of a class on the left');
         }
-        return `${emit(node.right)}.__test(${emit(node.left)} as ${family.static ? family.instance : checker.typeToString(family.instanceType, node, ts.TypeFormatFlags.NoTruncation)})`;
+        return `${emit(node.right)}.__test(${emit(node.left)} as ${family.static ? family.instance : instanceText(family.instanceType, node)})`;
       }
     }
     if (ts.isTypeOfExpression(node) && valueFamily(node.expression)) {
@@ -883,6 +903,16 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     }
     put(family.home, `${exported(family)}abstract class ${family.name} extends ${family.base.name}<${family.instance}> { ${members.join(' ')} }`,
       undefined, 0, family.info?.node);
+    if (ts.isClassExpression(family.info.node) && !family.info.local) expressionAliases.add(family.info);
+  }
+  // A class expression bound to a constant names no type: its name becomes one too.
+  for (const { node, name, file } of expressionAliases) {
+    if (file.statements.some(statement => (ts.isTypeAliasDeclaration(statement) || ts.isInterfaceDeclaration(statement)
+      || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)) && statement.name?.text === name)) continue;
+    let statement = node;
+    while (statement && !ts.isVariableStatement(statement)) statement = statement.parent;
+    const exportText = statement?.modifiers?.some(m => m.kind === K.ExportKeyword) ? 'export ' : '';
+    put(file, `${exportText}type ${name} = InstanceType<typeof ${name}>;`, undefined, 0, node);
   }
   for (const object of objects.values()) {
     if (object.inline) continue;

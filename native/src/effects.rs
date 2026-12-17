@@ -283,6 +283,13 @@ pub(crate) fn body_fails(body: &[Stmt], fallible: &HashSet<&str>) -> bool {
     effects.fatal || effects.calls.iter().any(|name| fallible.contains(name))
 }
 
+/// The function values `body` calls, by name.
+pub(crate) fn invoked_names(body: &[Stmt]) -> Vec<&str> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.invoked
+}
+
 /// The local a function-valued argument names, through `Some`, non-null assertions and
 /// parentheses.
 pub(crate) fn function_value_name(arg: &Expr) -> Option<&str> {

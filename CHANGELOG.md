@@ -47,6 +47,23 @@ release workflow uses it as the GitHub release notes.
   to `Error` used as a value, `const err = e as Error`, destructured catch bindings, a caught value
   passed to an `unknown` parameter, `thisArg` of built-in callback methods, and mixins applied in a
   function to locals and parameters.
+- Fixes for code that converted to wrong output, failed inside the compiler, or failed at
+  conversion although valid. `x === undefined ? null : x` typed `Error | null` is an optional
+  Error again (it was an Error whose thrown value was `null`, so a later `=== null` test was
+  false). `String(c ? xs : undefined)` of a local array, `[...ta.keys()]`, `values()` and
+  `entries()` of typed arrays, `new Task<number[]>(...)` of a generic class extending Promise,
+  `typeof Named` of a module-level class expression as a type argument, `console.log([kennel(),
+  Dog])` of class values, a method passed to a program function whose object is made where it is
+  passed (`report(new Intl.Collator(locale).compare)`), `sort` with a comparator calling an owned
+  function value, and `Atomics.isLockFree` in a program with no buffer views now compile and match
+  Node.js. The emitter reads IR nesting up to 1024 levels (a union of a few hundred `Intl` locales
+  went past `serde_json`'s limit of 128). The zstd callbacks on `wasm32` keep their function's
+  captured environment alive while they run. `f === g` of two names of functions the program
+  declares compiles; other comparisons of function values, and writing an Error's `name`,
+  `message`, `stack`, `cause` or `errors` outside its class, fail at conversion with a reason
+  (the second used to panic at run time). A `forEach` callback that changes the array of numbers,
+  booleans or strings it iterates compiles and matches Node.js (it made Rust that did not
+  compile); other array callbacks that change their array fail at conversion.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

@@ -1004,10 +1004,16 @@ export function createGeneratorLowering(ctx) {
   // `entries()` of an array, Map or Set: an iterator over copies of its `[key, value]` tuples
   // (`[index, element]`, `[value, value]` of a Set), taken when it is made (exact only while
   // nothing can change the collection).
+  // A typed array (or Uint8Array bytes) type, which iterates its elements as numbers or bigints.
+  function typedSequence(type) {
+    return type === 'bytes' || /^typed<(?:u8c?|i8|[ui](?:16|32|64)|f(?:16|32|64))>$/u.test(type ?? '');
+  }
+
   function entries(node, locals, immediate = false) {
     const receiverNode = node.expression.expression;
     const receiver = ctx.collectionType(receiverNode) || ctx.valueType(ctx.typeAt(receiverNode));
-    if (!ctx.collectionType(receiverNode) && !ctx.elementOf(receiver)) return undefined;
+    const typed = !ctx.collectionType(receiverNode) && typedSequence(receiver);
+    if (!ctx.collectionType(receiverNode) && !ctx.elementOf(receiver) && !typed) return undefined;
     const type = ctx.valueType(ctx.typeAt(node));
     const entry = type && yieldedOf(type);
     // A tuple record, or an array when both are of one type.
@@ -1017,7 +1023,9 @@ export function createGeneratorLowering(ctx) {
     }
     if (!immediate) checkCopied(receiverNode, 'an entries() iterator');
     const input = ctx.expression(receiverNode, locals);
-    return { type, ir: { kind: 'genentries', input: input.ir, entry } };
+    // A typed array's entries are those of an array of its elements (numbers or bigints).
+    const ir = typed ? { kind: 'typedtoarray', input: input.ir } : input.ir;
+    return { type, ir: { kind: 'genentries', input: ir, entry } };
   }
 
   // The default Map iterator produces the same tuple shapes as entries().
@@ -1072,6 +1080,12 @@ export function createGeneratorLowering(ctx) {
     } else if (ctx.elementOf(receiver)) {
       const input = ctx.expression(callee.expression, locals);
       array = method === 'values' ? input
+        : { type: 'array<f64>', ir: { kind: 'arrayrange', length: { kind: 'arraylength', input: input.ir } } };
+    } else if (typedSequence(receiver)) {
+      // A typed array's `keys()` and `values()`: its indexes, or its elements as numbers (bigints).
+      const input = ctx.expression(callee.expression, locals);
+      const element = /^typed<[ui]64>$/u.test(input.type) ? 'bigint' : 'f64';
+      array = method === 'values' ? { type: `array<${element}>`, ir: { kind: 'typedtoarray', input: input.ir } }
         : { type: 'array<f64>', ir: { kind: 'arrayrange', length: { kind: 'arraylength', input: input.ir } } };
     } else return undefined;
     checkCopied(callee.expression, `a ${method}() iterator`);

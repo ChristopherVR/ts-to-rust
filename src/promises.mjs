@@ -533,6 +533,14 @@ export function createPromiseLowering(ctx) {
       return { kind: 'primitivereason', value: { kind: 'void' }, null: Boolean(node && ctx.stripParens(node).kind === K.NullKeyword) };
     }
     const bare = ctx.stripParens(node);
+    // `throw c ? error : null`: each arm is a reason of its own.
+    if (ts.isConditionalExpression(bare) && ctx.valueType(ctx.typeAt(bare)) !== 'error') {
+      const test = ctx.condition(bare.condition, locals);
+      if (test.type === 'bool') {
+        return { kind: 'conditional', test: test.ir, yes: errorValue(bare.whenTrue, locals, operation),
+          no: errorValue(bare.whenFalse, locals, operation) };
+      }
+    }
     const forwarded = ctx.rejectionReason(bare, locals);
     if (forwarded) return forwarded;
     const dom = ctx.domException?.(bare, locals);

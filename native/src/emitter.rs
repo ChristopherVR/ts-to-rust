@@ -4156,7 +4156,19 @@ impl<'m> Emitter<'m> {
         let label = self.loop_labels.get();
         self.loop_labels.set(label + 1);
         // A catch or finally can observe the original array after a failed sort.
-        let fails = callback.is_some_and(|cb| crate::effects::body_fails(&cb.body, &self.fallible));
+        // A comparator that calls a failing function value (`sort(compare)` of a parameter
+        // holding an owned function) fails too.
+        let fails = callback.is_some_and(|cb| {
+            crate::effects::body_fails(&cb.body, &self.fallible)
+                || crate::effects::invoked_names(&cb.body).iter().any(|name| {
+                    scope.get(name).is_some()
+                        && self
+                            .function_locals
+                            .borrow()
+                            .get(self.emitted_name(name, scope))
+                            .is_some_and(|function| function.fallible)
+                })
+        });
         let preserve = fails && self.catching();
         let values = match input {
             Expr::Variable { name }
@@ -5438,7 +5450,15 @@ impl<'m> Emitter<'m> {
         } else {
             element
         };
+        // `items.forEach((x, i) => { items[i] = ... })`: the callback changes the local array it
+        // iterates, so the loop reads it in place (see below) instead of borrowing it.
+        let in_place = op.is_none()
+            && void
+            && !live_handle
+            && callback.other.is_none()
+            && matches!(input, Expr::Variable { name } if writes_array(&callback.body, name));
         if let Expr::Variable { name } = input
+            && !in_place
             && pushes(&callback.body, name)
         {
             return invalid("a callback cannot change the array it iterates");
@@ -5743,6 +5763,25 @@ impl<'m> Emitter<'m> {
             };
             text = format!(
                 "let {length} = {live}.with(|o| o.ref_{field}().len());\n{pad}for {position} in {range} {{\n{pad2}{read}\n{pad2}let {item} = {element_ref};\n"
+            );
+        }
+        // A local array the callback changes, read in place: its length once, then each element
+        // when its turn comes, skipping indices the array no longer has, as `forEach` does.
+        if in_place {
+            let view = self.array_view(input, scope)?;
+            let length = format!("__tsr_length_{label}");
+            let read = if element.is_owned() {
+                let value = format!("{item}_value");
+                format!(
+                    "let ::core::option::Option::Some({value}) = {view}.get({position}).cloned() else {{ continue; }};\n{pad2}let {item} = &{value};"
+                )
+            } else {
+                format!(
+                    "let ::core::option::Option::Some(&{item}) = {view}.get({position}) else {{ continue; }};"
+                )
+            };
+            text = format!(
+                "let {length} = {view}.len();\n{pad}for {position} in 0..{length} {{\n{pad2}{read}\n"
             );
         }
         for line in &prologue {
@@ -12020,6 +12059,30 @@ fn independent(expr: &Expr, name: &str) -> bool {
         | Expr::BigIntCall { args: items, .. } => items.iter().all(|item| independent(item, name)),
         _ => false,
     }
+}
+
+/// Whether `body` changes the array local `name` in place (sets an element, pushes, pops,
+/// splices, sorts, ...) without assigning it a new array.
+fn writes_array(body: &[Stmt], name: &str) -> bool {
+    crate::effects::assigned_names(body).contains(name) && !reassigns(body, name)
+}
+
+/// Whether `body` assigns the local `name`, also in nested blocks and loops.
+fn reassigns(body: &[Stmt], name: &str) -> bool {
+    body.iter().any(|statement| match statement {
+        Stmt::Assign { name: target, .. } => target == name,
+        Stmt::If { yes, no, .. } => {
+            reassigns(yes, name) || no.as_deref().is_some_and(|no| reassigns(no, name))
+        }
+        Stmt::While { body, .. }
+        | Stmt::ForOf { body, .. }
+        | Stmt::ForOfMap { body, .. }
+        | Stmt::Labeled { body, .. } => reassigns(body, name),
+        Stmt::For {
+            init, update, body, ..
+        } => reassigns(init, name) || reassigns(update, name) || reassigns(body, name),
+        _ => false,
+    })
 }
 
 fn pushes(body: &[Stmt], name: &str) -> bool {

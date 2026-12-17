@@ -3214,6 +3214,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!inlined && declaration && ts.isParameter(declaration) && streamsRuntimeNode(declaration)) {
       return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
     }
+    // The value a class extending Promise is resolved with, as its rewritten constructor passes
+    // it on (`__tsr_executor(value => resolve(value), ...)`): a copy, which the program's calls of
+    // the executor's `resolve` make exact (see `subclassResolveCall`).
+    if (declaration && !inlined && ts.isParameter(declaration) && subclassResolveWrapper(declaration)) {
+      return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
+    }
     if (!declaration || (!inlined && ts.isParameter(declaration))) {
       failShared(node, shareableKind(value.type), 'a borrowed array parameter cannot be stored in a value; build a local array');
     }
@@ -6300,6 +6306,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return variants.get(count);
   }
 
+  // Whether a conditional of an Error and null or undefined is a thrown value or a rejection
+  // reason: thrown, or where any value fits (`reject(...)`, an Error's `cause`).
+  function reasonPosition(node) {
+    let top = node;
+    while (ts.isParenthesizedExpression(top.parent)) top = top.parent;
+    if (ts.isThrowStatement(top.parent)) return true;
+    const contextual = checker.getContextualType(top);
+    return Boolean(contextual && contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+  }
+
   let superArgumentCount;
   function lowerExpression(node, locals) {
     if (indexedViews.has(node)) return dynamic.dataReason(node, locals);
@@ -7926,6 +7942,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return { type: defined, ir: { kind: 'bytefallback', left: left.ir, right: fallback } };
       }
+      if (strictEquality.has(operator) && [left.type, right.type].some(type => fnOf(type) || funcOf(definedOf(type) ?? nullishOf(type) ?? type))) {
+        // Names of functions the program declares (`f === g`, or `const f = () => ...`): the same
+        // declaration is the same function, two declarations are two functions.
+        const declared = side => {
+          const bare = stripParens(side);
+          const declaration = ts.isIdentifier(bare) && checker.getSymbolAtLocation(bare)?.valueDeclaration;
+          if (!declaration) return undefined;
+          if (ts.isFunctionDeclaration(declaration)) return declaration;
+          const initializer = ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const
+            && declaration.initializer && stripParens(declaration.initializer);
+          return initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) ? declaration : undefined;
+        };
+        const [one, other] = [declared(node.left), declared(node.right)];
+        if (one && other) {
+          const same = one === other;
+          return { type: 'bool', ir: { kind: 'literal', type: 'bool',
+            value: String(operator === K.EqualsEqualsEqualsToken ? same : !same) } };
+        }
+      }
+      if (strictEquality.has(operator) && [left.type, right.type].some(type => fnOf(type) && !funcOf(definedOf(type) ?? nullishOf(type) ?? type))) {
+        fail(node, 'comparing function values is unsupported, other than two names of functions the program declares (f === g)');
+      }
       if (strictEquality.has(operator) && [left.type, right.type].some(type => funcOf(definedOf(type) ?? nullishOf(type) ?? type))) {
         // A stored handler may be compared with the same function viewed
         // through a mixed getter. The adapter preserves its original identity.
@@ -8183,7 +8221,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return { type: yes.type, ir: { kind: 'conditional', test: test.ir, yes: yes.ir, no: no.ir } };
       }
-      if ((yes.type === 'error' && no.type === 'undefined') || (yes.type === 'undefined' && no.type === 'error')) {
+      // A thrown value or rejection reason (`throw c ? error : undefined`, `{ cause: ... }`), or
+      // one of type `unknown` (`c ? e.cause : undefined`), keeps the empty arm as a primitive
+      // reason; an `Error | null` is an optional Error, so a later `=== null` test sees the null.
+      if (((yes.type === 'error' && no.type === 'undefined') || (yes.type === 'undefined' && no.type === 'error'))
+        && (reasonPosition(node) || definedOf(safeValueType(checker.getTypeAtLocation(node))) !== 'error')) {
         notePrimitiveReason();
         const undef = { kind: 'primitivereason', value: { kind: 'void' }, null: Boolean((yes.type === 'undefined' ? yes : no).null) };
         return { type: 'error', ir: { kind: 'conditional', test: test.ir,
@@ -8205,7 +8247,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // An owned function value (or capturing closure) in one arm: both arms become owned.
       if ([yes.type, no.type].some(arm => funcOf(definedOf(arm) ?? arm))
           || [yes.ir, no.ir].some(arm => arm?.kind === 'closure')) type = toFunc(type) ?? type;
-      return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(yes, type, node.whenTrue), no: coerce(no, type, node.whenFalse) } };
+      // An array local in an arm of an optional (`c ? xs : undefined`) is placed into the
+      // optional value: it moves there, or is copied when that is exact.
+      const placed = (arm, armNode) => definedOf(type) && arm.ir?.kind === 'variable' && isCollection(arm.type)
+        ? owned(arm, armNode) : arm;
+      return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(placed(yes, node.whenTrue), type, node.whenTrue),
+        no: coerce(placed(no, node.whenFalse), type, node.whenFalse) } };
     }
     if (ts.isCallExpression(node)) {
       if (absentGlobalChain(node)) return { type: 'undefined', ir: null };
@@ -9732,6 +9779,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // Trailing optional parameters a call leaves out are `undefined`.
   function invokeIr(callee, args, node, locals) {
+    subclassResolveCall(node, args);
     // Optional parameters a call leaves out are `undefined` (the checker allows leaving out
     // only optional ones).
     const fill = params => {
@@ -9857,6 +9905,76 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // the call is not repeated by a loop the local outlives.
   // `moving`: the expression that moves the array out (a local it initializes holds the array
   // itself, not a value derived from it).
+  // The executor the program passes to a class extending Promise, whose constructor
+  // src/promise-subclasses.mjs writes as taking `__tsr_executor`: whether `fn` is one.
+  function subclassExecutor(fn) {
+    if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) return false;
+    let outer = fn;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const made = outer.parent;
+    if (!made || !ts.isNewExpression(made) || made.arguments?.[0] !== outer) return false;
+    return subclassConstructor(checker.getResolvedSignature(made)?.declaration);
+  }
+  function subclassConstructor(declaration) {
+    const first = declaration && ts.isConstructorDeclaration(declaration) && declaration.parameters[0];
+    return Boolean(first && ts.isIdentifier(first.name) && first.name.text === '__tsr_executor');
+  }
+  // `value` of `__tsr_executor(value => resolve(value), ...)` in such a constructor. Every
+  // `new` of the class must pass a function whose `resolve` it only calls (so that each call
+  // is checked), or the copy the promise keeps fails at conversion.
+  const checkedSubclasses = new Set();
+  function subclassResolveWrapper(declaration) {
+    const fn = declaration.parent;
+    if (!ts.isArrowFunction(fn) || fn.parameters[0] !== declaration) return false;
+    const call = fn.parent;
+    if (!ts.isCallExpression(call) || call.arguments[0] !== fn || !ts.isIdentifier(call.expression)
+        || call.expression.text !== '__tsr_executor') return false;
+    const constructor = checker.getSymbolAtLocation(call.expression)?.valueDeclaration?.parent;
+    if (!subclassConstructor(constructor)) return false;
+    if (checkedSubclasses.has(constructor)) return true;
+    checkedSubclasses.add(constructor);
+    for (const file of program.getSourceFiles()) {
+      if (file.isDeclarationFile || isDefaultLibrary(file)) continue;
+      (function visit(child) {
+        if (ts.isNewExpression(child) && checker.getResolvedSignature(child)?.declaration === constructor) {
+          const executor = child.arguments?.[0] && stripParens(child.arguments[0]);
+          const resolve = subclassExecutor(executor) && executor.parameters[0];
+          const symbol = resolve && ts.isIdentifier(resolve.name) && checker.getSymbolAtLocation(resolve.name);
+          const passed = symbol && (function uses(inner) {
+            if (ts.isIdentifier(inner) && inner !== resolve.name && checker.getSymbolAtLocation(inner) === symbol) {
+              let use = inner;
+              while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+              return !(ts.isCallExpression(use.parent) && use.parent.expression === use);
+            }
+            return ts.forEachChild(inner, uses) ?? false;
+          })(executor.body);
+          if (child.arguments?.[0] && (!symbol && resolve !== undefined && resolve !== false || passed || !subclassExecutor(executor))) {
+            failShared(child.arguments[0], shareableKind(valueType(checker.getTypeAtLocation(declaration))) ?? 'array',
+              'a class extending Promise of an array or dictionary takes a function that calls its resolve function directly');
+          }
+        }
+        ts.forEachChild(child, visit);
+      })(file);
+    }
+    return true;
+  }
+  // A call of the `resolve` of such an executor: the promise keeps a copy of a collection, which
+  // is exact for a fresh value, module data, a local not used afterwards, or one nothing changes.
+  function subclassResolveCall(node, args) {
+    const callee = stripParens(node.expression);
+    const declaration = ts.isIdentifier(callee) && checker.getSymbolAtLocation(callee)?.valueDeclaration;
+    if (!declaration || !ts.isParameter(declaration) || declaration.parent.parameters[0] !== declaration
+        || !subclassExecutor(declaration.parent) || !node.arguments[0]) return;
+    const type = args[0]?.type;
+    if (!type || !isCollection(definedOf(type) ?? type)) return;
+    const argument = stripAssertions(node.arguments[0]);
+    const binding = ts.isIdentifier(argument) && symbols.get(canonical(checker.getSymbolAtLocation(argument)));
+    const fresh = ts.isArrayLiteralExpression(argument) || ts.isObjectLiteralExpression(argument)
+      || ts.isCallExpression(argument) || ts.isNewExpression(argument);
+    if (fresh || binding?.data && !binding.state || lastUse(argument) || exactCopy(args[0], argument)) return;
+    failShared(node.arguments[0], shareableKind(type), 'the promise keeps a copy of this array or dictionary, which JavaScript would share; pass a fresh value');
+  }
+
   function lastUse(argument, moving) {
     argument = stripParens(argument);
     if (!ts.isIdentifier(argument) || !currentFunction) return false;
@@ -11252,11 +11370,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const snapshot = input.ir.kind === 'dyn' && input.ir.op === 'snapshot';
     // A live find reads each element when its turn comes: `undefined` once removed.
     const liveFind = liveLoops.has(node) && ['find', 'findindex', 'findlast', 'findlastindex'].includes(op);
-    const callback = lowerCallback(node.arguments[0], locals, { element: liveFind ? optionalOf(element) : element, result, reduce, source: input.ir,
-      // A callback reading a shared array live sees the array itself (its handle) as its third argument.
-      ownerType: liveLoops.get(node)?.type ?? (isArrayish(receiverType) && !snapshot ? input.type : undefined), ownerHoles: holey?.holes,
-      truthy: result === 'bool' && op !== 'map' && !reduce && op !== 'flatmap', void: op === 'foreach',
-      spread: op === 'flatmap' });
+    // A callback changing the local array it iterates: `forEach` over numbers, booleans or
+    // strings reads it in place (the emitter's index loop); other methods, an element shared by
+    // reference and a callback taking the array as an argument fail at its change.
+    const receiverNode = stripParens(target.expression);
+    const receiverSymbol = input.ir.kind === 'variable' && !liveLoops.has(node) && ts.isIdentifier(receiverNode)
+      && checker.getSymbolAtLocation(receiverNode);
+    const callbackNode = stripParens(node.arguments[0]);
+    const writeGuard = receiverSymbol && !iterating.has(receiverSymbol)
+      && !(op === 'foreach' && ['f64', 'bool', 'text'].includes(element)
+        && !((ts.isArrowFunction(callbackNode) || ts.isFunctionExpression(callbackNode)) && callbackNode.parameters.length > 2));
+    if (writeGuard) iterating.add(receiverSymbol);
+    let callback;
+    try {
+      callback = lowerCallback(node.arguments[0], locals, { element: liveFind ? optionalOf(element) : element, result, reduce, source: input.ir,
+        // A callback reading a shared array live sees the array itself (its handle) as its third argument.
+        ownerType: liveLoops.get(node)?.type ?? (isArrayish(receiverType) && !snapshot ? input.type : undefined), ownerHoles: holey?.holes,
+        truthy: result === 'bool' && op !== 'map' && !reduce && op !== 'flatmap', void: op === 'foreach',
+        spread: op === 'flatmap' });
+    } finally {
+      if (writeGuard) iterating.delete(receiverSymbol);
+    }
     const live = liveLoops.get(node);
     if (live) {
       // A shared array the callback may change: the length is read once and each element when

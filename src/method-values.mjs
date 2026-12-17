@@ -302,6 +302,7 @@ function methodArgument(context, node) {
   if (!place) return false;
   const label = node.getText(context.file);
   let parameters;
+  let once;
   if (ts.isIdentifier(node)) {
     // A global built-in function (`parseFloat`).
     if (!fromLib || !declarations.every(ts.isFunctionDeclaration)) return false;
@@ -362,12 +363,32 @@ function methodArgument(context, node) {
       if (overrides(context, implementation).length) return false;
       parameters = ownParameters(implementation).length;
     }
-    // The method is read once, where the callback is passed: its object must give the same one.
-    if (!stableReceiver(context, receiver) || context.assigned.has(symbol)) return false;
+    // The method is read once, where the callback is passed: its object must give the same one,
+    // or is evaluated there once (`report(new Intl.Collator(locale).compare)`).
+    if (context.assigned.has(symbol)) return false;
+    if (!stableReceiver(context, receiver)) once = receiver;
   }
   const supplied = contextualCount(context, node);
   if (supplied === undefined) return false;
   const names = Array.from({ length: Math.min(parameters, supplied) }, () => context.fresh());
+  if (once) {
+    // A function declared at the end of the module takes the object and makes the arrow function.
+    const typeText = type => checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
+    const receiverType = checker.getTypeAtLocation(once);
+    // The function type the argument takes (a built-in method may be overloaded).
+    const methodType = checker.getNonNullableType(checker.getContextualType(node));
+    const local = type => (type.getSymbol()?.declarations ?? []).some(item => {
+      for (let parent = item.parent; parent; parent = parent.parent) if (ts.isFunctionLike(parent)) return true;
+      return false;
+    });
+    const texts = [typeText(receiverType), typeText(methodType)];
+    if (local(receiverType) || texts.some(text => /\bimport\(|\bany\b/u.test(text))) return false;
+    const bind = context.fresh('__tsr_bind');
+    context.list.push({ start: node.getStart(context.file), end: node.end, text: `${bind}(${once.getText(context.file)})` });
+    context.list.push({ start: context.file.end, end: context.file.end,
+      text: `\nfunction ${bind}(object: ${texts[0]}): ${texts[1]} { return (${names.join(', ')}) => object.${node.name.text}(${names.join(', ')}); }\n` });
+    return true;
+  }
   context.list.push({ start: node.getStart(context.file), end: node.end,
     text: `(${names.join(', ')}) => ${label}(${names.join(', ')})` });
   return true;
