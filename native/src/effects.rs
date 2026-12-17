@@ -762,6 +762,10 @@ impl<'a> Effects<'a> {
             Expr::Load { target } => self.target(target),
             Expr::Mutate { target, args, op } => {
                 self.fatal |= self.range_errors && matches!(op, crate::ir::Mutation::TypedCopy);
+                if matches!(op, crate::ir::Mutation::RandomFill) {
+                    self.fatal = true;
+                    self.throws = true;
+                }
                 self.target(target);
                 self.expressions(args);
             }
@@ -1375,6 +1379,11 @@ impl<'a> Effects<'a> {
             }
             Expr::Variable { name } | Expr::Move { name } | Expr::Copy { name } => {
                 self.names.insert(name);
+                *self.reads.entry(name).or_default() += 1;
+            }
+            Expr::Take { name } => {
+                self.names.insert(name);
+                self.assigned.insert(name);
                 *self.reads.entry(name).or_default() += 1;
             }
             Expr::Literal { .. }

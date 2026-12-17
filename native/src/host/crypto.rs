@@ -484,12 +484,54 @@ pub mod __tsr_host_crypto {
         Promise::resolved(()).then(move |()| Err(error), Err)
     }
 
-    /// `crypto.subtle.digest(algorithm, data)`.
+    /// `crypto.subtle.digest(algorithm, data)`. Node.js also digests with its experimental
+    /// SHA3 algorithms (warning once per process for each) and rejects `cSHAKE128`/`cSHAKE256`
+    /// named without the `length` they require.
     pub fn digest(_: Subtle, algorithm: &[u16], data: &[u8]) -> Promise<Vec<u8>> {
-        match hash_named(algorithm) {
-            Some(hash) => host_ready(Ok(hash_bytes(hash, data))),
-            None => Promise::rejected(unrecognized()),
+        if let Some(hash) = hash_named(algorithm) {
+            return host_ready(Ok(hash_bytes(hash, data)));
         }
+        let name: ::std::string::String = ::core::char::decode_utf16(algorithm.iter().copied())
+            .map(|c| c.unwrap_or(::core::char::REPLACEMENT_CHARACTER))
+            .collect();
+        // Node.js's experimental digests: it warns once per process for each name it
+        // recognizes, before it checks the parameters.
+        static WARNED: [::core::sync::atomic::AtomicBool; 5] = [
+            ::core::sync::atomic::AtomicBool::new(false),
+            ::core::sync::atomic::AtomicBool::new(false),
+            ::core::sync::atomic::AtomicBool::new(false),
+            ::core::sync::atomic::AtomicBool::new(false),
+            ::core::sync::atomic::AtomicBool::new(false),
+        ];
+        const EXPERIMENTAL: [&str; 5] = ["SHA3-256", "SHA3-384", "SHA3-512", "cSHAKE128", "cSHAKE256"];
+        let Some(index) = EXPERIMENTAL
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(&name))
+        else {
+            return Promise::rejected(unrecognized());
+        };
+        if !WARNED[index].swap(true, ::core::sync::atomic::Ordering::Relaxed) {
+            let known = EXPERIMENTAL[index];
+            super::__tsr_async::emit_warning(::std::format!(
+                "ExperimentalWarning: The {known} Web Crypto API algorithm is an experimental feature and might change at any time"
+            ));
+        }
+        use ::sha3::Digest;
+        let bytes = match index {
+            0 => ::sha3::Sha3_256::digest(data).to_vec(),
+            1 => ::sha3::Sha3_384::digest(data).to_vec(),
+            2 => ::sha3::Sha3_512::digest(data).to_vec(),
+            _ => {
+                return Promise::rejected(Error::coded(
+                    "TypeError",
+                    "ERR_MISSING_OPTION",
+                    "Failed to normalize algorithm: passed algorithm can not be converted to 'CShakeParams' because 'length' is required in 'CShakeParams'."
+                        .encode_utf16()
+                        .collect(),
+                ));
+            }
+        };
+        host_ready(Ok(bytes))
     }
 
     fn new_key(algorithm: Algorithm, kind: Kind, extractable: bool, usages: &[u8]) -> KeyData {
@@ -1273,6 +1315,18 @@ pub mod __tsr_host_crypto {
     fn raw_export_checked(key: &KeyData) -> Result<Vec<u8>, Error> {
         exportable(key, "")?;
         raw_export(key)
+    }
+
+    /// `wrapKey` with an algorithm Node.js neither wraps nor encrypts with (HMAC, ECDSA, ...):
+    /// rejected at once, before the key is exported.
+    pub fn wrap_key_unrecognized(_: Subtle, _: CryptoKey, _: CryptoKey) -> Promise<Vec<u8>> {
+        Promise::rejected(unrecognized())
+    }
+
+    /// `unwrapKey` with an algorithm Node.js neither unwraps nor decrypts with: rejected at
+    /// once, before anything is decrypted or imported.
+    pub fn unwrap_key_unrecognized(_: Subtle, _: &[u8], _: CryptoKey, _: bool) -> Promise<CryptoKey> {
+        Promise::rejected(unrecognized())
     }
 
     /// `crypto.subtle.wrapKey('raw', key, wrappingKey, algorithm)` with an AES algorithm (see

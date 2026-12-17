@@ -609,6 +609,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     errorValue: (node, locals) => promises.errorValue(node, locals, 'throw'),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
+    transferClone: (node, locals) => transferClone(node, locals),
     consumeShared: value => consumeShared(value),
     rawBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
     toText: (value, node) => toText(value, node),
@@ -16483,6 +16484,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const view = viewWrite(node);
     if (view) found.push(viewBacking(view) ?? view);
     if (changesMap(node)) found.push(changedMap(node));
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'structuredClone'
+        && node.arguments.length === 2 && ts.isIdentifier(stripAssertions(node.arguments[0])) && !host.noTransfer(node.arguments[1])) {
+      found.push(stripAssertions(node.arguments[0]));
+    }
     return found.map(item => checker.getSymbolAtLocation(byteAlias(item) ?? item)).filter(Boolean);
   }
 
@@ -17984,6 +17989,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // `items[i]++` as a statement is `items[i] += 1` (a number element; a missing one is NaN).
         const changed = elementWrite(operand, update.operator === K.PlusPlusToken ? '+=' : '-=', undefined, locals);
         if (changed) return changed;
+        const receiver = stripParens(operand.expression);
+        const info = sharedCollections.size ? handleAt(receiver, locals) : undefined;
+        if (info && (elementOf(info.sharedCollection) === 'f64' || numericTyped(info.sharedCollection))) {
+          return sharedElementCompound(operand, receiver, info.sharedCollection, update.operator === K.PlusPlusToken ? '+=' : '-=',
+            { type: 'f64', ir: { kind: 'literal', type: 'f64', value: '1' } }, locals);
+        }
+        heldElementWrite(receiver);
       }
       const local = ts.isIdentifier(operand) && locals.get(checker.getSymbolAtLocation(operand));
       if (local?.cell && local.type === 'f64') {
@@ -18111,6 +18123,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const binding = ts.isIdentifier(base) && locals.get(checker.getSymbolAtLocation(base));
         const view = nullishOf(binding?.type) ?? definedOf(binding?.type);
         if (numericTyped(view)) failShared(base, shareableKind(view), 'writing through an optional typed array needs a shared view');
+        heldElementWrite(base);
       }
     }
     const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
@@ -18233,6 +18246,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return [{ kind: typed ? 'typedset' : 'arrayset', name: local.name, index: index.ir, op, value }];
   }
 
+  // An element write through a typed array read from another collection (`rows[0]![i] = v`):
+  // the read is a copy until the typed array's kind is shared, so it names that kind.
+  function heldElementWrite(base) {
+    let bare = stripParens(base);
+    while (ts.isNonNullExpression(bare)) bare = stripParens(bare.expression);
+    if (!ts.isElementAccessExpression(bare) && !ts.isCallExpression(bare)) return;
+    const kind = shareableKind(safeValueType(typeAt(bare)));
+    if (kind && numericTyped(kind)) {
+      failShared(bare, kind, 'writing an element of a typed array read from another value changes the one it holds; JavaScript shares it');
+    }
+  }
+
   // Whether `node` is the value a `return` gives (through parentheses, assertions and the
   // branches of conditionals).
   // The return statement whose value `node` is (also as a field of a returned object literal or
@@ -18275,8 +18300,154 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
   }
 
+  // `crypto.getRandomValues(x)` as a statement, where `x` is not a local the function owns: a
+  // shared typed array (any expression of a shared kind, such as `rows[0]`), or a typed array
+  // field (`this.buf`), filled in place under its lock. A typed array read from another value
+  // (`rows[0]`) is a copy until its kind is shared, so it names its kind.
+  function randomFillPlace(update, locals) {
+    const array = host.randomFillTarget(update);
+    if (!array) return undefined;
+    const crypto = () => {
+      const value = expression(update.expression.expression, locals);
+      if (value.type !== 'host<crypto>') fail(update.expression.expression, 'expected the crypto object');
+      return value.ir;
+    };
+    let bare = stripParens(array);
+    while (ts.isNonNullExpression(bare)) bare = stripParens(bare.expression);
+    const info = sharedCollections.size ? handleAt(bare, locals) : undefined;
+    if (info && numericTyped(info.sharedCollection)) {
+      const given = stripParens(update.arguments[0]);
+      const object = definedReceiver(expression(given, locals), given);
+      if (definedOf(object.type)) fail(bare, 'changing a collection that may be missing is unsupported here; test it first');
+      // As a built-in's argument the handle is read from (`load` of its items): fill the handle.
+      const handle = object.ir.kind === 'load' && object.ir.target.kind === 'field' && object.ir.target.field === 'items'
+        ? object.ir.target.object : object.ir;
+      const cryptoIr = crypto();
+      return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'field', object: handle, field: 'items' },
+        op: 'randomfill', args: [cryptoIr] } }];
+    }
+    if (ts.isIdentifier(bare)) {
+      // A binding that cannot change in place (a `for...of` element of an array of typed
+      // arrays) is the outer array's element in JavaScript.
+      const local = locals.get(checker.getSymbolAtLocation(bare));
+      if (local && !local.mutable && !local.parameter && numericTyped(local.type)) {
+        failShared(bare, shareableKind(local.type), 'getRandomValues fills the typed array a value holds; JavaScript shares it');
+      }
+      return undefined;
+    }
+    const member = ts.isPropertyAccessExpression(bare) && !q(bare) && memberAt(bare, true);
+    if (member && (member.kind === 'field' || member.kind === 'static') && numericTyped(member.type)) {
+      const local = ctorFieldLocal(bare.expression, member);
+      if (local) return [{ kind: 'hostupdate', op: 'getRandomValues', name: local, args: [crypto()] }];
+      const target = fieldTarget(bare, member, locals);
+      return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'randomfill', args: [crypto()] } }];
+    }
+    const kind = shareableKind(safeValueType(typeAt(bare)));
+    if (kind && numericTyped(kind)) {
+      failShared(bare, kind, 'getRandomValues fills the typed array a value holds; JavaScript shares it');
+    }
+    return undefined;
+  }
+
+  // `structuredClone(x, { transfer: [x.buffer] })` of a typed array local `x`: the clone takes
+  // `x`'s elements and `x` is left detached (empty), as in JavaScript. The model is exact when
+  // nothing else can see `x`'s buffer: `x` is a `const` this function made fresh and never lets
+  // go of (it is only measured, indexed, written and called methods on, never passed, stored,
+  // viewed or captured), and the clone runs once per `x` (not in a loop `x` is declared
+  // outside). After the transfer Node.js throws a TypeError for most uses of a detached array,
+  // so only `length`, `byteLength`, `byteOffset`, `buffer.byteLength` (all 0) and element reads
+  // (undefined) and writes (ignored) may follow. The source's symbol, or undefined when the call
+  // transfers nothing.
+  function transferSource(node) {
+    const [sourceNode, options] = node.arguments;
+    const source = stripAssertions(sourceNode);
+    const literal = options && stripAssertions(options);
+    const transfer = literal && ts.isObjectLiteralExpression(literal) && literal.properties.length === 1
+      && ts.isPropertyAssignment(literal.properties[0]) && ts.isIdentifier(literal.properties[0].name)
+      && literal.properties[0].name.text === 'transfer' && stripAssertions(literal.properties[0].initializer);
+    const item = transfer && ts.isArrayLiteralExpression(transfer) && transfer.elements.length === 1
+      && stripAssertions(transfer.elements[0]);
+    const symbol = ts.isIdentifier(source) && checker.getSymbolAtLocation(source);
+    if (!symbol || !item || !ts.isPropertyAccessExpression(item) || item.name.text !== 'buffer' || q(item)
+        || !ts.isIdentifier(stripAssertions(item.expression)) || checker.getSymbolAtLocation(stripAssertions(item.expression)) !== symbol) {
+      fail(node, 'structuredClone transfers only the buffer of the typed array local it clones: structuredClone(x, { transfer: [x.buffer] })');
+    }
+    return symbol;
+  }
+
+  function transferClone(node, locals) {
+    const symbol = transferSource(node);
+    const source = stripAssertions(node.arguments[0]);
+    const local = locals.get(symbol);
+    const name = source.text;
+    const why = reason => fail(node, `structuredClone cannot transfer ${name}'s buffer: ${reason}`);
+    if (!local || local.parameter || local.cell || local.liveView || local.window || local.viewOf
+        || !(numericTyped(local.type) || bigTyped(local.type))) {
+      why('it must be a typed array local this function owns (not a parameter, view, captured or shared value)');
+    }
+    const declaration = symbol.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)
+        || !declaration.initializer || !ts.findAncestor(declaration, ancestor => ancestor === currentFunction)) {
+      why('it must be a const declared in this function');
+    }
+    // A fresh typed array: nothing else holds its buffer.
+    const init = stripAssertions(declaration.initializer);
+    const typedName = ts.isNewExpression(init) && ts.isIdentifier(init.expression) && init.expression.text;
+    const fresh = typedName && TYPED_ARRAYS.has(typedName) && builtin(init.expression)
+        && !(init.arguments?.length && isArrayBuffer(checker.getTypeAtLocation(init.arguments[0])))
+      || ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && !q(init.expression)
+        && (['from', 'of'].includes(init.expression.name.text) && ts.isIdentifier(init.expression.expression)
+            && TYPED_ARRAYS.has(init.expression.expression.text) && builtin(init.expression.expression)
+          || init.expression.name.text === 'slice'
+            && TYPED_ARRAYS.has(checker.getTypeAtLocation(init.expression.expression).symbol?.name));
+    if (!fresh) why('it must be made by this declaration (new, from, of or slice), so no other value holds its buffer');
+    // Once per declaration: a loop the declaration is outside would clone a detached array.
+    for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (ts.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+        why('the call is in a loop that does not declare it (a second pass would clone a detached array, which Node.js rejects)');
+      }
+    }
+    const MEASURES = ['length', 'byteLength', 'byteOffset'];
+    const lineOf = child => child.getSourceFile().getLineAndCharacterOfPosition(child.getStart()).line + 1;
+    (function scan(child) {
+      if (ts.isIdentifier(child) && child !== declaration.name && child !== source && checker.getSymbolAtLocation(child) === symbol
+          && !(child.parent === node.arguments[1] || ts.findAncestor(child, ancestor => ancestor === node.arguments[1]))) {
+        if (ts.findAncestor(child, ancestor => ts.isFunctionLike(ancestor)) !== currentFunction) {
+          why(`a function captures it at line ${lineOf(child)}`);
+        }
+        let use = child;
+        while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+        const parent = use.parent;
+        const after = child.pos >= node.end;
+        const statement = call => ts.isExpressionStatement(call.parent);
+        let allowed = false;
+        if (ts.isElementAccessExpression(parent) && parent.expression === use) {
+          allowed = true;
+        } else if (ts.isPropertyAccessExpression(parent) && parent.expression === use && !q(parent)) {
+          const member = parent.name.text;
+          if (MEASURES.includes(member)) allowed = true;
+          else if (member === 'buffer') allowed = ts.isPropertyAccessExpression(parent.parent) && parent.parent.name.text === 'byteLength';
+          else if (!after && member !== 'subarray' && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) {
+            // A method that returns the array itself would alias it unless its value is unused.
+            allowed = !['fill', 'sort', 'reverse', 'copyWithin'].includes(member) || statement(parent.parent);
+          }
+        } else if (host.randomFillTarget(parent) === child && statement(parent)) {
+          allowed = true;
+        }
+        if (!allowed) {
+          why(after ? `line ${lineOf(child)} uses it after the transfer, where Node.js detached it (only length, byteLength, byteOffset, buffer.byteLength and elements may follow)`
+            : `line ${lineOf(child)} lets another value see it (it may only be measured, indexed or have its methods called)`);
+        }
+      }
+      ts.forEachChild(child, scan);
+    })(currentFunction);
+    return { type: local.type, ir: { kind: 'take', name: local.name } };
+  }
+
   // Typed array mutations and DataView setters.
   function typedChange(update, locals) {
+    const placed = randomFillPlace(update, locals);
+    if (placed) return placed;
     const hosted = host.update(update, locals, changeableLocal);
     if (hosted) return hosted;
     const method = update.expression.name.text;
@@ -22776,30 +22947,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ? '**=' : assignment.get(update.operatorToken.kind);
       if ((elementOf(type) === 'f64' || numericTyped(type)) && ts.isElementAccessExpression(left)
           && compound && compound !== '=') {
-        // `xs[i] op= v`: the handle and index are evaluated once, then the element is read (NaN
-        // when missing), then the right side, and the result is written back.
-        if (insideCaughtBlock(left) && !numericTyped(type)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
-        const object = definedReceiver(expression(receiver, locals), receiver);
-        if (definedOf(object.type)) fail(receiver, 'changing a collection that may be missing is unsupported here; test it first');
-        const index = expression(left.argumentExpression, locals);
-        if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');
-        const handleName = '__tsr_handle' + chainCount++;
-        const indexName = '__tsr_index' + chainCount++;
-        const target = { kind: 'field', object: { kind: 'variable', name: handleName }, field: 'items' };
-        const access = { input: { kind: 'load', target }, index: { kind: 'variable', name: indexName } };
-        const old = numericTyped(type) ? { kind: 'typedat', ...access, float: floatTyped(type) } : { kind: 'arrayat', ...access };
-        const read = { kind: 'bytefallback', left: old, right: { kind: 'nonfinite', value: 'nan' } };
-        const right = expression(update.right, locals);
-        if (right.type !== 'f64') fail(update.right, 'compound element assignment requires numbers');
-        const value = compound === '**='
-          ? { kind: 'pow', left: read, right: right.ir }
-          : { kind: 'binary', op: compound.slice(0, -1), left: read, right: right.ir };
-        return [
-          { kind: 'let', name: handleName, type: object.type, mutable: false, value: object.ir },
-          { kind: 'let', name: indexName, type: 'f64', mutable: false, value: index.ir },
-          { kind: 'expr', value: { kind: 'mutate', target, op: numericTyped(type) ? 'typedset' : 'setindex',
-            args: [{ kind: 'variable', name: indexName }, value] } },
-        ];
+        return sharedElementCompound(left, receiver, type, compound, update.right, locals);
       }
       if (!dictOf(type) || update.operatorToken.kind !== K.EqualsToken) {
         fail(left, 'changing an element of a shared array, Map or Set this way is unsupported');
@@ -22824,6 +22972,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'dictdelete', args: [key.ir] } }];
     }
     return undefined;
+  }
+
+  // `xs[i] op= v` (or `xs[i]++`, with `right` the value 1) of a shared array or typed array: the
+  // handle and index are evaluated once, then the element is read (NaN when missing), then the
+  // right side, and the result is written back.
+  function sharedElementCompound(left, receiver, type, compound, rightNode, locals) {
+    if (insideCaughtBlock(left) && !numericTyped(type)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
+    const object = definedReceiver(expression(receiver, locals), receiver);
+    if (definedOf(object.type)) fail(receiver, 'changing a collection that may be missing is unsupported here; test it first');
+    const index = expression(left.argumentExpression, locals);
+    if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');
+    const handleName = '__tsr_handle' + chainCount++;
+    const indexName = '__tsr_index' + chainCount++;
+    const target = { kind: 'field', object: { kind: 'variable', name: handleName }, field: 'items' };
+    const access = { input: { kind: 'load', target }, index: { kind: 'variable', name: indexName } };
+    const old = numericTyped(type) ? { kind: 'typedat', ...access, float: floatTyped(type) } : { kind: 'arrayat', ...access };
+    const read = { kind: 'bytefallback', left: old, right: { kind: 'nonfinite', value: 'nan' } };
+    const right = rightNode.ir ? rightNode : expression(rightNode, locals);
+    if (right.type !== 'f64') fail(rightNode.ir ? left : rightNode, 'compound element assignment requires numbers');
+    const value = compound === '**='
+      ? { kind: 'pow', left: read, right: right.ir }
+      : { kind: 'binary', op: compound.slice(0, -1), left: read, right: right.ir };
+    return [
+      { kind: 'let', name: handleName, type: object.type, mutable: false, value: object.ir },
+      { kind: 'let', name: indexName, type: 'f64', mutable: false, value: index.ir },
+      { kind: 'expr', value: { kind: 'mutate', target, op: numericTyped(type) ? 'typedset' : 'setindex',
+        args: [{ kind: 'variable', name: indexName }, value] } },
+    ];
   }
 
   // `xs.sort(compare?)` and `xs.reverse()` of a shared array, as V8 does them: the elements are

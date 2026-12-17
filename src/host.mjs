@@ -488,7 +488,12 @@ export function createHost(ctx) {
     const nameNode = algorithmNameNode(node);
     if (nameNode && choiceOverrides.has(nameNode)) return { name: choiceOverrides.get(nameNode).toUpperCase(), properties };
     if (!nameNode || !ts.isStringLiteralLike(nameNode)) {
-      fail(node, `${what}: the algorithm name must be a string literal, or a const local or unchanged parameter of string literal types`);
+      // Unlike digest's, these operations' names include algorithms Node.js has and compiled
+      // code does not, so a name of any string cannot be dispatched exactly at run time.
+      const open = nameNode && checker.getTypeAtLocation(ts.isShorthandPropertyAssignment(nameNode) ? nameNode.name : nameNode)
+        .flags & ts.TypeFlags.String;
+      fail(node, `${what}: the algorithm name must be a string literal, or a const local or unchanged parameter of string literal types`
+        + (open ? ` (a string could name an algorithm Node.js supports and compiled code does not, such as Ed448, X448, AES-OCB, ChaCha20-Poly1305, KMAC, ML-DSA, ML-KEM or Argon2)` : ''));
     }
     return { name: nameNode.text.toUpperCase(), properties };
   }
@@ -573,6 +578,11 @@ export function createHost(ctx) {
     const properties = literalProperties(literal, what, ['name']);
     const name = properties ? properties.get('name') : literal;
     if (!name) fail(node, `${what}: the hash needs a name`);
+    // Node.js also takes its experimental SHA3 hashes here; compiled code has them for digest only.
+    const given = strip(ts.isShorthandPropertyAssignment(name) ? name.name : name);
+    if (what !== 'the digest algorithm' && ts.isStringLiteralLike(given) && /^sha3-/iu.test(given.text)) {
+      fail(node, `${what}: Node.js's experimental ${given.text} hash is supported only by digest`);
+    }
     return lower(name, locals, 'text', what);
   }
 
@@ -820,12 +830,32 @@ export function createHost(ctx) {
       const extra = extraNode ? lower(extraNode, locals, 'bytes', kind === 4 ? 'the label' : 'additionalData') : emptyBytes(algNode);
       return { kind, args: [number(kind), iv, size, extra] };
     };
+    // A wrap algorithm Node.js does not wrap or encrypt with (HMAC, ECDSA, PBKDF2, a misspelt
+    // name...): Node.js rejects the call with NotSupportedError before it reads anything else.
+    // Its members are evaluated and never read, so they must not do anything.
+    const WRAP_NAMES = ['AES-CBC', 'AES-CTR', 'AES-GCM', 'AES-KW', 'RSA-OAEP', 'AES-OCB', 'CHACHA20-POLY1305'];
+    const inert = member => {
+      member = strip(member);
+      return ts.isStringLiteralLike(member) || ts.isNumericLiteral(member) || ts.isIdentifier(member)
+        || member.kind === K.TrueKeyword || member.kind === K.FalseKeyword
+        || ts.isObjectLiteralExpression(member) && member.properties.every(property => ts.isShorthandPropertyAssignment(property)
+          || ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name) && inert(property.initializer));
+    };
+    const unrecognizedWrap = (algNode, what) => {
+      const nameNode = algorithmNameNode(algNode);
+      const text = nameNode && choiceOverrides.has(nameNode) ? choiceOverrides.get(nameNode)
+        : nameNode && ts.isStringLiteralLike(nameNode) ? nameNode.text : undefined;
+      if (text === undefined || WRAP_NAMES.includes(text.toUpperCase())) return false;
+      if (!inert(algorithmNode(algNode))) fail(algNode, `${what}: Node.js cannot wrap keys with ${text} and rejects the call; its parameters must be literals or names`);
+      return true;
+    };
     const FORMATS = ['raw', 'spki', 'pkcs8', 'jwk'];
     if (method === 'wrapKey') {
       if (args.length !== 4) fail(node, 'wrapKey takes a format, a key, a wrapping key and a wrap algorithm');
       const format = literalFormat(args[0], 'wrapKey', FORMATS);
       const key = lower(args[1], locals, 'host<cryptokey>', 'the key');
       const wrappingKey = lower(args[2], locals, 'host<cryptokey>', 'the wrapping key');
+      if (unrecognizedWrap(args[3], 'wrapKey')) return host('wrapKeyUnrecognized', [receiver, key, wrappingKey], promise('typed<u8>'));
       const wrap = wrapAlgorithm(args[3], 'wrapKey');
       // Raw keys wrapped with AES need only the symmetric runtime.
       if (format === 'raw' && wrap.kind !== 4) return host('wrapKeyRaw', [receiver, key, wrappingKey, ...wrap.args], promise('typed<u8>'));
@@ -836,6 +866,12 @@ export function createHost(ctx) {
       const format = literalFormat(args[0], 'unwrapKey', FORMATS);
       const wrapped = lower(args[1], locals, 'bytes', 'the wrapped key');
       const unwrappingKey = lower(args[2], locals, 'host<cryptokey>', 'the unwrapping key');
+      if (unrecognizedWrap(args[3], 'unwrapKey')) {
+        if (!inert(algorithmNode(args[4]))) fail(args[4], 'unwrapKey: Node.js rejects the unwrap algorithm first; the unwrapped key algorithm must be literals or names');
+        const extractable = lower(args[5], locals, 'bool', 'extractable');
+        usageBits(args[6]);
+        return host('unwrapKeyUnrecognized', [receiver, wrapped, unwrappingKey, extractable], promise('host<cryptokey>'));
+      }
       const wrap = wrapAlgorithm(args[3], 'unwrapKey');
       const target = literalAlgorithm(args[4], 'unwrapKey unwrappedKeyAlgorithm', ['hash', 'namedCurve', 'length']);
       if (target.properties.has('length')) fail(args[4], 'unwrapKey: the length parameter is unsupported');
@@ -3099,9 +3135,8 @@ export function createHost(ctx) {
       return host(callee, [lower(node.arguments[0], locals, 'text', `the ${callee} argument`)], 'text');
     }
     if (callee === 'structuredClone') {
-      if (node.arguments.length !== 1 && !(node.arguments.length === 2 && noTransfer(node.arguments[1]))) {
-        fail(node, 'structuredClone options are supported only without transferred objects (omitted, {} or { transfer: [] })');
-      }
+      if (node.arguments.length === 2 && !noTransfer(node.arguments[1])) return ctx.transferClone(node, locals);
+      if (node.arguments.length !== 1 && node.arguments.length !== 2) fail(node, 'structuredClone takes a value and optional options');
       const value = ctx.expression(strip(node.arguments[0]), locals);
       return { type: value.type, ir: { kind: 'host', op: 'structuredClone', args: [value.ir] } };
     }
@@ -3751,5 +3786,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, noTransfer, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

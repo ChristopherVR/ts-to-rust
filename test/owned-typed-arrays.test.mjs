@@ -418,3 +418,27 @@ test('typed array changes that JavaScript would share fail closed', async t => {
     assert.equal(read('generated.rs'), 'previous output');
   });
 });
+
+// An element of a typed array read from an array (`rows[0]![i] = v`) is the array the outer
+// array holds, as in JavaScript: the typed array kind becomes a shared handle.
+test('element writes into typed arrays held by an array', async t => {
+  await compareStrings(t, `
+export function rows(): string {
+  const rows = [new Uint8Array(4), new Uint8Array(2)];
+  const first = rows[0]!;
+  rows[0]![1] = 7;
+  rows[0]![2]! += 300;
+  rows[1]![0]!++;
+  rows[1]!.fill(3, 1);
+  return rows.map(row => row.join(',')).join(';') + ' ' + first.join(',');
+}
+
+export function grid(): string {
+  const grid: Float32Array[] = [];
+  for (let i = 0; i < 3; i++) grid.push(new Float32Array(3));
+  for (let i = 0; i < 3; i++) grid[i]![i] = 1.5 * (i + 1);
+  grid[2]![0]! -= 0.25;
+  return grid.map(row => row.join('/')).join(' ');
+}
+`, ['rows', 'grid']);
+});

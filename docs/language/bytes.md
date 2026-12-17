@@ -76,6 +76,10 @@ The same analysis lets an owned `Uint8Array` local be stored and still used afte
 
 `v` may be indexed and written, measured, read and changed by the typed array methods (`set`, `fill`, `sort`, `join`, `indexOf`, `reduce`, `map`, ...), iterated, converted to a string, logged, filled by `crypto.getRandomValues`, used as the source of a `set` and passed to the program's own functions. Storing or returning it, capturing it in a closure, using it in an async function or generator, putting `x` into another value while `v` is in use, and a call that names both `x` and `v` (other than `set`) fail at conversion or fall back to the rules below.
 
+### Typed arrays held by other values
+
+A typed array read from an array (`rows[0]!`, a `for...of` element) is a copy until something changes it. An element write through it (`rows[0]![i] = v`, `rows[0]![i]! += v`, `rows[0]![i]!++`), or `crypto.getRandomValues(rows[0]!)`, changes the typed array the outer array holds in JavaScript, so its kind becomes a [shared handle](sharing.md#representation) and the change lands there. A typed array class field is written in place under the object's lock (`this.words[i] = v`, `this.words.fill(0)`, `crypto.getRandomValues(this.words)`).
+
 ### Writable windows
 
 `const w = o.subarray(a, b)` of an owned local `o` (a `Uint8Array` or another numeric typed array) can also be written through: element writes, `set` and `fill`, or passing `w` to a function that changes its parameter (fflate's deflate writes its output this way). `w` is then a mutable borrow of `o`'s window (`&mut o[a..b]`), so every write lands in `o` at once, as through a JavaScript view; a `break`, `continue`, `return` or throw leaves nothing to write back. The compiler requires:
@@ -87,7 +91,7 @@ The start of the window is resolved as `subarray` resolves it, so negative bound
 
 ### `ArrayBuffer`
 
-An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (locals, results, fields), a borrowed read-only slice as a parameter, like a `Uint8Array`. Fixed-length buffers only: resizing, `transfer` and detaching are not supported.
+An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (locals, results, fields), a borrowed read-only slice as a parameter, like a `Uint8Array`. Fixed-length buffers only: resizing and `transfer` are not supported. The one detaching operation is [`structuredClone(x, { transfer: [x.buffer] })`](host-apis.md#structuredclone) of a typed array local nothing else holds.
 
 - `new ArrayBuffer(length)` (zero-filled, with the same length conversion as typed arrays and the `ArrayBuffer` range error message), `byteLength` and `slice(start?, end?)` (a copy).
 - `new Uint8Array(buffer)` and `new DataView(buffer)` view the whole buffer and share its bytes. A `const` view of a `const` buffer local (or a parameter) is the buffer under another name: writes through any view show through the others and the buffer, as in JavaScript (`const out = new ArrayBuffer(n); const view = new DataView(out); const bytes = new Uint8Array(out); ...; return out;`). Elsewhere the view takes the buffer: a fresh buffer (`new Uint8Array(build())`), or a local at its last use.

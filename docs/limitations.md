@@ -14,7 +14,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | Strings, template literals, regular expressions | Supported, UTF-16 exact, including `new RegExp(...)` with computed patterns |
 | Arrays, tuples, records, dictionaries, `Map`, `Set` | Supported as values, and as shared handles where the program aliases a collection it changes |
 | `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` | Support class instances, object types with identity, `object` keys and non-registered symbols. Map values that are changeable collections are shared handles |
-| `Uint8Array` and the other integer typed arrays, `Float16Array`/`Float32Array`/`Float64Array`, `DataView`, `TextEncoder`/`TextDecoder` | Streaming decode for supported encodings; `subarray` views share their array only within the function that owns it (no general shared `ArrayBuffer`s, transfers or detaching) |
+| `Uint8Array` and the other integer typed arrays, `Float16Array`/`Float32Array`/`Float64Array`, `DataView`, `TextEncoder`/`TextDecoder` | Streaming decode for supported encodings; `subarray` views share their array only within the function that owns it (no general shared `ArrayBuffer`s; the only transfer is `structuredClone(x, { transfer: [x.buffer] })` of a typed array local nothing else holds) |
 | Functions, closures, owned function values, generics, rest parameters | Supported |
 | Classes, inheritance, accessors, `Error` subclasses | Supported, also generic classes, classes extending `Array`, `Map`, `Set`, `WeakMap` and `WeakSet`, static blocks, module-level class expressions, classes in functions, decorators (standard and `experimentalDecorators`), `accessor` fields and mixins; reference cycles are collected |
 | `throw`, `try`/`catch`/`finally` | Supported |

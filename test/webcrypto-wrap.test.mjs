@@ -178,3 +178,37 @@ export async function errors(): Promise<string> {
 }
 `);
 });
+
+// Node.js neither wraps nor encrypts with HMAC, ECDSA, PBKDF2, ...: it rejects the call with
+// NotSupportedError before it exports or decrypts anything, in the same job.
+test('wrapKey and unwrapKey with an algorithm that cannot encrypt reject as Node.js does', async t => {
+  await matchesNode(t, HELPERS + `
+async function wrapped(label: string, run: () => Promise<ArrayBuffer>): Promise<string> {
+  try { await run(); return label + ' ok'; } catch (e) { return label + ' ' + (e as Error).name + ': ' + (e as Error).message; }
+}
+async function unwrapped(label: string, run: () => Promise<CryptoKey>): Promise<string> {
+  try { await run(); return label + ' ok'; } catch (e) { return label + ' ' + (e as Error).name + ': ' + (e as Error).message; }
+}
+export async function unencrypting(): Promise<string> {
+  const subtle = crypto.subtle;
+  const locked = await subtle.importKey('raw', filled(16, 1), 'AES-GCM', false, ['encrypt']);
+  const hmac = await subtle.importKey('raw', filled(16, 2), { name: 'HMAC', hash: 'SHA-256' }, true, ['sign']);
+  const out = [
+    await wrapped('hmac', () => subtle.wrapKey('raw', locked, hmac, 'HMAC')),
+    await wrapped('ecdsa', () => subtle.wrapKey('jwk', hmac, locked, { name: 'ECDSA' })),
+    await wrapped('pbkdf2', () => subtle.wrapKey('raw', hmac, locked, 'PBKDF2')),
+    await wrapped('misspelt', () => subtle.wrapKey('raw', hmac, locked, 'AES-GMC')),
+    await unwrapped('unwrap', () => subtle.unwrapKey('raw', filled(16, 3), hmac, 'HMAC', 'AES-GCM', true, ['encrypt'])),
+    await unwrapped('unwrap jwk', () => subtle.unwrapKey('jwk', filled(16, 3), hmac, { name: 'Ed25519' }, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign'])),
+  ];
+  const order: string[] = [];
+  const pending = subtle.wrapKey('raw', locked, hmac, 'X25519').then(() => { order.push('fulfilled'); }, () => { order.push('rejected'); });
+  Promise.resolve().then(() => order.push('m1')).then(() => order.push('m2'));
+  order.push('sync');
+  await pending;
+  await Promise.resolve();
+  out.push(order.join(','));
+  return out.join('\\n');
+}
+`);
+});
